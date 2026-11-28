@@ -1,7 +1,7 @@
 # Playpen: sandboxing, escape detection, and trustworthy execution evidence
 
 **Implementation plan and research synthesis — 2026-11-28**  
-**Status:** proposed architecture; source inspection and limited spikes completed; native sandbox and observer qualification outstanding.  
+**Status:** proposed architecture; source inspection completed; limited spikes completed in a restricted environment and repeated, with twelve further probes, on Linux 7.2 and 7.3 (§14.4); native sandbox and observer qualification outstanding.  
 **Primary target:** Linux, individual commands. macOS follows a qualified Linux product; WSL2 follows macOS; native Windows remains optional.
 
 ## Navigation
@@ -42,8 +42,8 @@ A single-command wrapper controls **enrolled execution and registered delegated 
 
 | Priority | Required outcome |
 |---|---|
-| First | Freeze the contract, validate real Linux primitives, and prove the escape observer on successful-effect fixtures. |
-| Next | Deliver confined commands with protected observation, accurate failure reporting, and reliable cleanup. |
+| First | Run the deciding spikes on real kernels (§15), then freeze the contract against their results. |
+| Next | Ship one narrow profile end to end without the installed service: rootless `native` with filesystem, process, syscall, and resource confinement, accurate failure reporting, and reliable cleanup (§19.1). Then add protected observation. |
 | Migration | Move generic mechanisms out of Ward; retain Ward's semantic policy and historical evidence verification. |
 | Strong hostile execution | Qualify a disposable microVM with host-enforced network policy, narrow brokers, and external evidence. |
 | Later | Sessions, delegated services, broader compatibility, macOS, WSL2. |
@@ -221,9 +221,9 @@ Add an orthogonal `policy_risk` diagnostic for dangerous **authorized** capabili
 Do not make rootless/supervised/virtualized a single ordered scale. Use independent fields:
 
 - `execution_backend`: `native`, later `microvm`, optionally `gvisor`.
-- `workload_identity`: caller-mapped or dedicated host principal.
+- `workload_identity`: caller-mapped, rootless subordinate-ID, or dedicated host principal.
 - `observation`: self diagnostics, protected host observer, guest diagnostics, external gateway, external witness.
-- `workspace`: live host view, private copy, immutable snapshot plus private output.
+- `workspace`: live host view, overlay with a private upper layer, private copy, immutable snapshot plus private output.
 - `required_guarantees`: the properties whose absence prevents launch.
 
 Suggested named bundles:
@@ -243,15 +243,15 @@ A profile is not available until its exact capability and qualification requirem
 | Benefit | Cost / obligation |
 |---|---|
 | Protected host observation outside the workload's PID/mount/user namespaces | Privileged loader and sensor state become high-value targets. |
-| Dedicated workload UID and protected observer UID | File ownership, UID lifetime/reuse, packaging, LSM policy, and cleanup need careful engineering. |
-| Reliable cgroup ownership and pre-execution limits | Installation/integration with systemd and distribution delegation rules. |
+| Protected observer UID, and a workload UID on hosts that have no subordinate ID range | File ownership, UID lifetime/reuse, packaging, LSM policy, and cleanup need careful engineering. A separate workload UID by itself does not need the service (§7.2). |
+| Cgroup controls where the user manager delegates none, and limits the caller's own session cannot lift | Installation/integration with systemd and distribution delegation rules. Delegated user scopes already give `native` pre-execution limits (§7.5). |
 | Host-side egress and response even after local namespace departure | Broader actuator authority must be scoped to stable handles and enrolled runs. |
 | BPF/LSM/audit facilities unavailable rootlessly | Kernel/BTF/LSM variability, performance cost, privacy exposure, and operational support. |
 | Host journal protected from the workload | Disk quotas, backpressure, crash recovery, retention, and export security. |
 
 Recommendation: keep the **client rootless**, install a small root-owned provisioner/loader, run the collector and brokers under separate constrained identities where possible, and give the response controller only run-scoped handles. Installation requires administrator action once. Routine jobs must not run the whole CLI or policy interpreter as root.
 
-There is no universal capability pair that enables all required sensing. Probe the selected BPF program types, attachments, helpers, audit access, namespace operations, and LSM configuration. `CAP_BPF`/`CAP_PERFMON` can help on suitable systems, but some features require other rights. BPF tokens are a candidate for bounded delegation, not permission for the workload to install arbitrary host programs. [O2] [O6] [O7]
+There is no universal capability pair that enables all required sensing. Probe the selected BPF program types, attachments, helpers, audit access, namespace operations, and LSM configuration. `CAP_BPF`/`CAP_PERFMON` can help on suitable systems, but some features require other rights. BPF tokens delegate BPF use into a non-initial user namespace and cannot be created in the initial one, so they neither reduce a host observer's privilege nor permit the workload to install arbitrary host programs. [O2] [O6] [O7]
 
 ### 5.3 Component ownership
 
@@ -340,13 +340,26 @@ Tightening Landlock does not recall data already read or necessarily revoke exis
 
 Use a small explicit filesystem view with read-only runtime/toolchain inputs, private writable working data, private HOME, private `/tmp` and `/var/tmp`, and a minimal device tree. Treat `/proc`, `/sys`, cgroupfs, runtime sockets, key stores, agent configuration, and host control files as separate objects with explicit policy.
 
-Offer three workspace semantics:
+Offer four workspace semantics:
 
 | Workspace mode | Security and compatibility |
 |---|---|
 | `snapshot` | Immutable source/runtime inputs plus private writable output. Default for hostile work and reproducible analysis. |
-| `copy` | A private editable working copy. Export requires a separate transaction. Recommended general sandbox default. |
+| `copy` | A private editable working copy. Export requires a separate transaction. Recommended where the tree cannot be kept quiescent during the run, or below Linux 7.3 when a separate workload identity is required. |
+| `overlay` | The host tree is a never-written lower layer under a private upper layer. Starts in constant time, shows the live tree, and leaves the host tree untouched; the upper layer is the complete change set for review and export. Recommended default for interactive development. Everything in the tree remains readable, and the tree must not change underneath during the run. |
 | `live` | Explicit host directory grants for editor-like workflows. Reports host watcher/deferred execution risk and inode-sharing assumptions. Cannot claim isolated artifact promotion. |
+
+Measured on Linux 7.2 without privilege (§14.4): an overlay over a 3.1 GB, 20,214-file tree mounted in 2 ms; modification, creation, deletion, rename, and a write through an in-tree hard link all landed only in the upper layer, as files and whiteouts; the host tree was unchanged afterwards; merged, lower, and upper had three different device IDs. A full copy of the same tree on a filesystem without reflinks is 3.1 GB of I/O before the first instruction. The mode's limits belong in its contract. Changes to the lower tree while it is mounted are undefined behavior for overlayfs, so the host tree must be quiescent or the run reports that it was not. Unprivileged overlays cannot use metadata-only copy-up or directory redirects, so the first write to a large file copies it, and `rename(2)` of a directory that exists in the lower layer fails with `EXDEV`; most tools fall back to copying, and the compatibility corpus must include one that does not. The hard-link result of §14.2 still applies to reads. [L17]
+
+Workspace mode and workload identity (§7.2) are not independent:
+
+| Identity | `overlay` of the live tree | `copy` / `snapshot` |
+|---|---|---|
+| Caller-mapped | Works. The file boundary is the mount view plus Landlock, not ownership. | Works. |
+| Subordinate-ID, rootless | Linux 7.3 and later: works through an ID-mapped view of the overlay. Measured in a guest on 7.3.5: the workload read `0600` files, entered `0700` directories, and modified, created, and deleted through the view; copied-up and new files were owned by the operator on the host; the operator's files outside the tree and the operator's processes were refused. Linux 7.2: not usable; the workload saw only "other" permission bits, could write nothing, and the ID-mapping was refused. | Works. Measured on 7.2: the supervisor stage copied the tree and handed it to the workload's ID. |
+| Dedicated principal via installed service | The same mechanism. Untested. | Works. |
+
+The ID-mapped arrangement has its own obligations. The supervisor stage mounts the overlay and creates the mapped view while it still holds namespace capabilities over the operator's ID, so that stage is trusted and must finish and drop to the workload ID before release. The upper directory must be given to the operator's ID before mounting, or the workspace root is not writable. Whiteouts and the overlay work directory stay owned by the supervisor's subordinate ID and are reaped through the mapping. And the workload reads everything in the tree regardless of mode bits, so operator-private files inside the tree are excluded by policy (mount masking or Landlock), not by permissions. [L17]
 
 Do not make a read-only bind of the entire host filesystem the high-assurance default. Read-only secrets are still readable, and host-writable runtimes can change during execution. Explicit toolchain profiles may choose broader host reads, but must state the resulting confidentiality and reproducibility scope.
 
@@ -368,7 +381,7 @@ Filesystem handling obligations:
 
 Create separate PID, mount, network, IPC, UTS, and appropriate user/cgroup namespaces; qualify exactly which matter to each profile. A cgroup namespace changes the view of resource hierarchy; it is not itself a security identity.
 
-Use dedicated host workload identities for supervised profiles where the threat includes same-user interference. A caller-mapped user namespace alone does not protect a trusted observer from all authority of the same host user. Protect helpers, sockets, keys, and configuration with separate credentials and a qualified LSM domain where required. [W8]
+Give the workload an identity distinct from the operator's wherever the threat includes same-user interference, and do not wait for the installed service to get one. Three arrangements exist. **Caller-mapped** (today's Playpen: namespace root is the caller's own UID) keeps every discretionary permission the caller has; in the measured control the workload read an operator-only file, wrote to it through a hard link, and signalled the supervisor. **Subordinate-ID** maps the workload onto the caller's `/etc/subuid` range through `newuidmap`; the same probe was refused each of those operations and appeared to the host and to `SO_PEERCRED` as a different UID, with nothing installed beyond the distribution's own mapping helper (§14.4). **Dedicated host principal** is allocated by the installed service, and is required when the observer must be protected from a UID the operator's session can also become. Make subordinate-ID the default for `native` and for the VMM of the hostile backend. With an `overlay` workspace it needs Linux 7.3; below that, pair it with `copy` or `snapshot` (§7.1). Keep caller-mapped as an explicit, reported choice. Qualify the costs: the supervisor stage must have the caller's own ID mapped as well in order to reach the caller's files, so it is trusted and must drop to the workload ID before release; what the workload creates is owned by an ID the operator cannot manage directly, so workspaces are created and reaped through the same mapping; hosts without a subordinate range, or with unprivileged user namespaces restricted, must refuse and not fall back; group-restricted devices such as `/dev/kvm` on some distributions are unreachable from the range. A caller-mapped user namespace alone does not protect a trusted observer from all authority of the same host user. Protect helpers, sockets, keys, and configuration with separate credentials and a qualified LSM domain where required. [W8]
 
 Drop supplementary groups and all unnecessary permitted/effective/inheritable/ambient/bounding capabilities; set `no_new_privs`; prevent privilege acquisition through executable metadata. Scope ptrace, `process_vm_*`, `pidfd_getfd`, `/proc/*/mem`, signals, keys, IPC, and host process discovery. Keep observer/control-plane FDs out of the workload.
 
@@ -380,15 +393,15 @@ Keep `AF_UNIX` confined to the run and explicit brokers. Deny VSOCK and other un
 
 Build versioned syscall policies from measured workload classes. Default-deny unknown syscall/ABI combinations in strict profiles. Check audit architecture, x32/compat paths, argument width/sign handling, and applicable clone flags. Use explicit fallback errors only where required for safe library fallback, and test that fallback.
 
-Baseline restrictions include unneeded mount/namespace operations, arbitrary BPF/perf, module loading, kernel key/helper pathways, process-memory authority, dangerous device interfaces, and unsupported address families. `clone3` has pointer-based arguments that classic seccomp cannot inspect; do not pretend its flags can be filtered like scalar `clone` arguments. Decide per profile whether to deny with a tested fallback, use qualified newer controls, or require a VM.
+Baseline restrictions include unneeded mount/namespace operations, arbitrary BPF/perf, module loading, kernel key/helper pathways, process-memory authority, dangerous device interfaces, and unsupported address families. `clone3` has pointer-based arguments that classic seccomp cannot inspect; do not pretend its flags can be filtered like scalar `clone` arguments. The gap widened in Linux 7.1, which added clone flags that exist only in `clone_args`: auto-reap, no-new-privileges at creation, kill-on-pidfd-close, and an empty mount namespace. Decide per profile whether to deny with a tested fallback, use qualified newer controls, or require a VM. A profile that denies `clone3` must return the error its libc treats as "fall back to `clone`" and test that fallback. [L14]
 
-Initially deny `io_uring_setup`, `io_uring_enter`, and `io_uring_register`, and prevent inherited ring FDs, in profiles whose policy/observation has not qualified these paths. This is an implementation decision, **not a claim that io_uring can never be filtered**. Current upstream work includes per-task restrictions and an exec-inheritance fix; their presence, supported opcodes, inheritance, shared rings, worker identity, completion, and observation must be tested on pinned kernels before admission. [L5]
+Initially deny `io_uring_setup`, `io_uring_enter`, and `io_uring_register`, and prevent inherited ring FDs, in profiles whose policy/observation has not qualified these paths. This is an implementation decision, **not a claim that io_uring can never be filtered**. Per-task restrictions and classic-BPF opcode filters are present from Linux 7.0, inside the product's kernel floor, with an exec-inheritance fix upstream. As read from upstream on 2026-11-28 they require `no_new_privs`, are inherited at fork, and do not cover rings created earlier or received as descriptors. Supported opcodes, shared rings, worker identity, completion, and observation must still be tested on pinned kernels before admission. [L5] [L16]
 
 Global kernel creation controls do not necessarily revoke an existing ring, and changing host-wide sysctls is not a routine per-command policy mechanism. [L4]
 
 Do not use seccomp user notification to inspect mutable pathname memory and then `CONTINUE` a syscall as the authoritative filesystem policy. The interface documents the race. A narrow broker may copy/validate inputs, perform a permitted operation itself, and return a bounded result/FD under independent kernel restrictions; this still adds trusted code and must handle cancellation/replay. [L6]
 
-For staged restriction after startup, use a generic, bounded Playpen runtime hook with verified process/thread synchronization. A workload-authored acknowledgement alone cannot prove every thread received the restriction. Model the pre-transition authority explicitly and require trusted measurement/observation or a process arrangement that makes the transition enforceable.
+For staged restriction after startup, use the kernel's all-thread synchronization, not a cooperative runtime hook: install the seccomp filter with `SECCOMP_FILTER_FLAG_TSYNC` (and `SECCOMP_FILTER_FLAG_TSYNC_ESRCH`, so that failure is an error and not a thread ID) and enforce the Landlock ruleset with `LANDLOCK_RESTRICT_SELF_TSYNC` (ABI 8). Each either applies to every thread of the process or fails. On Linux 7.2 a thread created before a Landlock restriction kept its access without the flag and lost it with the flag (§14.4). A workload-authored acknowledgement alone still cannot prove the transition happened. Seccomp state is readable from outside per thread (`Seccomp`, `Seccomp_filters`, and `NoNewPrivs` in each thread's status for a pidfd-identified process); Landlock has no such field, so rely on the call's all-or-nothing result and probe it in qualification. Neither flag reaches other processes of the workload: restrict those at their creation, or use a process arrangement that makes the transition enforceable. Model the pre-transition authority explicitly. [L11] [L12]
 
 ### 7.4 Network
 
@@ -398,7 +411,7 @@ Required additions:
 
 - Host-side or outer-boundary controls for supervised/VM profiles so an inner departure does not necessarily lose the network gate.
 - Inbound denial by default; explicit private service groups and narrowly published listeners when needed.
-- Closed handling of UDP without connect, IPv6 extension/fragment behavior, raw sockets, netlink, VSOCK, Unix sockets, metadata addresses, proxy variables, inherited sockets, and network filesystem/service effects.
+- Closed handling of UDP without connect, IPv6 extension/fragment behavior, raw sockets, netlink, VSOCK, Unix sockets, metadata addresses, proxy variables, inherited sockets, and network filesystem/service effects. Landlock network rights are a second layer only for the protocols they name: TCP rights apply to TCP sockets alone, not MPTCP, SCTP, or SMC, and UDP rights exist from ABI 10 (Linux 7.2). Socket-family and protocol denial stays in seccomp and the namespace firewall. [L11]
 - Revoke existing as well as new flows when policy says cut. Do not leave a blanket established-connection rule that bypasses revocation.
 - Bind proxy/NAT/pasta/broker effects to the originating run through protected channels and gateway records. A host socket created by a proxy has the proxy's process identity, not automatically the workload's.
 - Keep packet counts, flow starts, bytes, completed application requests, and delivered data as separate measures.
@@ -414,6 +427,8 @@ An allowed IP, hostname, TLS certificate, or SNI is not a proof that data cannot
 
 For profiles requiring resource containment, create mandatory cgroup v2 controls before execution: memory, swap semantics, process count, CPU budget/weight, and applicable I/O controls. Bound tmpfs/output storage, log volume, open descriptors, core dumps, wall time, broker concurrency, and network volume independently. `RLIMIT_FSIZE` does not bound aggregate output.
 
+The `native` profile can meet this without the installed service where the user manager delegates controllers. Measured on a systemd host (§14.4): inside a `Delegate=yes` user scope the supervisor created a child group, enabled the delegated controllers, set `pids.max` and `memory.max`, and started the workload directly in the group with `clone3(CLONE_INTO_CGROUP)`. The workload's first observed membership was the target group, the sixteenth task was refused, and freeze and kill were confirmed through `cgroup.events`. Two conditions belong in the contract. The supervisor must first obtain a scope of its own: the same steps from the caller's existing terminal scope failed with `EBUSY`, because other processes share that group, and no limit was applied. And the limits are a ceiling that the operator's own session could lift; they bound the workload, not the operator. Report which controllers were actually delegated. A missing controller makes the corresponding guarantee unavailable, never silently absent.
+
 The pids controller counts tasks/threads. Host kernel work, delayed filesystem I/O, shared-device contention, and backing-store capacity may not map cleanly into one cgroup; qualify actual accounting on the chosen backing filesystem/devices.
 
 Use a supervisor outside the workload's resource budget with reserved capacity for evidence and response. Resource exhaustion must not starve the very observer needed to report it. Keep cgroup management inaccessible to the workload except explicitly delegated nested limits within an immutable parent ceiling.
@@ -421,6 +436,8 @@ Use a supervisor outside the workload's resource budget with reserved capacity f
 `cgroup.freeze` is asynchronous; confirm its state. `cgroup.kill` handles the selected subtree, not all historically related tasks already outside it. Use stable handles for positively identified outside descendants, and verify completion. Uninterruptible kernel waits and a compromised kernel preclude a universal kill deadline. [L7]
 
 Background descendants belong to the command until closure. If the foreground command exits, close its registered delegated work and terminate remaining workload tasks according to policy; do not redefine them as unrelated because their PPID changed.
+
+Tie the workload's lifetime to the supervisor in the kernel. `PR_SET_PDEATHSIG`, which Playpen uses today [P1], is cleared by credential changes and follows the creating thread, not the process. `clone3` with `CLONE_PIDFD`, `CLONE_PIDFD_AUTOKILL`, `CLONE_NNP`, and `CLONE_AUTOREAP` kills the child when the pidfd is closed, including when the supervisor itself is killed; measured on Linux 7.2 (§14.4). The combination is strict: the kernel rejected it without `CLONE_AUTOREAP`, with a non-zero exit signal, and, unprivileged, without `CLONE_NNP`. Because the child is auto-reaped, `waitpid` returns `ECHILD`; take the exit status from `PIDFD_GET_INFO`. Only the directly created task is covered; descendants still need `cgroup.kill`. [L13] [L14]
 
 ### 7.6 Environment and terminal
 
@@ -434,7 +451,7 @@ Use private PTYs for interactive strong profiles. Preserve tested signal/job-con
 
 Inventory effects induced through kernel or service helpers rather than a normal workload child: key upcalls, crash handlers, configured binary-format interpreters, and filesystem daemons. Their ancestry may not carry the workload's origin. A host helper's existence is not necessarily an escape, but its permitted effects and attribution must be part of the contract.
 
-Do not rely on `RLIMIT_CORE=0` alone to suppress host crash processing: Linux ignores that limit for piped core dumps. Nor is setting non-dumpable once a general solution across exec. Qualify the exact host crash configuration, storage limits, secret handling, and causal records, or reject the affected strong native profile. Do not change global crash policy silently. [L8] [L10]
+Do not rely on `RLIMIT_CORE=0` to suppress host crash processing: Linux ignores that limit for piped core dumps, and on the measured host the root handler still ran and journaled the crash with the limit at zero (§14.4). Nor is setting non-dumpable once a general solution across exec. Use the kernel's own recursion guard instead: when `core_pattern` is a pipe, a core limit of exactly 1 aborts the dump before the helper is started, and the same limit is below the minimum size of a file-pattern core. The launcher sets the soft and hard `RLIMIT_CORE` to 1 before release; an unprivileged workload cannot raise a hard limit, and the measured handler did not run. Read `core_pattern` at admission and bind its mode into the profile. A coredump-socket pattern (`@...`) has no such opt-out in the inspected source and is skipped only for non-dumpable tasks, a state an ordinary exec resets; a strong native profile refuses that host unless the installed service provides a run-scoped receiver. Record that a crash occurred from the pidfd's coredump information, not from the host handler. Do not change global crash policy silently. [L8] [L10] [L13] [L15]
 
 Configured `binfmt_misc` interpreters can be pinned outside a changed filesystem view. Inventory and qualify relevant registrations and their resulting executable identity; merely hiding their path is insufficient. Disable unneeded helper triggers within the workload policy. The microVM configuration must account separately for guest helpers and host processing of a VMM crash. [L9]
 
@@ -456,11 +473,15 @@ Each term can be true, false, or unknown. Unknown attribution/outcome must not b
 
 Distinguish pathname permissions from object/content identity requirements. A hard link within a pathname-allowed live directory may be allowed by that weak policy while violating intended confidentiality. Prevent this ambiguity through private materialization or explicit object policy; do not invent a stronger policy after the event.
 
+A candidate simplification, unproven: when every writable location a run is given lives on a filesystem created for that run (the overlay or copy workspace, private `/tmp`, private HOME), "outside the writable domain" becomes a comparison of the written file's superblock against a small per-run set, evaluated in the kernel without reconstructing a path. The three overlay layers had distinct device IDs in §14.4, and that fixture's sensor already keyed its target by device and inode. This would take path reconstruction out of the write-side predicate and make hard-link and rename aliases irrelevant to it. It does not help reads or `live` grants; hooks on a stacked filesystem can fire for both the overlay and its backing file; and device numbers are reused across mounts. Treat it as an S07 experiment before relying on it.
+
 ### 8.2 Sticky origin, separate from current membership
 
 Attach origin before initial untrusted exec. Preserve it through fork/thread creation, exec, credential changes, reparenting, cgroup movement, and namespace changes. Current containment is event context, never the sole predicate for collecting an event.
 
 Durable identity includes host/observer boot identity, sensor epoch, task birth identity, host PID/TID, thread group, exec generation, relevant namespace identities/ownership, and cgroup object identity/lifetime. Origin comes from trusted enrollment, not an environment variable or process name.
+
+Bind these to identifiers the kernel already guarantees instead of constructing them: the pidfs inode number of a held pidfd (not reused within a boot on 64-bit kernels); the cgroup ID, credentials, exit status, and coredump status returned by `PIDFD_GET_INFO`; the cgroup's kernfs ID; and `NS_GET_ID` for namespaces, since nsfs inode numbers can be recycled. All are within the product's kernel floor, and the pidfd calls were exercised without privilege on Linux 7.2 (§14.4). PID, TID, and start time remain display context. [L13]
 
 Use explicit fork propagation in BPF task storage or an equivalent map. Do not assume automatic inheritance. Do not silently evict live origin records through an LRU map. Capacity exhaustion, insertion failure, impossible parent relations, and missing mandatory subjects create attribution gaps and trigger the required response.
 
@@ -489,7 +510,7 @@ Prefer stable documented interfaces where adequate. CO-RE/BTF adapts layouts; it
 
 For each supported backend/kernel maintain `coverage.json`:
 
-`requirement → operation paths → sensor/hook → semantic stage → identity method → privileges → loss accounting → qualification tests → exclusions`
+`requirement → operation paths → sensor/hook → semantic stage → inline refusal available → identity method → privileges → loss accounting → qualification tests → exclusions`
 
 A required row without an adequate implementation makes the profile unavailable. Narrow the permitted surface or choose another backend; do not label unobserved operations covered.
 
@@ -506,7 +527,7 @@ Record stage, source, epoch/sequence, actor, object, policy rule, result, and co
 
 Define completion per event family. A successful open acquires descriptor authority; a partial write reports its actual byte count; async submission is not completion; a successful send does not establish peer receipt. An external content comparison establishes the state it observed, not every intervening write. A generic `result >= 0` rule cannot supply all these meanings.
 
-Landlock audit/trace records, seccomp termination/logging, nft counters, and other LSM records complement successful-effect observation. Current Landlock documentation includes suppression, NOAUDIT, queue-loss, and version-specific behavior; qualify the exact source. [O3] [O4]
+Landlock audit/trace records, seccomp termination/logging, nft counters, and other LSM records complement successful-effect observation. Three properties limit Landlock as an evidence source and must be designed around. Reading audit records requires audit privilege in the initial user namespace, so a rootless supervisor cannot consume them at all. Denials after an `execve` are not logged unless the domain was created with `LANDLOCK_RESTRICT_SELF_LOG_NEW_EXEC_ON`, which the launcher must therefore set. And Landlock trace events first appear in the Linux 7.3 documentation, so they do not exist on 7.1 or 7.2. Current Landlock documentation also includes suppression, NOAUDIT, queue-loss, and version-specific behavior; qualify the exact source. [O3] [O4] [L11]
 
 Workload stderr is not authoritative kernel evidence. Neither `comm`, argv, JSON labels, nor a supplied run ID authenticates origin.
 
@@ -530,11 +551,33 @@ Unregistered service exposure creates an attribution limitation. Temporal proxim
 
 ### 8.7 Reuse sensors, own the evidence contract
 
-Qualify Tetragon, Falco, and/or Tracee as reference implementations before selecting reuse or a minimal custom sensor. Evaluate identity, semantic stage, losses, throttling, and host support; local command protection must not require Kubernetes.
+Build the minimal Playpen-owned sensor first and use Tetragon as the differential reference, not the other way round. The fixture in §14.4 needed four programs, about a hundred lines of BPF, libbpf, and no generated kernel headers to attribute a completed write across cgroup departure and reparenting. The contract in §8.2–§8.4 (sticky task-storage origin, explicit fork propagation, completion stage, non-evicting maps, loss counters outside the ring) is exactly where the general-purpose tools made other choices: as documented upstream on 2026-11-28, Tetragon keys process state by thread-group ID in a bounded hash map and records credentials at exec time for the main thread only, Falco is syscall-centric and detection-only, and Tracee's last release was in November 2025. Evaluate identity, semantic stage, losses, throttling, and host support against them; local command protection must not require Kubernetes.
 
 The likely endpoint is a small Playpen-owned origin/health/event contract with reviewed kernel objects and optional external-tool adapters. Consume every relevant loss stage, including context/cache/export failures. An external security product emitting an alert does not establish Playpen's assurance. [O1] [O5] [O5b] [O5c] [O5d] [O6]
 
 Provenance anomaly research offers possible later enrichment. [O12] Under this plan's evidence model, anomaly silence cannot establish clean containment, replace deterministic violations, or be required to recognize known unauthorized effects.
+
+### 8.8 The observer is also a second enforcement layer
+
+Detection that reports after the fact has a window: the data is read or the packet is sent before any response runs, and a kill signal does not undo an operation already in flight (§9.5; upstream sensor documentation states the same limit [O14]). Where the observer's hook runs before the operation and can return an error, use it: evaluate `P_authorized` for enrolled origins in the hook and refuse. The fixture in §14.4 did this from a BPF LSM `file_open` program keyed by the same task-storage origin that drives attribution.
+
+That gives three outcomes per operation instead of two, each a distinct report finding:
+
+| Outcome | Meaning | Finding |
+|---|---|---|
+| Primary boundary refuses | Normal prevention. | Blocked attempt. |
+| Primary boundary allows, observer refuses | The mount, Landlock, seccomp, or firewall layer diverged from `P_authorized`. No effect occurred. | **Enforcement divergence**: a defect in `P_compiled` or `B_installed`. It fails qualification exactly as an escape would. |
+| Both allow, completion observed outside policy | The effect happened. | Successful violation; respond per §9.5. |
+
+Keep the completion-stage probe even where an inline refusal exists: the refusal shows what was stopped, not that nothing else got through. The positive control of §16.1 then needs a fixture switch that disables only the observer's refusal, so that the detect-only path stays exercised.
+
+Constraints to design for from the start:
+
+- **Hook availability is a per-host fact.** A BPF LSM program can attach without error and never run when `bpf` is not in the active LSM list; check `/sys/kernel/security/lsm` at admission, not attachment success. It was active on the measured host. Distribution defaults differ, and at least one major distribution has shipped release kernels without it [O15].
+- **Hook order is a per-host fact.** LSM hooks run in list order and stop at the first refusal. Where `landlock` precedes `bpf`, an observer hook that fires for an out-of-policy object already implies Landlock allowed it; where `bpf` comes first it does not. Derive divergence from the completion probe, not from hook order.
+- **Some paths have no pre-operation hook.** By source reading of the 7.2-era kernels: stores through an existing shared mapping reach no security hook after `mmap`/`mprotect`; namespace joins and cgroup moves have no LSM hook; placement by `clone3(CLONE_INTO_CGROUP)` appears not to pass the cgroup-attach tracepoint and must be read at fork. These stay detect-only, or the primary boundary denies the operation. S06 and S07 confirm each one.
+- **The observer cannot protect itself from host root or a compromised kernel**, and published sensor threat models say so [O1]. That limit is why `hostile` exists; it is not a reason to blur `observed-native`'s stated scope.
+- **Loading needs `CAP_BPF` and `CAP_PERFMON` in the initial user namespace.** Keep that authority in the small loader of §5.2. [O7]
 
 ## 9. Observation health, durable evidence, and response
 
@@ -643,6 +686,8 @@ Every response assertion names its scope. Closing the configured run gateway doe
 
 Measure effect-to-detection, detection-to-egress-cut, request-to-freeze-confirmation, and kill-to-confirmed-exit separately. Data already read/transmitted cannot be recalled.
 
+Response latency is bounded below by a userspace round trip. For effect classes with an inline observer refusal (§8.8) the window is closed in the kernel; for the rest, publish the measured window as part of the profile's claim.
+
 ### 9.6 Recovery and reuse
 
 On service restart, reconcile unfinished runs and resources. Preserve unknown intervals. UID, cgroup, namespace, workspace, socket, and VM reuse must wait for revocation and cleanup; stale identifiers must not acquire authority over a new run. A reboot creates a new boot identity. A previous run lacking the durable closure evidence required by its profile remains incomplete; reboot does not invent an ending for it. Locally durable closure remains sufficient for profiles that did not require an external witness.
@@ -713,6 +758,12 @@ Stdio is also delegation. A pipe into a host shell/parser can cause host effects
 
 Qualify one pinned VMM/guest combination first. Firecracker suits a small headless device surface, a jailed unprivileged VMM, and an independent guest kernel. Host configuration and host-side destination filtering remain necessary. [B5] [B6] [B7] [B8]
 
+Build this slice early, and build it rootless first. Measured without host privilege (§14.4): Firecracker 1.18.0 started with an empty capability set inside the kind of user and network namespace Playpen's supervisor already creates; the TAP device and an nftables forward chain with a drop policy sat outside the guest and outside the VMM's authority; an approved destination was reached and independently confirmed; unapproved TCP and UDP were dropped and counted; and the guest reached its init process about 0.6 to 0.7 seconds after launch. The existing firewall, pass, and report machinery can therefore serve as the hostile backend's network gate, with forwarding rules added, and no second network subsystem is needed.
+
+What that measurement does not cover, the slice must. The upstream jailer runs as root (it creates device nodes and host cgroups), so a rootless launcher supplies its own confinement for the VMM process: private mount view, PID namespace, delegated cgroup, Landlock, and the VMM's built-in seccomp filters. `/dev/kvm` is group-restricted on some distributions. Firecracker offers TAP networking only and no shared filesystem, so toolchains enter as read-only block images. Upstream validates host kernels 5.10, 6.1, and 6.18 only, which excludes every kernel at Playpen's floor (§21); record that as an accepted, tested deviation or change the floor for this backend. Run the VMM under a subordinate-ID identity (§7.2): it needs none of the operator's files. [B6] [B11]
+
+Keep the VMM replaceable. Define the backend as a kernel and read-only block images in, a vsock control channel, a TAP device in a supervisor-owned network namespace, and nothing else shared. Cloud Hypervisor and libkrun fit that shape; qualify a second VMM only if S16 shows that Firecracker's limits bind. [C10] [B12]
+
 ```mermaid
 flowchart TB
   A["Protected admission and supervisor"] --> V["Jailed unprivileged VMM"]
@@ -730,7 +781,7 @@ Initial hostile configuration:
 - Verified read-only kernel/base image; disposable per-run writable disk/memory.
 - Private input materialization; no shared writable host directory or general virtio-fs bridge.
 - Minimal devices; no GPU/passthrough/nested virtualization/hotplug by default.
-- Dedicated VMM identity, jail, cgroup, seccomp, restricted mounts/FDs, protected API socket.
+- Dedicated VMM identity (subordinate-ID when rootless), a jail the launcher builds itself where the upstream jailer's root requirement cannot be met, cgroup, seccomp, restricted mounts/FDs, protected API socket.
 - Host-filtered TAP, including inbound, metadata/management networks, time and volume limits.
 - Dedicated bounded control/stdio/artifact broker. VSOCK is an explicit non-IP channel.
 - Bounded hostile serial/log streams and separate guest/host evidence trust states.
@@ -891,12 +942,42 @@ Run from the unpacked spike directory after reading its README. Exit 77 is an un
 
 - The hard-link result strengthens the case for private inode domains and explicit output promotion.
 - The replay result supplies concrete counterexamples to current-membership filtering and PID-only identity.
-- Environmental failures require a dedicated real-Linux qualification fleet. They do not justify weakening the design until it happens to pass inside another sandbox.
+- The first environment's failures were its own: the same bundle completes on an ordinary current kernel (§14.4). A real-Linux qualification fleet is needed for breadth across hosts and kernels, not to learn whether the primitives work. Neither result justifies weakening the design until it happens to pass inside another sandbox.
 - Native proof must be attached to exact artifacts/configuration. Successful compilation, a simulated trace, and an actual kernel effect are different evidence classes.
+
+### 14.4 Second run on a current kernel
+
+The bundle above and twelve further probes were run on 2026-11-28 on an ordinary developer workstation: Arch Linux, kernel `7.2.8-arch1-2`, x86_64, UID 1000 with no effective capabilities, active LSMs `capability,landlock,lockdown,yama,bpf`, world-accessible `/dev/kvm` and `/dev/net/tun`, `systemd-coredump` as the piped core handler, a 65,536-ID subordinate UID range, and user-delegated `cpuset cpu io memory pids` controllers. Root was used only inside disposable KVM guests that had no network device and no host filesystem share; one of them booted the distribution's 7.3.5 kernel. Sources, exact commands, and captured output are in the companion **`sandbox-plan.review.1.spikes.zip`**. Every row is one host, one kernel, and a cooperative fixture: a measurement of a primitive, not the qualification of a profile.
+
+| Probe | Observed result | Consequence |
+|---|---|---|
+| Original bundle | Exit 0; four measured, one simulation. Landlock ABI 10. A new open outside the domain failed with `EACCES`; an inherited FD, a pre-existing shared mapping, and an FD received over `SCM_RIGHTS` all kept working; `chmod` outside succeeded because no Landlock right covers it; the hard-link alias still opened outside content. | Confirms §7.1's descriptor, mapping, and alias concerns on a real kernel. The `ENOSYS` row in §14.2 described the first environment, not Landlock. |
+| Landlock thread synchronization | Without `LANDLOCK_RESTRICT_SELF_TSYNC`, a thread created before the restriction still opened a denied file. With the flag it received `EACCES` and had `no_new_privs` set. | §7.3 and S12 have a kernel mechanism. |
+| Workload identity | Caller-mapped namespace root (today's arrangement) read an operator-only `0600` file, appended to it through a hard-link alias, and signalled the supervisor. The same probe mapped onto the subordinate UID range was refused all three; the operator's socket saw a different peer UID. | Identity separation does not require the installed service (§7.2). |
+| Identity with workspace | Under a subordinate ID on 7.2, an overlay of the operator's tree was readable only through "other" permission bits and not writable, and the kernel refused to ID-map the overlay. On 7.3.5, in a guest, the ID-mapped overlay was accepted: the workload read, modified, created, and deleted through it, including `0600` files and `0700` directories; the changes landed in the upper layer owned by the operator; the operator's other files and processes stayed out of reach; the tree itself was unchanged. A private copy handed to the workload's ID worked on 7.2. `rename(2)` of a lower-layer directory failed with `EXDEV`. | A separate identity with a live workspace is rootless from Linux 7.3 (§7.1). |
+| Delegated cgroup | In a `Delegate=yes` user scope: the `clone3(CLONE_INTO_CGROUP)` child was first observed in the target group; `pids.max=16` refused the sixteenth task with `EAGAIN`; freeze and `cgroup.kill` were confirmed through `cgroup.events` in under a millisecond on an idle group. From the caller's shared terminal scope the same steps failed with `EBUSY` and applied no limit. | Rootless resource limits and atomic placement are available to `native`, given a scope of its own (§7.5). |
+| Supervisor death | `clone3` with `CLONE_PIDFD`, `CLONE_PIDFD_AUTOKILL`, `CLONE_NNP`, `CLONE_AUTOREAP` and `exit_signal=0`: the child was gone after the supervisor was killed with `SIGKILL`, and its exit status was readable through the pidfd. Every other combination tried returned `EINVAL` or `EPERM`. | A kernel-enforced kill-on-supervisor-death exists (§7.5). |
+| Host crash handler | Under today's `playpen run`, a crashing workload caused the host's root core handler to store its memory image, attributed to the caller's terminal session. `RLIMIT_CORE=0` did not stop the handler from running. A hard limit of exactly 1 did, and the workload could not raise it. | §7.7 has a launcher control instead of "qualify or reject". |
+| Overlay workspace | An unprivileged overlay over a live 3.1 GB, 20,214-file tree mounted in 2 ms. Modify, create, delete, rename, and write-through-hard-link all landed only in the private upper layer; the host tree was unchanged; the three layers had distinct device IDs. | A fourth workspace mode (§7.1). |
+| Rootless microVM | Firecracker 1.18.0 with an empty capability set inside a user and network namespace: the guest reached init about 0.6 to 0.7 s after launch; an approved TCP destination was reached and independently confirmed; unapproved TCP and UDP were dropped and counted outside the guest; the VMM could neither delete the TAP device nor change the filter. | The hostile backend's network gate composes with the existing firewall without an installed service (§11.1). |
+| Observer positive control | In a KVM guest booted from the host's kernel image: an enrolled task's descendant left its cgroup, was reparented, completed a write to an out-of-policy file, and returned. The observer attributed the completed write to the run, with the writer's cgroup at the time of the effect; an unenrolled writer was not attributed; loss counters stayed zero. With the same policy enforced from a BPF LSM hook, the open was refused inline. | S05's central question has a first positive answer for one write path. Mapped writes, io_uring, splice, loss injection, and tamper resistance remain untested. |
+| Launch baseline | `playpen run --no-network -- /usr/bin/true`: median 23.7 ms, p95 28.4 ms over 30 runs, against 0.3 ms bare. | §19.3 has a baseline. |
+| Source register | 79 of 79 third-party URLs in Appendix A returned HTTP 200. All 33 cited Ward paths exist at the pinned revision, which equals the local tree's head. | S01's revision comparison is done for Ward; the call-site manifest is not. |
 
 ## 15. Required on-machine research before committing the architecture
 
-These are implementation prerequisites, not optional follow-up suggestions. Run native/privileged/adversarial work on disposable machines controlled by the project, with synthetic data, private test destinations, and an external driver. Resource-exhaustion and historical-exploit regressions belong on disposable dedicated workers. Do not qualify a host by risking a developer's ordinary credentials or filesystem.
+The spikes fall into three groups, and only the first gates the architecture. **Deciding spikes** answer whether the design is possible and at what privilege: S02, S03, S05–S09, and the reduced S16. Run them before the contract is frozen, because their results change it. **Conformance spikes** can only run against something that exists: S10, S14, S19, S21, and S22 are the acceptance tests of WP6, WP7, WP9, and WP10 and are scheduled with those packages. The rest (S01, S04, S11–S13, S15, S17, S18, S20) are bounded investigations that proceed in parallel.
+
+Run privileged and adversarial work where a mistake costs nothing. The project already qualifies inside a disposable QEMU guest with no network device and no host share [P10]; the same vehicle, booted from the host's own kernel image, supplied root for a BPF observer fixture without any host privilege (§14.4). Make it the default for S05–S09. Reserve dedicated machines for what a guest cannot represent: resource exhaustion that must not disturb the driver, hardware-specific behavior, and historical-exploit regressions. Use synthetic data, private test destinations, and an external driver throughout. Do not qualify a host by risking a developer's ordinary credentials or filesystem.
+
+Each deciding spike states in advance the result that would change the plan:
+
+| If | Then |
+|---|---|
+| S05/S07 cannot establish completion-stage evidence for an effect family | Remove that family from `observed-native` claims or deny the operation in the primary boundary. Do not ship the row as covered. |
+| S06 shows false attribution that kernel-provided identities (§8.2) cannot remove | Stop `observed-native`; ship `native` and `hostile` only. |
+| S09 shows a workload can alter or silence the observer from inside its own identity | That threat requires the hostile backend; narrow the `observed-native` claim accordingly. |
+| Reduced S16 cannot keep a guest useful without host-shared writable storage | Re-evaluate the VMM choice before investing in images and brokers. |
 
 Every spike delivers source revision, exact commands, binary/config/kernel identities, prerequisites, expected semantics, independent ground truth, raw evidence, classification (`measured`, `simulation`, `unavailable`, `inconclusive`), cleanup result, and an explicit design decision. Missing prerequisites fail required gates. The driver must remain outside the tested boundary and reserve capacity to record failure.
 
@@ -912,7 +993,9 @@ Record revisions, dirty state, repository instructions, build configuration, `ca
 
 **Question:** Which concrete hosts can implement each required profile?
 
-Probe user/PID/mount/network/IPC namespaces, seccomp and synchronization, Landlock rights/scopes, `openat2`, pidfds, atomic cgroup placement, cgroup controllers, BPF attachments/helpers/BTF, LSM stacking, lockdown policy, KVM, network configuration, and supported filesystem semantics. Include x86_64 and aarch64, two distribution families, enabled/disabled user namespaces, and rootless delegated versus installed-service cases.
+Probe user/PID/mount/network/IPC namespaces, seccomp and synchronization, Landlock rights/scopes, `openat2`, pidfds, atomic cgroup placement, cgroup controllers, BPF attachments/helpers/BTF, LSM stacking, lockdown policy, KVM, network configuration, and supported filesystem semantics. Fix the kernel floor in §21 first; it decides which hosts are worth probing. Then include x86_64 and aarch64, two distribution families whose shipped kernels meet the floor, enabled/disabled user namespaces (including distributions that restrict unprivileged user namespaces through AppArmor), and rootless delegated versus installed-service cases.
+
+The floor is not a free choice. Playpen's default mode already requires Landlock ABI 9, first shipped in Linux 7.1, and VSOCK `local` mode requires 7.0 [P7]. On 2026-11-28 the newest longterm kernel was 6.18, 7.2 was end-of-life upstream, and 7.3 was the only maintained release at or above 7.1. The product therefore already runs only on distributions that track current stable kernels, and those are on 7.3. Set the floor there and use what it provides: all-thread Landlock enforcement, pidfd identity and exit information, namespace IDs, per-task io_uring restrictions, kill-on-supervisor-death clone flags, Landlock UDP rights and trace events, and ID-mapped overlay mounts, which are what let a separate workload identity use a live workspace without privilege (§7.1). The alternative is a lower floor for named profiles, with the fallbacks carried as separately qualified code. Do not leave it implicit: the two choices lead to different launchers. [L11] [L14] [L17]
 
 **Exit:** machine-readable feature requirements and qualification IDs per profile. A kernel version or successful syscall probe is insufficient; run behavior tests. Reject unsupported combinations with a concrete explanation.
 
@@ -992,9 +1075,9 @@ Retain Playpen's IPv4/IPv6 TCP/UDP corpus. Add UDP without connect, preconnected
 
 **Question:** Can Ward's post-start deny-exec behavior survive extraction correctly?
 
-Inspect the actual legacy `seccompiler::apply_filter` call and any newer strict bootstraps separately. Create threads before transition; test exec from each, fork/clone after transition, synchronization failure, late threads, and inherited filters. The existing one-path `/bin/true` refusal is insufficient to prove all-thread restriction.
+Inspect the actual legacy `seccompiler::apply_filter` call and any newer strict bootstraps separately: at the pinned revision the legacy helper installs its filter on the calling thread only, while the strict bootstrap already requests thread synchronization. Create threads before transition; test exec from each, fork/clone after transition, synchronization failure, late threads, and inherited filters. The existing one-path `/bin/true` refusal is insufficient to prove all-thread restriction.
 
-**Exit:** a generic staged authority transition with externally verifiable semantics and fail-closed synchronization. If a process cannot support it, use a different process topology or mark the Ward path unsupported. Do not preserve an accidentally weaker behavior under a reassuring API name. [W10]
+**Exit:** a generic staged authority transition with externally verifiable semantics and fail-closed synchronization, built on the kernel's thread-synchronizing flags (§7.3) and not on a cooperative hook. If a process cannot support it, use a different process topology or mark the Ward path unsupported. Do not preserve an accidentally weaker behavior under a reassuring API name. [W10]
 
 ### S13 — Crash helpers, interpreters, and host-service side effects
 
@@ -1002,7 +1085,7 @@ Inspect the actual legacy `seccompiler::apply_filter` call and any newer strict 
 
 On a disposable host, inventory piped crash handlers, binfmt registrations, key upcalls, and any allowed filesystem/service helpers. Use small cooperative crashing/interpreter fixtures and an external host log; do not modify a production machine's global policies. Test origin propagation or explicit broker/helper association, storage limits, and secret exposure.
 
-**Exit:** forbidden helper paths are prevented; authorized helper effects are bounded and identifiable; unsupported native configurations refuse the relevant profile. Include the fact that a zero core-size rlimit alone does not suppress a piped handler. [L8] [L9] [L10]
+**Exit:** forbidden helper paths are prevented; authorized helper effects are bounded and identifiable; unsupported native configurations refuse the relevant profile. Cover the three `core_pattern` modes (file, pipe, socket); the measured facts that a zero core-size limit does not stop a piped handler and a hard limit of 1 does; and a test that the workload cannot undo the control across exec, credential changes, and new threads. [L8] [L9] [L10]
 
 ### S14 — Artifact staging and promotion
 
@@ -1024,7 +1107,9 @@ Test foreground exit with descendants, stopped tasks, orphaning, slow/OOM worklo
 
 **Question:** Can the stronger boundary remain useful without broad host sharing?
 
-Pin Firecracker, jailer, kernel, base image, and host config. Run ordinary Rust/Python/Node/shell workloads with private inputs, TAP filtering, bounded stdio/control/export, and no host-shared writable mount. Exercise guest-root behavior, malicious guest-controlled messages/images, VMM/broker crashes, output flood, identity reuse, revocation, and full cleanup. Use harmless fixture faults to validate host-visible successful-effect detection.
+Pin Firecracker, kernel, base image, and host config; decide between the jailer and launcher-built confinement, starting from the rootless arrangement in §11.1. Run ordinary Rust/Python/Node/shell workloads with private inputs, TAP filtering, bounded stdio/control/export, and no host-shared writable mount. Exercise guest-root behavior, malicious guest-controlled messages/images, VMM/broker crashes, output flood, identity reuse, revocation, and full cleanup. Use harmless fixture faults to validate host-visible successful-effect detection.
+
+**Reduced S16 (deciding).** Boot; run one real toolchain command from a read-only image; enforce and count one approved and one refused destination outside the guest; export one artifact over the control channel; tear down with verified cleanup. Do it under a subordinate-ID VMM identity, on one host where `/dev/kvm` is group-restricted and one where it is not. Record cold start and workload readiness separately.
 
 **Exit:** guest/host trust states remain separate, no host-kernel mount of hostile output, qualified boundary controls and evidence, measured startup/I/O costs. A guest-root test is not proof against VMM or KVM exploitation.
 
@@ -1298,14 +1383,14 @@ Classify every migrated test by what it measures. Ward's `anomaly_evasion` uses 
 | Package | Deliverable | Depends on | Gate |
 |---|---|---|---|
 | WP0 — Baseline | Current source/call-site/requirement inventory | None | S01; every execution path classified. |
-| WP1 — Contract | Normative semantics, profiles, report v2, trust/coverage model, reference interpreter | WP0 | Small model and adversarial schema/policy fixtures. |
-| WP2 — Feasibility | Real-machine primitive, sensor, privilege, and effect prototypes | WP1 | S02–S10 resolve the core native claims. |
+| WP1 — Contract | Normative semantics, profiles, report v2, trust/coverage model, reference interpreter | WP0; frozen only after WP2's deciding spikes | Small model and adversarial schema/policy fixtures. |
+| WP2 — Feasibility | Real-machine primitive, sensor, privilege, and effect prototypes, including a reduced microVM slice | WP0 | Deciding spikes S02, S03, S05–S09, and reduced S16 each have a recorded outcome and design decision. |
 | WP3 — Native boundary | Preserved network plus files/processes/devices/env/syscalls/resources, atomic launch | WP1, WP2 | Required prevention/launch/lifecycle corpus passes. |
 | WP4 — Protected service | Identity-separated admission/loader/observer/response, bounded protocol | WP1, WP2 | Same-UID/IPC/tamper and loss tests pass. |
 | WP5 — Evidence | Authoritative journal, independent evaluation, health/coverage, verified closure | WP3, WP4 | Actual injected violations detected; missing evidence never clean. |
 | WP6 — Capabilities | Credential/service brokers and staged artifact promotion | WP3–WP5 | Transaction, revocation, promotion, delayed-work tests pass. |
 | WP7 — Ward migration | Thin client, workload/evidence integration, enforcement deletion | WP3–WP6 | M0–M6; all production consumers qualified. |
-| WP8 — Hostile backend | Pinned microVM vertical slice and host observation | WP1, WP4–WP6 | S16, VM/outer-boundary corpus; threat-specific claims. |
+| WP8 — Hostile backend | Pinned microVM vertical slice; host observation where the service is installed | WP1, WP2 (reduced S16), WP3's launcher and network gate. WP4–WP6 only for protected observation and brokers | S16, VM/outer-boundary corpus; threat-specific claims. |
 | WP9 — Witness | Independent checkpoints/gateway and trust-recovery behavior | WP5, WP8 for hostile bundle | S21; partition/replay/source-compromise semantics. |
 | WP10 — Linux release | Packaging, diagnostics, compatibility corpus, update/requalification pipeline | Required preceding packages for shipped profiles | Published support/coverage matrix and independent review. |
 | WP11 — Sessions | Capability groups, persistent services, multi-tool accounting | Qualified command product | Full-session coverage and authority attenuation. |
@@ -1313,7 +1398,15 @@ Classify every migrated test by what it measures. Ward's `anomaly_evasion` uses 
 
 WP3 and WP4 can progress in parallel after feasibility; the observer must not be postponed until the launcher is considered finished. WP8 can be developed behind an experimental gate while native Linux is hardened. That does not authorize an unqualified hostile profile. WP7 can migrate individually eligible Ward workflows while stricter workflows remain blocked on their needed profile.
 
-The critical early decision is **whether the proposed native effect coverage is feasible under an acceptable privilege and overhead budget**. Resolve S05–S09 before investing heavily in cross-platform abstractions, UI, or broad compatibility adapters.
+**First shippable slice.** The table is a dependency order, not a release plan, and nothing in it is usable before WP5. Define the first releases as the smallest profiles whose claims can be fully qualified:
+
+1. Rootless `native`: private mount view, a subordinate-ID workload identity, Landlock file rights at the floor ABI, a seccomp baseline, delegated cgroup limits, kill-on-supervisor-death, crash-handler control, `overlay` and `copy` workspaces, and the existing network gate. No installed service, no observer, and no broker beyond the existing pass broker. Its report says `observation: self diagnostics` and claims prevention only.
+2. Rootless `hostile` preview: the reduced S16 slice of §11.1, labelled experimental, with outer-boundary network evidence only.
+3. `observed-native`: the installed loader and the minimal sensor of §8.7–§8.8, admitted effect class by effect class as `coverage.json` rows pass their positive controls.
+
+Everything else follows a slice that someone can run: credential and service brokers, artifact-promotion transactions, the witness, sessions, other platforms, and formal modelling beyond the launch and closure state machines. Scale is the reason. The two Ward crates the plan draws from are about 57,000 lines, 47,500 of them Rust outside the test directory, against about 25,500 lines of Rust in Playpen today, and the plan adds a privileged service, a kernel sensor, a journal, brokers, and a VMM integration on top. Sequence the work so that each addition lands on a released, qualified base.
+
+The critical early decision is **whether the proposed native effect coverage is feasible under an acceptable privilege and overhead budget**. Resolve S05–S09 before investing heavily in cross-platform abstractions, UI, or broad compatibility adapters. A first positive result exists for one write path (§14.4); what remains open is breadth (mapped writes, asynchronous I/O, namespace and cgroup transitions) and behavior under loss and load.
 
 ### 19.2 Linux release gates
 
@@ -1335,10 +1428,10 @@ These are starting targets for S20, **not measurements or security guarantees**.
 
 | Metric | Initial target / reporting rule |
 |---|---|
-| Warm native control-path launch overhead | Investigate a p95 budget of 100 ms, excluding explicitly reported input materialization and command runtime. |
+| Warm native control-path launch overhead | Baseline: today's network-only launch of a trivial command measures median 24 ms, p95 28 ms on the reference host (§14.4). Budget the added confinement against that baseline, with a p95 ceiling of 100 ms, excluding explicitly reported input materialization and command runtime. |
 | Ordinary CPU-heavy build/test runtime | Investigate median overhead below 5%; report p95 and workload distribution. |
 | Syscall/metadata-heavy workload | Publish measured overhead separately; investigate sustained regressions above 20%. |
-| MicroVM readiness | Measure cold image preparation, boot, warm pool/reset, and workload readiness independently. No assumed millisecond guarantee. |
+| MicroVM readiness | Baseline: about 0.6 to 0.7 s from launch to guest init for a minimal rootless Firecracker guest on the reference host (§14.4), before any image or toolchain work. Measure cold image preparation, boot, warm pool/reset, and workload readiness independently. No assumed millisecond guarantee. |
 | Event-to-alert and alert-to-egress-cut | Measure p50/p95/p99 and maximum observed under defined load; report all timeouts/losses. |
 | Journal and graph volume | Publish bytes/events per workload and supported retention/concurrency; bounded memory is mandatory. |
 | Cleanup | Report time to known-task termination and verified closure separately; unresolved closure remains non-success. |
@@ -1386,13 +1479,13 @@ Do not commit now to emulating Linux semantics inaccurately. Reuse authority/evi
 | Decision | Provisional position | Evidence that settles it |
 |---|---|---|
 | Native constructor | Generalize Ward's strict launch primitives while comparing mature adapters. | S03/S04, build/maintenance review. |
-| Host sensor implementation | Minimal Playpen contract; qualify existing Tetragon/Falco/Tracee components before reuse/custom choice. | S05–S09; coverage, identity, overhead, loss, privilege. |
-| Supported Linux floor | Feature-based requirements plus a small qualified host list. | S02; actual required rights/hook behavior, not version marketing. |
-| Filesystem default | Private copy; immutable snapshot for hostile/reproducible work; explicit live mode. | S04/S14/S20 and developer workflow costs. |
-| Privileged service | Optional installation; mandatory for profiles needing its protected observation/identity. | S09/S10; no claim that rootless is equally observable. |
+| Host sensor implementation | Minimal Playpen-owned sensor with inline refusal where hooks allow; Tetragon as the differential reference. | S05–S09; coverage, identity, overhead, loss, privilege; BPF LSM availability on each supported distribution. |
+| Supported Linux floor | Linux 7.3 for the new profiles: it is the only maintained kernel that meets the 7.1 requirement the shipped firewall already has, and the first on which the rootless design is complete (§7.1). Feature probes decide admission; the version is the documented expectation. A lower floor is a separate, explicit compatibility decision with its own qualified fallbacks. | S02 on the floor kernel and on the newest stable kernel; the list of distributions that currently meet it; the hostile backend's validated host kernels (§11.1). |
+| Filesystem default | Overlay under a subordinate-ID workload identity on Linux 7.3 or later; private copy where the tree cannot be kept quiescent or the kernel is older; immutable snapshot for hostile/reproducible work; explicit live mode. | S04/S14/S20, lower-tree mutation behavior, the ID-mapped overlay on a host and not only in a guest, and developer workflow costs. |
+| Privileged service | Optional installation; mandatory only for host observation, a protected observer identity, and hosts without subordinate IDs or cgroup delegation. Workload identity separation and resource limits do not wait for it. | S09/S10; no claim that rootless is equally observable. |
 | Required LSM integration | Separate identity plus qualified host protection; exact SELinux/AppArmor/domain arrangement undecided. | Target distributions and S02/S09. |
 | gVisor | Time-bounded evaluation, no automatic third production backend. | S17. |
-| Hostile backend | Minimal Firecracker candidate; isolated worker for the strongest threat. | S16 and operational/compatibility evidence. |
+| Hostile backend | Minimal Firecracker candidate behind a VMM-neutral backend interface, rootless first; isolated worker for the strongest threat. | Reduced S16 early and full S16 later; the host-kernel validation gap; operational/compatibility evidence. |
 | Event retention and witness | Local protected journal required for observed runs; independent witness required only by its named profile. | S08/S21, privacy and deployment requirements. |
 | Default CLI behavior | Preserve explicit network-only compatibility during rollout; deliberate stronger-default transition later. | Compatibility corpus and versioned release decision. |
 | GPU, desktop, shared FS, checkpointing | Outside initial strong profiles. | Separate capability-specific threat model and qualification. |
@@ -1411,7 +1504,7 @@ The strongest claim is specific and testable: **under these stated trust assumpt
 
 Research and source inspection were performed on **2026-11-28**. The six project revisions in §3 are immutable baselines. Other documentation URLs may track current upstream content; pin their revisions/releases when implementing. Reopen sources if behavior has changed. Source inspection establishes what the examined code says, not that it was executed or qualified here.
 
-References support the adjacent factual statements; proposed architecture, policies, tests, and prioritization are the synthesis in this document. Research papers support scoped principles, not a proof of Playpen. The companion spike evidence is the only new measured behavior reported in this work. Additional primary sources are retained below for implementation research.
+References support the adjacent factual statements; proposed architecture, policies, tests, and prioritization are the synthesis in this document. Research papers support scoped principles, not a proof of Playpen. The two companion spike bundles (§14.2 and §14.4) are the only new measured behavior reported in this work. Additional primary sources are retained below for implementation research.
 
 ### Foundations
 
@@ -1446,6 +1539,7 @@ References support the adjacent factual statements; proposed architecture, polic
 | P7 | [Playpen design document](https://github.com/bobisme/playpen/blob/4ab7426f57b2cbc0896d548d05640e06db90a3cd/docs/DESIGN.md) | Pinned commit in §3 |
 | P8 | [Playpen protected report file](https://github.com/bobisme/playpen/blob/4ab7426f57b2cbc0896d548d05640e06db90a3cd/src/report_file.rs) | Pinned commit in §3 |
 | P9 | [Playpen active doctor checks and vsock side effect](https://github.com/bobisme/playpen/blob/4ab7426f57b2cbc0896d548d05640e06db90a3cd/src/doctor.rs) | Pinned commit in §3 |
+| P10 | [Playpen second-Linux qualification in a disposable guest](https://github.com/bobisme/playpen/blob/4ab7426f57b2cbc0896d548d05640e06db90a3cd/docs/qualification-second-linux.md) | Pinned commit in §3 |
 
 ### Ward source and migration
 
@@ -1500,6 +1594,13 @@ References support the adjacent factual statements; proposed architecture, polic
 | L8 | [core(5)](https://man7.org/linux/man-pages/man5/core.5.html) | Upstream; retrieved 2026-11-28 |
 | L9 | [Linux binfmt_misc](https://www.kernel.org/doc/html/latest/admin-guide/binfmt-misc.html) | Upstream; retrieved 2026-11-28 |
 | L10 | [execve(2)](https://www.man7.org/linux/man-pages/man2/execve.2.html) | Upstream; retrieved 2026-11-28 |
+| L11 | [Linux Landlock userspace API, 7.2 documentation](https://www.kernel.org/doc/html/v7.2/userspace-api/landlock.html) | Linux 7.2; retrieved 2026-11-28 |
+| L12 | [seccomp(2)](https://man7.org/linux/man-pages/man2/seccomp.2.html) | Upstream; retrieved 2026-11-28 |
+| L13 | [Linux pidfd UAPI: PIDFD_GET_INFO, exit and coredump information](https://github.com/torvalds/linux/blob/v7.2/include/uapi/linux/pidfd.h) | Linux 7.2; retrieved 2026-11-28 |
+| L14 | [Linux clone3 UAPI flags](https://github.com/torvalds/linux/blob/v7.2/include/uapi/linux/sched.h) | Linux 7.2; retrieved 2026-11-28 |
+| L15 | [Linux coredump implementation: pipe and socket modes](https://github.com/torvalds/linux/blob/v7.2/fs/coredump.c) | Linux 7.2; retrieved 2026-11-28 |
+| L16 | [Linux io_uring BPF filter UAPI](https://github.com/torvalds/linux/blob/v7.2/include/uapi/linux/io_uring/bpf_filter.h) | Linux 7.2; retrieved 2026-11-28 |
+| L17 | [Linux overlayfs documentation, 7.3: lower-layer changes, directory rename, ID-mapped mounts](https://www.kernel.org/doc/html/v7.3/filesystems/overlayfs.html) | Linux 7.3; retrieved 2026-11-28 |
 
 ### Observation, provenance, and evidence
 
@@ -1508,7 +1609,7 @@ References support the adjacent factual statements; proposed architecture, polic
 | O1 | [Tetragon threat model](https://tetragon.io/docs/threat-model/) | Upstream; retrieved 2026-11-28 |
 | O2 | [Linux BPF LSM programs](https://docs.kernel.org/bpf/prog_lsm.html) | Upstream; retrieved 2026-11-28 |
 | O3 | [Linux administrator guide: Landlock](https://www.kernel.org/doc/html/latest/admin-guide/LSM/landlock.html) | Upstream; retrieved 2026-11-28 |
-| O4 | [Linux Landlock trace events](https://www.kernel.org/doc/html/latest/trace/events-landlock.html) | Upstream; retrieved 2026-11-28 |
+| O4 | [Linux Landlock trace events](https://www.kernel.org/doc/html/v7.3/trace/events-landlock.html) | Linux 7.3; the page does not exist in the 7.2 documentation. Retrieved 2026-11-28 |
 | O5 | [Tetragon metrics reference](https://tetragon.io/docs/reference/metrics/) | Upstream; retrieved 2026-11-28 |
 | O5a | [Tetragon metrics reference (explicit split label)](https://tetragon.io/docs/reference/metrics/) | Upstream; retrieved 2026-11-28 |
 | O5b | [Tetragon per-cgroup event rate limiting](https://tetragon.io/docs/concepts/cgroup-rate/) | Upstream; retrieved 2026-11-28 |
@@ -1522,6 +1623,8 @@ References support the adjacent factual statements; proposed architecture, polic
 | O11 | [Keylime security design](https://keylime-docs.readthedocs.io/en/latest/design/security.html) | Upstream; retrieved 2026-11-28 |
 | O12 | [UNICORN: Runtime Provenance-Based Detector for Advanced Persistent Threats](https://www.ndss-symposium.org/ndss-paper/unicorn-runtime-provenance-based-detector-for-advanced-persistent-threats/) | Published research |
 | O13 | [Linux BPF ring buffer design](https://docs.kernel.org/bpf/ringbuf.html) | Upstream; retrieved 2026-11-28 |
+| O14 | [Tetragon enforcement: override, signal, and their limits](https://tetragon.io/docs/concepts/enforcement/) | Upstream; retrieved 2026-11-28 |
+| O15 | [Ubuntu kernel bug 2054810: adding bpf to CONFIG_LSM](https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2054810) | Upstream; retrieved 2026-11-28 |
 
 ### Execution backends
 
@@ -1537,6 +1640,8 @@ References support the adjacent factual statements; proposed architecture, polic
 | B8 | [Firecracker virtio-vsock](https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md) | Upstream; retrieved 2026-11-28 |
 | B9 | [gVisor GPU support](https://gvisor.dev/docs/user_guide/gpu/) | Upstream; retrieved 2026-11-28 |
 | B10 | [AMD SEV and SEV-SNP confidentiality, integrity, and attestation](https://www.amd.com/en/developer/sev.html) | Upstream; retrieved 2026-11-28 |
+| B11 | [Firecracker kernel support policy](https://github.com/firecracker-microvm/firecracker/blob/main/docs/kernel-policy.md) | Upstream; retrieved 2026-11-28 |
+| B12 | [libkrun](https://github.com/containers/libkrun) | Upstream; retrieved 2026-11-28 |
 
 ### Historical runtime regression families
 
@@ -1636,7 +1741,7 @@ References support the adjacent factual statements; proposed architecture, polic
 [O1]: https://tetragon.io/docs/threat-model/
 [O2]: https://docs.kernel.org/bpf/prog_lsm.html
 [O3]: https://www.kernel.org/doc/html/latest/admin-guide/LSM/landlock.html
-[O4]: https://www.kernel.org/doc/html/latest/trace/events-landlock.html
+[O4]: https://www.kernel.org/doc/html/v7.3/trace/events-landlock.html
 [O5]: https://tetragon.io/docs/reference/metrics/
 [O5a]: https://tetragon.io/docs/reference/metrics/
 [O5b]: https://tetragon.io/docs/concepts/cgroup-rate/
@@ -1709,3 +1814,15 @@ References support the adjacent factual statements; proposed architecture, polic
 [F8]: https://www.cl.cam.ac.uk/research/security/ctsrd/cheri/
 [B10]: https://www.amd.com/en/developer/sev.html
 [C15]: https://docs.wasmtime.dev/security.html
+[P10]: https://github.com/bobisme/playpen/blob/4ab7426f57b2cbc0896d548d05640e06db90a3cd/docs/qualification-second-linux.md
+[L11]: https://www.kernel.org/doc/html/v7.2/userspace-api/landlock.html
+[L12]: https://man7.org/linux/man-pages/man2/seccomp.2.html
+[L13]: https://github.com/torvalds/linux/blob/v7.2/include/uapi/linux/pidfd.h
+[L14]: https://github.com/torvalds/linux/blob/v7.2/include/uapi/linux/sched.h
+[L15]: https://github.com/torvalds/linux/blob/v7.2/fs/coredump.c
+[L16]: https://github.com/torvalds/linux/blob/v7.2/include/uapi/linux/io_uring/bpf_filter.h
+[L17]: https://www.kernel.org/doc/html/v7.3/filesystems/overlayfs.html
+[O14]: https://tetragon.io/docs/concepts/enforcement/
+[O15]: https://bugs.launchpad.net/ubuntu/+source/linux/+bug/2054810
+[B11]: https://github.com/firecracker-microvm/firecracker/blob/main/docs/kernel-policy.md
+[B12]: https://github.com/containers/libkrun
