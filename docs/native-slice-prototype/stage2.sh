@@ -1,5 +1,6 @@
 #!/bin/sh
-# usage (from run.sh only): stage2.sh <operator-home> <repo> <out-dir> <layers> <mode> [cargo args]
+# usage (from run.sh only): stage2.sh <operator-home> <repo> <out-dir> <layers> <mode> [args]
+# Reads EXTRA_RO, ROOT_SIZE and SPIKE_FILES from the environment; run.sh describes them.
 # Runs as namespace root (the operator's host UID) in private user, mount and PID namespaces, as
 # process 1 of the PID namespace. Builds a minimal root on a tmpfs, pivots into it, then starts
 # the workload under a subordinate ID with the layers asked for. Nothing here touches a host
@@ -12,7 +13,7 @@ R=/mnt
 
 echo "stage2: uid=$(id -u) pid=$$ uid_map: $(tr -s ' ' < /proc/self/uid_map | tr '\n' ';')"
 mount --make-rprivate / || die "make-rprivate"
-mount -t tmpfs -o size=8g,mode=755 tmpfs $R || die "tmpfs for the new root"
+mount -t tmpfs -o size=${ROOT_SIZE:-8g},mode=755 tmpfs $R || die "tmpfs for the new root"
 cd $R || die "cd"
 mkdir -p usr etc proc dev tmp open ws home/w opt/cargo/registry opt/cargo/git opt/rustup opt/spike live .old || die "mkdir"
 ln -s usr/bin bin && ln -s usr/lib lib && ln -s usr/lib lib64 && ln -s usr/bin sbin || die "symlinks"
@@ -24,6 +25,28 @@ robind "$OPHOME/.cargo/registry" $R/opt/cargo/registry
 robind "$OPHOME/.cargo/git" $R/opt/cargo/git
 robind "$OPHOME/.rustup" $R/opt/rustup
 robind "$REPO" $R/live
+# Crate archives keep their packed file modes, so some registry files have no read bit for
+# others and the workload's ID cannot open them. This stage runs as the operator and can: it
+# binds a readable copy over each crate directory that holds such a file. REGISTRY_AS_IS=1
+# leaves the registry as it is, which is the control for this step.
+mkdir $R/.fix || die "mkdir .fix"
+if [ -n "${REGISTRY_AS_IS:-}" ]; then : > $R/.fix/list; else
+find $R/opt/cargo/registry/src -mindepth 3 \( -type f ! -perm -o=r -o -type d ! -perm -o=rx \) | cut -d/ -f1-8 | sort -u > $R/.fix/list
+fi
+n=0
+while read -r d; do
+    n=$((n + 1))
+    cp -a "$d" $R/.fix/$n || die "copy of $d"
+    chmod -R o+rX $R/.fix/$n || die "chmod of the copy of $d"
+    robind $R/.fix/$n "$d"
+done < $R/.fix/list
+echo "stage2: registry crates with files unreadable to the workload's ID, replaced by readable copies: $n ($(sed 's|.*/||' $R/.fix/list | tr '\n' ' '))"
+# Further read-only binds for a named need: EXTRA_RO="<host path>:<path in the root> ..."
+for pair in ${EXTRA_RO:-}; do
+    mkdir -p "$R${pair#*:}" || die "mkdir ${pair#*:}"
+    robind "${pair%%:*}" "$R${pair#*:}"
+    echo "stage2: extra read-only bind: ${pair%%:*} at ${pair#*:}"
+done
 
 # /etc: only what turned out to be needed. Nothing is copied from the host's /etc.
 printf 'root:x:0:0:root:/:/usr/bin/sh\nw:x:1000:1000:workload:/home/w:/usr/bin/sh\n' > etc/passwd
@@ -44,7 +67,14 @@ mount -t proc -o nosuid,nodev,noexec proc $R/proc || die "proc"
 tar -C "$REPO" --exclude=./target --exclude=./.maw -cf - . | tar -C $R/ws -xf - || die "copy of the tree"
 chown -R 1000:1000 $R/ws || die "chown of the copy"
 chown 1000:1000 $R/home/w $R/opt/cargo || die "chown"
+# Directories made on the way to a bind under the workload's home belong to the workload.
+for pair in ${EXTRA_RO:-}; do
+    p=$(dirname "${pair#*:}")
+    while [ "${p#/home/w/}" != "$p" ]; do chown 1000:1000 "$R$p" || die "chown of $p"; p=$(dirname "$p"); done
+done
 cp "$OUT/probe" "$OUT/filter.bpf" $R/opt/spike/ || die "copy of the probe and filter"
+# SPIKE_FILES: further files of the experimenter's to place in /opt/spike.
+if [ -n "${SPIKE_FILES:-}" ]; then cp $SPIKE_FILES $R/opt/spike/ || die "copy of SPIKE_FILES"; fi
 
 if has net; then ip link set lo up || die "loopback up in the empty network namespace"; fi
 
@@ -70,6 +100,7 @@ if has landlock; then
         --landlock-rule path-beneath:$ALL:/home/w
         --landlock-rule path-beneath:$ALL:/tmp
         --landlock-rule path-beneath:$ALL:/ws"
+    for pair in ${EXTRA_RO:-}; do LL="$LL --landlock-rule path-beneath:$RX:${pair#*:}"; done
 fi
 SC=""; has seccomp && SC="--seccomp-filter /opt/spike/filter.bpf"
 as_workload() {
@@ -99,6 +130,15 @@ cargo)
     T1=$(date +%s.%N)
     echo "stage2: cargo exit: $RC  wall: $(echo "$T1 - $T0" | bc) s"
     echo "stage2: left behind: /home/w: $(ls -A /home/w | tr '\n' ' ') | /opt/cargo: $(ls -A /opt/cargo | tr '\n' ' ') | /tmp: $(ls -A /tmp | wc -l) entries | target: $(du -sh /ws/target 2>&1 | cut -f1)"
+    exit $RC
+    ;;
+cmd)
+    T0=$(date +%s.%N)
+    as_workload "$@"; RC=$?
+    T1=$(date +%s.%N)
+    echo "stage2: command exit: $RC  wall: $(echo "$T1 - $T0" | bc) s"
+    echo "stage2: left behind: /home/w: $(ls -A /home/w | tr '\n' ' ') | /tmp: $(ls -A /tmp | wc -l) entries"
+    exit $RC
     ;;
 *) die "unknown mode $MODE" ;;
 esac

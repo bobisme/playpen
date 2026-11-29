@@ -1,9 +1,15 @@
 #!/bin/sh
 # usage: run.sh <repo> <out-dir> <layers> <mode> [args]
 #   layers: comma list of  net landlock seccomp cgroup   ("none" for none of them)
-#   mode:   probes | cargo <cargo args> | alloc <MiB> | hold
+#   mode:   probes | cargo <cargo args> | cmd <command...> | alloc <MiB> | hold
 #   CG_MEM, CG_PIDS: limits for the cgroup layer (default 12G, 4096)
 #   KILL_AFTER=<s>: with the cgroup layer, SIGKILL the launcher after that many seconds
+#   EXTRA_RO="<host path>:<path in the root> ...": further read-only binds (a build script's
+#       download cache; a toolchain directory, which must keep its host path)
+#   ROOT_SIZE: size of the tmpfs that holds the root, the copy and its build output (default 8g)
+#   SPIKE_FILES="<file> ...": files to place in /opt/spike, for cmd to run
+#   REGISTRY_AS_IS=1: do not replace registry crates that hold files the workload cannot read
+# The exit status is the workload's.
 # Question: does the launch sequence proposed for the rootless `native` profile (sandbox-plan.md
 # 7.1 to 7.5) carry a real toolchain, and what does each layer refuse? Always on: a user namespace
 # mapped 0 -> operator, 1.. -> subordinate IDs (through newuidmap), private mount and PID
