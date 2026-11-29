@@ -42,8 +42,8 @@ A single-command wrapper controls **enrolled execution and registered delegated 
 
 | Priority | Required outcome |
 |---|---|
-| First | Build the rootless `native` slice of §19.1 with its tests and pass its acceptance run. The measurements of §14 are enough to start. Answer a remaining feasibility question with a test in the repository, not a report. |
-| Next | Ship that profile: filesystem, process, syscall and resource confinement, accurate failure reporting and reliable cleanup. The VM preview and protected observation each have an independent release decision (§19.1) and run their own deciding spikes first (§15). |
+| First | Run the deciding spikes for the profile being built (§15) and let their results settle its design. For `native`, §14 holds the results so far and §15 lists what is still open. |
+| Next | Build and ship one narrow rootless `native` profile from what the spikes showed: filesystem, process, syscall and resource confinement, accurate failure reporting and reliable cleanup, passing its acceptance run (§19.1). The VM preview and protected observation each have an independent release decision and their own spikes. |
 | Migration | Move generic mechanisms out of Ward; retain Ward's semantic policy and historical evidence verification. |
 | Strong hostile execution | Qualify a disposable microVM with host-enforced network policy, narrow brokers, and external evidence. |
 | Later | Sessions, delegated services, broader compatibility, macOS, WSL2. |
@@ -1066,7 +1066,7 @@ None of this is integration evidence for the proposed profiles: no new confined 
 
 ## 15. Required on-machine research before committing the architecture
 
-Schedule feasibility by the claim it decides. The common request and refusal contract comes first. For `native`, the measurements of §14 are enough to start: the launcher's own tests answer S02/S03 and the workspace, network, host-helper and cleanup questions of S04/S11/S13/S15 for the shipped configuration. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S20 contributes the performance cases each released slice needs. S01, S18, S21 and S22 are parked. S17 is a bounded comparison. Record each decision in one line beside the test that holds it.
+Schedule feasibility by the claim it decides. The common request and refusal contract comes first. For `native`, resolve S02/S03 and the workspace, network, host-helper and cleanup paths in S04/S11/S13/S15 for the shipped configuration. §14 holds the results so far. Still open for `native`: a minimal root that runs a real toolchain; a delegated cgroup obtained from an ordinary shell; Landlock and seccomp composed with the identity arrangement of §7.4; `newuidmap` driven by the launcher; and, for overlay workspaces, the ID-mapped view under that arrangement on Linux 7.3. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S20 contributes the performance cases each released slice needs. S01, S18, S21 and S22 wait with the parked work they serve. S17 is a bounded comparison. Record each result, and the decision it led to, in §14.
 
 Run privileged and adversarial work where a mistake costs nothing. The project already qualifies inside a disposable QEMU guest with no network device and no host share [P10]; the same vehicle, booted from the host's own kernel image, supplied root for a BPF observer fixture without any host privilege (§14.4). Make it the default for S05–S09. Reserve dedicated machines for what a guest cannot represent: resource exhaustion that must not disturb the driver, hardware-specific behavior, and historical-exploit regressions. Use synthetic data, private test destinations, and an external driver throughout. Do not qualify a host by risking a developer's ordinary credentials or filesystem.
 
@@ -1079,7 +1079,7 @@ Each deciding spike states in advance the result that would change the plan:
 | S09 shows a workload can alter or silence the observer from inside its own identity | That threat requires the hostile backend; narrow the `observed-native` claim accordingly. |
 | Reduced S16 cannot keep a guest useful without host-shared writable storage | Re-evaluate the VMM choice before investing in images and brokers. |
 
-A spike delivers a test or `qualify` row in the repository that fails when the answer changes, checked against independent ground truth, and one line recording the decision. Where a result cannot be made a test, that line classifies it as `measured`, `simulation`, `unavailable`, or `inconclusive`. Missing prerequisites fail required gates. The driver must remain outside the tested boundary and reserve capacity to record failure.
+A spike is an experiment that settles a design question by running something. It is throwaway code, and it comes before the design is fixed, not after. Keep what lets a reader trust and repeat it: the script, the kernel and tool versions it ran on, what was observed against independent ground truth, a classification (`measured`, `simulation`, `unavailable`, or `inconclusive`), and the decision it led to. When the feature is built, the spike's check becomes one of its tests and the script goes. Missing prerequisites fail required gates. The driver must remain outside the tested boundary and reserve capacity to record failure.
 
 ### S01 — Reconcile source and enumerate execution paths
 
@@ -1507,8 +1507,8 @@ Classify every migrated test by what it measures. Ward's `anomaly_evasion` uses 
 |---|---|---|---|
 | WP0 — Baseline (parked until WP7) | Current source/call-site/requirement inventory | None | S01; every execution path classified. |
 | WP1 — Contract | Common request and refusal semantics; each profile's required qualification rows | Grows with each profile's package | Every claim has a passing test, and every refusal test has a permitted twin that succeeds. |
-| WP2 — Feasibility | Observation and microVM investigations | None | A decision per §15, kept as a test. WP4 consumes the observation results and WP8 the reduced S16 result. |
-| WP3 — Native boundary | Rootless prevention, diagnostics and cleanup | The measurements of §14. What they leave open (the ID-mapped overlay under the map of §7.4, `newuidmap` under the launcher) is settled by the launcher's own tests | The acceptance run below and the slice's required `qualify` rows pass against the installed binary, including the required refusal and cleanup cases. |
+| WP2 — Feasibility | Native, observation and microVM spikes | None | A decision per §15, recorded in §14. WP3 consumes the native results, WP4 the observation results and WP8 the reduced S16 result. |
+| WP3 — Native boundary | Rootless prevention, diagnostics and cleanup | WP2 native results: those in §14, and the spikes §15 lists as still open | The acceptance run below and the slice's required `qualify` rows pass against the installed binary, including the required refusal and cleanup cases. |
 | WP4 — Protected service | Identity-separated admission/loader/observer/response, bounded protocol | WP1, WP2 | Same-UID/IPC/tamper and loss tests pass. |
 | WP5 — Evidence | Authoritative journal, independent evaluation, health/coverage, verified closure | WP3, WP4 | Actual injected violations detected; missing evidence never clean. |
 | WP6 — Capabilities | Credential/service brokers and staged artifact promotion | WP3–WP5 | Transaction, revocation, promotion, delayed-work tests pass. |
