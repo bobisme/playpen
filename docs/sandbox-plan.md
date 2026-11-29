@@ -42,11 +42,24 @@ A single-command wrapper controls **enrolled execution and registered delegated 
 
 | Priority | Required outcome |
 |---|---|
-| First | Complete the deciding spikes for the profile being built (§15). Freeze its contract and mandatory qualification cases before measuring a release candidate. |
-| Next | Ship one narrow rootless `native` profile with filesystem, process, syscall and resource confinement, accurate failure reporting and reliable cleanup. The VM preview and protected observation each have an independent release decision (§19.1). |
+| First | Build the rootless `native` slice of §19.1 with its tests and pass its acceptance run. The measurements of §14 are enough to start. Answer a remaining feasibility question with a test in the repository, not a report. |
+| Next | Ship that profile: filesystem, process, syscall and resource confinement, accurate failure reporting and reliable cleanup. The VM preview and protected observation each have an independent release decision (§19.1) and run their own deciding spikes first (§15). |
 | Migration | Move generic mechanisms out of Ward; retain Ward's semantic policy and historical evidence verification. |
 | Strong hostile execution | Qualify a disposable microVM with host-enforced network policy, narrow brokers, and external evidence. |
 | Later | Sessions, delegated services, broader compatibility, macOS, WSL2. |
+
+### Parked work
+
+Nothing in this table is built until its condition is met. Each is a design with no consumer yet; its sections stay in the plan for that day. Do not create work items from a parked section.
+
+| Parked | Where | Build it when | Until then |
+|---|---|---|---|
+| Call-site inventory and ownership map | WP0, S01 | The Ward migration (WP7) starts | Nothing. The first slice touches Playpen only. |
+| Receipts: `verify_receipt`, authenticated envelopes, trust roots, and the digest fields of report v2 | §9.1, §13.2 | A consumer has to accept or reject an execution on the strength of a receipt | Report v1, plus each new field that a named reader checks |
+| Witness and attestation | §9.4, WP9, S21 | A profile that someone asks for names a witness | Nothing |
+| Formal model of the whole run | §2.2, §17.1, S18 | A state machine exists in code and has shown an ordering or reuse defect | A loom, proptest, Kani, or enumeration check beside that code |
+| SBOM, reproducible-build evidence, key rotation, rollback protection, advisory tracking, update pipeline, operator runbook | §17.3, S22 | Playpen ships a privileged service or signed artifacts to someone other than its author | The pinned `Cargo.lock` |
+| Qualification records, validity domains, cached results | §16.3 | A consumer branches on a qualification result it did not produce | `qualify` prints the identity of the binary it ran |
 
 All APIs, profile names, schemas, and commands introduced below are **proposals**, unless explicitly described as existing behavior. There are no completed implementation or performance claims in this document.
 
@@ -122,6 +135,8 @@ Use a dependency graph, not one global “secure” label. For example:
 Two independently implemented observers may catch each other's bugs while still sharing the same compromised kernel. **Implementation diversity and independent trust boundaries are separate properties.**
 
 ### 2.2 Use a small formal model
+
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
 
 Model launch, authority attenuation, observer enrollment, event loss, revocation, and closure in TLA+/PlusCal or an equivalent finite-state specification. Check safety and explicitly stated fairness/liveness assumptions. Use Kani or another suitable Rust verifier for bounded parsers, capability intersection, canonicalization, and state transitions. These tools validate particular models and harnesses, not Linux or the whole product. [V1] [V2]
 
@@ -659,7 +674,7 @@ Illustrative report:
 }
 ```
 
-When no violation is observed and all required evidence is available, use `no_violation_observed` with scope/assumptions. Never call this `proven_safe`.
+When no violation is observed and all required evidence is available, use `no_violation_observed` with scope/assumptions. Never call this `proven_safe`. Add a report field when a named reader branches on it; the digest fields above are parked with the receipt.
 
 ### 9.2 End-to-end loss accounting
 
@@ -686,6 +701,8 @@ Document the crash model per store. For file-backed storage, sync the new data a
 Collect necessary metadata by default. Argv, environment, paths, payloads, and contents may contain secrets. Separate private evidence from redacted reports and define access/retention/quotas. Public hashes of low-entropy secrets can leak them. An optional UI stream may fail independently; its delivery is not journal durability.
 
 ### 9.4 Independent witness and attestation
+
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
 
 A witness accepts run registration, policy/backend identity, checkpoint commitments, liveness, and closure. It authenticates receipt of specific bytes with a predecessor and witness time. It does not certify that no escape occurred.
 
@@ -882,11 +899,13 @@ playpen qualify --profile observed-native --require-complete
 
 Dependencies for the offline example must already be present in declared private inputs/cache. Do not automatically grant network access when a package manager fails.
 
-`doctor --inventory` is a proposed read-only discovery mode. The inspected existing `doctor` runs active mechanism checks and can auto-load the `vsock` module; preserve an explicit distinction between passive inventory and active probes with declared side effects. [P9] `plan` describes requested semantics, concrete required features, available implementation, estimated authority, and explicit refusals. `run` admits exactly the approved contract. `explain` connects a finding to evidence and coverage; it must not invent evidence from human-readable logs. Qualification records bind exact artifacts and environments, not just a profile name.
+`doctor --inventory` is a proposed read-only discovery mode. The inspected existing `doctor` runs active mechanism checks and can auto-load the `vsock` module; preserve an explicit distinction between passive inventory and active probes with declared side effects. [P9] `plan` describes requested semantics, concrete required features, available implementation, estimated authority, and explicit refusals. `run` admits exactly the approved contract. `explain` connects a finding to evidence and coverage; it must not invent evidence from human-readable logs. `qualify` names the exact binary it exercised, not just a profile name.
 
 Keep `network-only` available while introducing explicit stronger modes. Preserve existing launch/pass behavior and report v1 readers during a documented transition. A new major/default decision can make a qualified confined profile the default; it must be announced, tested against the compatibility corpus, and never fall back to unrestricted execution when prerequisites are missing.
 
 ### 13.2 Typed request, admission, and receipt
+
+*The receipt, its verifier, and the authenticated envelope are parked ("Parked work" under "Read this first"). The request, contract, and prepared-launch artifacts are not.*
 
 Separate five artifacts:
 
@@ -972,8 +991,6 @@ python3 run_spikes.py --results-dir results
 
 Run from the unpacked spike directory after reading its README. Exit 77 is an unavailable-prerequisite result; it must not be treated as success by CI. The driver does not implement Playpen's proposed architecture.
 
-**Evidence custody.** The archives named in §14.2, §14.4, and §14.5 are local files beside this plan and are not in its Git tree, so a result cited from them is only as available as those files. Keep a manifest of each archive's SHA-256, producing revision, and location; `sandbox-plan.disposition.md` carries the current one. Test retrieval and the recorded checksums from a clean checkout before any of these results is used as a release input, and track availability separately from the reported results.
-
 ### 14.3 Design changes already justified
 
 - The hard-link result strengthens the case for private inode domains and explicit output promotion.
@@ -1048,7 +1065,7 @@ None of this is integration evidence for the proposed profiles: no new confined 
 
 ## 15. Required on-machine research before committing the architecture
 
-Schedule feasibility by the claim it decides. WP0 and the common request/refusal contract come first. For `native`, resolve S02/S03 and the workspace, network, host-helper and cleanup paths in S04/S11/S13/S15 for the shipped configuration. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S18/S20/S22 contribute the model, performance and update cases needed by each released slice. S17 is a bounded comparison. Record a decision for each applicable spike before freezing that claim.
+Schedule feasibility by the claim it decides. The common request and refusal contract comes first. For `native`, the measurements of §14 are enough to start: the launcher's own tests answer S02/S03 and the workspace, network, host-helper and cleanup questions of S04/S11/S13/S15 for the shipped configuration. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S20 contributes the performance cases each released slice needs. S01, S18, S21 and S22 are parked. S17 is a bounded comparison. Record each decision in one line beside the test that holds it.
 
 Run privileged and adversarial work where a mistake costs nothing. The project already qualifies inside a disposable QEMU guest with no network device and no host share [P10]; the same vehicle, booted from the host's own kernel image, supplied root for a BPF observer fixture without any host privilege (§14.4). Make it the default for S05–S09. Reserve dedicated machines for what a guest cannot represent: resource exhaustion that must not disturb the driver, hardware-specific behavior, and historical-exploit regressions. Use synthetic data, private test destinations, and an external driver throughout. Do not qualify a host by risking a developer's ordinary credentials or filesystem.
 
@@ -1061,9 +1078,11 @@ Each deciding spike states in advance the result that would change the plan:
 | S09 shows a workload can alter or silence the observer from inside its own identity | That threat requires the hostile backend; narrow the `observed-native` claim accordingly. |
 | Reduced S16 cannot keep a guest useful without host-shared writable storage | Re-evaluate the VMM choice before investing in images and brokers. |
 
-Every spike delivers source revision, exact commands, binary/config/kernel identities, prerequisites, expected semantics, independent ground truth, raw evidence, classification (`measured`, `simulation`, `unavailable`, `inconclusive`), cleanup result, and an explicit design decision. Missing prerequisites fail required gates. The driver must remain outside the tested boundary and reserve capacity to record failure.
+A spike delivers a test or `qualify` row in the repository that fails when the answer changes, checked against independent ground truth, and one line recording the decision. Where a result cannot be made a test, that line classifies it as `measured`, `simulation`, `unavailable`, or `inconclusive`. Missing prerequisites fail required gates. The driver must remain outside the tested boundary and reserve capacity to record failure.
 
 ### S01 — Reconcile source and enumerate execution paths
+
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
 
 **Question:** What does the actual current Ward/Playpen tree do, including unpushed changes?
 
@@ -1207,6 +1226,8 @@ Run the same input/output, compatibility, lifecycle, network, and detection corp
 
 ### S18 — Formal model and compiler differential tests
 
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
+
 **Question:** Can policy/state-machine defects invalidate the product before kernel concerns arise?
 
 Model launch, enrollment, loss, revocation, uncertain broker commits, resource reuse, and closure with nondeterministic failures. Differentially evaluate normalized policy, compiled expected rules, and observed effects. Inject compiler widening, dropped fields, version confusion, identity reuse, and delayed messages.
@@ -1229,11 +1250,13 @@ Use an independent byte generator and terminal fixture for S19. Exercise separat
 
 Measure launch, materialization, runtime, I/O, evidence volume, cleanup, and detection/response separately on small commands, compiler/package builds, test suites, language servers, browsers, scanners, network tools, and multi-process services. Use cold/warm caches and fixed datasets; compare each qualified mode to a documented baseline. Test filesystem and kernel combinations intended for support.
 
-Benchmark one run and the maximum supported number of concurrent runs under the same input corpus. Report end-to-end time to usable output including capture, copy-up, drain and required sync, alongside component timings, peak host-side buffer/storage use and any refused, timed-out or incomplete runs. Publish sample counts for every percentile. The short offline launch baseline sets no tail or capacity target for observed runs.
+Benchmark one run and the maximum supported number of concurrent runs under the same input corpus. Report end-to-end time to usable output including capture, copy-up, drain and required sync, alongside component timings, peak host-side buffer/storage use and any refused, timed-out or incomplete runs. State the sample count beside every percentile. The short offline launch baseline sets no tail or capacity target for observed runs.
 
-**Exit:** a compatibility ledger with narrow capability solutions, refusal reasons, measured percentiles, and explicit unsupported workloads. Performance fixes must preserve required coverage; sampling away lifecycle events is not an optimization.
+**Exit:** a benchmark test that asserts the launch ceiling of §19.3, and a README list of the workloads that ran and those known not to work, each with its reason. Performance fixes must preserve required coverage; sampling away lifecycle events is not an optimization.
 
 ### S21 — Independent witness and trust downgrade
+
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
 
 **Question:** Which guarantees survive guest, sensor, or host trust loss?
 
@@ -1242,6 +1265,8 @@ Partition the witness/gateway, replay checkpoints, replace local journals, simul
 **Exit:** retained acknowledged history, no invented record completeness, fresh epochs, scoped source reclassification, and clear distinction between unchanged bytes and truthful claims. Document the unobservable residual: a compromised source that emits plausible but false records.
 
 ### S22 — Release/update and dependency regression
+
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
 
 **Question:** Does changing the kernel, runtime, helper, or policy invalidate qualification?
 
@@ -1364,15 +1389,15 @@ This is a minimum corpus to implement, not an assertion that these tests already
 
 ### 16.3 Qualification identity
 
-A qualification record binds the test suite revision, policy/reference interpreter, launcher/raw child, observer programs/collector, runtime/VMM, guest kernel/image, host kernel/config/LSM, relevant filesystem/device configuration, and declared coverage. Include enabled mitigations, compiler/build flags, and privileged-service configuration where they affect claims.
+`qualify` prints the version and SHA-256 of the binary it exercised, and of each helper or observer it used. A row that runs source-tree tests is development evidence. It does not count toward an installed package, which is qualified by launching the exact package artifact. A caller's selection of optional tests cannot stand in for a profile's required rows. For an instrumented run, name the components that differ from the distributed build.
 
-Cache qualification only for a defined validity domain. A changed kernel, sensor, image, policy compiler, or security-relevant setting invalidates affected results. Runtime readiness checks complement, rather than replace, full qualification. Treat temporary test instrumentation as a different build identity from a production release.
-
-Record the driver, actual subject executable and helper/observer identities for each scenario. Installed-package qualification launches the exact package artifact using a separately authenticated fixture. Preserve source-tree tests as development evidence. For an instrumented run, name the components that differ, the identical components its result supports, and the complementary checks run on the distributed configuration. A caller's selection of optional tests cannot replace a profile's release manifest.
+Qualification records, validity domains, and cached results are parked ("Parked work" under "Read this first").
 
 ## 17. Verification, fuzzing, and operational security
 
 ### 17.1 Formal core
+
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
 
 Keep a finite model of `run_state`, `authorized_policy`, `compiled_policy`, `installed_state`, `origin`, `epoch`, `coverage_gaps`, `grants`, `reservations`, `findings`, and `resources`. Model actors independently: client, constructor, workload, sensor, broker, response controller, witness. Permit reordering, crash, lost messages, retries, reuse, and delayed completion.
 
@@ -1397,6 +1422,8 @@ Fuzzing and model checks complement native positive controls. They cannot establ
 
 ### 17.3 Runtime and supply-chain hygiene
 
+*Parked. "Parked work" under "Read this first" gives the condition that un-parks it.*
+
 Pin security-critical dependencies and build artifacts; verify provenance according to the project's release model. Produce an SBOM and reproducible-build evidence where feasible. Separate source review, build identity, artifact authorization, and actual launched identity. Reproducibility alone does not establish benign source.
 
 Monitor upstream kernel/runtime/observer advisories. The cited runc issues justify regression families for descriptor leakage, mount/proc interactions, and restore plumbing; their absence in a different runtime is not a security proof. Use public historical cases only in disposable qualification workers. [H1] [H2] [H3]
@@ -1409,7 +1436,7 @@ The incident report should answer: which policy was approved; what installed bou
 
 Protect the evidence service from turning into a new secret collection problem. Default to metadata minimization, private access, quotas, and retention; allow explicit sensitive forensic capture with a declared audience. Protect witness credentials outside the workload and preferably outside the host being evaluated.
 
-Document an operator runbook for unknown cleanup, possible host compromise, witness failure, credential exposure, and artifact quarantine. Automatic response acts only on enrolled handles or preauthorized encompassing workers. A detector must not grant itself arbitrary authority to kill unrelated host processes based on weak correlation.
+Automatic response acts only on enrolled handles or preauthorized encompassing workers. A detector must not grant itself arbitrary authority to kill unrelated host processes based on weak correlation.
 
 ## 18. Remove sandboxing from Ward without losing its guarantees
 
@@ -1477,27 +1504,29 @@ Classify every migrated test by what it measures. Ward's `anomaly_evasion` uses 
 
 | Package | Deliverable | Depends on | Gate |
 |---|---|---|---|
-| WP0 — Baseline | Current source/call-site/requirement inventory | None | S01; every execution path classified. |
-| WP1 — Contract | Versioned common semantics and the claim manifest for each profile | WP0, then relevant WP2 results per profile | Freeze each claim with its success, refusal and uncertainty fixtures. |
-| WP2 — Feasibility | Independent native, observation and microVM investigations | WP0 | Publish decisions per §15. WP3 consumes the native results, WP4 the observation results and WP8 the reduced S16 result. |
-| WP3 — Native boundary | Rootless prevention, diagnostics and cleanup | WP1 native contract and WP2 native results | Native release manifest passes, including the real workload and all required refusal/cleanup cases. |
+| WP0 — Baseline (parked until WP7) | Current source/call-site/requirement inventory | None | S01; every execution path classified. |
+| WP1 — Contract | Common request and refusal semantics; each profile's required qualification rows | Grows with each profile's package | Every claim has a passing test, and every refusal test has a permitted twin that succeeds. |
+| WP2 — Feasibility | Observation and microVM investigations | None | A decision per §15, kept as a test. WP4 consumes the observation results and WP8 the reduced S16 result. |
+| WP3 — Native boundary | Rootless prevention, diagnostics and cleanup | The measurements of §14. What they leave open (the ID-mapped overlay under the map of §7.4, `newuidmap` under the launcher) is settled by the launcher's own tests | The acceptance run below and the slice's required `qualify` rows pass against the installed binary, including the required refusal and cleanup cases. |
 | WP4 — Protected service | Identity-separated admission/loader/observer/response, bounded protocol | WP1, WP2 | Same-UID/IPC/tamper and loss tests pass. |
 | WP5 — Evidence | Authoritative journal, independent evaluation, health/coverage, verified closure | WP3, WP4 | Actual injected violations detected; missing evidence never clean. |
 | WP6 — Capabilities | Credential/service brokers and staged artifact promotion | WP3–WP5 | Transaction, revocation, promotion, delayed-work tests pass. |
-| WP7 — Ward migration | Thin client, workload/evidence integration, enforcement deletion | WP3–WP6 | M0–M6; all production consumers qualified. |
+| WP7 — Ward migration | Thin client, workload/evidence integration, enforcement deletion | WP0, WP3–WP6 | M0–M6; all production consumers qualified. |
 | WP8 — Hostile backend | Pinned microVM vertical slice; host observation where the service is installed | WP1, WP2 (reduced S16), WP3's launcher and network gate. WP4–WP6 only for protected observation and brokers | S16, VM/outer-boundary corpus; threat-specific claims. |
-| WP9 — Witness | Independent checkpoints/gateway and trust-recovery behavior | WP5, WP8 for hostile bundle | S21; partition/replay/source-compromise semantics. |
-| WP10 — Linux release | Packaging, diagnostics, compatibility corpus, update/requalification pipeline | Required preceding packages for shipped profiles | Published support/coverage matrix and independent review. |
+| WP9 — Witness (parked) | Independent checkpoints/gateway and trust-recovery behavior | WP5, WP8 for hostile bundle | S21; partition/replay/source-compromise semantics. |
+| WP10 — Linux release | Packaging, diagnostics, compatibility corpus | Required preceding packages for shipped profiles | Independent review of the launch path; the README states what was tested. |
 | WP11 — Sessions | Capability groups, persistent services, multi-tool accounting | Qualified command product | Full-session coverage and authority attenuation. |
 | WP12 — Other platforms | macOS, then WSL2, optionally native Windows | Linux release and stable conformance contract | Separate platform claims; no inherited qualification. |
 
 WP3 and WP4 can progress in parallel after feasibility; the observer must not be postponed until the launcher is considered finished. WP8 can be developed behind an experimental gate while native Linux is hardened. That does not authorize an unqualified hostile profile. WP7 can migrate individually eligible Ward workflows while stricter workflows remain blocked on their needed profile.
 
-**First shippable slice.** WP3 plus the applicable packaging and qualification work in WP10 can ship rootless prevention. WP4 and WP5 gate protected observation. A preview has its own explicit claim manifest. After the prevention release, promote the VM preview and observed profile as their respective gates pass.
+**First shippable slice.** WP3 plus the applicable packaging and qualification work in WP10 can ship rootless prevention. WP4 and WP5 gate protected observation. A preview states exactly what it covers. After the prevention release, promote the VM preview and observed profile as their respective gates pass.
 
 1. Rootless `native`: a private mount view with a declared read-only toolchain closure (§7.1); a per-run subordinate-ID workload identity inside the single user-namespace arrangement of §7.4; Landlock file rights at the floor ABI; a seccomp baseline that includes the socket-family allowlist (§7.2); delegated cgroup limits; kill-on-supervisor-death through a PID namespace whose first process is held by an autokill pidfd (§7.5); crash-handler control (§7.7); `copy` workspaces, and `overlay` over a stable lower (§7.1); a stated output disposition; and the existing network gate. No installed service, no observer, and no broker beyond the existing pass broker, reached over a descriptor connected before release. Its report says `observation: self diagnostics`, records independent effect coverage as `not_assessed`, and claims prevention only.
 2. Rootless `hostile` preview: the reduced S16 slice of §11.1, labelled experimental, with outer-boundary network evidence only.
 3. `observed-native`: the installed loader and the minimal sensor of §8.7–§8.8, admitted effect class by effect class as `coverage.json` rows pass their positive controls.
+
+**Acceptance for item 1.** On the reference host, `playpen run --profile native --workspace-copy . --net none -- cargo test --offline` runs a real repository's tests to completion with its dependencies already present (the command line is the proposed one of §13.1). The host tree is unchanged afterwards. A planted write outside the workspace fails inside the run. Killing the supervisor leaves no process of the run. This run is the slice's demonstration; refusal tests alone do not complete it.
 
 The first `native` release states the output disposition before launch. For a check-only command, private writes can expire at closure while bounded stdout, stderr and status are returned. A request to keep a build product requires a qualified, bounded immutable result with an owner, retrieval reference and retention period. Refuse that request until the handoff exists. Updating the user's existing tree remains a separate WP6 operation.
 
@@ -1507,40 +1536,40 @@ The critical early decision is **whether the proposed native effect coverage is 
 
 ### 19.2 Linux release gates
 
-Build the mandatory case list from `(scenario, claim, phase)`. Several §16 rows combine prevention and observed effects. Split their assertions so an unsupported observation phase cannot skip a mandatory prevention check or be counted as covered. Examples follow.
+A profile's required cases are rows in the `qualify` list, and `qualify --require-complete` fails when a required row fails or cannot run. Several §16 rows combine prevention and observed effects. When `observed-native` is built, split their assertions so that an unsupported observation phase cannot skip a mandatory prevention check or be counted as covered. Examples follow.
 
-| Configuration | Selected mandatory assertions illustrating the manifest |
+| Configuration | Selected mandatory assertions |
 |---|---|
 | Offline `native` command | ADM-01–04 for refusal/release, OBJ-01–03 for object prevention, NET-03 for channel prevention, LIFE-01–03 for bound tasks, limits and cleanup, plus the real offline workload. Independent effect coverage is `not_assessed`. |
 | `observed-native` with a completed file-write claim | The applicable `native` assertions plus a successful-write oracle, OBS-01/02 for origin after departure, OBS-04/07/08 for loss, OBS-12 for unrelated subjects, and EVD-04/05 for final classification. Every advertised write path needs its own control. |
 | VM preview with outer transport evidence | Reduced S16 on the declared host, NET-01/05 for advertised transports and cuts, VM-03/04 for bounded output and teardown, and external receiver observations. Guest process attribution is outside this preview. |
 
-Freeze the full applicable list for each advertised configuration. These rows illustrate selection and phase splitting.
+These rows illustrate selection and phase splitting. The list for a configuration is its `qualify` rows at release.
 
 A profile ships with its stated claims only when:
 
-- A versioned profile manifest fixes the claim IDs, required scenarios, supported combinations and explicit exclusions before testing. Missing, duplicate, stale, failed, unavailable or inconclusive required results block release. Record an unclaimed property as `not_assessed`.
+- Every required `qualify` row for the profile passes against the installed binary. A required row that fails, cannot run, or is inconclusive blocks release. Report an unclaimed property as `not_assessed`.
 - Every protected observation claim has successful-effect, false-attribution and loss controls in addition to prevention tests. `native` requires launch, prevention, resource, compatibility, failure reporting and cleanup evidence. A preview publishes only the specific effects and configurations it has qualified.
 - No unresolved critical source, identity, startup, authority, closure, or evidence defect contradicts the contract.
 - Installation, upgrade, refusal, crash recovery, uninstall cleanup, and privileged-service boundaries are reviewed and exercised.
 - Run a real non-Ward command for each shipping profile. Require a real Ward workload and compatible evidence verification for each Ward workflow advertised as migrated.
-- Exact artifacts, coverage, performance results, residual assumptions, and update/requalification rules are published.
+- The README states the kernels, distributions and workloads that were tested and what the profile does not cover.
 - A reviewer independent of the implementing change has examined the launch path and each privileged interface, identity model and evidence conclusion used by the shipped profile.
 
-“Nail Linux” means this set of claims is repeatably true for the published support matrix. It does not mean every Linux distribution, kernel, filesystem, device, and arbitrary host configuration is supported.
+“Nail Linux” means this set of claims is repeatably true for the configurations the README says were tested. It does not mean every Linux distribution, kernel, filesystem, device, and arbitrary host configuration is supported.
 
 ### 19.3 Performance budget: proposed research targets
 
-These are starting targets for S20, **not measurements or security guarantees**. Revise them openly after baseline data; do not weaken required evidence to meet them.
+These are starting targets for S20, **not measurements or security guarantees**. Revise them openly after baseline data; do not weaken required evidence to meet them. The first slice asserts only the launch ceiling, in one benchmark test. The other rows are targets for the slice that introduces what they measure.
 
 | Metric | Initial target / reporting rule |
 |---|---|
 | Warm native control-path launch overhead | Baseline: the existing network-only launch of a trivial command on the reference host (Arch x86_64, Linux 7.2.8) measured median 23.7 ms and p95 28.4 ms in the §14.4 run, and median 22.7 ms and p95 28.6 ms over 50 warm launches of a clean offline build of 0.2.0 at the pinned source, against 0.39 ms and 0.61 ms for the bare command (§14.6). These are end-to-end process times. Budget the added confinement against that baseline with a p95 ceiling of 100 ms, excluding explicitly reported input materialization and command runtime, and time native setup, input capture, command, and cleanup separately when judging it. |
 | Ordinary CPU-heavy build/test runtime | Investigate median overhead below 5%; report p95 and workload distribution. |
-| Syscall/metadata-heavy workload | Publish measured overhead separately; investigate sustained regressions above 20%. |
+| Syscall/metadata-heavy workload | Measure overhead separately; investigate sustained regressions above 20%. |
 | MicroVM readiness | Baseline: about 0.6 to 0.7 s from launch to guest init for a minimal rootless Firecracker guest on the reference host (§14.4), before any image or toolchain work. Measure cold image preparation, boot, warm pool/reset, and workload readiness independently. No assumed millisecond guarantee. |
 | Event-to-alert and alert-to-egress-cut | Measure p50/p95/p99 and maximum observed under defined load; report all timeouts/losses. |
-| Journal and graph volume | Publish bytes/events per workload and supported retention/concurrency; bounded memory is mandatory. |
+| Journal and graph volume | Measure bytes/events per workload and supported retention/concurrency; bounded memory is mandatory. |
 | Cleanup | Report time to known-task termination and verified closure separately; unresolved closure remains non-success. |
 
 Benchmark production-equivalent artifacts, actual enabled sensors, and required durability. Comparing an unobserved fast mode to an observed strict mode without labeling the difference is misleading.
@@ -1601,7 +1630,7 @@ These are engineering decisions to resolve through the specified experiments, no
 
 ## 22. Definition of completion
 
-The first Linux prevention release is complete when a real command runs under the published `native` manifest and all its mandatory cases pass. The Linux product with protected observation is complete when Playpen also preserves descendant origin, detects qualified effects after departure, distinguishes gaps and trust loss, revokes and accounts for authority, and produces a verifiable receipt.
+The first Linux prevention release is complete when the acceptance run of §19.1 passes and every required `native` qualification row passes. The Linux product with protected observation is complete when Playpen also preserves descendant origin, detects qualified effects after departure, distinguishes gaps and trust loss, revokes and accounts for authority, and produces a verifiable receipt.
 
 Ward then consumes that primitive without owning a second sandbox. The hostile profile adds a separately qualified guest/host boundary. Platform expansion begins only after the Linux claims, failure behavior, and maintenance process are repeatable.
 

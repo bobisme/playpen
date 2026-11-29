@@ -4,6 +4,8 @@
 
 **A** adopted, **M** adopted modified, **D** deferred, **R** rejected.
 
+**Frozen at `6f29735`.** A later pass on 2026-11-28 cut process work from the plan: the evidence-custody paragraph and this file's hash manifest (formerly section 7), the claim-manifest and qualification-record machinery that review 3's changes 1 and 2 had added, the per-spike report template, and the published matrices. It parked receipts, the witness, the formal model, supply-chain work, and the call-site inventory. The plan's "Parked work" section is the current statement. Rows below that mention those items describe the plan as it stood at `6f29735`.
+
 ## 1. Review 1
 
 [`sandbox-plan.review.1.md`](sandbox-plan.review.1.md) was written on 2026-11-28 against the plan as committed in `ec78342`. Its evidence is in `sandbox-plan.review.1.spikes.zip`: a rerun of the plan's own spike bundle, twelve further probes with their sources and captured output, and the patches.
@@ -125,7 +127,7 @@ Its eleven diffs were applied in order after review 2's patch, with the alternat
 | # | Change | Disp. | Where | What was modified |
 |---|---|---|---|---|
 | 1 | Each release has its own required claims and tests | A | Implementation priorities; §6 introduction; §6.1 step 5; §15 introduction; §19.1 (WP1 to WP3, first slice); §19.2; §22 | |
-| 2 | Qualify the binary users execute; evidence custody | M | §14.2 "Evidence custody"; §16.3; §19.3 | The custody paragraph no longer cites a revision of its own file and points to the manifest in section 7 here. The baseline row keeps the 100 ms budget. |
+| 2 | Qualify the binary users execute; evidence custody | M | §14.2 "Evidence custody"; §16.3; §19.3 | The custody paragraph no longer cites a revision of its own file. (The paragraph and its manifest were later removed.) The baseline row keeps the 100 ms budget. |
 | 3 | Who installs the second-stage policy, and when untrusted input may run | A | §7.3; S12 | |
 | 4 | Which version of a workspace the command receives | M | §7.1 (mode table, measured paragraph); S04; §21 "Filesystem default" | Adopted in substance: private import is the default and an overlay needs a stable lower. Added: an explicit `unpinned` overlay over a live checkout, reported as having no established source version and offered only if S04 shows bounded behavior. |
 | 5 | A lost launch reply is safe to reconcile | A | §6.1; ADM-09 | |
@@ -199,30 +201,14 @@ Additions to 1.3. The host and its limits are the same: one workstation, Arch Li
 | Overlay behavior when the lower changes is "undefined". | §7.1 | Kernel documentation. Never observed here. | S04. |
 | Launch baseline of 22.7 ms. | §14.6; §19.3 | Two runs of 50 on an idle workstation. | Sample counts and a second host (S20). |
 
-## 7. Evidence custody
-
-None of the archives is in the Git tree, and neither are the first two review documents. The SHA-256 values identify the files present in the working copy on 2026-11-28.
-
-| File | SHA-256 | Produced by | In Git |
-|---|---|---|---|
-| `docs/sandbox-spikes.zip` | `bd107221a565e9d398280b6fc13a4b996c0d30d774b4774a4651b890a885bfe7` | The plan's own spike bundle (§14.2) | No |
-| `docs/sandbox-plan.review.1.md` | `fef1afbbae53a1a2f1fc056aa9a57740458e8dba1f8ae4e73d337c70ca546148` | Review 1 | No |
-| `docs/sandbox-plan.review.1.spikes.zip` | `37460a8ea2e27ebcd59fd7328a8b0c89fa65d66954a78d10711917e1a0fb3357` | Review 1 (§14.4) | No |
-| `docs/sandbox-plan.review.2.md` | `06e256847b796c33d8c26481594df697e06f28404230f1de27bc7c6cf2b3da3a` | Review 2 | No |
-| `docs/sandbox-plan.review.2.spikes.zip` | `97d4b3a16cec284561bf03a4257afdaae5de07350ca4f0566181f0c893c80e7d` | Review 2 (§14.5) | No |
-| `docs/sandbox-plan.review.3.md` | `fe5492ccd048dc06629cf36d9fc90195a2e001da4bc2cc1d1dad99a1b9e11e4c` | Review 3 (§14.6) | Yes, `05b4270` |
-| `docs/sandbox-plan.disposition.checks.zip` | `0b9ca0f1c48c4ed39eb8b732eb2eb88f595abb0fe8509dfe826d4446745e8ea3` | The checks of section 4 (§14.5) | No |
-
-The plan after reviews 2 and 3 has SHA-256 `a3d6885ba3c896999df5b190a371673140b9115e0be7213c65d4db44540ebe7a` and 1,973 lines. `06-fold/rebuild.sh` in the checks archive reproduces it from the plan at `e1b4fee`, review 2's combined patch, and review 3's diffs.
-
-## 8. Observations outside the plan text, after reviews 2 and 3
+## 7. Observations outside the plan text, after reviews 2 and 3
 
 Additions to 1.4. None is tracked in bones.
 
 | Observation | State |
 |---|---|
-| The crash-image leak under today's `playpen run` (1.4) is unchanged. | Open. |
+| The crash-image leak under today's `playpen run` (1.4) is unchanged. | Open, bn-3pv. |
 | `src/broker.rs` accepts only a peer with the caller's UID, so `--pass-broker` will refuse any workload under a separate identity. | Open. Part of WP3. |
 | The qualification runner treats an unsupported optional row as acceptable, and six of its rows test a source tree, not the installed binary (review 3, changes 1 and 2). | Open. |
 | Ward's adapter reads standard error without a bound (review 3, change 9). | Open, in Ward. |
-| The evidence archives and the first two reviews are not in Git (section 7). | Open. Commit them or record where they are kept. |
+| The evidence archives and the first two reviews are not in Git. | Open. Commit them or record where they are kept. |
