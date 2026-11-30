@@ -207,6 +207,12 @@ pub struct Plan {
     /// With `--profile native`: the command's private home
     /// ([`crate::root::home_for`]).
     pub home: Option<PathBuf>,
+    /// With `--profile native`: the `--ro` grants, canonical, shallowest
+    /// first ([`crate::grants`]).
+    pub grants: Vec<crate::grants::Object>,
+    /// Files in the grants shown as readable copies (empty with
+    /// `--identity caller`, which reads them as the caller).
+    pub substitutes: Vec<crate::grants::Object>,
     /// `--env`: under `native` added to the allowlisted environment
     /// ([`crate::environ`]); under the default profile a `NAME=VALUE` sets
     /// the variable and a bare `NAME` changes nothing.
@@ -2866,6 +2872,40 @@ fn mounts_private_error(e: Errno) -> String {
     }
 }
 
+/// `--profile native` in stage I: a root Playpen built, with nothing of the
+/// host's tree but what [`crate::root`] lists and the `--ro` grants. The
+/// guards and socket covers of [`setup_files`] have nothing to act on there; `--hide`
+/// still does for what the root brings in. Its paths are resolved here, in
+/// the host's view, so a link on the host cannot lead past the mask.
+fn enter_native_root(plan: &Plan, files: &SandboxFiles) -> Result<(), String> {
+    let hide = resolve_native_hides(&files.hide)?;
+    crate::root::enter(
+        &crate::root::EtcFiles {
+            hosts: &files.hosts,
+            resolv: &files.resolv,
+            nsswitch: files.nsswitch.as_deref(),
+        },
+        // The command's ID as I sees it: INNER, or with --identity caller
+        // root of C's namespace, which X maps back to the caller.
+        if plan.workload.is_some() {
+            crate::identity::INNER
+        } else {
+            0
+        },
+        plan.home
+            .as_deref()
+            .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME)),
+        &crate::root::Grants {
+            paths: &plan.grants,
+            substitutes: &plan.substitutes,
+        },
+    )?;
+    for path in &hide {
+        hide_path(path)?;
+    }
+    Ok(())
+}
+
 fn stage_i(
     plan: &Plan,
     files: &SandboxFiles,
@@ -2907,32 +2947,7 @@ fn stage_i(
     )
     .map_err(|e| format!("cannot mount /proc for the new PID namespace: {e}"))?;
     if plan.native {
-        // --profile native: a root Playpen built, with nothing of the host's
-        // tree but what crate::root lists. The guards and socket covers of
-        // setup_files have nothing to act on there; --hide still does for
-        // what the root brings in. Its paths are resolved here, in the
-        // host's view, so a link on the host cannot lead past the mask.
-        let hide = resolve_native_hides(&files.hide)?;
-        crate::root::enter(
-            &crate::root::EtcFiles {
-                hosts: &files.hosts,
-                resolv: &files.resolv,
-                nsswitch: files.nsswitch.as_deref(),
-            },
-            // The command's ID as I sees it: INNER, or with --identity caller
-            // root of C's namespace, which X maps back to the caller.
-            if plan.workload.is_some() {
-                crate::identity::INNER
-            } else {
-                0
-            },
-            plan.home
-                .as_deref()
-                .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME)),
-        )?;
-        for path in &hide {
-            hide_path(path)?;
-        }
+        enter_native_root(plan, files)?;
     } else {
         setup_files(plan, files)?;
     }

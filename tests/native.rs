@@ -1372,3 +1372,252 @@ fn json_after(stdout: &str) -> serde_json::Value {
         .and_then(|i| serde_json::from_str(&stdout[i..]).ok())
         .unwrap_or_default()
 }
+
+/// A directory for one test's grant, under the target's own temporary
+/// directory: made afresh, so modes are as the test sets them.
+fn grant_dir(name: &str) -> std::path::PathBuf {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("grant-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap_or_else(|e| panic!("mkdir: {e}"));
+    dir
+}
+
+#[test]
+fn native_shows_a_grant_read_only_at_its_host_path_with_a_closed_file_readable() {
+    use std::os::unix::fs::PermissionsExt as _;
+    require_native!();
+    let dir = grant_dir("basic");
+    let closed = dir.join("sub/closed");
+    std::fs::write(&closed, "closed-content").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o640))
+        .unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(&closed, dir.join("abs-link")).unwrap_or_else(|e| panic!("{e}"));
+    let suid = dir.join("suid-id");
+    std::fs::copy("/usr/bin/id", &suid).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&suid, std::fs::Permissions::from_mode(0o4755))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let d = dir.display();
+    let script = format!(
+        "echo \"closed=$(cat '{d}/sub/closed')\"; echo \"link=$(cat '{d}/abs-link')\"; \
+         touch '{d}/new'; echo write=$?; echo \"suid=$('{d}/suid-id' -u)\"; \
+         echo \"flags=$(awk '$5 == \"{d}\" {{print $6}}' /proc/self/mountinfo)\"; \
+         echo \"top=$(ls -A / | tr '\\n' ' ')\""
+    );
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--ro",
+        ])
+        .arg(&dir)
+        .args(["--", "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    // With --json the command's own output goes to stderr.
+    let line = |k: &str| line_of(&stderr, k);
+    assert_eq!(line("closed="), "closed-content", "{stderr}");
+    assert_eq!(line("link="), "closed-content", "{stderr}");
+    assert_eq!(line("write="), "1", "{stderr}");
+    assert!(stderr.contains("Read-only file system"), "{stderr}");
+    assert_eq!(
+        line("suid="),
+        playpen::identity::INNER.to_string(),
+        "{stderr}"
+    );
+    let flags = line("flags=");
+    for f in ["ro", "nosuid", "nodev"] {
+        assert!(flags.split(',').any(|x| x == f), "{f} missing: {flags}");
+    }
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(
+        report["substituted"],
+        serde_json::json!([closed.display().to_string()]),
+        "{report}"
+    );
+    assert_eq!(
+        report["granted"],
+        serde_json::json!([dir.display().to_string()]),
+        "{report}"
+    );
+    // The host's file is as it was.
+    let mode = std::fs::metadata(&closed).map_or(0, |m| m.permissions().mode() & 0o777);
+    assert_eq!(mode, 0o640);
+    assert!(!dir.join("new").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_refuses_grants_that_would_undo_the_root_before_anything_runs() {
+    require_native!();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let closed = grant_dir("closed-dir");
+    let inner = closed.join("sub");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let closed_s = closed.display().to_string();
+    for (profile, path, why) in [
+        ("native", home.as_str(), "is or holds your home"),
+        ("native", "/", "would bring in the whole host"),
+        (
+            "native",
+            "/nonexistent-playpen-grant",
+            "No such file or directory",
+        ),
+        ("native", "/usr/lib", "is under /usr"),
+        ("native", "/etc", "the private root makes /etc"),
+        (
+            "native",
+            closed_s.as_str(),
+            "could not list or search 1 granted directory",
+        ),
+        (
+            "default",
+            "/usr/lib",
+            "--ro applies only to --profile native",
+        ),
+    ] {
+        let out = run(
+            profile,
+            &[
+                "--no-network",
+                "--ro",
+                path,
+                "--",
+                "sh",
+                "-c",
+                "echo command-ran",
+            ],
+        );
+        let stderr = text(&out.stderr);
+        assert_ne!(out.status.code(), Some(0), "{path}: {stderr}");
+        assert!(stderr.contains(why), "{path}: {stderr}");
+        assert!(stderr.contains("nothing was run"), "{path}: {stderr}");
+        assert!(!text(&out.stdout).contains("command-ran"), "{path}");
+    }
+    let _ = std::fs::remove_dir_all(&closed);
+}
+
+#[test]
+fn native_builds_a_crate_offline_from_granted_toolchain_and_registry() {
+    require_native!();
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let registry = home.join(".cargo/registry");
+    let has_fnv = std::fs::read_dir(registry.join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|index| index.path().join("fnv-1.0.7").is_dir());
+    let cargo = std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("cargo").exists()));
+    if !(has_fnv && cargo && home.join(".rustup").is_dir()) {
+        eprintln!("SKIPPED: needs cargo on PATH, ~/.rustup and fnv 1.0.7 in ~/.cargo/registry");
+        return;
+    }
+    // Where cargo comes from ~/.cargo/bin (rustup's own install), grant it
+    // too; a distribution's rustup keeps its proxies under /usr.
+    let mut grants = vec![registry, home.join(".rustup")];
+    if home.join(".cargo/bin").is_dir() {
+        grants.push(home.join(".cargo/bin"));
+    }
+    let dir = grant_dir("fnv");
+    let script = dir.join("build.sh");
+    std::fs::write(
+        &script,
+        "set -e\ncd /tmp\ncargo new --vcs none -q t\ncd t\nprintf 'fnv = \"=1.0.7\"\\n' >> Cargo.toml\n\
+         printf 'fn main() { let mut m = fnv::FnvHashMap::default(); m.insert(1, \"fnv-used\"); println!(\"{}\", m[&1]); }\\n' > src/main.rs\n\
+         cargo build --offline -q\n./target/debug/t\n",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--ro",
+        ])
+        .arg(&dir)
+        .args(
+            grants
+                .iter()
+                .flat_map(|g| [std::ffi::OsStr::new("--ro"), g.as_os_str()]),
+        )
+        .arg("--")
+        .arg("sh")
+        .arg(&script)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.lines().any(|l| l == "fnv-used"), "{stderr}");
+    let report = json_after(&text(&out.stdout));
+    let fnv_copies = report["substituted"].as_array().map_or(0, |a| {
+        a.iter()
+            .filter(|p| p.as_str().is_some_and(|p| p.contains("/fnv-1.0.7/")))
+            .count()
+    });
+    assert!(
+        fnv_copies > 0,
+        "the report lists no substituted fnv file: {report}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_refuses_the_account_home_as_a_grant_whatever_home_says() {
+    require_native!();
+    let account = nix::unistd::User::from_uid(nix::unistd::getuid())
+        .ok()
+        .flatten()
+        .map_or_else(std::path::PathBuf::new, |u| u.dir);
+    assert!(
+        account.is_dir(),
+        "no account home to test with: {account:?}"
+    );
+    for identity in ["subordinate", "caller"] {
+        for home in [Some("/nonexistent-home"), Some("/tmp"), None] {
+            let mut cmd = Command::new(BIN);
+            cmd.args([
+                "run",
+                "--profile",
+                "native",
+                "--identity",
+                identity,
+                "--no-network",
+                "--ro",
+            ])
+            .arg(&account)
+            .args(["--", "sh", "-c", "echo command-ran"])
+            .stdin(Stdio::null());
+            match home {
+                Some(h) => cmd.env("HOME", h),
+                None => cmd.env_remove("HOME"),
+            };
+            let out = cmd
+                .output()
+                .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+            let stderr = text(&out.stderr);
+            assert_ne!(out.status.code(), Some(0), "{identity} {home:?}: {stderr}");
+            assert!(
+                stderr.contains("is or holds your home"),
+                "{identity} {home:?}: {stderr}"
+            );
+            assert!(
+                !text(&out.stdout).contains("command-ran"),
+                "{identity} {home:?}"
+            );
+        }
+    }
+}

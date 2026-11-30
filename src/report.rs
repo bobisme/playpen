@@ -139,6 +139,15 @@ pub struct Report {
     /// where it is always the caller's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<&'static str>,
+    /// Under `--profile native`: the `--ro` grants, canonical. Absent when
+    /// there are none. Never in the shareable report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub granted: Vec<String>,
+    /// Files in the grants that the command's ID could not read, shown
+    /// inside as readable copies. Absent when there are none. Never in the
+    /// shareable report.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub substituted: Vec<String>,
     /// The sandbox's VSOCK mode, as playpen read it in the sandbox's
     /// network namespace (see [`crate::vsock::Mode::name`]): `"local"`,
     /// `"unavailable"`, `"not_confined"`, or `"global"` when the run
@@ -638,6 +647,8 @@ mod tests {
             lookups_error: None,
             socket_guard: "landlock",
             identity: None,
+            granted: Vec::new(),
+            substituted: Vec::new(),
             vsock: Some("local"),
             exposed: vec![],
             display: false,

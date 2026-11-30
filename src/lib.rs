@@ -25,6 +25,7 @@ pub mod doctor;
 pub mod environ;
 pub mod fixture;
 mod grant_use;
+pub mod grants;
 pub mod identity;
 pub mod landlock;
 pub mod live_drops;

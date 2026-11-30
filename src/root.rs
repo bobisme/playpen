@@ -197,6 +197,12 @@ fn unescape(field: &str) -> String {
 /// Refuses a `source` with mounts below it: a bind remount changes only the
 /// top mount, so they would come in with their own flags, writable perhaps.
 fn bind_ro(source: &str, target: &str) -> Result<(), String> {
+    bind_ro_from(source, source, target)
+}
+
+/// [`bind_ro`] from `from` (a `/proc/self/fd` path, say) of what is at
+/// `source` in the host's view, which the submount check reads.
+fn bind_ro_from(source: &str, from: &str, target: &str) -> Result<(), String> {
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")
         .map_err(|e| err("read /proc/self/mountinfo", e))?;
     let below = mounts_below(&mountinfo, source);
@@ -207,7 +213,7 @@ fn bind_ro(source: &str, target: &str) -> Result<(), String> {
         ));
     }
     mount(
-        Some(source),
+        Some(from),
         target,
         None::<&str>,
         MsFlags::MS_BIND,
@@ -248,6 +254,220 @@ fn mkdir(path: &str, mode: u32) -> Result<(), String> {
         .map_err(|e| err(&format!("chmod {path}"), e))
 }
 
+/// The `--ro` grants ([`crate::grants`]): canonical host paths, shallowest
+/// first, and the files in them to show as readable copies.
+pub struct Grants<'a> {
+    /// The granted objects.
+    pub paths: &'a [crate::grants::Object],
+    /// Files in them the command's ID could not read.
+    pub substitutes: &'a [crate::grants::Object],
+}
+
+/// Where readable copies are made before they are bound into place: a
+/// tmpfs of its own, detached once they are.
+const COPIES: &str = "/.playpen-copies";
+
+/// Makes the mount point of a grant at `target` below [`BUILD`]: its
+/// missing parents 0755, owned by the command where they lie in its `home`
+/// (they stay empty but for what the command writes), then the point itself.
+fn grant_point(
+    target: &std::path::Path,
+    is_dir: bool,
+    owner: u32,
+    home: &str,
+) -> Result<(), String> {
+    let mut path = std::path::PathBuf::from("/");
+    let parents: Vec<_> = target.components().skip(1).collect();
+    for (i, part) in parents.iter().enumerate() {
+        path.push(part);
+        let inside = at_build(&path);
+        if fs::symlink_metadata(&inside).is_ok() {
+            continue;
+        }
+        if i + 1 == parents.len() && !is_dir {
+            fs::write(&inside, "").map_err(|e| err(&format!("create {inside}"), e))?;
+        } else {
+            mkdir(&inside, 0o755)?;
+        }
+        if path.starts_with(home) {
+            nix::unistd::chown(
+                inside.as_str(),
+                Some(nix::unistd::Uid::from_raw(owner)),
+                Some(nix::unistd::Gid::from_raw(owner)),
+            )
+            .map_err(|e| err(&format!("chown {inside}"), e))?;
+        }
+    }
+    Ok(())
+}
+
+fn at_build(path: &std::path::Path) -> String {
+    format!("{BUILD}{}", path.display())
+}
+
+/// The grants and substitutes, opened in the host's view before the root
+/// covers it: `O_PATH` for each grant, read-only for each substitute.
+struct Held {
+    grants: Vec<(std::os::fd::OwnedFd, bool)>,
+    substitutes: Vec<fs::File>,
+}
+
+impl Held {
+    /// Opens each grant from `/` and each substitute beneath its grant,
+    /// following no link and, for a substitute, crossing no mount; each must
+    /// be the object P checked (`dev`, `ino`), of the same type.
+    fn open(grants: &Grants<'_>) -> Result<Self, String> {
+        use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+        let mut held = Self {
+            grants: Vec::new(),
+            substitutes: Vec::new(),
+        };
+        let root = fs::File::open("/").map_err(|e| err("open /", e))?;
+        for g in grants.paths {
+            let fd = openat2(
+                &root,
+                g.path.as_path(),
+                OpenHow::new()
+                    .flags(OFlag::O_PATH | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW)
+                    .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_MAGICLINKS),
+            )
+            .map_err(|e| {
+                err(
+                    &format!(
+                        "open the grant {} without following a link",
+                        g.path.display()
+                    ),
+                    e,
+                )
+            })?;
+            let st = same_object(&fd, g)?;
+            let kind = st.st_mode & libc::S_IFMT;
+            if kind != libc::S_IFDIR && kind != libc::S_IFREG {
+                return Err(err(
+                    &format!("the grant {}", g.path.display()),
+                    "not a directory or regular file",
+                ));
+            }
+            held.grants.push((fd, kind == libc::S_IFDIR));
+        }
+        for sub in grants.substitutes {
+            // The deepest grant holding it: the substitute is opened beneath it.
+            let (owner, rel) = grants
+                .paths
+                .iter()
+                .zip(&held.grants)
+                .filter_map(|(g, (fd, _))| sub.path.strip_prefix(&g.path).ok().map(|r| (fd, r)))
+                .min_by_key(|(_, r)| r.components().count())
+                .ok_or_else(|| err(&format!("{}", sub.path.display()), "not in a grant"))?;
+            // O_PATH first: opening a FIFO or device put there since would
+            // block or act on it. Its type and identity are checked before
+            // it is opened for reading.
+            let fd = openat2(
+                owner,
+                rel,
+                OpenHow::new()
+                    .flags(OFlag::O_PATH | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW)
+                    .resolve(
+                        ResolveFlag::RESOLVE_BENEATH
+                            | ResolveFlag::RESOLVE_NO_SYMLINKS
+                            | ResolveFlag::RESOLVE_NO_XDEV,
+                    ),
+            )
+            .map_err(|e| err(&format!("open {} beneath its grant", sub.path.display()), e))?;
+            let st = same_object(&fd, sub)?;
+            if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+                return Err(err(
+                    &format!("{}", sub.path.display()),
+                    "no longer a regular file",
+                ));
+            }
+            // Reopened through the held descriptor: the same inode, now read.
+            let file = fs::File::open(fd_path(&fd))
+                .map_err(|e| err(&format!("open {} for reading", sub.path.display()), e))?;
+            same_object(
+                &std::os::fd::OwnedFd::from(file.try_clone().map_err(|e| err("dup", e))?),
+                sub,
+            )?;
+            held.substitutes.push(file);
+        }
+        Ok(held)
+    }
+}
+
+/// Refuses an object that is not the one P checked.
+fn same_object(
+    fd: &std::os::fd::OwnedFd,
+    want: &crate::grants::Object,
+) -> Result<libc::stat, String> {
+    let st =
+        nix::sys::stat::fstat(fd).map_err(|e| err(&format!("stat {}", want.path.display()), e))?;
+    if st.st_dev == want.dev && st.st_ino == want.ino {
+        Ok(st)
+    } else {
+        Err(format!(
+            "--ro: {} changed between playpen's check and its use (another object is there now); nothing was granted",
+            want.path.display()
+        ))
+    }
+}
+
+fn fd_path(fd: &impl std::os::fd::AsRawFd) -> String {
+    format!("/proc/self/fd/{}", fd.as_raw_fd())
+}
+
+/// Binds each grant read-only at its host path, then a readable copy over
+/// each substitute.
+fn mount_grants(grants: &Grants<'_>, held: &Held, owner: u32, home: &str) -> Result<(), String> {
+    for (g, (fd, is_dir)) in grants.paths.iter().zip(&held.grants) {
+        let host = g.path.to_str().ok_or("a granted path is not UTF-8")?;
+        grant_point(&g.path, *is_dir, owner, home)?;
+        bind_ro_from(host, &fd_path(fd), &at_build(&g.path))?;
+    }
+    if grants.substitutes.is_empty() {
+        return Ok(());
+    }
+    let copies = format!("{BUILD}{COPIES}");
+    mkdir(&copies, 0o755)?;
+    tmpfs(
+        &copies,
+        &format!("size={},mode=0755", crate::grants::COPY_CAP + 1024 * 1024),
+    )?;
+    // The cap holds on what is read, not on the sizes P saw.
+    let mut budget = crate::grants::COPY_CAP;
+    for (i, (sub, source)) in grants.substitutes.iter().zip(&held.substitutes).enumerate() {
+        let file = &sub.path;
+        let host = file.to_str().ok_or("a substituted path is not UTF-8")?;
+        let copy = format!("{copies}/{i}");
+        let mode = source
+            .metadata()
+            .map_err(|e| err(&format!("stat {host}"), e))?
+            .permissions()
+            .mode();
+        let mut out = fs::File::create(&copy).map_err(|e| err(&format!("create {copy}"), e))?;
+        let read = std::io::copy(&mut std::io::Read::take(source, budget + 1), &mut out)
+            .map_err(|e| err(&format!("copy {host}"), e))?;
+        if read > budget {
+            return Err(format!(
+                "--ro: the files to show as readable copies grew past {} MiB since playpen's check ({host}); nothing was granted",
+                crate::grants::COPY_CAP / (1024 * 1024)
+            ));
+        }
+        budget -= read;
+        drop(out);
+        // Readable by all; executable by all only if it was by its owner.
+        let exec = if mode & 0o100 == 0 { 0 } else { 0o111 };
+        fs::set_permissions(
+            &copy,
+            fs::Permissions::from_mode((mode & 0o755) | 0o444 | exec),
+        )
+        .map_err(|e| err(&format!("chmod the copy of {host}"), e))?;
+        bind_ro(&copy, &at_build(file))?;
+    }
+    umount2(copies.as_str(), MntFlags::MNT_DETACH)
+        .map_err(|e| err("detach the copies' tmpfs", e))?;
+    fs::remove_dir(&copies).map_err(|e| err(&format!("remove {copies}"), e))
+}
+
 /// Makes `home` and its parents below `build`: the parents 0755, the home
 /// 0700.
 fn make_home(build: &str, home: &str) -> Result<(), String> {
@@ -271,8 +491,16 @@ fn make_home(build: &str, home: &str) -> Result<(), String> {
 ///
 /// # Errors
 /// With the step that failed. Nothing is run then.
-pub fn enter(etc: &EtcFiles<'_>, owner: u32, home: &std::path::Path) -> Result<(), String> {
+pub fn enter(
+    etc: &EtcFiles<'_>,
+    owner: u32,
+    home: &std::path::Path,
+    grants: &Grants<'_>,
+) -> Result<(), String> {
     let home = home.to_str().ok_or("the home path is not UTF-8")?;
+    // The grants are opened first: the tmpfs on BUILD covers the host's
+    // /tmp, where some may lie. They are bound from these descriptors.
+    let held = Held::open(grants)?;
     tmpfs(BUILD, "size=16m,mode=0755")?;
     let at = |p: &str| format!("{BUILD}{p}");
     for (dir, mode) in [
@@ -364,6 +592,7 @@ pub fn enter(etc: &EtcFiles<'_>, owner: u32, home: &std::path::Path) -> Result<(
         Some(nix::unistd::Gid::from_raw(owner)),
     )
     .map_err(|e| err("chown the home", e))?;
+    mount_grants(grants, &held, owner, home)?;
 
     nix::unistd::chdir(BUILD).map_err(|e| err("chdir", e))?;
     nix::unistd::pivot_root(".", ".old").map_err(|e| err("pivot_root", e))?;
@@ -376,6 +605,147 @@ pub fn enter(etc: &EtcFiles<'_>, owner: u32, home: &std::path::Path) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tree for the swap tests: `<base>/outer/sub/f` (0640) and a
+    /// look-alike `<base>/elsewhere/sub/f` holding "private".
+    fn swap_tree(name: &str) -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("playpen-swap-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        for top in ["outer", "elsewhere"] {
+            fs::create_dir_all(base.join(top).join("sub")).unwrap_or_else(|e| panic!("{e}"));
+            fs::write(base.join(top).join("sub/f"), top).unwrap_or_else(|e| panic!("{e}"));
+        }
+        base
+    }
+
+    fn object(path: std::path::PathBuf) -> crate::grants::Object {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = fs::symlink_metadata(&path).unwrap_or_else(|e| panic!("{e}"));
+        crate::grants::Object {
+            path,
+            dev: m.dev(),
+            ino: m.ino(),
+        }
+    }
+
+    fn open_after(base: &std::path::Path, swap: impl FnOnce()) -> Result<(), String> {
+        let grants = [object(base.join("outer"))];
+        let subs = [object(base.join("outer/sub/f"))];
+        swap();
+        Held::open(&Grants {
+            paths: &grants,
+            substitutes: &subs,
+        })
+        .map(|_| ())
+    }
+
+    #[test]
+    fn grants_are_opened_as_checked_or_refused_after_a_swap() {
+        let base = swap_tree("ok");
+        assert_eq!(open_after(&base, || {}), Ok(()));
+        let _ = fs::remove_dir_all(&base);
+
+        // The grant's directory swapped for a link to another directory.
+        let base = swap_tree("grant-link");
+        let e = open_after(&base, || {
+            fs::rename(base.join("outer"), base.join("outer.old"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            std::os::unix::fs::symlink(base.join("elsewhere"), base.join("outer"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .err()
+        .unwrap_or_default();
+        // The final component is opened as the link itself, and refused
+        // as another object.
+        assert!(
+            e.contains("without following a link") || e.contains("changed between"),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        // A parent of the grant swapped for a link: the whole base moves.
+        let base = swap_tree("parent-link");
+        let moved = base.with_extension("moved");
+        let _ = fs::remove_dir_all(&moved);
+        let e = open_after(&base, || {
+            // base becomes a link to a decoy whose outer/sub/f is another
+            // file: only a parent component is a link.
+            fs::rename(&base, &moved).unwrap_or_else(|e| panic!("{e}"));
+            fs::create_dir_all(moved.join("decoy/outer/sub")).unwrap_or_else(|e| panic!("{e}"));
+            fs::write(moved.join("decoy/outer/sub/f"), "private").unwrap_or_else(|e| panic!("{e}"));
+            std::os::unix::fs::symlink(moved.join("decoy"), &base)
+                .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .err()
+        .unwrap_or_default();
+        assert!(e.contains("without following a link"), "{e}");
+        let _ = fs::remove_file(&base);
+        let _ = fs::remove_dir_all(&moved);
+
+        // The grant swapped for another real directory.
+        let base = swap_tree("grant-dir");
+        let e = open_after(&base, || {
+            fs::rename(base.join("outer"), base.join("outer.old"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            fs::rename(base.join("elsewhere"), base.join("outer"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .err()
+        .unwrap_or_default();
+        assert!(
+            e.contains("changed between playpen's check and its use"),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(&base);
+
+        // A directory inside the grant swapped for a link out of it.
+        let base = swap_tree("sub-link");
+        let e = open_after(&base, || {
+            fs::rename(base.join("outer/sub"), base.join("outer/sub.old"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            std::os::unix::fs::symlink(base.join("elsewhere/sub"), base.join("outer/sub"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .err()
+        .unwrap_or_default();
+        assert!(e.contains("beneath its grant"), "{e}");
+        let _ = fs::remove_dir_all(&base);
+
+        // The substitute swapped for a FIFO: refused at once, not blocked
+        // waiting for a writer.
+        let base = swap_tree("sub-fifo");
+        let started = std::time::Instant::now();
+        let e = open_after(&base, || {
+            fs::remove_file(base.join("outer/sub/f")).unwrap_or_else(|e| panic!("{e}"));
+            nix::unistd::mkfifo(
+                &base.join("outer/sub/f"),
+                nix::sys::stat::Mode::from_bits_truncate(0o644),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .err()
+        .unwrap_or_default();
+        assert!(
+            e.contains("changed between playpen's check and its use"),
+            "{e}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let _ = fs::remove_dir_all(&base);
+
+        // The substitute swapped for another file.
+        let base = swap_tree("sub-file");
+        let e = open_after(&base, || {
+            fs::rename(base.join("elsewhere/sub/f"), base.join("outer/sub/f"))
+                .unwrap_or_else(|e| panic!("{e}"));
+        })
+        .err()
+        .unwrap_or_default();
+        assert!(
+            e.contains("changed between playpen's check and its use"),
+            "{e}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn the_root_lists_the_fixed_entries_and_the_hosts_top_directories() {

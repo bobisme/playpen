@@ -377,6 +377,12 @@ struct RunArgs {
     /// otherwise. Repeatable; a later one wins.
     #[arg(long = "env", hide = true, value_name = "NAME[=VALUE]")]
     env: Vec<OsString>,
+    /// Not released yet: with --profile native, show the directory or file
+    /// PATH inside at its host path, read-only, without setuid programs or
+    /// devices. Files the command's ID could not read appear as readable
+    /// copies, listed in the report. Repeatable.
+    #[arg(long = "ro", hide = true, value_name = "PATH")]
+    ro: Vec<PathBuf>,
     /// Not released yet: `native` runs the command as an ID from your
     /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
     #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
@@ -709,6 +715,10 @@ struct Checked {
     workload: Option<crate::identity::Workload>,
     /// `--profile native`.
     native: bool,
+    /// `--ro`, canonical, shallowest first.
+    grants: Vec<crate::grants::Object>,
+    /// Files in the grants shown as readable copies.
+    substitutes: Vec<crate::grants::Object>,
     /// `--env`.
     env: Vec<crate::environ::EnvArg>,
 }
@@ -1078,8 +1088,64 @@ fn hostname_hint(
     )
 }
 
+/// `--env` and `--ro`, checked: the environment options, the grants and the
+/// files to substitute.
+type NativeInputs = (
+    Vec<crate::environ::EnvArg>,
+    Vec<crate::grants::Object>,
+    Vec<crate::grants::Object>,
+);
+
+fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, String> {
+    let env = parse_env(&args.env)?;
+    let (grants, substitutes) = check_grants(args, subordinate)?;
+    Ok((env, grants, substitutes))
+}
+
+/// `--ro`: the grants and, for a subordinate ID, the files to substitute.
+type Granted = (Vec<crate::grants::Object>, Vec<crate::grants::Object>);
+
+fn check_grants(args: &RunArgs, subordinate: bool) -> Result<Granted, String> {
+    if args.ro.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if args.profile != Profile::Native {
+        return Err(
+            "--ro applies only to --profile native: the default profile shows the host's tree as it is"
+                .into(),
+        );
+    }
+    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let private = crate::root::home_for(env_home.as_deref().map(std::path::Path::as_os_str));
+    let homes = crate::grants::homes(env_home.as_deref(), &private)?;
+    let grants = crate::grants::check_all(&args.ro, &homes)?;
+    let substitutes = if subordinate {
+        crate::grants::plan(&grants)?
+    } else {
+        Vec::new()
+    };
+    Ok((grants, substitutes))
+}
+
 fn parse_env(args: &[OsString]) -> Result<Vec<crate::environ::EnvArg>, String> {
     args.iter().map(|a| crate::environ::parse(a)).collect()
+}
+
+/// `--pass`'s directory and `--pass-broker`, as the command would see them.
+fn pass_views(
+    args: &RunArgs,
+    from_pass: Option<&FromPass>,
+    exposed: &[PathBuf],
+) -> Result<(Option<PassDirView>, Option<BrokerView>), String> {
+    let pass_dir = from_pass
+        .map(|p| pass_dir_view(args, p, exposed))
+        .transpose()?;
+    let broker = if args.pass_broker {
+        Some(broker_view(args, exposed)?)
+    } else {
+        None
+    };
+    Ok((pass_dir, broker))
 }
 
 fn check(args: &RunArgs) -> Result<Checked, String> {
@@ -1145,23 +1211,16 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         }
         None => check_hosts(&hosts, &approval).map_err(|e| e.to_string())?,
     }
-    let mut lo_addrs = Vec::new();
-    for a in &args.lo_addr {
-        lo_addrs.push(parse_literal_addr(a).map_err(|e| format!("--lo-addr {a:?}: {e}"))?);
-    }
+    let lo_addrs = args
+        .lo_addr
+        .iter()
+        .map(|a| parse_literal_addr(a).map_err(|e| format!("--lo-addr {a:?}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
     let (exposed, display) = check_exposed(args)?;
-    let pass_dir = from_pass
-        .as_ref()
-        .map(|p| pass_dir_view(args, p, &exposed))
-        .transpose()?;
-    let broker = if args.pass_broker {
-        Some(broker_view(args, &exposed)?)
-    } else {
-        None
-    };
+    let (pass_dir, broker) = pass_views(args, from_pass.as_ref(), &exposed)?;
     sandbox::check_stdio(!args.without_landlock)?;
     let workload = native_workload(args)?;
-    let env = parse_env(&args.env)?;
+    let (env, grants, substitutes) = native_inputs(args, workload.is_some())?;
     Ok(Checked {
         fixture: args
             .fixture
@@ -1178,8 +1237,10 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         broker,
         exposed,
         display,
-        workload,
         native: args.profile == Profile::Native,
+        grants,
+        substitutes,
+        workload,
         env,
     })
 }
@@ -1483,6 +1544,25 @@ fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
         env.push(format!("--env {}", added.join(", ")));
     }
     out.push(format!("environment: only {}", env.join(", and ")));
+    if !c.grants.is_empty() {
+        let paths: Vec<String> = c
+            .grants
+            .iter()
+            .map(|g| g.path.display().to_string())
+            .collect();
+        let mut line = format!(
+            "read-only at their host paths, without setuid programs or devices: {} (their parent directories' names are visible inside)",
+            paths.join(", ")
+        );
+        if !c.substitutes.is_empty() {
+            let _ = write!(
+                line,
+                "; {} file(s) your subordinate ID could not read are shown as readable copies, listed in the report",
+                c.substitutes.len()
+            );
+        }
+        out.push(line);
+    }
     if !args.hide.is_empty() {
         out.push(format!(
             "hidden: {} (masked where the private root brings them in, as below /usr; absent otherwise)",
@@ -1990,6 +2070,8 @@ fn base_report(args: &RunArgs) -> Report {
         },
         // Set only once the command is known to have run (below).
         identity: None,
+        granted: Vec::new(),
+        substituted: Vec::new(),
         vsock: None,
         exposed: args
             .expose
@@ -2286,6 +2368,16 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             "pasta (from the passt package) was not found; install it, set PLAYPEN_PASTA, or use --no-network; nothing was run".into(),
         );
     };
+    report.granted = checked
+        .grants
+        .iter()
+        .map(|g| g.path.display().to_string())
+        .collect();
+    report.substituted = checked
+        .substitutes
+        .iter()
+        .map(|g| g.path.display().to_string())
+        .collect();
     report.exposed = checked
         .exposed
         .iter()
@@ -2375,6 +2467,8 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         state_dir,
         workload: checked.workload.clone(),
         native: checked.native,
+        grants: checked.grants.clone(),
+        substitutes: checked.substitutes.clone(),
         home: checked
             .native
             .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
