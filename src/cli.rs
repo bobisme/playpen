@@ -401,6 +401,22 @@ struct RunArgs {
     /// discarded when the run ends.
     #[arg(long = "workspace-copy", hide = true, value_name = "DIR")]
     workspace_copy: Option<PathBuf>,
+    /// Not released yet: with --profile native, the most memory the
+    /// command's processes may use together, in bytes or with K, M, G or T
+    /// (default 8G); past it the run is killed and the report says it ran
+    /// out of memory. Swap is not used.
+    #[arg(long = "memory-max", hide = true, value_name = "SIZE")]
+    memory_max: Option<String>,
+    /// Not released yet: with --profile native, the most processes and
+    /// threads the command may have at once (default 4096); past it new
+    /// ones are refused.
+    #[arg(long = "tasks-max", hide = true, value_name = "N")]
+    tasks_max: Option<u64>,
+    /// Not released yet: with --profile native, run without the memory and
+    /// task ceilings, for a host whose user manager delegates no cgroup
+    /// (the report says so).
+    #[arg(long = "without-limits", hide = true)]
+    without_limits: bool,
     /// Not released yet: `native` runs the command as an ID from your
     /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
     #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
@@ -749,6 +765,8 @@ struct Checked {
     workspace: Option<crate::grants::Object>,
     /// `--env`.
     env: Vec<crate::environ::EnvArg>,
+    /// `--profile native`: the run's memory and task ceilings.
+    limits: Option<crate::cgroup::Limits>,
 }
 
 /// With `--pass-broker`: the hallpass state directory the broker writes
@@ -1125,6 +1143,7 @@ struct NativeInputs {
     grants: Vec<crate::grants::Object>,
     substitutes: Vec<crate::grants::Object>,
     workspace: Option<crate::grants::Object>,
+    limits: Option<crate::cgroup::Limits>,
 }
 
 fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, String> {
@@ -1136,7 +1155,43 @@ fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, Stri
         grants,
         substitutes,
         workspace,
+        limits: check_limits(args)?,
     })
+}
+
+/// `--memory-max` and `--tasks-max`: the native profile's ceilings, its
+/// defaults where not given; refused without the profile (bn-3pl).
+fn check_limits(args: &RunArgs) -> Result<Option<crate::cgroup::Limits>, String> {
+    if args.profile != Profile::Native {
+        if args.memory_max.is_some() || args.tasks_max.is_some() || args.without_limits {
+            return Err(
+                "--memory-max, --tasks-max and --without-limits are for --profile native: the default profile runs in no cgroup of its own"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    }
+    if args.without_limits {
+        if args.memory_max.is_some() || args.tasks_max.is_some() {
+            return Err("--without-limits contradicts --memory-max and --tasks-max".into());
+        }
+        return Ok(None);
+    }
+    let memory_max = args
+        .memory_max
+        .as_deref()
+        .map(crate::cgroup::parse_size)
+        .transpose()
+        .map_err(|e| format!("--memory-max: {e}"))?
+        .unwrap_or(crate::cgroup::DEFAULT_MEMORY_MAX);
+    let tasks_max = args.tasks_max.unwrap_or(crate::cgroup::DEFAULT_TASKS_MAX);
+    if tasks_max == 0 {
+        return Err("--tasks-max 0 would leave the command no process".into());
+    }
+    Ok(Some(crate::cgroup::Limits {
+        memory_max,
+        tasks_max,
+    }))
 }
 
 /// How long a native run spends removing what killed runs left before it
@@ -1457,12 +1512,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
     let (pass_dir, broker) = pass_views(args, from_pass.as_ref(), &exposed)?;
     sandbox::check_stdio(!args.without_landlock)?;
     let workload = native_workload(args)?;
-    let NativeInputs {
-        env,
-        grants,
-        substitutes,
-        workspace,
-    } = native_inputs(args, workload.is_some())?;
+    let inputs = native_inputs(args, workload.is_some())?;
     Ok(Checked {
         fixture: args
             .fixture
@@ -1480,11 +1530,12 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         exposed,
         display,
         native: args.profile == Profile::Native,
-        grants,
-        substitutes,
-        workspace,
+        grants: inputs.grants,
+        substitutes: inputs.substitutes,
+        workspace: inputs.workspace,
         workload,
-        env,
+        env: inputs.env,
+        limits: inputs.limits,
     })
 }
 
@@ -1792,6 +1843,20 @@ fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
         env.push(format!("--env {}", added.join(", ")));
     }
     out.push(format!("environment: only {}", env.join(", and ")));
+    out.push(c.limits.map_or_else(
+        || "no memory or task ceilings (--without-limits)".to_owned(),
+        |l| {
+            format!(
+                "memory: at most {} for all the command's processes, no swap; tasks: at most {} (a cgroup the user manager delegates; your own session could raise them)",
+                crate::cgroup::Usage {
+                    memory_max: l.memory_max,
+                    ..crate::cgroup::Usage::default()
+                }
+                .memory_text(),
+                l.tasks_max
+            )
+        },
+    ));
     if !c.grants.is_empty() {
         let paths: Vec<String> = c
             .grants
@@ -2329,6 +2394,8 @@ fn base_report(args: &RunArgs) -> Report {
         workspace: None,
         vsock: None,
         launcher_death: None,
+        resources: None,
+        without_limits: false,
         exposed: args
             .expose
             .iter()
@@ -2780,6 +2847,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         // file rules on.
         test_open_dir: sandbox::TestOpenDir::from_env(checked.native)
             .unwrap_or(sandbox::TestOpenDir::Absent),
+        limits: checked.limits,
     };
     if std::env::var_os(STOP_BEFORE_LAUNCH).is_some() {
         let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
@@ -2880,6 +2948,15 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     }
     report.refused_after_end = result.refused_after_end;
     report.uncounted = result.uncounted;
+    report.resources = result.resources;
+    if let Some(line) = report
+        .resources
+        .as_ref()
+        .and_then(crate::cgroup::Usage::not_closed)
+    {
+        report.message.get_or_insert(line);
+    }
+    report.without_limits = args.without_limits;
     if let Some(b) = report.pass.as_mut().and_then(|p| p.broker.as_mut()) {
         b.activity = result.broker;
     }
@@ -2900,6 +2977,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     let code = apply_drop_assertion(&mut report, code, args.fail_on_drop);
     let code = tripwire::exit_status(report.on_drop.as_ref(), code);
     let code = workspace_exit_status(report.workspace.as_ref(), code);
+    let code = resources_exit_status(report.resources.as_ref(), code);
     report.playpen_exit_status = code;
     say!("{}", text_summary(&report));
     finish(report_file.as_mut(), &mut report)
@@ -2913,6 +2991,16 @@ pub(crate) fn workspace_exit_status(
     code: i32,
 ) -> i32 {
     if code == 0 && workspace.is_some_and(|w| !w.removed) {
+        EXIT_ERROR
+    } else {
+        code
+    }
+}
+
+/// A run whose cgroup was not closed never exits 0, as for a copy left
+/// (review cr-1bqx8p).
+pub(crate) fn resources_exit_status(resources: Option<&crate::cgroup::Usage>, code: i32) -> i32 {
+    if code == 0 && resources.is_some_and(|r| r.cleanup.is_some()) {
         EXIT_ERROR
     } else {
         code

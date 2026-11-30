@@ -691,6 +691,26 @@ playpen itself, may also be read and run. The profile needs every file
 right of Landlock ABI 9; on a kernel that lacks one it is refused, and
 the message names the rights missing.
 
+**Memory and tasks under `--profile native`.** The command's processes run
+in a cgroup that the user's systemd manager delegates to playpen: playpen
+asks it for a transient scope with `busctl --user` and puts every process
+of the sandbox in a group there with at most `--memory-max` of memory
+(default 8G; K, M, G and T are powers of 1024), no swap, and at most
+`--tasks-max` processes and threads (default 4096). Past the memory
+ceiling the kernel kills a process of the command, normally the largest,
+and playpen says the command ran out of memory (or, when the run never reached its own ceiling, that the shortage was outside the run, on the host or in a group above it such as your session); past the task ceiling new
+processes and threads are refused. playpen itself, its witness and the
+pass broker run in a sibling group, outside the ceilings. The report's
+`resources` gives the ceilings, the delegated controllers, the peaks, the
+processes killed for memory and the tasks refused. The ceilings bound the
+command, not you: your own session could raise them. Without a user
+manager to ask (no `DBUS_SESSION_BUS_ADDRESS` or `XDG_RUNTIME_DIR/bus`),
+without the `memory` and `pids` controllers delegated, or with no
+`memory.swap.max` to close swap (swap accounting off, whether or not swap
+is on now), the profile is refused; each ceiling is read back before the command starts; `--without-limits` runs it without ceilings, and the start line
+and the report say so. The scope ends with playpen, and the user manager
+removes it.
+
 **System calls under `--profile native`.** The command and everything it
 starts run under a seccomp filter, installed on every thread just before
 the command starts. It refuses, with `EPERM`: mounting and the new mount
@@ -1852,6 +1872,8 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `socket_guard` | `"landlock"` or `"mounts_only"` | how host Unix sockets were kept from the command; `"mounts_only"` with `--without-landlock` |
 | `vsock` | `"local"`, `"unavailable"`, `"not_confined"`, `"global"`, or null | the VM sockets (AF_VSOCK) of the sandbox, as C read `/proc/sys/net/vsock/ns_mode` in the sandbox's network namespace (section 5, step 4): `"local"`, they reach only VM sockets of the sandbox; `"unavailable"`, the kernel cannot create them; `"not_confined"`, the kernel has them and no VSOCK namespace mode (before Linux 7.0); `"global"`, the sandbox did not get mode `local` and nothing was run (`outcome: "not_started"`). Null when no sandbox namespace was made (a refusal before step 4). Not in the shareable report |
 | `launcher_death` | `"pidfd_autokill"`, `"parent_death_signals"`, or absent | under `--profile native`, what ends the run if playpen itself dies: `"pidfd_autokill"`, the kernel (Linux 7.1 and later), because playpen holds the pidfd of the sandbox's first process, created with `CLONE_PIDFD_AUTOKILL` as PID 1 of its own PID namespace; `"parent_death_signals"` on an older kernel, where a chain of parent-death signals and the first process watching playpen's pipe do it. Absent without `--profile native`, and when the run stopped before its command was released. Not in the shareable report |
+| `resources` | object or absent | under `--profile native` with ceilings: `memory_max` and `tasks_max` as set, `controllers` (those the user manager delegated), `memory_peak` (bytes) and `tasks_peak`, `oom_kills` (processes the kernel killed for memory, at the ceiling or in a host-wide shortage), `ceiling_ooms` (times the run reached its own memory ceiling; a kill with none of these was for a shortage outside the run, and playpen says so) and `tasks_refused` (task creations refused at the task ceiling), each `null` when it could not be read; `cleanup` when the run's group could not be removed. Absent without the profile, with `--without-limits`, and when the run did not start |
+| `without_limits` | `true` or absent | `--without-limits`: a native run with no memory or task ceilings |
 | `exposed` | array of strings | every exposed path (`--expose` and `--display`), canonical once checked; the `--expose` values as typed when refused |
 | `private_tty` | bool | whether the command had a private controlling terminal: requested with `--private-tty`, or the native profile's default at a prompt |
 | `live_drops` | bool | `--live-drops` was given: new dropped destinations were printed on stderr while the command ran. `dropped` is read at teardown either way |

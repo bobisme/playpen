@@ -165,6 +165,15 @@ pub struct Report {
     /// shareable report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher_death: Option<&'static str>,
+    /// Under `--profile native`: the run's memory and task ceilings, the
+    /// controllers the user manager delegated, and what the run's cgroup
+    /// recorded (bn-3pl). Absent without the profile, and when the run did
+    /// not start.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<crate::cgroup::Usage>,
+    /// `--without-limits`: a native run with no memory or task ceilings.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub without_limits: bool,
     /// Host paths the command was let reach (`--expose` and `--display`),
     /// canonical once checked; as typed when refused.
     pub exposed: Vec<String>,
@@ -300,6 +309,17 @@ pub fn stamp(at: time::OffsetDateTime) -> String {
         .unwrap_or_else(|_| at.unix_timestamp().to_string())
 }
 
+/// The lines of the run's cgroup (bn-3pl): a kill for memory, and a group
+/// that was not closed.
+fn resources_summary(out: &mut String, r: &Report) {
+    let Some(u) = r.resources.as_ref() else {
+        return;
+    };
+    for line in u.out_of_memory().into_iter().chain(u.not_closed()) {
+        let _ = writeln!(out, "playpen: {line}");
+    }
+}
+
 /// The closing text summary for stderr.
 #[must_use]
 pub fn text_summary(r: &Report) -> String {
@@ -338,6 +358,7 @@ pub fn text_summary(r: &Report) -> String {
         }
         (None, None) => {}
     }
+    resources_summary(&mut out, r);
     workspace_summary(&mut out, r);
     match (&r.dropped, &r.dropped_error) {
         (Some(d), _)
@@ -707,6 +728,8 @@ mod tests {
             workspace: None,
             vsock: Some("local"),
             launcher_death: None,
+            resources: None,
+            without_limits: false,
             exposed: vec![],
             display: false,
             new_session: false,

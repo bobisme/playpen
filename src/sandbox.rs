@@ -221,6 +221,9 @@ pub struct Plan {
     pub env: Vec<crate::environ::EnvArg>,
     /// `PLAYPEN_TEST_OPEN_DIR`, for the tests only (bn-cwk).
     pub test_open_dir: TestOpenDir,
+    /// Under `--profile native`: the memory and task ceilings of the run's
+    /// cgroup ([`crate::cgroup`]).
+    pub limits: Option<crate::cgroup::Limits>,
 }
 
 /// For the tests only (`PLAYPEN_TEST_OPEN_DIR=on`, bn-cwk): a
@@ -429,6 +432,9 @@ pub struct RunResult {
     /// ruleset could count them; `None` when every address family had a
     /// route (see [`crate::routes`]).
     pub uncounted: Option<String>,
+    /// Under `--profile native`: what the run's cgroup recorded
+    /// ([`crate::cgroup`]).
+    pub resources: Option<crate::cgroup::Usage>,
 }
 
 /// Whether egress was closed in the firewall when playpen began to stop
@@ -1040,25 +1046,15 @@ fn run_sandbox(
     private_terminal_requested: bool,
 ) -> Result<RunResult, RunError> {
     let not_started = RunError::NotStarted;
-    match thread_count() {
-        Ok(1) => {}
-        Ok(n) => {
-            return Err(not_started(format!(
-                "playpen must be single-threaded to create a user namespace, but has {n} threads"
-            )));
-        }
-        Err(e) => return Err(not_started(e)),
-    }
-    if getuid().is_root() {
-        return Err(not_started(
-            "playpen is meant to run as an ordinary user, not root; run it without sudo".to_owned(),
-        ));
-    }
-    if let Some(refusal) = landlock_refusal(plan) {
-        return Err(not_started(refusal));
-    }
-    cloexec_inherited_fds().map_err(not_started)?;
-    waitable_children().map_err(not_started)?;
+    admit(plan).map_err(not_started)?;
+    // Before anything is forked, so that P alone moves into the scope and
+    // what P starts after this (the broker, the witness) runs in its
+    // group, outside the command's ceilings (bn-3pl).
+    let group = plan
+        .limits
+        .map(crate::cgroup::setup)
+        .transpose()
+        .map_err(|e| not_started(format!("{e}; --without-limits runs without them")))?;
     // B is forked first, while P is single-threaded and holds no pipe to
     // the sandbox; B's threads never fork.
     let broker = crate::broker::start_for(plan).map_err(not_started)?;
@@ -1097,6 +1093,14 @@ fn run_sandbox(
 
     match fork_checked().map_err(not_started)? {
         ForkResult::Child => {
+            // First: every process of the sandbox starts from C, in the
+            // run's group.
+            if let Some(g) = &group
+                && let Err(e) = crate::cgroup::join(&g.procs)
+            {
+                write_line(&up_w, &format!("fail {e}"));
+                exit_now(1);
+            }
             events.in_setup_child();
             close_broker_fds(plan, broker.as_ref());
             drop((up_r, down_w, control_w, sigfd, hold_p));
@@ -1141,9 +1145,67 @@ fn run_sandbox(
                 broker,
                 hold: hold_p,
             };
-            parent(plan, child, &sigfd, channels, events, job, private_tty)
+            let result = parent(plan, child, &sigfd, channels, events, job, private_tty);
+            with_usage(result, group.map(crate::cgroup::RunGroup::finish))
         }
     }
+}
+
+/// The run's result with what its cgroup recorded (bn-3pl). At the
+/// memory ceiling the kernel may kill a stage rather than the command;
+/// then the failure says why the run ended. A group that was not closed
+/// is said on every outcome (review cr-1bqx8p).
+fn with_usage(
+    result: Result<RunResult, RunError>,
+    usage: Option<crate::cgroup::Usage>,
+) -> Result<RunResult, RunError> {
+    match result {
+        Ok(mut r) => {
+            r.resources = usage;
+            Ok(r)
+        }
+        Err(RunError::Failed(m)) => Err(RunError::Failed(with_notes(m, usage.as_ref(), true))),
+        Err(RunError::NotStarted(m)) => {
+            Err(RunError::NotStarted(with_notes(m, usage.as_ref(), false)))
+        }
+    }
+}
+
+/// A failure's message with what the run's cgroup says: why the run may
+/// have ended (`oom`), and that the group was not closed.
+fn with_notes(m: String, usage: Option<&crate::cgroup::Usage>, oom: bool) -> String {
+    let notes = usage.into_iter().flat_map(|u| {
+        oom.then(|| u.out_of_memory())
+            .flatten()
+            .into_iter()
+            .chain(u.not_closed())
+    });
+    notes.fold(m, |m, n| format!("{m}; {n}"))
+}
+
+/// P's checks and settings before it starts anything: one thread, not
+/// root, the Landlock the plan needs, inherited descriptors closed on exec,
+/// SIGCHLD at its default.
+fn admit(plan: &Plan) -> Result<(), String> {
+    match thread_count() {
+        Ok(1) => {}
+        Ok(n) => {
+            return Err(format!(
+                "playpen must be single-threaded to create a user namespace, but has {n} threads"
+            ));
+        }
+        Err(e) => return Err(e),
+    }
+    if getuid().is_root() {
+        return Err(
+            "playpen is meant to run as an ordinary user, not root; run it without sudo".to_owned(),
+        );
+    }
+    if let Some(refusal) = landlock_refusal(plan) {
+        return Err(refusal);
+    }
+    cloexec_inherited_fds()?;
+    waitable_children()
 }
 
 /// SIGCHLD back to its default before P forks anything. An ignored SIGCHLD
@@ -1978,6 +2040,7 @@ fn parent(
         stopped_by_drop,
         cut_packets: st.cut_packets,
         uncounted: st.uncounted,
+        resources: None,
     })
 }
 
@@ -4338,6 +4401,45 @@ pub fn private_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed or refused run's message keeps the cgroup's notes: the
+    /// group not closed, and for a run that started, a kill for memory.
+    #[test]
+    fn a_failed_run_says_its_cgroup_was_not_closed() {
+        let usage = crate::cgroup::Usage {
+            memory_max: 1 << 30,
+            oom_kills: Some(1),
+            ceiling_ooms: Some(1),
+            cleanup: Some("cannot remove /x/run: EBUSY".into()),
+            ..crate::cgroup::Usage::default()
+        };
+        let Err(RunError::Failed(m)) =
+            with_usage(Err(RunError::Failed("ended".into())), Some(usage.clone()))
+        else {
+            panic!("not a failure");
+        };
+        assert!(m.starts_with("ended; the command ran out of memory"), "{m}");
+        assert!(
+            m.ends_with("the run's cgroup was not closed: cannot remove /x/run: EBUSY"),
+            "{m}"
+        );
+        let Err(RunError::NotStarted(m)) =
+            with_usage(Err(RunError::NotStarted("refused".into())), Some(usage))
+        else {
+            panic!("not a refusal");
+        };
+        assert_eq!(
+            m,
+            "refused; the run's cgroup was not closed: cannot remove /x/run: EBUSY"
+        );
+        let Err(RunError::Failed(m)) = with_usage(
+            Err(RunError::Failed("ended".into())),
+            Some(crate::cgroup::Usage::default()),
+        ) else {
+            panic!("not a failure");
+        };
+        assert_eq!(m, "ended");
+    }
 
     /// Review cr-1lm7fj: the open-directory hook has one value, which
     /// adds the directory and nothing else; it does nothing without the

@@ -17,6 +17,7 @@ mod say;
 pub mod approval;
 pub mod broker;
 pub mod capture;
+pub mod cgroup;
 pub mod cli;
 mod compare;
 mod contacts;

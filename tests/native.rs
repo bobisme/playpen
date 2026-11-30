@@ -778,6 +778,17 @@ exit $rc
 
 const FAKE_PORT: &str = "9387";
 
+/// `args` for the fake host: its user 1000 has no user manager to delegate
+/// a cgroup, so a native run there takes `--without-limits` (bn-3pl);
+/// the ceilings are tested on the real host.
+fn with_fake_limits<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut out = args.to_vec();
+    if out.first() == Some(&"run") && out.contains(&"native") {
+        out.insert(1, "--without-limits");
+    }
+    out
+}
+
 /// A directory for one fake host run, with the script and a binary copy.
 struct FakeHost {
     dir: Scratch,
@@ -834,7 +845,7 @@ impl FakeHost {
             .arg(&self.bin)
             .arg(FAKE_PORT)
             .arg(groups)
-            .args(args)
+            .args(with_fake_limits(args))
             .envs(env.iter().copied())
             .current_dir(&self.dir.0)
             .stdin(Stdio::null())
@@ -2783,5 +2794,307 @@ fn native_refuses_an_unknown_open_dir_hook_value() {
         text(&out.stderr).contains("PLAYPEN_TEST_OPEN_DIR takes only on"),
         "{}",
         text(&out.stderr)
+    );
+}
+
+/// One native run with `--json` and `limits`: the exit code, the command's
+/// stdout before the report, the report, and stderr.
+fn limited_run(
+    limits: &[&str],
+    command: &[&str],
+) -> (Option<i32>, String, serde_json::Value, String) {
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--json"])
+        .args(limits)
+        .arg("--")
+        .args(command)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stdout = text(&out.stdout);
+    let before = stdout
+        .find("{\n")
+        .map_or(stdout.as_str(), |i| &stdout[..i])
+        .to_owned();
+    (
+        out.status.code(),
+        before,
+        json_after(&stdout),
+        text(&out.stderr),
+    )
+}
+
+/// Under the native profile the command's processes share a memory
+/// ceiling in a cgroup the user manager delegates (bn-3pl): past 256 MiB a
+/// command touching 1 GiB is killed and the report says it ran out of
+/// memory; under 2 GiB the same command finishes.
+#[test]
+fn native_memory_ceiling_kills_an_overrun_and_says_so() {
+    require_native!();
+    let touch = [
+        "python3",
+        "-I",
+        "-c",
+        "b = bytearray(1 << 30); print('touched')",
+    ];
+    let (code, stdout, report, stderr) = limited_run(&["--memory-max", "256M"], &touch);
+    assert_eq!(code, Some(128 + 9), "{stdout}{report}{stderr}");
+    // With --json the command's stdout goes to stderr.
+    assert!(!stderr.lines().any(|l| l == "touched"), "{stdout}{stderr}");
+    let r = &report["resources"];
+    assert_eq!(r["memory_max"], 256u64 << 20, "{report}");
+    assert!(r["oom_kills"].as_u64().is_some_and(|n| n >= 1), "{report}");
+    assert!(
+        r["ceiling_ooms"].as_u64().is_some_and(|n| n >= 1),
+        "{report}"
+    );
+    assert!(
+        stderr.contains("the command ran out of memory: it reached its ceiling of 256M"),
+        "{stderr}"
+    );
+    for c in ["memory", "pids"] {
+        assert!(
+            r["controllers"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x == c)),
+            "{report}"
+        );
+    }
+
+    let (code, stdout, report, stderr) = limited_run(&["--memory-max", "2G"], &touch);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.lines().any(|l| l == "touched"), "{stdout}{stderr}");
+    assert_eq!(report["resources"]["oom_kills"], 0, "{report}");
+    assert!(!stderr.contains("ran out of memory"), "{stderr}");
+}
+
+/// The task ceiling: with 16, the run's group holds at most 16 tasks and
+/// refuses the next; with the default, 30 more start.
+#[test]
+fn native_task_ceiling_refuses_tasks_past_it() {
+    require_native!();
+    let spawn = [
+        "sh",
+        "-c",
+        "n=0; while [ $n -lt 30 ]; do sleep 5 & n=$((n+1)); done 2>/dev/null; kill $(jobs -p) 2>/dev/null; wait",
+    ];
+    let (code, _, report, stderr) = limited_run(&["--tasks-max", "16"], &spawn);
+    assert!(code.is_some(), "{stderr}");
+    let r = &report["resources"];
+    assert_eq!(r["tasks_max"], 16, "{report}");
+    assert_eq!(r["tasks_peak"], 16, "{report}");
+    assert!(
+        r["tasks_refused"].as_u64().is_some_and(|n| n >= 1),
+        "{report}"
+    );
+
+    let (_, _, report, stderr) = limited_run(&[], &spawn);
+    let r = &report["resources"];
+    assert_eq!(r["tasks_max"], 4096, "{stderr}");
+    assert!(r["tasks_peak"].as_u64().is_some_and(|n| n > 30), "{report}");
+    assert_eq!(r["tasks_refused"], 0, "{report}");
+}
+
+/// During a run the run's group holds the requested ceilings, with no
+/// swap; playpen itself is in a sibling group outside them; after the run
+/// no group or scope of it is left.
+#[test]
+fn native_limits_are_set_in_the_run_group_and_gone_after() {
+    use std::io::BufRead as _;
+    require_native!();
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--memory-max",
+            "300M",
+            "--tasks-max",
+            "77",
+            "--",
+            "sh",
+            "-c",
+            "echo ready; read x; true",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let mut line = String::new();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap_or_else(|| panic!("stdout")));
+    out.read_line(&mut line).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(line, "ready\n");
+    let own = std::fs::read_to_string(format!("/proc/{}/cgroup", child.id())).unwrap_or_default();
+    let sup = own
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap_or_default()
+        .to_owned();
+    let scope = Path::new("/sys/fs/cgroup").join(sup.trim_start_matches('/'));
+    let scope = scope
+        .parent()
+        .unwrap_or_else(|| panic!("{own}"))
+        .to_path_buf();
+    let read = |f: &str| {
+        std::fs::read_to_string(scope.join(f))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    let unit = scope
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let values = [
+        read("run/memory.max"),
+        read("run/pids.max"),
+        read("run/memory.swap.max"),
+        read("sup/memory.max"),
+    ];
+    drop(child.stdin.take());
+    let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        unit.starts_with("playpen-") && unit.rsplit('.').next() == Some("scope"),
+        "{own}"
+    );
+    assert!(sup.ends_with("/sup"), "{own}");
+    assert_eq!(
+        values,
+        [
+            (300u64 << 20).to_string(),
+            "77".to_owned(),
+            "0".to_owned(),
+            "max".to_owned()
+        ]
+    );
+    assert!(status.success(), "{status}");
+    // The user manager collects the empty scope shortly after playpen ends.
+    let mut gone = false;
+    for _ in 0..200 {
+        if !scope.exists() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(gone, "{} is still there", scope.display());
+}
+
+/// No user manager to ask for a cgroup: the native profile refuses, and
+/// says so, rather than run without its ceilings. The ceilings are not
+/// taken without the profile.
+#[test]
+fn native_refuses_without_a_user_manager_and_limits_need_the_profile() {
+    require_native!();
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--", "true"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("needs a systemd user manager") && stderr.contains("there is none to ask"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    let out = run(
+        "default",
+        &["--no-network", "--memory-max", "1G", "--", "true"],
+    );
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        text(&out.stderr)
+            .contains("--memory-max, --tasks-max and --without-limits are for --profile native"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// `--without-limits` is the explicit way to run native with no ceilings:
+/// the start line and the report say so, and it does not combine with a
+/// ceiling.
+#[test]
+fn native_without_limits_says_so_and_takes_no_ceiling() {
+    require_native!();
+    let (code, _, report, stderr) = limited_run(&["--without-limits"], &["true"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(report["without_limits"], true, "{report}");
+    assert!(report.get("resources").is_none(), "{report}");
+    assert!(
+        stderr.contains("no memory or task ceilings (--without-limits)"),
+        "{stderr}"
+    );
+    let (_, _, report, stderr) = limited_run(&[], &["true"]);
+    assert!(report.get("without_limits").is_none(), "{report}");
+    assert!(stderr.contains("memory: at most 8G"), "{stderr}");
+    let (code, _, _, stderr) = limited_run(&["--without-limits", "--tasks-max", "9"], &["true"]);
+    assert_ne!(code, Some(0));
+    assert!(stderr.contains("--without-limits contradicts"), "{stderr}");
+}
+
+/// A run whose cgroup cannot be closed says so and does not exit 0, though
+/// its command did (review cr-1bqx8p). The failure is real: a group made
+/// inside the run's group while it runs keeps that group from removal.
+#[test]
+fn native_run_whose_cgroup_stays_open_says_so_and_fails() {
+    use std::io::BufRead as _;
+    require_native!();
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo ready; read x; true",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap_or_else(|| panic!("stderr")));
+    let mut line = String::new();
+    while line != "ready\n" {
+        line.clear();
+        assert!(
+            err.read_line(&mut line).unwrap_or(0) > 0,
+            "the command never started"
+        );
+    }
+    let own = std::fs::read_to_string(format!("/proc/{}/cgroup", child.id())).unwrap_or_default();
+    let sup = own
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap_or_default();
+    let scope = Path::new("/sys/fs/cgroup")
+        .join(sup.trim_start_matches('/'))
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    let blocker = scope.join("run/blocker");
+    let made = std::fs::create_dir(&blocker);
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut err, &mut rest);
+    // Only now: the user manager removes the scope with what is in it.
+    let _ = std::fs::remove_dir(&blocker);
+    made.unwrap_or_else(|e| panic!("cannot make {}: {e}", blocker.display()));
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(report["exit_code"], 0, "{report}");
+    assert_eq!(out.status.code(), Some(1), "{rest}");
+    assert_eq!(report["playpen_exit_status"], 1, "{report}");
+    let cleanup = report["resources"]["cleanup"].as_str().unwrap_or_default();
+    assert!(cleanup.contains("cannot remove"), "{report}");
+    assert!(
+        rest.contains("the run's cgroup was not closed: cannot remove"),
+        "{rest}"
     );
 }
