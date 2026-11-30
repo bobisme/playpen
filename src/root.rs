@@ -634,6 +634,7 @@ pub fn enter(
     grants: &Grants<'_>,
     workspace: Option<(&std::path::Path, &std::os::fd::OwnedFd)>,
     terminal: Option<RawFd>,
+    open_dir: bool,
 ) -> Result<(), String> {
     let home = home.to_str().ok_or("the home path is not UTF-8")?;
     // The grants are opened first: the tmpfs on BUILD covers the host's
@@ -652,6 +653,10 @@ pub fn enter(
         ("/.old", 0o700),
     ] {
         mkdir(&at(dir), mode)?;
+    }
+    if open_dir {
+        // For the tests only ([`crate::sandbox::TestOpenDir`]).
+        mkdir(&at("/open"), 0o777)?;
     }
     bind_ro("/usr", &at("/usr"))?;
     for top in ["bin", "lib", "lib64", "sbin"] {

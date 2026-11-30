@@ -973,13 +973,26 @@ fn native_sees_only_the_root_playpen_built() {
         Path::new(&home).is_dir(),
         "the caller's HOME {home:?} must exist for this test"
     );
+    let inner_home = playpen::root::home_for(Some(std::ffi::OsStr::new(&home)));
+    if home.starts_with("/home/") && !home[6..].contains(['/', '.', ':']) {
+        // A plain /home/NAME: the private home is at the same path.
+        assert_eq!(inner_home, Path::new(&home));
+    }
+    let want = playpen::root::expected_entries(&host_top_dirs(), &inner_home);
+    // Landlock refuses listing `/` (bn-cwk): each expected entry is looked
+    // for, and the root's size counts its entries of every kind. The root
+    // is a tmpfs, whose directory size is 20 bytes for each entry and 40
+    // (mm/shmem.c, BOGO_DIRENT_SIZE), so with every expected entry
+    // present, an equal count leaves room for no other (review cr-1lm7fj).
     let script = format!(
-        "echo \"root: $(ls -A / | tr '\\n' ' ')\"; echo \"etc: $(ls -A /etc | tr '\\n' ' ')\"; \
+        "for e in {entries}; do test -e \"/$e\" || test -L \"/$e\" && printf '%s ' \"$e\"; done; echo; \
+         echo \"rootsize: $(stat -f -c %T /) $(stat -c %s /)\"; echo \"etc: $(ls -A /etc | tr '\\n' ' ')\"; \
          echo \"home: $(ls -A '{home}' | wc -l) $(stat -c '%U %a' '{home}')\"; \
          echo \"procs: $(ls /proc | grep -c '^[0-9][0-9]*$')\"; \
          touch /usr/playpen-probe; echo usr=$?; touch /playpen-probe; echo root=$?; \
          touch /tmp/probe && echo tmp=0; test -w \"$PWD\" && echo cwd=0 pwd=$PWD; \
-         getent hosts svc.example; echo lookup=$?"
+         getent hosts svc.example; echo lookup=$?",
+        entries = want.join(" ")
     );
     let before = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let args = [
@@ -1005,13 +1018,13 @@ fn native_sees_only_the_root_playpen_built() {
             .trim()
             .to_owned()
     };
-    let inner_home = playpen::root::home_for(Some(std::ffi::OsStr::new(&home)));
-    if home.starts_with("/home/") && !home[6..].contains(['/', '.', ':']) {
-        // A plain /home/NAME: the private home is at the same path.
-        assert_eq!(inner_home, Path::new(&home));
-    }
-    let want = playpen::root::expected_entries(&host_top_dirs(), &inner_home);
-    assert_eq!(line("root:"), want.join(" "), "{stdout}");
+    let present = stdout.lines().next().unwrap_or_default().trim();
+    assert_eq!(present, want.join(" "), "{stdout}");
+    assert_eq!(
+        line("rootsize:"),
+        format!("tmpfs {}", 20 * (want.len() + 2)),
+        "{stdout}"
+    );
     let mut etc = vec!["group", "hosts", "passwd", "resolv.conf"];
     if Path::new("/etc/nsswitch.conf").exists() {
         etc.push("nsswitch.conf");
@@ -2681,4 +2694,94 @@ fn native_runs_the_command_under_the_system_call_filter() {
             "{check}: {default:?}"
         );
     }
+}
+
+/// One native run of `script` with `PLAYPEN_TEST_OPEN_DIR=on`, a granted
+/// directory and a workspace copy: its standard output and error.
+fn open_dir_run(grant: &Path, workspace: &Path, script: &str) -> (String, String) {
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--ro"])
+        .arg(grant)
+        .arg("--workspace-copy")
+        .arg(workspace)
+        .args(["--", "sh", "-c", script, "sh"])
+        .arg(grant)
+        .env("PLAYPEN_TEST_OPEN_DIR", "on")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    (text(&out.stdout), stderr)
+}
+
+/// Under the native profile Landlock refuses what no rule grants, whatever
+/// the mounts and modes would allow (bn-cwk): a directory outside every
+/// rule (`/open`, a test hook), mode 777 on the root's read-write tmpfs,
+/// so the mode and the mount would let the command write there, refuses
+/// the write with EACCES; and `/` cannot be listed. The command's own
+/// trees take writes, a granted toolchain does not, a binary it built in
+/// `/tmp` runs, and `/dev/shm` holds shared memory.
+#[test]
+fn native_landlock_refuses_what_no_rule_grants() {
+    require_native!();
+    let grant = Scratch::new("ll-grant", 0o755);
+    let workspace = Scratch::new("ll-ws", 0o755);
+    std::fs::write(workspace.0.join("src"), "x").unwrap_or_else(|e| panic!("{e}"));
+    let script = "set +e\n\
+        touch /open/f 2>/dev/null; echo open=$?\n\
+        ls / >/dev/null 2>&1; echo list_root=$?\n\
+        for d in \"$HOME\" /tmp /var/tmp \"$PWD\"; do touch \"$d/w\" || echo own_failed=$d; done\n\
+        touch \"$1/w\" 2>/dev/null; echo grant=$?\n\
+        cp /usr/bin/true /tmp/t && /tmp/t; echo exec_tmp=$?\n\
+        cat /etc/passwd >/dev/null; echo etc=$?\n\
+        echo x >/dev/null; echo dev=$?\n\
+        echo s >/dev/shm/x && cat /dev/shm/x >/dev/null && rm /dev/shm/x; echo shm=$?\n\
+        echo \"open_mode=$(stat -c %a /open)\"\n\
+        awk '$5 == \"/\" { split($6, o, \",\"); print \"root_mount=\" o[1] }' /proc/self/mountinfo\n\
+        python3 -I -c 'import os\ntry:\n os.open(\"/open/f\", os.O_CREAT|os.O_WRONLY)\n print(\"open_errno=0\")\nexcept OSError as e:\n print(\"open_errno=%d\" % e.errno)'\n";
+    let (guarded, stderr) = open_dir_run(&grant.0, &workspace.0, script);
+    for want in [
+        "open=1",
+        "list_root=2",
+        "grant=1",
+        "exec_tmp=0",
+        "etc=0",
+        "dev=0",
+        // POSIX shared memory's tmpfs: create, read, unlink (cr-1lm7fj).
+        "shm=0",
+        // The control: the mode and the mount would allow the write.
+        "open_mode=777",
+        "root_mount=rw",
+        // EACCES: Landlock's answer, where the mode and mount allow it.
+        "open_errno=13",
+    ] {
+        assert!(
+            guarded.lines().any(|l| l == want),
+            "guarded: {want}: {guarded}{stderr}"
+        );
+    }
+    assert!(
+        !guarded.contains("own_failed"),
+        "guarded: {guarded}{stderr}"
+    );
+}
+
+/// The hook takes only `on` (review cr-1lm7fj removed a value that turned
+/// the file rules off: it is refused like any other).
+#[test]
+fn native_refuses_an_unknown_open_dir_hook_value() {
+    require_native!();
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--", "true"])
+        .env("PLAYPEN_TEST_OPEN_DIR", "unguarded")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        text(&out.stderr).contains("PLAYPEN_TEST_OPEN_DIR takes only on"),
+        "{}",
+        text(&out.stderr)
+    );
 }

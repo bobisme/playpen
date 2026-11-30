@@ -679,6 +679,18 @@ redirected keeps the caller's terminal, with no terminal device inside;
 `--new-session` gives none. The digest covers only the flag. There is no
 `/dev/ptmx` inside: the command cannot make terminals of its own.
 
+**Files under `--profile native`.** Landlock restricts the command's file
+access inside the private root, under the mounts and modes: read and
+execute in `/usr` (and `/bin`, `/lib`, `/lib64`, `/sbin`) and each `--ro`
+grant; read in `/etc` and `/proc`; read, write and device control on the
+`/dev` nodes; every right but making device nodes in `/dev/shm`, the home, `/tmp`,
+`/var/tmp` and the `--workspace-copy` directory. Nothing else, so the
+command cannot list `/` (`Permission denied`), and a path a later change
+exposed by mistake stays closed. With `--fixture` the helper, which is
+playpen itself, may also be read and run. The profile needs every file
+right of Landlock ABI 9; on a kernel that lacks one it is refused, and
+the message names the rights missing.
+
 **System calls under `--profile native`.** The command and everything it
 starts run under a seccomp filter, installed on every thread just before
 the command starts. It refuses, with `EPERM`: mounting and the new mount

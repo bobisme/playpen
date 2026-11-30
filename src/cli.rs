@@ -928,6 +928,7 @@ enum Profile {
 /// the command is not the caller, so what only the caller can use would
 /// not work inside, and a run must not start without what was asked for.
 fn native_refusals(args: &RunArgs) -> Result<(), String> {
+    sandbox::TestOpenDir::from_env(true)?;
     // No filter for this architecture: refused, never run without it.
     crate::seccomp::program()?;
     let other_user = if args.identity == Identity::Caller {
@@ -1779,7 +1780,7 @@ fn stopping(cut: &sandbox::Cut) -> String {
 /// paths they would act on are named as absent.
 fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
     let mut out = vec![format!(
-        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run; nothing else of the host's tree; Landlock keeps the command from any host Unix socket there",
+        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run; nothing else of the host's tree; Landlock lets the command write only in its home, /tmp, /var/tmp and its workspace, and keeps it from any host Unix socket",
         crate::root::home_for(std::env::var_os("HOME").as_deref()).display()
     )];
     let mut env = vec![
@@ -2775,6 +2776,10 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             .native
             .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
         env: checked.env.clone(),
+        // Checked in `check`; a value that no longer reads leaves the
+        // file rules on.
+        test_open_dir: sandbox::TestOpenDir::from_env(checked.native)
+            .unwrap_or(sandbox::TestOpenDir::Absent),
     };
     if std::env::var_os(STOP_BEFORE_LAUNCH).is_some() {
         let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);

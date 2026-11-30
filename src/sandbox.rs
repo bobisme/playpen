@@ -219,6 +219,51 @@ pub struct Plan {
     /// ([`crate::environ`]); under the default profile a `NAME=VALUE` sets
     /// the variable and a bare `NAME` changes nothing.
     pub env: Vec<crate::environ::EnvArg>,
+    /// `PLAYPEN_TEST_OPEN_DIR`, for the tests only (bn-cwk).
+    pub test_open_dir: TestOpenDir,
+}
+
+/// For the tests only (`PLAYPEN_TEST_OPEN_DIR=on`, bn-cwk): a
+/// world-writable directory `/open` in the native private root.
+///
+/// It lies outside every Landlock rule, on the root's writable tmpfs, so
+/// a test can tell Landlock's refusal from the mounts' and modes': they
+/// would let the command write there. The file rules stay on: there is
+/// no way to turn them off at run time, in any build (review cr-1lm7fj
+/// removed one), so the directory gives the command nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestOpenDir {
+    /// No `/open` (every real run).
+    Absent,
+    /// `/open`, under the file rules.
+    Present,
+}
+
+/// The variable that sets [`TestOpenDir`].
+pub const TEST_OPEN_DIR: &str = "PLAYPEN_TEST_OPEN_DIR";
+
+impl TestOpenDir {
+    /// From [`TEST_OPEN_DIR`]: unset or `on`; without `--profile native`
+    /// always [`Self::Absent`].
+    ///
+    /// # Errors
+    /// On any other value under `--profile native`.
+    pub fn from_env(native: bool) -> Result<Self, String> {
+        let v = std::env::var_os(TEST_OPEN_DIR);
+        Self::from_value(native, v.as_deref())
+    }
+
+    /// As [`Self::from_env`], for `value`.
+    ///
+    /// # Errors
+    /// As [`Self::from_env`].
+    pub fn from_value(native: bool, value: Option<&std::ffi::OsStr>) -> Result<Self, String> {
+        match (native, value.map(std::ffi::OsStr::to_str)) {
+            (false, _) | (true, None) => Ok(Self::Absent),
+            (true, Some(Some("on"))) => Ok(Self::Present),
+            (true, Some(_)) => Err(format!("{TEST_OPEN_DIR} takes only on")),
+        }
+    }
 }
 
 /// Every directory from the one below `/` down to each of `dirs`, with
@@ -1009,8 +1054,8 @@ fn run_sandbox(
             "playpen is meant to run as an ordinary user, not root; run it without sudo".to_owned(),
         ));
     }
-    if plan.landlock && !crate::landlock::resolve_unix_supported() {
-        return Err(not_started(landlock_missing()));
+    if let Some(refusal) = landlock_refusal(plan) {
+        return Err(not_started(refusal));
     }
     cloexec_inherited_fds().map_err(not_started)?;
     waitable_children().map_err(not_started)?;
@@ -1188,6 +1233,22 @@ struct Channels {
     broker: Option<crate::broker::Link>,
     /// Native: where S sends I's autokill pidfd ([`crate::hold`]).
     hold: Option<OwnedFd>,
+}
+
+/// Why this kernel's Landlock cannot run `plan`, if it cannot. Under
+/// `--profile native` its file rules need every right of ABI 9, and the
+/// refusal names those the kernel lacks (bn-cwk).
+fn landlock_refusal(plan: &Plan) -> Option<String> {
+    let missing = crate::landlock::missing_native_rights(crate::landlock::abi());
+    if !plan.native || missing.is_empty() {
+        return (plan.landlock && !crate::landlock::resolve_unix_supported())
+            .then(landlock_missing);
+    }
+    Some(format!(
+        "--profile native needs Landlock ABI {} for its file rules, and this kernel lacks the rights {}; use a newer kernel (with landlock in its lsm= list)",
+        crate::landlock::RESOLVE_UNIX_ABI,
+        missing.join(", ")
+    ))
 }
 
 /// Why the run cannot start when Landlock cannot refuse Unix socket
@@ -3183,6 +3244,7 @@ fn enter_native_root(
             .zip(workspace)
             .map(|(w, top)| (w.host.as_path(), top)),
         terminal,
+        plan.test_open_dir != TestOpenDir::Absent,
     )?;
     for path in &hide {
         hide_path(path)?;
@@ -4112,6 +4174,40 @@ fn stage_x(
     exec_command(plan, job, private_fds, tty_streams)
 }
 
+/// X's Landlock step: under `--profile native` the private root's file
+/// rules with the Unix-socket rules (bn-cwk), otherwise the Unix-socket
+/// rules alone, unless `--without-landlock`.
+fn apply_landlock(plan: &Plan) -> Result<(), String> {
+    if plan.native {
+        // The private root's file rules, with the Unix-socket rules
+        // (bn-cwk).
+        let grants = plan
+            .grants
+            .iter()
+            .map(|g| g.path.clone())
+            .collect::<Vec<_>>();
+        let mut rules = crate::landlock::native_rules(
+            plan.home
+                .as_deref()
+                .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME)),
+            &grants,
+            plan.workspace.as_ref().map(|w| w.host.as_path()),
+        );
+        if plan.fixture.is_some() {
+            // The fixture helper is this binary, started after Landlock
+            // from /proc/self/exe so that it is as confined as the command:
+            // that one file, read and run.
+            rules.push(("/proc/self/exe".into(), crate::landlock::READ_EXEC));
+        }
+        crate::landlock::restrict_native(&rules, &plan.exposed)
+            .map_err(|e| format!("cannot restrict the command with Landlock: {e}"))?;
+    } else if plan.landlock {
+        crate::landlock::restrict(&plan.exposed)
+            .map_err(|e| format!("cannot restrict Unix socket connections with Landlock: {e}"))?;
+    }
+    Ok(())
+}
+
 /// X's last steps, whichever identity it took: Landlock, job control, the
 /// signal mask, and the command's exec.
 fn exec_command(
@@ -4120,10 +4216,7 @@ fn exec_command(
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
 ) -> Result<std::convert::Infallible, String> {
-    if plan.landlock {
-        crate::landlock::restrict(&plan.exposed)
-            .map_err(|e| format!("cannot restrict Unix socket connections with Landlock: {e}"))?;
-    }
+    apply_landlock(plan)?;
     match job {
         JobControl::NewSession => {
             nix::unistd::setsid().map_err(|e| format!("cannot start a new session: {e}"))?;
@@ -4245,6 +4338,28 @@ pub fn private_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review cr-1lm7fj: the open-directory hook has one value, which
+    /// adds the directory and nothing else; it does nothing without the
+    /// native profile, and any other value (the removed `unguarded`
+    /// included) is refused.
+    #[test]
+    fn the_open_dir_hook_only_adds_a_directory() {
+        use std::ffi::OsStr;
+        let v = |s: &'static str| Some(OsStr::new(s));
+        assert_eq!(TestOpenDir::from_value(true, None), Ok(TestOpenDir::Absent));
+        assert_eq!(
+            TestOpenDir::from_value(true, v("on")),
+            Ok(TestOpenDir::Present)
+        );
+        for value in ["unguarded", "guarded", "off", ""] {
+            assert!(TestOpenDir::from_value(true, v(value)).is_err(), "{value}");
+            assert_eq!(
+                TestOpenDir::from_value(false, v(value)),
+                Ok(TestOpenDir::Absent)
+            );
+        }
+    }
 
     /// Review cr-3dz31h: only a `waitid` that ran and found nothing ended
     /// keeps the run; a refused call (EPERM, as from a seccomp filter)

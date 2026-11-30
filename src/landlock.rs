@@ -20,6 +20,14 @@
 //! not restricted by it; abstract Unix sockets are scoped as well (they are
 //! already private to the sandbox's network namespace).
 //!
+//! Under `--profile native` ([`restrict_native`], bn-cwk) the ruleset
+//! handles every file system right of ABI 9 instead, and grants them by
+//! tree: read and execute on `/usr` and the `--ro` grants, read on `/etc`
+//! and `/proc`, the `/dev` nodes, and every right but device nodes and
+//! `RESOLVE_UNIX` on the command's own trees. Anything else in the private
+//! root, including listing `/`, is refused (`EACCES`), whatever the mounts
+//! and modes would allow.
+//!
 //! `deny_all` is for the DNS stub, which needs no file and no new
 //! connection once its sockets are bound.
 
@@ -200,6 +208,163 @@ pub fn restrict(exposed: &[PathBuf]) -> Result<(), String> {
     Ok(())
 }
 
+// The file system rights, by bit (`LANDLOCK_ACCESS_FS_*`).
+const FS_EXECUTE: u64 = 1 << 0;
+const FS_WRITE_FILE: u64 = 1 << 1;
+const FS_READ_FILE: u64 = 1 << 2;
+const FS_READ_DIR: u64 = 1 << 3;
+const FS_MAKE_CHAR: u64 = 1 << 6;
+const FS_MAKE_BLOCK: u64 = 1 << 11;
+const FS_TRUNCATE: u64 = 1 << 14;
+const FS_IOCTL_DEV: u64 = 1 << 15;
+
+/// Each file system right with its name and the ABI that added it.
+const FS_RIGHTS: [(u64, &str, u32); 17] = [
+    (FS_EXECUTE, "EXECUTE", 1),
+    (FS_WRITE_FILE, "WRITE_FILE", 1),
+    (FS_READ_FILE, "READ_FILE", 1),
+    (FS_READ_DIR, "READ_DIR", 1),
+    (1 << 4, "REMOVE_DIR", 1),
+    (1 << 5, "REMOVE_FILE", 1),
+    (FS_MAKE_CHAR, "MAKE_CHAR", 1),
+    (1 << 7, "MAKE_DIR", 1),
+    (1 << 8, "MAKE_REG", 1),
+    (1 << 9, "MAKE_SOCK", 1),
+    (1 << 10, "MAKE_FIFO", 1),
+    (FS_MAKE_BLOCK, "MAKE_BLOCK", 1),
+    (1 << 12, "MAKE_SYM", 1),
+    (ACCESS_FS_REFER, "REFER", 2),
+    (FS_TRUNCATE, "TRUNCATE", 3),
+    (FS_IOCTL_DEV, "IOCTL_DEV", 5),
+    (ACCESS_FS_RESOLVE_UNIX, "RESOLVE_UNIX", 9),
+];
+
+/// The rights a path-beneath rule on a file (not a directory) can hold.
+const FS_FILE_RIGHTS: u64 = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE | FS_IOCTL_DEV;
+
+/// Read and execute: `/usr` and the `--ro` grants.
+pub const READ_EXEC: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
+/// Read: `/etc` and `/proc`.
+pub const READ: u64 = FS_READ_FILE | FS_READ_DIR;
+/// The `/dev` nodes: read, write and device ioctl, no new node.
+pub const DEV: u64 = FS_READ_FILE | FS_WRITE_FILE | FS_READ_DIR | FS_IOCTL_DEV;
+/// The command's own trees (home, `/tmp`, `/var/tmp`, the workspace):
+/// every right but making device nodes and `RESOLVE_UNIX`.
+///
+/// A workspace
+/// is a copy of a host directory, and a host socket copied or bound
+/// there stays out of reach, as everywhere else.
+pub const OWN: u64 = ACCESS_FS_ALL & !(FS_MAKE_CHAR | FS_MAKE_BLOCK | ACCESS_FS_RESOLVE_UNIX);
+
+/// The names of the file system rights the native profile handles that
+/// Landlock ABI `abi` does not have; empty when it has them all.
+#[must_use]
+pub fn missing_native_rights(abi: Option<u32>) -> Vec<&'static str> {
+    let abi = abi.unwrap_or(0);
+    FS_RIGHTS
+        .iter()
+        .filter(|(_, _, since)| *since > abi)
+        .map(|(_, name, _)| *name)
+        .collect()
+}
+
+/// The native profile's rules, as paths inside the private root and their
+/// rights (docs/sandbox-plan.md 7.1, bn-cwk). What exists of `/bin`,
+/// `/lib`, `/lib64` and `/sbin` is left to the caller to check.
+#[must_use]
+pub fn native_rules(
+    home: &Path,
+    grants: &[PathBuf],
+    workspace: Option<&Path>,
+) -> Vec<(PathBuf, u64)> {
+    let mut rules: Vec<(PathBuf, u64)> = ["/usr", "/bin", "/lib", "/lib64", "/sbin"]
+        .iter()
+        .map(|p| (PathBuf::from(p), READ_EXEC))
+        .collect();
+    rules.push(("/etc".into(), READ));
+    rules.push(("/proc".into(), READ));
+    rules.push(("/dev".into(), DEV));
+    // A tmpfs made for the run, for POSIX shared memory (review
+    // cr-1lm7fj).
+    rules.push(("/dev/shm".into(), OWN));
+    rules.extend(grants.iter().map(|g| (g.clone(), READ_EXEC)));
+    for own in [home, Path::new("/tmp"), Path::new("/var/tmp")] {
+        rules.push((own.to_path_buf(), OWN));
+    }
+    if let Some(w) = workspace {
+        rules.push((w.to_path_buf(), OWN));
+    }
+    rules
+}
+
+/// Restricts this process and everything it starts to `rules` (from
+/// [`native_rules`]).
+///
+/// No other file right anywhere, no connection to a Unix socket created
+/// outside but at or below `exposed`, no abstract Unix socket of the
+/// host. A rule on a file keeps only the rights a file can
+/// have. Rules for `/bin`, `/lib`, `/lib64` and `/sbin` are skipped where
+/// they do not exist; any other rule that cannot be added fails the call.
+/// Requires `no_new_privs` and ABI 9.
+///
+/// # Errors
+/// When the kernel refuses any step; the caller must not run the command.
+pub fn restrict_native(rules: &[(PathBuf, u64)], exposed: &[PathBuf]) -> Result<(), String> {
+    let attr = RulesetAttr {
+        handled_access_fs: ACCESS_FS_ALL,
+        handled_access_net: 0,
+        scoped: SCOPE_ABSTRACT_UNIX_SOCKET,
+    };
+    // SAFETY: as in `create_ruleset`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &raw const attr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        )
+    };
+    let fd = i32::try_from(rc).map_err(|_| "landlock_create_ruleset: bad return".to_owned())?;
+    if fd < 0 {
+        return Err(format!("landlock_create_ruleset: {}", Errno::last()));
+    }
+    // SAFETY: the kernel just returned this descriptor to us; nothing else
+    // owns it.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd) };
+    // As in `restrict`: reparenting stays allowed where it gives no right.
+    add_rule(&ruleset, Path::new("/"), ACCESS_FS_REFER)?;
+    for (path, access) in rules {
+        let optional = ["/bin", "/lib", "/lib64", "/sbin"]
+            .iter()
+            .any(|p| path == Path::new(p));
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) if optional => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot add a Landlock rule for {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        let access = if meta.is_dir() {
+            *access
+        } else {
+            access & FS_FILE_RIGHTS
+        };
+        add_rule(&ruleset, path, access)?;
+    }
+    for path in exposed {
+        add_rule(&ruleset, path, ACCESS_FS_RESOLVE_UNIX)?;
+    }
+    // SAFETY: plain syscall on a descriptor we own, flags 0.
+    let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) };
+    if rc != 0 {
+        return Err(format!("landlock_restrict_self: {}", Errno::last()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,6 +464,62 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(status, Ok(WaitStatus::Exited(_, 0))), "{status:?}");
+    }
+
+    #[test]
+    fn the_rights_table_covers_every_bit_once() {
+        let all = FS_RIGHTS.iter().fold(0u64, |acc, (bit, _, _)| {
+            assert_eq!(acc & bit, 0, "bit {bit:#x} twice");
+            acc | bit
+        });
+        assert_eq!(all, ACCESS_FS_ALL);
+    }
+
+    #[test]
+    fn a_kernel_without_a_handled_right_is_named() {
+        assert_eq!(missing_native_rights(Some(9)), Vec::<&str>::new());
+        assert_eq!(missing_native_rights(Some(12)), Vec::<&str>::new());
+        assert_eq!(missing_native_rights(Some(5)), ["RESOLVE_UNIX"]);
+        assert_eq!(
+            missing_native_rights(Some(4)),
+            ["IOCTL_DEV", "RESOLVE_UNIX"]
+        );
+        assert_eq!(
+            missing_native_rights(Some(1)),
+            ["REFER", "TRUNCATE", "IOCTL_DEV", "RESOLVE_UNIX"]
+        );
+        assert_eq!(missing_native_rights(None).len(), 17);
+    }
+
+    #[test]
+    fn the_native_rules_give_each_tree_its_rights() {
+        let rules = native_rules(
+            Path::new("/home/w"),
+            &[PathBuf::from("/opt/rust")],
+            Some(Path::new("/src/p")),
+        );
+        let of = |p: &str| {
+            rules
+                .iter()
+                .find(|(path, _)| path == Path::new(p))
+                .map(|(_, a)| *a)
+        };
+        assert_eq!(of("/usr"), Some(READ_EXEC));
+        assert_eq!(of("/opt/rust"), Some(READ_EXEC));
+        assert_eq!(of("/etc"), Some(READ));
+        assert_eq!(of("/proc"), Some(READ));
+        assert_eq!(of("/dev"), Some(DEV));
+        assert_eq!(of("/dev/shm"), Some(OWN));
+        for own in ["/home/w", "/tmp", "/var/tmp", "/src/p"] {
+            assert_eq!(of(own), Some(OWN), "{own}");
+        }
+        assert_eq!(of("/"), None);
+        for (_, access) in &rules {
+            assert_eq!(access & ACCESS_FS_RESOLVE_UNIX, 0);
+            assert_eq!(access & (FS_MAKE_CHAR | FS_MAKE_BLOCK), 0);
+        }
+        assert_eq!(OWN & FS_EXECUTE, FS_EXECUTE);
+        assert_eq!(READ & (FS_WRITE_FILE | FS_EXECUTE), 0);
     }
 
     #[test]
