@@ -198,6 +198,9 @@ enum ProbeCmd {
     StdoutReconnect { target: String },
     /// List the open file descriptors.
     Fds,
+    /// Try the system calls and socket families the native profile's
+    /// filter decides on; one JSON line each (bn-7vr).
+    Syscalls,
     /// List interfaces visible in this network namespace.
     Interfaces,
     /// Read this network namespace's VSOCK mode, create an `AF_VSOCK` socket
@@ -628,6 +631,7 @@ fn probe(what: ProbeCmd) -> i32 {
             0
         }
         ProbeCmd::Unix { listen, tries } => print_probe_lines(crate::probe::unix(&listen, &tries)),
+        ProbeCmd::Syscalls => print_probe_lines(Ok(crate::probe::syscalls())),
         ProbeCmd::Fds => {
             outln!("{}", crate::probe::fds());
             0
@@ -924,6 +928,8 @@ enum Profile {
 /// the command is not the caller, so what only the caller can use would
 /// not work inside, and a run must not start without what was asked for.
 fn native_refusals(args: &RunArgs) -> Result<(), String> {
+    // No filter for this architecture: refused, never run without it.
+    crate::seccomp::program()?;
     let other_user = if args.identity == Identity::Caller {
         "the private root has no path for it yet"
     } else {

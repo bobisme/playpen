@@ -717,6 +717,95 @@ fn vsock_check(run_args: &[&str]) -> Check {
 /// The conditions of `--profile native`'s separate ID. The profile is not
 /// released: they are shown, and do not change whether the default profile
 /// is available.
+/// The native profile's system call filter (bn-7vr), seen from inside a
+/// native run of `playpen probe syscalls`: every answer as
+/// [`crate::probe::NATIVE_FILTER_ANSWERS`] has it.
+fn syscall_filter_check() -> Check {
+    let name = SYSCALL_FILTER;
+    let fail = |detail: String| Check {
+        name,
+        ok: false,
+        detail,
+    };
+    let me = match std::env::current_exe() {
+        Ok(me) => me.display().to_string(),
+        Err(e) => return fail(format!("cannot find own binary: {e}")),
+    };
+    // The private root has no playpen of its own: grant this one.
+    let out = match self_run(
+        &["--profile", "native", "--no-network", "--ro", &me],
+        &["syscalls"],
+    ) {
+        Ok(out) => out,
+        Err(e) => return fail(e),
+    };
+    let mut got = Vec::new();
+    for line in out.lines() {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => got.push(crate::probe::syscall_answer(&v)),
+            Err(e) => return fail(format!("unreadable probe line {line:?}: {e}")),
+        }
+    }
+    let wrong = crate::probe::NATIVE_FILTER_ANSWERS
+        .iter()
+        .filter_map(|(check, want)| {
+            let have = got
+                .iter()
+                .find(|(c, _)| c == check)
+                .map(|(_, a)| a.as_str());
+            (have != Some(*want))
+                .then(|| format!("{check}: {} (expected {want})", have.unwrap_or("missing")))
+        })
+        .collect::<Vec<_>>();
+    if wrong.is_empty() {
+        Check {
+            name,
+            ok: true,
+            detail: format!(
+                "{} calls and socket families answered as the filter decides",
+                crate::probe::NATIVE_FILTER_ANSWERS.len()
+            ),
+        }
+    } else {
+        fail(wrong.join("; "))
+    }
+}
+
+const SYSCALL_FILTER: &str = "native system call filter";
+
+/// The native filter's check where the native profile can run; elsewhere
+/// an untested probe, not a failed one (the native conditions, or the
+/// architecture, say why).
+fn native_filter_probe() -> Result<Check, ProbeResult> {
+    native_filter_blocker(&native_checks(), crate::seccomp::program().map(drop)).map_or_else(
+        || Ok(syscall_filter_check()),
+        |why| {
+            Err(ProbeResult {
+                name: SYSCALL_FILTER,
+                status: "untested",
+                ok: None,
+                detail: format!("the native profile cannot run here: {why}"),
+            })
+        },
+    )
+}
+
+/// Why the native profile cannot run here, from its conditions and
+/// whether this architecture has a filter (cr-20klrx: a host whose
+/// conditions hold but which has no filter refuses the profile, and its
+/// probe would fail the offline mode).
+fn native_filter_blocker(native: &[Check], filter: Result<(), String>) -> Option<String> {
+    let mut why = native
+        .iter()
+        .filter(|c| !c.ok)
+        .map(|c| format!("{}: {}", c.name, c.detail))
+        .collect::<Vec<_>>();
+    if let Err(e) = filter {
+        why.push(e);
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
 fn native_checks() -> Vec<Check> {
     crate::identity::conditions()
         .into_iter()
@@ -726,6 +815,29 @@ fn native_checks() -> Vec<Check> {
             detail: c.detail,
         })
         .collect()
+}
+
+/// The probes a mode runs, by name, for the report when none could.
+const fn skipped_probes(mode: Mode) -> &'static [&'static str] {
+    match mode {
+        Mode::Offline => &[
+            "offline command",
+            "offline loopback only",
+            "command cannot change the network",
+            "host Unix sockets unreachable",
+            "renames and links across directories",
+            "VM sockets (AF_VSOCK)",
+            SYSCALL_FILTER,
+        ],
+        Mode::Egress => &[
+            "allowed reached, others blocked",
+            "default routes",
+            "command cannot change the network",
+            "host Unix sockets unreachable",
+            "renames and links across directories",
+            "VM sockets (AF_VSOCK)",
+        ],
+    }
 }
 
 /// Runs every check and prints the result. Returns the exit status.
@@ -783,6 +895,13 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
                 vsock_check(SANDBOX),
             ],
         };
+        let mut executed = executed;
+        if matches!(mode, Mode::Offline) {
+            match native_filter_probe() {
+                Ok(check) => executed.push(check),
+                Err(untested) => probes.push(untested),
+            }
+        }
         for check in executed {
             probes.push(ProbeResult {
                 name: check.name,
@@ -795,24 +914,7 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
     }
 
     if probes.is_empty() {
-        let skipped: &[&str] = match mode {
-            Mode::Offline => &[
-                "offline command",
-                "offline loopback only",
-                "command cannot change the network",
-                "host Unix sockets unreachable",
-                "renames and links across directories",
-                "VM sockets (AF_VSOCK)",
-            ],
-            Mode::Egress => &[
-                "allowed reached, others blocked",
-                "default routes",
-                "command cannot change the network",
-                "host Unix sockets unreachable",
-                "renames and links across directories",
-                "VM sockets (AF_VSOCK)",
-            ],
-        };
+        let skipped = skipped_probes(mode);
         for name in skipped {
             probes.push(ProbeResult {
                 name,
@@ -841,7 +943,12 @@ fn capability(
     prereq_detail: String,
     probes: &[ProbeResult],
 ) -> Capability {
-    let probe_ok = probes.iter().all(|p| p.ok == Some(true));
+    // A probe left untested for a reason of its own (the native filter
+    // where the native profile cannot run) does not fail the mode.
+    let probe_ok = probes
+        .iter()
+        .filter(|p| p.status == "executed")
+        .all(|p| p.ok == Some(true));
     Capability {
         mode: mode.name(),
         status: if !prereqs_ok {
@@ -948,7 +1055,31 @@ fn print_result(
 
 #[cfg(test)]
 mod tests {
-    use super::{Check, apparmor_userns_check, prerequisites_ok};
+
+    #[test]
+    fn the_native_filter_probe_is_untested_without_a_filter_for_the_architecture() {
+        let ok = |name| Check {
+            name,
+            ok: true,
+            detail: String::new(),
+        };
+        let conditions = [ok("native: no_new_privs"), ok("native: user namespace")];
+        assert_eq!(native_filter_blocker(&conditions, Ok(())), None);
+        let why = native_filter_blocker(&conditions, Err("no filter for riscv64".into()));
+        assert_eq!(why.as_deref(), Some("no filter for riscv64"));
+        let failed = [Check {
+            name: "native: subordinate ranges",
+            ok: false,
+            detail: "none".into(),
+        }];
+        let why = native_filter_blocker(&failed, Err("no filter".into()));
+        assert_eq!(
+            why.as_deref(),
+            Some("native: subordinate ranges: none; no filter")
+        );
+    }
+
+    use super::{Check, apparmor_userns_check, native_filter_blocker, prerequisites_ok};
 
     #[test]
     fn unavailable_shared_prerequisite_blocks_either_mode() {

@@ -171,6 +171,18 @@ const SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        id: "native-syscall-filter",
+        mode: "offline",
+        check: ScenarioCheck::DoctorProbe("native system call filter"),
+        prerequisites: &[
+            "user namespaces available to this user",
+            "working nft executable",
+            "Landlock ABI 9 or later",
+            "the native profile's conditions (playpen doctor lists them)",
+            "x86_64",
+        ],
+    },
+    Scenario {
         id: "private-tty-signals",
         mode: "offline",
         check: ScenarioCheck::IntegrationTest {

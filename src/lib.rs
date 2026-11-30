@@ -44,6 +44,7 @@ pub mod root;
 pub mod routes;
 pub mod ruleset;
 pub mod sandbox;
+pub mod seccomp;
 pub mod sockets;
 mod suggest;
 mod terminal_relay;

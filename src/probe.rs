@@ -764,6 +764,265 @@ pub fn stdout_reconnect(target: &str) -> Value {
     })
 }
 
+/// What [`syscalls`] answers under the native profile's filter, by
+/// check: an errno name, `ok`, or for `status` the `Seccomp` mode (2,
+/// filtered).
+pub const NATIVE_FILTER_ANSWERS: [(&str, &str); 23] = [
+    ("status", "2"),
+    ("unshare_user", "EPERM"),
+    ("userns_then_mount", "EPERM"),
+    ("clone_newuser", "EPERM"),
+    ("ptrace_traceme", "EPERM"),
+    ("keyctl", "EPERM"),
+    ("bpf", "EPERM"),
+    ("io_uring_setup", "EPERM"),
+    ("clone3", "ENOSYS"),
+    ("x32_getpid", "ENOSYS"),
+    ("ioctl_tiocsti", "EPERM"),
+    ("thread", "ok"),
+    ("socket_unix", "ok"),
+    ("socket_inet", "ok"),
+    ("socket_inet6", "ok"),
+    ("socket_netlink_route", "ok"),
+    ("socket_netlink_audit", "EAFNOSUPPORT"),
+    ("socket_packet", "EAFNOSUPPORT"),
+    ("socket_alg", "EAFNOSUPPORT"),
+    ("socket_vsock", "EAFNOSUPPORT"),
+    ("socket_vsock_high_bits", "EAFNOSUPPORT"),
+    ("socketpair_unix", "ok"),
+    ("socketpair_inet", "EAFNOSUPPORT"),
+];
+
+/// The answer of one line of [`syscalls`] output, as
+/// [`NATIVE_FILTER_ANSWERS`] spells it, with its check's name.
+#[must_use]
+pub fn syscall_answer(line: &Value) -> (String, String) {
+    let answer = line["errno"]
+        .as_str()
+        .or_else(|| line["seccomp"].as_str())
+        .unwrap_or("ok");
+    (
+        line["check"].as_str().unwrap_or_default().to_owned(),
+        answer.to_owned(),
+    )
+}
+
+/// One line per check of [`syscalls`]: the call, and `null` when it
+/// succeeded or the name of its error.
+fn syscall_line(check: &str, r: Result<(), Errno>) -> Value {
+    json!({"check": check, "errno": r.err().map(|e| format!("{e:?}"))})
+}
+
+/// The result of a raw system call: `Ok` when it returned 0 or more. A
+/// descriptor it returned is closed.
+fn raw(r: libc::c_long, fd: bool) -> Result<(), Errno> {
+    if r < 0 {
+        return Err(Errno::last());
+    }
+    if fd && let Ok(fd) = i32::try_from(r) {
+        // SAFETY: the call returned this new descriptor.
+        unsafe { libc::close(fd) };
+    }
+    Ok(())
+}
+
+/// Runs `f` in a forked child and returns what it found: calls that would
+/// change this process (a namespace, a tracer) are tried there.
+fn in_child(f: fn() -> Result<(), Errno>) -> Result<(), Errno> {
+    // SAFETY: the child runs `f`, which makes system calls only, and
+    // leaves with _exit.
+    match unsafe { nix::unistd::fork() } {
+        Ok(nix::unistd::ForkResult::Child) => {
+            let code = match f() {
+                Ok(()) => 0,
+                Err(e) => e as i32,
+            };
+            // SAFETY: leaving the forked child without unwinding.
+            unsafe { libc::_exit(code) }
+        }
+        Ok(nix::unistd::ForkResult::Parent { child }) => {
+            match nix::sys::wait::waitpid(child, None) {
+                Ok(nix::sys::wait::WaitStatus::Exited(_, 0)) => Ok(()),
+                Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => Err(Errno::from_raw(code)),
+                // Killed: by the filter's kill action, among others.
+                _ => Err(Errno::ECHILD),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn socket_of(family: u64, kind: libc::c_int, protocol: libc::c_int) -> Result<(), Errno> {
+    // SAFETY: socket takes three plain values.
+    raw(
+        unsafe { libc::syscall(libc::SYS_socket, family, kind, protocol) },
+        true,
+    )
+}
+
+/// The checks of the prototype's `probe.c` that the native profile's
+/// system call filter decides (bn-7vr), each tried once.
+///
+/// They are the namespace, mount, tracing, key, BPF and `io_uring` calls,
+/// `clone3` and thread creation, terminal injection, and the socket
+/// families; and the filter state of this process from `/proc/self/status`.
+#[must_use]
+pub fn syscalls() -> Vec<Value> {
+    let mut out = Vec::new();
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+            .map(|v| v.trim().to_owned())
+    };
+    out.push(json!({"check": "status", "seccomp": field("Seccomp"), "filters": field("Seccomp_filters")}));
+    namespace_checks(&mut out);
+    call_checks(&mut out);
+    socket_checks(&mut out);
+    out
+}
+
+/// Namespace, mount and tracing calls, each tried in a child.
+fn namespace_checks(out: &mut Vec<Value>) {
+    out.push(syscall_line(
+        "unshare_user",
+        in_child(|| nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWUSER)),
+    ));
+    out.push(syscall_line(
+        "userns_then_mount",
+        in_child(|| {
+            nix::sched::unshare(
+                nix::sched::CloneFlags::CLONE_NEWUSER | nix::sched::CloneFlags::CLONE_NEWNS,
+            )?;
+            nix::mount::mount(
+                Some("none"),
+                "/tmp",
+                Some("tmpfs"),
+                nix::mount::MsFlags::empty(),
+                None::<&str>,
+            )
+        }),
+    ));
+    out.push(syscall_line(
+        "clone_newuser",
+        in_child(|| {
+            let flags = libc::CLONE_NEWUSER | libc::SIGCHLD;
+            // SAFETY: a fork-like clone without a new stack; the child
+            // leaves at once with _exit.
+            let r = unsafe { libc::syscall(libc::SYS_clone, flags, 0, 0, 0, 0) };
+            if r == 0 {
+                // SAFETY: as above.
+                unsafe { libc::_exit(0) };
+            }
+            if r > 0 {
+                let pid = i32::try_from(r).unwrap_or(0);
+                let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None);
+            }
+            raw(r, false)
+        }),
+    ));
+    out.push(syscall_line(
+        "ptrace_traceme",
+        in_child(|| {
+            // SAFETY: PTRACE_TRACEME takes no pointers.
+            raw(
+                unsafe { libc::ptrace(libc::PTRACE_TRACEME, 0, 0, 0) },
+                false,
+            )
+        }),
+    ));
+}
+
+/// Single calls, and thread creation.
+fn call_checks(out: &mut Vec<Value>) {
+    // SAFETY: each call below takes plain values or a null pointer.
+    unsafe {
+        out.push(syscall_line(
+            "keyctl",
+            raw(libc::syscall(libc::SYS_keyctl, 0, -3, 0), false),
+        ));
+        out.push(syscall_line(
+            "bpf",
+            raw(libc::syscall(libc::SYS_bpf, 0, 0, 0), true),
+        ));
+        out.push(syscall_line(
+            "io_uring_setup",
+            raw(libc::syscall(libc::SYS_io_uring_setup, 0, 0), true),
+        ));
+        out.push(syscall_line(
+            "clone3",
+            raw(libc::syscall(libc::SYS_clone3, 0, 0), false),
+        ));
+        out.push(syscall_line(
+            "x32_getpid",
+            raw(libc::syscall(0x4000_0000 | libc::SYS_getpid), false),
+        ));
+        out.push(syscall_line(
+            "ioctl_tiocsti",
+            raw(
+                libc::syscall(libc::SYS_ioctl, 0, libc::TIOCSTI, c"x".as_ptr()),
+                false,
+            ),
+        ));
+    }
+    let thread = std::thread::Builder::new()
+        .spawn(|| 42)
+        .map_err(|e| Errno::from_raw(e.raw_os_error().unwrap_or(0)))
+        .and_then(|h| h.join().map_err(|_| Errno::EINVAL))
+        .map(drop);
+    out.push(syscall_line("thread", thread));
+}
+
+/// The socket families.
+fn socket_checks(out: &mut Vec<Value>) {
+    let family = |f: libc::c_int| u64::from(f.cast_unsigned());
+    for (name, fam, kind, proto) in [
+        ("socket_unix", family(libc::AF_UNIX), libc::SOCK_STREAM, 0),
+        ("socket_inet", family(libc::AF_INET), libc::SOCK_STREAM, 0),
+        ("socket_inet6", family(libc::AF_INET6), libc::SOCK_STREAM, 0),
+        (
+            "socket_netlink_route",
+            family(libc::AF_NETLINK),
+            libc::SOCK_RAW,
+            0,
+        ),
+        (
+            "socket_netlink_audit",
+            family(libc::AF_NETLINK),
+            libc::SOCK_RAW,
+            9,
+        ),
+        ("socket_packet", family(libc::AF_PACKET), libc::SOCK_RAW, 0),
+        ("socket_alg", family(libc::AF_ALG), libc::SOCK_SEQPACKET, 0),
+        ("socket_vsock", family(libc::AF_VSOCK), libc::SOCK_STREAM, 0),
+        (
+            "socket_vsock_high_bits",
+            (1 << 32) | family(libc::AF_VSOCK),
+            libc::SOCK_STREAM,
+            0,
+        ),
+    ] {
+        out.push(syscall_line(name, socket_of(fam, kind, proto)));
+    }
+    for (name, fam) in [
+        ("socketpair_unix", libc::AF_UNIX),
+        ("socketpair_inet", libc::AF_INET),
+    ] {
+        let mut sv = [0i32; 2];
+        // SAFETY: socketpair writes two descriptors into `sv`.
+        let r = unsafe { libc::socketpair(fam, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) };
+        if r == 0 {
+            // SAFETY: socketpair returned these two descriptors.
+            unsafe {
+                libc::close(sv[0]);
+                libc::close(sv[1]);
+            }
+        }
+        out.push(syscall_line(name, raw(libc::c_long::from(r), false)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::connected_unix_paths;

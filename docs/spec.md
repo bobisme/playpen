@@ -679,6 +679,22 @@ redirected keeps the caller's terminal, with no terminal device inside;
 `--new-session` gives none. The digest covers only the flag. There is no
 `/dev/ptmx` inside: the command cannot make terminals of its own.
 
+**System calls under `--profile native`.** The command and everything it
+starts run under a seccomp filter, installed on every thread just before
+the command starts. It refuses, with `EPERM`: mounting and the new mount
+API, `chroot` and `pivot_root`, `unshare` and `setns`, `clone` with any
+namespace flag, BPF and `perf_event_open`, kernel modules and `kexec`,
+kernel keys, `ptrace` and the cross-process memory calls, `pidfd_getfd`,
+`userfaultfd`, `io_uring`, swap, `reboot`, `acct`, `quotactl`,
+`open_by_handle_at`, `syslog`, and the `TIOCSTI` and `TIOCLINUX` terminal
+requests. `clone3` gives `ENOSYS`, so the C library falls back to
+`clone`; threads and processes start as usual. `socket()` opens
+`AF_UNIX`, `AF_INET`, `AF_INET6` and route netlink; every other family,
+and other netlink protocols, give `EAFNOSUPPORT`; `socketpair()` takes
+`AF_UNIX` only. Calls of another architecture's ABI end the process; x32
+calls give `ENOSYS`. The filter exists for x86_64 only: on any other
+architecture `--profile native` is refused.
+
 **Terminal and job control.** In the default attached mode, the command stays in
 the terminal's foreground process group: Ctrl-C, Ctrl-\, resizes and
 reading from the terminal reach it as they would without playpen, and a
@@ -1750,8 +1766,15 @@ The scenario IDs are `offline-command`, `offline-loopback`,
 `network-privileges`, `unix-socket-guard`, `cross-directory-rename`,
 `socket-runtime-directory`,
 `egress-filter`, `run-loopback`, `pass-egress`, `gateway-host-loopback`,
-`routed-peer`, `terminal-pty-input`, `crash-core-store`, and
-`private-tty-signals`.
+`routed-peer`, `terminal-pty-input`, `crash-core-store`,
+`private-tty-signals`, and `native-syscall-filter`.
+
+The `native-syscall-filter` scenario is a doctor probe: in offline mode,
+where the native profile's conditions hold, `playpen doctor` runs
+`playpen probe syscalls` under `--profile native` and checks that each
+call and socket family gets the filter's answer. Where the conditions do
+not hold, or the architecture has no filter, it is `untested`, which does
+not fail the offline mode.
 
 The `crash-core-store` scenario crashes a copy of `sleep` outside playpen,
 which must leave an entry in the host's core store (the control), and the

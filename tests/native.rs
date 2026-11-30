@@ -312,9 +312,17 @@ fn native_keeps_the_network_gate() {
             let approved = r["target"] == "192.0.2.1";
             assert_eq!(r["reached"], approved, "{profile}: {r}");
         }
+        // Default: nft opens its netlink socket and the kernel refuses the
+        // change (1). Native: the system call filter refuses the
+        // netfilter netlink socket itself, so nft cannot open one (3).
+        let refused = if profile == "native" {
+            "flush=3"
+        } else {
+            "flush=1"
+        };
         assert!(
-            stdout.contains("flush=1"),
-            "{profile}: the command flushed the rules: {stdout}"
+            stdout.contains(refused),
+            "{profile}: the command flushed the rules, or was refused another way: {stdout}"
         );
         assert!(
             stdout.contains("192.0.2.1       svc.example")
@@ -885,9 +893,10 @@ fn native_egress_through_pasta_reaches_the_approved_address_only() {
         reach[2]["reached"], false,
         "after the flush attempt: {stdout}"
     );
+    // The system call filter refuses nft's netfilter netlink socket (3).
     assert!(
-        stdout.contains("flush=1"),
-        "the command flushed the rules: {stdout}"
+        stdout.contains("flush=3"),
+        "the command flushed the rules, or was refused another way: {stdout}"
     );
     let report: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(host.path("report.json")).unwrap_or_default(),
@@ -1535,7 +1544,8 @@ fn native_builds_a_crate_offline_from_granted_toolchain_and_registry() {
         &script,
         "set -e\ncd /tmp\ncargo new --vcs none -q t\ncd t\nprintf 'fnv = \"=1.0.7\"\\n' >> Cargo.toml\n\
          printf 'fn main() { let mut m = fnv::FnvHashMap::default(); m.insert(1, \"fnv-used\"); println!(\"{}\", m[&1]); }\\n' > src/main.rs\n\
-         cargo build --offline -q\n./target/debug/t\n",
+         printf '#[test] fn filtered() { let s = std::fs::read_to_string(\"/proc/self/status\").unwrap(); assert!(s.lines().any(|l| l == \"Seccomp:\\t2\"), \"{s}\"); println!(\"test-under-filter\"); }\n' >> src/main.rs\n\
+         cargo build --offline -q\n./target/debug/t\ncargo test --offline -q -- --nocapture >&2\n",
     )
     .unwrap_or_else(|e| panic!("{e}"));
     let out = Command::new(BIN)
@@ -1562,6 +1572,9 @@ fn native_builds_a_crate_offline_from_granted_toolchain_and_registry() {
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert!(stderr.lines().any(|l| l == "fnv-used"), "{stderr}");
+    // The crate's own test ran, under the native system call filter
+    // (bn-7vr): cargo, rustc and the test binary all start under it.
+    assert!(stderr.lines().any(|l| l == "test-under-filter"), "{stderr}");
     let report = json_after(&text(&out.stdout));
     let fnv_copies = report["substituted"].as_array().map_or(0, |a| {
         a.iter()
@@ -2561,4 +2574,111 @@ fn native_report_names_the_kernel_hold_and_keeps_the_command_status() {
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
     let report = json_after(&text(&out.stdout));
     assert!(report.get("launcher_death").is_none(), "{report}");
+}
+
+/// The answers of `playpen probe syscalls` run under `profile`, by check.
+fn syscall_answers(profile: &str) -> std::collections::BTreeMap<String, String> {
+    let mut args = vec!["--no-network"];
+    if profile == "native" {
+        // The probe is playpen itself, which the private root has not.
+        args.extend(["--ro", BIN]);
+    }
+    args.extend(["--", BIN, "probe", "syscalls"]);
+    let out = run(profile, &args);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{profile}: {}",
+        text(&out.stderr)
+    );
+    text(&out.stdout)
+        .lines()
+        .map(|l| {
+            let v: serde_json::Value =
+                serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}"));
+            let answer = v["errno"]
+                .as_str()
+                .or_else(|| v["seccomp"].as_str())
+                .unwrap_or("ok")
+                .to_owned();
+            (v["check"].as_str().unwrap_or_default().to_owned(), answer)
+        })
+        .collect()
+}
+
+/// Under the native profile every process of the command runs under the
+/// baseline filter (bn-7vr): each refused call gives its documented error,
+/// `clone3` gives ENOSYS while threads still start, and sockets follow the
+/// family allowlist, a family number with high bits set included. Under
+/// the default profile, with no filter, each of these succeeds or fails
+/// with the kernel's own, different, answer.
+#[test]
+fn native_runs_the_command_under_the_system_call_filter() {
+    require_native!();
+    let native = syscall_answers("native");
+    let expected = [
+        ("status", "2"),
+        ("unshare_user", "EPERM"),
+        ("userns_then_mount", "EPERM"),
+        ("clone_newuser", "EPERM"),
+        ("ptrace_traceme", "EPERM"),
+        ("keyctl", "EPERM"),
+        ("bpf", "EPERM"),
+        ("io_uring_setup", "EPERM"),
+        ("clone3", "ENOSYS"),
+        ("x32_getpid", "ENOSYS"),
+        ("ioctl_tiocsti", "EPERM"),
+        ("thread", "ok"),
+        ("socket_unix", "ok"),
+        ("socket_inet", "ok"),
+        ("socket_inet6", "ok"),
+        ("socket_netlink_route", "ok"),
+        ("socket_netlink_audit", "EAFNOSUPPORT"),
+        ("socket_packet", "EAFNOSUPPORT"),
+        ("socket_alg", "EAFNOSUPPORT"),
+        ("socket_vsock", "EAFNOSUPPORT"),
+        ("socket_vsock_high_bits", "EAFNOSUPPORT"),
+        ("socketpair_unix", "ok"),
+        ("socketpair_inet", "EAFNOSUPPORT"),
+    ];
+    let want: std::collections::BTreeMap<String, String> = expected
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    assert_eq!(native, want, "native");
+
+    let default = syscall_answers("default");
+    assert_eq!(
+        default.get("status").map(String::as_str),
+        Some("0"),
+        "{default:?}"
+    );
+    // What the filter refuses, the default profile does differently. Not
+    // compared: a mount in a namespace of its own, which the default
+    // profile refuses too, and the x32 call, which a kernel without x32
+    // answers ENOSYS as the filter does.
+    for (check, filtered) in expected {
+        if matches!(check, "status" | "userns_then_mount" | "x32_getpid") || filtered == "ok" {
+            continue;
+        }
+        assert_ne!(
+            default.get(check).map(String::as_str),
+            Some(filtered),
+            "{check}: the default profile gives the filter's answer: {default:?}"
+        );
+    }
+    // Normally allowed, and allowed there.
+    for check in [
+        "unshare_user",
+        "clone_newuser",
+        "ptrace_traceme",
+        "keyctl",
+        "thread",
+    ] {
+        assert_eq!(
+            default.get(check).map(String::as_str),
+            Some("ok"),
+            "{check}: {default:?}"
+        );
+    }
 }

@@ -4163,6 +4163,13 @@ fn exec_command(
     sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None)
         .map_err(|e| format!("cannot unblock signals: {e}"))?;
     let (program, args) = plan.command.split_first().ok_or("no command was given")?;
+    // --profile native: the system call filter, built now and installed
+    // last, just before exec (bn-7vr).
+    let filter = if plan.native {
+        Some(crate::seccomp::program()?)
+    } else {
+        None
+    };
     let mut cmd = Command::new(program);
     if plan.native {
         // --profile native: the allowlisted environment, built inside the
@@ -4191,7 +4198,11 @@ fn exec_command(
     if let Some(b) = &plan.broker {
         cmd.env(crate::broker::ENV, b.socket());
     }
-    let err = cmd.args(args).exec();
+    cmd.args(args);
+    if let Some(filter) = &filter {
+        crate::seccomp::install(filter)?;
+    }
+    let err = cmd.exec();
     Err(format!(
         "cannot run {}: {err}",
         Path::new(program).display()
