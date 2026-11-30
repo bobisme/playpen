@@ -3942,6 +3942,61 @@ fn the_report_names_the_native_layers_as_the_live_run_has_them() {
     assert!(stderr.contains("(effects not assessed)"), "{stderr}");
 }
 
+/// The start line names the IDs the command runs as: those of the slot the
+/// run took, not the ones planned before it took one (bn-3hp). A first run
+/// holds a slot, so the second cannot have the first one free.
+#[test]
+fn the_start_line_names_the_ids_of_the_slot_the_run_took() {
+    require_native!();
+    let dir = grant_dir("start-ids");
+    let mut holder = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--report"])
+        .arg(dir.join("holder.json"))
+        .args(["--", "sh", "-c", "echo held; cat > /dev/null"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let mut line = String::new();
+    {
+        use std::io::BufRead as _;
+        let out = holder.stdout.take().unwrap_or_else(|| panic!("no stdout"));
+        std::io::BufReader::new(out)
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_eq!(line, "held\n");
+    let second = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--report"])
+        .arg(dir.join("second.json"))
+        .args(["--", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    drop(holder.stdin.take());
+    let held = holder.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let stderr = text(&second.stderr);
+    assert!(second.status.success(), "{stderr}");
+    assert!(held.status.success(), "{}", text(&held.stderr));
+    let ids = |f: &str| {
+        let r: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(f)).unwrap_or_default())
+                .unwrap_or_default();
+        (
+            r["native"]["host_uid"].as_u64(),
+            r["native"]["host_gid"].as_u64(),
+        )
+    };
+    let (first, (Some(uid), Some(gid))) = (ids("holder.json"), ids("second.json")) else {
+        panic!("the second report names no IDs: {stderr}");
+    };
+    assert_ne!(first, (Some(uid), Some(gid)), "two live runs shared IDs");
+    let said = format!("the command runs as user ID {uid} and group ID {gid} ");
+    assert!(stderr.contains(&said), "wanted {said:?} in: {stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The native object's fixed claims and layers.
 fn assert_layers(n: &serde_json::Value) {
     assert_eq!(n["profile"], "native");

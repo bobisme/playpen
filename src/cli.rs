@@ -2917,6 +2917,47 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         .map(|p| p.display().to_string())
         .collect();
     report.new_session = checked.new_session;
+    // What killed runs left, before this run adds its own.
+    if checked.native {
+        reap_at_launch();
+    }
+    // This run's own IDs (bn-3g9), before its copy, which they will own,
+    // and before the start line, which names them (bn-3hp).
+    let mut slot = None;
+    if let Some(w) = checked.workload.as_mut() {
+        let taken = crate::workspace::runs_dir().and_then(|runs| {
+            crate::slots::take(
+                w.uids,
+                w.gids,
+                &runs,
+                &crate::slots::dir()?,
+                &crate::identity::usable,
+            )
+        });
+        match taken {
+            Ok((s, seen)) => {
+                w.uid = s.uid;
+                w.gid = s.gid;
+                if seen.others_in_range > 0 {
+                    sayln!(
+                        "playpen: {} process(es) run as IDs of your subordinate range outside playpen's, as a rootless container engine's do; the command's IDs are not among them, and a range reserved for playpen keeps it so",
+                        seen.others_in_range
+                    );
+                }
+                report.workload_ids = Some(seen);
+                slot = Some(s);
+            }
+            Err(e) => {
+                discard();
+                return fail(
+                    &mut report,
+                    report_file.as_mut(),
+                    Outcome::NotStarted,
+                    format!("{e}; nothing was run"),
+                );
+            }
+        }
+    }
     let mut events = StderrEvents {
         pipe: &pipe,
         args,
@@ -2976,46 +3017,6 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             state_dir = Some(sandbox::DirGuard::Hidden(
                 b.state().canonical().to_path_buf(),
             ));
-        }
-    }
-    // What killed runs left, before this run adds its own.
-    if checked.native {
-        reap_at_launch();
-    }
-    // This run's own IDs (bn-3g9), before its copy, which they will own.
-    let mut slot = None;
-    if let Some(w) = checked.workload.as_mut() {
-        let taken = crate::workspace::runs_dir().and_then(|runs| {
-            crate::slots::take(
-                w.uids,
-                w.gids,
-                &runs,
-                &crate::slots::dir()?,
-                &crate::identity::usable,
-            )
-        });
-        match taken {
-            Ok((s, seen)) => {
-                w.uid = s.uid;
-                w.gid = s.gid;
-                if seen.others_in_range > 0 {
-                    sayln!(
-                        "playpen: {} process(es) run as IDs of your subordinate range outside playpen's, as a rootless container engine's do; the command's IDs are not among them, and a range reserved for playpen keeps it so",
-                        seen.others_in_range
-                    );
-                }
-                report.workload_ids = Some(seen);
-                slot = Some(s);
-            }
-            Err(e) => {
-                discard();
-                return fail(
-                    &mut report,
-                    report_file.as_mut(),
-                    Outcome::NotStarted,
-                    format!("{e}; nothing was run"),
-                );
-            }
         }
     }
     // The copy last, just before the run: nothing refused it before.
