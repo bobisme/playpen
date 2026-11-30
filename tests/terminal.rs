@@ -328,10 +328,36 @@ impl Pty {
         cmd.args(["--norc", "--noprofile", "-i"])
             .env("PS1", "$ ")
             .env("TERM", "dumb")
-            .env("P", BIN);
+            .env("P", BIN)
+            .env("PLAYPEN_BIN", BIN);
         let mut pty = Self::spawn(master, &slave, &mut cmd);
         drop(slave);
         pty.expect("$ ");
+        // With PLAYPEN_TEST_PROFILE=native, every `$P <subcommand>` of the
+        // tests runs under the native profile (bn-h8l), to see which of
+        // them hold there.
+        if std::env::var("PLAYPEN_TEST_PROFILE").as_deref() == Ok("native") {
+            // A script, not a function: some tests hand `$P` to `exec`.
+            let wrapper = Path::new(env!("CARGO_TARGET_TMPDIR")).join("playpen-native");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\n\
+                     # Tests run playpen inside too (`$P probe ...`): grant it and this.\n\
+                     test \"$1\" = run || exec '{BIN}' \"$@\"\n\
+                     shift\n\
+                     exec '{BIN}' run --profile native --ro '{BIN}' --ro \"$0\" \"$@\"\n"
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            std::fs::set_permissions(
+                &wrapper,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            pty.send(&format!("P='{}'\n", wrapper.display()));
+            pty.expect("$ ");
+        }
         Some(pty)
     }
 
@@ -812,7 +838,7 @@ fn a_stopped_attached_run_of_a_shell_ends_when_the_outer_shell_is_killed() {
 
     require_pty!(t);
     t.send("$P run --no-network -- bash --norc --noprofile -i\n");
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("$ ");
     let supervisor = playpen_processes(t.child.id())[0].0;
     kill(Pid::from_raw(supervisor), Signal::SIGTSTP).expect("stop playpen");
@@ -846,7 +872,7 @@ fn the_command_reads_from_the_terminal() {
     require_pty!(t);
     t.send("$P run --no-network -- sh -c 'read x; echo \"got-$x\"'\n");
     // Wait for the sandbox to be up before typing.
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.send("hello\n");
     t.expect("got-hello");
     assert_eq!(t.status(), "0");
@@ -856,7 +882,7 @@ fn the_command_reads_from_the_terminal() {
 fn job_control_works_in_a_shell_inside() {
     require_pty!(t);
     t.send("$P run --no-network -- bash --norc --noprofile -i\n");
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("sleep 30\n");
     t.read_for(Duration::from_millis(300));
@@ -944,7 +970,7 @@ fn nested_interactive_pipeline_can_stop_background_foreground_and_interrupt() {
     }
     require_pty!(t);
     t.send("$P run --no-network -- bash --norc --noprofile -i\n");
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("while :; do echo n\"\"ested-pulse; sleep 0.1; done | cat\n");
     t.expect("nested-pulse");
@@ -1118,7 +1144,7 @@ fn attached_group_signal_reaches_a_shell_that_left_the_group() {
     }
     require_pty!(t);
     t.send("$P run --no-network -- bash --norc --noprofile -i\n");
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("trap 'echo got-us\"\"r1' USR1\n");
     t.expect("$ ");
@@ -1257,7 +1283,7 @@ fn private_tty_outer_stop_freezes_detached_descendant_until_fg() {
 fn private_tty_inner_bash_controls_a_pipeline() {
     require_pty!(t);
     t.send("$P run --no-network --private-tty -- bash --norc --noprofile -i\n");
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("sleep 30 | sh -c 'echo pipe-\"ready\"; cat'\n");
     t.expect("pipe-ready\r\n");
@@ -1351,7 +1377,7 @@ fn private_tty_inner_job_control_keeps_the_outer_output_pipeline_running() {
     t.send("set -o pipefail\n");
     t.expect("$ ");
     t.send("$P run --private-tty --no-network -- env 'PS1=private-test> ' bash --norc --noprofile -i | cat\n");
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("private-test> ");
     t.send("sleep 30 | sh -c 'echo nested-\"pipeline-ready\"; cat'\n");
     t.expect("nested-pipeline-ready");
@@ -1416,7 +1442,7 @@ fn private_tty_signals_foreground_pipeline_after_its_leader_exits() {
     t.send("sh -c 'echo wrap\"per=$$\"; exec \"$1\" run --no-network --private-tty -- bash --norc --noprofile -i' wrapper \"$P\"\n");
     t.expect("wrapper=");
     let wrapper = Pid::from_raw(t.expect("\n").trim().parse().expect("wrapper PID"));
-    t.expect("host Unix sockets");
+    t.expect("(AF_VSOCK)");
     t.expect("$ ");
     // Bash reaps the first pipeline stage while the second still owns the tty.
     // The surviving stage acknowledges readiness only once the leader is gone.
@@ -1725,12 +1751,7 @@ enum Victim {
 
 fn witness_stopped_run(victim: Victim) {
     require_pty!(t);
-    let probe = Command::new(BIN)
-        .args(["run", "--profile", "native", "--no-network", "--", "true"])
-        .stdin(Stdio::null())
-        .output();
-    if !probe.is_ok_and(|o| o.status.success()) {
-        eprintln!("SKIPPED: the native profile does not run here");
+    if !native_runs() {
         return;
     }
     // In a pipeline, `cat`'s parent (the shell) keeps the job's process
@@ -1823,4 +1844,132 @@ fn witness_stopped_run(victim: Victim) {
     if victim == Victim::SetupWithWitnessUnkillable {
         t.expect("cannot end the witness process and wait for it");
     }
+}
+
+/// Whether a native run can start here; the native tests skip otherwise.
+fn native_runs() -> bool {
+    let ok = Command::new(BIN)
+        // A new session: whether a native run starts, apart from how its
+        // terminal is chosen, which the tests check.
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--new-session",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("SKIPPED: the native profile does not run here");
+    }
+    ok
+}
+
+/// Under the native profile, at a prompt (standard input and output on the
+/// terminal), the command gets a private terminal it can find by name:
+/// `tty` prints a path that exists inside, `stty` reads its size,
+/// `/dev/tty` opens, a resize reaches it, and Ctrl-C ends it (bn-h8l).
+#[test]
+fn a_native_run_at_a_prompt_gets_a_private_terminal_it_can_name() {
+    require_pty!(t);
+    if !native_runs() {
+        return;
+    }
+    t.send(concat!(
+        "$P run --profile native --no-network -- sh -c '",
+        "p=$(tty) && test -c \"$p\" && echo \"na\"\"me-ok:$p\"; ",
+        "echo \"si\"\"ze:$(stty size)\"; ",
+        "{ exec 3</dev/tty; } && echo \"dev\"\"-tty-opens\"; ",
+        "trap \"echo got-\"\"winch\" WINCH; echo re\"\"ady; while :; do sleep 0.1; done'\n"
+    ));
+    t.expect("private controlling terminal");
+    t.expect("name-ok:/dev/pts/");
+    t.expect("size:24 80");
+    t.expect("dev-tty-opens");
+    t.expect("ready");
+    t.set_size(30, 100);
+    t.expect("got-winch");
+    t.send("\x03");
+    t.expect("command was killed by signal 2");
+    t.expect("$ ");
+}
+
+/// An interactive shell inside a native run has job control: a job goes to
+/// the background and comes back, and Ctrl-Z stops the foreground one
+/// (bn-h8l).
+#[test]
+fn a_native_run_of_an_interactive_shell_has_job_control() {
+    require_pty!(t);
+    if !native_runs() {
+        return;
+    }
+    t.send("$P run --profile native --no-network -- bash --norc --noprofile -i\n");
+    t.expect("(AF_VSOCK)");
+    t.expect("$ ");
+    t.send("sleep 100 &\n");
+    t.expect("[1]");
+    t.expect("$ ");
+    t.send("fg\n");
+    t.expect("sleep 100");
+    t.read_for(Duration::from_millis(300));
+    t.send("\x1a");
+    t.expect("Stopped");
+    t.expect("$ ");
+    t.send("jobs\n");
+    t.expect("Stopped");
+    t.expect("$ ");
+    t.send("kill %1; wait; echo in-$((40+2))\n");
+    t.expect("in-42");
+    t.send("exit\n");
+    t.expect("command exited with status 0");
+    assert_eq!(t.status(), "0");
+}
+
+/// Not at a prompt (output piped), a native run keeps the caller's
+/// terminal as before and has no terminal device inside: no `/dev/tty`,
+/// no `/dev/pts` (bn-h8l).
+#[test]
+fn a_native_run_with_piped_output_has_no_terminal_inside() {
+    require_pty!(t);
+    if !native_runs() {
+        return;
+    }
+    t.send(concat!(
+        "$P run --profile native --no-network -- sh -c '",
+        "test -e /dev/tty || echo \"no\"\"-dev-tty\"; test -e /dev/pts || echo \"no\"\"-pts\"' | cat\n"
+    ));
+    t.expect("no-dev-tty");
+    t.expect("no-pts");
+    t.expect("$ ");
+    assert_eq!(t.status(), "0");
+}
+
+/// A native run decided at a prompt keeps that decision: moved to the
+/// background before it launches (`PLAYPEN_TEST_STOP_BEFORE_LAUNCH` stops it
+/// just before, then `bg`), it refuses, as a private terminal needs the
+/// foreground, instead of handing the command the caller's terminal
+/// (review cr-22ycmn).
+#[test]
+fn a_native_run_moved_to_the_background_before_launch_refuses() {
+    require_pty!(t);
+    if !native_runs() {
+        return;
+    }
+    t.send("PLAYPEN_TEST_STOP_BEFORE_LAUNCH=1 $P run --profile native --no-network -- sh -c 'echo ra\"\"n'\n");
+    t.expect("Stopped");
+    t.expect("$ ");
+    t.send("bg; wait; echo \"do\"\"ne\"\n");
+    let said = t.expect("done");
+    assert!(!said.contains("ran"), "the command ran: {said:?}");
+    // Decided at the prompt, before the stop: a private terminal, which
+    // now lacks the foreground.
+    assert!(
+        said.contains("a private terminal (--private-tty, or a native run at a prompt) needs to run in the caller terminal's foreground"),
+        "no refusal for the lost foreground: {said:?}"
+    );
+    assert!(said.contains("Exit 1"), "{said:?}");
 }

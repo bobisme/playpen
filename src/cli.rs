@@ -2009,7 +2009,7 @@ fn start_line(
             "at the first dropped packet the firewall itself refuses all traffic but loopback, and playpen stops the command (--on-drop stop)".to_owned(),
         ),
     }
-    if args.private_tty {
+    if private_tty(args) {
         lines.push("private controlling terminal".to_owned());
     } else if c.new_session {
         lines
@@ -2329,7 +2329,7 @@ fn base_report(args: &RunArgs) -> Report {
             .collect(),
         display: args.display,
         new_session: new_session(args),
-        private_tty: args.private_tty,
+        private_tty: private_tty(args),
         live_drops: args.live_drops,
         on_drop: args.on_drop.map(OnDropReport::new),
     }
@@ -2337,8 +2337,33 @@ fn base_report(args: &RunArgs) -> Report {
 
 /// Whether the workload runs without a controlling terminal.
 fn new_session(args: &RunArgs) -> bool {
-    !args.private_tty && (args.new_session || sandbox::tiocsti_allowed())
+    !private_tty(args) && (args.new_session || sandbox::tiocsti_allowed())
 }
+
+/// Whether the command gets a private terminal: when asked, and under the
+/// native profile when playpen was started interactively and not asked for
+/// a new session. The native profile does not hand the command the
+/// caller's own terminal (docs/sandbox-plan.md 7.6; bn-h8l).
+///
+/// Whether playpen is at a prompt is decided once per process, the first
+/// time it is asked, and every later answer is that one: the check, the
+/// start line, the report and the launch cannot disagree if playpen leaves
+/// the foreground in between (review cr-22ycmn). A private terminal then
+/// refuses at launch, since it needs the foreground; it never falls back
+/// to the caller's terminal.
+fn private_tty(args: &RunArgs) -> bool {
+    static INTERACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    args.private_tty
+        || (args.profile == Profile::Native
+            && !args.new_session
+            && *INTERACTIVE.get_or_init(sandbox::interactive))
+}
+
+/// For the tests only: playpen stops itself just before it launches the
+/// sandbox, after it has decided on the terminal, so a test can move it to
+/// the background in between (review cr-22ycmn). It gives no one more than
+/// a SIGSTOP to playpen would.
+const STOP_BEFORE_LAUNCH: &str = "PLAYPEN_TEST_STOP_BEFORE_LAUNCH";
 
 /// The report as written to the file or stdout: pretty JSON and a newline.
 fn render_report(report: &Report, shareable: bool) -> std::io::Result<Vec<u8>> {
@@ -2745,7 +2770,11 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
         env: checked.env.clone(),
     };
-    let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, args.private_tty);
+    if std::env::var_os(STOP_BEFORE_LAUNCH).is_some() {
+        let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
+    }
+    let private = private_tty(args);
+    let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, private);
     if let Some((run, mut seen)) = workspace.take() {
         if let Err(e) = remove_workspace(run, &mut seen) {
             sayln!("playpen: {e}");

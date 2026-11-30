@@ -11,6 +11,8 @@
 //!   the command's user, and the resolver files of the DNS stub;
 //! - `/dev` on a tmpfs, with five device nodes bound from the host (a user
 //!   namespace cannot make device nodes), the `fd` links and `/dev/shm`;
+//!   with a private terminal, also `/dev/tty` and that one terminal at its
+//!   host path in `/dev/pts` (bn-h8l), and no `/dev/ptmx`;
 //! - a new `/proc` of the run's PID namespace;
 //! - `/tmp`, `/var/tmp` and the command's home, each its own tmpfs,
 //!   so what the command writes there stays off the root tmpfs. tmpfs pages
@@ -25,6 +27,7 @@
 //! suite on this set: add an entry only for a named need.
 
 use std::fs;
+use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt as _;
 
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
@@ -500,8 +503,9 @@ fn mount_grants(grants: &Grants<'_>, held: &Held, owner: u32, home: &str) -> Res
 }
 
 /// The run's `/dev` at `dev_dir`: a small tmpfs, the device nodes bound
-/// from the host, the standard links, and a `/dev/shm` of its own.
-fn make_dev(dev_dir: &str) -> Result<(), String> {
+/// from the host, the standard links, and a `/dev/shm` of its own; and, with
+/// `terminal`, the run's private terminal ([`bind_terminal`]).
+fn make_dev(dev_dir: &str, terminal: Option<RawFd>) -> Result<(), String> {
     mount(
         Some("tmpfs"),
         dev_dir,
@@ -533,7 +537,70 @@ fn make_dev(dev_dir: &str) -> Result<(), String> {
     }
     mkdir(&format!("{dev_dir}/shm"), 0o1777)?;
     tmpfs(&format!("{dev_dir}/shm"), "mode=1777")?;
+    if let Some(slave) = terminal {
+        bind_terminal(dev_dir, slave)?;
+    }
     Ok(())
+}
+
+/// The run's terminal in `dev_dir`: `/dev/tty`, which opens the controlling
+/// terminal of whoever opens it, and the slave of the private terminal at
+/// the path it has on the host (`/dev/pts/N`), so `ttyname` and `tty` find
+/// it. It is bound by that path, in this mount namespace's copy of the
+/// host's devpts (a descriptor's own mount lies in the host's namespace, and
+/// a bind from there is refused), and must be the very terminal of the
+/// descriptor, by device and inode, before and after. A new devpts instance
+/// inside would not hold it: P makes the terminal from the host's. No
+/// `/dev/ptmx`: the command cannot make terminals of its own (bn-h8l).
+fn bind_terminal(dev_dir: &str, slave: RawFd) -> Result<(), String> {
+    let link = format!("/proc/self/fd/{slave}");
+    let path = fs::read_link(&link).map_err(|e| err("find the terminal's path", e))?;
+    let number = path
+        .to_str()
+        .and_then(|p| p.strip_prefix("/dev/pts/"))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or_else(|| {
+            format!(
+                "the private terminal is not in /dev/pts: {}",
+                path.display()
+            )
+        })?;
+    let host = format!("/dev/pts/{number}");
+    let id = |m: &fs::Metadata| {
+        use std::os::unix::fs::MetadataExt as _;
+        (m.dev(), m.ino(), m.rdev())
+    };
+    let want = fs::metadata(&link).map_err(|e| err("stat the private terminal", e))?;
+    let same = |path: &str| fs::metadata(path).is_ok_and(|m| id(&m) == id(&want));
+    if !same(&host) {
+        return Err(format!("{host} is not the private terminal"));
+    }
+    mkdir(&format!("{dev_dir}/pts"), 0o755)?;
+    let inside = format!("{dev_dir}/pts/{number}");
+    write(&inside, "", 0o620)?;
+    mount(
+        Some(host.as_str()),
+        inside.as_str(),
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|e| err("bind the private terminal", e))?;
+    if !same(&inside) {
+        return Err(format!(
+            "what was bound at {inside} is not the private terminal"
+        ));
+    }
+    let tty = format!("{dev_dir}/tty");
+    write(&tty, "", 0o666)?;
+    mount(
+        Some("/dev/tty"),
+        tty.as_str(),
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|e| err("bind /dev/tty", e))
 }
 
 /// Makes `home` and its parents below `build`: the parents 0755, the home
@@ -555,7 +622,8 @@ fn make_home(build: &str, home: &str) -> Result<(), String> {
 /// The caller is process 1 of the run's PID namespace, root of C's user
 /// namespace, in a mount namespace of its own whose mounts are private, with
 /// the run's `/proc` mounted. `owner` is the command's ID inside, for its
-/// home, and `home` its path ([`home_for`]).
+/// home, and `home` its path ([`home_for`]). `terminal` is the slave of the
+/// run's private terminal, if it has one.
 ///
 /// # Errors
 /// With the step that failed. Nothing is run then.
@@ -565,6 +633,7 @@ pub fn enter(
     home: &std::path::Path,
     grants: &Grants<'_>,
     workspace: Option<(&std::path::Path, &std::os::fd::OwnedFd)>,
+    terminal: Option<RawFd>,
 ) -> Result<(), String> {
     let home = home.to_str().ok_or("the home path is not UTF-8")?;
     // The grants are opened first: the tmpfs on BUILD covers the host's
@@ -612,7 +681,7 @@ pub fn enter(
         write(&at("/etc/nsswitch.conf"), ns, 0o644)?;
     }
 
-    make_dev(&at("/dev"))?;
+    make_dev(&at("/dev"), terminal)?;
 
     mount(
         Some("proc"),

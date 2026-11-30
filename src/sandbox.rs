@@ -769,6 +769,28 @@ fn pass_on(down_w: &OwnedFd, sig: Signal) {
     }
 }
 
+/// Whether playpen was started interactively.
+///
+/// That is when standard input and output are both a terminal and playpen
+/// is in that terminal's foreground, in its session: someone at a prompt,
+/// not a script or a test harness that redirects either. A native run then
+/// gets a private terminal unless asked otherwise (bn-h8l).
+#[must_use]
+pub fn interactive() -> bool {
+    // SAFETY: isatty, tcgetpgrp, tcgetsid, getpgrp and getsid take plain
+    // values and change nothing.
+    unsafe {
+        let session = libc::getsid(0);
+        [libc::STDIN_FILENO, libc::STDOUT_FILENO]
+            .into_iter()
+            .all(|fd| {
+                libc::isatty(fd) == 1
+                    && libc::tcgetpgrp(fd) == libc::getpgrp()
+                    && libc::tcgetsid(fd) == session
+            })
+    }
+}
+
 /// True when this kernel lets an unprivileged process push input into its
 /// controlling terminal with `TIOCSTI`.
 ///
@@ -834,7 +856,7 @@ impl PrivateTerminal {
         };
         if raw_tty < 0 {
             return Err(format!(
-                "--private-tty needs a controlling terminal: {}",
+                "a private terminal (--private-tty, or a native run at a prompt) needs a controlling terminal: {}",
                 Errno::last()
             ));
         }
@@ -843,13 +865,13 @@ impl PrivateTerminal {
         let foreground = unsafe { libc::tcgetpgrp(host_tty.as_raw_fd()) };
         if foreground < 0 || foreground != host_group.as_raw() {
             return Err(
-                "--private-tty needs to run in the caller terminal's foreground process group"
+                "a private terminal (--private-tty, or a native run at a prompt) needs to run in the caller terminal's foreground process group"
                     .into(),
             );
         }
         let host_session = unsafe { libc::tcgetsid(host_tty.as_raw_fd()) };
         if host_session < 0 || unsafe { libc::getsid(0) } != host_session {
-            return Err("--private-tty needs the caller's controlling terminal".into());
+            return Err("a private terminal (--private-tty, or a native run at a prompt) needs the caller's controlling terminal".into());
         }
 
         let mut streams = [false; 3];
@@ -864,7 +886,7 @@ impl PrivateTerminal {
                 || unsafe { libc::tcgetpgrp(fd) } != host_group.as_raw()
             {
                 return Err(format!(
-                    "--private-tty cannot preserve terminal-connected standard {} on a different terminal",
+                    "a private terminal (--private-tty, or a native run at a prompt) cannot preserve terminal-connected standard {} on a different terminal",
                     ["input", "output", "error"][index]
                 ));
             }
@@ -3133,6 +3155,7 @@ fn enter_native_root(
     plan: &Plan,
     files: &SandboxFiles,
     workspace: Option<&OwnedFd>,
+    terminal: Option<RawFd>,
 ) -> Result<(), String> {
     let hide = resolve_native_hides(&files.hide)?;
     crate::root::enter(
@@ -3159,6 +3182,7 @@ fn enter_native_root(
             .as_ref()
             .zip(workspace)
             .map(|(w, top)| (w.host.as_path(), top)),
+        terminal,
     )?;
     for path in &hide {
         hide_path(path)?;
@@ -3280,7 +3304,12 @@ fn stage_i_run(
         }
     }
     if plan.native {
-        enter_native_root(plan, files, held.as_ref().map(|(_, top)| top))?;
+        enter_native_root(
+            plan,
+            files,
+            held.as_ref().map(|(_, top)| top),
+            private_fds.map(|f| f.slave),
+        )?;
     } else {
         setup_files(plan, files)?;
     }

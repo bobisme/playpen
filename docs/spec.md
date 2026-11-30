@@ -671,6 +671,13 @@ workload. Programs can open `/dev/tty` for keyboard input, and shells can
 use job control. Playpen forwards signals addressed to its PID or process
 group to the private foreground job. Redirected output retains its destination. Terminal
 availability is checked at launch. The plan digest covers `--private-tty`.
+Under `--profile native`, a run started at a prompt (standard input and
+output on the terminal, playpen in its foreground) gets a private terminal
+without the flag, and the command finds it by name: `/dev/tty` and its
+`/dev/pts` node are in the private root. A native run with either stream
+redirected keeps the caller's terminal, with no terminal device inside;
+`--new-session` gives none. The digest covers only the flag. There is no
+`/dev/ptmx` inside: the command cannot make terminals of its own.
 
 **Terminal and job control.** In the default attached mode, the command stays in
 the terminal's foreground process group: Ctrl-C, Ctrl-\, resizes and
@@ -964,7 +971,7 @@ The supervisor’s human-readable diagnostics on stderr include the following me
     does;
   - `the command runs in its own session, without a controlling terminal`
     in detached mode, or `private controlling terminal` with
-    `--private-tty`;
+    `--private-tty` or a native run at a prompt;
   - `host Unix sockets: only the exposed ones` when `--expose` or `--display`
     gave a path, else `host Unix sockets: none reachable` (with
     `--without-landlock`:
@@ -1811,7 +1818,7 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `vsock` | `"local"`, `"unavailable"`, `"not_confined"`, `"global"`, or null | the VM sockets (AF_VSOCK) of the sandbox, as C read `/proc/sys/net/vsock/ns_mode` in the sandbox's network namespace (section 5, step 4): `"local"`, they reach only VM sockets of the sandbox; `"unavailable"`, the kernel cannot create them; `"not_confined"`, the kernel has them and no VSOCK namespace mode (before Linux 7.0); `"global"`, the sandbox did not get mode `local` and nothing was run (`outcome: "not_started"`). Null when no sandbox namespace was made (a refusal before step 4). Not in the shareable report |
 | `launcher_death` | `"pidfd_autokill"`, `"parent_death_signals"`, or absent | under `--profile native`, what ends the run if playpen itself dies: `"pidfd_autokill"`, the kernel (Linux 7.1 and later), because playpen holds the pidfd of the sandbox's first process, created with `CLONE_PIDFD_AUTOKILL` as PID 1 of its own PID namespace; `"parent_death_signals"` on an older kernel, where a chain of parent-death signals and the first process watching playpen's pipe do it. Absent without `--profile native`, and when the run stopped before its command was released. Not in the shareable report |
 | `exposed` | array of strings | every exposed path (`--expose` and `--display`), canonical once checked; the `--expose` values as typed when refused |
-| `private_tty` | bool | whether the caller requested a private controlling terminal |
+| `private_tty` | bool | whether the command had a private controlling terminal: requested with `--private-tty`, or the native profile's default at a prompt |
 | `live_drops` | bool | `--live-drops` was given: new dropped destinations were printed on stderr while the command ran. `dropped` is read at teardown either way |
 | `display` | bool | `--display` was given |
 | `new_session` | bool | the command ran (or would have run) in its own session without a controlling terminal |
