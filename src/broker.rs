@@ -85,6 +85,17 @@ const WATCH_QUEUE: usize = 64;
 /// The socket's name in the broker's directory.
 const SOCKET_NAME: &str = "pass-broker.sock";
 
+/// Where the run's socket is inside the private root of `--profile
+/// native` (bn-y5f): a directory of its own, bound read-only from the
+/// host, so that the host-side socket's path is not there.
+pub const NATIVE_DIR: &str = "/run/playpen";
+
+/// The run's socket's path inside the private root.
+#[must_use]
+pub fn native_socket() -> PathBuf {
+    Path::new(NATIVE_DIR).join(SOCKET_NAME)
+}
+
 /// The warning hallpass adds to an allowed spend that checked no target
 /// (`hallpass spend` without `--to`), word for word.
 const NO_TARGET_CHECKED: &str = "no destination was checked: this spend has no --to target, and the pass does not set require_target_v1. Supply --to for each debit. The owner can add require_target_v1 = true to the pass to refuse debits without a target";
@@ -220,15 +231,36 @@ pub struct Broker {
     listener: UnixListener,
     /// The hallpass state directory.
     state: StateGuard,
+    /// With `--profile native`: the run's own socket, bound into the
+    /// private root at [`NATIVE_DIR`].
+    run: Option<RunSocket>,
+}
+
+/// The socket of one native run (bn-y5f). The command's user ID is not the
+/// caller's, so the host-side socket, which answers the caller only, is no
+/// use to it. What keeps other runs and users from this one is where it
+/// lies: a directory of its own inside the broker's 0700 one, which the
+/// caller owns, so nothing of another user reaches it on the host, and
+/// only this run's private root has it bound. The directory is 0711 and
+/// the socket 0666 so that the command's ID can connect there. The peer
+/// test, the run's command ID only, is a layer on top; it does not rely
+/// on that ID being the run's alone (with `--identity caller` it is the
+/// caller's) (review cr-8qh6um).
+#[derive(Debug)]
+struct RunSocket {
+    dir: PathBuf,
+    socket: PathBuf,
+    listener: UnixListener,
 }
 
 impl Broker {
     /// Makes a new 0700 directory (in the runtime directory, else the
-    /// temporary one) and a listening socket in it.
+    /// temporary one) and a listening socket in it; with `native`, also
+    /// the run's own socket ([`RunSocket`]).
     ///
     /// # Errors
-    /// When the directory or the socket cannot be made.
-    pub fn create(state: StateGuard) -> Result<Self, String> {
+    /// When a directory or a socket cannot be made.
+    pub fn create(state: StateGuard, native: bool) -> Result<Self, String> {
         let dir = crate::sandbox::private_dir().map_err(|e| format!("--pass-broker: {e}"))?;
         let socket = dir.join(SOCKET_NAME);
         let listener = match UnixListener::bind(&socket) {
@@ -242,12 +274,41 @@ impl Broker {
             }
         };
         let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
-        Ok(Self {
+        let mut broker = Self {
             dir,
             socket,
             listener,
             state,
-        })
+            run: None,
+        };
+        if native {
+            broker.run = Some(RunSocket::create(&broker.dir)?);
+        }
+        Ok(broker)
+    }
+
+    /// With `--profile native`: the host directory to bind at
+    /// [`NATIVE_DIR`].
+    #[must_use]
+    pub fn run_dir(&self) -> Option<&Path> {
+        self.run.as_ref().map(|r| r.dir.as_path())
+    }
+
+    /// The run's socket's host path, with `--profile native`.
+    #[must_use]
+    pub fn run_socket(&self) -> Option<&Path> {
+        self.run.as_ref().map(|r| r.socket.as_path())
+    }
+
+    /// The socket's path as the command sees it: the run's own inside the
+    /// private root with `--profile native`, else the host-side one.
+    #[must_use]
+    pub fn command_socket(&self) -> PathBuf {
+        if self.run.is_some() {
+            native_socket()
+        } else {
+            self.socket.clone()
+        }
     }
 
     /// The socket's path.
@@ -267,10 +328,56 @@ impl Broker {
     pub fn listener_fd(&self) -> i32 {
         self.listener.as_raw_fd()
     }
+
+    /// The listening sockets' descriptor numbers: the host-side one and the
+    /// run's.
+    #[must_use]
+    pub fn listener_fds(&self) -> Vec<i32> {
+        std::iter::once(self.listener.as_raw_fd())
+            .chain(self.run.as_ref().map(|r| r.listener.as_raw_fd()))
+            .collect()
+    }
+}
+
+impl RunSocket {
+    fn create(parent: &Path) -> Result<Self, String> {
+        let dir = parent.join("run");
+        std::fs::DirBuilder::new()
+            .mode(0o711)
+            .create(&dir)
+            .map_err(|e| format!("--pass-broker: cannot make {}: {e}", dir.display()))?;
+        // The mode is set after the umask.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o711)).map_err(|e| {
+            format!(
+                "--pass-broker: cannot set the mode of {}: {e}",
+                dir.display()
+            )
+        })?;
+        let socket = dir.join(SOCKET_NAME);
+        let listener = UnixListener::bind(&socket).map_err(|e| {
+            let _ = std::fs::remove_dir(&dir);
+            format!("--pass-broker: cannot listen on {}: {e}", socket.display())
+        })?;
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o666)).map_err(|e| {
+            format!(
+                "--pass-broker: cannot set the mode of {}: {e}",
+                socket.display()
+            )
+        })?;
+        Ok(Self {
+            dir,
+            socket,
+            listener,
+        })
+    }
 }
 
 impl Drop for Broker {
     fn drop(&mut self) {
+        if let Some(r) = &self.run {
+            let _ = std::fs::remove_file(&r.socket);
+            let _ = std::fs::remove_dir(&r.dir);
+        }
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_dir(&self.dir);
     }
@@ -384,8 +491,14 @@ impl Drop for Link {
 /// # Errors
 /// When the plan has a broker but no pass, or [`start`] fails.
 pub fn start_for(plan: &crate::sandbox::Plan) -> Result<Option<Link>, String> {
+    // The run's socket answers the command's ID: the workload's, or the
+    // caller's with --identity caller.
+    let command_uid = plan
+        .workload
+        .as_ref()
+        .map_or_else(|| getuid().as_raw(), |w| w.uid);
     match (&plan.broker, &plan.watch) {
-        (Some(b), Some(w)) => start(b, w).map(Some),
+        (Some(b), Some(w)) => start(b, w, command_uid).map(Some),
         (Some(_), None) => Err("--pass-broker needs --pass".to_owned()),
         (None, _) => Ok(None),
     }
@@ -395,7 +508,7 @@ pub fn start_for(plan: &crate::sandbox::Plan) -> Result<Option<Link>, String> {
 ///
 /// # Errors
 /// When a pipe or the fork fails.
-pub fn start(broker: &Arc<Broker>, watch: &PassWatch) -> Result<Link, String> {
+pub fn start(broker: &Arc<Broker>, watch: &PassWatch, command_uid: u32) -> Result<Link, String> {
     let pipe = || nix::unistd::pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("pipe: {e}"));
     let (control_r, control_w) = pipe()?;
     let (stats_r, stats_w) = pipe()?;
@@ -404,7 +517,14 @@ pub fn start(broker: &Arc<Broker>, watch: &PassWatch) -> Result<Link, String> {
         ForkResult::Child => {
             drop(control_w);
             drop(stats_r);
-            let code = serve(broker, watch.clone(), control_r, stats_w, parent);
+            let code = serve(
+                broker,
+                watch.clone(),
+                control_r,
+                stats_w,
+                parent,
+                command_uid,
+            );
             // SAFETY: _exit ends the process at once; nothing B inherited is
             // dropped or flushed.
             unsafe { libc::_exit(code) }
@@ -424,6 +544,7 @@ fn serve(
     control: OwnedFd,
     stats: OwnedFd,
     parent: Pid,
+    command_uid: u32,
 ) -> i32 {
     use nix::sys::signal::{SigHandler, SigSet, SigmaskHow, Signal, signal, sigprocmask};
     // A process group of its own: a Ctrl-C or Ctrl-Z at the terminal is
@@ -487,11 +608,28 @@ fn serve(
             return 1;
         }
     }
+    if let Some(run) = &broker.run {
+        let shared = Arc::clone(&shared);
+        let Ok(listener) = run.listener.try_clone() else {
+            return 1;
+        };
+        if std::thread::Builder::new()
+            .name("run-socket".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    accept(&shared, stream, command_uid);
+                }
+            })
+            .is_err()
+        {
+            return 1;
+        }
+    }
     for stream in broker.listener.incoming() {
         let Ok(stream) = stream else {
             continue;
         };
-        accept(&shared, stream);
+        accept(&shared, stream, getuid().as_raw());
     }
     1
 }
@@ -792,8 +930,9 @@ fn scrub(v: &mut Value, pairs: &[(String, String)]) {
 }
 
 /// Checks the peer and the connection limit, then serves the connection on
-/// a thread of its own.
-fn accept(shared: &Arc<Shared>, mut stream: UnixStream) {
+/// a thread of its own. `allowed` is the one user ID the socket answers:
+/// the caller's on the host-side socket, the command's on a native run's.
+fn accept(shared: &Arc<Shared>, mut stream: UnixStream, allowed: u32) {
     let refuse = |stream: &mut UnixStream, code: &str, message: &str| {
         bump(&shared.counts.refused_connections);
         let line = json!({
@@ -806,14 +945,13 @@ fn accept(shared: &Arc<Shared>, mut stream: UnixStream) {
     };
     let peer = nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials);
     match peer {
-        Ok(c) if c.uid() == getuid().as_raw() => {}
+        Ok(c) if c.uid() == allowed => {}
         Ok(c) => {
             refuse(
                 &mut stream,
                 "peer-refused",
                 &format!(
-                    "the pass broker serves only uid {}, and this connection is from uid {}",
-                    getuid(),
+                    "this pass broker socket serves only uid {allowed}, and this connection is from uid {}",
                     c.uid()
                 ),
             );
@@ -1977,7 +2115,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let meta = std::fs::metadata(state.path()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(meta.mode() & 0o777, 0o700);
-        let broker = Broker::create(state).unwrap_or_else(|e| panic!("{e}"));
+        let broker = Broker::create(state, false).unwrap_or_else(|e| panic!("{e}"));
         let dir = broker
             .socket()
             .parent()

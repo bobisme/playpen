@@ -474,10 +474,6 @@ fn native_refuses_what_only_the_caller_could_use_and_runs_without_it() {
         ("--expose", vec!["--expose", "/dev/null"]),
         ("--display", vec!["--display"]),
         (
-            "--pass-broker",
-            vec!["--pass", pass.to_str().unwrap_or(""), "--pass-broker"],
-        ),
-        (
             "--pass-dir-writable",
             vec!["--pass", pass.to_str().unwrap_or(""), "--pass-dir-writable"],
         ),

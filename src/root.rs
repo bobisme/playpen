@@ -295,6 +295,9 @@ pub struct Grants<'a> {
     pub paths: &'a [crate::grants::Object],
     /// Files in them the command's ID could not read.
     pub substitutes: &'a [crate::grants::Object],
+    /// With `--pass-broker`: the host directory of the run's broker
+    /// socket, bound read-only at [`crate::broker::NATIVE_DIR`] (bn-y5f).
+    pub broker: Option<&'a std::path::Path>,
 }
 
 /// Where readable copies are made before they are bound into place: a
@@ -640,6 +643,14 @@ pub fn enter(
     // The grants are opened first: the tmpfs on BUILD covers the host's
     // /tmp, where some may lie. They are bound from these descriptors.
     let held = Held::open(grants)?;
+    let broker = grants
+        .broker
+        .map(|dir| {
+            fs::File::open(dir)
+                .map(|f| (dir, f))
+                .map_err(|e| err(&format!("open {}", dir.display()), e))
+        })
+        .transpose()?;
     tmpfs(BUILD, "size=16m,mode=0755")?;
     let at = |p: &str| format!("{BUILD}{p}");
     for (dir, mode) in [
@@ -706,6 +717,14 @@ pub fn enter(
     )
     .map_err(|e| err("chown the home", e))?;
     mount_grants(grants, &held, owner, home)?;
+    if let Some((dir, f)) = &broker {
+        mkdir(&at("/run"), 0o755)?;
+        mkdir(&at(crate::broker::NATIVE_DIR), 0o755)?;
+        let source = dir
+            .to_str()
+            .ok_or("the pass broker's directory is not UTF-8")?;
+        bind_ro_from(source, &fd_path(f), &at(crate::broker::NATIVE_DIR))?;
+    }
     if let Some((host, top)) = workspace {
         grant_point(host, true, owner, home)?;
         bind_rw_from(&fd_path(top), &at_build(host))?;
@@ -755,6 +774,7 @@ mod tests {
         Held::open(&Grants {
             paths: &grants,
             substitutes: &subs,
+            broker: None,
         })
         .map(|_| ())
     }

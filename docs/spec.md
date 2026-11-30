@@ -1342,6 +1342,20 @@ pass, its ledger, the hallpass witness or the state directory. DESIGN.md,
 - The socket is the only path the broker exposes. It is bound into place
   inside, as with `--expose`. Landlock lets the command connect to it and
   to no other host socket.
+- Under `--profile native` the command runs as a subordinate user ID, and
+  the host-side socket, which answers the caller only, is not in its
+  private root. The broker listens on a second socket for that run alone:
+  `run/pass-broker.sock` in the same directory (the `run` directory mode
+  0711, the socket 0666), bound read-only into the private root at
+  `/run/playpen`, where `PLAYPEN_PASS_BROKER` points
+  (`/run/playpen/pass-broker.sock`). What keeps it from other users and
+  runs is where it lies: the caller's 0700 directory on the host, and only
+  this run's private root. It also answers only the command's user ID (the
+  caller's with `--identity caller`). The host-side socket keeps answering
+  the caller only. Nothing of
+  `$XDG_RUNTIME_DIR` is in the private root. The start line names the
+  socket as the command sees it and its host path; the report's `socket`
+  is the path the command sees.
 - The hallpass state directory is the one hallpass would use in playpen's
   environment: `$XDG_STATE_HOME/hallpass`, else
   `$HOME/.local/state/hallpass`. playpen creates it (mode 0700) when it is
@@ -1550,7 +1564,8 @@ request line is at most 1 MiB, newline included. A longer one gets
 most 64 connections at once. One more gets `too-many-connections` and is
 closed. A client that connects and sends nothing, or waits for a lock, holds
 only its own connection. A peer with another uid (`SO_PEERCRED`) gets
-`peer-refused`.
+`peer-refused`: on the host-side socket any uid but the caller's, on a
+native run's own socket any uid but the command's.
 
 **Example session** (`socat - UNIX-CONNECT:"$PLAYPEN_PASS_BROKER"`, replies
 shortened):

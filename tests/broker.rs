@@ -1015,3 +1015,200 @@ fn the_plan_has_the_broker_key_only_when_given() {
         text(&out.stderr)
     );
 }
+
+/// A 0700 runtime directory of the test's own under `/run/user/UID`,
+/// short enough for socket paths; removed on drop.
+struct ShortDir(PathBuf);
+
+impl ShortDir {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(format!(
+            "/run/user/{}/pp-{name}-{}",
+            nix::unistd::getuid(),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("{e}"));
+        Self(dir)
+    }
+}
+
+impl std::ops::Deref for ShortDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ShortDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Why a native run cannot be tried here, beyond [`skip_reason`].
+fn native_skip_reason() -> Option<String> {
+    skip_reason().or_else(|| {
+        let me = std::env::var("USER").unwrap_or_default();
+        let ranges = std::fs::read_to_string("/etc/subuid").unwrap_or_default();
+        (!ranges.lines().any(|l| l.starts_with(&format!("{me}:"))))
+            .then(|| "no subordinate user range".to_owned())
+    })
+}
+
+/// Under `--profile native` the command, as a subordinate user ID, reads the
+/// pass and spends through the run's own socket with the same results as
+/// under the default profile; the host-side socket's path is not in the
+/// private root (bn-y5f).
+#[test]
+fn a_native_command_reads_the_pass_and_spends_through_its_own_socket() {
+    if let Some(why) = native_skip_reason() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    let fx = Fixture::new("native", 10);
+    let rt = ShortDir::new("n");
+    let body = format!(
+        "{PERSIST_PY}\nsay({{\"tag\": \"where\", \"uid\": os.getuid(), \"run_user\": os.path.exists(\"/run/user\"), \"rt\": os.path.exists({rt:?})}})\n",
+        rt = rt.to_str().unwrap_or("")
+    );
+    let out = fx
+        .command(
+            &["--profile", "native", "--without-limits"],
+            &script(&body),
+            &[],
+        )
+        .env("XDG_RUNTIME_DIR", &*rt)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    let r = lines(&out);
+    assert_eq!(by_tag(&r, "hello")["result"], "ok", "{r:?}");
+    assert_eq!(by_tag(&r, "pass")["state"], "valid", "{r:?}");
+    assert_spends(&fx, &r);
+    let view = fx.verified();
+    assert_eq!(view.witness.as_str(), "matches");
+    assert_eq!(view.tally.spent("calls"), 5);
+
+    assert_eq!(by_tag(&r, "env")["path"], "/run/playpen/pass-broker.sock");
+    let where_ = by_tag(&r, "where");
+    // A subordinate user ID on the host, not the caller's.
+    assert!(
+        err.contains("from your subordinate range, not as you (--profile native)"),
+        "{err}"
+    );
+    // The host-side socket lies under the runtime directory, which is not
+    // in the private root: nothing of /run/user is.
+    assert_eq!(where_["run_user"], false, "{where_}");
+    assert_eq!(where_["rt"], false, "{where_}");
+    let shown = err
+        .lines()
+        .find_map(|l| l.split("pass broker: ").nth(1))
+        .and_then(|l| l.split(' ').next())
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(shown, "/run/playpen/pass-broker.sock,", "{err}");
+    assert!(
+        err.contains(&format!("(on the host: {}/", rt.display())),
+        "{err}"
+    );
+    // Gone after the run, the run's directory with the rest.
+    assert_eq!(std::fs::read_dir(&*rt).map(Iterator::count).ok(), Some(0));
+}
+
+/// Sends `hello` on `socket` as this process and returns the reply's
+/// result and error code, or the connect error.
+fn hello_at(socket: &Path) -> String {
+    use std::io::BufRead as _;
+    let mut s = match std::os::unix::net::UnixStream::connect(socket) {
+        Ok(s) => s,
+        Err(e) => return format!("connect: {}", e.kind()),
+    };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = writeln!(s, "{{\"op\": \"hello\"}}");
+    let mut line = String::new();
+    let _ = std::io::BufReader::new(&s).read_line(&mut line);
+    let v: Value = serde_json::from_str(&line).unwrap_or_default();
+    format!(
+        "{} {}",
+        v["result"].as_str().unwrap_or("-"),
+        v["error"]["code"].as_str().unwrap_or("-")
+    )
+}
+
+/// While a native run goes on, the caller is still served on the host-side
+/// socket and refused on the run's, which answers the command's ID only; a
+/// process of another user ID cannot connect to the host-side one (bn-y5f).
+#[test]
+fn each_broker_socket_of_a_native_run_answers_its_own_user_only() {
+    use std::io::BufRead as _;
+    if let Some(why) = native_skip_reason() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    let fx = Fixture::new("native-peers", 10);
+    let rt = ShortDir::new("p");
+    let body = "s, f = conn()\nsay(ask(f, {\"op\": \"hello\"}))\ntime.sleep(20)\n";
+    let mut child = fx
+        .command(
+            &["--profile", "native", "--without-limits"],
+            &script(body),
+            &[],
+        )
+        .env("XDG_RUNTIME_DIR", &*rt)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let mut first = String::new();
+    if let Some(out) = child.stdout.as_mut() {
+        let _ = std::io::BufReader::new(out).read_line(&mut first);
+    }
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&*rt)
+        .map_or_else(
+            |_| Vec::new(),
+            |d| d.flatten().map(|e| e.path()).collect::<Vec<_>>(),
+        )
+        .into_iter()
+        .filter(|d| d.join("pass-broker.sock").exists())
+        .collect();
+    let host = dirs.first().map(|d| d.join("pass-broker.sock"));
+    let run = dirs.first().map(|d| d.join("run/pass-broker.sock"));
+    let as_caller = host.as_deref().map(hello_at);
+    let run_as_caller = run.as_deref().map(hello_at);
+    let other = host.as_deref().map(|h| {
+        let me = nix::unistd::getuid().as_raw();
+        let sub = std::fs::read_to_string("/etc/subuid")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| {
+                let mut f = l.split(':');
+                (f.next() == std::env::var("USER").ok().as_deref())
+                    .then(|| f.next().unwrap_or("").to_owned())
+            })
+            .unwrap_or_default();
+        let probe = "import socket, sys\ns = socket.socket(socket.AF_UNIX)\ntry:\n    s.connect(sys.argv[1]); print('connected')\nexcept OSError as e:\n    print('refused', e.errno)\n";
+        Command::new("unshare")
+            .arg("--user")
+            .arg(format!("--map-users=0:{me}:1"))
+            .arg(format!("--map-users=1:{sub}:1"))
+            .args(["--setuid", "1", "python3", "-I", "-c", probe])
+            .arg(h)
+            .output()
+            .map_or_else(|e| format!("cannot run unshare: {e}"), |o| text(&o.stdout))
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    let hello: Value = serde_json::from_str(&first).unwrap_or_default();
+    assert_eq!(hello["result"], "ok", "the command was not served: {first}");
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    assert_eq!(as_caller.as_deref(), Some("ok -"));
+    assert_eq!(run_as_caller.as_deref(), Some("error peer-refused"));
+    assert_eq!(
+        other.as_deref(),
+        Some(format!("refused {}\n", libc::EACCES).as_str())
+    );
+}

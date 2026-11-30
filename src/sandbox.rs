@@ -1275,7 +1275,7 @@ fn close_broker_fds(plan: &Plan, link: Option<&crate::broker::Link>) {
     let fds = plan
         .broker
         .iter()
-        .map(|b| b.listener_fd())
+        .flat_map(|b| b.listener_fds())
         .chain(link.map(crate::broker::Link::raw_fds).into_iter().flatten());
     for fd in fds {
         // SAFETY: plain close of descriptors this process never uses again.
@@ -3301,6 +3301,7 @@ fn enter_native_root(
         &crate::root::Grants {
             paths: &plan.grants,
             substitutes: &plan.substitutes,
+            broker: plan.broker.as_ref().and_then(|b| b.run_dir()),
         },
         plan.workspace
             .as_ref()
@@ -4352,7 +4353,9 @@ fn exec_command(
         cmd.env("PLAYPEN_FIXTURE_URL", fixture.start()?);
     }
     if let Some(b) = &plan.broker {
-        cmd.env(crate::broker::ENV, b.socket());
+        // Under the native profile the run's own socket, in the private
+        // root; the host-side one is not there (bn-y5f).
+        cmd.env(crate::broker::ENV, b.command_socket());
     }
     cmd.args(args);
     if let Some(filter) = &filter {

@@ -966,11 +966,6 @@ fn native_refusals(args: &RunArgs) -> Result<(), String> {
             "the caller's display sockets are not open to that user",
         ),
         (
-            args.pass_broker,
-            "--pass-broker",
-            "the broker answers only the caller's user ID",
-        ),
-        (
             args.pass_dir_writable,
             "--pass-dir-writable",
             "that user cannot write the caller's pass directory",
@@ -2159,8 +2154,12 @@ fn broker_clauses(b: &crate::broker::Broker, view: &BrokerView) -> Vec<String> {
     };
     vec![
         format!(
-            "pass broker: {} ({}, in {}; hallpass {}); the only path it exposes. The command reads the pass and spends from its ledger through it, with no write access to the pass, the ledger or the witness",
-            b.socket().display(),
+            "pass broker: {}{} ({}, in {}; hallpass {}); the only path it exposes. The command reads the pass and spends from its ledger through it, with no write access to the pass, the ledger or the witness",
+            b.command_socket().display(),
+            b.run_socket().map_or_else(String::new, |host| format!(
+                ", the run's own socket, answering only the command's user ID (on the host: {})",
+                host.display()
+            )),
             crate::broker::PROTOCOL,
             crate::broker::ENV,
             &crate::broker::HALLPASS_REVISION[..12]
@@ -2669,11 +2668,10 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     };
     // The socket and the state directory, before anything is built: an
     // unusable state directory is a refusal.
-    let broker = match checked
-        .broker
-        .as_ref()
-        .map(|_| crate::broker::StateGuard::open().and_then(crate::broker::Broker::create))
-    {
+    let broker = match checked.broker.as_ref().map(|_| {
+        crate::broker::StateGuard::open()
+            .and_then(|s| crate::broker::Broker::create(s, checked.native))
+    }) {
         Some(Ok(b)) => Some(Arc::new(b)),
         Some(Err(e)) => {
             discard();
@@ -2711,7 +2709,9 @@ fn run(args: &RunArgs, format: Format) -> i32 {
                 .map(|_| crate::report::BrokerReport {
                     protocol: crate::broker::PROTOCOL,
                     hallpass_revision: crate::broker::HALLPASS_REVISION,
-                    socket: broker.as_ref().map(|b| b.socket().display().to_string()),
+                    socket: broker
+                        .as_ref()
+                        .map(|b| b.command_socket().display().to_string()),
                     state_directory: broker
                         .as_ref()
                         .map(|b| b.state().path().display().to_string()),
@@ -2818,9 +2818,11 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             .chain(broker.as_ref().map(|b| b.state().canonical())),
     );
     if let (Some(b), Some(view)) = (&broker, &checked.broker) {
-        // Canonical, as every exposed path is.
-        exposed
-            .push(std::fs::canonicalize(b.socket()).unwrap_or_else(|_| b.socket().to_path_buf()));
+        // Canonical, as every exposed path is. Under the native profile the
+        // run's own socket, at its path in the private root: Landlock lets
+        // the command connect there, and the host-side one is not there.
+        let socket = b.command_socket();
+        exposed.push(std::fs::canonicalize(&socket).unwrap_or(socket));
         exposed.sort();
         if !view.hidden_already {
             state_dir = Some(sandbox::DirGuard::Hidden(
