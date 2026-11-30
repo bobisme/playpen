@@ -383,6 +383,12 @@ struct RunArgs {
     /// copies, listed in the report. Repeatable.
     #[arg(long = "ro", hide = true, value_name = "PATH")]
     ro: Vec<PathBuf>,
+    /// Not released yet: with --profile native, give the command its own copy
+    /// of the directory DIR, at DIR's host path, as its working directory.
+    /// The host's DIR is only read; the copy and every change in it are
+    /// discarded when the run ends.
+    #[arg(long = "workspace-copy", hide = true, value_name = "DIR")]
+    workspace_copy: Option<PathBuf>,
     /// Not released yet: `native` runs the command as an ID from your
     /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
     #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
@@ -719,6 +725,8 @@ struct Checked {
     grants: Vec<crate::grants::Object>,
     /// Files in the grants shown as readable copies.
     substitutes: Vec<crate::grants::Object>,
+    /// `--workspace-copy`, canonical.
+    workspace: Option<crate::grants::Object>,
     /// `--env`.
     env: Vec<crate::environ::EnvArg>,
 }
@@ -1088,18 +1096,140 @@ fn hostname_hint(
     )
 }
 
-/// `--env` and `--ro`, checked: the environment options, the grants and the
-/// files to substitute.
-type NativeInputs = (
-    Vec<crate::environ::EnvArg>,
-    Vec<crate::grants::Object>,
-    Vec<crate::grants::Object>,
-);
+/// `--env`, `--ro` and `--workspace-copy`, checked.
+struct NativeInputs {
+    env: Vec<crate::environ::EnvArg>,
+    grants: Vec<crate::grants::Object>,
+    substitutes: Vec<crate::grants::Object>,
+    workspace: Option<crate::grants::Object>,
+}
 
 fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, String> {
     let env = parse_env(&args.env)?;
     let (grants, substitutes) = check_grants(args, subordinate)?;
-    Ok((env, grants, substitutes))
+    let workspace = check_workspace(args, &grants)?;
+    Ok(NativeInputs {
+        env,
+        grants,
+        substitutes,
+        workspace,
+    })
+}
+
+/// The `--workspace-copy` host path, which the plan has only with one.
+fn run_host(w: Option<&crate::grants::Object>) -> PathBuf {
+    w.map_or_else(PathBuf::new, |o| o.path.clone())
+}
+
+/// Copies the `--workspace-copy` tree for the run ([`crate::workspace`]) and
+/// says what was copied.
+fn copy_workspace(
+    w: &crate::grants::Object,
+) -> Result<(crate::workspace::RunDir, crate::report::WorkspaceReport), String> {
+    let runs = crate::workspace::runs_dir()?;
+    let (run, c) = crate::workspace::prepare(w, &runs)?;
+    #[expect(clippy::cast_precision_loss, reason = "a size shown in MiB")]
+    let mib = c.bytes as f64 / (1024.0 * 1024.0);
+    let mut line = format!(
+        "playpen: copied {} ({} file(s), {mib:.1} MiB) to work in, in {} ms",
+        w.path.display(),
+        c.files,
+        c.millis
+    );
+    if !c.skipped.is_empty() {
+        let _ = write!(line, "; left out: {}", crate::workspace::listed(&c.skipped));
+    }
+    sayln!("{line}");
+    let seen = crate::report::WorkspaceReport {
+        source: w.path.display().to_string(),
+        input: "captured bytes",
+        files: c.files,
+        dirs: c.dirs,
+        symlinks: c.symlinks,
+        hard_links: c.hard_links,
+        bytes: c.bytes,
+        copy_ms: c.millis,
+        skipped: c
+            .skipped
+            .iter()
+            .map(|(p, why)| format!("{} ({why})", p.display()))
+            .collect(),
+        removed: false,
+    };
+    Ok((run, seen))
+}
+
+/// Removes the run's directory once the run has ended. Stage I removed the
+/// copy, which the caller could not; what is left is the caller's.
+fn remove_workspace(
+    run: crate::workspace::RunDir,
+    seen: &mut crate::report::WorkspaceReport,
+) -> Result<(), String> {
+    let path = run.path.clone();
+    let removed = crate::workspace::remove_run_dir(&path);
+    drop(run);
+    seen.removed = removed.is_ok();
+    removed.map_err(|e| {
+        format!(
+            "{e}; the run's copy is left at {} for playpen to remove later",
+            path.display()
+        )
+    })
+}
+
+/// `--workspace-copy`: a directory that is not `/`, a home or a directory
+/// holding one, nor a directory the private root makes or brings in, and
+/// that no `--ro` grant is, lies in, or covers.
+fn check_workspace(
+    args: &RunArgs,
+    grants: &[crate::grants::Object],
+) -> Result<Option<crate::grants::Object>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(dir) = args.workspace_copy.as_deref() else {
+        return Ok(None);
+    };
+    if args.profile != Profile::Native {
+        return Err(
+            "--workspace-copy applies only to --profile native: the default profile works in the host's tree as it is"
+                .into(),
+        );
+    }
+    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    let private = crate::root::home_for(env_home.as_deref().map(std::path::Path::as_os_str));
+    let homes = crate::grants::homes(env_home.as_deref(), &private)?;
+    if let Ok(path) = std::fs::canonicalize(dir)
+        && let Some(home) = homes.iter().find(|h| h.starts_with(&path))
+    {
+        return Err(format!(
+            "--workspace-copy {}: {} is or holds your home {}; name the project directory itself",
+            dir.display(),
+            path.display(),
+            home.display()
+        ));
+    }
+    let path =
+        crate::grants::check(dir, &homes).map_err(|e| e.replacen("--ro", "--workspace-copy", 1))?;
+    let meta = std::fs::symlink_metadata(&path)
+        .map_err(|e| format!("--workspace-copy {}: {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!(
+            "--workspace-copy {}: {} is not a directory",
+            dir.display(),
+            path.display()
+        ));
+    }
+    if let Some(g) = grants.iter().find(|g| g.path.starts_with(&path)) {
+        return Err(format!(
+            "--workspace-copy {}: the grant --ro {} lies in it and would hide the copy there; grant what the command needs outside it",
+            dir.display(),
+            g.path.display()
+        ));
+    }
+    Ok(Some(crate::grants::Object {
+        path,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }))
 }
 
 /// `--ro`: the grants and, for a subordinate ID, the files to substitute.
@@ -1220,7 +1350,12 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
     let (pass_dir, broker) = pass_views(args, from_pass.as_ref(), &exposed)?;
     sandbox::check_stdio(!args.without_landlock)?;
     let workload = native_workload(args)?;
-    let (env, grants, substitutes) = native_inputs(args, workload.is_some())?;
+    let NativeInputs {
+        env,
+        grants,
+        substitutes,
+        workspace,
+    } = native_inputs(args, workload.is_some())?;
     Ok(Checked {
         fixture: args
             .fixture
@@ -1240,6 +1375,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         native: args.profile == Profile::Native,
         grants,
         substitutes,
+        workspace,
         workload,
         env,
     })
@@ -1562,6 +1698,12 @@ fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
             );
         }
         out.push(line);
+    }
+    if let Some(w) = &c.workspace {
+        out.push(format!(
+            "workspace: a copy of {} at its host path, owned by the command and its working directory; the host's directory is only read, and the copy and every change in it are discarded when the run ends",
+            w.path.display()
+        ));
     }
     if !args.hide.is_empty() {
         out.push(format!(
@@ -2072,6 +2214,7 @@ fn base_report(args: &RunArgs) -> Report {
         identity: None,
         granted: Vec::new(),
         substituted: Vec::new(),
+        workspace: None,
         vsock: None,
         exposed: args
             .expose
@@ -2442,6 +2585,19 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             ));
         }
     }
+    // The copy last, just before the run: nothing refused it before.
+    let mut workspace = match checked.workspace.as_ref().map(copy_workspace).transpose() {
+        Ok(w) => w,
+        Err(e) => {
+            discard();
+            return fail(
+                &mut report,
+                report_file.as_mut(),
+                Outcome::NotStarted,
+                format!("{e}; nothing was run"),
+            );
+        }
+    };
     let plan = Plan {
         fixture: checked.fixture,
         approval: checked.approval,
@@ -2469,12 +2625,23 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         native: checked.native,
         grants: checked.grants.clone(),
         substitutes: checked.substitutes.clone(),
+        workspace: workspace.as_ref().map(|(run, _)| sandbox::WorkspacePlan {
+            host: run_host(checked.workspace.as_ref()),
+            copy: run.tree.clone(),
+        }),
         home: checked
             .native
             .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
         env: checked.env.clone(),
     };
     let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, args.private_tty);
+    if let Some((run, mut seen)) = workspace.take() {
+        if let Err(e) = remove_workspace(run, &mut seen) {
+            sayln!("playpen: {e}");
+            report.message.get_or_insert(e);
+        }
+        report.workspace = Some(seen);
+    }
     report.started_at = events.started_at.map(crate::report::stamp);
     report.ended_at = events.ended_at.map(crate::report::stamp);
     report.vsock = events.vsock.map(crate::vsock::Mode::name);
@@ -2580,9 +2747,24 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     }
     let code = apply_drop_assertion(&mut report, code, args.fail_on_drop);
     let code = tripwire::exit_status(report.on_drop.as_ref(), code);
+    let code = workspace_exit_status(report.workspace.as_ref(), code);
     report.playpen_exit_status = code;
     say!("{}", text_summary(&report));
     finish(report_file.as_mut(), &mut report)
+}
+
+/// A run whose workspace copy could not be removed never exits 0: the copy
+/// was promised to be discarded. The command's own exit code stays in
+/// `exit_code`.
+pub(crate) fn workspace_exit_status(
+    workspace: Option<&crate::report::WorkspaceReport>,
+    code: i32,
+) -> i32 {
+    if code == 0 && workspace.is_some_and(|w| !w.removed) {
+        EXIT_ERROR
+    } else {
+        code
+    }
 }
 
 pub(crate) fn apply_drop_assertion(report: &mut Report, code: i32, enabled: bool) -> i32 {

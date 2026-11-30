@@ -148,6 +148,10 @@ pub struct Report {
     /// shareable report.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub substituted: Vec<String>,
+    /// Under `--profile native` with `--workspace-copy`: the copy the
+    /// command worked in. Absent without it. Never in the shareable report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceReport>,
     /// The sandbox's VSOCK mode, as playpen read it in the sandbox's
     /// network namespace (see [`crate::vsock::Mode::name`]): `"local"`,
     /// `"unavailable"`, `"not_confined"`, or `"global"` when the run
@@ -200,6 +204,9 @@ pub struct ShareableReport {
     drop_assertion: Option<DropAssertion>,
     #[serde(flatten)]
     on_drop: Option<ShareableOnDrop>,
+    /// With `--workspace-copy`: whether the copy was removed. No path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_removed: Option<bool>,
 }
 
 impl From<&Report> for ShareableReport {
@@ -225,6 +232,7 @@ impl From<&Report> for ShareableReport {
             destinations_truncated: r.dropped.as_ref().map(|d| d.destinations_truncated),
             drop_assertion: r.drop_assertion,
             on_drop: r.on_drop.as_ref().map(ShareableOnDrop::from),
+            workspace_removed: r.workspace.as_ref().map(|w| w.removed),
         }
     }
 }
@@ -323,6 +331,7 @@ pub fn text_summary(r: &Report) -> String {
         }
         (None, None) => {}
     }
+    workspace_summary(&mut out, r);
     match (&r.dropped, &r.dropped_error) {
         (Some(d), _)
             if d.packets == 0
@@ -565,6 +574,17 @@ fn egress_cut_summary(out: &mut String, r: &Report) {
     }
 }
 
+/// What the text summary says of a workspace copy left behind.
+fn workspace_summary(out: &mut String, r: &Report) {
+    if let Some(w) = r.workspace.as_ref().filter(|w| !w.removed) {
+        let _ = writeln!(
+            out,
+            "playpen: the copy of {} was not removed (see above); a run whose copy is left never exits 0",
+            w.source
+        );
+    }
+}
+
 /// The text block for names looked up without a `--host` mapping.
 fn lookups_summary(out: &mut String, r: &Report) {
     match (&r.lookups, &r.lookups_error) {
@@ -609,6 +629,34 @@ fn lookups_summary(out: &mut String, r: &Report) {
     }
 }
 
+/// `--workspace-copy`: what the command worked in.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct WorkspaceReport {
+    /// The host directory, canonical.
+    pub source: String,
+    /// Always `"captured bytes"`: the copy is what the tree held while it
+    /// was read, not a version of it.
+    pub input: &'static str,
+    /// Regular files copied, counting hard-linked ones once.
+    pub files: u64,
+    /// Directories.
+    pub dirs: u64,
+    /// Symbolic links, copied as links.
+    pub symlinks: u64,
+    /// Further names of files already copied.
+    pub hard_links: u64,
+    /// Bytes of file content.
+    pub bytes: u64,
+    /// How long the copy took.
+    pub copy_ms: u64,
+    /// Left out, with why (socket, FIFO, device, another filesystem,
+    /// unreadable).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// Whether the copy and the run's directory are gone again.
+    pub removed: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +697,7 @@ mod tests {
             identity: None,
             granted: Vec::new(),
             substituted: Vec::new(),
+            workspace: None,
             vsock: Some("local"),
             exposed: vec![],
             display: false,

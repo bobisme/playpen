@@ -1621,3 +1621,326 @@ fn native_refuses_the_account_home_as_a_grant_whatever_home_says() {
         }
     }
 }
+
+/// Paths, kinds, modes, sizes and SHA-256 of everything below `dir`, links
+/// unfollowed: equal before and after means the tree was not written.
+fn manifest(dir: &Path) -> Vec<String> {
+    use sha2::Digest as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(p) = pending.pop() {
+        let m = std::fs::symlink_metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        let rel = p.strip_prefix(dir).unwrap_or(&p).display().to_string();
+        if m.is_dir() {
+            out.push(format!("{rel}/ {:o}", m.mode()));
+            for e in std::fs::read_dir(&p).unwrap_or_else(|e| panic!("{e}")) {
+                pending.push(e.unwrap_or_else(|e| panic!("{e}")).path());
+            }
+        } else if m.file_type().is_symlink() {
+            let t = std::fs::read_link(&p).unwrap_or_default();
+            out.push(format!("{rel} -> {}", t.display()));
+        } else {
+            let bytes = std::fs::read(&p).unwrap_or_default();
+            let sum = sha2::Sha256::digest(&bytes);
+            let hex = sum.iter().fold(String::new(), |mut h, b| {
+                use std::fmt::Write as _;
+                let _ = write!(h, "{b:02x}");
+                h
+            });
+            out.push(format!("{rel} {:o} {} {hex}", m.mode(), m.len()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A tree for the workspace tests, and a cache directory of their own.
+fn workspace_tree(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let base = grant_dir(&format!("ws-{name}"));
+    let tree = base.join("project");
+    std::fs::create_dir_all(tree.join("src/deep")).unwrap_or_else(|e| panic!("{e}"));
+    for (f, body) in [
+        ("secret", "only-mine"),
+        ("edit-me", "old"),
+        ("delete-me", "bye"),
+        ("rename-me", "moving"),
+        ("src/deep/lib.rs", "fn f() {}"),
+    ] {
+        std::fs::write(tree.join(f), body).unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::set_permissions(tree.join("secret"), std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Outside the tree: inside the run only the link to it arrives.
+    std::fs::write(base.join("outside"), "outside-content").unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(base.join("outside"), tree.join("out-link"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let cache = base.join("cache");
+    std::fs::create_dir_all(&cache).unwrap_or_else(|e| panic!("{e}"));
+    (tree, cache)
+}
+
+/// What is left in the cache's runs directory.
+fn runs_left(cache: &Path) -> Vec<std::path::PathBuf> {
+    std::fs::read_dir(cache.join("playpen/runs")).map_or_else(
+        |_| Vec::new(),
+        |d| d.filter_map(Result::ok).map(|e| e.path()).collect(),
+    )
+}
+
+#[test]
+fn native_works_in_a_private_copy_and_leaves_the_host_tree_as_it_was() {
+    require_native!();
+    for identity in ["subordinate", "caller"] {
+        let (tree, cache) = workspace_tree(identity);
+        let base = tree.parent().unwrap_or(&tree).to_path_buf();
+        let before = manifest(&tree);
+        let t = tree.display();
+        let script = format!(
+            "echo \"pwd=$(pwd)\"; echo \"secret=$(cat secret)\"; \
+             echo new > edit-me; echo made > made; rm delete-me; \
+             /usr/bin/m\\v rename-me renamed; \
+             mkdir -p src/new && echo x > src/new/f; echo \"tree-write=$?\"; \
+             echo \"owner=$(stat -c %u made) me=$(id -u)\"; \
+             echo \"link=$(readlink out-link)\"; cat out-link >/dev/null 2>&1; echo \"follow=$?\"; \
+             echo no > /usr/playpen-write-test 2>/dev/null; echo \"usr-write=$?\"; \
+             echo \"flags=$(awk '$5 == \"{t}\" {{print $6}}' /proc/self/mountinfo)\""
+        );
+        let out = Command::new(BIN)
+            .args([
+                "run",
+                "--profile",
+                "native",
+                "--identity",
+                identity,
+                "--no-network",
+                "--json",
+                "--workspace-copy",
+            ])
+            .arg(&tree)
+            .args(["--", "sh", "-c", &script])
+            .env("XDG_CACHE_HOME", &cache)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{identity}: {stderr}");
+        let line = |k: &str| line_of(&stderr, k);
+        assert_eq!(line("pwd="), t.to_string(), "{identity}: {stderr}");
+        assert_eq!(line("secret="), "only-mine", "{identity}: {stderr}");
+        assert_eq!(line("tree-write="), "0", "{identity}: {stderr}");
+        let owner = line("owner=");
+        let (file_owner, me) = owner.split_once(" me=").unwrap_or_default();
+        assert_eq!(file_owner, me, "{identity}: {stderr}");
+        assert_eq!(
+            line("link="),
+            base.join("outside").display().to_string(),
+            "{identity}: {stderr}"
+        );
+        assert_ne!(
+            line("follow="),
+            "0",
+            "{identity}: the link was followed: {stderr}"
+        );
+        assert_ne!(line("usr-write="), "0", "{identity}: {stderr}");
+        let flags = line("flags=");
+        for f in ["rw", "nosuid", "nodev"] {
+            assert!(
+                flags.split(',').any(|x| x == f),
+                "{identity}: {f} missing: {flags}"
+            );
+        }
+        assert_eq!(manifest(&tree), before, "{identity}: the host tree changed");
+        assert_eq!(
+            std::fs::read_to_string(base.join("outside")).unwrap_or_default(),
+            "outside-content"
+        );
+        let report = json_after(&text(&out.stdout));
+        let ws = &report["workspace"];
+        assert_eq!(ws["source"], t.to_string(), "{report}");
+        assert_eq!(ws["input"], "captured bytes", "{report}");
+        assert_eq!(ws["files"], 5, "{report}");
+        assert_eq!(ws["symlinks"], 1, "{report}");
+        assert_eq!(ws["removed"], true, "{report}");
+        let left = runs_left(&cache);
+        assert!(left.is_empty(), "{identity}: left behind {left:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn native_removes_the_copy_after_a_command_that_leaves_processes_and_closed_dirs() {
+    require_native!();
+    let (tree, cache) = workspace_tree("lingering");
+    // A background writer still making files when the command exits (the
+    // removal would race it), and directories the command closed to itself.
+    let script = "mkdir -p locked/in && echo x > locked/in/f && chmod 000 locked/in locked; \
+                  (mkdir busy; while :; do : > busy/$RANDOM; done) & sleep 0.2; echo started";
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--workspace-copy",
+        ])
+        .arg(&tree)
+        .args(["--", "sh", "-c", script])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(report["workspace"]["removed"], true, "{report}\n{stderr}");
+    let left = runs_left(&cache);
+    assert!(left.is_empty(), "left behind {left:?}");
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
+#[test]
+fn native_refuses_a_workspace_copy_that_cannot_be_kept_apart() {
+    require_native!();
+    let (tree, cache) = workspace_tree("refused");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let refused = |extra: &[&str], dir: &Path, profile: &str, want: &str| {
+        let out = Command::new(BIN)
+            .args(["run", "--profile", profile, "--no-network"])
+            .args(extra)
+            .arg("--workspace-copy")
+            .arg(dir)
+            .args(["--", "sh", "-c", "echo command-ran"])
+            .env("XDG_CACHE_HOME", &cache)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        let stderr = text(&out.stderr);
+        assert_ne!(out.status.code(), Some(0), "{dir:?}: {stderr}");
+        assert!(stderr.contains(want), "{dir:?} wants {want:?}: {stderr}");
+        assert!(!text(&out.stdout).contains("command-ran"), "{dir:?}");
+    };
+    refused(&[], Path::new(&home), "native", "is or holds your home");
+    refused(&[], Path::new("/"), "native", "--workspace-copy");
+    refused(&[], Path::new("/usr/lib"), "native", "is under /usr");
+    refused(&[], &tree.join("secret"), "native", "is not a directory");
+    refused(&[], &tree, "default", "applies only to --profile native");
+    let inside = tree.join("src");
+    refused(
+        &["--ro", inside.to_str().unwrap_or("")],
+        &tree,
+        "native",
+        "lies in it",
+    );
+    assert_eq!(runs_left(&cache), Vec::<std::path::PathBuf>::new());
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
+#[test]
+fn native_removes_a_copy_the_command_made_deeper_than_any_descriptor_limit() {
+    require_native!();
+    let (tree, cache) = workspace_tree("deep");
+    // Deeper than the 256 descriptors playpen is given here, which a remover
+    // holding one per level would run out of. (Each level costs the shell
+    // more as it goes deeper, here as outside playpen.)
+    let script = "i=0; while [ $i -lt 1100 ]; do mkdir d && cd d || break; i=$((i+1)); done; \
+                  echo x > f; chmod 000 .; echo depth=$i";
+    let mut cmd = Command::new(BIN);
+    cmd.args([
+        "run",
+        "--profile",
+        "native",
+        "--no-network",
+        "--json",
+        "--workspace-copy",
+    ])
+    .arg(&tree)
+    .args(["--", "sh", "-c", script])
+    .env("XDG_CACHE_HOME", &cache);
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: only setrlimit runs in the child before exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let lim = libc::rlimit {
+                    rlim_cur: 256,
+                    rlim_max: 256,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            });
+        }
+    }
+    let out = cmd
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(line_of(&stderr, "depth="), "1100", "{stderr}");
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(report["workspace"]["removed"], true, "{report}\n{stderr}");
+    assert_eq!(runs_left(&cache), Vec::<std::path::PathBuf>::new());
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
+#[test]
+fn native_never_exits_0_when_the_copy_cannot_be_removed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    require_native!();
+    let (tree, cache) = workspace_tree("left");
+    let report = tree.parent().unwrap_or(&tree).join("shareable.json");
+    let child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--shareable-report",
+            "--report",
+        ])
+        .arg(&report)
+        .arg("--workspace-copy")
+        .arg(&tree)
+        .args(["--", "sh", "-c", "sleep 2"])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    // Once the run's directory exists, P can no longer remove it.
+    let runs = cache.join("playpen/runs");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while runs_left(&cache).is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(runs_left(&cache).len(), 1, "no run directory appeared");
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o555))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("cannot wait for playpen: {e}"));
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("was not removed"), "{stderr}");
+    let shared: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_default())
+            .unwrap_or_default();
+    assert_eq!(shared["workspace_removed"], false, "{shared}");
+    assert_eq!(shared["exit_code"], 0, "{shared}");
+    assert_eq!(shared["playpen_exit_status"], 1, "{shared}");
+    // What P left is the caller's: the copy itself went in stage I.
+    for left in runs_left(&cache) {
+        assert!(!left.join("tree").exists(), "{left:?}");
+    }
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}

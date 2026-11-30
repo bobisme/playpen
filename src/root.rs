@@ -242,6 +242,37 @@ fn bind_ro_from(source: &str, from: &str, target: &str) -> Result<(), String> {
     }
 }
 
+/// Binds the directory at `from` onto `target`, writable, without setuid
+/// programs or device nodes, and checks the result.
+fn bind_rw_from(from: &str, target: &str) -> Result<(), String> {
+    mount(
+        Some(from),
+        target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|e| err("bind the workspace copy", e))?;
+    let flags = MsFlags::MS_BIND
+        | MsFlags::MS_REMOUNT
+        | MsFlags::MS_NOSUID
+        | MsFlags::MS_NODEV
+        | (kept_flags(target)? & !MsFlags::MS_RDONLY);
+    mount(None::<&str>, target, None::<&str>, flags, None::<&str>)
+        .map_err(|e| err(&format!("remount {target}"), e))?;
+    let got = statvfs(target)
+        .map_err(|e| err(&format!("statvfs {target}"), e))?
+        .flags();
+    if got.contains(FsFlags::ST_NOSUID | FsFlags::ST_NODEV) && !got.contains(FsFlags::ST_RDONLY) {
+        Ok(())
+    } else {
+        Err(err(
+            &format!("{target} is not writable, nosuid and nodev after its remount"),
+            format!("{got:?}"),
+        ))
+    }
+}
+
 fn write(path: &str, contents: &str, mode: u32) -> Result<(), String> {
     fs::write(path, contents).map_err(|e| err(&format!("write {path}"), e))?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
@@ -468,6 +499,43 @@ fn mount_grants(grants: &Grants<'_>, held: &Held, owner: u32, home: &str) -> Res
     fs::remove_dir(&copies).map_err(|e| err(&format!("remove {copies}"), e))
 }
 
+/// The run's `/dev` at `dev_dir`: a small tmpfs, the device nodes bound
+/// from the host, the standard links, and a `/dev/shm` of its own.
+fn make_dev(dev_dir: &str) -> Result<(), String> {
+    mount(
+        Some("tmpfs"),
+        dev_dir,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        Some("size=64k,mode=0755"),
+    )
+    .map_err(|e| err("tmpfs on /dev", e))?;
+    for dev in DEVICES {
+        let inside = format!("{dev_dir}/{dev}");
+        write(&inside, "", 0o666)?;
+        mount(
+            Some(format!("/dev/{dev}").as_str()),
+            inside.as_str(),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|e| err(&format!("bind /dev/{dev}"), e))?;
+    }
+    for (name, target) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        std::os::unix::fs::symlink(target, format!("{dev_dir}/{name}"))
+            .map_err(|e| err(&format!("symlink /dev/{name}"), e))?;
+    }
+    mkdir(&format!("{dev_dir}/shm"), 0o1777)?;
+    tmpfs(&format!("{dev_dir}/shm"), "mode=1777")?;
+    Ok(())
+}
+
 /// Makes `home` and its parents below `build`: the parents 0755, the home
 /// 0700.
 fn make_home(build: &str, home: &str) -> Result<(), String> {
@@ -496,6 +564,7 @@ pub fn enter(
     owner: u32,
     home: &std::path::Path,
     grants: &Grants<'_>,
+    workspace: Option<(&std::path::Path, &std::os::fd::OwnedFd)>,
 ) -> Result<(), String> {
     let home = home.to_str().ok_or("the home path is not UTF-8")?;
     // The grants are opened first: the tmpfs on BUILD covers the host's
@@ -543,37 +612,7 @@ pub fn enter(
         write(&at("/etc/nsswitch.conf"), ns, 0o644)?;
     }
 
-    mount(
-        Some("tmpfs"),
-        at("/dev").as_str(),
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
-        Some("size=64k,mode=0755"),
-    )
-    .map_err(|e| err("tmpfs on /dev", e))?;
-    for dev in DEVICES {
-        let inside = at(&format!("/dev/{dev}"));
-        write(&inside, "", 0o666)?;
-        mount(
-            Some(format!("/dev/{dev}").as_str()),
-            inside.as_str(),
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
-        )
-        .map_err(|e| err(&format!("bind /dev/{dev}"), e))?;
-    }
-    for (name, target) in [
-        ("fd", "/proc/self/fd"),
-        ("stdin", "/proc/self/fd/0"),
-        ("stdout", "/proc/self/fd/1"),
-        ("stderr", "/proc/self/fd/2"),
-    ] {
-        std::os::unix::fs::symlink(target, at(&format!("/dev/{name}")))
-            .map_err(|e| err(&format!("symlink /dev/{name}"), e))?;
-    }
-    mkdir(&at("/dev/shm"), 0o1777)?;
-    tmpfs(&at("/dev/shm"), "mode=1777")?;
+    make_dev(&at("/dev"))?;
 
     mount(
         Some("proc"),
@@ -593,13 +632,20 @@ pub fn enter(
     )
     .map_err(|e| err("chown the home", e))?;
     mount_grants(grants, &held, owner, home)?;
+    if let Some((host, top)) = workspace {
+        grant_point(host, true, owner, home)?;
+        bind_rw_from(&fd_path(top), &at_build(host))?;
+    }
 
     nix::unistd::chdir(BUILD).map_err(|e| err("chdir", e))?;
     nix::unistd::pivot_root(".", ".old").map_err(|e| err("pivot_root", e))?;
     nix::unistd::chdir("/").map_err(|e| err("chdir /", e))?;
     umount2("/.old", MntFlags::MNT_DETACH).map_err(|e| err("detach the host's root", e))?;
     fs::remove_dir("/.old").map_err(|e| err("remove /.old", e))?;
-    nix::unistd::chdir(home).map_err(|e| err("chdir to the home", e))
+    match workspace {
+        Some((host, _)) => nix::unistd::chdir(host).map_err(|e| err("chdir to the workspace", e)),
+        None => nix::unistd::chdir(home).map_err(|e| err("chdir to the home", e)),
+    }
 }
 
 #[cfg(test)]

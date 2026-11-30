@@ -213,6 +213,8 @@ pub struct Plan {
     /// Files in the grants shown as readable copies (empty with
     /// `--identity caller`, which reads them as the caller).
     pub substitutes: Vec<crate::grants::Object>,
+    /// `--workspace-copy`: where the copy goes inside and the copy P made.
+    pub workspace: Option<WorkspacePlan>,
     /// `--env`: under `native` added to the allowlisted environment
     /// ([`crate::environ`]); under the default profile a `NAME=VALUE` sets
     /// the variable and a bare `NAME` changes nothing.
@@ -307,6 +309,16 @@ pub enum DirGuard {
     ReadOnly(PathBuf),
     /// An empty read-only tmpfs over it, as with `--hide`.
     Hidden(PathBuf),
+}
+
+/// `--workspace-copy` in the plan: the directory's host path, where the copy
+/// appears inside, and the copy P made, which stage I must find again.
+#[derive(Debug, Clone)]
+pub struct WorkspacePlan {
+    /// The host directory, canonical.
+    pub host: PathBuf,
+    /// The copy in the run's directory.
+    pub copy: crate::grants::Object,
 }
 
 impl Plan {
@@ -2877,7 +2889,11 @@ fn mounts_private_error(e: Errno) -> String {
 /// guards and socket covers of [`setup_files`] have nothing to act on there; `--hide`
 /// still does for what the root brings in. Its paths are resolved here, in
 /// the host's view, so a link on the host cannot lead past the mask.
-fn enter_native_root(plan: &Plan, files: &SandboxFiles) -> Result<(), String> {
+fn enter_native_root(
+    plan: &Plan,
+    files: &SandboxFiles,
+    workspace: Option<&OwnedFd>,
+) -> Result<(), String> {
     let hide = resolve_native_hides(&files.hide)?;
     crate::root::enter(
         &crate::root::EtcFiles {
@@ -2899,6 +2915,10 @@ fn enter_native_root(plan: &Plan, files: &SandboxFiles) -> Result<(), String> {
             paths: &plan.grants,
             substitutes: &plan.substitutes,
         },
+        plan.workspace
+            .as_ref()
+            .zip(workspace)
+            .map(|(w, top)| (w.host.as_path(), top)),
     )?;
     for path in &hide {
         hide_path(path)?;
@@ -2914,6 +2934,59 @@ fn stage_i(
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
+) -> Result<i32, String> {
+    // The copy is opened in I's mount namespace (a bind needs a mount of
+    // its own namespace), given to the command, and removed here once
+    // everything in the run has ended: the caller cannot remove what a
+    // subordinate ID owns.
+    let mut held = None;
+    let result = stage_i_run(
+        plan,
+        files,
+        up_w,
+        down_r,
+        job,
+        private_fds,
+        tty_streams,
+        &mut held,
+    );
+    if let Some((run, top)) = held {
+        drop(top);
+        end_the_rest();
+        // P finds the copy still there and says so in the report; this
+        // says why.
+        if let Err(e) = crate::workspace::remove_tree(&run, crate::workspace::TREE) {
+            sayln!("playpen: {e}");
+        }
+    }
+    result
+}
+
+/// Kills every process left in the run's PID namespace and reaps them. I is
+/// its process 1, which the signal skips.
+fn end_the_rest() {
+    // Outside a PID namespace of its own, -1 would reach the caller's
+    // processes.
+    if getpid() != Pid::from_raw(1) {
+        return;
+    }
+    let _ = nix::sys::signal::kill(Pid::from_raw(-1), Signal::SIGKILL);
+    while let Err(Errno::EINTR) | Ok(_) = waitpid(None::<Pid>, None) {}
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "I's setup channels, private tty descriptors and the held copy"
+)]
+fn stage_i_run(
+    plan: &Plan,
+    files: &SandboxFiles,
+    up_w: &OwnedFd,
+    down_r: &OwnedFd,
+    job: JobControl,
+    private_fds: Option<PrivateTtyFds>,
+    tty_streams: [bool; 3],
+    held: &mut Option<(OwnedFd, OwnedFd)>,
 ) -> Result<i32, String> {
     prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| format!("PR_SET_PDEATHSIG: {e}"))?;
     if job == JobControl::PrivateTerminal {
@@ -2946,8 +3019,17 @@ fn stage_i(
         None::<&str>,
     )
     .map_err(|e| format!("cannot mount /proc for the new PID namespace: {e}"))?;
+    if let Some(w) = plan.workspace.as_ref() {
+        let (run, top) = crate::workspace::open_held(&w.copy)?;
+        *held = Some((run, top));
+        if let Some((_, top)) = held.as_ref()
+            && plan.workload.is_some()
+        {
+            crate::workspace::chown_tree(top, crate::identity::INNER)?;
+        }
+    }
     if plan.native {
-        enter_native_root(plan, files)?;
+        enter_native_root(plan, files, held.as_ref().map(|(_, top)| top))?;
     } else {
         setup_files(plan, files)?;
     }

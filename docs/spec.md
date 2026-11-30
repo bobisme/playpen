@@ -1968,6 +1968,14 @@ allowlist addition and a schema compatibility decision.
 {"advice":[],"schema":"playpen-shareable-v1","outcome":"ran","exit_code":0,"signal":null,"playpen_exit_status":0,"network":"pasta","socket_guard":"landlock","stopped_by_until":false,"stopped_by_pass":false,"dropped_packets":0,"destinations_truncated":false,"drop_assertion":null}
 ```
 
+Decision (`--workspace-copy`): `workspace_removed` is added, only when the
+option is given, so a shareable report without it is unchanged. It is a
+boolean and names no path. A run whose copy could not be removed has
+`workspace_removed: false` and a nonzero `playpen_exit_status`, with the
+command's own status still in `exit_code`: the copy was promised to be
+discarded, and a reader of the shareable report must not see an ordinary
+success.
+
 Decision (`started_at`, `ended_at`): not added. The shareable report leaves
 out the destinations on purpose. Exact start and end times are a key into
 the logs of every destination the command reached, so a reader who has
