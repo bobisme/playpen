@@ -17,6 +17,16 @@ If you used v0.1, these will be different:
   now links hallpass 7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff. Runs without
   the option, and their plan digests, do not change.
 
+- **A command that crashes inside leaves no core dump, where the host's
+  `core_pattern` is a file name or a pipe** (such as systemd-coredump).
+  Every process of the sandbox runs with a core-file limit of 1 byte, soft
+  and hard, so a crash no longer hands the process's memory to the host's
+  core handler (section 5, step 4). Where `core_pattern` is a coredump
+  socket (`@` or `@@`), the kernel connects to it whatever the limit is:
+  there, a crash can still send the command's memory to whatever listens on
+  that socket, and playpen says so in a NOTE at start. It says so too when
+  it cannot read `core_pattern`. There is no option to keep core dumps.
+
 - **Host Unix sockets are unreachable by default, wherever they are.**
   v0.1 hid a fixed list (D-Bus, systemd, resolvers, container engines,
   dirmngr, PulseAudio). Now every pathname socket created outside the
@@ -1733,7 +1743,13 @@ The scenario IDs are `offline-command`, `offline-loopback`,
 `network-privileges`, `unix-socket-guard`, `cross-directory-rename`,
 `socket-runtime-directory`,
 `egress-filter`, `run-loopback`, `pass-egress`, `gateway-host-loopback`,
-`routed-peer`, `terminal-pty-input`, and `private-tty-signals`.
+`routed-peer`, `terminal-pty-input`, `crash-core-store`, and
+`private-tty-signals`.
+
+The `crash-core-store` scenario crashes a copy of `sleep` outside playpen,
+which must leave an entry in the host's core store (the control), and the
+same inside, which must not. It needs a `core_pattern` that pipes to
+systemd-coredump; elsewhere it is `unsupported`.
 
 The `routed-peer` scenario runs `tests/routed_peer.py` from the trusted source
 against the qualifying executable. It needs Python 3, ip, unshare, curl,
@@ -2207,7 +2223,12 @@ Each step either succeeds or stops the run with a message that ends
    directory is still absent: before Linux 7.0), or no VM sockets (the
    socket could not be created). Nothing here stops the run.
 4. **C: create the user and network namespaces.** Fork a child C. C sets
-   "die with parent", unshares a user and a network namespace, and maps
+   "die with parent", sets the soft and hard core-file limit
+   (`RLIMIT_CORE`) to 1 byte, which every process of the sandbox inherits
+   and none can raise (a limit of 1, unlike 0, also stops a `core_pattern`
+   that pipes to a handler such as systemd-coredump; a `core_pattern` that
+   is a coredump socket is not stopped by any limit: section 8), unshares a
+   user and a network namespace, and maps
    root inside to the caller (`setgroups` denied, single-id uid and gid
    maps). This network namespace is an intermediate one: where
    `/proc/sys/net/vsock/child_ns_mode` exists, C writes `local` to it (a
@@ -2676,6 +2697,13 @@ Not guarded against, or known limits:
   `vmw_vsock_virtio_transport_common`, `vmw_vsock_vmci_transport` and
   `vmw_vmci`);
 - kernel exploits; bugs in nftables, pasta or Landlock;
+- a crashing command's memory reaching a coredump socket. Where
+  `core_pattern` starts with `@` or `@@`, the kernel connects to that
+  socket and streams the core whatever the sandbox's core-file limit is,
+  and Landlock does not apply to the connection. The start line says so,
+  and the `crash-core-store` qualify scenario is `unsupported` there. A
+  file name or a pipe (`|`) is covered (section 5, step 4). A change to
+  `core_pattern` during a run is not noticed;
 - processes started outside playpen;
 - what the daemon behind an exposed socket (`--expose`, `--display`) does
   for the command, including handing it descriptors;

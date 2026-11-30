@@ -156,6 +156,21 @@ const SCENARIOS: &[Scenario] = &[
         ],
     },
     Scenario {
+        id: "crash-core-store",
+        mode: "offline",
+        check: ScenarioCheck::IntegrationTest {
+            suite: "run",
+            test: "a_crash_inside_is_reported_and_leaves_nothing_in_the_host_core_store",
+        },
+        prerequisites: &[
+            "user namespaces available to this user",
+            "working nft executable",
+            "Landlock ABI 9 or later",
+            "core_pattern piped to systemd-coredump, and coredumpctl",
+            "cargo and cached integration-test dependencies",
+        ],
+    },
+    Scenario {
         id: "private-tty-signals",
         mode: "offline",
         check: ScenarioCheck::IntegrationTest {

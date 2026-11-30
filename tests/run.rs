@@ -2508,3 +2508,171 @@ fn policy_test_validates_every_case_before_printing() {
     );
     assert!(err.contains("case 3 has invalid protocol"), "{err}");
 }
+
+/// The `Max core file size` line of /proc/self/limits, as soft and hard.
+fn core_limits(stdout: &str) -> Option<(String, String)> {
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("Max core file size"))?;
+    let mut words = line["Max core file size".len()..].split_whitespace();
+    Some((words.next()?.to_owned(), words.next()?.to_owned()))
+}
+
+#[test]
+fn the_command_runs_with_a_core_limit_of_one_byte_it_cannot_raise() {
+    require_sandbox!();
+    let script = "grep 'Max core file size' /proc/self/limits; \
+                  ulimit -H -c unlimited 2>/dev/null; echo raise-hard=$?; \
+                  ulimit -S -c unlimited 2>/dev/null; echo raise-soft=$?; \
+                  sh -c \"grep 'Max core file size' /proc/self/limits\"";
+    // The caller's own limits are higher, so the sandbox lowered them.
+    let outside = Command::new("prlimit")
+        .args(["--core=unlimited:unlimited", "sh", "-c", script])
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run prlimit: {e}"));
+    let outside_text = text(&outside.stdout);
+    assert_eq!(
+        core_limits(&outside_text),
+        Some(("unlimited".into(), "unlimited".into())),
+        "{outside_text}"
+    );
+    let out = Command::new("prlimit")
+        .args([
+            "--core=unlimited:unlimited",
+            BIN,
+            "run",
+            "--no-network",
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        core_limits(&stdout),
+        Some(("1".into(), "1".into())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("raise-hard=1"), "{stdout}");
+    // bash clamps a soft `unlimited` to the hard limit and returns 0, so the
+    // check is the limit a child sees after both attempts: still one byte.
+    let child = stdout
+        .lines()
+        .filter(|l| l.starts_with("Max core file size"))
+        .nth(1)
+        .unwrap_or("");
+    assert_eq!(
+        core_limits(child),
+        Some(("1".into(), "1".into())),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn a_crash_inside_is_reported_and_leaves_nothing_in_the_host_core_store() {
+    require_sandbox!();
+    // Only a host whose core_pattern pipes to systemd-coredump can show it.
+    let pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern").unwrap_or_default();
+    let listed = Command::new("coredumpctl").args(["--version"]).output();
+    if !pattern.starts_with("|/usr/lib/systemd/systemd-coredump") || listed.is_err() {
+        eprintln!("SKIPPED: core_pattern is not a pipe to systemd-coredump: {pattern}");
+        return;
+    }
+    let dir = tmpdir("core");
+    let entries = |exe: &Path| -> usize {
+        let out = Command::new("coredumpctl")
+            .args(["list", "--no-legend", "--no-pager"])
+            .arg(exe)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run coredumpctl: {e}"));
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        if out.status.success() {
+            return stdout.lines().filter(|l| !l.trim().is_empty()).count();
+        }
+        // No match is exit 1 with exactly this on stderr. Anything else (no
+        // bus, no journal access) is a lookup that did not happen, never zero.
+        assert!(
+            out.status.code() == Some(1)
+                && stdout.trim().is_empty()
+                && stderr.trim() == "No coredumps found.",
+            "coredumpctl list failed ({}): {stderr}",
+            out.status
+        );
+        0
+    };
+    // systemd-coredump writes the entry after the crash; give it time.
+    let settle = || std::thread::sleep(Duration::from_secs(3));
+    // The copy crashes; inside, the shell then crashes too, so the command
+    // itself ends by SIGSEGV and the report must say so.
+    // The copy's path is "$1", an argument, never shell text: it comes from
+    // the checkout's location. Kill the copy only once it runs it (before its
+    // exec it is a shell); give up if it is gone or never gets there.
+    let crash = |then: &str| {
+        format!(
+            "\"$1\" 30 & p=$!; i=0; \
+             while [ \"$(readlink /proc/$p/exe)\" != \"$1\" ]; do \
+               kill -0 $p 2>/dev/null || exit 98; i=$((i + 1)); [ $i -lt 100000 ] || exit 99; \
+             done; \
+             kill -SEGV $p; wait $p; {then}"
+        )
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    // The control: the same crash outside, with the same limit the caller
+    // has, does reach the store. Without it, zero entries below proves nothing.
+    let control = dir.join(format!("crash-control-{stamp}"));
+    std::fs::copy("/usr/bin/sleep", &control).unwrap_or_else(|e| panic!("copy: {e}"));
+    let out = Command::new("prlimit")
+        .args([
+            "--core=unlimited:unlimited",
+            "sh",
+            "-c",
+            &crash("exit $?"),
+            "sh",
+        ])
+        .arg(&control)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run prlimit: {e}"));
+    assert_eq!(out.status.code(), Some(128 + 11), "{}", text(&out.stderr));
+    settle();
+    assert_eq!(entries(&control), 1, "the control crash left no entry");
+
+    let inside = dir.join(format!("crash-inside-{stamp}"));
+    std::fs::copy("/usr/bin/sleep", &inside).unwrap_or_else(|e| panic!("copy: {e}"));
+    let report = dir.join("report.json");
+    let out = Command::new("prlimit")
+        .args([
+            "--core=unlimited:unlimited",
+            BIN,
+            "run",
+            "--no-network",
+            "--format",
+            "json",
+        ])
+        .arg("--report")
+        .arg(&report)
+        .args(["--", "sh", "-c", &crash("kill -SEGV $$"), "sh"])
+        .arg(&inside)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    assert_eq!(out.status.code(), Some(128 + 11), "{}", text(&out.stderr));
+    settle();
+    assert_eq!(
+        entries(&inside),
+        0,
+        "the crash inside reached the host's core store"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_default())
+            .unwrap_or_default();
+    assert_eq!(json["signal"], 11, "{json}");
+    let _ = std::fs::remove_file(&control);
+    let _ = std::fs::remove_file(&inside);
+}

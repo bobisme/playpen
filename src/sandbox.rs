@@ -2078,6 +2078,30 @@ pub(crate) fn die_with_parent(parent: Pid) -> Result<(), String> {
     Ok(())
 }
 
+/// Keeps a crashing process of the sandbox from handing its memory image to
+/// the host. Where `core_pattern` is a pipe (systemd-coredump), the kernel
+/// runs the host's handler whatever the size limit is, unless the limit is
+/// exactly 1: a limit of 0 does not stop a piped handler. Both limits are
+/// set, so nothing in the sandbox can raise the soft one again; raising the
+/// hard one needs `CAP_SYS_RESOURCE` in the initial user namespace. C, and so
+/// every process it starts, has these limits. Hosts whose `core_pattern` is
+/// a coredump socket are not covered: the kernel connects to it whatever the
+/// limit is.
+pub(crate) fn limit_core_dumps() -> Result<(), String> {
+    let one = libc::rlimit {
+        rlim_cur: 1,
+        rlim_max: 1,
+    };
+    // SAFETY: `one` is a valid rlimit that outlives the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &raw const one) } != 0 {
+        return Err(format!(
+            "cannot limit core dumps (RLIMIT_CORE): {}",
+            Errno::last()
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "C receives the inherited sandbox setup channels and private tty descriptors"
@@ -2096,6 +2120,7 @@ fn stage_c(
     tty_streams: [bool; 3],
 ) -> Result<(), String> {
     die_with_parent(ids.parent)?;
+    limit_core_dumps()?;
     if job == JobControl::PrivateTerminal {
         // Keep the setup process out of the caller's process group before any
         // later group-directed signal can become pending for the workload.

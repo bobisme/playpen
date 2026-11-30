@@ -1585,9 +1585,33 @@ fn metadata_notes(approval: &Approval) -> Vec<String> {
         .collect()
 }
 
+/// The NOTE for a host where the sandbox's core-file limit of 1 byte does not
+/// keep a crashing command's memory on the host side (docs/spec.md, section
+/// 5, step 4). `pattern` is `/proc/sys/kernel/core_pattern`, or `None` when it
+/// cannot be read. A pattern starting with `@` (or `@@`) names a coredump
+/// socket, which the kernel connects to whatever the limit is; a file name
+/// or a `|` pipe is covered by the limit and needs no note.
+fn core_pattern_note(pattern: Option<&str>) -> Option<String> {
+    match pattern.map(str::trim_start) {
+        None => Some(
+            "cannot read /proc/sys/kernel/core_pattern, so whether a crashing command's memory can reach a core handler on this host is unknown"
+                .into(),
+        ),
+        Some(p) if p.starts_with('@') => Some(format!(
+            "this host's core_pattern is a coredump socket ({}): if the command crashes, the kernel can send its memory to the program listening there, whatever the sandbox's core-file limit is",
+            p.split_whitespace().next().unwrap_or(p)
+        )),
+        Some(_) => None,
+    }
+}
+
 /// The NOTE lines that follow the start line, each starting with a newline.
 fn start_notes(c: &Checked) -> String {
     let mut out = String::new();
+    let pattern = std::fs::read_to_string("/proc/sys/kernel/core_pattern").ok();
+    if let Some(note) = core_pattern_note(pattern.as_deref()) {
+        let _ = write!(out, "\nplaypen: NOTE: {note}");
+    }
     for note in metadata_notes(&c.approval) {
         let _ = write!(out, "\nplaypen: {note}");
     }
@@ -2314,6 +2338,26 @@ fn explicitly_missing(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_coredump_socket_or_an_unreadable_core_pattern_gets_a_note() {
+        for socket in ["@/run/coredump.socket\n", "@@/run/coredump.socket", " @x"] {
+            let note = core_pattern_note(Some(socket)).unwrap_or_default();
+            assert!(note.contains("coredump socket"), "{socket:?}: {note}");
+            assert!(note.contains(socket.trim()), "{socket:?}: {note}");
+        }
+        let unknown = core_pattern_note(None).unwrap_or_default();
+        assert!(unknown.contains("unknown"), "{unknown}");
+        // The limit covers a file name and a pipe to a handler.
+        for covered in [
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F %I\n",
+            "core\n",
+            "/var/crash/core.%e.%p",
+            "",
+        ] {
+            assert_eq!(core_pattern_note(Some(covered)), None, "{covered:?}");
+        }
+    }
 
     #[test]
     fn known_escape_sockets_are_named_by_place_and_others_are_not() {
