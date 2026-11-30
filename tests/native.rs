@@ -2263,3 +2263,302 @@ fn cleanup_exits_1_at_once_when_the_runs_directory_is_a_fifo() {
     assert!(said.contains("is not a directory"), "{said}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// One process of a run: its PID, its start time (field 22 of `stat`,
+/// so a reused PID is not taken for it) and its depth below the launcher.
+#[derive(Debug, Clone, Copy)]
+struct RunProc {
+    pid: i32,
+    start: u64,
+    depth: usize,
+}
+
+fn start_time(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces: fields start after the last ')'.
+    let rest = &stat[stat.rfind(')')? + 2..];
+    let fields: Vec<&str> = rest.split(' ').collect();
+    // `rest` starts at field 3 (state).
+    if fields.first() == Some(&"Z") {
+        return None;
+    }
+    fields.get(19)?.parse().ok()
+}
+
+/// The launcher and every process below it, breadth first.
+fn run_tree(launcher: i32) -> Vec<RunProc> {
+    let mut all = vec![RunProc {
+        pid: launcher,
+        start: start_time(launcher).unwrap_or(0),
+        depth: 0,
+    }];
+    let mut i = 0;
+    while i < all.len() {
+        let RunProc { pid, depth, .. } = all[i];
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten();
+        for t in tasks.flatten() {
+            let kids = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
+            for k in kids
+                .split_whitespace()
+                .filter_map(|k| k.parse::<i32>().ok())
+            {
+                if let Some(start) = start_time(k) {
+                    all.push(RunProc {
+                        pid: k,
+                        start,
+                        depth: depth + 1,
+                    });
+                }
+            }
+        }
+        i += 1;
+    }
+    all
+}
+
+fn comm(pid: i32) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+}
+
+/// Starts a native run of a shell that leaves a double-forked `setsid`
+/// daemon and sleeps, and waits until both sleeps are in its tree.
+fn run_with_daemon() -> (std::process::Child, Vec<RunProc>) {
+    run_with_daemon_from(false)
+}
+
+/// [`run_with_daemon`], with SIGCHLD ignored in playpen from the start when
+/// `ignore_sigchld`, as a parent that ignores it leaves it across `exec`.
+#[expect(
+    clippy::zombie_processes,
+    reason = "the caller is given the child and waits for it"
+)]
+fn run_with_daemon_from(ignore_sigchld: bool) -> (std::process::Child, Vec<RunProc>) {
+    use std::os::unix::process::CommandExt as _;
+    let mut cmd = Command::new(BIN);
+    if ignore_sigchld {
+        // SAFETY: only signal(2) between fork and exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd
+        .args(["run", "--profile", "native", "--no-network", "--json", "--"])
+        .args([
+            "sh",
+            "-c",
+            "(setsid sleep 300 </dev/null >/dev/null 2>&1 &); exec sleep 300",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let p = i32::try_from(child.id()).unwrap_or_else(|e| panic!("{e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let tree = run_tree(p);
+        if tree.iter().filter(|r| comm(r.pid) == "sleep").count() == 2 {
+            return (child, tree);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the run never started: {tree:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Waits up to `within` until none of `procs` lives (a zombie counts as
+/// ended); returns the ones still alive.
+fn alive_after(procs: &[RunProc], within: std::time::Duration) -> Vec<(RunProc, String)> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let left: Vec<(RunProc, String)> = procs
+            .iter()
+            .filter(|r| start_time(r.pid) == Some(r.start))
+            .map(|r| (*r, comm(r.pid)))
+            .collect();
+        if left.is_empty() || std::time::Instant::now() >= deadline {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// I: the launcher's child's child's child (P, C, S, I).
+fn init_of(tree: &[RunProc]) -> i32 {
+    let at3: Vec<i32> = tree
+        .iter()
+        .filter(|r| r.depth == 3)
+        .map(|r| r.pid)
+        .collect();
+    assert_eq!(
+        at3.len(),
+        1,
+        "not one process three below the launcher: {tree:?}"
+    );
+    at3[0]
+}
+
+#[test]
+fn native_run_ends_with_its_launcher_daemon_included() {
+    require_native!();
+    let (mut child, tree) = run_with_daemon();
+    // Several things end the run here: the kernel's autokill of the pidfd P
+    // held, I seeing P's pipe close, and the parent-death signals of C and
+    // S. A stopped I would not single the kernel out (when S dies, I's
+    // orphaned process group is sent SIGCONT); the unit test in
+    // `src/hold.rs` shows the kernel's part alone.
+    assert!(init_of(&tree) > 0);
+    child
+        .kill()
+        .unwrap_or_else(|e| panic!("cannot kill playpen: {e}"));
+    let left = alive_after(&tree[1..], std::time::Duration::from_secs(1));
+    let _ = child.wait();
+    for (r, _) in &left {
+        let _ =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(r.pid), nix::sys::signal::SIGKILL);
+    }
+    assert!(
+        left.is_empty(),
+        "alive a second after the launcher was killed: {left:?}"
+    );
+}
+
+#[test]
+fn native_run_ends_when_its_setup_process_is_killed() {
+    require_native!();
+    let (child, tree) = run_with_daemon();
+    let at1: Vec<&RunProc> = tree
+        .iter()
+        .filter(|r| r.depth == 1 && tree.iter().any(|d| d.depth == 2))
+        .collect();
+    // C is the launcher's child with a child of its own.
+    let c = tree
+        .iter()
+        .find(|r| r.depth == 1 && run_tree(r.pid).len() > 1)
+        .unwrap_or_else(|| panic!("no C in {at1:?}"));
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(c.pid), nix::sys::signal::SIGKILL)
+        .unwrap_or_else(|e| panic!("cannot kill C: {e}"));
+    let rest: Vec<RunProc> = tree.iter().filter(|r| r.depth >= 1).copied().collect();
+    let left = alive_after(&rest, std::time::Duration::from_secs(1));
+    for (r, _) in &left {
+        let _ =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(r.pid), nix::sys::signal::SIGKILL);
+    }
+    assert!(
+        left.is_empty(),
+        "alive a second after C was killed: {left:?}"
+    );
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+#[test]
+fn native_run_ends_when_its_setup_process_is_killed_even_with_sigchld_ignored() {
+    require_native!();
+    let (child, tree) = run_with_daemon_from(true);
+    let c = tree
+        .iter()
+        .find(|r| r.depth == 1 && run_tree(r.pid).len() > 1)
+        .unwrap_or_else(|| panic!("no C in {tree:?}"));
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(c.pid), nix::sys::signal::SIGKILL)
+        .unwrap_or_else(|e| panic!("cannot kill C: {e}"));
+    let rest: Vec<RunProc> = tree.iter().filter(|r| r.depth >= 1).copied().collect();
+    let left = alive_after(&rest, std::time::Duration::from_secs(1));
+    for (r, _) in &left {
+        let _ =
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(r.pid), nix::sys::signal::SIGKILL);
+    }
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        left.is_empty(),
+        "alive a second after C was killed, SIGCHLD ignored: {left:?}"
+    );
+    let said = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{said}");
+    // The launch sweep could wait for its subprocess too.
+    assert!(!said.contains("stopped removing"), "{said}");
+}
+
+#[test]
+fn native_run_stays_stopped_not_killed_while_its_launcher_is_stopped() {
+    require_native!();
+    let child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--",
+            "sleep",
+            "2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let p = i32::try_from(child.id()).unwrap_or_else(|e| panic!("{e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let tree = loop {
+        let tree = run_tree(p);
+        if tree.iter().any(|r| comm(r.pid) == "sleep") {
+            break tree;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let pid = nix::unistd::Pid::from_raw(p);
+    nix::sys::signal::kill(pid, nix::sys::signal::SIGSTOP).unwrap_or_else(|e| panic!("{e}"));
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let gone: Vec<&RunProc> = tree
+        .iter()
+        .filter(|r| start_time(r.pid) != Some(r.start))
+        .collect();
+    nix::sys::signal::kill(pid, nix::sys::signal::SIGCONT).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        gone.is_empty(),
+        "ended while the launcher was stopped: {gone:?}"
+    );
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(report["exit_code"], 0, "{report}");
+}
+
+#[test]
+fn native_report_names_the_kernel_hold_and_keeps_the_command_status() {
+    require_native!();
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--json", "--"])
+        .args(["sh", "-c", "kill -TERM $$"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(report["launcher_death"], "pidfd_autokill", "{report}");
+    assert_eq!(report["signal"], 15, "{report}");
+    assert!(report["exit_code"].is_null(), "{report}");
+    // The default profile has no hold to name.
+    let out = Command::new(BIN)
+        .args(["run", "--no-network", "--json", "--", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let report = json_after(&text(&out.stdout));
+    assert!(report.get("launcher_death").is_none(), "{report}");
+}

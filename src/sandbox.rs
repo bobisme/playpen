@@ -450,6 +450,9 @@ pub trait Events {
     /// [`Events::starting`], and also when the run stops for it
     /// ([`crate::vsock::Mode::Global`]).
     fn vsock(&mut self, _mode: crate::vsock::Mode) {}
+    /// Native: what ends the run if playpen itself dies, said before the
+    /// command starts.
+    fn launcher_death(&mut self, _how: crate::hold::LauncherDeath) {}
     /// A re-read of the pass found an edit that changes nothing in use.
     fn pass_edited(&mut self, message: &str);
     /// A re-read of the pass withdrew the approval; egress is closed as
@@ -988,6 +991,7 @@ fn run_sandbox(
         return Err(not_started(landlock_missing()));
     }
     cloexec_inherited_fds().map_err(not_started)?;
+    waitable_children().map_err(not_started)?;
     // B is forked first, while P is single-threaded and holds no pipe to
     // the sandbox; B's threads never fork.
     let broker = crate::broker::start_for(plan).map_err(not_started)?;
@@ -1010,6 +1014,7 @@ fn run_sandbox(
     // could be read by I instead.
     let (control_r, control_w) =
         pipe2(OFlag::O_CLOEXEC).map_err(|e| not_started(format!("pipe: {e}")))?;
+    let (hold_p, hold_s) = hold_pair(plan).map_err(not_started)?;
     let ids = Ids {
         uid: getuid(),
         gid: getgid(),
@@ -1027,10 +1032,7 @@ fn run_sandbox(
         ForkResult::Child => {
             events.in_setup_child();
             close_broker_fds(plan, broker.as_ref());
-            drop(up_r);
-            drop(down_w);
-            drop(control_w);
-            drop(sigfd);
+            drop((up_r, down_w, control_w, sigfd, hold_p));
             if stdout_report && let Err(e) = nix::unistd::dup2_stdout(std::io::stderr()) {
                 write_line(
                     &up_w,
@@ -1047,6 +1049,7 @@ fn run_sandbox(
                 &up_w,
                 &down_r,
                 control_r,
+                hold_s,
                 job,
                 private_fds,
                 tty_streams,
@@ -1063,15 +1066,77 @@ fn run_sandbox(
             drop(up_w);
             drop(down_r);
             drop(control_r);
+            drop(hold_s);
             let channels = Channels {
                 up_r,
                 down_w,
                 control_w,
                 broker,
+                hold: hold_p,
             };
             parent(plan, child, &sigfd, channels, events, job, private_tty)
         }
     }
+}
+
+/// SIGCHLD back to its default before P forks anything. An ignored SIGCHLD
+/// (or `SA_NOCLDWAIT`) survives `exec` from whatever started playpen; with
+/// it the kernel reaps P's children itself and sends P no SIGCHLD, and P
+/// would not learn that C has died (review cr-3dz31h).
+pub(crate) fn waitable_children() -> Result<(), String> {
+    let dfl = nix::sys::signal::SigAction::new(
+        nix::sys::signal::SigHandler::SigDfl,
+        nix::sys::signal::SaFlags::empty(),
+        SigSet::empty(),
+    );
+    // SAFETY: installs the default disposition; no handler code runs.
+    unsafe { nix::sys::signal::sigaction(Signal::SIGCHLD, &dfl) }
+        .map(drop)
+        .map_err(|e| format!("cannot restore the default SIGCHLD disposition: {e}"))
+}
+
+/// Whether `child` has ended, without reaping it: P reaps C once, at the
+/// end of the run. See [`ended_by`].
+fn has_ended(child: Pid) -> bool {
+    // SAFETY: waitid writes only into `info`, which outlives the call.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let id = libc::id_t::try_from(child.as_raw()).unwrap_or(0);
+    // One call, no retry: with WNOHANG it does not sleep, so it has nothing
+    // to be interrupted in, and a filter that answers EINTR every time
+    // must not keep P here (review cr-3dz31h).
+    // SAFETY: as above; WNOWAIT leaves the child to be reaped later.
+    let r = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            id,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    ended_by(if r == 0 {
+        // SAFETY: waitid filled `info`; si_pid is 0 when nothing has ended.
+        Ok(unsafe { info.si_pid() })
+    } else {
+        Err(Errno::last())
+    })
+}
+
+/// What a `waitid` result says of C: ended when it names C, when there is
+/// no such child (ECHILD), and when the call failed at all, EINTR included. P cannot tell
+/// C is alive then (a seccomp filter P inherits could refuse the call),
+/// and the run must not go on without knowing (review cr-3dz31h).
+fn ended_by(r: Result<libc::pid_t, Errno>) -> bool {
+    r != Ok(0)
+}
+
+/// Native: the socket over which S hands P the pidfd that holds the run
+/// (bn-2dm): P's end, S's end.
+fn hold_pair(plan: &Plan) -> Result<(Option<OwnedFd>, Option<OwnedFd>), String> {
+    if !plan.native {
+        return Ok((None, None));
+    }
+    let (p, s) = crate::hold::pair()?;
+    Ok((Some(p), Some(s)))
 }
 
 /// In C: nothing in the sandbox holds the broker's listening socket or
@@ -1099,6 +1164,8 @@ struct Channels {
     control_w: OwnedFd,
     /// To the pass broker, with `--pass-broker`.
     broker: Option<crate::broker::Link>,
+    /// Native: where S sends I's autokill pidfd ([`crate::hold`]).
+    hold: Option<OwnedFd>,
 }
 
 /// Why the run cannot start when Landlock cannot refuse Unix socket
@@ -1424,6 +1491,7 @@ fn parent(
         down_w,
         control_w,
         broker: link,
+        hold,
     } = channels;
     let broker = link.as_ref();
     let up_r = &up_r;
@@ -1513,6 +1581,32 @@ fn parent(
     st.report_uncounted(events);
     send_byte(&down_w, GO);
     events.released(time::OffsetDateTime::now_utc());
+    // Native: C makes S, and S makes I, only after "go"; P takes the pidfd
+    // that holds the run and keeps it until C has ended (bn-2dm). Until
+    // then S holds it, and a pidfd still in the socket when P dies is
+    // closed with it, which ends I as well.
+    let mut held_init = None;
+    if let Some(sock) = hold {
+        match crate::hold::receive(&sock, Instant::now() + Duration::from_secs(30)) {
+            Ok(fd) => {
+                events.launcher_death(if fd.is_some() {
+                    crate::hold::LauncherDeath::Kernel
+                } else {
+                    crate::hold::LauncherDeath::Signals
+                });
+                held_init = fd;
+            }
+            Err(e) => {
+                let _ = kill(child, Signal::SIGKILL);
+                drop(down_w);
+                let _ = waitpid(child, None);
+                if let Some(p) = pasta {
+                    p.stop();
+                }
+                return Err(RunError::Failed(e));
+            }
+        }
+    }
 
     // Phase 3: the command runs.
     let mut shutdown = Shutdown::default();
@@ -1528,7 +1622,7 @@ fn parent(
         // W must be newer than I: see `Witness`.
         if witness_due && let Some(init) = st.init {
             witness_due = false;
-            witness = Witness::start(init);
+            witness = Witness::start(init, held_init.is_some());
         }
         if let Some(tty) = private_tty.as_mut()
             && terminal_failure.is_none()
@@ -1658,7 +1752,19 @@ fn parent(
                 continue;
             };
             match sig {
-                Signal::SIGCHLD | Signal::SIGTTIN | Signal::SIGTTOU => {}
+                // C gone, killed or not: nothing of the run may outlive it,
+                // and I's parent-death signal is not there to see to it
+                // under the kernel's hold (bn-2dm).
+                Signal::SIGCHLD => {
+                    if held_init.is_some() && has_ended(child) {
+                        // W first: a copy of P, it may still hold a copy
+                        // of the pidfd; ending it (by its own pidfd, and
+                        // waiting) leaves P's the last (review cr-3dz31h).
+                        witness = None;
+                        held_init = None;
+                    }
+                }
+                Signal::SIGTTIN | Signal::SIGTTOU => {}
                 // Signals are read only after "go"; I reads the bytes
                 // once its loop runs, even if they come before that.
                 Signal::SIGTSTP
@@ -1740,6 +1846,9 @@ fn parent(
     st.report_denied(events);
     events.ended(st.ended_at.unwrap_or_else(time::OffsetDateTime::now_utc));
     let _ = waitpid(child, None);
+    // C has ended, normally after S and I, or killed: either way nothing of
+    // the run may outlive it.
+    drop(held_init);
     if let Some(tty) = private_tty.take()
         && let Err(e) = tty.stop()
     {
@@ -1940,6 +2049,10 @@ fn group_sent(
 /// passed on.
 struct Witness {
     pid: Pid,
+    /// Under the kernel's hold: W's own autokill pidfd ([`Witness::start`]).
+    pidfd: Option<OwnedFd>,
+    /// For the tests only ([`REFUSE_WITNESS_KILL`]).
+    kill_refused: bool,
     /// Write end: one [`SYNC`] per question. Closing it ends W.
     ask: Option<OwnedFd>,
     /// Read end, non-blocking: a [`signal_byte`] per signal W received,
@@ -1955,28 +2068,52 @@ struct Witness {
 impl Witness {
     /// Forks W. `None` when it cannot be had; P then passes on every
     /// signal, as it does for a job without a witness.
-    fn start(init: Pid) -> Option<Self> {
+    ///
+    /// With `held` (P holds I's autokill pidfd), W is created held as well
+    /// ([`crate::hold::HELD_FLAGS`]): it is a copy of P, holding P's
+    /// descriptors, the pidfd among them, until it closes them, and it must
+    /// not keep the run alive after P if it is stopped before that (review
+    /// cr-3dz31h). The kernel ends it with P from the moment it exists.
+    fn start(init: Pid, held: bool) -> Option<Self> {
         let (ask_r, ask_w) = pipe2(OFlag::O_CLOEXEC).ok()?;
         let (answers_r, answers_w) = pipe2(OFlag::O_CLOEXEC).ok()?;
         fcntl(answers_r.as_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).ok()?;
         let parent = getpid();
-        match fork_checked().ok()? {
-            ForkResult::Child => witness_main(parent, &ask_r, &answers_w),
-            ForkResult::Parent { child } => {
-                let witness = Self {
-                    pid: child,
-                    ask: Some(ask_w),
-                    answers: answers_r,
-                    asked: 0,
-                    answered: 0,
-                    seen: [false; FORWARDED.len()],
-                    lost: false,
-                };
-                // PIDs wrapped around between the two forks: the order
-                // the type relies on does not hold.
-                (child > init).then_some(witness)
+        // Read before the fork: the child only acts on it.
+        let stop_at_birth = std::env::var_os(STOP_WITNESS).is_some();
+        let (child, pidfd) = if held {
+            match crate::hold::clone_held(crate::hold::HELD_FLAGS).ok()? {
+                Some(crate::hold::Cloned::Child) => {
+                    witness_born(stop_at_birth);
+                    witness_main(parent, &ask_r, &answers_w)
+                }
+                Some(crate::hold::Cloned::Parent { child, pidfd }) => (child, Some(pidfd)),
+                // A kernel that took the flags for I takes them for W.
+                None => return None,
             }
-        }
+        } else {
+            match fork_checked().ok()? {
+                ForkResult::Child => {
+                    witness_born(stop_at_birth);
+                    witness_main(parent, &ask_r, &answers_w)
+                }
+                ForkResult::Parent { child } => (child, None),
+            }
+        };
+        let witness = Self {
+            pid: child,
+            pidfd,
+            kill_refused: std::env::var_os(REFUSE_WITNESS_KILL).is_some(),
+            ask: Some(ask_w),
+            answers: answers_r,
+            asked: 0,
+            answered: 0,
+            seen: [false; FORWARDED.len()],
+            lost: false,
+        };
+        // PIDs wrapped around between the two forks: the order the type
+        // relies on does not hold.
+        (child > init).then_some(witness)
     }
 
     /// Reads what W has written.
@@ -2047,8 +2184,42 @@ impl Witness {
 impl Drop for Witness {
     fn drop(&mut self) {
         self.ask.take();
+        if let Some(fd) = self.pidfd.take() {
+            // Auto-reaped: by its pidfd, never by a PID that may be reused.
+            if let Err(e) =
+                crate::hold::kill_and_wait(&fd, crate::hold::KILL_WAIT, self.kill_refused)
+            {
+                // Closing `fd`, the only copy of W's autokill pidfd, makes
+                // the kernel end W: no system call a seccomp filter could
+                // refuse, and no wait that can hang (review cr-3dz31h).
+                // Only waiting for it is lost.
+                sayln!(
+                    "playpen: cannot end the witness process and wait for it ({e}); its pidfd is closed, which ends it"
+                );
+            }
+            drop(fd);
+            return;
+        }
         let _ = kill(self.pid, Signal::SIGKILL);
         while waitpid(self.pid, None) == Err(Errno::EINTR) {}
+    }
+}
+
+/// For the tests only: W stops itself as soon as it exists, while it still
+/// holds its copies of P's descriptors, so a test can kill P inside that
+/// window (review cr-3dz31h). It gives no one more than a SIGSTOP to W
+/// would.
+const STOP_WITNESS: &str = "PLAYPEN_TEST_STOP_WITNESS";
+
+/// For the tests only: P acts as if the kernel refused to signal W through
+/// its pidfd, as a seccomp filter P inherits could, so a test can see that
+/// W and the run still end (review cr-3dz31h). It only takes a way of
+/// ending W away from P.
+const REFUSE_WITNESS_KILL: &str = "PLAYPEN_TEST_REFUSE_WITNESS_KILL";
+
+fn witness_born(stop: bool) {
+    if stop {
+        let _ = nix::sys::signal::raise(Signal::SIGSTOP);
     }
 }
 
@@ -2266,7 +2437,8 @@ impl Mapper {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "C receives the inherited sandbox setup channels and private tty descriptors"
+    clippy::too_many_lines,
+    reason = "C receives the inherited sandbox setup channels and private tty descriptors, and hands S its end of the hold"
 )]
 fn stage_c(
     plan: &Plan,
@@ -2277,6 +2449,7 @@ fn stage_c(
     up_w: &OwnedFd,
     down_r: &OwnedFd,
     control_r: OwnedFd,
+    hold: Option<OwnedFd>,
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
@@ -2390,7 +2563,16 @@ fn stage_c(
             drop(stub);
             drop(control_r);
             drop(chld);
-            let code = match stage_s(plan, files, up_w, down_r, job, private_fds, tty_streams) {
+            let code = match stage_s(
+                plan,
+                files,
+                up_w,
+                down_r,
+                hold,
+                job,
+                private_fds,
+                tty_streams,
+            ) {
                 Ok(()) => 0,
                 Err(msg) => {
                     write_line(up_w, &format!("fail {msg}"));
@@ -2400,6 +2582,8 @@ fn stage_c(
             exit_now(code);
         }
         ForkResult::Parent { child } => {
+            // S alone sends on it.
+            drop(hold);
             let live = plan.watch_drops.then(|| LiveDrops::new(with.tripwire));
             watch_sandbox(&plan.nft, live, child, &control_r, &chld, up_w);
         }
@@ -2839,20 +3023,76 @@ fn leave_caller_job() {
 
 // ---------------------------------------------------------------- S ----
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "S passes I's setup channels, the hold and private tty descriptors"
+)]
 fn stage_s(
     plan: &Plan,
     files: &SandboxFiles,
     up_w: &OwnedFd,
     down_r: &OwnedFd,
+    hold: Option<OwnedFd>,
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
 ) -> Result<(), String> {
     prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| format!("PR_SET_PDEATHSIG: {e}"))?;
+    if let Some(sock) = hold {
+        match crate::hold::clone_init()? {
+            Some(crate::hold::Cloned::Child) => {
+                drop(sock);
+                let code = match stage_i(
+                    plan,
+                    files,
+                    up_w,
+                    down_r,
+                    true,
+                    job,
+                    private_fds,
+                    tty_streams,
+                ) {
+                    Ok(code) => code,
+                    Err(msg) => {
+                        write_line(up_w, &format!("fail {msg}"));
+                        1
+                    }
+                };
+                exit_now(code);
+            }
+            Some(crate::hold::Cloned::Parent { child, pidfd }) => {
+                // Opened before the pidfd is sent: I cannot have been
+                // reaped yet. A failure drops the pidfd, which ends I.
+                let watch = crate::hold::watch(child)?;
+                let sent = crate::hold::send(&sock, Some(&pidfd));
+                // P's is the only copy left; if sending failed, closing
+                // this one ends I.
+                drop(pidfd);
+                drop(sock);
+                sent?;
+                write_line(up_w, &format!("init {child}"));
+                crate::hold::wait_ended(watch);
+                return Ok(());
+            }
+            None => {
+                crate::hold::send(&sock, None)?;
+                drop(sock);
+            }
+        }
+    }
     unshare(CloneFlags::CLONE_NEWPID).map_err(|e| format!("cannot create a PID namespace: {e}"))?;
     match fork_checked()? {
         ForkResult::Child => {
-            let code = match stage_i(plan, files, up_w, down_r, job, private_fds, tty_streams) {
+            let code = match stage_i(
+                plan,
+                files,
+                up_w,
+                down_r,
+                false,
+                job,
+                private_fds,
+                tty_streams,
+            ) {
                 Ok(code) => code,
                 Err(msg) => {
                     write_line(up_w, &format!("fail {msg}"));
@@ -2926,11 +3166,16 @@ fn enter_native_root(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "I's setup channels, whether the kernel holds it, and private tty descriptors"
+)]
 fn stage_i(
     plan: &Plan,
     files: &SandboxFiles,
     up_w: &OwnedFd,
     down_r: &OwnedFd,
+    kernel_hold: bool,
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
@@ -2945,6 +3190,7 @@ fn stage_i(
         files,
         up_w,
         down_r,
+        kernel_hold,
         job,
         private_fds,
         tty_streams,
@@ -2983,12 +3229,17 @@ fn stage_i_run(
     files: &SandboxFiles,
     up_w: &OwnedFd,
     down_r: &OwnedFd,
+    kernel_hold: bool,
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
     held: &mut Option<(OwnedFd, OwnedFd)>,
 ) -> Result<i32, String> {
-    prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| format!("PR_SET_PDEATHSIG: {e}"))?;
+    // With the kernel's hold, P's pidfd ends I; a parent-death signal would
+    // only stand in for it, and hide it if it failed (bn-2dm).
+    if !kernel_hold {
+        prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| format!("PR_SET_PDEATHSIG: {e}"))?;
+    }
     if job == JobControl::PrivateTerminal {
         if private_fds.is_none() {
             return Err("private terminal descriptors were lost".into());
@@ -3954,6 +4205,48 @@ pub fn private_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review cr-3dz31h: only a `waitid` that ran and found nothing ended
+    /// keeps the run; a refused call (EPERM, as from a seccomp filter)
+    /// ends it like C's death.
+    #[test]
+    fn c_counts_as_ended_unless_waitid_says_it_is_alive() {
+        assert!(!ended_by(Ok(0)), "nothing has ended");
+        assert!(ended_by(Ok(4242)), "C has ended");
+        for e in [
+            Errno::ECHILD,
+            Errno::EPERM,
+            Errno::ENOSYS,
+            Errno::EINVAL,
+            Errno::EINTR,
+        ] {
+            assert!(ended_by(Err(e)), "{e}");
+        }
+    }
+
+    /// A live child, a refused call apart, is still seen as alive, and an
+    /// ended one as ended: the real call, not only the decision.
+    #[test]
+    fn has_ended_tells_a_live_child_from_an_ended_one() {
+        // SAFETY: the child only pauses until it is killed.
+        let child = match unsafe { nix::unistd::fork() }.unwrap_or_else(|e| panic!("{e}")) {
+            ForkResult::Child => loop {
+                // SAFETY: pause takes no arguments.
+                unsafe { libc::pause() };
+            },
+            ForkResult::Parent { child } => child,
+        };
+        let alive = has_ended(child);
+        let _ = kill(child, Signal::SIGKILL);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !has_ended(child) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ended = has_ended(child);
+        let _ = waitpid(child, None);
+        assert!(!alive, "a live child was taken for ended");
+        assert!(ended, "a killed child was not seen to end");
+    }
 
     #[test]
     fn every_directory_on_the_way_is_pinned_shallowest_first_and_once() {

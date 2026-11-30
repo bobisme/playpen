@@ -420,6 +420,12 @@ struct RunArgs {
 /// Entry point; returns the process exit status.
 #[must_use]
 pub fn main() -> i32 {
+    // Before any child: an ignored SIGCHLD inherited across exec would make
+    // every wait fail (the launch sweep, `newuidmap`, C) (review cr-3dz31h).
+    if let Err(e) = crate::sandbox::waitable_children() {
+        sayln!("playpen: {e}");
+        return EXIT_ERROR;
+    }
     let argv: Vec<_> = std::env::args_os().collect();
     let cli = match discovery::parse(&argv) {
         Ok(cli) => cli,
@@ -1606,6 +1612,8 @@ struct StderrEvents<'a> {
     live_new_addresses: usize,
     /// The sandbox's VSOCK mode, once C has found it.
     vsock: Option<crate::vsock::Mode>,
+    /// Native: what ends the run if playpen dies, once S has said.
+    launcher_death: Option<crate::hold::LauncherDeath>,
 }
 
 impl Events for StderrEvents<'_> {
@@ -1627,6 +1635,9 @@ impl Events for StderrEvents<'_> {
     }
     fn vsock(&mut self, mode: crate::vsock::Mode) {
         self.vsock = Some(mode);
+    }
+    fn launcher_death(&mut self, how: crate::hold::LauncherDeath) {
+        self.launcher_death = Some(how);
     }
     fn released(&mut self, at: OffsetDateTime) {
         self.started_at = Some(at);
@@ -2310,6 +2321,7 @@ fn base_report(args: &RunArgs) -> Report {
         substituted: Vec::new(),
         workspace: None,
         vsock: None,
+        launcher_death: None,
         exposed: args
             .expose
             .iter()
@@ -2637,6 +2649,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         live_addresses: std::collections::BTreeSet::new(),
         live_new_addresses: 0,
         vsock: None,
+        launcher_death: None,
     };
     let grant_labels = if args.report_grant_use {
         checked
@@ -2743,6 +2756,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     report.started_at = events.started_at.map(crate::report::stamp);
     report.ended_at = events.ended_at.map(crate::report::stamp);
     report.vsock = events.vsock.map(crate::vsock::Mode::name);
+    report.launcher_death = events.launcher_death.map(crate::hold::LauncherDeath::name);
     if let Some(c) = &capture {
         // pasta has exited: the file is complete.
         if report.started_at.is_none() {

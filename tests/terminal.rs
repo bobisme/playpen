@@ -1660,3 +1660,167 @@ fn without_live_drops_a_private_terminal_sees_no_new_lines() {
     require_pty!(t);
     live_lines_only_when_asked(&mut t, " --private-tty");
 }
+
+/// A process's start time (field 22 of `stat`), `None` once it has ended or
+/// is a zombie.
+fn started_at(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(") ")?.1;
+    let fields: Vec<&str> = rest.split(' ').collect();
+    if fields.first() == Some(&"Z") {
+        return None;
+    }
+    fields.get(19)?.parse().ok()
+}
+
+fn children_of(pid: i32) -> Vec<i32> {
+    let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .flat_map(|t| {
+            std::fs::read_to_string(t.path().join("children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|k| k.parse::<i32>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Under the native profile on the caller's terminal, P forks W after it
+/// holds I's autokill pidfd, so W starts with a copy of it and of P's pipe
+/// to I. W is created held too (review cr-3dz31h): stopped before it has
+/// closed them (`PLAYPEN_TEST_STOP_WITNESS` stops it at birth), it still
+/// ends with P, and the run with it, in a pipeline where nothing else would
+/// wake it.
+#[test]
+fn a_native_run_on_the_terminal_ends_with_its_launcher_even_with_its_witness_stopped() {
+    witness_stopped_run(Victim::Launcher);
+}
+
+/// The same when C dies and P lives on: P ends W before it lets go of I,
+/// so W's copy of the pidfd cannot keep I and a daemon alive.
+#[test]
+fn a_native_run_on_the_terminal_ends_with_its_setup_process_even_with_its_witness_stopped() {
+    witness_stopped_run(Victim::Setup);
+}
+
+/// The same when P cannot end W (`PLAYPEN_TEST_REFUSE_WITNESS_KILL`, a
+/// stand-in for a seccomp filter that denies `pidfd_send_signal`): P says
+/// so and closes W's autokill pidfd, and the kernel ends W, and the run
+/// with it, all the same.
+#[test]
+fn a_native_run_on_the_terminal_ends_when_its_witness_cannot_be_ended() {
+    witness_stopped_run(Victim::SetupWithWitnessUnkillable);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Victim {
+    Launcher,
+    Setup,
+    SetupWithWitnessUnkillable,
+}
+
+fn witness_stopped_run(victim: Victim) {
+    require_pty!(t);
+    let probe = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--", "true"])
+        .stdin(Stdio::null())
+        .output();
+    if !probe.is_ok_and(|o| o.status.success()) {
+        eprintln!("SKIPPED: the native profile does not run here");
+        return;
+    }
+    // In a pipeline, `cat`'s parent (the shell) keeps the job's process
+    // group from being orphaned when P dies, so the kernel does not send
+    // the stopped W a SIGCONT that would let it exit on its own.
+    let refuse = if victim == Victim::SetupWithWitnessUnkillable {
+        "PLAYPEN_TEST_REFUSE_WITNESS_KILL=1 "
+    } else {
+        ""
+    };
+    t.send(&format!("{refuse}PLAYPEN_TEST_STOP_WITNESS=1 $P run --profile native --no-network -- sh -c '(setsid sleep 300 </dev/null >/dev/null 2>&1 &); echo st\"\"arted; exec sleep 300' | cat\n"));
+    t.expect("started");
+    let shell = i32::try_from(t.child.id()).unwrap_or_else(|e| panic!("{e}"));
+    let p = children_of(shell)
+        .into_iter()
+        .find(|c| {
+            std::fs::read_to_string(format!("/proc/{c}/comm")).is_ok_and(|n| n.trim() == "playpen")
+        })
+        .unwrap_or_else(|| panic!("no playpen under the shell"));
+    // W is forked once P has read "init"; it stops itself at birth.
+    let stopped = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('T')))
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let w = loop {
+        if let Some(w) = children_of(p)
+            .into_iter()
+            .find(|c| children_of(*c).is_empty() && stopped(*c))
+        {
+            break w;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "no stopped witness under playpen"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut tree = vec![p];
+    let mut i = 0;
+    while i < tree.len() {
+        let kids = children_of(tree[i]);
+        tree.extend(kids);
+        i += 1;
+    }
+    let snap: Vec<(i32, u64)> = tree[1..]
+        .iter()
+        .filter_map(|pid| Some((*pid, started_at(*pid)?)))
+        .collect();
+    let target = match victim {
+        Victim::Launcher => p,
+        // C: the child of P's that has children of its own.
+        Victim::Setup | Victim::SetupWithWitnessUnkillable => children_of(p)
+            .into_iter()
+            .find(|c| !children_of(*c).is_empty())
+            .unwrap_or_else(|| panic!("no C under playpen: {tree:?}")),
+    };
+    // Both sleeps (the command and the daemon) must be in the snapshot.
+    let sleeps = snap
+        .iter()
+        .filter(|(pid, _)| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|n| n.trim() == "sleep")
+        })
+        .count();
+    assert_eq!(sleeps, 2, "the run is not all there: {tree:?}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(target),
+        nix::sys::signal::SIGKILL,
+    )
+    .unwrap_or_else(|e| panic!("cannot kill {victim:?}: {e}"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    let alive = || -> Vec<i32> {
+        snap.iter()
+            .filter(|(pid, at)| started_at(*pid) == Some(*at))
+            .map(|(pid, _)| *pid)
+            .collect()
+    };
+    while !alive().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let left = alive();
+    for pid in &left {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(*pid), nix::sys::signal::SIGKILL);
+    }
+    assert!(
+        left.is_empty(),
+        "{victim:?} killed, W stopped ({w}): alive a second later: {}",
+        described(&left)
+    );
+    if victim == Victim::SetupWithWitnessUnkillable {
+        t.expect("cannot end the witness process and wait for it");
+    }
+}

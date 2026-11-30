@@ -158,6 +158,13 @@ pub struct Report {
     /// stopped for it; null when no sandbox namespace was made. Never in
     /// the shareable report.
     pub vsock: Option<&'static str>,
+    /// Under `--profile native`: what ends the run if playpen itself dies
+    /// ([`crate::hold::LauncherDeath::name`]): `"pidfd_autokill"`, the
+    /// kernel, or `"parent_death_signals"` on a kernel without it. Absent
+    /// otherwise, and when the run did not get that far. Never in the
+    /// shareable report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_death: Option<&'static str>,
     /// Host paths the command was let reach (`--expose` and `--display`),
     /// canonical once checked; as typed when refused.
     pub exposed: Vec<String>,
@@ -699,6 +706,7 @@ mod tests {
             substituted: Vec::new(),
             workspace: None,
             vsock: Some("local"),
+            launcher_death: None,
             exposed: vec![],
             display: false,
             new_session: false,
