@@ -91,7 +91,7 @@ fn err(what: &str, e: impl std::fmt::Display) -> String {
     format!("--workspace-copy: cannot {what}: {e}")
 }
 
-fn open_dir_beneath(parent: impl AsFd, name: &Path) -> nix::Result<OwnedFd> {
+pub(crate) fn open_dir_beneath(parent: impl AsFd, name: &Path) -> nix::Result<OwnedFd> {
     openat2(
         parent,
         name,
@@ -133,7 +133,7 @@ fn open_source(source: &crate::grants::Object) -> Result<OwnedFd, String> {
 }
 
 /// The names in the directory `fd`, without `.` and `..`.
-fn names(fd: &OwnedFd) -> nix::Result<Vec<OsString>> {
+pub(crate) fn names(fd: &OwnedFd) -> nix::Result<Vec<OsString>> {
     let dup = fd.try_clone().map_err(|_| Errno::EMFILE)?;
     let mut dir = nix::dir::Dir::from_fd(dup)?;
     let mut out = Vec::new();

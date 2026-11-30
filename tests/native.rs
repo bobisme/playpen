@@ -1944,3 +1944,322 @@ fn native_never_exits_0_when_the_copy_cannot_be_removed() {
     }
     let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
 }
+
+/// Starts a native `--workspace-copy` run of `sleep 30` and kills its
+/// launcher once the copy is the command's; returns the run's directory,
+/// which the killed run left.
+fn killed_run(tree: &Path, cache: &Path, other: Option<&Path>) -> std::path::PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--workspace-copy",
+        ])
+        .arg(tree)
+        .args(["--", "sleep", "30"])
+        .env("XDG_CACHE_HOME", cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let me = nix::unistd::getuid().as_raw();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let run = loop {
+        let given = runs_left(cache)
+            .into_iter()
+            .filter(|r| Some(r.as_path()) != other)
+            .find(|r| std::fs::symlink_metadata(r.join("tree")).is_ok_and(|m| m.uid() != me));
+        if let Some(r) = given {
+            break r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the copy was never given to the command"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    // The command is running in it: kill the whole run at once, as the OOM
+    // killer or a cgroup kill would. Killing only the launcher lets stage I,
+    // which outlives it briefly, sometimes remove the copy first. Stopped
+    // first, so no stage acts between two kills.
+    let pid = i32::try_from(child.id()).unwrap_or_else(|e| panic!("{e}"));
+    let mut all = vec![pid];
+    let mut i = 0;
+    while i < all.len() {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", all[i]))
+            .into_iter()
+            .flatten();
+        for t in tasks.flatten() {
+            let kids = std::fs::read_to_string(t.path().join("children")).unwrap_or_default();
+            all.extend(
+                kids.split_whitespace()
+                    .filter_map(|k| k.parse::<i32>().ok()),
+            );
+        }
+        i += 1;
+    }
+    assert!(all.len() > 2, "the run's processes were not found: {all:?}");
+    for sig in [nix::sys::signal::SIGSTOP, nix::sys::signal::SIGKILL] {
+        for p in &all {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(*p), sig);
+        }
+    }
+    let _ = child.wait();
+    // The run's other stages share the lock until they die, just after.
+    let lock = std::fs::File::open(run.join("lock")).unwrap_or_else(|e| panic!("{e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: flock on a descriptor this test owns.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the killed run's lock is still held"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    drop(lock);
+    run
+}
+
+#[test]
+fn native_cleanup_removes_what_a_killed_run_left_from_inside_its_mapping() {
+    require_native!();
+    let (tree, cache) = workspace_tree("killed");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    let run = killed_run(&tree, &cache, None);
+    // Left, and the caller cannot remove what the command's ID owns.
+    assert!(run.join("tree/secret").exists(), "{run:?}");
+    let refused = std::fs::remove_file(run.join("tree/secret"));
+    assert_eq!(
+        refused.map_err(|e| e.kind()),
+        Err(std::io::ErrorKind::PermissionDenied),
+        "the caller removed the command's file"
+    );
+    // A link planted in the dead run's directory, pointing out of it.
+    std::os::unix::fs::symlink(base.join("outside"), run.join("planted"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = Command::new(BIN)
+        .arg("cleanup")
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("removed 1 directory(ies)"), "{said}");
+    assert!(said.contains(&run.display().to_string()), "{said}");
+    assert!(!run.exists(), "{run:?} is still there");
+    assert_eq!(
+        std::fs::read_to_string(base.join("outside")).unwrap_or_default(),
+        "outside-content",
+        "the link's target was touched"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn native_run_removes_what_a_killed_run_left_and_leaves_live_runs_alone() {
+    require_native!();
+    let (tree, cache) = workspace_tree("next");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    // A live run, still sleeping while a run is killed and the next starts.
+    let live = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--workspace-copy",
+        ])
+        .arg(&tree)
+        .args(["--", "sleep", "8"])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let alive = loop {
+        if let Some(r) = runs_left(&cache)
+            .into_iter()
+            .find(|r| r.join("lock").exists())
+        {
+            break r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live run never made its directory"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let dead = killed_run(&tree, &cache, Some(&alive));
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--", "true"])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("removed 1 directory(ies)"), "{said}");
+    assert!(said.contains(&dead.display().to_string()), "{said}");
+    assert!(!said.contains(&alive.display().to_string()), "{said}");
+    assert!(!dead.exists());
+    assert!(
+        alive.join("tree").exists(),
+        "the live run's copy was touched"
+    );
+    let live = live.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(live.status.code(), Some(0), "{}", text(&live.stderr));
+    let report = json_after(&text(&live.stdout));
+    assert_eq!(report["workspace"]["removed"], true, "{report}");
+    assert_eq!(runs_left(&cache), Vec::<std::path::PathBuf>::new());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn native_launch_stops_a_stalled_removal_of_what_a_killed_run_left() {
+    use std::os::unix::fs::PermissionsExt as _;
+    require_native!();
+    let (tree, cache) = workspace_tree("stalled");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    let dead = killed_run(&tree, &cache, None);
+    // A mapping tool that never returns, recording its PID.
+    let tool = base.join("stall-newuidmap");
+    let pid_file = base.join("stall.pid");
+    std::fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let started = std::time::Instant::now();
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--identity",
+            "caller",
+            "--no-network",
+            "--",
+            "true",
+        ])
+        .env("XDG_CACHE_HOME", &cache)
+        .env("PLAYPEN_NEWUIDMAP", &tool)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let launch = started.elapsed();
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(
+        launch < std::time::Duration::from_secs(15),
+        "the launch took {launch:?}"
+    );
+    assert!(
+        said.contains("stopped removing what killed runs left"),
+        "{said}"
+    );
+    assert!(
+        dead.exists(),
+        "the dead run's directory went although its removal stalled"
+    );
+    // The stalled tool went with the sweep's process group.
+    let pid =
+        std::fs::read_to_string(&pid_file).unwrap_or_else(|e| panic!("the tool never ran: {e}"));
+    let gone = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() {
+        assert!(
+            std::time::Instant::now() < gone,
+            "the stalled tool {} still runs",
+            pid.trim()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Without the stall, cleanup finishes the job.
+    let out = Command::new(BIN)
+        .arg("cleanup")
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!dead.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cleanup_exits_1_when_it_cannot_read_the_runs_directory() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let base =
+        std::env::temp_dir().join(format!("playpen-cleanup-unreadable-{}", std::process::id()));
+    let runs = base.join("cache/playpen/runs");
+    std::fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let out = Command::new(BIN)
+        .arg("cleanup")
+        .env("XDG_CACHE_HOME", base.join("cache"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("cannot look for what killed runs left"),
+        "{said}"
+    );
+    assert!(!said.contains("nothing left"), "{said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cleanup_exits_1_at_once_when_the_runs_directory_is_a_fifo() {
+    let base = std::env::temp_dir().join(format!("playpen-cleanup-fifo-{}", std::process::id()));
+    let parent = base.join("cache/playpen");
+    std::fs::create_dir_all(&parent).unwrap_or_else(|e| panic!("{e}"));
+    nix::unistd::mkfifo(
+        &parent.join("runs"),
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let mut child = Command::new(BIN)
+        .arg("cleanup")
+        .env("XDG_CACHE_HOME", base.join("cache"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().ok().flatten().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&base);
+            panic!("cleanup waited on a FIFO for the runs directory");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("is not a directory"), "{said}");
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -35,6 +35,7 @@ pub mod pass;
 pub mod pasta;
 pub mod probe;
 pub mod qualification;
+pub mod reap;
 pub mod report;
 pub mod report_file;
 pub mod resolver;

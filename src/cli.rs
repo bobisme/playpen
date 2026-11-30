@@ -135,6 +135,15 @@ enum Cmd {
     /// Print the installed Playpen version.
     #[command(display_order = 11, after_help = discovery::VERSION)]
     Version,
+    /// Not released yet: remove what killed --workspace-copy runs left
+    /// under the cache, from inside their ID mapping. Runs still alive are
+    /// not touched.
+    #[command(hide = true)]
+    Cleanup {
+        /// Say nothing when nothing was left (as each native run starts).
+        #[arg(long)]
+        quiet: bool,
+    },
     /// Checks run inside the sandbox by doctor and the tests.
     #[command(hide = true)]
     Probe {
@@ -460,6 +469,7 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
             format,
         ),
         Cmd::Doctor { mode } => crate::doctor::run_formatted(mode, format),
+        Cmd::Cleanup { quiet } => cleanup(quiet),
         Cmd::Qualify { list: true, .. } => crate::qualification::list(format),
         Cmd::Qualify {
             source, required, ..
@@ -1114,6 +1124,90 @@ fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, Stri
         substitutes,
         workspace,
     })
+}
+
+/// How long a native run spends removing what killed runs left before it
+/// starts; the rest waits for the next run or `playpen cleanup`.
+const REAP_AT_LAUNCH: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Runs `playpen cleanup --quiet` in a process group of its own, which says
+/// what it removed on the shared stderr, and kills the group once
+/// [`REAP_AT_LAUNCH`] has passed (review cr-29q25e): a large copy or a
+/// stalled mapping tool cannot hold the launch. What it had not finished
+/// stays dead for the next run.
+fn reap_at_launch() {
+    use std::os::unix::process::CommandExt as _;
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => {
+            sayln!("playpen: cannot look for what killed runs left: {e}");
+            return;
+        }
+    };
+    let child = std::process::Command::new(exe)
+        .args(["cleanup", "--quiet"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            sayln!("playpen: cannot look for what killed runs left: {e}");
+            return;
+        }
+    };
+    let deadline = std::time::Instant::now() + REAP_AT_LAUNCH;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    if let Ok(pid) = i32::try_from(child.id()) {
+        let _ =
+            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGKILL);
+    }
+    let _ = child.wait();
+    sayln!(
+        "playpen: stopped removing what killed runs left after {} s; the rest waits for the next run or `playpen cleanup`",
+        REAP_AT_LAUNCH.as_secs()
+    );
+}
+
+/// `playpen cleanup`: 0 when nothing dead is left, 1 otherwise.
+fn cleanup(quiet: bool) -> i32 {
+    let runs = match crate::workspace::runs_dir() {
+        Ok(r) => r,
+        Err(e) => {
+            sayln!("playpen: {e}");
+            return EXIT_ERROR;
+        }
+    };
+    let reaped = crate::reap::reap(&runs);
+    let lines = reaped.lines();
+    if lines.is_empty() && !quiet {
+        sayln!(
+            "playpen: nothing left by killed runs in {}{}",
+            runs.display(),
+            if reaped.live > 0 {
+                format!("; {} run(s) still alive, left alone", reaped.live)
+            } else {
+                String::new()
+            }
+        );
+    }
+    for line in &lines {
+        sayln!("{line}");
+    }
+    if reaped.left_something() {
+        EXIT_ERROR
+    } else {
+        0
+    }
 }
 
 /// The `--workspace-copy` host path, which the plan has only with one.
@@ -2584,6 +2678,10 @@ fn run(args: &RunArgs, format: Format) -> i32 {
                 b.state().canonical().to_path_buf(),
             ));
         }
+    }
+    // What killed runs left, before this run adds its own.
+    if checked.native {
+        reap_at_launch();
     }
     // The copy last, just before the run: nothing refused it before.
     let mut workspace = match checked.workspace.as_ref().map(copy_workspace).transpose() {
