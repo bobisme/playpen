@@ -20,8 +20,9 @@
 //! sentence (bn-2dz). `--identity caller` runs the command as the caller
 //! instead, with the rest of the profile, and says so.
 //!
-//! Until each run gets an ID of its own, every native run uses the top ID of
-//! the caller's range.
+//! Each run takes IDs of its own from the top of the ranges
+//! ([`crate::slots`]); [`resolve`] checks the top ones, and the slot taken
+//! is checked again with [`usable`].
 
 use std::path::PathBuf;
 
@@ -32,10 +33,15 @@ pub const INNER: u32 = 1000;
 /// and `PLAYPEN_NEWGIDMAP` override where the tools are).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workload {
-    /// The command's user ID on the host.
+    /// The command's user ID on the host: the top of the range until a
+    /// slot is taken ([`crate::slots::take`]).
     pub uid: u32,
-    /// The command's group ID on the host.
+    /// The command's group ID on the host, likewise.
     pub gid: u32,
+    /// The caller's subordinate user ID range (first ID, count).
+    pub uids: (u32, u32),
+    /// The caller's subordinate group ID range.
+    pub gids: (u32, u32),
     /// `newuidmap`.
     pub newuidmap: PathBuf,
     /// `newgidmap`.
@@ -187,6 +193,14 @@ fn namespace(uid: u32, gid: u32) -> Result<String, String> {
 /// A subordinate range: the first ID and the count.
 type Range = (u32, u32);
 
+/// The caller's subordinate ranges: user IDs, then group IDs.
+///
+/// # Errors
+/// When the caller has none, or the files cannot be read.
+pub fn caller_ranges() -> Result<(Range, Range), String> {
+    ranges()
+}
+
 /// The caller's ranges: user IDs, then group IDs.
 fn ranges() -> Result<(Range, Range), String> {
     let uid = nix::unistd::getuid();
@@ -236,6 +250,16 @@ fn no_collision(picked: (u32, u32)) -> Result<String, String> {
     )
 }
 
+/// Whether a slot's IDs can be the command's here: mapped in this user
+/// namespace, and neither the caller's user ID nor one of its groups.
+///
+/// # Errors
+/// The condition that does not hold.
+pub fn usable(uid: u32, gid: u32) -> Result<(), String> {
+    namespace(uid, gid)?;
+    no_collision((uid, gid)).map(drop)
+}
+
 /// Checks every condition of the separate ID before anything runs, in the
 /// order a run checks them, and finds the command's IDs and the tools.
 ///
@@ -254,6 +278,8 @@ pub fn resolve() -> Result<Workload, String> {
     Ok(Workload {
         uid: picked.0,
         gid: picked.1,
+        uids,
+        gids,
         newuidmap: user_tool,
         newgidmap: group_tool,
     })

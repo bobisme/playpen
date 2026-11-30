@@ -711,6 +711,31 @@ is on now), the profile is refused; each ceiling is read back before the command
 and the report say so. The scope ends with playpen, and the user manager
 removes it.
 
+**IDs under `--profile native`.** Each run gets a user ID and a group ID of
+its own from the top 64 of your subordinate ranges (fewer when the ranges
+are smaller), so two runs at once cannot signal each other or read each
+other's private files. playpen holds the ID with a lock in
+`/run/user/UID/playpen/slots` (named by your user ID, not by
+`XDG_RUNTIME_DIR`, so every run of yours locks in one place; playpen
+checks that it sees the same mount there as your systemd user manager, and
+refuses the profile from another mount namespace, as inside another
+sandbox, where its lock would not be the one runs outside take) from before
+it is used until the run's
+processes are gone and its workspace copy is removed; then the ID is free
+again. An ID whose run was killed stays out of use until nothing of it is
+left, which `playpen cleanup` (for the runs of its own `XDG_CACHE_HOME`) and each native run, as it starts, check.
+An ID that some other process already runs as, or holds as a
+supplementary group, such as one of a rootless container, is not given. With every ID taken the run is refused and says
+how many are held, kept out of use, or in use elsewhere. Without a
+`/run/user/UID` that is yours alone (mode `0700`), with `/proc` mounted
+`hidepid` (which hides the processes playpen must see to know an ID is
+free), or when a process's IDs in `/proc` cannot be read, the profile is
+refused;
+`--identity caller` runs as you instead. The report's `workload_ids` gives
+the IDs, and how many processes run as other IDs of your ranges, as a
+rootless container engine's do: a range reserved for playpen keeps them
+apart.
+
 **System calls under `--profile native`.** The command and everything it
 starts run under a seccomp filter, installed on every thread just before
 the command starts. It refuses, with `EPERM`: mounting and the new mount
@@ -1874,6 +1899,7 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `launcher_death` | `"pidfd_autokill"`, `"parent_death_signals"`, or absent | under `--profile native`, what ends the run if playpen itself dies: `"pidfd_autokill"`, the kernel (Linux 7.1 and later), because playpen holds the pidfd of the sandbox's first process, created with `CLONE_PIDFD_AUTOKILL` as PID 1 of its own PID namespace; `"parent_death_signals"` on an older kernel, where a chain of parent-death signals and the first process watching playpen's pipe do it. Absent without `--profile native`, and when the run stopped before its command was released. Not in the shareable report |
 | `resources` | object or absent | under `--profile native` with ceilings: `memory_max` and `tasks_max` as set, `controllers` (those the user manager delegated), `memory_peak` (bytes) and `tasks_peak`, `oom_kills` (processes the kernel killed for memory, at the ceiling or in a host-wide shortage), `ceiling_ooms` (times the run reached its own memory ceiling; a kill with none of these was for a shortage outside the run, and playpen says so) and `tasks_refused` (task creations refused at the task ceiling), each `null` when it could not be read; `cleanup` when the run's group could not be removed. Absent without the profile, with `--without-limits`, and when the run did not start |
 | `without_limits` | `true` or absent | `--without-limits`: a native run with no memory or task ceilings |
+| `workload_ids` | object or absent | under `--profile native` with a subordinate ID: `uid` and `gid`, the run's host IDs; `busy` (IDs other runs held), `quarantined` (IDs killed runs left in use), `in_use_elsewhere` (IDs a process not of playpen ran as), `others_in_range` (processes running as other IDs of your ranges), and `release_error` when the ID could not be freed after the run |
 | `exposed` | array of strings | every exposed path (`--expose` and `--display`), canonical once checked; the `--expose` values as typed when refused |
 | `private_tty` | bool | whether the command had a private controlling terminal: requested with `--private-tty`, or the native profile's default at a prompt |
 | `live_drops` | bool | `--live-drops` was given: new dropped destinations were printed on stderr while the command ran. `dropped` is read at teardown either way |

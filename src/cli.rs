@@ -1271,10 +1271,46 @@ fn cleanup(quiet: bool) -> i32 {
     for line in &lines {
         sayln!("{line}");
     }
-    if reaped.left_something() {
+    let slots_kept = sweep_slots(&runs);
+    if reaped.left_something() || slots_kept {
         EXIT_ERROR
     } else {
         0
+    }
+}
+
+/// Frees the IDs of killed runs once nothing of theirs is left (bn-3g9);
+/// true when one stays out of use or the slots could not be read. A caller
+/// with no subordinate range or no runtime directory has no slots.
+fn sweep_slots(runs: &Path) -> bool {
+    let Ok((uids, gids)) = crate::identity::caller_ranges() else {
+        return false;
+    };
+    let Ok(slots) = crate::slots::dir() else {
+        return false;
+    };
+    match crate::slots::sweep(uids, gids, runs, &slots) {
+        Ok(s) => {
+            if !s.freed.is_empty() {
+                sayln!(
+                    "playpen: freed {} ID(s) that killed runs held: {}",
+                    s.freed.len(),
+                    s.freed
+                        .iter()
+                        .map(u32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            for (uid, why) in &s.kept {
+                sayln!("playpen: user ID {uid}, which a killed run held, stays out of use: {why}");
+            }
+            !s.kept.is_empty()
+        }
+        Err(e) => {
+            sayln!("playpen: cannot look for the IDs killed runs held: {e}");
+            true
+        }
     }
 }
 
@@ -2396,6 +2432,7 @@ fn base_report(args: &RunArgs) -> Report {
         launcher_death: None,
         resources: None,
         without_limits: false,
+        workload_ids: None,
         exposed: args
             .expose
             .iter()
@@ -2594,7 +2631,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         },
         None => None,
     };
-    let checked = match check(args).and_then(|c| {
+    let mut checked = match check(args).and_then(|c| {
         preview::match_pin(args, &c)?;
         Ok(c)
     }) {
@@ -2795,6 +2832,42 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     if checked.native {
         reap_at_launch();
     }
+    // This run's own IDs (bn-3g9), before its copy, which they will own.
+    let mut slot = None;
+    if let Some(w) = checked.workload.as_mut() {
+        let taken = crate::workspace::runs_dir().and_then(|runs| {
+            crate::slots::take(
+                w.uids,
+                w.gids,
+                &runs,
+                &crate::slots::dir()?,
+                &crate::identity::usable,
+            )
+        });
+        match taken {
+            Ok((s, seen)) => {
+                w.uid = s.uid;
+                w.gid = s.gid;
+                if seen.others_in_range > 0 {
+                    sayln!(
+                        "playpen: {} process(es) run as IDs of your subordinate range outside playpen's, as a rootless container engine's do; the command's IDs are not among them, and a range reserved for playpen keeps it so",
+                        seen.others_in_range
+                    );
+                }
+                report.workload_ids = Some(seen);
+                slot = Some(s);
+            }
+            Err(e) => {
+                discard();
+                return fail(
+                    &mut report,
+                    report_file.as_mut(),
+                    Outcome::NotStarted,
+                    format!("{e}; nothing was run"),
+                );
+            }
+        }
+    }
     // The copy last, just before the run: nothing refused it before.
     let mut workspace = match checked.workspace.as_ref().map(copy_workspace).transpose() {
         Ok(w) => w,
@@ -2860,6 +2933,16 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             report.message.get_or_insert(e);
         }
         report.workspace = Some(seen);
+    }
+    // Free for another run only once nothing of its IDs is left.
+    if let Some(s) = slot.take() {
+        let released = crate::workspace::runs_dir().and_then(|runs| s.release(&runs));
+        if let Err(e) = released {
+            sayln!("playpen: {e}");
+            if let Some(t) = report.workload_ids.as_mut() {
+                t.release_error = Some(e);
+            }
+        }
     }
     report.started_at = events.started_at.map(crate::report::stamp);
     report.ended_at = events.ended_at.map(crate::report::stamp);

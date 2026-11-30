@@ -1,0 +1,780 @@
+//! An ID of its own for each native run (bn-3g9; docs/sandbox-plan.md,
+//! section 7.2).
+//!
+//! Two runs at one host ID could signal each other and read each other's
+//! private files, so each native run takes a *slot*: one user ID and one
+//! group ID from the top [`SLOTS`] of the caller's subordinate ranges, slot
+//! `k` being the top IDs less `k`. Rootless container engines hand IDs out
+//! from the start of the same ranges, so the top is the least likely to
+//! meet one, which does not exclude it: an ID that any process on the host
+//! runs as is never taken.
+//!
+//! A slot is a file in [`dir`] (`/run/user/UID/playpen/slots`, the same
+//! for every run of the caller whatever its environment), named by its
+//! user ID, that the run holds
+//! locked with `flock` from before its IDs are used until after its
+//! processes are gone and its workspace copy is removed. The file says
+//! `busy` and the runs directory the run's copy goes in while a run has
+//! the slot, and `free` once a run released it as verified. A slot whose
+//! lock is free and whose file still says `busy` was held by a launcher
+//! that died: it stays out of use (quarantined) until nothing of its IDs
+//! is left, no process and no copy in the runs directory it names, which
+//! [`take`] and [`sweep`] (`playpen cleanup`, for its own runs directory)
+//! check.
+//!
+//! Processes are read from `/proc`: with `hidepid` there the processes of
+//! other IDs are hidden, so no slot could be verified free, and the profile
+//! is refused.
+
+use std::fs::File;
+use std::io::{Read as _, Seek as _, Write as _};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::{Mode, SFlag, fstat};
+
+/// How many slots: as many native runs at once.
+pub const SLOTS: u32 = 64;
+
+/// How long a release waits for the run's processes to be gone.
+const GONE_WITHIN: Duration = Duration::from_secs(5);
+
+/// A subordinate range: the first ID and the count.
+pub type Range = (u32, u32);
+
+/// A slot held by this run.
+#[derive(Debug)]
+pub struct Slot {
+    /// The command's host user ID.
+    pub uid: u32,
+    /// The command's host group ID.
+    pub gid: u32,
+    file: File,
+}
+
+/// What [`take`] found besides the slot.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Taken {
+    /// The command's host user ID.
+    pub uid: u32,
+    /// The command's host group ID.
+    pub gid: u32,
+    /// Slots held by other runs alive now.
+    pub busy: u32,
+    /// Slots left out of use: a killed run's IDs still own something.
+    pub quarantined: Vec<u32>,
+    /// Slots skipped because a process not of playpen runs as their IDs.
+    pub in_use_elsewhere: Vec<u32>,
+    /// Processes on the host running as IDs of the caller's ranges outside
+    /// the slots, as a rootless container engine started from the same
+    /// ranges does: the plan asks for a range reserved for playpen then.
+    pub others_in_range: usize,
+    /// Why this run's slot could not be released; set after the run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_error: Option<String>,
+}
+
+/// The slots' directory: `/run/user/UID/playpen/slots`.
+///
+/// It is named by the caller's user ID and never by the environment, so
+/// every run of the caller locks in one place (review cr-8nrpc0: two runs with different
+/// `XDG_RUNTIME_DIR`s could otherwise take the same IDs). The runtime
+/// directory must be the caller's alone, as the login manager makes it.
+///
+/// # Errors
+/// When `/run/user/UID` is absent, not a directory, or not the caller's
+/// alone.
+pub fn dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let uid = nix::unistd::getuid().as_raw();
+    let base = PathBuf::from(format!("/run/user/{uid}"));
+    let ok = std::fs::symlink_metadata(&base)
+        .is_ok_and(|m| m.is_dir() && m.uid() == uid && (m.mode() & 0o777) == 0o700);
+    if !ok {
+        return Err(format!(
+            "--profile native keeps the lock of each run's ID in {}, which is not a directory that is yours alone, as a login session makes it; pass --identity caller to run the command as you, with everything else of the profile",
+            base.display()
+        ));
+    }
+    with_your_manager(uid)?;
+    Ok(base.join("playpen/slots"))
+}
+
+/// Refuses unless this process reaches the same `/run/user/UID` mount as
+/// the caller's systemd user manager, and both are in the PID namespace of
+/// this `/proc` (review cr-8nrpc0). A path names one lock only within one
+/// mount namespace: a launcher in another, as inside another sandbox with
+/// its own `/run/user`, would lock another file and could take IDs a run
+/// outside holds. Mount IDs are unique on the host, so one mount ID in
+/// both views is one mount, and one set of lock files. The manager is the
+/// process of the caller's ID in `user@UID.service/init.scope`; its
+/// `mountinfo` and `status` can be read where its namespace links cannot.
+fn with_your_manager(uid: u32) -> Result<(), String> {
+    let procs = format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/init.scope/cgroup.procs"
+    );
+    let base = format!("/run/user/{uid}");
+    let refuse = |why: String| {
+        format!(
+            "--profile native locks each run's ID under {base}, which is one lock only where your user manager sees the same mount there, and {why}: a run started here could take an ID a run outside holds; run playpen outside, or pass --identity caller to run the command as you, with everything else of the profile"
+        )
+    };
+    let text = std::fs::read_to_string(&procs)
+        .map_err(|e| refuse(format!("your user manager is not found ({procs}: {e})")))?;
+    let mut manager = None;
+    for pid in text.split_whitespace() {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        if status_ids(&status).is_some_and(|(u, _)| u.first() == Some(&uid)) {
+            manager = Some((pid.to_owned(), status));
+            break;
+        }
+    }
+    let (pid, status) =
+        manager.ok_or_else(|| refuse(format!("no process of yours is in {procs}")))?;
+    let own = std::fs::read_to_string("/proc/self/status")
+        .map_err(|e| refuse(format!("/proc/self/status cannot be read: {e}")))?;
+    if !one_pid_namespace(&status) || !one_pid_namespace(&own) {
+        return Err(refuse(
+            "this playpen or your user manager is in a PID namespace below this /proc's".into(),
+        ));
+    }
+    let mount_of = |info: &str| mount_id(info, Path::new(&base));
+    let theirs = std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))
+        .map_err(|e| refuse(format!("your user manager's mounts cannot be read: {e}")))?;
+    let ours = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| refuse(format!("this process's mounts cannot be read: {e}")))?;
+    match (mount_of(&ours), mount_of(&theirs)) {
+        (Some(a), Some(b)) if a == b => Ok(()),
+        (a, b) => Err(refuse(format!(
+            "this playpen sees another mount there (mount {} here, {} for your user manager), as in another mount namespace",
+            a.map_or_else(|| "none".into(), |m| m.to_string()),
+            b.map_or_else(|| "none".into(), |m| m.to_string())
+        ))),
+    }
+}
+
+/// Whether a `/proc/PID/status` gives one PID only: the process is in the
+/// PID namespace of the `/proc` it was read from, not below it.
+fn one_pid_namespace(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .is_some_and(|v| v.split_whitespace().count() == 1)
+}
+
+/// The ID of the mount that holds `path` in a `mountinfo`: the topmost of
+/// those whose mount point is the longest prefix of it.
+fn mount_id(mountinfo: &str, path: &Path) -> Option<u64> {
+    let mut best: Option<(usize, u64)> = None;
+    for line in mountinfo.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(id), Some(point)) = (f.next(), f.nth(3)) else {
+            continue;
+        };
+        let point = Path::new(point);
+        if !path.starts_with(point) {
+            continue;
+        }
+        let depth = point.components().count();
+        let Ok(id) = id.parse() else {
+            continue;
+        };
+        // Later lines are mounted over earlier ones at the same point.
+        if best.is_none_or(|(d, _)| depth >= d) {
+            best = Some((depth, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// The slot `k` of the ranges: the top IDs less `k`.
+#[must_use]
+pub const fn ids((us, uc): Range, (gs, gc): Range, k: u32) -> (u32, u32) {
+    (us + (uc - 1) - k, gs + (gc - 1) - k)
+}
+
+/// How many slots the ranges hold.
+#[must_use]
+pub fn count((_, uc): Range, (_, gc): Range) -> u32 {
+    SLOTS.min(uc).min(gc)
+}
+
+/// The IDs each thread on the host runs as: real, effective, saved and
+/// filesystem user IDs; and real, effective, saved, filesystem and
+/// supplementary group IDs.
+#[derive(Debug, Default)]
+pub struct Processes {
+    ids: Vec<(Vec<u32>, Vec<u32>)>,
+}
+
+impl Processes {
+    /// Reads `/proc`.
+    ///
+    /// # Errors
+    /// When `/proc` cannot be listed or hides other IDs' processes, or a
+    /// process's IDs cannot be read: a scan that missed one could give its
+    /// IDs, so it fails closed (review cr-8nrpc0). Only a process that
+    /// ended meanwhile is skipped.
+    pub fn read() -> Result<Self, String> {
+        hidepid()?;
+        let mut ids = Vec::new();
+        for pid in numbered(Path::new("/proc"))?.unwrap_or_default() {
+            // Credentials are per thread (review cr-8nrpc0): every thread's
+            // are read, not the leader's only.
+            let tasks = Path::new("/proc").join(&pid).join("task");
+            for tid in threads(Path::new("/proc"), &pid)? {
+                let path = tasks.join(tid).join("status");
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(t) => t,
+                    // Ended meanwhile: gone, which is what is asked.
+                    Err(e) if gone(&e) => continue,
+                    Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+                };
+                ids.push(status_ids(&text).ok_or_else(|| {
+                    format!("{} gives no complete user and group IDs", path.display())
+                })?);
+            }
+        }
+        Ok(Self { ids })
+    }
+
+    /// Whether a process runs as user ID `uid` or group ID `gid`.
+    #[must_use]
+    pub fn runs_as(&self, uid: u32, gid: u32) -> bool {
+        self.ids
+            .iter()
+            .any(|(u, g)| u.contains(&uid) || g.contains(&gid))
+    }
+
+    /// Processes running as an ID of the ranges outside `skip` (the slots).
+    #[must_use]
+    pub fn in_ranges(&self, (us, uc): Range, (gs, gc): Range, skip: u32) -> usize {
+        let within = |id: u32, start: u32, count: u32, top_skip: u32| {
+            id >= start && id - start < count && id - start < count - top_skip
+        };
+        self.ids
+            .iter()
+            .filter(|(u, g)| {
+                u.iter().any(|&id| within(id, us, uc, skip.min(uc)))
+                    || g.iter().any(|&id| within(id, gs, gc, skip.min(gc)))
+            })
+            .count()
+    }
+}
+
+/// The thread IDs of process `pid` under `proc`. An empty list only when
+/// the process is gone: a task list that cannot be read while the process
+/// is still there, as some kernels do once its main thread has ended, is an
+/// error, since its other threads could hold an ID (review cr-8nrpc0).
+fn threads(proc: &Path, pid: &std::ffi::OsStr) -> Result<Vec<std::ffi::OsString>, String> {
+    let dir = proc.join(pid);
+    if let Some(tids) = numbered(&dir.join("task"))? {
+        return Ok(tids);
+    }
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if gone(&e) => Ok(Vec::new()),
+        _ => Err(format!(
+            "cannot list the threads of process {}: {} is there but its task list is not",
+            pid.to_string_lossy(),
+            dir.display()
+        )),
+    }
+}
+
+/// Whether a `/proc` read failed because the process or thread ended.
+fn gone(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
+}
+
+/// The numbered entries of a `/proc` directory (processes or threads);
+/// `None` when it went away, as a process that ended does. Any other
+/// failure is an error: a missed entry could hold an ID.
+fn numbered(dir: &Path) -> Result<Option<Vec<std::ffi::OsString>>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if gone(&e) => return Ok(None),
+        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
+        let name = e.file_name();
+        if !name.is_empty() && name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            out.push(name);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The user IDs and the group IDs, supplementary ones included, of a
+/// `/proc/PID/status`; `None` unless `Uid:` and `Gid:` hold four numbers
+/// each and `Groups:` is present with numbers only.
+fn status_ids(text: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+    let field = |key: &str| -> Option<Vec<u32>> {
+        let v = text.lines().find_map(|l| l.strip_prefix(key))?;
+        v.split_whitespace().map(|n| n.parse().ok()).collect()
+    };
+    let uids = field("Uid:").filter(|u| u.len() == 4)?;
+    let mut gids = field("Gid:").filter(|g| g.len() == 4)?;
+    gids.extend(field("Groups:")?);
+    Some((uids, gids))
+}
+
+/// Refuses when `/proc` hides the processes of other IDs.
+fn hidepid() -> Result<(), String> {
+    let info = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("cannot read /proc/self/mountinfo: {e}"))?;
+    if proc_hides(&info) {
+        return Err("--profile native cannot tell when a run's ID is free: /proc is mounted with hidepid, which hides the processes of other IDs; pass --identity caller to run the command as you, with everything else of the profile".into());
+    }
+    Ok(())
+}
+
+/// Whether the `/proc` of a `mountinfo` hides other IDs' processes.
+fn proc_hides(mountinfo: &str) -> bool {
+    mountinfo.lines().any(|l| {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        let Some(sep) = f.iter().position(|x| *x == "-") else {
+            return false;
+        };
+        f.get(4) == Some(&"/proc")
+            && f.get(sep + 1) == Some(&"proc")
+            && f.get(sep + 3).is_some_and(|opts| {
+                opts.split(',').any(|o| {
+                    o.strip_prefix("hidepid=")
+                        .is_some_and(|v| !matches!(v, "0" | "off"))
+                })
+            })
+    })
+}
+
+/// Whether anything in the runs directory belongs to user ID `uid`: a
+/// killed run's copy (its `tree`) not yet removed.
+fn owns_a_copy(runs: &Path, uid: u32) -> Result<bool, String> {
+    let entries = match std::fs::read_dir(runs) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("cannot list {}: {e}", runs.display())),
+    };
+    any_owned(entries.map(|e| e.map(|e| e.path())), runs, uid)
+}
+
+/// Whether a run directory among `entries` holds a copy owned by `uid`. An
+/// entry that cannot be read fails it: a copy might be behind it (review
+/// cr-8nrpc0).
+fn any_owned(
+    entries: impl Iterator<Item = std::io::Result<PathBuf>>,
+    runs: &Path,
+    uid: u32,
+) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    for e in entries {
+        let e = e.map_err(|e| format!("cannot list {}: {e}", runs.display()))?;
+        let tree = e.join(crate::workspace::TREE);
+        match std::fs::symlink_metadata(&tree) {
+            Ok(m) if m.uid() == uid => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("cannot inspect {}: {e}", tree.display())),
+        }
+    }
+    Ok(false)
+}
+
+/// Why a slot's IDs are not free yet, if they are not.
+fn left(procs: &Processes, runs: &Path, uid: u32, gid: u32) -> Result<Option<String>, String> {
+    if procs.runs_as(uid, gid) {
+        return Ok(Some(format!(
+            "a process still runs as user ID {uid} or group ID {gid}"
+        )));
+    }
+    Ok(owns_a_copy(runs, uid)?.then(|| {
+        format!(
+            "a workspace copy owned by user ID {uid} is still in {}",
+            runs.display()
+        )
+    }))
+}
+
+/// The slots directory, made if absent, opened without following a link.
+fn open_dir(path: &Path) -> Result<OwnedFd, String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("cannot make {}: {e}", path.display()))?;
+    let fd = open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let st = fstat(&fd).map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    if st.st_uid != nix::unistd::getuid().as_raw() || st.st_mode & 0o022 != 0 {
+        return Err(format!(
+            "{} is not yours alone, so playpen does not keep its locks there",
+            path.display()
+        ));
+    }
+    Ok(fd)
+}
+
+/// Opens a slot's file beneath `dir` and takes its lock without waiting:
+/// `None` when another run holds it.
+fn lock(dir: &OwnedFd, uid: u32) -> Result<Option<File>, String> {
+    let fd = openat(
+        dir,
+        uid.to_string().as_str(),
+        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|e| format!("cannot open the lock of user ID {uid}: {e}"))?;
+    let st = fstat(&fd).map_err(|e| format!("cannot inspect the lock of user ID {uid}: {e}"))?;
+    if SFlag::from_bits_truncate(st.st_mode & SFlag::S_IFMT.bits()) != SFlag::S_IFREG {
+        return Err(format!(
+            "the lock of user ID {uid} is not a regular file, so not one playpen made"
+        ));
+    }
+    // SAFETY: flock on a descriptor this function owns.
+    let r = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    match if r == 0 { Ok(()) } else { Err(Errno::last()) } {
+        Ok(()) => Ok(Some(File::from(fd))),
+        Err(Errno::EWOULDBLOCK) => Ok(None),
+        Err(e) => Err(format!("cannot lock the lock of user ID {uid}: {e}")),
+    }
+}
+
+/// What a slot's file says.
+#[derive(Debug, PartialEq, Eq)]
+enum State {
+    /// Free, or never used.
+    Free,
+    /// A run has it, or had it and died; with the runs directory its copy
+    /// would be in.
+    Busy(PathBuf),
+}
+
+/// What a locked slot's file says: `busy`, a newline and the runs
+/// directory, or anything else for free.
+fn state(file: &mut File) -> Result<State, String> {
+    let mut bytes = Vec::new();
+    file.rewind()
+        .and_then(|()| file.read_to_end(&mut bytes))
+        .map_err(|e| format!("cannot read a slot's lock: {e}"))?;
+    Ok(parse_state(&bytes))
+}
+
+fn parse_state(bytes: &[u8]) -> State {
+    use std::os::unix::ffi::OsStrExt as _;
+    bytes.strip_prefix(b"busy\n").map_or(State::Free, |rest| {
+        let path = rest.strip_suffix(b"\n").unwrap_or(rest);
+        State::Busy(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
+    })
+}
+
+/// Writes a locked slot's state: `busy` with the runs directory the run's
+/// copy goes in, or `free`.
+fn set(file: &mut File, to: &State) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = match to {
+        State::Free => b"free\n".to_vec(),
+        State::Busy(runs) => [b"busy\n", runs.as_os_str().as_bytes(), b"\n"].concat(),
+    };
+    file.set_len(0)
+        .and_then(|()| file.rewind())
+        .and_then(|()| file.write_all(&bytes))
+        .map_err(|e| format!("cannot write a slot's lock: {e}"))
+}
+
+/// Takes a free slot of the ranges for this run.
+///
+/// `usable` checks a slot's IDs on this host (mapped in this namespace,
+/// not the caller's); `runs` is the runs directory and `slots` the slots'
+/// ([`dir`]).
+///
+/// # Errors
+/// When no slot is free, saying how many are busy, quarantined or in use
+/// elsewhere; or when the slots cannot be read.
+pub fn take(
+    uids: Range,
+    gids: Range,
+    runs: &Path,
+    slots: &Path,
+    usable: &dyn Fn(u32, u32) -> Result<(), String>,
+) -> Result<(Slot, Taken), String> {
+    let n = count(uids, gids);
+    let procs = Processes::read()?;
+    let dir = open_dir(slots)?;
+    let mut seen = Taken {
+        others_in_range: procs.in_ranges(uids, gids, n),
+        ..Taken::default()
+    };
+    let mut unusable = None;
+    for k in 0..n {
+        let (uid, gid) = ids(uids, gids, k);
+        if let Err(e) = usable(uid, gid) {
+            unusable.get_or_insert(e);
+            continue;
+        }
+        let Some(mut file) = lock(&dir, uid)? else {
+            seen.busy += 1;
+            continue;
+        };
+        match state(&mut file)? {
+            // Its launcher died holding it; its copy, if any, is in the runs
+            // directory it named.
+            // A slot that cannot be judged (its runs directory unreadable)
+            // stays out of use too, and the next is tried.
+            State::Busy(theirs) => {
+                if !matches!(left(&procs, &theirs, uid, gid), Ok(None)) {
+                    seen.quarantined.push(uid);
+                    continue;
+                }
+            }
+            State::Free => {
+                if procs.runs_as(uid, gid) {
+                    seen.in_use_elsewhere.push(uid);
+                    continue;
+                }
+            }
+        }
+        set(&mut file, &State::Busy(runs.to_path_buf()))?;
+        seen.uid = uid;
+        seen.gid = gid;
+        return Ok((Slot { uid, gid, file }, seen));
+    }
+    if let Some(e) = unusable.filter(|_| seen.busy == 0 && seen.quarantined.is_empty()) {
+        return Err(e);
+    }
+    Err(format!(
+        "--profile native has no free ID for this run: of its {n} slot(s) in {}, {} are held by runs alive now, {} are kept out of use until playpen cleanup removes what killed runs left, and {} have a process not of playpen running as their IDs",
+        slots.display(),
+        seen.busy,
+        seen.quarantined.len(),
+        seen.in_use_elsewhere.len()
+    ))
+}
+
+impl Slot {
+    /// Releases the slot once its IDs own nothing: no process runs as them
+    /// (waiting up to [`GONE_WITHIN`]) and no copy of theirs is in `runs`.
+    ///
+    /// # Errors
+    /// Why it could not be verified; the slot then stays out of use until
+    /// that is done (see [`sweep`]).
+    pub fn release(mut self, runs: &Path) -> Result<(), String> {
+        let deadline = Instant::now() + GONE_WITHIN;
+        loop {
+            let procs = Processes::read()?;
+            match left(&procs, runs, self.uid, self.gid)? {
+                None => return set(&mut self.file, &State::Free),
+                Some(why) if Instant::now() >= deadline => {
+                    return Err(format!(
+                        "user ID {} stays out of use until playpen cleanup finds it free: {why}",
+                        self.uid
+                    ));
+                }
+                Some(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+}
+
+/// What [`sweep`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    /// Quarantined slots found free and released.
+    pub freed: Vec<u32>,
+    /// Quarantined slots still not free, with why.
+    pub kept: Vec<(u32, String)>,
+}
+
+/// Releases the quarantined slots whose IDs own nothing any more
+/// (`playpen cleanup`, after it removed what killed runs left).
+///
+/// # Errors
+/// When the slots or `/proc` cannot be read.
+pub fn sweep(uids: Range, gids: Range, runs: &Path, slots: &Path) -> Result<Swept, String> {
+    let mut out = Swept::default();
+    if !slots.exists() {
+        return Ok(out);
+    }
+    let procs = Processes::read()?;
+    let dir = open_dir(slots)?;
+    for k in 0..count(uids, gids) {
+        let (uid, gid) = ids(uids, gids, k);
+        if nix::sys::stat::fstatat(
+            &dir,
+            uid.to_string().as_str(),
+            nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .is_err()
+        {
+            continue;
+        }
+        let Some(mut file) = lock(&dir, uid)? else {
+            continue;
+        };
+        // Only the slots of runs whose copies go in `runs`: another runs
+        // directory's are its own cleanup's, and every take respects them.
+        if state(&mut file)? != State::Busy(runs.to_path_buf()) {
+            continue;
+        }
+        match left(&procs, runs, uid, gid) {
+            Ok(None) => {
+                set(&mut file, &State::Free)?;
+                out.freed.push(uid);
+            }
+            Ok(Some(why)) | Err(why) => out.kept.push((uid, why)),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mount_holding_a_path_is_the_topmost_longest_prefix() {
+        let info = "\
+1 0 259:4 / / rw shared:1 - ext4 /dev/x rw
+2 1 0:26 / /run rw shared:5 - tmpfs tmpfs rw
+3 2 0:50 / /run/user/1000 rw shared:9 - tmpfs tmpfs rw
+4 2 0:51 / /run/user/10000 rw shared:10 - tmpfs tmpfs rw
+5 3 0:52 / /run/user/1000 rw - tmpfs tmpfs rw
+";
+        let p = Path::new("/run/user/1000");
+        assert_eq!(mount_id(info, p), Some(5));
+        assert_eq!(
+            mount_id(
+                &info.replace("5 3 0:52 / /run/user/1000 rw - tmpfs tmpfs rw\n", ""),
+                p
+            ),
+            Some(3)
+        );
+        assert_eq!(mount_id(info, Path::new("/run/user/100")), Some(2));
+        assert_eq!(mount_id(info, Path::new("/etc")), Some(1));
+        assert!(one_pid_namespace("Name:\tx\nNSpid:\t1414\n"));
+        assert!(!one_pid_namespace("NSpid:\t5000\t1\n"));
+        assert!(!one_pid_namespace("Name:\tx\n"));
+    }
+
+    /// A process whose task list is missing while the process is there is
+    /// an error; one gone altogether has no threads.
+    #[test]
+    fn a_process_without_a_task_list_is_refused_unless_gone() {
+        let proc = std::env::temp_dir().join(format!("slots-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc);
+        std::fs::create_dir_all(proc.join("7/task/7")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(proc.join("7/task/9")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(proc.join("8")).unwrap_or_else(|e| panic!("{e}"));
+        let mut seven = threads(&proc, "7".as_ref()).unwrap_or_default();
+        seven.sort();
+        assert_eq!(seven, ["7", "9"]);
+        let e = threads(&proc, "8".as_ref()).err().unwrap_or_default();
+        assert!(e.contains("its task list is not"), "{e}");
+        assert_eq!(threads(&proc, "6".as_ref()), Ok(Vec::new()));
+        let _ = std::fs::remove_dir_all(&proc);
+    }
+
+    /// An entry of the runs directory that cannot be read fails the check
+    /// instead of passing for no copy.
+    #[test]
+    fn an_unreadable_runs_entry_fails_the_copy_check() {
+        let runs = Path::new("/nonexistent-runs");
+        let entries = vec![
+            Ok(runs.join("run-1")),
+            Err(std::io::Error::from_raw_os_error(libc::EIO)),
+        ];
+        let e = any_owned(entries.into_iter(), runs, 5)
+            .err()
+            .unwrap_or_default();
+        assert!(e.contains("cannot list /nonexistent-runs"), "{e}");
+        let fine = vec![Ok(runs.join("run-1"))];
+        assert_eq!(any_owned(fine.into_iter(), runs, 5), Ok(false));
+    }
+
+    #[test]
+    fn a_slot_file_names_its_runs_directory() {
+        assert_eq!(parse_state(b""), State::Free);
+        assert_eq!(parse_state(b"free\n"), State::Free);
+        assert_eq!(
+            parse_state(b"busy\n/c/runs\n"),
+            State::Busy("/c/runs".into())
+        );
+        assert_eq!(
+            parse_state(b"busy\n/odd\nname\n"),
+            State::Busy("/odd\nname".into())
+        );
+        assert_eq!(parse_state(b"busy\n"), State::Busy(PathBuf::new()));
+    }
+
+    #[test]
+    fn slots_count_down_from_the_top_of_both_ranges() {
+        let (u, g) = ((100_000, 65_536), (200_000, 65_536));
+        assert_eq!(ids(u, g, 0), (165_535, 265_535));
+        assert_eq!(ids(u, g, 3), (165_532, 265_532));
+        assert_eq!(count(u, g), SLOTS);
+        assert_eq!(count((5, 3), (9, 70)), 3);
+    }
+
+    #[test]
+    fn process_ids_are_read_from_status() {
+        let text = "Name:\tsleep\nUid:\t1000\t1001\t1002\t1003\nGid:\t50\t51\t52\t53\nGroups:\t7 165530 \n";
+        let p = Processes {
+            ids: vec![status_ids(text).unwrap_or_default()],
+        };
+        assert!(p.runs_as(1002, 9));
+        assert!(p.runs_as(9, 53));
+        // A supplementary group counts (review cr-8nrpc0).
+        assert!(p.runs_as(9, 165_530));
+        assert!(!p.runs_as(999, 49));
+        let empty_groups = "Uid:\t1\t1\t1\t1\nGid:\t2\t2\t2\t2\nGroups:\t\n";
+        assert_eq!(status_ids(empty_groups), Some((vec![1; 4], vec![2; 4])));
+    }
+
+    /// A status without complete IDs is not taken for a process of none.
+    #[test]
+    fn an_incomplete_status_is_refused() {
+        for text in [
+            "Name:\tx\n",
+            "Uid:\t1\t1\t1\t1\nGroups:\t\n",
+            "Uid:\t1\t1\t1\nGid:\t2\t2\t2\t2\nGroups:\t\n",
+            "Uid:\t1\t1\t1\t1\nGid:\t2\t2\t2\t2\n",
+            "Uid:\t1\t1\t1\t1\nGid:\t2\t2\tx\t2\nGroups:\t\n",
+            "Uid:\t1\t1\t1\t1\nGid:\t2\t2\t2\t2\nGroups:\t5 y\n",
+        ] {
+            assert_eq!(status_ids(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn processes_of_the_ranges_outside_the_slots_are_counted() {
+        let p = Processes {
+            ids: vec![
+                (vec![100_000; 4], vec![1; 4]), // the range's start: a container
+                (vec![100_009; 4], vec![1; 4]), // a slot (top 2 of 10)
+                (vec![5; 4], vec![200_000; 4]), // a group of the range
+                (vec![5; 4], vec![1; 4]),       // not of the ranges
+            ],
+        };
+        assert_eq!(p.in_ranges((100_000, 10), (200_000, 10), 2), 2);
+    }
+
+    #[test]
+    fn hidepid_is_found_on_proc_only() {
+        let plain = "22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw\n";
+        let hidden = "22 1 0:21 / /proc rw,nosuid shared:5 - proc proc rw,hidepid=invisible\n";
+        let off = "22 1 0:21 / /proc rw shared:5 - proc proc rw,hidepid=0\n";
+        let elsewhere = "40 22 0:50 / /mnt rw - proc proc rw,hidepid=2\n";
+        assert!(!proc_hides(plain));
+        assert!(proc_hides(hidden));
+        assert!(!proc_hides(off));
+        assert!(!proc_hides(elsewhere));
+    }
+}

@@ -174,6 +174,10 @@ pub struct Report {
     /// `--without-limits`: a native run with no memory or task ceilings.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub without_limits: bool,
+    /// Under `--profile native` with a subordinate ID: the run's own IDs
+    /// and what taking them found (bn-3g9). Absent when none was taken.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_ids: Option<crate::slots::Taken>,
     /// Host paths the command was let reach (`--expose` and `--display`),
     /// canonical once checked; as typed when refused.
     pub exposed: Vec<String>,
@@ -730,6 +734,7 @@ mod tests {
             launcher_death: None,
             resources: None,
             without_limits: false,
+            workload_ids: None,
             exposed: vec![],
             display: false,
             new_session: false,

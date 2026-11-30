@@ -57,10 +57,20 @@ macro_rules! require_native {
     };
 }
 
-/// The host user and group IDs a native run gives the command.
+/// The host user and group IDs a native run gives the command when its
+/// slot is the top one; each run takes a slot of its own below it.
 fn workload_ids() -> Option<(u32, u32)> {
     let (u, g) = ranges()?;
     Some((playpen::identity::top(u), playpen::identity::top(g)))
+}
+
+/// Which slot a native run's host IDs are (bn-3g9): `Some(k)` when the user
+/// ID and the group ID are both the top of their range less `k`, within the
+/// slots.
+fn slot_of(uid: u32, gid: u32) -> Option<u32> {
+    let (u, g) = ranges()?;
+    let k = playpen::identity::top(u).checked_sub(uid)?;
+    (k < playpen::slots::count(u, g) && playpen::slots::ids(u, g, k) == (uid, gid)).then_some(k)
 }
 
 /// The caller's subordinate user and group ranges (first ID, count). Both
@@ -118,10 +128,10 @@ impl Drop for Scratch {
 #[test]
 fn native_runs_the_command_as_a_subordinate_id_without_groups_or_capabilities() {
     require_native!();
-    let (uid, gid) = workload_ids().unwrap_or_default();
     let dir = Scratch::new("ids", 0o777);
     for (profile, owner) in [
-        ("native", (uid, gid)),
+        // The native IDs are read from the maps below.
+        ("native", (0, 0)),
         (
             "default",
             (
@@ -185,14 +195,23 @@ fn native_runs_the_command_as_a_subordinate_id_without_groups_or_capabilities() 
                     vec!["1000".to_owned(), w.to_string(), "1".to_owned()],
                 ]
             };
+            let mapped = |k: &str| -> u32 {
+                maps(k)
+                    .get(1)
+                    .and_then(|l| l.get(1))
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_default()
+            };
+            let (uid, gid) = (mapped("uid_map: "), mapped("gid_map: "));
+            assert!(slot_of(uid, gid).is_some(), "not a slot's IDs: {stdout}");
             assert_eq!(
                 maps("uid_map: "),
-                want(nix::unistd::getuid().as_raw(), owner.0),
+                want(nix::unistd::getuid().as_raw(), uid),
                 "{stdout}"
             );
             assert_eq!(
                 maps("gid_map: "),
-                want(nix::unistd::getgid().as_raw(), owner.1),
+                want(nix::unistd::getgid().as_raw(), gid),
                 "{stdout}"
             );
             assert_eq!(
@@ -406,22 +425,27 @@ fn native_dies_with_the_launcher() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let (uid, _) = workload_ids().unwrap_or_default();
     let sleeps = processes_with(&token, true);
     assert_eq!(sleeps.len(), 2, "{sleeps:?}");
+    let mut seen = Vec::new();
     for pid in sleeps {
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
-        let real = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Uid:"))
-            .and_then(|v| v.split_whitespace().next())
-            .unwrap_or("");
-        assert_eq!(
-            real,
-            uid.to_string(),
-            "sleep {pid} of the run is not the workload"
+        let real = |k: &str| -> u32 {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(k))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_default()
+        };
+        let (uid, gid) = (real("Uid:"), real("Gid:"));
+        assert!(
+            slot_of(uid, gid).is_some(),
+            "sleep {pid} of the run is not the workload: {uid} {gid}"
         );
+        seen.push(uid);
     }
+    assert_eq!(seen[0], seen[1], "the run's two sleeps differ: {seen:?}");
     child
         .kill()
         .unwrap_or_else(|e| panic!("cannot kill playpen: {e}"));
@@ -764,14 +788,32 @@ if [ -n "$FAKE_USR_SUBMOUNT" ]; then mount -t tmpfs -o size=1m tmpfs /usr/share;
 mkdir "$DIR/rt" "$DIR/home" "$DIR/out"
 chown 1000:1000 "$DIR/rt" "$DIR/home" "$DIR/out"
 chmod 700 "$DIR/rt"
+# The fake user's own /run/user/1000, where its slots are locked (bn-3g9);
+# the scratch directory goes with the test.
+mkdir -p "$DIR/runuser/1000"
+chown 1000:1000 "$DIR/runuser/1000"
+chmod 700 "$DIR/runuser/1000"
+mount --bind "$DIR/runuser" /run/user
+# And its user manager, which a native run's lock domain is checked
+# against: a process of user 1000 in this mount namespace, where the host
+# keeps one (bn-3g9).
+CG="$DIR/fakecg/user.slice/user-1000.slice/user@1000.service/init.scope"
+mkdir -p "$CG"
+setpriv --reuid=1000 --regid=1000 --clear-groups sleep 600 &
+M=$!
+echo "$M" > "$CG/cgroup.procs"
+mount --bind "$DIR/fakecg" /sys/fs/cgroup
 printf 'group-only-marker\n' > "$DIR/group-only"
 chown 0:2999 "$DIR/group-only"
 chmod 640 "$DIR/group-only"
 set +e
-env XDG_RUNTIME_DIR="$DIR/rt" HOME="$DIR/home" setpriv --reuid=1000 --regid=1000 "$GROUPS_OPT" "$BIN" "$@"
+env XDG_RUNTIME_DIR="$DIR/rt" HOME="$DIR/home" XDG_CACHE_HOME="$DIR/home/.cache" setpriv --reuid=1000 --regid=1000 "$GROUPS_OPT" "$BIN" "$@"
 rc=$?
 kill $L
 if [ -e "$DIR/out/report.json" ]; then cp "$DIR/out/report.json" "$DIR/report.json"; fi
+umount /run/user
+umount /sys/fs/cgroup
+kill $M
 rm -rf "$DIR/rt" "$DIR/home" "$DIR/out" "$DIR/group-only"
 exit $rc
 "#;
@@ -2987,13 +3029,16 @@ fn native_limits_are_set_in_the_run_group_and_gone_after() {
 #[test]
 fn native_refuses_without_a_user_manager_and_limits_need_the_profile() {
     require_native!();
+    // A runtime directory with no bus in it, so the slots have one (bn-3g9).
+    let rt = grant_dir("no-bus");
     let out = Command::new(BIN)
         .args(["run", "--profile", "native", "--no-network", "--", "true"])
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .env_remove("XDG_RUNTIME_DIR")
+        .env("XDG_RUNTIME_DIR", &rt)
         .stdin(Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let _ = std::fs::remove_dir_all(&rt);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
@@ -3097,4 +3142,662 @@ fn native_run_whose_cgroup_stays_open_says_so_and_fails() {
         rest.contains("the run's cgroup was not closed: cannot remove"),
         "{rest}"
     );
+}
+
+/// The caller's runtime directory, where every run locks its slot.
+fn run_user() -> PathBuf {
+    PathBuf::from(format!("/run/user/{}", nix::unistd::getuid().as_raw()))
+}
+
+/// A cache directory's runs directory.
+fn runs_of(cache: &Path) -> PathBuf {
+    cache.join("playpen/runs")
+}
+
+/// The slot files of a runtime directory (bn-3g9).
+fn slot_file(rt: &Path, uid: u32) -> std::path::PathBuf {
+    rt.join("playpen/slots").join(uid.to_string())
+}
+
+/// Whether a slot's lock is free now; the file's first line.
+fn slot_state(rt: &Path, uid: u32) -> (bool, String) {
+    use std::os::fd::AsRawFd as _;
+    let path = slot_file(rt, uid);
+    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    // SAFETY: flock on a descriptor this test owns; closing it releases.
+    let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    (free, text.lines().next().unwrap_or_default().to_owned())
+}
+
+/// Starts a native `--workspace-copy` run of `sleep TOKEN` and waits until
+/// its copy is the command's: the run, its copy's directory and the
+/// sleep's process ID.
+#[expect(
+    clippy::zombie_processes,
+    reason = "the caller waits for the run it is given"
+)]
+fn copy_run(
+    name: &str,
+    token: &str,
+    runtime: Option<&Path>,
+) -> (std::process::Child, std::path::PathBuf, String) {
+    use std::os::unix::fs::MetadataExt as _;
+    let (tree, cache) = workspace_tree(name);
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--workspace-copy",
+        ])
+        .arg(&tree)
+        .args(["--", "sleep", token])
+        .env("XDG_CACHE_HOME", &cache)
+        .envs(runtime.map(|r| ("XDG_RUNTIME_DIR", r)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let me = nix::unistd::getuid().as_raw();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let given = runs_left(&cache)
+            .into_iter()
+            .find(|r| std::fs::symlink_metadata(r.join("tree")).is_ok_and(|m| m.uid() != me));
+        let sleeps = processes_with(token, true);
+        if let (Some(run), [pid]) = (given, sleeps.as_slice()) {
+            return (child, run, pid.clone());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{name}: the run never started");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A process's real user and group IDs.
+fn real_ids(pid: &str) -> (u32, u32) {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let real = |k: &str| -> u32 {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default()
+    };
+    (real("Uid:"), real("Gid:"))
+}
+
+/// What a process with host IDs `ids` can do to another run: whether it
+/// reads `file` (0600, the other run's) and signals `pid`. From a user
+/// namespace mapping 0 to the caller, so its directories can be passed, and
+/// 1000 to `ids`; the read as that namespace's root, which may override
+/// permissions only for files of mapped IDs, and the signal as 1000.
+fn as_ids(ids: (u32, u32), file: &Path, pid: &str) -> String {
+    let me = nix::unistd::getuid().as_raw();
+    let my_gid = nix::unistd::getgid().as_raw();
+    let script = format!(
+        "cat '{}' >/dev/null 2>&1; echo read=$?; setpriv --reuid=1000 --regid=1000 --clear-groups kill -0 {pid} 2>/dev/null; echo signal=$?",
+        file.display()
+    );
+    let out = Command::new("unshare")
+        .arg("--user")
+        .arg(format!("--map-users=0:{me}:1"))
+        .arg(format!("--map-users=1000:{}:1", ids.0))
+        .arg(format!("--map-groups=0:{my_gid}:1"))
+        .arg(format!("--map-groups=1000:{}:1", ids.1))
+        .args(["sh", "-c", &script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+/// Two native runs at once have IDs of their own (bn-3g9): different host
+/// IDs, so neither can read the other's private file or signal the other's
+/// process, while each can its own. Both slots are free after.
+#[test]
+fn two_native_runs_at_once_have_ids_of_their_own() {
+    require_native!();
+    if let Some(tool) = missing_tool(&["setpriv"]) {
+        eprintln!("SKIPPED: {tool} is not installed");
+        return;
+    }
+    let tokens = [
+        format!("{}.1", 910_000 + std::process::id() % 80_000),
+        format!("{}.2", 910_000 + std::process::id() % 80_000),
+    ];
+    let (mut a, run_a, pid_a) = copy_run("pair-a", &tokens[0], None);
+    let (mut b, run_b, pid_b) = copy_run("pair-b", &tokens[1], None);
+    let (ids_a, ids_b) = (real_ids(&pid_a), real_ids(&pid_b));
+    let secret_b = run_b.join("tree/secret");
+    let secret_a = run_a.join("tree/secret");
+    let a_on_b = as_ids(ids_a, &secret_b, &pid_b);
+    let b_on_b = as_ids(ids_b, &secret_b, &pid_b);
+    let b_on_a = as_ids(ids_b, &secret_a, &pid_a);
+    for p in [&pid_a, &pid_b] {
+        let _ = Command::new("kill").arg(p).status();
+    }
+    let (out_a, out_b) = (
+        a.wait().unwrap_or_else(|e| panic!("{e}")),
+        b.wait().unwrap_or_else(|e| panic!("{e}")),
+    );
+    let mut err = String::new();
+    for c in [&mut a, &mut b] {
+        if let Some(mut e) = c.stderr.take() {
+            use std::io::Read as _;
+            let _ = e.read_to_string(&mut err);
+        }
+    }
+    assert!(slot_of(ids_a.0, ids_a.1).is_some(), "{ids_a:?}");
+    assert!(slot_of(ids_b.0, ids_b.1).is_some(), "{ids_b:?}");
+    assert_ne!(ids_a, ids_b, "two runs at once share IDs");
+    assert_eq!(a_on_b, "read=1\nsignal=1\n", "run A reached run B");
+    assert_eq!(b_on_a, "read=1\nsignal=1\n", "run B reached run A");
+    // Twin: B's own IDs reach B's file and process.
+    assert_eq!(b_on_b, "read=0\nsignal=0\n");
+    // Ended by SIGTERM to the sleep: 143 each.
+    assert_eq!(
+        (out_a.code(), out_b.code()),
+        (Some(143), Some(143)),
+        "{err}"
+    );
+    let rt = run_user();
+    for (uid, _) in [ids_a, ids_b] {
+        assert_eq!(slot_state(&rt, uid), (true, "free".to_owned()), "{uid}");
+    }
+    for r in [run_a, run_b] {
+        // base/cache/playpen/runs/run-N
+        let base = r
+            .ancestors()
+            .nth(4)
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+/// A run whose launcher was killed leaves its IDs out of use while its copy
+/// is left (bn-3g9): another run is given other IDs; once `playpen cleanup`
+/// removed the copy, the slot is free again.
+#[test]
+fn a_killed_runs_ids_stay_out_of_use_until_cleanup() {
+    use std::os::unix::fs::MetadataExt as _;
+    require_native!();
+    let (tree, cache) = workspace_tree("slot-killed");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    let rt = run_user();
+    let run = killed_run(&tree, &cache, None);
+    let meta = std::fs::symlink_metadata(run.join("tree")).unwrap_or_else(|e| panic!("{e}"));
+    let dead = meta.uid();
+    assert_eq!(slot_state(&rt, dead), (true, "busy".to_owned()));
+    let named = std::fs::read_to_string(slot_file(&rt, dead)).unwrap_or_default();
+    assert!(
+        named.ends_with(&format!("{}\n", runs_of(&cache).display())),
+        "{named}"
+    );
+    let ((u, ucount), (g, gcount)) = ranges().unwrap_or_default();
+    // Another runs directory than the killed run's: the slot is judged by
+    // the one its file names.
+    let runs = base.join("other-cache/playpen/runs");
+    let slots = rt.join("playpen/slots");
+    // Slots are given from the top and other tests' runs hold some: take
+    // and hold until a slot below the dead one comes, so its take passed
+    // the dead slot.
+    let mut taken = Vec::new();
+    let seen = loop {
+        let (slot, seen) =
+            playpen::slots::take((u, ucount), (g, gcount), &runs, &slots, &|_, _| Ok(()))
+                .unwrap_or_else(|e| panic!("{e}"));
+        let below = slot.uid < dead;
+        assert_ne!(slot.uid, dead, "the killed run's ID was given again");
+        taken.push(slot);
+        if below {
+            break seen;
+        }
+    };
+    assert!(seen.quarantined.contains(&dead), "{seen:?}");
+    for slot in taken {
+        let uid = slot.uid;
+        slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(slot_state(&rt, uid), (true, "free".to_owned()));
+    }
+    let out = Command::new(BIN)
+        .arg("cleanup")
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    // Freed by this cleanup, or, once the copy was gone, by a run of
+    // another test that took it meanwhile: either way no longer kept for
+    // the killed run.
+    let after = std::fs::read_to_string(slot_file(&rt, dead)).unwrap_or_default();
+    assert!(
+        stderr.contains(&format!("freed 1 ID(s) that killed runs held: {dead}"))
+            || !after.contains(&runs_of(&cache).display().to_string()),
+        "{stderr}{after}"
+    );
+    assert!(
+        !after.contains(&runs_of(&cache).display().to_string()),
+        "{after}"
+    );
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// With every slot held, no ID is given, and the refusal says so (the run
+/// adds "nothing was run"); with one released, that one is given.
+#[test]
+fn with_every_slot_taken_a_native_run_is_refused() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+    require_native!();
+    let rt = grant_dir("slots-full");
+    let slots = rt.join("playpen/slots");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&slots)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (u, g) = ranges().unwrap_or_default();
+    let n = playpen::slots::count(u, g);
+    let mut held: Vec<std::fs::File> = (0..n)
+        .map(|k| {
+            let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(
+                unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            f
+        })
+        .collect();
+    // In a slots directory of the test's own: the runs' one is shared by
+    // every run of the caller, so the CLI cannot be pointed elsewhere.
+    let runs = rt.join("runs");
+    let refused = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
+    let why = refused.err().unwrap_or_default();
+    assert!(why.contains("has no free ID for this run"), "{why}");
+    assert!(why.contains(&format!("of its {n} slot(s)")), "{why}");
+    assert!(
+        why.contains(&format!("{n} are held by runs alive now")),
+        "{why}"
+    );
+    // Twin: one slot released, it is the one given.
+    drop(held.pop());
+    let (slot, _) =
+        playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(())).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((slot.uid, slot.gid), playpen::slots::ids(u, g, n - 1));
+    slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&rt);
+}
+
+/// An ID that a process not of playpen already runs as is not given to a
+/// run (bn-3g9): with the slots above it held, a process started as slot
+/// 5's IDs makes the next run skip slot 5.
+#[test]
+fn an_id_a_process_already_runs_as_is_not_given() {
+    use std::os::fd::AsRawFd as _;
+    require_native!();
+    let rt = grant_dir("slots-in-use");
+    let slots = rt.join("playpen/slots");
+    std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (u, g) = ranges().unwrap_or_default();
+    let held: Vec<std::fs::File> = (0..5)
+        .map(|k| {
+            let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(
+                unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            f
+        })
+        .collect();
+    let (uid5, gid5) = playpen::slots::ids(u, g, 5);
+    let mut other = Command::new("unshare")
+        .arg("--user")
+        .arg(format!("--map-users=0:{uid5}:1"))
+        .arg(format!("--map-groups=0:{gid5}:1"))
+        .args(["--setuid", "0", "--setgid", "0", "sleep", "30"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pid = other.id().to_string();
+    while real_ids(&pid) != (uid5, gid5) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if real_ids(&pid) != (uid5, gid5) {
+        let _ = other.kill();
+        let _ = other.wait();
+        panic!("the process never took slot 5's IDs");
+    }
+    let runs = rt.join("runs");
+    let taken = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
+    let _ = other.kill();
+    let _ = other.wait();
+    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(real_ids(&pid), (0, 0), "the process did not end");
+    assert!(seen.in_use_elsewhere.contains(&uid5), "{seen:?}");
+    assert_eq!(seen.busy, 5, "{seen:?}");
+    assert_ne!(slot.uid, uid5);
+    assert!(
+        slot_of(slot.uid, slot.gid).is_some_and(|k| k > 5),
+        "{}",
+        slot.uid
+    );
+    slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&rt);
+}
+
+/// Two runs at once with different `XDG_RUNTIME_DIR`s still get different
+/// IDs: the slots are locked under `/run/user/UID`, never under the
+/// environment's directory (review cr-8nrpc0).
+#[test]
+fn runs_with_different_runtime_dirs_get_different_ids() {
+    require_native!();
+    let (one, two) = (grant_dir("rt-one"), grant_dir("rt-two"));
+    // As a login's runtime directory is: so with the lock domain taken
+    // from the environment, both runs would start, each in its own.
+    for d in [&one, &two] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let tokens = [
+        format!("{}.3", 910_000 + std::process::id() % 80_000),
+        format!("{}.4", 910_000 + std::process::id() % 80_000),
+    ];
+    let (mut a, _, pid_a) = copy_run("rt-a", &tokens[0], Some(&one));
+    let (mut b, _, pid_b) = copy_run("rt-b", &tokens[1], Some(&two));
+    let (ids_a, ids_b) = (real_ids(&pid_a), real_ids(&pid_b));
+    for p in [&pid_a, &pid_b] {
+        let _ = Command::new("kill").arg(p).status();
+    }
+    let _ = (a.wait(), b.wait());
+    assert!(slot_of(ids_a.0, ids_a.1).is_some(), "{ids_a:?}");
+    assert_ne!(ids_a, ids_b, "two runs at once share IDs");
+    for d in [one, two] {
+        assert!(
+            !d.join("playpen").exists(),
+            "a slot was locked under {}",
+            d.display()
+        );
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// An ID held only as a supplementary group of a process is not given
+/// (review cr-8nrpc0): the process runs as the caller, with slot 5's group
+/// ID among its groups.
+#[test]
+fn a_gid_held_as_a_supplementary_group_is_not_given() {
+    use std::os::fd::AsRawFd as _;
+    require_native!();
+    if let Some(tool) = missing_tool(&["setpriv"]) {
+        eprintln!("SKIPPED: {tool} is not installed");
+        return;
+    }
+    let rt = grant_dir("slots-groups");
+    let slots = rt.join("playpen/slots");
+    std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (u, g) = ranges().unwrap_or_default();
+    let held: Vec<std::fs::File> = (0..5)
+        .map(|k| {
+            let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(
+                unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            f
+        })
+        .collect();
+    let (uid5, gid5) = playpen::slots::ids(u, g, 5);
+    let me = nix::unistd::getuid().as_raw();
+    let my_gid = nix::unistd::getgid().as_raw();
+    let mut other = Command::new("unshare")
+        .arg("--user")
+        .arg(format!("--map-users=0:{me}:1"))
+        .arg(format!("--map-groups=0:{my_gid}:1"))
+        .arg(format!("--map-groups=1:{gid5}:1"))
+        .args([
+            "--setuid",
+            "0",
+            "--setgid",
+            "0",
+            "setpriv",
+            "--groups=1",
+            "sleep",
+            "30",
+        ])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    let pid = other.id().to_string();
+    let has_group = || {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+        let groups = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Groups:"))
+            .unwrap_or("");
+        groups.split_whitespace().any(|n| n == gid5.to_string())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !has_group() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ready = has_group() && real_ids(&pid) == (me, my_gid);
+    let runs = rt.join("runs");
+    let taken = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(
+        ready,
+        "the process never held group {gid5} as a supplementary group only"
+    );
+    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    assert!(seen.in_use_elsewhere.contains(&uid5), "{seen:?}");
+    assert_ne!(slot.gid, gid5);
+    slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&rt);
+}
+
+/// A slot whose state cannot be judged, as its runs directory cannot be
+/// read, stays out of use and the next is given; the take does not fail.
+#[test]
+fn a_slot_that_cannot_be_judged_is_skipped() {
+    use std::os::fd::AsRawFd as _;
+    require_native!();
+    let rt = grant_dir("slots-unjudged");
+    let slots = rt.join("playpen/slots");
+    std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let closed = rt.join("closed-runs");
+    std::fs::create_dir(&closed).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (u, g) = ranges().unwrap_or_default();
+    // Slot 7, with those above it held: the top IDs may be in use by other
+    // processes, which would skip it for another reason.
+    let held: Vec<std::fs::File> = (0..7)
+        .map(|k| {
+            let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(
+                unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            f
+        })
+        .collect();
+    let (top, _) = playpen::slots::ids(u, g, 7);
+    let mut body = b"busy\n".to_vec();
+    body.extend(closed.as_os_str().as_encoded_bytes());
+    body.push(b'\n');
+    std::fs::write(slots.join(top.to_string()), body).unwrap_or_else(|e| panic!("{e}"));
+    let runs = rt.join("runs");
+    let taken = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    assert!(seen.quarantined.contains(&top), "{seen:?}");
+    assert_ne!(slot.uid, top);
+    let lock = std::fs::File::open(slots.join(top.to_string())).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(
+        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert!(seen.in_use_elsewhere.is_empty(), "{seen:?}");
+    slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&rt);
+}
+
+/// A launcher in another mount namespace sees another mount at
+/// `/run/user/UID`, so its lock would not be the one runs outside take:
+/// the native profile is refused there (review cr-8nrpc0). The twin, in
+/// the same kind of user namespace but the user manager's mount namespace,
+/// runs.
+#[test]
+fn native_is_refused_from_another_mount_namespace() {
+    require_native!();
+    let me = nix::unistd::getuid().as_raw();
+    let my_gid = nix::unistd::getgid().as_raw();
+    let ((us, uc), (gs, gc)) = ranges().unwrap_or_default();
+    let launch = |own_mounts: bool| {
+        let mut cmd = Command::new("unshare");
+        cmd.arg("--user")
+            .arg(format!("--map-users={me}:{me}:1"))
+            .arg(format!("--map-users={us}:{us}:{uc}"))
+            .arg(format!("--map-groups={my_gid}:{my_gid}:1"))
+            .arg(format!("--map-groups={gs}:{gs}:{gc}"));
+        if own_mounts {
+            cmd.arg("--mount");
+        }
+        cmd.arg(format!("--setuid={me}"))
+            .arg(format!("--setgid={my_gid}"))
+            .args([
+                BIN,
+                "run",
+                "--profile",
+                "native",
+                "--without-limits",
+                "--no-network",
+            ])
+            .args(["--", "sh", "-c", "echo command-ran"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run unshare: {e}"))
+    };
+    let out = launch(true);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("sees another mount there"), "{stderr}");
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(!text(&out.stdout).contains("command-ran"));
+    let out = launch(false);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "command-ran\n");
+}
+
+/// An ID held by one thread of a process only, its leader running as
+/// another, is not given (review cr-8nrpc0: credentials are per thread).
+/// The worker switches to slot 5's user ID by the raw system call, which
+/// changes the calling thread alone.
+#[test]
+fn an_id_held_by_one_thread_only_is_not_given() {
+    use std::os::fd::AsRawFd as _;
+    require_native!();
+    let rt = grant_dir("slots-thread");
+    let slots = rt.join("playpen/slots");
+    std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (u, g) = ranges().unwrap_or_default();
+    let held: Vec<std::fs::File> = (0..5)
+        .map(|k| {
+            let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
+                .unwrap_or_else(|e| panic!("{e}"));
+            // SAFETY: flock on a descriptor this test owns.
+            assert_eq!(
+                unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+            f
+        })
+        .collect();
+    let (uid5, gid5) = playpen::slots::ids(u, g, 5);
+    let me = nix::unistd::getuid().as_raw();
+    let my_gid = nix::unistd::getgid().as_raw();
+    // SYS_setresuid on x86_64 is 117; the leader keeps user ID 0 (the
+    // caller), the worker takes 1000 (slot 5's user ID).
+    let script = r"import ctypes, threading, time
+libc = ctypes.CDLL(None, use_errno=True)
+def work():
+    if libc.syscall(117, 1000, 1000, 1000) != 0:
+        print('setresuid failed', ctypes.get_errno(), flush=True)
+        return
+    print('switched', flush=True)
+    time.sleep(30)
+threading.Thread(target=work, daemon=True).start()
+time.sleep(30)
+";
+    let mut other = Command::new("unshare")
+        .arg("--user")
+        .arg(format!("--map-users=0:{me}:1"))
+        .arg(format!("--map-users=1000:{uid5}:1"))
+        .arg(format!("--map-groups=0:{my_gid}:1"))
+        // A second range makes unshare use newgidmap, which leaves
+        // setgroups allowed for --setgid.
+        .arg(format!("--map-groups=1000:{gid5}:1"))
+        .args([
+            "--setuid", "0", "--setgid", "0", "python3", "-I", "-c", script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    let mut line = String::new();
+    {
+        use std::io::BufRead as _;
+        let out = other.stdout.as_mut().unwrap_or_else(|| panic!("stdout"));
+        let _ = std::io::BufReader::new(out).read_line(&mut line);
+    }
+    let pid = other.id().to_string();
+    let leader = real_ids(&pid);
+    let runs = rt.join("runs");
+    let taken = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
+    let _ = other.kill();
+    let _ = other.wait();
+    assert_eq!(
+        line, "switched\n",
+        "the worker did not take slot 5's user ID"
+    );
+    assert_eq!(leader.0, me, "the leader should keep the caller's user ID");
+    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    assert!(seen.in_use_elsewhere.contains(&uid5), "{seen:?}");
+    assert_ne!(slot.uid, uid5);
+    slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&rt);
 }
