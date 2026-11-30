@@ -777,6 +777,14 @@ impl PassDirView {
     }
 
     /// The start-line clause; none when the operator hid the directory.
+    /// The directory the clause names, if it names one.
+    fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Hidden => None,
+            Self::HiddenByPlaypen(dir) | Self::ReadOnly(dir) | Self::Writable(dir) => Some(dir),
+        }
+    }
+
     fn clause(&self) -> Option<String> {
         let (dir, what) = match self {
             Self::Hidden => return None,
@@ -812,6 +820,18 @@ impl Checked {
             .map(|h| format!("{}={}", h.name, h.addr))
             .chain(self.pass_entries().iter().map(ToString::to_string))
             .collect()
+    }
+}
+
+/// Under `--profile native`: the command's IDs, once its standard streams
+/// are checked; `None` for the default profile.
+fn native_workload(args: &RunArgs) -> Result<Option<crate::identity::Workload>, String> {
+    match args.profile {
+        Profile::Default => Ok(None),
+        Profile::Native => {
+            sandbox::check_native_stdio()?;
+            crate::identity::resolve().map(Some)
+        }
     }
 }
 
@@ -856,6 +876,15 @@ fn native_refusals(args: &RunArgs) -> Result<(), String> {
                 "--profile native does not take {option} yet: {other_user}, and {why}"
             ));
         }
+    }
+    if args.without_landlock {
+        // The root brings in the host's /usr. Read-only stops writes, not
+        // connect(2): only Landlock keeps the command from a pathname Unix
+        // socket there, one made after the start included.
+        return Err(
+            "--profile native does not take --without-landlock: the private root brings in the host's /usr, and without Landlock nothing would keep the command from a host Unix socket there"
+                .into(),
+        );
     }
     Ok(())
 }
@@ -1081,10 +1110,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         None
     };
     sandbox::check_stdio(!args.without_landlock)?;
-    let workload = match args.profile {
-        Profile::Default => None,
-        Profile::Native => Some(crate::identity::resolve()?),
-    };
+    let workload = native_workload(args)?;
     Ok(Checked {
         fixture: args
             .fixture
@@ -1386,6 +1412,30 @@ fn stopping(cut: &sandbox::Cut) -> String {
     }
 }
 
+/// The start-line clauses about host paths under `--profile native`: the
+/// command's root holds nothing of the host's tree but `/usr` (read-only),
+/// so the masks and guards of the default profile are not applied, and the
+/// paths they would act on are named as absent.
+fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
+    let mut out = vec![format!(
+        "private root: the host's /usr read-only, and /etc, /dev, /tmp and the home ({}) made for the run; nothing else of the host's tree; Landlock keeps the command from any host Unix socket there",
+        crate::root::HOME
+    )];
+    if !args.hide.is_empty() {
+        out.push(format!(
+            "hidden: {} (masked where the private root brings them in, as below /usr; absent otherwise)",
+            paths(&args.hide)
+        ));
+    }
+    if let Some(dir) = c.pass_dir.as_ref().and_then(PassDirView::dir) {
+        out.push(format!(
+            "pass directory: {} (outside the private root)",
+            dir.display()
+        ));
+    }
+    out
+}
+
 fn paths(list: &[PathBuf]) -> String {
     list.iter()
         .map(|p| p.display().to_string())
@@ -1582,8 +1632,12 @@ fn start_line(
             w.uid, w.gid
         ));
     }
-    lines.extend(sockets_clauses(c, args));
-    lines.extend(c.pass_dir.as_ref().and_then(PassDirView::clause));
+    if c.workload.is_some() {
+        lines.extend(native_root_clauses(c, args));
+    } else {
+        lines.extend(sockets_clauses(c, args));
+        lines.extend(c.pass_dir.as_ref().and_then(PassDirView::clause));
+    }
     if let (Some(b), Some(view)) = (broker, &c.broker) {
         lines.extend(broker_clauses(b, view));
     }

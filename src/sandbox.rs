@@ -622,6 +622,43 @@ pub fn check_stdio(landlock: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Under `--profile native`: refuses a directory or `O_PATH` standard stream.
+///
+/// The command keeps its standard streams across `pivot_root`, and could
+/// open files under such a descriptor, outside its private root.
+///
+/// # Errors
+/// Naming the stream.
+pub fn check_native_stdio() -> Result<(), String> {
+    use std::os::fd::AsFd as _;
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let stderr = std::io::stderr();
+    for (name, fd) in [
+        ("standard input", stdin.as_fd()),
+        ("standard output", stdout.as_fd()),
+        ("standard error", stderr.as_fd()),
+    ] {
+        let Ok(st) = nix::sys::stat::fstat(fd) else {
+            continue;
+        };
+        let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+        let path_only = fcntl(fd, FcntlArg::F_GETFL)
+            .is_ok_and(|f| OFlag::from_bits_retain(f).contains(OFlag::O_PATH));
+        if is_dir || path_only {
+            return Err(format!(
+                "{name} is {}, through which the command could open host files outside its private root (--profile native); give it a pipe, a file or a terminal instead",
+                if is_dir {
+                    "a directory"
+                } else {
+                    "an O_PATH descriptor"
+                }
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Byte P sends I: stop every process in the sandbox.
 const FREEZE: u8 = b'f';
 /// Byte P sends I: continue the processes it stopped.
@@ -2858,7 +2895,27 @@ fn stage_i(
         None::<&str>,
     )
     .map_err(|e| format!("cannot mount /proc for the new PID namespace: {e}"))?;
-    setup_files(plan, files)?;
+    if plan.workload.is_some() {
+        // --profile native: a root Playpen built, with nothing of the host's
+        // tree but what crate::root lists. The guards and socket covers of
+        // setup_files have nothing to act on there; --hide still does for
+        // what the root brings in. Its paths are resolved here, in the
+        // host's view, so a link on the host cannot lead past the mask.
+        let hide = resolve_native_hides(&files.hide)?;
+        crate::root::enter(
+            &crate::root::EtcFiles {
+                hosts: &files.hosts,
+                resolv: &files.resolv,
+                nsswitch: files.nsswitch.as_deref(),
+            },
+            crate::identity::INNER,
+        )?;
+        for path in &hide {
+            hide_path(path)?;
+        }
+    } else {
+        setup_files(plan, files)?;
+    }
 
     let (err_r, err_w) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("pipe: {e}"))?;
     let sigfd = SignalFd::with_flags(
@@ -3173,6 +3230,30 @@ fn bind_contents(target: &str, name: &str, contents: &str) -> Result<(), String>
     )
     .map_err(|e| format!("cannot make {target} read-only: {e}"))?;
     Ok(())
+}
+
+/// The `--hide` paths of a native run, resolved in the host's view by I.
+///
+/// I is root of C's user namespace, which maps the workload's ID too, so it
+/// can traverse whatever the command could: a path it finds absent
+/// (`ENOENT`, `ENOTDIR`) does not exist for the command either, and is left
+/// out. Any other error means the mask could not be placed, and the run
+/// stops.
+fn resolve_native_hides(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for p in paths {
+        match fs::canonicalize(p) {
+            Ok(c) => out.push(c),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => {}
+            Err(e) => {
+                return Err(format!(
+                    "cannot resolve --hide {} to mask it inside the private root: {e}",
+                    p.display()
+                ));
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn hide_path(path: &Path) -> Result<(), String> {

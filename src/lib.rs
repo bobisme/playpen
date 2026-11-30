@@ -36,6 +36,7 @@ pub mod qualification;
 pub mod report;
 pub mod report_file;
 pub mod resolver;
+pub mod root;
 pub mod routes;
 pub mod ruleset;
 pub mod sandbox;

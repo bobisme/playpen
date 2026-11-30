@@ -130,11 +130,20 @@ fn native_runs_the_command_as_a_subordinate_id_without_groups_or_capabilities() 
             ),
         ),
     ] {
+        // The native command cannot reach the host's tree (bn-2hv), so its
+        // host IDs are read from the maps the kernel holds; the default
+        // command's from a file it makes.
         let made = dir.0.join(format!("made-{profile}"));
-        let script = format!(
-            "grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status; touch '{}'",
-            made.display()
-        );
+        let script = if profile == "native" {
+            "grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status; \
+             sed 's/^/uid_map: /' /proc/self/uid_map; sed 's/^/gid_map: /' /proc/self/gid_map"
+                .to_owned()
+        } else {
+            format!(
+                "grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapBnd|CapAmb|NoNewPrivs):' /proc/self/status; touch '{}'",
+                made.display()
+            )
+        };
         let out = run(profile, &["--no-network", "--", "sh", "-c", &script]);
         let stdout = text(&out.stdout);
         assert_eq!(
@@ -154,14 +163,38 @@ fn native_runs_the_command_as_a_subordinate_id_without_groups_or_capabilities() 
         for cap in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
             assert_eq!(field(cap), "0000000000000000", "{profile} {cap}: {stdout}");
         }
-        let meta = std::fs::metadata(&made).unwrap_or_else(|e| panic!("{profile}: {e}"));
-        assert_eq!(
-            (meta.uid(), meta.gid()),
-            owner,
-            "{profile}: host owner of {}",
-            made.display()
-        );
-        if profile == "native" {
+        if profile == "default" {
+            let meta = std::fs::metadata(&made).unwrap_or_else(|e| panic!("{profile}: {e}"));
+            assert_eq!(
+                (meta.uid(), meta.gid()),
+                owner,
+                "{profile}: host owner of {}",
+                made.display()
+            );
+        } else {
+            let maps = |k: &str| -> Vec<Vec<String>> {
+                stdout
+                    .lines()
+                    .filter_map(|l| l.strip_prefix(k))
+                    .map(|l| l.split_whitespace().map(str::to_owned).collect())
+                    .collect()
+            };
+            let want = |own: u32, w: u32| {
+                vec![
+                    vec!["0".to_owned(), own.to_string(), "1".to_owned()],
+                    vec!["1000".to_owned(), w.to_string(), "1".to_owned()],
+                ]
+            };
+            assert_eq!(
+                maps("uid_map: "),
+                want(nix::unistd::getuid().as_raw(), owner.0),
+                "{stdout}"
+            );
+            assert_eq!(
+                maps("gid_map: "),
+                want(nix::unistd::getgid().as_raw(), owner.1),
+                "{stdout}"
+            );
             assert_eq!(
                 field("Groups:"),
                 "",
@@ -172,6 +205,8 @@ fn native_runs_the_command_as_a_subordinate_id_without_groups_or_capabilities() 
     }
 }
 
+/// The caller's file is not in the native command's root at all (bn-2hv); it
+/// stays unreadable when a host path is granted, by the separate ID.
 #[test]
 fn native_cannot_read_a_file_only_the_caller_can() {
     require_native!();
@@ -190,7 +225,7 @@ fn native_cannot_read_a_file_only_the_caller_can() {
     );
     assert!(!text(&native.stdout).contains("caller-only-marker"));
     assert!(
-        text(&native.stderr).contains("Permission denied"),
+        text(&native.stderr).contains("No such file or directory"),
         "{}",
         text(&native.stderr)
     );
@@ -395,8 +430,7 @@ fn native_dies_with_the_launcher() {
 fn native_refuses_what_only_the_caller_could_use_and_runs_without_it() {
     require_native!();
     let dir = Scratch::new("refusals", 0o777);
-    let marker = dir.0.join("ran");
-    let touch = format!("touch '{}'", marker.display());
+    let touch = "echo command-ran".to_owned();
     let pass = dir.0.join("pass.toml");
     for (option, extra) in [
         ("--expose", vec!["--expose", "/dev/null"]),
@@ -424,20 +458,50 @@ fn native_refuses_what_only_the_caller_could_use_and_runs_without_it() {
             "{option}: {stderr}"
         );
         assert!(stderr.contains("nothing was run"), "{option}: {stderr}");
-        assert!(!marker.exists(), "{option}: the command ran");
+        assert!(
+            !text(&out.stdout).contains("command-ran"),
+            "{option}: the command ran"
+        );
     }
     // Twin: without them, the same command runs.
     let out = run("native", &["--no-network", "--", "sh", "-c", &touch]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(marker.exists());
+    assert_eq!(text(&out.stdout), "command-ran\n");
+}
+
+#[test]
+fn native_refuses_to_run_without_landlock_and_default_runs() {
+    require_native!();
+    let args = [
+        "--no-network",
+        "--without-landlock",
+        "--",
+        "sh",
+        "-c",
+        "echo command-ran",
+    ];
+    let out = run("native", &args);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("--profile native does not take --without-landlock"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(
+        !text(&out.stdout).contains("command-ran"),
+        "the command ran"
+    );
+    // Twin: the default profile still takes it.
+    let out = run("default", &args);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "command-ran\n");
 }
 
 #[test]
 fn a_mapping_that_fails_stops_the_run_and_names_the_tool() {
     require_native!();
-    let dir = Scratch::new("mapfail", 0o777);
-    let marker = dir.0.join("ran");
-    let touch = format!("touch '{}'", marker.display());
+    let touch = "echo command-ran".to_owned();
     let out = Command::new(BIN)
         .env("PLAYPEN_NEWUIDMAP", "/bin/false")
         .args([
@@ -460,11 +524,14 @@ fn a_mapping_that_fails_stops_the_run_and_names_the_tool() {
         "{stderr}"
     );
     assert!(stderr.contains("/bin/false"), "{stderr}");
-    assert!(!marker.exists(), "the command ran without its own ID");
+    assert!(
+        !text(&out.stdout).contains("command-ran"),
+        "the command ran without its own ID"
+    );
     // Twin: with the real tool, the same run starts.
     let out = run("native", &["--no-network", "--", "sh", "-c", &touch]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(marker.exists());
+    assert_eq!(text(&out.stdout), "command-ran\n");
 }
 
 #[test]
@@ -554,6 +621,7 @@ ip link set fixture0 up
 L=$!
 n=0
 until grep -q listening "$DIR/listener.log"; do n=$((n+1)); [ $n -lt 200 ] || exit 3; sleep 0.02; done
+if [ -n "$FAKE_USR_SUBMOUNT" ]; then mount -t tmpfs -o size=1m tmpfs /usr/share; fi
 mkdir "$DIR/rt" "$DIR/home" "$DIR/out"
 chown 1000:1000 "$DIR/rt" "$DIR/home" "$DIR/out"
 chmod 700 "$DIR/rt"
@@ -606,6 +674,12 @@ impl FakeHost {
 
     /// Runs `playpen ARGS` as fake user 1000 with setpriv's `groups` option.
     fn run(&self, groups: &str, args: &[&str]) -> Output {
+        self.run_env(groups, &[], args)
+    }
+
+    /// As [`FakeHost::run`], with `env` set for the fake host's script
+    /// (`FAKE_USR_SUBMOUNT=1` mounts a tmpfs on `/usr/share` first).
+    fn run_env(&self, groups: &str, env: &[(&str, &str)], args: &[&str]) -> Output {
         let ((u_start, u_count), (g_start, g_count)) = ranges().unwrap_or_default();
         let me = nix::unistd::getuid().as_raw();
         let my_gid = nix::unistd::getgid().as_raw();
@@ -622,6 +696,7 @@ impl FakeHost {
             .arg(FAKE_PORT)
             .arg(groups)
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(&self.dir.0)
             .stdin(Stdio::null())
             .output()
@@ -635,14 +710,15 @@ fn native_egress_through_pasta_reaches_the_approved_address_only() {
         return;
     };
     let approved = format!("198.51.100.7:{FAKE_PORT}/tcp");
-    let denied = format!("198.51.100.8:{FAKE_PORT}/tcp");
+    // Playpen's probe is not in the private root (bn-2hv): bash's /dev/tcp
+    // tries each address, and prints what the probe would.
     let inner = format!(
-        "\"$0\" probe reach --format json --try {approved} --try {denied}; \
-         /usr/bin/nft flush ruleset; echo flush=$?; \
-         \"$0\" probe reach --format json --try {denied}"
+        "try() {{ if timeout 2 bash -c \"exec 3<>/dev/tcp/$1/{FAKE_PORT}\"; then r=true; else r=false; fi; \
+         printf '{{\"target\":\"%s:{FAKE_PORT}/tcp\",\"reached\":%s}}\\n' \"$1\" \"$r\"; }}; \
+         try 198.51.100.7; try 198.51.100.8; \
+         /usr/bin/nft flush ruleset; echo flush=$?; try 198.51.100.8"
     );
     let report_path = host.path("out/report.json");
-    let bin = host.bin.to_str().unwrap_or("");
     let out = host.run(
         "--clear-groups",
         &[
@@ -654,10 +730,9 @@ fn native_egress_through_pasta_reaches_the_approved_address_only() {
             "--report",
             report_path.to_str().unwrap_or(""),
             "--",
-            "sh",
+            "bash",
             "-c",
             &inner,
-            bin,
         ],
     );
     let stdout = text(&out.stdout);
@@ -702,7 +777,9 @@ fn a_workload_group_the_caller_also_holds_is_refused() {
     // The fake user holds group 2999, the top of its subgid range: the command
     // would keep that group's access to the caller's files.
     let file = host.path("group-only");
-    let script = format!("cat '{}'", file.display());
+    // The file is outside the private root too (bn-2hv); `started` shows
+    // whether the run began at all.
+    let script = format!("cat '{}'; echo started", file.display());
     let args = [
         "run",
         "--profile",
@@ -724,7 +801,267 @@ fn a_workload_group_the_caller_also_holds_is_refused() {
     assert!(stderr.contains("group ID 2999"), "{stderr}");
     assert!(stderr.contains("one of your groups"), "{stderr}");
     assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(
+        !text(&out.stdout).contains("started"),
+        "{}",
+        text(&out.stdout)
+    );
     // Twin: without that group, the same run starts.
     let out = host.run("--groups=1000", &args);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("started"),
+        "{}",
+        text(&out.stdout)
+    );
+}
+
+/// Which of `bin`, `lib`, `lib64` and `sbin` the host has, as links or
+/// directories: the private root has the same.
+fn host_top_dirs() -> Vec<&'static str> {
+    ["bin", "lib", "lib64", "sbin"]
+        .into_iter()
+        .filter(|d| std::fs::symlink_metadata(format!("/{d}")).is_ok())
+        .collect()
+}
+
+#[test]
+fn native_sees_only_the_root_playpen_built() {
+    require_native!();
+    let home = std::env::var("HOME").unwrap_or_default();
+    assert!(
+        Path::new(&home).is_dir(),
+        "the caller's HOME {home:?} must exist for this test"
+    );
+    let script = format!(
+        "echo \"root: $(ls -A / | tr '\\n' ' ')\"; echo \"etc: $(ls -A /etc | tr '\\n' ' ')\"; \
+         test -e '{home}' && echo home=present || echo home=absent; \
+         echo \"procs: $(ls /proc | grep -c '^[0-9][0-9]*$')\"; \
+         touch /usr/playpen-probe; echo usr=$?; touch /playpen-probe; echo root=$?; \
+         touch /tmp/probe && echo tmp=0; test -w \"$PWD\" && echo cwd=0 pwd=$PWD; \
+         getent hosts svc.example; echo lookup=$?"
+    );
+    let before = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let args = [
+        "--allow",
+        "192.0.2.1:80/tcp",
+        "--host",
+        "svc.example=192.0.2.1",
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ];
+    let native = run("native", &args);
+    let after = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let stdout = text(&native.stdout);
+    let stderr = text(&native.stderr);
+    assert_eq!(native.status.code(), Some(0), "{stderr}");
+    let line = |k: &str| {
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .unwrap_or("missing")
+            .trim()
+            .to_owned()
+    };
+    let want = playpen::root::expected_entries(&host_top_dirs());
+    assert_eq!(line("root:"), want.join(" "), "{stdout}");
+    let mut etc = vec!["group", "hosts", "passwd", "resolv.conf"];
+    if Path::new("/etc/nsswitch.conf").exists() {
+        etc.push("nsswitch.conf");
+    }
+    etc.sort_unstable();
+    assert_eq!(line("etc:"), etc.join(" "), "{stdout}");
+    assert!(stdout.contains("home=absent"), "{stdout}");
+    let procs: usize = line("procs:").parse().unwrap_or(usize::MAX);
+    assert!(
+        (1..=8).contains(&procs),
+        "/proc lists {procs} processes: {stdout}"
+    );
+    assert!(stdout.contains("usr=1"), "{stdout}");
+    assert!(stderr.contains("Read-only file system"), "{stderr}");
+    assert!(stdout.contains("root=1"), "{stdout}");
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+    assert!(stdout.contains("tmp=0"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("cwd=0 pwd={}", playpen::root::HOME)),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("192.0.2.1") && stdout.contains("lookup=0"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.contains("private root: the host's /usr read-only"),
+        "{stderr}"
+    );
+    assert_eq!(before, after, "the caller's mount table changed");
+    // Twin: the default profile shows the host's tree.
+    let default = run("default", &args);
+    let stdout = text(&default.stdout);
+    assert_eq!(default.status.code(), Some(0), "{}", text(&default.stderr));
+    assert!(stdout.contains("home=present"), "{stdout}");
+    assert!(stdout.contains("lookup=0"), "{stdout}");
+}
+
+#[test]
+fn native_masks_a_hidden_path_the_root_brings_in_even_through_a_host_link() {
+    require_native!();
+    // A file every root has, below /usr; reached by its own path and through
+    // a link on the host that exists only outside.
+    let target = ["/usr/lib/os-release", "/usr/bin/env"]
+        .into_iter()
+        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .unwrap_or_else(|| panic!("no file to hide below /usr"));
+    let dir = Scratch::new("hide", 0o755);
+    let link = dir.0.join("link");
+    std::os::unix::fs::symlink(target, &link).unwrap_or_else(|e| panic!("{e}"));
+    let script = format!("wc -c < {target}");
+    for hide in [target.to_owned(), link.display().to_string()] {
+        let out = run(
+            "native",
+            &["--no-network", "--hide", &hide, "--", "sh", "-c", &script],
+        );
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{stderr}");
+        assert_eq!(
+            text(&out.stdout).trim(),
+            "0",
+            "--hide {hide}: the file is readable"
+        );
+        assert!(
+            stderr.contains(&format!("hidden: {hide} (masked where")),
+            "{stderr}"
+        );
+    }
+    // Twin: without --hide the file is there.
+    let out = run("native", &["--no-network", "--", "sh", "-c", &script]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_ne!(text(&out.stdout).trim(), "0", "{}", text(&out.stdout));
+}
+
+#[test]
+fn native_stops_when_a_hidden_path_cannot_be_resolved_and_skips_an_absent_one() {
+    require_native!();
+    // /root is not searchable by an unmapped user here (root-owned, no
+    // permission for others): not even I can resolve a path below it.
+    let root_closed = std::fs::metadata("/root")
+        .is_ok_and(|m| m.uid() == 0 && m.permissions().mode() & 0o001 == 0);
+    if !root_closed {
+        eprintln!("SKIPPED: /root is searchable by others on this host");
+        return;
+    }
+    let script = ["--", "sh", "-c", "echo command-ran"];
+    let mut args = vec!["--no-network", "--hide", "/root/playpen-hide-probe"];
+    args.extend(script);
+    let out = run("native", &args);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("cannot resolve --hide /root/playpen-hide-probe"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Permission denied"), "{stderr}");
+    assert!(
+        !text(&out.stdout).contains("command-ran"),
+        "the command ran"
+    );
+    // Twin: a path that does not exist at all is not in the root either,
+    // and the run goes on.
+    let mut args = vec!["--no-network", "--hide", "/playpen-no-such-path/x"];
+    args.extend(script);
+    let out = run("native", &args);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "command-ran\n");
+}
+
+#[test]
+fn native_refuses_a_directory_as_a_standard_stream_and_default_runs() {
+    require_native!();
+    let dir = Scratch::new("stdio", 0o755);
+    let open = || std::fs::File::open(&dir.0).unwrap_or_else(|e| panic!("{e}"));
+    for (which, profile) in [
+        ("stdin", "native"),
+        ("stdout", "native"),
+        ("stdin", "default"),
+    ] {
+        let mut cmd = Command::new(BIN);
+        cmd.args([
+            "run",
+            "--profile",
+            profile,
+            "--no-network",
+            "--",
+            "sh",
+            "-c",
+            "echo ran >&2",
+        ]);
+        if which == "stdin" {
+            cmd.stdin(Stdio::from(open()));
+        } else {
+            cmd.stdin(Stdio::null()).stdout(Stdio::from(open()));
+        }
+        let out = cmd
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        let stderr = text(&out.stderr);
+        if profile == "native" {
+            assert_ne!(out.status.code(), Some(0), "{which}: {stderr}");
+            let name = if which == "stdin" {
+                "standard input"
+            } else {
+                "standard output"
+            };
+            assert!(
+                stderr.contains(&format!("{name} is a directory")),
+                "{stderr}"
+            );
+            assert!(
+                !stderr.lines().any(|l| l == "ran"),
+                "{which}: the command ran"
+            );
+        } else {
+            assert_eq!(out.status.code(), Some(0), "default: {stderr}");
+            assert!(stderr.lines().any(|l| l == "ran"), "default: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn native_refuses_a_usr_with_a_mount_below_it() {
+    let Some(host) = FakeHost::new("submount") else {
+        return;
+    };
+    let args = [
+        "run",
+        "--profile",
+        "native",
+        "--no-network",
+        "--",
+        "sh",
+        "-c",
+        "echo started",
+    ];
+    let out = host.run_env("--clear-groups", &[("FAKE_USR_SUBMOUNT", "1")], &args);
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("/usr has mounts below it (/usr/share)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(
+        !text(&out.stdout).contains("started"),
+        "{}",
+        text(&out.stdout)
+    );
+    // Twin: the same fake host without the mount below /usr runs.
+    let out = host.run("--clear-groups", &args);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stdout).contains("started"),
+        "{}",
+        text(&out.stdout)
+    );
 }
