@@ -200,6 +200,10 @@ pub struct Plan {
     /// With `--profile native`: the command runs as this subordinate ID,
     /// not as the caller ([`crate::identity`]).
     pub workload: Option<crate::identity::Workload>,
+    /// `--profile native`: the private root and the allowlisted
+    /// environment; the command's ID is [`Plan::workload`]'s, or the
+    /// caller's without one (`--identity caller`).
+    pub native: bool,
     /// With `--profile native`: the command's private home
     /// ([`crate::root::home_for`]).
     pub home: Option<PathBuf>,
@@ -2902,7 +2906,7 @@ fn stage_i(
         None::<&str>,
     )
     .map_err(|e| format!("cannot mount /proc for the new PID namespace: {e}"))?;
-    if plan.workload.is_some() {
+    if plan.native {
         // --profile native: a root Playpen built, with nothing of the host's
         // tree but what crate::root lists. The guards and socket covers of
         // setup_files have nothing to act on there; --hide still does for
@@ -2915,7 +2919,13 @@ fn stage_i(
                 resolv: &files.resolv,
                 nsswitch: files.nsswitch.as_deref(),
             },
-            crate::identity::INNER,
+            // The command's ID as I sees it: INNER, or with --identity caller
+            // root of C's namespace, which X maps back to the caller.
+            if plan.workload.is_some() {
+                crate::identity::INNER
+            } else {
+                0
+            },
             plan.home
                 .as_deref()
                 .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME)),
@@ -3777,7 +3787,7 @@ fn exec_command(
         .map_err(|e| format!("cannot unblock signals: {e}"))?;
     let (program, args) = plan.command.split_first().ok_or("no command was given")?;
     let mut cmd = Command::new(program);
-    if plan.workload.is_some() {
+    if plan.native {
         // --profile native: the allowlisted environment, built inside the
         // private root so PATH keeps only what exists there.
         let home = plan

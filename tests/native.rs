@@ -545,36 +545,161 @@ fn inside_a_user_namespace_with_one_id_native_is_refused_and_default_runs() {
     require_native!();
     let uid = nix::unistd::getuid().to_string();
     let gid = nix::unistd::getgid().to_string();
-    let wrap = |profile: &str| {
+    let wrap = |args: &[&str]| {
         Command::new("unshare")
             .args([
                 "--user",
                 &format!("--map-user={uid}"),
                 &format!("--map-group={gid}"),
             ])
-            .args([
-                BIN,
-                "run",
-                "--profile",
-                profile,
-                "--no-network",
-                "--",
-                "true",
-            ])
+            .args([BIN, "run"])
+            .args(args)
+            .args(["--no-network", "--", "sh", "-c", "echo command-ran"])
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("cannot run unshare: {e}"))
     };
-    let native = wrap("native");
+    // Refused before anything runs, naming the namespace (bn-2dz), not at
+    // the mapping helper.
+    let native = wrap(&["--profile", "native"]);
     let stderr = text(&native.stderr);
     assert_ne!(native.status.code(), Some(0), "{stderr}");
     assert!(
-        stderr.contains("cannot map the command's user ID"),
+        stderr.contains("runs inside a user namespace that maps only one uid"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--identity caller"), "{stderr}");
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(!text(&native.stdout).contains("command-ran"));
+    // The explicit fallback runs there, as the caller.
+    let caller = wrap(&["--profile", "native", "--identity", "caller"]);
+    assert_eq!(caller.status.code(), Some(0), "{}", text(&caller.stderr));
+    assert_eq!(text(&caller.stdout), "command-ran\n");
+    let default = wrap(&["--profile", "default"]);
+    assert_eq!(default.status.code(), Some(0), "{}", text(&default.stderr));
+}
+
+#[test]
+fn under_no_new_privs_native_is_refused_and_the_caller_identity_runs_and_says_so() {
+    require_native!();
+    let setpriv = |extra: &[&str], json: bool| {
+        let mut cmd = Command::new("setpriv");
+        cmd.args(["--no-new-privs", BIN, "run", "--profile", "native"])
+            .args(extra)
+            .arg("--no-network");
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.args(["--", "sh", "-c", "echo command-ran; id -u"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run setpriv: {e}"))
+    };
+    let refused = setpriv(&[], true);
+    let stderr = text(&refused.stderr);
+    assert_ne!(refused.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("already runs with no_new_privs"),
         "{stderr}"
     );
     assert!(stderr.contains("nothing was run"), "{stderr}");
-    let default = wrap("default");
-    assert_eq!(default.status.code(), Some(0), "{}", text(&default.stderr));
+    assert!(!stderr.contains("command-ran"), "{stderr}");
+    // The refusal's report claims no identity: no command had one.
+    let report = json_after(&text(&refused.stdout));
+    assert_eq!(report["outcome"], "refused", "{report}");
+    assert!(report.get("identity").is_none(), "{report}");
+    // Twin: the same run without setpriv starts, as the subordinate ID.
+    let plain = run(
+        "native",
+        &[
+            "--no-network",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "echo command-ran",
+        ],
+    );
+    assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
+    let report = json_after(&text(&plain.stdout));
+    assert_eq!(report["identity"], "subordinate", "{}", text(&plain.stdout));
+    // The explicit fallback starts under no_new_privs, as the caller, and
+    // says so on the start line and in the report.
+    let caller = setpriv(&["--identity", "caller"], true);
+    let stderr = text(&caller.stderr);
+    assert_eq!(caller.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("the command runs as you (--identity caller)"),
+        "{stderr}"
+    );
+    // With --json the command's own output goes to stderr.
+    let uid = nix::unistd::getuid().to_string();
+    assert!(stderr.lines().any(|l| l == "command-ran"), "{stderr}");
+    assert!(stderr.lines().any(|l| l == uid), "{stderr}");
+    let stdout = text(&caller.stdout);
+    assert_eq!(json_after(&stdout)["identity"], "caller", "{stdout}");
+}
+
+#[test]
+fn identity_caller_needs_the_native_profile() {
+    let out = run(
+        "default",
+        &["--identity", "caller", "--no-network", "--", "true"],
+    );
+    let stderr = text(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains("--identity caller applies only to --profile native"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn doctor_shows_each_condition_of_the_separate_id() {
+    let out = Command::new(BIN)
+        .args(["doctor", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run doctor: {e}"));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("doctor --json: {e}: {}", text(&out.stdout)));
+    let names: Vec<&str> = v["native"].as_array().map_or_else(Vec::new, |a| {
+        a.iter().filter_map(|c| c["name"].as_str()).collect()
+    });
+    assert_eq!(
+        names,
+        [
+            "native: no_new_privs",
+            "native: user namespace shape",
+            "native: subordinate ranges",
+            "native: user namespace",
+            "native: IDs not yours",
+            "native: newuidmap",
+            "native: newgidmap",
+        ],
+        "{v}"
+    );
+    // This host runs native (skip_reason is None): every condition holds.
+    if skip_reason().is_none() {
+        for c in v["native"].as_array().into_iter().flatten() {
+            assert_eq!(c["ok"], true, "{c}");
+        }
+    }
+    // Under no_new_privs the first condition says so.
+    let out = Command::new("setpriv")
+        .args(["--no-new-privs", BIN, "doctor", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run setpriv: {e}"));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    assert_eq!(v["native"][0]["ok"], false, "{v}");
+    assert!(
+        v["native"][0]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no_new_privs"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -1238,4 +1363,12 @@ echo "helper=$h readable=$r leaks=$l""#;
         "helper environ unreadable: {stdout}"
     );
     assert_eq!(fields.get(2), Some(&"leaks=0"), "{stdout}");
+}
+
+/// The JSON report that follows the command's own lines on stdout.
+fn json_after(stdout: &str) -> serde_json::Value {
+    stdout
+        .find("{\n")
+        .and_then(|i| serde_json::from_str(&stdout[i..]).ok())
+        .unwrap_or_default()
 }

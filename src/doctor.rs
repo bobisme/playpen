@@ -714,6 +714,20 @@ fn vsock_check(run_args: &[&str]) -> Check {
     }
 }
 
+/// The conditions of `--profile native`'s separate ID. The profile is not
+/// released: they are shown, and do not change whether the default profile
+/// is available.
+fn native_checks() -> Vec<Check> {
+    crate::identity::conditions()
+        .into_iter()
+        .map(|c| Check {
+            name: c.name,
+            ok: c.ok,
+            detail: c.detail,
+        })
+        .collect()
+}
+
 /// Runs every check and prints the result. Returns the exit status.
 #[must_use]
 pub fn run(mode: Mode, json: bool) -> i32 {
@@ -816,7 +830,8 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
 
     let ok = checks.iter().all(|c| c.ok);
     let capability = capability(mode, prereqs_ok, prereq_detail, &probes);
-    print_result(mode, ok, &capability, &checks, &probes, format);
+    let native = native_checks();
+    print_result(mode, ok, &capability, &checks, &probes, &native, format);
     i32::from(!ok)
 }
 
@@ -860,6 +875,7 @@ fn print_result(
     capability: &Capability,
     checks: &[Check],
     probes: &[ProbeResult],
+    native: &[Check],
     format: Format,
 ) {
     if format == Format::Json {
@@ -870,7 +886,7 @@ fn print_result(
                 "mode": mode,
                 "capability": capability,
                 "probes": probes,
-                "checks": checks, "advice": [],
+                "checks": checks, "native": native, "advice": [],
             })
         );
     } else if format == Format::Text {
@@ -886,6 +902,14 @@ fn print_result(
         for p in probes.iter().filter(|p| p.status == "untested") {
             outln!("{}  untested  {}", p.name, p.detail);
         }
+        for c in native {
+            outln!(
+                "{}  {}  {}",
+                c.name,
+                if c.ok { "ok" } else { "unavailable" },
+                c.detail
+            );
+        }
     } else {
         for c in checks {
             outln!(
@@ -899,6 +923,14 @@ fn print_result(
             if probe.status == "untested" {
                 outln!("untested {}: {}", probe.name, probe.detail);
             }
+        }
+        for c in native {
+            outln!(
+                "{} {}: {}",
+                if c.ok { "ok  " } else { "no  " },
+                c.name,
+                c.detail
+            );
         }
         outln!(
             "{}",

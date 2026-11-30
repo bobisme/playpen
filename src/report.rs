@@ -131,6 +131,14 @@ pub struct Report {
     /// (`--without-landlock`: hidden under `/run`, `/tmp`, `/var/tmp` and
     /// the runtime directory only).
     pub socket_guard: &'static str,
+    /// Under `--profile native`, whose IDs the command had: `"subordinate"`
+    /// (an ID from the caller's subordinate range) or `"caller"`
+    /// (`--identity caller`). Present only when the command is known to
+    /// have run (`startup_evidence` is `exec_and_exit`): absent on a
+    /// refusal, a setup failure, a signal, and under the default profile,
+    /// where it is always the caller's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<&'static str>,
     /// The sandbox's VSOCK mode, as playpen read it in the sandbox's
     /// network namespace (see [`crate::vsock::Mode::name`]): `"local"`,
     /// `"unavailable"`, `"not_confined"`, or `"global"` when the run
@@ -629,6 +637,7 @@ mod tests {
             lookups: Some(Lookups::default()),
             lookups_error: None,
             socket_guard: "landlock",
+            identity: None,
             vsock: Some("local"),
             exposed: vec![],
             display: false,

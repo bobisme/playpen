@@ -381,6 +381,12 @@ struct RunArgs {
     /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
     #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
     profile: Profile,
+    /// Not released yet: with --profile native, `caller` runs the command as
+    /// you instead of as a subordinate ID, with the rest of the profile; for
+    /// a host where the separate ID is not available (`playpen doctor` says
+    /// why). The start line and the report say which.
+    #[arg(long, hide = true, value_enum, default_value_t = Identity::Subordinate)]
+    identity: Identity,
     /// Test aid: re-read the pass every MS milliseconds (50 up to the
     /// default interval; never longer).
     #[arg(long = "pass-recheck-ms", hide = true, value_name = "MS")]
@@ -698,8 +704,11 @@ struct Checked {
     exposed: Vec<PathBuf>,
     /// The display sockets among them.
     display: Vec<PathBuf>,
-    /// With `--profile native`: the command's subordinate ID.
+    /// With `--profile native`: the command's subordinate ID; `None` with
+    /// `--identity caller`.
     workload: Option<crate::identity::Workload>,
+    /// `--profile native`.
+    native: bool,
     /// `--env`.
     env: Vec<crate::environ::EnvArg>,
 }
@@ -834,13 +843,38 @@ impl Checked {
 /// Under `--profile native`: the command's IDs, once its standard streams
 /// are checked; `None` for the default profile.
 fn native_workload(args: &RunArgs) -> Result<Option<crate::identity::Workload>, String> {
-    match args.profile {
-        Profile::Default => Ok(None),
-        Profile::Native => {
+    match (args.profile, args.identity) {
+        (Profile::Default, Identity::Subordinate) => Ok(None),
+        (Profile::Default, Identity::Caller) => Err(
+            "--identity caller applies only to --profile native: the default profile already runs the command as you"
+                .into(),
+        ),
+        (Profile::Native, identity) => {
             sandbox::check_native_stdio()?;
-            crate::identity::resolve().map(Some)
+            match identity {
+                Identity::Subordinate => crate::identity::resolve().map(Some),
+                Identity::Caller => Ok(None),
+            }
         }
     }
+}
+
+/// The report's `identity` for a command known to have run.
+const fn ran_identity(args: &RunArgs) -> Option<&'static str> {
+    match (args.profile, args.identity) {
+        (Profile::Default, _) => None,
+        (Profile::Native, Identity::Subordinate) => Some("subordinate"),
+        (Profile::Native, Identity::Caller) => Some("caller"),
+    }
+}
+
+/// Whose IDs the command runs with under `--profile native` (`--identity`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Identity {
+    /// An ID from the caller's subordinate range ([`crate::identity`]).
+    Subordinate,
+    /// The caller's own, as under the default profile.
+    Caller,
 }
 
 /// The confinement profile of `run` (`--profile`).
@@ -856,7 +890,11 @@ enum Profile {
 /// the command is not the caller, so what only the caller can use would
 /// not work inside, and a run must not start without what was asked for.
 fn native_refusals(args: &RunArgs) -> Result<(), String> {
-    let other_user = "the command runs as another user";
+    let other_user = if args.identity == Identity::Caller {
+        "the private root has no path for it yet"
+    } else {
+        "the command runs as another user"
+    };
     for (given, option, why) in [
         (
             !args.expose.is_empty(),
@@ -1141,6 +1179,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         exposed,
         display,
         workload,
+        native: args.profile == Profile::Native,
         env,
     })
 }
@@ -1654,8 +1693,13 @@ fn start_line(
             "the command runs as user ID {} and group ID {} from your subordinate range, not as you (--profile native)",
             w.uid, w.gid
         ));
+    } else if c.native {
+        lines.push(
+            "the command runs as you (--identity caller): it can read and signal what you can, within the private root below"
+                .to_owned(),
+        );
     }
-    if c.workload.is_some() {
+    if c.native {
         lines.extend(native_root_clauses(c, args));
     } else {
         lines.extend(sockets_clauses(c, args));
@@ -1944,6 +1988,8 @@ fn base_report(args: &RunArgs) -> Report {
         } else {
             "landlock"
         },
+        // Set only once the command is known to have run (below).
+        identity: None,
         vsock: None,
         exposed: args
             .expose
@@ -2328,10 +2374,10 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         broker,
         state_dir,
         workload: checked.workload.clone(),
+        native: checked.native,
         home: checked
-            .workload
-            .as_ref()
-            .map(|_| crate::root::home_for(std::env::var_os("HOME").as_deref())),
+            .native
+            .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
         env: checked.env.clone(),
     };
     let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, args.private_tty);
@@ -2387,6 +2433,9 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         CommandStatus::Exited(c) => {
             report.startup_evidence = StartupEvidence::ExecAndExit;
             report.exit_code = Some(c);
+            // X takes these IDs and verifies them just before exec: with
+            // exec evidence the command had them.
+            report.identity = ran_identity(args);
             c
         }
         CommandStatus::Signaled(s) => {
