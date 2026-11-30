@@ -651,6 +651,14 @@ fn under_no_new_privs_native_is_refused_and_the_caller_identity_runs_and_says_so
     assert_eq!(plain.status.code(), Some(0), "{}", text(&plain.stderr));
     let report = json_after(&text(&plain.stdout));
     assert_eq!(report["identity"], "subordinate", "{}", text(&plain.stdout));
+    let me = u64::from(nix::unistd::getuid().as_raw());
+    assert_eq!(report["native"]["identity"], "subordinate", "{report}");
+    assert!(
+        report["native"]["host_uid"]
+            .as_u64()
+            .is_some_and(|u| u != me),
+        "{report}"
+    );
     // The explicit fallback starts under no_new_privs, as the caller, and
     // says so on the start line and in the report.
     let caller = setpriv(&["--identity", "caller"], true);
@@ -665,7 +673,17 @@ fn under_no_new_privs_native_is_refused_and_the_caller_identity_runs_and_says_so
     assert!(stderr.lines().any(|l| l == "command-ran"), "{stderr}");
     assert!(stderr.lines().any(|l| l == uid), "{stderr}");
     let stdout = text(&caller.stdout);
-    assert_eq!(json_after(&stdout)["identity"], "caller", "{stdout}");
+    let caller_report = json_after(&stdout);
+    assert_eq!(caller_report["identity"], "caller", "{stdout}");
+    // The IDs X reported once its drop was verified: the caller's.
+    let n = &caller_report["native"];
+    assert_eq!(n["identity"], "caller", "{n}");
+    assert_eq!(n["host_uid"].as_u64(), Some(me), "{n}");
+    assert_eq!(
+        n["host_gid"].as_u64(),
+        Some(u64::from(nix::unistd::getgid().as_raw())),
+        "{n}"
+    );
 }
 
 #[test]
@@ -2881,6 +2899,11 @@ fn native_memory_ceiling_kills_an_overrun_and_says_so() {
     assert!(!stderr.lines().any(|l| l == "touched"), "{stdout}{stderr}");
     let r = &report["resources"];
     assert_eq!(r["memory_max"], 256u64 << 20, "{report}");
+    assert_eq!(
+        report["native"]["limits_reached"],
+        serde_json::json!(["memory"]),
+        "{report}"
+    );
     assert!(r["oom_kills"].as_u64().is_some_and(|n| n >= 1), "{report}");
     assert!(
         r["ceiling_ooms"].as_u64().is_some_and(|n| n >= 1),
@@ -2903,6 +2926,11 @@ fn native_memory_ceiling_kills_an_overrun_and_says_so() {
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.lines().any(|l| l == "touched"), "{stdout}{stderr}");
     assert_eq!(report["resources"]["oom_kills"], 0, "{report}");
+    assert_eq!(
+        report["native"]["limits_reached"],
+        serde_json::json!([]),
+        "{report}"
+    );
     assert!(!stderr.contains("ran out of memory"), "{stderr}");
 }
 
@@ -2925,12 +2953,22 @@ fn native_task_ceiling_refuses_tasks_past_it() {
         r["tasks_refused"].as_u64().is_some_and(|n| n >= 1),
         "{report}"
     );
+    assert_eq!(
+        report["native"]["limits_reached"],
+        serde_json::json!(["tasks"]),
+        "{report}"
+    );
 
     let (_, _, report, stderr) = limited_run(&[], &spawn);
     let r = &report["resources"];
     assert_eq!(r["tasks_max"], 4096, "{stderr}");
     assert!(r["tasks_peak"].as_u64().is_some_and(|n| n > 30), "{report}");
     assert_eq!(r["tasks_refused"], 0, "{report}");
+    assert_eq!(
+        report["native"]["limits_reached"],
+        serde_json::json!([]),
+        "{report}"
+    );
 }
 
 /// During a run the run's group holds the requested ceilings, with no
@@ -3796,4 +3834,202 @@ time.sleep(30)
     slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
     drop(held);
     let _ = std::fs::remove_dir_all(&rt);
+}
+
+/// The report says what confined a native run, and it matches what the
+/// kernel shows while the run is alive: the command's host user and group
+/// IDs and its memory ceiling; it claims self diagnostics only (bn-1ze).
+/// Twin: a default-profile report has no `native` object.
+#[test]
+fn the_report_names_the_native_layers_as_the_live_run_has_them() {
+    use std::io::BufRead as _;
+    require_native!();
+    let dir = Scratch::new("report-layers", 0o700);
+    let report = dir.0.join("report.json");
+    let granted = dir.0.join("granted.txt");
+    std::fs::write(&granted, "x").unwrap_or_else(|e| panic!("{e}"));
+    let ws = dir.0.join("ws");
+    std::fs::create_dir(&ws).unwrap_or_else(|e| panic!("{e}"));
+    let token = format!("layers-{}", std::process::id());
+    let extra_top = ["/srv", "/opt"]
+        .into_iter()
+        .find(|d| Path::new(d).is_dir())
+        .unwrap_or_else(|| panic!("this test needs /srv or /opt on the host"));
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--memory-max",
+            "300M",
+        ])
+        .arg("--ro")
+        .arg(&granted)
+        // A top-level directory the root has no other reason to have
+        // (review cr-d15j48).
+        .args(["--ro", extra_top])
+        .arg("--workspace-copy")
+        .arg(&ws)
+        .arg("--report")
+        .arg(&report)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            &format!("echo ready; read x; true {token}"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let mut line = String::new();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap_or_else(|| panic!("stdout")));
+    out.read_line(&mut line).unwrap_or_else(|e| panic!("{e}"));
+    let me = nix::unistd::getuid().as_raw();
+    // The command's sh: it has the token and is not playpen (the caller's).
+    let command = processes_with(&token, false)
+        .into_iter()
+        .find(|pid| real_ids(pid).0 != me);
+    let live_ids = command.as_deref().map(real_ids);
+    let live_max = command.as_deref().map(|pid| {
+        let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let path = cg
+            .lines()
+            .find_map(|l| l.strip_prefix("0::"))
+            .unwrap_or_default();
+        std::fs::read_to_string(
+            Path::new("/sys/fs/cgroup")
+                .join(path.trim_start_matches('/'))
+                .join("memory.max"),
+        )
+        .unwrap_or_default()
+        .trim()
+        .to_owned()
+    });
+    drop(child.stdin.take());
+    let done = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let stderr = text(&done.stderr);
+    assert_eq!(line, "ready\n", "{stderr}");
+    assert!(done.status.success(), "{stderr}");
+    let rep: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_default())
+            .unwrap_or_default();
+    let n = &rep["native"];
+    let (uid, gid) = live_ids.unwrap_or_else(|| panic!("no command process found: {stderr}"));
+    assert_eq!(n["host_uid"].as_u64(), Some(u64::from(uid)), "{n}");
+    assert_eq!(n["host_gid"].as_u64(), Some(u64::from(gid)), "{n}");
+    assert_ne!(uid, me);
+    assert_eq!(
+        rep["resources"]["memory_max"]
+            .as_u64()
+            .map(|m| m.to_string()),
+        live_max,
+        "{rep}"
+    );
+    assert_layers(n);
+    assert_installed(&rep, &granted);
+    let entries = rep["native"]["root"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for top in [&extra_top[1..], "usr", "home", "tmp"] {
+        assert!(entries.iter().any(|e| e == top), "{top}: {entries:?}");
+    }
+    assert!(rep["native"]["root"].get("entries_error").is_none());
+    assert!(!rep.to_string().contains("observed"), "{rep}");
+    assert!(stderr.contains("(effects not assessed)"), "{stderr}");
+}
+
+/// The native object's fixed claims and layers.
+fn assert_layers(n: &serde_json::Value) {
+    assert_eq!(n["profile"], "native");
+    assert_eq!(n["identity"], "subordinate");
+    assert_eq!(n["observation"], "self diagnostics");
+    assert_eq!(n["effect_coverage"], "not_assessed");
+    assert_eq!(
+        n["landlock"]["abi"].as_u64(),
+        playpen::landlock::abi().map(u64::from)
+    );
+    let usr = n["landlock"]["rules"]
+        .as_array()
+        .and_then(|r| r.iter().find(|x| x["path"] == "/usr"))
+        .unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(
+        usr["rights"],
+        serde_json::json!(["EXECUTE", "READ_FILE", "READ_DIR"])
+    );
+    assert!(
+        n["seccomp"]["instructions"].as_u64().unwrap_or(0) > 10,
+        "{n}"
+    );
+    let ours = playpen::seccomp::program().unwrap_or_default();
+    assert_eq!(
+        n["seccomp"]["digest"],
+        playpen::seccomp::digest(&ours),
+        "{n}"
+    );
+    assert_eq!(
+        n["seccomp"]["instructions"].as_u64(),
+        u64::try_from(ours.len()).ok(),
+        "{n}"
+    );
+    assert!(n["seccomp"].get("error").is_none(), "{n}");
+    assert!(
+        n["root"]["entries"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|x| x == "usr")),
+        "{n}"
+    );
+    assert_eq!(n["limits_reached"], serde_json::json!([]));
+}
+
+/// A default-profile report has no `native` object (bn-1ze).
+#[test]
+fn a_default_report_has_no_native_object() {
+    require_native!();
+    let dir = Scratch::new("report-default", 0o700);
+    let report = dir.0.join("report.json");
+    let out = Command::new(BIN)
+        .args(["run", "--no-network", "--report"])
+        .arg(&report)
+        .args(["--", "true"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let rep: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_default())
+            .unwrap_or_default();
+    assert!(rep.get("native").is_none(), "{rep}");
+    assert!(rep.get("outcome").is_some(), "{rep}");
+}
+
+/// The rules as installed and the copy's disposition (review cr-d15j48).
+fn assert_installed(rep: &serde_json::Value, granted: &Path) {
+    // As installed: `/` with REFER first, a granted file with the rights a
+    // file can have only, the workspace copy gone (review cr-d15j48).
+    let n = &rep["native"];
+    let rules = n["landlock"]["rules"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(
+        rules.first(),
+        Some(&serde_json::json!({"path": "/", "rights": ["REFER"]})),
+        "{n}"
+    );
+    let file = rules
+        .iter()
+        .find(|r| r["path"] == granted.to_str().unwrap_or("-"))
+        .unwrap_or_else(|| panic!("{n}"));
+    assert_eq!(
+        file["rights"],
+        serde_json::json!(["EXECUTE", "READ_FILE"]),
+        "{n}"
+    );
+    assert!(n["landlock"].get("error").is_none(), "{n}");
+    assert_eq!(n["workspace"], "copy, discarded", "{n}");
+    assert_eq!(rep["workspace"]["removed"], true);
 }

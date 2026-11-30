@@ -45,7 +45,7 @@ const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: libc::c_int = 1;
 /// `LANDLOCK_ACCESS_FS_REFER` (ABI 2): rename or link into another directory.
 const ACCESS_FS_REFER: u64 = 1 << 13;
-const ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
+pub const ACCESS_FS_RESOLVE_UNIX: u64 = 1 << 16;
 const SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
 
 /// `struct landlock_ruleset_attr`.
@@ -256,6 +256,16 @@ pub const DEV: u64 = FS_READ_FILE | FS_WRITE_FILE | FS_READ_DIR | FS_IOCTL_DEV;
 /// there stays out of reach, as everywhere else.
 pub const OWN: u64 = ACCESS_FS_ALL & !(FS_MAKE_CHAR | FS_MAKE_BLOCK | ACCESS_FS_RESOLVE_UNIX);
 
+/// The names of the file system rights in `access`.
+#[must_use]
+pub fn right_names(access: u64) -> Vec<&'static str> {
+    FS_RIGHTS
+        .iter()
+        .filter(|(bit, _, _)| access & bit != 0)
+        .map(|(_, name, _)| *name)
+        .collect()
+}
+
 /// The names of the file system rights the native profile handles that
 /// Landlock ABI `abi` does not have; empty when it has them all.
 #[must_use]
@@ -297,8 +307,52 @@ pub fn native_rules(
     rules
 }
 
+/// The rules [`restrict_native`] installs for `rules` and `exposed`.
+///
+/// In order: `/` with `REFER` only; each of `rules`, a file's keeping only the
+/// rights a file can have, and `/bin`, `/lib`, `/lib64` and `/sbin` left
+/// out where `is_dir` says they do not exist; each of `exposed` with
+/// `RESOLVE_UNIX`. The report lists the same (bn-1ze, review cr-d15j48).
+///
+/// # Errors
+/// When `is_dir` fails for a path that is not optional.
+pub fn installed_native(
+    rules: &[(PathBuf, u64)],
+    exposed: &[PathBuf],
+    is_dir: impl Fn(&Path) -> std::io::Result<bool>,
+) -> Result<Vec<(PathBuf, u64)>, String> {
+    // As in `restrict`: reparenting stays allowed where it gives no right.
+    let mut out = vec![(PathBuf::from("/"), ACCESS_FS_REFER)];
+    for (path, access) in rules {
+        let optional = ["/bin", "/lib", "/lib64", "/sbin"]
+            .iter()
+            .any(|p| path == Path::new(p));
+        let dir = match is_dir(path) {
+            Ok(d) => d,
+            Err(_) if optional => continue,
+            Err(e) => {
+                return Err(format!(
+                    "cannot add a Landlock rule for {}: {e}",
+                    path.display()
+                ));
+            }
+        };
+        out.push((
+            path.clone(),
+            if dir {
+                *access
+            } else {
+                access & FS_FILE_RIGHTS
+            },
+        ));
+    }
+    out.extend(exposed.iter().map(|p| (p.clone(), ACCESS_FS_RESOLVE_UNIX)));
+    Ok(out)
+}
+
 /// Restricts this process and everything it starts to `rules` (from
-/// [`native_rules`]).
+/// [`native_rules`]); returns the rules it installed, as
+/// [`installed_native`] lists them.
 ///
 /// No other file right anywhere, no connection to a Unix socket created
 /// outside but at or below `exposed`, no abstract Unix socket of the
@@ -309,7 +363,10 @@ pub fn native_rules(
 ///
 /// # Errors
 /// When the kernel refuses any step; the caller must not run the command.
-pub fn restrict_native(rules: &[(PathBuf, u64)], exposed: &[PathBuf]) -> Result<(), String> {
+pub fn restrict_native(
+    rules: &[(PathBuf, u64)],
+    exposed: &[PathBuf],
+) -> Result<Vec<(PathBuf, u64)>, String> {
     let attr = RulesetAttr {
         handled_access_fs: ACCESS_FS_ALL,
         handled_access_net: 0,
@@ -331,38 +388,16 @@ pub fn restrict_native(rules: &[(PathBuf, u64)], exposed: &[PathBuf]) -> Result<
     // SAFETY: the kernel just returned this descriptor to us; nothing else
     // owns it.
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd) };
-    // As in `restrict`: reparenting stays allowed where it gives no right.
-    add_rule(&ruleset, Path::new("/"), ACCESS_FS_REFER)?;
-    for (path, access) in rules {
-        let optional = ["/bin", "/lib", "/lib64", "/sbin"]
-            .iter()
-            .any(|p| path == Path::new(p));
-        let meta = match std::fs::metadata(path) {
-            Ok(m) => m,
-            Err(_) if optional => continue,
-            Err(e) => {
-                return Err(format!(
-                    "cannot add a Landlock rule for {}: {e}",
-                    path.display()
-                ));
-            }
-        };
-        let access = if meta.is_dir() {
-            *access
-        } else {
-            access & FS_FILE_RIGHTS
-        };
-        add_rule(&ruleset, path, access)?;
-    }
-    for path in exposed {
-        add_rule(&ruleset, path, ACCESS_FS_RESOLVE_UNIX)?;
+    let installed = installed_native(rules, exposed, |p| std::fs::metadata(p).map(|m| m.is_dir()))?;
+    for (path, access) in &installed {
+        add_rule(&ruleset, path, *access)?;
     }
     // SAFETY: plain syscall on a descriptor we own, flags 0.
     let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) };
     if rc != 0 {
         return Err(format!("landlock_restrict_self: {}", Errno::last()));
     }
-    Ok(())
+    Ok(installed)
 }
 
 #[cfg(test)]
@@ -435,6 +470,36 @@ mod tests {
             return 5;
         }
         0
+    }
+
+    /// The installed list: `/` with REFER first, a file's directory rights
+    /// dropped, a missing optional path left out, a missing other one an
+    /// error, the exposed sockets last.
+    #[test]
+    fn the_installed_rules_are_what_restrict_native_adds() {
+        let rules = vec![
+            (PathBuf::from("/usr"), READ_EXEC),
+            (PathBuf::from("/lib64"), READ_EXEC),
+            (PathBuf::from("/granted/file"), READ_EXEC),
+        ];
+        let sock = vec![PathBuf::from("/run/s.sock")];
+        let probe = |p: &Path| match p.to_str() {
+            Some("/usr") => Ok(true),
+            Some("/granted/file") => Ok(false),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+        };
+        let got = installed_native(&rules, &sock, probe).unwrap_or_default();
+        assert_eq!(
+            got,
+            [
+                (PathBuf::from("/"), ACCESS_FS_REFER),
+                (PathBuf::from("/usr"), READ_EXEC),
+                (PathBuf::from("/granted/file"), FS_EXECUTE | FS_READ_FILE),
+                (PathBuf::from("/run/s.sock"), ACCESS_FS_RESOLVE_UNIX),
+            ]
+        );
+        let missing = vec![(PathBuf::from("/etc"), READ)];
+        assert!(installed_native(&missing, &[], probe).is_err());
     }
 
     #[test]

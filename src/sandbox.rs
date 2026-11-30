@@ -435,6 +435,25 @@ pub struct RunResult {
     /// Under `--profile native`: what the run's cgroup recorded
     /// ([`crate::cgroup`]).
     pub resources: Option<crate::cgroup::Usage>,
+    /// Under `--profile native`: what the sandbox's stages reported setting
+    /// up (bn-1ze).
+    pub reported: Reported,
+}
+
+/// What the sandbox's stages reported setting up for a native run, each
+/// part said by the stage that did it, just after it did; `None` for a
+/// part not said (bn-1ze, review cr-d15j48).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Reported {
+    /// The command's user and group IDs on the host, from X once its
+    /// privilege drop was verified.
+    pub ids: Option<(u32, u32)>,
+    /// The entries of `/` in the private root, from I once it entered it.
+    pub root_entries: Option<Vec<String>>,
+    /// The Landlock rules X installed, as `[path, rights]`.
+    pub landlock: Option<Vec<(String, u64)>>,
+    /// The system call filter X installed: instructions and digest.
+    pub seccomp: Option<(usize, String)>,
 }
 
 /// Whether egress was closed in the firewall when playpen began to stop
@@ -1422,6 +1441,8 @@ struct ParentState {
     uncounted_unsaid: Option<String>,
     /// The sandbox's VSOCK mode, from C.
     vsock: Option<crate::vsock::Mode>,
+    /// Under `--profile native`: what the stages reported setting up.
+    reported: Reported,
 }
 
 impl ParentState {
@@ -1430,6 +1451,22 @@ impl ParentState {
         match word {
             "ready" => self.ready = true,
             "vsock" => self.vsock = crate::vsock::Mode::parse(rest),
+            "landlock" => {
+                self.reported.landlock = serde_json::from_str(rest).ok();
+            }
+            ROOT_ENTRIES => {
+                self.reported.root_entries = serde_json::from_str(rest).ok();
+            }
+            "seccomp" => {
+                self.reported.seccomp = rest
+                    .split_once(' ')
+                    .and_then(|(n, d)| Some((n.parse().ok()?, d.to_owned())));
+            }
+            "ids" => {
+                self.reported.ids = rest
+                    .split_once(' ')
+                    .and_then(|(u, g)| Some((u.parse().ok()?, g.parse().ok()?)));
+            }
             "denied" => {
                 if let Ok(d) = serde_json::from_str::<live_drops::Denied>(rest) {
                     self.denied.push(d);
@@ -2041,6 +2078,7 @@ fn parent(
         cut_packets: st.cut_packets,
         uncounted: st.uncounted,
         resources: None,
+        reported: st.reported,
     })
 }
 
@@ -3436,6 +3474,8 @@ fn stage_i_run(
             held.as_ref().map(|(_, top)| top),
             private_fds.map(|f| f.slave),
         )?;
+        // What is at / now, for the report (bn-1ze, review cr-d15j48).
+        write_line(up_w, &root_entries_line()?);
     } else {
         setup_files(plan, files)?;
     }
@@ -3450,7 +3490,7 @@ fn stage_i_run(
         ForkResult::Child => {
             drop(err_r);
             drop(sigfd);
-            let msg = match stage_x(plan, job, private_fds, tty_streams) {
+            let msg = match stage_x(plan, job, private_fds, tty_streams, &err_w) {
                 Ok(never) => match never {},
                 Err(msg) => msg,
             };
@@ -3468,22 +3508,12 @@ fn stage_i_run(
         group
     });
     drop(err_w);
-    let mut msg = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match read(&err_r, &mut chunk) {
-            Ok(0) => break,
-            Ok(n) => msg.extend_from_slice(&chunk[..n]),
-            Err(Errno::EINTR) => {}
-            Err(e) => {
-                write_line(up_w, &format!("statuserr cannot read exec status: {e}"));
-                return Ok(1);
-            }
-        }
-    }
-    if !msg.is_empty() {
+    let Some(failure) = read_x_status(&err_r, up_w) else {
+        return Ok(1);
+    };
+    if !failure.trim().is_empty() {
         let _ = waitpid(child, None);
-        return Err(String::from_utf8_lossy(&msg).trim().to_owned());
+        return Err(failure.trim().to_owned());
     }
     write_line(up_w, "started");
     match init_loop(child, job, shared_group, private_fds, &sigfd, up_w, down_r) {
@@ -4188,6 +4218,7 @@ fn stage_x(
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
+    status: &OwnedFd,
 ) -> Result<std::convert::Infallible, String> {
     if plan.workload.is_some() {
         // --profile native: C's namespace maps INNER to the workload's ID,
@@ -4210,7 +4241,15 @@ fn stage_x(
                 "the privilege drop could not be verified: supplementary groups remain".into(),
             );
         }
-        return exec_command(plan, job, private_fds, tty_streams);
+        // The IDs it now has, on the host, for the report (bn-1ze).
+        let host = |map: &str, id: u32| fs::read_to_string(map).ok().and_then(|m| host_id(&m, id));
+        if let (Some(u), Some(g)) = (
+            host("/proc/self/uid_map", uid.as_raw()),
+            host("/proc/self/gid_map", gid.as_raw()),
+        ) {
+            write_line(status, &format!("ids {u} {g}"));
+        }
+        return exec_command(plan, job, private_fds, tty_streams, status);
     }
     // Outer namespace ids of the caller: 0 inside the outer namespace maps
     // to the caller's uid/gid on the host. Read them from the outer map.
@@ -4235,13 +4274,86 @@ fn stage_x(
     prctl::set_no_new_privs().map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
     verify_dropped(uid, gid)
         .map_err(|e| format!("the privilege drop could not be verified: {e}"))?;
-    exec_command(plan, job, private_fds, tty_streams)
+    if plan.native {
+        // --identity caller: the caller's own IDs, read above from C's map
+        // (bn-1ze).
+        write_line(status, &format!("ids {user_outer} {group_outer}"));
+    }
+    exec_command(plan, job, private_fds, tty_streams, status)
+}
+
+/// Reads X's status until it execs: its Landlock rules, passed on to P,
+/// and why it failed, if it did (empty when it ran the command). `None`
+/// when the pipe could not be read; P was told.
+fn read_x_status(err_r: &OwnedFd, up_w: &OwnedFd) -> Option<String> {
+    let mut msg = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match read(err_r, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => msg.extend_from_slice(&chunk[..n]),
+            Err(Errno::EINTR) => {}
+            Err(e) => {
+                write_line(up_w, &format!("statuserr cannot read exec status: {e}"));
+                return None;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&msg);
+    let mut failure = String::new();
+    for line in text.lines() {
+        if line.starts_with(INSTALLED) || line.starts_with(SECCOMP) || line.starts_with("ids ") {
+            write_line(up_w, line);
+        } else {
+            failure.push_str(line);
+            failure.push('\n');
+        }
+    }
+    Some(failure)
+}
+
+/// The word that starts I's report of the private root's entries.
+const ROOT_ENTRIES: &str = "rootentries";
+
+/// I's report of the entries of `/` in the private root it entered: the
+/// word [`ROOT_ENTRIES`] and a sorted JSON list of names.
+fn root_entries_line() -> Result<String, String> {
+    let mut names = Vec::new();
+    for e in fs::read_dir("/").map_err(|e| format!("cannot list the private root: {e}"))? {
+        let e = e.map_err(|e| format!("cannot list the private root: {e}"))?;
+        names.push(e.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(format!(
+        "{ROOT_ENTRIES} {}",
+        serde_json::to_string(&names).unwrap_or_default()
+    ))
+}
+
+/// The word that starts X's report of the system call filter it
+/// installed: then its length in instructions and its digest.
+const SECCOMP: &str = "seccomp ";
+
+/// The word that starts X's report of its Landlock rules.
+const INSTALLED: &str = "landlock ";
+
+/// X's report of the Landlock rules it installed: one line, the word
+/// [`INSTALLED`] and a JSON list of `[path, rights]`.
+fn installed_line(installed: &[(PathBuf, u64)]) -> String {
+    let list: Vec<(String, u64)> = installed
+        .iter()
+        .map(|(p, a)| (p.to_string_lossy().into_owned(), *a))
+        .collect();
+    format!(
+        "{INSTALLED}{}",
+        serde_json::to_string(&list).unwrap_or_default()
+    )
 }
 
 /// X's Landlock step: under `--profile native` the private root's file
 /// rules with the Unix-socket rules (bn-cwk), otherwise the Unix-socket
 /// rules alone, unless `--without-landlock`.
-fn apply_landlock(plan: &Plan) -> Result<(), String> {
+fn apply_landlock(plan: &Plan) -> Result<Option<Vec<(PathBuf, u64)>>, String> {
     if plan.native {
         // The private root's file rules, with the Unix-socket rules
         // (bn-cwk).
@@ -4263,13 +4375,14 @@ fn apply_landlock(plan: &Plan) -> Result<(), String> {
             // that one file, read and run.
             rules.push(("/proc/self/exe".into(), crate::landlock::READ_EXEC));
         }
-        crate::landlock::restrict_native(&rules, &plan.exposed)
-            .map_err(|e| format!("cannot restrict the command with Landlock: {e}"))?;
+        return crate::landlock::restrict_native(&rules, &plan.exposed)
+            .map(Some)
+            .map_err(|e| format!("cannot restrict the command with Landlock: {e}"));
     } else if plan.landlock {
         crate::landlock::restrict(&plan.exposed)
             .map_err(|e| format!("cannot restrict Unix socket connections with Landlock: {e}"))?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// X's last steps, whichever identity it took: Landlock, job control, the
@@ -4279,8 +4392,13 @@ fn exec_command(
     job: JobControl,
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
+    status: &OwnedFd,
 ) -> Result<std::convert::Infallible, String> {
-    apply_landlock(plan)?;
+    if let Some(installed) = apply_landlock(plan)? {
+        // What X installed, for the report (bn-1ze, review cr-d15j48): I
+        // passes it to P. The pipe closes at exec.
+        write_line(status, &installed_line(&installed));
+    }
     match job {
         JobControl::NewSession => {
             nix::unistd::setsid().map_err(|e| format!("cannot start a new session: {e}"))?;
@@ -4360,6 +4478,15 @@ fn exec_command(
     cmd.args(args);
     if let Some(filter) = &filter {
         crate::seccomp::install(filter)?;
+        // Installed: said for the report (bn-1ze, review cr-d15j48).
+        write_line(
+            status,
+            &format!(
+                "{SECCOMP}{} {}",
+                filter.len(),
+                crate::seccomp::digest(filter)
+            ),
+        );
     }
     let err = cmd.exec();
     Err(format!(
@@ -4370,6 +4497,16 @@ fn exec_command(
 
 /// The host id that id 0 of the outer namespace maps to, from a map that
 /// reads `0 <host> 1`.
+/// The ID on the parent namespace's side of `id` in a `uid_map` or
+/// `gid_map`.
+fn host_id(map: &str, id: u32) -> Option<u32> {
+    map.lines().find_map(|l| {
+        let mut w = l.split_whitespace().map(|x| x.parse::<u32>().ok());
+        let (inside, outside, count) = (w.next()??, w.next()??, w.next()??);
+        (id >= inside && id - inside < count).then(|| outside + (id - inside))
+    })
+}
+
 fn outer_id(map: &str) -> Option<u32> {
     let mut words = map.split_whitespace();
     let inside = words.next()?;
@@ -4558,6 +4695,15 @@ mod tests {
     }
 
     #[test]
+    fn host_id_reads_any_mapping() {
+        let map = "         0       1000          1\n      1000     165534          1\n";
+        assert_eq!(host_id(map, 0), Some(1000));
+        assert_eq!(host_id(map, 1000), Some(165_534));
+        assert_eq!(host_id(map, 7), None);
+        assert_eq!(host_id("0 100000 65536", 5), Some(100_005));
+    }
+
+    #[test]
     fn outer_id_reads_single_mappings() {
         assert_eq!(outer_id("         0       1000          1\n"), Some(1000));
         assert_eq!(outer_id("0 0 4294967295"), None);
@@ -4677,6 +4823,22 @@ mod tests {
     }
 
     #[test]
+    fn parent_state_reads_the_installed_landlock_rules() {
+        let installed = vec![
+            (PathBuf::from("/"), 1u64 << 13),
+            (PathBuf::from("/usr"), 13),
+        ];
+        let line = installed_line(&installed);
+        assert!(line.starts_with(INSTALLED));
+        let mut st = ParentState::default();
+        st.handle_line(&line);
+        assert_eq!(
+            st.reported.landlock,
+            Some(vec![("/".to_owned(), 1 << 13), ("/usr".to_owned(), 13)])
+        );
+    }
+
+    #[test]
     fn parent_state_reads_the_vsock_mode() {
         let mut st = ParentState::default();
         st.handle_line("vsock local");
@@ -4691,7 +4853,6 @@ mod tests {
     #[test]
     fn parent_state_parses_lines() {
         let mut st = ParentState {
-            buf: Vec::new(),
             failure: None,
             status_error: None,
             private_tstp: None,
@@ -4719,6 +4880,7 @@ mod tests {
             uncounted: None,
             uncounted_unsaid: None,
             vsock: None,
+            ..ParentState::default()
         };
         st.handle_line("uncounted IPv6 packets to other hosts fail at routing");
         st.handle_line("uncounted a second reason");

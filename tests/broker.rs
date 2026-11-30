@@ -1070,13 +1070,20 @@ fn a_native_command_reads_the_pass_and_spends_through_its_own_socket() {
     }
     let fx = Fixture::new("native", 10);
     let rt = ShortDir::new("n");
+    let report = fx.dir.join("report.json");
     let body = format!(
         "{PERSIST_PY}\nsay({{\"tag\": \"where\", \"uid\": os.getuid(), \"run_user\": os.path.exists(\"/run/user\"), \"rt\": os.path.exists({rt:?})}})\n",
         rt = rt.to_str().unwrap_or("")
     );
     let out = fx
         .command(
-            &["--profile", "native", "--without-limits"],
+            &[
+                "--profile",
+                "native",
+                "--without-limits",
+                "--report",
+                report.to_str().unwrap_or(""),
+            ],
             &script(&body),
             &[],
         )
@@ -1114,6 +1121,22 @@ fn a_native_command_reads_the_pass_and_spends_through_its_own_socket() {
     assert!(
         err.contains(&format!("(on the host: {}/", rt.display())),
         "{err}"
+    );
+    // The report's root has /run, and Landlock lets the command connect
+    // to the run's socket there only (bn-1ze).
+    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap_or_default())
+        .unwrap_or_default();
+    let n = &rep["native"];
+    assert!(
+        n["root"]["entries"]
+            .as_array()
+            .is_some_and(|e| e.iter().any(|x| x == "run")),
+        "{n}"
+    );
+    assert_eq!(
+        n["landlock"]["unix_sockets"],
+        serde_json::json!(["/run/playpen/pass-broker.sock"]),
+        "{n}"
     );
     // Gone after the run, the run's directory with the rest.
     assert_eq!(std::fs::read_dir(&*rt).map(Iterator::count).ok(), Some(0));

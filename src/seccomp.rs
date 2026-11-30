@@ -81,6 +81,28 @@ pub struct Insn {
     k: u32,
 }
 
+impl Insn {
+    /// The instruction as the kernel reads it: `code`, `jt`, `jf`, `k`,
+    /// native byte order.
+    #[must_use]
+    pub fn bytes(&self) -> [u8; 8] {
+        let mut b = [0; 8];
+        b[..2].copy_from_slice(&self.code.to_ne_bytes());
+        b[2] = self.jt;
+        b[3] = self.jf;
+        b[4..].copy_from_slice(&self.k.to_ne_bytes());
+        b
+    }
+}
+
+/// SHA-256 of a filter's instructions as the kernel takes them, as
+/// `sha256:HEX`: what the report names the installed filter by.
+#[must_use]
+pub fn digest(program: &[Insn]) -> String {
+    let bytes: Vec<u8> = program.iter().flat_map(Insn::bytes).collect();
+    hallpass::Digest::of(&bytes).to_string()
+}
+
 const fn ins(code: u16, jt: u8, jf: u8, k: u32) -> Insn {
     Insn { code, jt, jf, k }
 }

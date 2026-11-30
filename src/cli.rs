@@ -924,6 +924,149 @@ const fn ran_identity(args: &RunArgs) -> Option<&'static str> {
     }
 }
 
+/// Under `--profile native`: what confined the command (bn-1ze). The
+/// Landlock rules are those the command's stage reported installing; the
+/// rest comes from the plan the sandbox stages carried out.
+fn native_report(
+    plan: &Plan,
+    args: &RunArgs,
+    resources: Option<&crate::cgroup::Usage>,
+    workspace: Option<&crate::report::WorkspaceReport>,
+    reported: &crate::sandbox::Reported,
+    ran: bool,
+) -> Option<crate::report::NativeReport> {
+    if !plan.native {
+        return None;
+    }
+    let home = plan
+        .home
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(crate::root::FALLBACK_HOME));
+    let (installed, root_entries, seccomp) = (
+        reported.landlock.as_deref(),
+        reported.root_entries.as_deref(),
+        reported.seccomp.as_ref(),
+    );
+    let (limits_reached, limits_error) = limits_reached(resources);
+    let (ids, identity_error) = claimed_ids(reported.ids, ran);
+    Some(crate::report::NativeReport {
+        profile: "native",
+        observation: "self diagnostics",
+        effect_coverage: "not_assessed",
+        // As the command's stage reported them once its privilege drop was
+        // verified (review cr-d15j48).
+        identity: ids.and_then(|_| ran_identity(args)),
+        host_uid: ids.map(|(u, _)| u),
+        host_gid: ids.map(|(_, g)| g),
+        identity_error,
+        root: crate::report::NativeRoot {
+            // As I listed them inside (review cr-d15j48).
+            entries: root_entries.map_or_default(<[String]>::to_vec),
+            entries_error: root_entries
+                .is_none()
+                .then(|| "the sandbox did not report the private root's entries".to_owned()),
+            home: home.display().to_string(),
+        },
+        landlock: crate::report::NativeLandlock {
+            abi: crate::landlock::abi(),
+            // As X installed them and reported them (review cr-d15j48).
+            rules: installed
+                .unwrap_or_default()
+                .iter()
+                .map(|(path, access)| crate::report::NativeRule {
+                    path: path.clone(),
+                    rights: crate::landlock::right_names(*access),
+                })
+                .collect(),
+            error: installed
+                .is_none()
+                .then(|| "the command's stage did not report the rules it installed".to_owned()),
+            // The reported rules that let the command connect a socket.
+            unix_sockets: installed
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, a)| a & crate::landlock::ACCESS_FS_RESOLVE_UNIX != 0)
+                .map(|(p, _)| p.clone())
+                .collect(),
+        },
+        // As the command's stage reported installing it (review
+        // cr-d15j48).
+        seccomp: crate::report::NativeSeccomp {
+            arch: std::env::consts::ARCH,
+            instructions: seccomp.map(|(n, _)| *n),
+            digest: seccomp.map(|(_, d)| d.clone()),
+            error: seccomp.is_none().then(|| {
+                "the command's stage did not report installing its system call filter".to_owned()
+            }),
+        },
+        // From the removal's outcome, not from the request (review
+        // cr-d15j48).
+        workspace: plan
+            .workspace
+            .as_ref()
+            .map(|_| workspace_disposition(workspace.map(|w| w.removed))),
+        limits_reached,
+        limits_error,
+    })
+}
+
+/// The IDs the report claims for the command, or why none: only those its
+/// stage reported, and only with evidence that the command ran with them.
+/// The stage says them before exec, and a signal can come between (review
+/// cr-d15j48), as for the report's `identity`.
+fn claimed_ids(reported: Option<(u32, u32)>, ran: bool) -> (Option<(u32, u32)>, Option<String>) {
+    match (reported, ran) {
+        (None, _) => (
+            None,
+            Some("the command's stage did not report the IDs it runs with".to_owned()),
+        ),
+        (Some(_), false) => (
+            None,
+            Some(
+                "nothing shows that the command was run (startup evidence unknown), so no IDs are claimed for it"
+                    .to_owned(),
+            ),
+        ),
+        (Some(ids), true) => (Some(ids), None),
+    }
+}
+
+/// The ceilings a native run's command reached (`"memory"`, `"tasks"`), or
+/// why that is not known: a counter that could not be read leaves the
+/// list unknown rather than empty (review cr-d15j48). Without ceilings
+/// (`--without-limits`) none can have been reached.
+fn limits_reached(
+    resources: Option<&crate::cgroup::Usage>,
+) -> (Option<Vec<&'static str>>, Option<String>) {
+    let Some(r) = resources else {
+        return (Some(Vec::new()), None);
+    };
+    let (Some(ooms), Some(refused)) = (r.ceiling_ooms, r.tasks_refused) else {
+        return (
+            None,
+            Some("the run's cgroup event counters could not be read".to_owned()),
+        );
+    };
+    let mut out = Vec::new();
+    if ooms > 0 {
+        out.push("memory");
+    }
+    if refused > 0 {
+        out.push("tasks");
+    }
+    (Some(out), None)
+}
+
+/// What became of a native run's workspace copy, from whether its removal
+/// succeeded (`None`: not recorded).
+const fn workspace_disposition(removed: Option<bool>) -> &'static str {
+    match removed {
+        Some(true) => "copy, discarded",
+        Some(false) => "copy, left on the host: its removal failed",
+        None => "copy, removal not recorded",
+    }
+}
+
 /// Whose IDs the command runs with under `--profile native` (`--identity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 enum Identity {
@@ -2131,6 +2274,10 @@ fn start_line(
     }
     if c.native {
         lines.extend(native_root_clauses(c, args));
+        lines.push(
+            "the report's native layers are what playpen set up (self diagnostics); nothing outside the run checks what the command did (effects not assessed)"
+                .to_owned(),
+        );
     } else {
         lines.extend(sockets_clauses(c, args));
         lines.extend(c.pass_dir.as_ref().and_then(PassDirView::clause));
@@ -2429,6 +2576,7 @@ fn base_report(args: &RunArgs) -> Report {
         workspace: None,
         vsock: None,
         launcher_death: None,
+        native: None,
         resources: None,
         without_limits: false,
         workload_ids: None,
@@ -3034,6 +3182,16 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     report.refused_after_end = result.refused_after_end;
     report.uncounted = result.uncounted;
     report.resources = result.resources;
+    if report.started_at.is_some() {
+        report.native = native_report(
+            &plan,
+            args,
+            report.resources.as_ref(),
+            report.workspace.as_ref(),
+            &result.reported,
+            report.startup_evidence == StartupEvidence::ExecAndExit,
+        );
+    }
     if let Some(line) = report
         .resources
         .as_ref()
@@ -3136,6 +3294,49 @@ fn explicitly_missing(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// No IDs without the stage's report and exec evidence; a ceiling
+    /// count that could not be read leaves the list unknown, not empty
+    /// (review cr-d15j48).
+    #[test]
+    fn the_native_report_claims_only_what_it_has_evidence_for() {
+        assert_eq!(claimed_ids(Some((5, 6)), true), (Some((5, 6)), None));
+        let (ids, why) = claimed_ids(Some((5, 6)), false);
+        assert_eq!(ids, None);
+        assert!(why.unwrap_or_default().contains("startup evidence unknown"));
+        let (ids, why) = claimed_ids(None, true);
+        assert_eq!(ids, None);
+        assert!(why.unwrap_or_default().contains("did not report"));
+
+        let usage = |ooms, refused| crate::cgroup::Usage {
+            ceiling_ooms: ooms,
+            tasks_refused: refused,
+            ..crate::cgroup::Usage::default()
+        };
+        assert_eq!(limits_reached(None), (Some(Vec::new()), None));
+        assert_eq!(
+            limits_reached(Some(&usage(Some(0), Some(0)))),
+            (Some(Vec::new()), None)
+        );
+        assert_eq!(
+            limits_reached(Some(&usage(Some(1), Some(2)))),
+            (Some(vec!["memory", "tasks"]), None)
+        );
+        let (none, why) = limits_reached(Some(&usage(None, Some(0))));
+        assert_eq!(none, None);
+        assert!(why.is_some());
+        assert_eq!(limits_reached(Some(&usage(Some(0), None))).0, None);
+    }
+
+    /// A copy whose removal failed is never reported as discarded
+    /// (review cr-d15j48).
+    #[test]
+    fn a_workspace_left_behind_is_not_called_discarded() {
+        assert_eq!(workspace_disposition(Some(true)), "copy, discarded");
+        assert!(!workspace_disposition(Some(false)).contains("discarded"));
+        assert!(workspace_disposition(Some(false)).contains("left on the host"));
+        assert!(!workspace_disposition(None).contains("discarded"));
+    }
 
     #[test]
     fn a_coredump_socket_or_an_unreadable_core_pattern_gets_a_note() {

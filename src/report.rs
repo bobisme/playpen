@@ -44,6 +44,101 @@ pub enum DropAssertion {
     Unknown,
 }
 
+/// What confined a native run, as the launcher set it up (bn-1ze). It is
+/// what playpen did, not what anything outside saw: `observation` is
+/// always `"self diagnostics"` and `effect_coverage` `"not_assessed"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeReport {
+    /// `"native"`.
+    pub profile: &'static str,
+    /// `"self diagnostics"`: playpen reports its own setup.
+    pub observation: &'static str,
+    /// `"not_assessed"`: no independent check of the command's effects.
+    pub effect_coverage: &'static str,
+    /// `"subordinate"` or `"caller"` (`--identity`), once the command's
+    /// stage reported its IDs.
+    pub identity: Option<&'static str>,
+    /// The command's user ID on the host, as its stage reported it after
+    /// its privilege drop was verified.
+    pub host_uid: Option<u32>,
+    /// The command's group ID on the host, likewise.
+    pub host_gid: Option<u32>,
+    /// Why the IDs are missing: the stage did not report them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_error: Option<String>,
+    /// The private root.
+    pub root: NativeRoot,
+    /// The Landlock rules installed before the command.
+    pub landlock: NativeLandlock,
+    /// The system call filter installed before the command.
+    pub seccomp: NativeSeccomp,
+    /// With `--workspace-copy`, from the removal's outcome: `"copy,
+    /// discarded"`, or that the copy was left on the host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<&'static str>,
+    /// The ceilings the command reached: `"memory"`, `"tasks"`; null when
+    /// the counters could not be read.
+    pub limits_reached: Option<Vec<&'static str>>,
+    /// Why `limits_reached` is null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits_error: Option<String>,
+}
+
+/// The private root of a native run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeRoot {
+    /// The entries of `/` inside, as the sandbox listed them once it had
+    /// entered the root.
+    pub entries: Vec<String>,
+    /// Why the entries are missing: the sandbox did not report them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries_error: Option<String>,
+    /// The command's home inside; its path is the caller's home path, so
+    /// that name is visible inside, though nothing of the home is.
+    pub home: String,
+}
+
+/// The Landlock layer of a native run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeLandlock {
+    /// The kernel's Landlock ABI.
+    pub abi: Option<u32>,
+    /// Each rule as installed, in order: a path inside and the file system
+    /// rights granted beneath it (a file's only those a file can have);
+    /// every other right is denied.
+    pub rules: Vec<NativeRule>,
+    /// Why the installed rules could not be listed, if so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The paths the command may connect a Unix socket at.
+    pub unix_sockets: Vec<String>,
+}
+
+/// One Landlock rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeRule {
+    /// The path inside.
+    pub path: String,
+    /// The rights' names (Landlock's, without `LANDLOCK_ACCESS_FS_`).
+    pub rights: Vec<&'static str>,
+}
+
+/// The seccomp layer of a native run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NativeSeccomp {
+    /// The architecture the filter is for.
+    pub arch: &'static str,
+    /// The filter's length in instructions, as the command's stage
+    /// reported installing it.
+    pub instructions: Option<usize>,
+    /// SHA-256 of the filter's instructions, as the kernel takes them.
+    pub digest: Option<String>,
+    /// Why there is no filter to name: the stage did not report installing
+    /// one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// The JSON report. Field names are stable.
 #[derive(Debug, Clone, Serialize)]
 #[expect(
@@ -165,6 +260,11 @@ pub struct Report {
     /// shareable report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub launcher_death: Option<&'static str>,
+    /// Under `--profile native`, once the sandbox was set up: what confined
+    /// the command, as playpen set it up (bn-1ze). Absent otherwise. Never
+    /// in the shareable report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeReport>,
     /// Under `--profile native`: the run's memory and task ceilings, the
     /// controllers the user manager delegated, and what the run's cgroup
     /// recorded (bn-3pl). Absent without the profile, and when the run did
@@ -732,6 +832,7 @@ mod tests {
             workspace: None,
             vsock: Some("local"),
             launcher_death: None,
+            native: None,
             resources: None,
             without_limits: false,
             workload_ids: None,
