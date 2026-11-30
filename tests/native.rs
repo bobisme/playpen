@@ -1208,10 +1208,12 @@ fn native_fixture_helper_does_not_carry_the_callers_environment() {
     )
     .unwrap_or_else(|e| panic!("cannot write the fixture: {e}"));
     // Every process the command can see: the fixture helper must be among
-    // them and its environ readable, or a zero count proves nothing.
+    // them and its environ readable, or a zero count proves nothing. The
+    // helper is matched by its exact argv[1..2], which neither this shell
+    // nor the tools it runs have.
     let script = r#"h=0; r=0; l=0
 for p in /proc/[0-9]*; do
-  if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q http-fixture; then
+  if [ "$(tr '\0' '\n' < "$p/cmdline" 2>/dev/null | sed -n 2,3p | tr '\n' ' ')" = "probe http-fixture " ]; then
     h=$((h+1)); cat "$p/environ" > /dev/null 2>&1 && r=$((r+1))
   fi
   if tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -q '^PLAYPEN_TEST_TOKEN='; then l=$((l+1)); fi
