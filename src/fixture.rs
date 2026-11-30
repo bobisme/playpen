@@ -65,7 +65,11 @@ impl Fixture {
         io.set_write_timeout(timeout).map_err(|e| e.to_string())?;
         let input = peer.try_clone().map_err(|e| e.to_string())?;
         let mut cmd = Command::new("/proc/self/exe");
-        cmd.args(["probe", "http-fixture"])
+        // The helper reads no variable, and it runs as the command's ID: the
+        // command can read its /proc/<pid>/environ, so under --profile native
+        // an inherited environment would undo the allowlist (bn-vsa).
+        cmd.env_clear()
+            .args(["probe", "http-fixture"])
             .stdin(Stdio::from(OwnedFd::from(input)))
             .stdout(Stdio::from(OwnedFd::from(peer)))
             .stderr(Stdio::null());

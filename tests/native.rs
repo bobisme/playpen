@@ -329,9 +329,15 @@ fn native_keeps_the_network_gate() {
             json["dropped"]["packets"].as_u64().unwrap_or(0) >= 1,
             "{profile}: no drop recorded: {json}"
         );
-        let dests = &json["dropped"]["destinations"];
-        assert_eq!(dests.as_array().map_or(0, Vec::len), 1, "{profile}: {json}");
-        assert_eq!(dests[0]["address"], "192.0.2.2", "{profile}: {json}");
+        // TCP only: the kernel may send an ICMPv6 solicitation from the
+        // namespace at start, which the gate drops and records too.
+        let tcp: Vec<&serde_json::Value> = json["dropped"]["destinations"]
+            .as_array()
+            .map_or_else(Vec::new, |d| {
+                d.iter().filter(|x| x["protocol"] == "tcp").collect()
+            });
+        assert_eq!(tcp.len(), 1, "{profile}: {json}");
+        assert_eq!(tcp[0]["address"], "192.0.2.2", "{profile}: {json}");
         assert_eq!(json["network"], "pasta", "{profile}: {json}");
         seen.push((profile, reach, json["lookups"].clone()));
     }
@@ -835,7 +841,7 @@ fn native_sees_only_the_root_playpen_built() {
     );
     let script = format!(
         "echo \"root: $(ls -A / | tr '\\n' ' ')\"; echo \"etc: $(ls -A /etc | tr '\\n' ' ')\"; \
-         test -e '{home}' && echo home=present || echo home=absent; \
+         echo \"home: $(ls -A '{home}' | wc -l) $(stat -c '%U %a' '{home}')\"; \
          echo \"procs: $(ls /proc | grep -c '^[0-9][0-9]*$')\"; \
          touch /usr/playpen-probe; echo usr=$?; touch /playpen-probe; echo root=$?; \
          touch /tmp/probe && echo tmp=0; test -w \"$PWD\" && echo cwd=0 pwd=$PWD; \
@@ -865,7 +871,12 @@ fn native_sees_only_the_root_playpen_built() {
             .trim()
             .to_owned()
     };
-    let want = playpen::root::expected_entries(&host_top_dirs());
+    let inner_home = playpen::root::home_for(Some(std::ffi::OsStr::new(&home)));
+    if home.starts_with("/home/") && !home[6..].contains(['/', '.', ':']) {
+        // A plain /home/NAME: the private home is at the same path.
+        assert_eq!(inner_home, Path::new(&home));
+    }
+    let want = playpen::root::expected_entries(&host_top_dirs(), &inner_home);
     assert_eq!(line("root:"), want.join(" "), "{stdout}");
     let mut etc = vec!["group", "hosts", "passwd", "resolv.conf"];
     if Path::new("/etc/nsswitch.conf").exists() {
@@ -873,7 +884,9 @@ fn native_sees_only_the_root_playpen_built() {
     }
     etc.sort_unstable();
     assert_eq!(line("etc:"), etc.join(" "), "{stdout}");
-    assert!(stdout.contains("home=absent"), "{stdout}");
+    // The caller's home path is an empty private directory of the command's
+    // (bn-vsa): nothing of the caller's home is in it.
+    assert_eq!(line("home:"), "0 user 700", "{stdout}");
     let procs: usize = line("procs:").parse().unwrap_or(usize::MAX);
     assert!(
         (1..=8).contains(&procs),
@@ -885,7 +898,7 @@ fn native_sees_only_the_root_playpen_built() {
     assert!(stderr.contains("Permission denied"), "{stderr}");
     assert!(stdout.contains("tmp=0"), "{stdout}");
     assert!(
-        stdout.contains(&format!("cwd=0 pwd={}", playpen::root::HOME)),
+        stdout.contains(&format!("cwd=0 pwd={}", inner_home.display())),
         "{stdout}"
     );
     assert!(
@@ -901,7 +914,16 @@ fn native_sees_only_the_root_playpen_built() {
     let default = run("default", &args);
     let stdout = text(&default.stdout);
     assert_eq!(default.status.code(), Some(0), "{}", text(&default.stderr));
-    assert!(stdout.contains("home=present"), "{stdout}");
+    let entries = std::fs::read_dir(&home).map_or(0, Iterator::count);
+    assert!(
+        entries > 0,
+        "the caller's home {home} is empty: the twin shows nothing"
+    );
+    assert_eq!(
+        line_of(&stdout, "home:").split(' ').next(),
+        Some(entries.to_string().as_str()),
+        "{stdout}"
+    );
     assert!(stdout.contains("lookup=0"), "{stdout}");
 }
 
@@ -1064,4 +1086,154 @@ fn native_refuses_a_usr_with_a_mount_below_it() {
         "{}",
         text(&out.stdout)
     );
+}
+
+fn line_of(stdout: &str, key: &str) -> String {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix(key))
+        .unwrap_or("missing")
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn native_starts_from_an_allowlisted_environment_and_default_passes_it_all() {
+    require_native!();
+    // Values with a space and a non-UTF-8 byte: passed as bytes.
+    let secret =
+        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"tok en\xff".to_vec());
+    let script = "env -0";
+    let cmd = |profile: &str, extra: &[&str]| {
+        let out = Command::new(BIN)
+            .args(["run", "--profile", profile, "--no-network"])
+            .args(extra)
+            .args(["--", "sh", "-c", script])
+            .env("PLAYPEN_TEST_TOKEN", &secret)
+            .env("SSH_AUTH_SOCK", "/run/user/1/ssh-agent")
+            .env("LD_PRELOAD", "/nonexistent/preload.so")
+            .env("https_proxy", "http://proxy.invalid:3128")
+            .env("PATH", "/nonexistent/bin:/usr/bin")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{profile}: {}",
+            text(&out.stderr)
+        );
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|kv| !kv.is_empty())
+            .filter_map(|kv| {
+                let i = kv.iter().position(|b| *b == b'=')?;
+                Some((
+                    String::from_utf8_lossy(&kv[..i]).into_owned(),
+                    kv[i + 1..].to_vec(),
+                ))
+            })
+            .collect::<std::collections::BTreeMap<String, Vec<u8>>>()
+    };
+    let native = cmd("native", &[]);
+    for absent in [
+        "PLAYPEN_TEST_TOKEN",
+        "SSH_AUTH_SOCK",
+        "LD_PRELOAD",
+        "https_proxy",
+    ] {
+        assert!(!native.contains_key(absent), "{absent} leaked");
+    }
+    let home = playpen::root::home_for(std::env::var_os("HOME").as_deref());
+    assert_eq!(
+        native.get("HOME").map(Vec::as_slice),
+        Some(home.as_os_str().as_encoded_bytes())
+    );
+    assert_eq!(
+        native.get("PATH").map(Vec::as_slice),
+        Some(&b"/usr/bin"[..]),
+    );
+    assert_eq!(native.get("USER").map(Vec::as_slice), Some(&b"user"[..]));
+    let allowed = [
+        "HOME", "PATH", "TERM", "LANG", "LANGUAGE", "USER", "LOGNAME", "PWD", "SHLVL", "_",
+    ];
+    for k in native.keys() {
+        assert!(
+            allowed.contains(&k.as_str()) || k.starts_with("LC_"),
+            "unexpected variable {k}"
+        );
+    }
+    // --env passes the caller's bytes through and sets a value.
+    let passed = cmd(
+        "native",
+        &["--env", "PLAYPEN_TEST_TOKEN", "--env", "PLAYPEN_SET=a=b"],
+    );
+    assert_eq!(
+        passed.get("PLAYPEN_TEST_TOKEN").map(Vec::as_slice),
+        Some(&b"tok en\xff"[..])
+    );
+    assert_eq!(
+        passed.get("PLAYPEN_SET").map(Vec::as_slice),
+        Some(&b"a=b"[..])
+    );
+    assert!(!passed.contains_key("SSH_AUTH_SOCK"));
+    // Twin: the default profile passes the caller's environment unchanged.
+    let default = cmd("default", &[]);
+    assert_eq!(
+        default.get("PLAYPEN_TEST_TOKEN").map(Vec::as_slice),
+        Some(&b"tok en\xff"[..])
+    );
+    assert_eq!(
+        default.get("SSH_AUTH_SOCK").map(Vec::as_slice),
+        Some(&b"/run/user/1/ssh-agent"[..])
+    );
+    assert_eq!(
+        default.get("LD_PRELOAD").map(Vec::as_slice),
+        Some(&b"/nonexistent/preload.so"[..])
+    );
+    assert_eq!(
+        default.get("PATH").map(Vec::as_slice),
+        Some(&b"/nonexistent/bin:/usr/bin"[..])
+    );
+}
+
+#[test]
+fn native_fixture_helper_does_not_carry_the_callers_environment() {
+    require_native!();
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("native-fixture-{}.json", std::process::id()));
+    std::fs::write(
+        &file,
+        r#"{"method":"GET","path":"/x","status":200,"body":"ok"}"#,
+    )
+    .unwrap_or_else(|e| panic!("cannot write the fixture: {e}"));
+    // Every process the command can see: the fixture helper must be among
+    // them and its environ readable, or a zero count proves nothing.
+    let script = r#"h=0; r=0; l=0
+for p in /proc/[0-9]*; do
+  if tr '\0' ' ' < "$p/cmdline" 2>/dev/null | grep -q http-fixture; then
+    h=$((h+1)); cat "$p/environ" > /dev/null 2>&1 && r=$((r+1))
+  fi
+  if tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -q '^PLAYPEN_TEST_TOKEN='; then l=$((l+1)); fi
+done
+echo "helper=$h readable=$r leaks=$l""#;
+    let out = Command::new(BIN)
+        .args(["run", "--profile", "native", "--no-network", "--fixture"])
+        .arg(&file)
+        .args(["--", "sh", "-c", script])
+        .env("PLAYPEN_TEST_TOKEN", "fixture-token")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let _ = std::fs::remove_file(&file);
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let line = line_of(&stdout, "helper=");
+    let fields: Vec<&str> = line.split(' ').collect();
+    assert!(fields[0] != "0", "no fixture helper visible: {stdout}");
+    assert!(
+        fields.get(1).is_some_and(|f| *f != "readable=0"),
+        "helper environ unreadable: {stdout}"
+    );
+    assert_eq!(fields.get(2), Some(&"leaks=0"), "{stdout}");
 }

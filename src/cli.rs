@@ -371,6 +371,12 @@ struct RunArgs {
     /// Test aid: add ADDR to the sandbox's lo before the ruleset loads.
     #[arg(long = "lo-addr", hide = true, value_name = "ADDR")]
     lo_addr: Vec<String>,
+    /// Not released yet: pass the caller's variable NAME to the command, or set
+    /// NAME to VALUE (bytes, as given). Under --profile native the command
+    /// gets only HOME, PATH, TERM, LANG, LANGUAGE, LC_*, USER and LOGNAME
+    /// otherwise. Repeatable; a later one wins.
+    #[arg(long = "env", hide = true, value_name = "NAME[=VALUE]")]
+    env: Vec<OsString>,
     /// Not released yet: `native` runs the command as an ID from your
     /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
     #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
@@ -694,6 +700,8 @@ struct Checked {
     display: Vec<PathBuf>,
     /// With `--profile native`: the command's subordinate ID.
     workload: Option<crate::identity::Workload>,
+    /// `--env`.
+    env: Vec<crate::environ::EnvArg>,
 }
 
 /// With `--pass-broker`: the hallpass state directory the broker writes
@@ -1032,6 +1040,10 @@ fn hostname_hint(
     )
 }
 
+fn parse_env(args: &[OsString]) -> Result<Vec<crate::environ::EnvArg>, String> {
+    args.iter().map(|a| crate::environ::parse(a)).collect()
+}
+
 fn check(args: &RunArgs) -> Result<Checked, String> {
     if args.profile == Profile::Native {
         native_refusals(args)?;
@@ -1111,6 +1123,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
     };
     sandbox::check_stdio(!args.without_landlock)?;
     let workload = native_workload(args)?;
+    let env = parse_env(&args.env)?;
     Ok(Checked {
         fixture: args
             .fixture
@@ -1128,6 +1141,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         exposed,
         display,
         workload,
+        env,
     })
 }
 
@@ -1418,9 +1432,18 @@ fn stopping(cut: &sandbox::Cut) -> String {
 /// paths they would act on are named as absent.
 fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
     let mut out = vec![format!(
-        "private root: the host's /usr read-only, and /etc, /dev, /tmp and the home ({}) made for the run; nothing else of the host's tree; Landlock keeps the command from any host Unix socket there",
-        crate::root::HOME
+        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run; nothing else of the host's tree; Landlock keeps the command from any host Unix socket there",
+        crate::root::home_for(std::env::var_os("HOME").as_deref()).display()
     )];
+    let mut env = vec![
+        "HOME, PATH (entries that exist inside), TERM, LANG, LANGUAGE, LC_*, USER and LOGNAME"
+            .to_owned(),
+    ];
+    let added = crate::environ::names(&c.env);
+    if !added.is_empty() {
+        env.push(format!("--env {}", added.join(", ")));
+    }
+    out.push(format!("environment: only {}", env.join(", and ")));
     if !args.hide.is_empty() {
         out.push(format!(
             "hidden: {} (masked where the private root brings them in, as below /usr; absent otherwise)",
@@ -2305,6 +2328,11 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         broker,
         state_dir,
         workload: checked.workload.clone(),
+        home: checked
+            .workload
+            .as_ref()
+            .map(|_| crate::root::home_for(std::env::var_os("HOME").as_deref())),
+        env: checked.env.clone(),
     };
     let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, args.private_tty);
     report.started_at = events.started_at.map(crate::report::stamp);

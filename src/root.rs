@@ -12,9 +12,14 @@
 //! - `/dev` on a tmpfs, with five device nodes bound from the host (a user
 //!   namespace cannot make device nodes), the `fd` links and `/dev/shm`;
 //! - a new `/proc` of the run's PID namespace;
-//! - `/tmp`, `/var/tmp` and the command's home [`HOME`], each its own tmpfs,
+//! - `/tmp`, `/var/tmp` and the command's home, each its own tmpfs,
 //!   so what the command writes there stays off the root tmpfs. tmpfs pages
 //!   are charged to the writer's memory cgroup.
+//!
+//! The home is at the caller's own home path ([`home_for`]; bn-vsa), so
+//! toolchains granted later at their host paths beneath it are found the
+//! usual way without per-tool variables. It is an empty private directory:
+//! nothing of the caller's home is in it.
 //!
 //! The prototype of section 14.5 ran a Rust build, a Python suite and a bun
 //! suite on this set: add an entry only for a named need.
@@ -25,16 +30,54 @@ use std::os::unix::fs::PermissionsExt as _;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sys::statvfs::{FsFlags, statvfs};
 
-/// The command's home directory inside.
-pub const HOME: &str = "/home/user";
+/// The command's home when the caller's cannot be used ([`home_for`]).
+pub const FALLBACK_HOME: &str = "/home/user";
 
-/// The `passwd` the command sees: its own user, root of the namespace, and
-/// the overflow ID that unmapped owners show as.
-pub const PASSWD: &str = "root:x:0:0:root:/:/usr/bin/sh\n\
-user:x:1000:1000:sandboxed command:/home/user:/usr/bin/sh\n\
-nobody:x:65534:65534:unmapped:/:/usr/bin/nologin\n";
+/// Top directories of the root that a home may not lie in: they are built
+/// or mounted over by [`enter`], or brought in from the host, and `.old`,
+/// where the host's root is detached.
+const RESERVED: [&str; 11] = [
+    "usr", "etc", "dev", "proc", "tmp", "var", "bin", "lib", "lib64", "sbin", ".old",
+];
 
-/// The `group` the command sees, as [`PASSWD`].
+/// The command's home inside: the caller's `HOME`, or [`FALLBACK_HOME`].
+///
+/// The caller's is used when it is an absolute, plain path (no `.` or `..`,
+/// valid UTF-8 without `:` or a newline, so it fits a `passwd` line) outside
+/// the root's own top directories.
+#[must_use]
+pub fn home_for(caller: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    use std::path::{Component, Path};
+    let usable = caller.and_then(std::ffi::OsStr::to_str).filter(|h| {
+        let p = Path::new(h);
+        let mut parts = p.components();
+        let rooted = parts.next() == Some(Component::RootDir);
+        let rest: Vec<Component<'_>> = parts.collect();
+        rooted
+            && !rest.is_empty()
+            && rest.iter().all(|c| matches!(c, Component::Normal(_)))
+            && !h.contains([':', '\n'])
+            && !h.contains("//")
+            && !h.split('/').any(|seg| seg == "." || seg == "..")
+            && !rest.first().is_some_and(|c| {
+                RESERVED
+                    .iter()
+                    .any(|r| c.as_os_str() == std::ffi::OsStr::new(r))
+            })
+    });
+    std::path::PathBuf::from(usable.map_or(FALLBACK_HOME, |h| h.trim_end_matches('/')))
+}
+
+/// The `passwd` the command sees: its own user with `home`, root of the
+/// namespace, and the overflow ID that unmapped owners show as.
+#[must_use]
+pub fn passwd(home: &str) -> String {
+    format!(
+        "root:x:0:0:root:/:/usr/bin/sh\nuser:x:1000:1000:sandboxed command:{home}:/usr/bin/sh\nnobody:x:65534:65534:unmapped:/:/usr/bin/nologin\n"
+    )
+}
+
+/// The `group` the command sees, as [`passwd`].
 pub const GROUP: &str = "root:x:0:\nuser:x:1000:\nnobody:x:65534:\n";
 
 /// Device nodes bound from the host into `/dev`.
@@ -55,15 +98,22 @@ pub struct EtcFiles<'a> {
 }
 
 /// The entries of `/` inside, sorted: what a test compares `ls -A /` with.
-/// `top` lists which of `bin`, `lib`, `lib64` and `sbin` the host has.
+/// `top` lists which of `bin`, `lib`, `lib64` and `sbin` the host has;
+/// `home` is the command's home, whose first component is an entry too.
 #[must_use]
-pub fn expected_entries(top: &[&str]) -> Vec<String> {
-    let mut out: Vec<String> = ["dev", "etc", "home", "proc", "tmp", "usr", "var"]
+pub fn expected_entries(top: &[&str], home: &std::path::Path) -> Vec<String> {
+    let first = home
+        .components()
+        .nth(1)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let mut out: Vec<String> = ["dev", "etc", "proc", "tmp", "usr", "var"]
         .iter()
         .chain(top)
         .map(|s| (*s).to_owned())
+        .chain(first)
         .collect();
     out.sort();
+    out.dedup();
     out
 }
 
@@ -198,16 +248,31 @@ fn mkdir(path: &str, mode: u32) -> Result<(), String> {
         .map_err(|e| err(&format!("chmod {path}"), e))
 }
 
+/// Makes `home` and its parents below `build`: the parents 0755, the home
+/// 0700.
+fn make_home(build: &str, home: &str) -> Result<(), String> {
+    let mut path = String::new();
+    let parts: Vec<&str> = home.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        path.push('/');
+        path.push_str(part);
+        let mode = if i + 1 == parts.len() { 0o700 } else { 0o755 };
+        mkdir(&format!("{build}{path}"), mode)?;
+    }
+    Ok(())
+}
+
 /// Builds the root on [`BUILD`] and enters it.
 ///
 /// The caller is process 1 of the run's PID namespace, root of C's user
 /// namespace, in a mount namespace of its own whose mounts are private, with
 /// the run's `/proc` mounted. `owner` is the command's ID inside, for its
-/// home.
+/// home, and `home` its path ([`home_for`]).
 ///
 /// # Errors
 /// With the step that failed. Nothing is run then.
-pub fn enter(etc: &EtcFiles<'_>, owner: u32) -> Result<(), String> {
+pub fn enter(etc: &EtcFiles<'_>, owner: u32, home: &std::path::Path) -> Result<(), String> {
+    let home = home.to_str().ok_or("the home path is not UTF-8")?;
     tmpfs(BUILD, "size=16m,mode=0755")?;
     let at = |p: &str| format!("{BUILD}{p}");
     for (dir, mode) in [
@@ -218,8 +283,6 @@ pub fn enter(etc: &EtcFiles<'_>, owner: u32) -> Result<(), String> {
         ("/tmp", 0o1777),
         ("/var", 0o755),
         ("/var/tmp", 0o1777),
-        ("/home", 0o755),
-        ("/home/user", 0o700),
         ("/.old", 0o700),
     ] {
         mkdir(&at(dir), mode)?;
@@ -243,7 +306,8 @@ pub fn enter(etc: &EtcFiles<'_>, owner: u32) -> Result<(), String> {
         }
     }
 
-    write(&at("/etc/passwd"), PASSWD, 0o644)?;
+    make_home(BUILD, home)?;
+    write(&at("/etc/passwd"), &passwd(home), 0o644)?;
     write(&at("/etc/group"), GROUP, 0o644)?;
     write(&at("/etc/hosts"), etc.hosts, 0o644)?;
     write(&at("/etc/resolv.conf"), etc.resolv, 0o644)?;
@@ -293,9 +357,9 @@ pub fn enter(etc: &EtcFiles<'_>, owner: u32) -> Result<(), String> {
     .map_err(|e| err("proc", e))?;
     tmpfs(&at("/tmp"), "mode=1777")?;
     tmpfs(&at("/var/tmp"), "mode=1777")?;
-    tmpfs(&at("/home/user"), "mode=0700")?;
+    tmpfs(&at(home), "mode=0700")?;
     nix::unistd::chown(
-        at("/home/user").as_str(),
+        at(home).as_str(),
         Some(nix::unistd::Uid::from_raw(owner)),
         Some(nix::unistd::Gid::from_raw(owner)),
     )
@@ -306,7 +370,7 @@ pub fn enter(etc: &EtcFiles<'_>, owner: u32) -> Result<(), String> {
     nix::unistd::chdir("/").map_err(|e| err("chdir /", e))?;
     umount2("/.old", MntFlags::MNT_DETACH).map_err(|e| err("detach the host's root", e))?;
     fs::remove_dir("/.old").map_err(|e| err("remove /.old", e))?;
-    nix::unistd::chdir(HOME).map_err(|e| err("chdir to the home", e))
+    nix::unistd::chdir(home).map_err(|e| err("chdir to the home", e))
 }
 
 #[cfg(test)]
@@ -315,16 +379,47 @@ mod tests {
 
     #[test]
     fn the_root_lists_the_fixed_entries_and_the_hosts_top_directories() {
+        let home = std::path::Path::new("/home/c");
         assert_eq!(
-            expected_entries(&["bin", "lib", "lib64", "sbin"]),
+            expected_entries(&["bin", "lib", "lib64", "sbin"], home),
             [
                 "bin", "dev", "etc", "home", "lib", "lib64", "proc", "sbin", "tmp", "usr", "var"
             ]
         );
         assert_eq!(
-            expected_entries(&[]),
-            ["dev", "etc", "home", "proc", "tmp", "usr", "var"]
+            expected_entries(&[], std::path::Path::new("/srv/c")),
+            ["dev", "etc", "proc", "srv", "tmp", "usr", "var"]
         );
+    }
+
+    #[test]
+    fn the_home_is_the_callers_path_unless_it_cannot_be_one() {
+        let home = |h: &str| home_for(Some(std::ffi::OsStr::new(h)));
+        assert_eq!(home("/home/c"), std::path::Path::new("/home/c"));
+        assert_eq!(home("/home/c/"), std::path::Path::new("/home/c"));
+        assert_eq!(home("/srv/users/c"), std::path::Path::new("/srv/users/c"));
+        for bad in [
+            "",
+            "/",
+            "relative/c",
+            "/home/../etc",
+            "/home/./c",
+            "/home//c",
+            "/usr/c",
+            "/tmp/c",
+            "/var/lib/c",
+            "/etc",
+            "/.old/c",
+            "/home/a:b",
+            "/home/a\nb",
+        ] {
+            assert_eq!(home(bad), std::path::Path::new(FALLBACK_HOME), "{bad:?}");
+        }
+        assert_eq!(home_for(None), std::path::Path::new(FALLBACK_HOME));
+        let raw = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+            b"/home/\xff".to_vec(),
+        );
+        assert_eq!(home_for(Some(&raw)), std::path::Path::new(FALLBACK_HOME));
     }
 
     #[test]
@@ -344,7 +439,11 @@ mod tests {
 
     #[test]
     fn passwd_and_group_name_the_inner_ids() {
-        assert!(PASSWD.lines().any(|l| l.starts_with("user:x:1000:1000:")));
+        assert!(
+            passwd("/home/c")
+                .lines()
+                .any(|l| l == "user:x:1000:1000:sandboxed command:/home/c:/usr/bin/sh")
+        );
         assert!(GROUP.lines().any(|l| l == "user:x:1000:"));
         assert_eq!(crate::identity::INNER, 1000);
     }

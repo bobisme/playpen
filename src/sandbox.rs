@@ -200,6 +200,13 @@ pub struct Plan {
     /// With `--profile native`: the command runs as this subordinate ID,
     /// not as the caller ([`crate::identity`]).
     pub workload: Option<crate::identity::Workload>,
+    /// With `--profile native`: the command's private home
+    /// ([`crate::root::home_for`]).
+    pub home: Option<PathBuf>,
+    /// `--env`: under `native` added to the allowlisted environment
+    /// ([`crate::environ`]); under the default profile a `NAME=VALUE` sets
+    /// the variable and a bare `NAME` changes nothing.
+    pub env: Vec<crate::environ::EnvArg>,
 }
 
 /// Every directory from the one below `/` down to each of `dirs`, with
@@ -2909,6 +2916,9 @@ fn stage_i(
                 nsswitch: files.nsswitch.as_deref(),
             },
             crate::identity::INNER,
+            plan.home
+                .as_deref()
+                .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME)),
         )?;
         for path in &hide {
             hide_path(path)?;
@@ -3767,6 +3777,27 @@ fn exec_command(
         .map_err(|e| format!("cannot unblock signals: {e}"))?;
     let (program, args) = plan.command.split_first().ok_or("no command was given")?;
     let mut cmd = Command::new(program);
+    if plan.workload.is_some() {
+        // --profile native: the allowlisted environment, built inside the
+        // private root so PATH keeps only what exists there.
+        let home = plan
+            .home
+            .as_deref()
+            .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME));
+        cmd.env_clear();
+        cmd.envs(crate::environ::build(
+            std::env::vars_os(),
+            home,
+            Path::is_dir,
+            &plan.env,
+        ));
+    } else {
+        for arg in &plan.env {
+            if let crate::environ::EnvArg::Set(name, value) = arg {
+                cmd.env(name, value);
+            }
+        }
+    }
     if let Some(fixture) = &plan.fixture {
         cmd.env("PLAYPEN_FIXTURE_URL", fixture.start()?);
     }

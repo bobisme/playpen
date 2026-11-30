@@ -22,6 +22,7 @@ mod compare;
 mod contacts;
 pub mod dns_stub;
 pub mod doctor;
+pub mod environ;
 pub mod fixture;
 mod grant_use;
 pub mod identity;
