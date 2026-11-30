@@ -24,6 +24,7 @@ pub mod dns_stub;
 pub mod doctor;
 pub mod fixture;
 mod grant_use;
+pub mod identity;
 pub mod landlock;
 pub mod live_drops;
 pub mod netlink;

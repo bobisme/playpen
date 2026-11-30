@@ -371,6 +371,10 @@ struct RunArgs {
     /// Test aid: add ADDR to the sandbox's lo before the ruleset loads.
     #[arg(long = "lo-addr", hide = true, value_name = "ADDR")]
     lo_addr: Vec<String>,
+    /// Not released yet: `native` runs the command as an ID from your
+    /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
+    #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
+    profile: Profile,
     /// Test aid: re-read the pass every MS milliseconds (50 up to the
     /// default interval; never longer).
     #[arg(long = "pass-recheck-ms", hide = true, value_name = "MS")]
@@ -688,6 +692,8 @@ struct Checked {
     exposed: Vec<PathBuf>,
     /// The display sockets among them.
     display: Vec<PathBuf>,
+    /// With `--profile native`: the command's subordinate ID.
+    workload: Option<crate::identity::Workload>,
 }
 
 /// With `--pass-broker`: the hallpass state directory the broker writes
@@ -807,6 +813,51 @@ impl Checked {
             .chain(self.pass_entries().iter().map(ToString::to_string))
             .collect()
     }
+}
+
+/// The confinement profile of `run` (`--profile`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Profile {
+    /// The command runs as the caller, with its network confined.
+    Default,
+    /// The command runs as a subordinate ID of the caller's.
+    Native,
+}
+
+/// The options `--profile native` does not take yet, each with its reason:
+/// the command is not the caller, so what only the caller can use would
+/// not work inside, and a run must not start without what was asked for.
+fn native_refusals(args: &RunArgs) -> Result<(), String> {
+    let other_user = "the command runs as another user";
+    for (given, option, why) in [
+        (
+            !args.expose.is_empty(),
+            "--expose",
+            "the caller's sockets are not open to that user",
+        ),
+        (
+            args.display,
+            "--display",
+            "the caller's display sockets are not open to that user",
+        ),
+        (
+            args.pass_broker,
+            "--pass-broker",
+            "the broker answers only the caller's user ID",
+        ),
+        (
+            args.pass_dir_writable,
+            "--pass-dir-writable",
+            "that user cannot write the caller's pass directory",
+        ),
+    ] {
+        if given {
+            return Err(format!(
+                "--profile native does not take {option} yet: {other_user}, and {why}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `--expose` and `--display`, checked: every path exists, none lies in a
@@ -953,6 +1004,9 @@ fn hostname_hint(
 }
 
 fn check(args: &RunArgs) -> Result<Checked, String> {
+    if args.profile == Profile::Native {
+        native_refusals(args)?;
+    }
     if args.capture.is_some() && args.no_network {
         return Err(
             "--capture and --no-network contradict each other: without a network there is no pasta and no outside interface to capture; give one or the other"
@@ -1027,6 +1081,10 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         None
     };
     sandbox::check_stdio(!args.without_landlock)?;
+    let workload = match args.profile {
+        Profile::Default => None,
+        Profile::Native => Some(crate::identity::resolve()?),
+    };
     Ok(Checked {
         fixture: args
             .fixture
@@ -1043,6 +1101,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         broker,
         exposed,
         display,
+        workload,
     })
 }
 
@@ -1516,6 +1575,12 @@ fn start_line(
     } else if c.new_session {
         lines
             .push("the command runs in its own session, without a controlling terminal".to_owned());
+    }
+    if let Some(w) = &c.workload {
+        lines.push(format!(
+            "the command runs as user ID {} and group ID {} from your subordinate range, not as you (--profile native)",
+            w.uid, w.gid
+        ));
     }
     lines.extend(sockets_clauses(c, args));
     lines.extend(c.pass_dir.as_ref().and_then(PassDirView::clause));
@@ -2185,6 +2250,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         on_drop: args.on_drop,
         broker,
         state_dir,
+        workload: checked.workload.clone(),
     };
     let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, args.private_tty);
     report.started_at = events.started_at.map(crate::report::stamp);

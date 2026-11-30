@@ -197,6 +197,9 @@ pub struct Plan {
     /// Directories bound onto themselves inside, shallowest first, so the
     /// command can neither rename nor remove them (see [`pinned_dirs`]).
     pub pinned: Vec<PathBuf>,
+    /// With `--profile native`: the command runs as this subordinate ID,
+    /// not as the caller ([`crate::identity`]).
+    pub workload: Option<crate::identity::Workload>,
 }
 
 /// Every directory from the one below `/` down to each of `dirs`, with
@@ -2102,6 +2105,99 @@ pub(crate) fn limit_core_dumps() -> Result<(), String> {
     Ok(())
 }
 
+/// With `--profile native`: H, a child C forks before it unshares, and so a
+/// process outside C's new user namespace, which is where `newuidmap` and
+/// `newgidmap` must run. H waits until C has unshared, maps C's namespace
+/// (0 to the caller, [`crate::identity::INNER`] to the workload's ID), sends
+/// back `ok` or what the tools said, and exits.
+struct Mapper {
+    child: Pid,
+    go: OwnedFd,
+    result: OwnedFd,
+}
+
+impl Mapper {
+    fn start(w: &crate::identity::Workload, ids: &Ids) -> Result<Self, String> {
+        let (go_r, go_w) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("pipe: {e}"))?;
+        let (res_r, res_w) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("pipe: {e}"))?;
+        let c = getpid();
+        match fork_checked()? {
+            ForkResult::Child => {
+                drop(go_w);
+                drop(res_r);
+                let line = Self::helper(w, ids, c, &go_r);
+                write_line(&res_w, &line);
+                exit_now(0);
+            }
+            ForkResult::Parent { child } => Ok(Self {
+                child,
+                go: go_w,
+                result: res_r,
+            }),
+        }
+    }
+
+    /// H's work; never returns an error, only the line for C.
+    fn helper(w: &crate::identity::Workload, ids: &Ids, c: Pid, go: &OwnedFd) -> String {
+        if die_with_parent(c).is_err() {
+            return "cannot set the mapping helper to die with its parent".into();
+        }
+        let mut byte = [0u8];
+        loop {
+            match read(go, &mut byte) {
+                Ok(1) => break,
+                Err(Errno::EINTR) => {}
+                // C went away or failed before unsharing.
+                _ => return "C did not ask for its map".into(),
+            }
+        }
+        for (tool, own, workload, what) in [
+            (&w.newuidmap, ids.uid.as_raw(), w.uid, "user"),
+            (&w.newgidmap, ids.gid.as_raw(), w.gid, "group"),
+        ] {
+            let out = Command::new(tool)
+                .args(crate::identity::map_args(c.as_raw(), own, workload))
+                .stdin(Stdio::null())
+                .output();
+            match out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    return format!(
+                        "cannot map the command's {what} ID {workload}: {} {}: {}",
+                        tool.display(),
+                        o.status,
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    );
+                }
+                Err(e) => return format!("cannot run {}: {e}", tool.display()),
+            }
+        }
+        "ok".into()
+    }
+
+    /// Called by C once it has unshared its user namespace.
+    fn map(self) -> Result<(), String> {
+        send_byte(&self.go, 1);
+        drop(self.go);
+        let mut line = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            match read(&self.result, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => line.extend_from_slice(&buf[..n]),
+                Err(Errno::EINTR) => {}
+                Err(e) => return Err(format!("cannot read the mapping helper's result: {e}")),
+            }
+        }
+        while waitpid(self.child, None) == Err(Errno::EINTR) {}
+        match String::from_utf8_lossy(&line).trim() {
+            "ok" => Ok(()),
+            "" => Err("the mapping helper ended without a result".into()),
+            why => Err(why.to_owned()),
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "C receives the inherited sandbox setup channels and private tty descriptors"
@@ -2126,14 +2222,35 @@ fn stage_c(
         // later group-directed signal can become pending for the workload.
         make_process_group()?;
     }
+    let mapper = match &plan.workload {
+        Some(w) => Some(Mapper::start(w, ids)?),
+        None => None,
+    };
     unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET).map_err(|e| {
         format!(
             "cannot create a user and network namespace ({e}); run `playpen doctor` to see what is missing"
         )
     })?;
-    write_file("/proc/self/setgroups", "deny")?;
-    write_file("/proc/self/uid_map", &format!("0 {} 1", ids.uid))?;
-    write_file("/proc/self/gid_map", &format!("0 {} 1", ids.gid))?;
+    if let (Some(mapper), Some(w)) = (mapper, &plan.workload) {
+        // `setgroups` stays allowed: X drops the caller's supplementary
+        // groups with it.
+        mapper.map()?;
+        // What the tools wrote, as this namespace sees it: exactly the two
+        // extents asked for, before anything runs under them.
+        for (path, own, workload) in [
+            ("/proc/self/uid_map", ids.uid.as_raw(), w.uid),
+            ("/proc/self/gid_map", ids.gid.as_raw(), w.gid),
+        ] {
+            let text = fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            crate::identity::check_map(&text, own, workload).map_err(|e| {
+                format!("the command's ID map is not the one asked for ({path}): {e}")
+            })?;
+        }
+    } else {
+        write_file("/proc/self/setgroups", "deny")?;
+        write_file("/proc/self/uid_map", &format!("0 {} 1", ids.uid))?;
+        write_file("/proc/self/gid_map", &format!("0 {} 1", ids.gid))?;
+    }
     // This network namespace is the intermediate one: it only gives the
     // sandbox's namespace, created from it next, VSOCK mode local. C leaves
     // it with that unshare; nothing holds it, and the kernel frees it.
@@ -3468,6 +3585,29 @@ fn stage_x(
     private_fds: Option<PrivateTtyFds>,
     tty_streams: [bool; 3],
 ) -> Result<std::convert::Infallible, String> {
+    if plan.workload.is_some() {
+        // --profile native: C's namespace maps INNER to the workload's ID,
+        // and setgroups is allowed in it. No nested namespace: the command
+        // runs as INNER in C's namespace, without the caller's groups.
+        let uid = Uid::from_raw(crate::identity::INNER);
+        let gid = Gid::from_raw(crate::identity::INNER);
+        nix::unistd::setgroups(&[]).map_err(|e| format!("setgroups: {e}"))?;
+        nix::unistd::setresgid(gid, gid, gid).map_err(|e| format!("setresgid: {e}"))?;
+        nix::unistd::setresuid(uid, uid, uid).map_err(|e| format!("setresuid: {e}"))?;
+        clear_capabilities()?;
+        prctl::set_no_new_privs().map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
+        verify_dropped(uid, gid)
+            .map_err(|e| format!("the privilege drop could not be verified: {e}"))?;
+        if !nix::unistd::getgroups()
+            .map_err(|e| format!("getgroups: {e}"))?
+            .is_empty()
+        {
+            return Err(
+                "the privilege drop could not be verified: supplementary groups remain".into(),
+            );
+        }
+        return exec_command(plan, job, private_fds, tty_streams);
+    }
     // Outer namespace ids of the caller: 0 inside the outer namespace maps
     // to the caller's uid/gid on the host. Read them from the outer map.
     let uid_map = fs::read_to_string("/proc/self/uid_map").unwrap_or_default();
@@ -3491,6 +3631,17 @@ fn stage_x(
     prctl::set_no_new_privs().map_err(|e| format!("PR_SET_NO_NEW_PRIVS: {e}"))?;
     verify_dropped(uid, gid)
         .map_err(|e| format!("the privilege drop could not be verified: {e}"))?;
+    exec_command(plan, job, private_fds, tty_streams)
+}
+
+/// X's last steps, whichever identity it took: Landlock, job control, the
+/// signal mask, and the command's exec.
+fn exec_command(
+    plan: &Plan,
+    job: JobControl,
+    private_fds: Option<PrivateTtyFds>,
+    tty_streams: [bool; 3],
+) -> Result<std::convert::Infallible, String> {
     if plan.landlock {
         crate::landlock::restrict(&plan.exposed)
             .map_err(|e| format!("cannot restrict Unix socket connections with Landlock: {e}"))?;
