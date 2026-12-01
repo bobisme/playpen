@@ -732,9 +732,17 @@ toolchain; the host tree was unchanged afterwards; a write outside the
 workspace failed inside the run while the same write in the workspace
 succeeded; killing playpen mid-build left no process of the run and
 removed its cgroup. `tests/acceptance.rs` repeats these checks on a
-checkout you name. Not tested: other distributions and kernels, hosts
-without a systemd user manager, and keeping anything the build produced:
-the copy is always discarded.
+checkout you name. In disposable guests (docs/host-trials/), smaller
+checks passed (writes in a workspace copy succeeded and writes outside it
+failed, a memory ceiling killed the command, and the report listed every
+layer) on Arch with Linux 7.3.6, and on Ubuntu 26.10 with Linux 7.3.0
+once DESIGN.md's AppArmor profile was loaded. Without the profile,
+Ubuntu refused the run and named the AppArmor setting. Ubuntu 26.04 LTS
+(Linux 7.0) refused it for its Landlock ABI. For an account with no systemd
+user manager, only `--identity caller --without-limits` ran; the separate
+ID was refused. Not tested: a build on those hosts, a distribution without
+systemd, other architectures, and keeping anything the build produced: the
+copy is always discarded.
 
 ## Requirements
 

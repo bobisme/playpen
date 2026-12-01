@@ -1,0 +1,7 @@
+#cloud-config
+# NoCloud seed for the Arch install medium. No users, keys or passwords.
+# The install medium runs cloud-init's early stages but not its final one,
+# so runcmd never runs there; bootcmd starts the install as a transient unit
+# instead and does not wait for it.
+bootcmd:
+  - [systemd-run, --no-block, --unit=pp-install, bash, -c, "mkdir -p /data /out && mount -o ro LABEL=PPDATA /data && mount LABEL=PPOUT /out && bash /data/arch-install.sh; echo install-exit=$? | tee -a /out/install.log /dev/ttyS0; sync; umount /out; poweroff"]

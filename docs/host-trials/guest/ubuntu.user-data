@@ -1,0 +1,6 @@
+#cloud-config
+# NoCloud seed for the Ubuntu cloud image. No SSH keys or passwords; the
+# image's default user stays locked.
+ssh_pwauth: false
+runcmd:
+  - [bash, -c, "mkdir -p /data /out && mount -o ro LABEL=PPDATA /data && mount LABEL=PPOUT /out && bash /data/trial-root.sh ubuntu; echo trial-exit=$? | tee -a /out/trial.log /dev/ttyS0; sync; umount /out; poweroff"]
