@@ -889,12 +889,7 @@ pub(crate) fn run_with_output(
     stdout_report: bool,
     private_terminal_requested: bool,
 ) -> Result<RunResult, RunError> {
-    run_sandbox(plan, events, stdout_report, private_terminal_requested).map_err(|e| match e {
-        RunError::NotStarted(m) => {
-            RunError::NotStarted(with_apparmor_hint(m, apparmor_restricts()))
-        }
-        other @ RunError::Failed(_) => other,
-    })
+    run_sandbox(plan, events, stdout_report, private_terminal_requested)
 }
 
 /// Resources for the opt-in private terminal. The relay owns the master side;
@@ -1043,11 +1038,38 @@ pub fn apparmor_restricts() -> bool {
         .is_ok_and(|v| v.trim() == "1")
 }
 
+/// C's line before its failure when a step in the new user namespace that a
+/// user-namespace restriction denies (setgroups, the ID maps, the sandbox's
+/// network namespace) failed with `EPERM` or `EACCES`.
+const USERNS_DENIED: &str = "usernsdenied";
+
+/// Sends [`USERNS_DENIED`] when `errno` is one a user-namespace restriction
+/// gives.
+fn note_userns_denied(up_w: &OwnedFd, errno: Option<i32>, step: &str) {
+    if matches!(errno, Some(libc::EPERM | libc::EACCES)) {
+        write_line(up_w, &format!("{USERNS_DENIED} {step}"));
+    }
+}
+
+/// The refusal of a namespace setup that ended before "ready": with the
+/// `AppArmor` hint only when C said a restricted step was denied.
+fn setup_refusal(why: String, userns_denied: Option<&str>, restricted: bool) -> String {
+    if userns_denied.is_some() {
+        with_apparmor_hint(why, restricted)
+    } else {
+        why
+    }
+}
+
 /// Adds what to do on systems where `AppArmor` restricts unprivileged user
 /// namespaces.
 ///
 /// There the namespace is created but holds no capabilities, so the first
-/// privileged step inside fails with a bare "permission denied".
+/// privileged step inside fails with a bare "permission denied". Only a
+/// refusal where C said such a step was denied ([`USERNS_DENIED`]) gets the
+/// hint: one for another cause, such as a kernel without the Landlock
+/// rights the profile needs or a cgroup that cannot be set up, would send
+/// the operator to change `AppArmor` for nothing (bn-j64, bn-35y).
 #[must_use]
 pub fn with_apparmor_hint(message: String, restricted: bool) -> String {
     if !restricted {
@@ -1396,6 +1418,8 @@ impl SandboxFiles {
 struct ParentState {
     buf: Vec<u8>,
     failure: Option<String>,
+    /// The step a user-namespace restriction denies that C said was denied.
+    userns_denied: Option<String>,
     status_error: Option<String>,
     private_tstp: Option<bool>,
     init: Option<Pid>,
@@ -1450,6 +1474,7 @@ impl ParentState {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "ready" => self.ready = true,
+            USERNS_DENIED => self.userns_denied = Some(rest.to_owned()),
             "vsock" => self.vsock = crate::vsock::Mode::parse(rest),
             "landlock" => {
                 self.reported.landlock = serde_json::from_str(rest).ok();
@@ -1713,7 +1738,11 @@ fn parent(
         let why = st
             .failure
             .unwrap_or_else(|| "the namespace setup ended without saying why".into());
-        return Err(RunError::NotStarted(why));
+        return Err(RunError::NotStarted(setup_refusal(
+            why,
+            st.userns_denied.as_deref(),
+            apparmor_restricts(),
+        )));
     }
 
     // Phase 2: connectivity.
@@ -2670,9 +2699,16 @@ fn stage_c(
             })?;
         }
     } else {
-        write_file("/proc/self/setgroups", "deny")?;
-        write_file("/proc/self/uid_map", &format!("0 {} 1", ids.uid))?;
-        write_file("/proc/self/gid_map", &format!("0 {} 1", ids.gid))?;
+        for (path, contents) in [
+            ("/proc/self/setgroups", "deny".to_owned()),
+            ("/proc/self/uid_map", format!("0 {} 1", ids.uid)),
+            ("/proc/self/gid_map", format!("0 {} 1", ids.gid)),
+        ] {
+            fs::write(path, contents).map_err(|e| {
+                note_userns_denied(up_w, e.raw_os_error(), path);
+                format!("cannot write {path}: {e}")
+            })?;
+        }
     }
     // This network namespace is the intermediate one: it only gives the
     // sandbox's namespace, created from it next, VSOCK mode local. C leaves
@@ -2680,8 +2716,10 @@ fn stage_c(
     // Everything below (lo, nft, the discard interface, pasta, D, S and the
     // command) is in the sandbox's namespace.
     let asked = crate::vsock::ask_local();
-    unshare(CloneFlags::CLONE_NEWNET)
-        .map_err(|e| format!("cannot create the sandbox's network namespace ({e})"))?;
+    unshare(CloneFlags::CLONE_NEWNET).map_err(|e| {
+        note_userns_denied(up_w, Some(e as i32), "network namespace");
+        format!("cannot create the sandbox's network namespace ({e})")
+    })?;
     let vsock = crate::vsock::sandbox_mode(vsock_host);
     write_line(up_w, &format!("vsock {}", vsock.name()));
     if vsock == crate::vsock::Mode::Global {
@@ -4722,6 +4760,28 @@ mod tests {
         assert!(m.contains("userns,"), "{m}");
         assert!(m.contains("apparmor_restrict_unprivileged_userns"), "{m}");
         assert!(m.contains("docs/DESIGN.md"), "{m}");
+    }
+
+    /// The hint follows only a setup failure where C said a restricted step
+    /// was denied, never a refusal for another cause (bn-j64 on Ubuntu
+    /// 26.04: a kernel without Landlock ABI 9; review cr-24im5d: a cgroup
+    /// that cannot be set up, or `EPERM` in a path).
+    #[test]
+    fn the_apparmor_hint_follows_only_a_denied_namespace_step() {
+        let mut st = ParentState::default();
+        st.receive(b"usernsdenied /proc/self/setgroups\nfail cannot write /proc/self/setgroups: Permission denied (os error 13)\n");
+        assert_eq!(st.userns_denied.as_deref(), Some("/proc/self/setgroups"));
+        let why = st.failure.clone().unwrap_or_default();
+        assert!(setup_refusal(why, st.userns_denied.as_deref(), true).contains("userns,"));
+        let mut st = ParentState::default();
+        st.receive(b"fail cannot mount /tmp/EPERM-dir: Permission denied (os error 13)\n");
+        assert_eq!(st.userns_denied, None);
+        let why = st.failure.clone().unwrap_or_default();
+        assert_eq!(setup_refusal(why.clone(), None, true), why);
+        assert_eq!(
+            setup_refusal("x".into(), Some("network namespace"), false),
+            "x"
+        );
     }
 
     #[test]
