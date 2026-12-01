@@ -307,6 +307,47 @@ tree was restored and its hash checked. Each fails the checks aimed at it:
 `bindlower` puts the changes on disk, so it is also the negative of the
 host-free-space check: that check saw 268435456 bytes used.
 
+### A killed overlay run and `playpen cleanup` (bn-2k6)
+
+On btrfs, with the subordinate ID and with `--identity caller`, the
+command writes 48 MiB into its workspace and sleeps. The script then sends
+SIGKILL to the launcher alone, as `tests/acceptance.rs`'s killing test
+does. The run is a `systemd-run --user` unit with `KillMode=process`, so
+systemd kills nothing else of it.
+
+The script then checks:
+
+- within 30 s, no process of the run is left (the launcher, its
+  descendants and the command's cgroup's processes), and the command's
+  cgroup is gone;
+- no process has the workspace mounted (`/proc/*/mountinfo`), and the
+  host's `Shmem` falls by at least 40 MiB, so the upper tmpfs and its pages
+  are gone with the namespaces;
+- the run directory still holds `lock` and `tree`;
+- with the subordinate ID, the run's slot file says `busy` and the runs
+  directory;
+- `playpen cleanup` exits 0, says it removed one directory, and leaves the
+  runs directory empty;
+- with the subordinate ID, the same cleanup says it freed that ID, and
+  its slot file then says `free`;
+- a second `playpen cleanup` exits 0, says nothing was left, and frees
+  nothing.
+
+| Case | Result |
+|---|---|
+| btrfs, subordinate ID | PASS: no process or cgroup left; `Shmem` 49684 KiB during, 532 KiB after; `lock tree` left; cleanup removed the directory and freed 165535 (`busy` to `free`); the second cleanup found nothing |
+| btrfs, `--identity caller` | PASS: the same, with no slot |
+
+| Plant | subordinate ID | caller |
+|---|---|---|
+| `kill-skipoverlay`: cleanup takes a dead run whose import is the caller's for a live one | FAIL: "1 run(s) still alive, left alone", directory left | FAIL: the same |
+| `kill-noslotfree`: cleanup never frees a dead run's slot | FAIL: no "freed", slot still `busy` | PASS (no slot with caller identity) |
+
+Nothing in playpen needed to change. The upper tmpfs needs no removal,
+and the import is the caller's, which the copy's removal path already
+handles. Under `kill-skipoverlay` the slot is still freed, which is
+correct: the directory left behind is the operator's, not the slot ID's.
+
 With overlayfs on these file systems the kernel logs
 `upper fs does not support file handles, falling back to index=off` and
 `xino=off`. This is expected with `userxattr`, and it is harmless here.
@@ -329,8 +370,9 @@ With overlayfs on these file systems the kernel logs
 - `qualify --source`, the `bones` acceptance tree (`tests/acceptance.rs`),
   egress with a real network (no guest has a NIC), the overlay workspace
   outside section 4's cases (`--identity caller` with an overlay on a
-  reflink file system under 7.2, a killed overlay run and its cleanup),
-  a terminal (`--private-tty`), `--tasks-max`, and killing playpen mid-run.
+  reflink file system under 7.2, a killed overlay run on XFS), a terminal
+  (`--private-tty`), `--tasks-max`, and killing playpen mid-run beyond
+  section 4's killed overlay runs.
 - aarch64, SELinux, swap on, and a real 7.3 machine rather than a guest.
 
 ## Rerun

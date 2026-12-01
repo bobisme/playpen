@@ -9,7 +9,8 @@
 # planted defect) runs the same cases; each case ends in one line
 #   RESULT BINARY FS IDENTITY [bytes|inodes] PASS|FAIL [failed checks]
 # The upper layer is a tmpfs no host path reaches (review cr-1jbt7k), so the
-# checks look at it through the run's own view, /proc/PID/root.
+# checks look at it through the run's own view, /proc/PID/root. The killed
+# cases (bn-2k6) end the launcher with SIGKILL and then run playpen cleanup.
 # The good binary must pass every case and each planted one must fail one.
 set -u
 exec > >(tee -a /out/overlay.log /dev/ttyS0) 2>&1
@@ -360,6 +361,146 @@ refused() { # NAME FS_TREE FS_CACHE IDENTITY WORDS
     echo "RESULT refusal $name $ok"
 }
 
+# A killed run (bn-2k6): the launcher gets SIGKILL while the command runs,
+# as tests/acceptance.rs's killing test does. Its processes must end, the
+# upper tmpfs must go with them (its memory is given back), the run's
+# directory (lock and import) must stay, and `playpen cleanup` must remove
+# it and free the run's ID slot; a second cleanup finds nothing.
+KILLED='head -c 50331648 /dev/zero >fill && touch ready && sleep 300'
+
+shmem_kib() { awk '/^Shmem:/ {print $2}' /proc/meminfo; }
+
+# killed_case BINARY FS IDENTITY
+killed_case() {
+    local bin=$1 fs=$2 id=$3 n=${1#playpen}-$2-$3-killed
+    n=${n#-}
+    local base=/mnt/$fs/tester/$n
+    local tree=$base/proj cache=$base/cache
+    local o=/out/$bin/$fs-$id-killed
+    local unit=pp-killed-$$-$RANDOM
+    mkdir -p "$o" "$base"
+    chown tester: "$base"
+    make_tree "$tree"
+    install -d -o tester -g tester "$cache"
+    local fail=()
+    section "$bin $fs $id killed"
+    # KillMode=process: once the launcher is dead, systemd kills nothing
+    # else of the unit, so what ends the run is playpen's own design.
+    runuser -u tester -- env XDG_RUNTIME_DIR="/run/user/$TUID" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TUID/bus" \
+        systemd-run --user --wait --pipe --quiet --collect --unit="$unit" \
+        -p KillMode=process -E XDG_CACHE_HOME="$cache" \
+        -- "/usr/local/bin/$bin" run --profile native --identity "$id" --no-network \
+        --overlay-max 64M --memory-max 512M \
+        --workspace-overlay "$tree" -- /bin/sh -c "$KILLED" \
+        >"$o/stdout" 2>"$o/stderr" </dev/null &
+    local runner=$!
+    local pid
+    pid=$(find_run "$tree" ready)
+    if [ -z "$pid" ]; then
+        fail+=(no-ready-marker)
+        cat "$o/stderr"
+    else
+        local launcher shmem_during cg run slot uid
+        launcher=$(runuser -u tester -- env XDG_RUNTIME_DIR="/run/user/$TUID" \
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$TUID/bus" \
+            systemctl --user show -P MainPID "$unit")
+        uid=$(stat -c %u "/proc/$pid")
+        cg=/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/$pid/cgroup")
+        run=$(ls -d "$cache"/playpen/runs/run-* 2>/dev/null | head -1)
+        shmem_during=$(shmem_kib)
+        # Every process of the run: those in the command's cgroup, and the
+        # launcher's descendants.
+        local procs
+        procs=$( (cat "$cg/cgroup.procs" 2>/dev/null; pgrep -P "$launcher"; echo "$launcher") | sort -u | tr '\n' ' ')
+        echo "launcher $launcher ($(cat "/proc/$launcher/comm" 2>/dev/null)), command uid $uid, cgroup $cg, Shmem ${shmem_during} KiB, processes: $procs"
+        # Signal only a positive PID that is the launcher: MainPID reads 0
+        # once the unit's main process is gone, and kill 0 would signal this
+        # script's own process group (review cr-3hjwkv). comm is the binary's
+        # name cut to 15 bytes (playpen-plant-k...).
+        local signalled=no
+        case $launcher in
+        '' | *[!0-9]* | 0 | 1) fail+=(launcher-not-found) ;;
+        *)
+            case $(cat "/proc/$launcher/comm" 2>/dev/null) in
+            playpen*) kill -KILL "$launcher" && signalled=yes ;;
+            *) fail+=(launcher-not-found) ;;
+            esac
+            ;;
+        esac
+        # A trial that never delivered SIGKILL tests nothing about a killed
+        # run, whatever the later checks find (review cr-3hjwkv).
+        if [ $signalled != yes ]; then
+            echo "no launcher killed (MainPID '$launcher'); not signalled"
+            fail+=(kill-not-delivered)
+        fi
+        local gone=no
+        for _ in $(seq 120); do
+            local alive=
+            for p in $procs; do [ -d "/proc/$p" ] && alive="$alive $p"; done
+            if [ -z "$alive" ] && [ ! -d "$cg" ]; then gone=yes; break; fi
+            sleep 0.25
+        done
+        if [ $gone = yes ]; then
+            echo "30 s after SIGKILL: no process of the run, its cgroup gone"
+        else
+            echo "30 s after SIGKILL: alive:$alive; cgroup $cg exists: $([ -d "$cg" ] && echo yes || echo no)"
+            ps -eo pid,ppid,user,stat,args --forest | grep -v ' \[' | tail -30
+            fail+=(processes-left)
+        fi
+        # No process left with the overlay mounted, so nothing holds the
+        # upper tmpfs; its 48 MiB of pages must be given back.
+        grep -l " $tree " /proc/[0-9]*/mountinfo 2>/dev/null >"$o/mounted-in.txt"
+        echo "processes with the workspace mounted: $(wc -l <"$o/mounted-in.txt")"
+        [ -s "$o/mounted-in.txt" ] && fail+=(overlay-still-mounted)
+        local shmem_after
+        for _ in $(seq 40); do
+            shmem_after=$(shmem_kib)
+            [ $((shmem_during - shmem_after)) -ge 40960 ] && break
+            sleep 0.25
+        done
+        echo "Shmem: ${shmem_during} KiB during, ${shmem_after} KiB after, given back $((shmem_during - shmem_after)) KiB"
+        [ $((shmem_during - shmem_after)) -ge 40960 ] || fail+=(tmpfs-memory-not-given-back)
+        echo "run directory after the kill: $(ls -A "$run" 2>/dev/null | tr '\n' ' ')"
+        [ "$(ls -A "$run" 2>/dev/null | tr '\n' ' ')" = "lock tree " ] || fail+=(run-directory-not-lock-and-tree)
+        slot=/run/user/$TUID/playpen/slots/$uid
+        if [ "$id" = subordinate ]; then
+            echo "slot $uid before cleanup: $(tr '\n' ' ' <"$slot" 2>/dev/null)"
+            grep -q '^busy' "$slot" 2>/dev/null || fail+=(slot-not-busy-before-cleanup)
+        fi
+        as_tester "$o/cleanup1.out" "$o/cleanup1.err" "$cache" "/usr/local/bin/$bin" cleanup
+        local rc1=$?
+        echo "first cleanup exit=$rc1: $(cat "$o/cleanup1.out" "$o/cleanup1.err" | tr '\n' ' ')"
+        [ "$rc1" = 0 ] || fail+=("cleanup-exit-$rc1")
+        grep -q 'removed 1 directory(ies) that killed runs left' "$o/cleanup1.out" "$o/cleanup1.err" ||
+            fail+=(cleanup-removed-nothing)
+        [ -z "$(ls -A "$cache/playpen/runs" 2>/dev/null)" ] || fail+=(left-in-runs)
+        if [ "$id" = subordinate ]; then
+            echo "slot $uid after cleanup: $(tr '\n' ' ' <"$slot" 2>/dev/null)"
+            grep -q "freed 1 ID(s) that killed runs held: $uid" "$o/cleanup1.out" "$o/cleanup1.err" ||
+                fail+=(slot-not-freed-by-cleanup)
+            grep -q '^free' "$slot" 2>/dev/null || fail+=(slot-not-free-after-cleanup)
+        fi
+        as_tester "$o/cleanup2.out" "$o/cleanup2.err" "$cache" "/usr/local/bin/$bin" cleanup
+        local rc2=$?
+        echo "second cleanup exit=$rc2: $(cat "$o/cleanup2.out" "$o/cleanup2.err" | tr '\n' ' ')"
+        [ "$rc2" = 0 ] || fail+=("second-cleanup-exit-$rc2")
+        grep -q 'nothing left by killed runs' "$o/cleanup2.out" "$o/cleanup2.err" || fail+=(second-cleanup-found-something)
+        grep -q 'freed' "$o/cleanup2.out" "$o/cleanup2.err" && fail+=(second-cleanup-freed-an-id)
+    fi
+    # How the launcher ended, as systemd-run reports it: a launcher that
+    # was killed cannot have exited 0.
+    wait "$runner"
+    local runner_rc=$?
+    echo "systemd-run (the killed launcher's unit) exit=$runner_rc"
+    [ "$runner_rc" != 0 ] || fail+=(launcher-exited-0)
+    if [ ${#fail[@]} = 0 ]; then
+        echo "RESULT $bin $fs $id killed PASS"
+    else
+        echo "RESULT $bin $fs $id killed FAIL ${fail[*]}"
+    fi
+}
+
 section "the kernel check"
 runuser -u tester -- /usr/local/bin/playpen probe overlay-idmap
 
@@ -368,14 +509,28 @@ refused ext4 ext4 ext4 caller "can share file data (btrfs or xfs)"
 refused ext4-sub ext4 ext4 subordinate "can share file data (btrfs or xfs)"
 refused across btrfs xfs caller "could not be made (EXDEV"
 
+# Plants named playpen-plant-kill-* break only what a killed run needs, so
+# they run only the killed cases.
 for bin in playpen $(cd /data && ls playpen-plant-* 2>/dev/null); do
-    for fs in btrfs xfs; do
-        for id in subordinate caller; do
-            run_case "$bin" "$fs" "$id"
-            bound_case "$bin" "$fs" "$id" bytes
-            bound_case "$bin" "$fs" "$id" inodes
+    case $bin in
+    playpen-plant-kill-*) ;;
+    *)
+        for fs in btrfs xfs; do
+            for id in subordinate caller; do
+                run_case "$bin" "$fs" "$id"
+                bound_case "$bin" "$fs" "$id" bytes
+                bound_case "$bin" "$fs" "$id" inodes
+            done
         done
-    done
+        ;;
+    esac
+    case $bin in
+    playpen | playpen-plant-kill-*)
+        for id in subordinate caller; do
+            killed_case "$bin" btrfs "$id"
+        done
+        ;;
+    esac
 done
 
 section summary
