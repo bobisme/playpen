@@ -1891,6 +1891,10 @@ means refusal before release or an explicit pre-exec failure.
 `exec_and_exit` means the exec-error pipe closed cleanly and the
 supervisor observed a normal child exit. A signal can close that pipe
 before exec; a signaled exit or missing startup evidence is `unknown`.
+A command killed at its memory ceiling under `--profile native` is such a
+signaled exit: its report names the ceiling in `native.limits_reached`
+but claims no IDs for it (`identity_error`), although the start line
+named the IDs it was to run with. The kill may have come before exec.
 A report with `outcome: "error"` can therefore describe a command that
 executed. For a non-idempotent job, retry automatically only on an explicit
 `not_started` result. Older reports omit the field.
