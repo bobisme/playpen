@@ -3355,7 +3355,7 @@ fn slot_file(rt: &Path, uid: u32) -> std::path::PathBuf {
     rt.join("playpen/slots").join(uid.to_string())
 }
 
-/// Whether a slot's lock is free; the file's first line.
+/// Whether a slot's lock is free; the first word of the file.
 ///
 /// The lock counts as held only if it stays taken for two seconds: other
 /// tests' `playpen cleanup` and run starts lock every slot they look at for
@@ -3364,7 +3364,8 @@ fn slot_state(rt: &Path, uid: u32) -> (bool, String) {
     let path = slot_file(rt, uid);
     let free = lock_free_within(&path, std::time::Duration::from_secs(2));
     let text = std::fs::read_to_string(&path).unwrap_or_default();
-    (free, text.lines().next().unwrap_or_default().to_owned())
+    let word = text.split([' ', '\n']).next().unwrap_or_default();
+    (free, word.to_owned())
 }
 
 /// Whether the lock of `path` can be taken at some moment within `window`.
@@ -3899,6 +3900,13 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
     let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
     assert!(seen.quarantined.contains(&top), "{seen:?}");
     assert_ne!(slot.uid, top);
+    // The slot taken names its launcher, this process (bn-6ey).
+    let text = std::fs::read_to_string(slots.join(slot.uid.to_string()))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        text.starts_with(&format!("busy {} ", std::process::id())),
+        "{text:?}"
+    );
     let lock = std::fs::File::open(slots.join(top.to_string())).unwrap_or_else(|e| panic!("{e}"));
     // SAFETY: flock on a descriptor this test owns.
     assert_eq!(

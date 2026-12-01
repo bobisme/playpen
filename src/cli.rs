@@ -1578,7 +1578,7 @@ fn swept_outcome(s: &crate::slots::Swept, quiet: bool) -> (Vec<String>, bool) {
     if !quiet {
         for uid in &s.unjudged {
             lines.push(format!(
-                "playpen: user ID {uid} was not judged: another playpen process held its lock throughout; `playpen cleanup` looks again"
+                "playpen: user ID {uid} was not judged: the run that had it has ended, but another process held its lock throughout; `playpen cleanup` looks again"
             ));
         }
     }

@@ -14,13 +14,13 @@
 //! user ID, that the run holds
 //! locked with `flock` from before its IDs are used until after its
 //! processes are gone and its workspace copy is removed. The file says
-//! `busy` and the runs directory the run's copy goes in while a run has
-//! the slot, and `free` once a run released it as verified. A slot whose
-//! lock is free and whose file still says `busy` was held by a launcher
-//! that died: it stays out of use (quarantined) until nothing of its IDs
-//! is left, no process and no copy in the runs directory it names, which
-//! [`take`] and [`sweep`] (`playpen cleanup`, for its own runs directory)
-//! check.
+//! `busy`, the launcher's process ID and start time, and the runs
+//! directory the run's copy goes in while a run has the slot, and `free`
+//! once a run released it as verified. A slot whose lock is free and
+//! whose file still says `busy` was held by a launcher that died: it
+//! stays out of use (quarantined) until nothing of its IDs is left, no
+//! process and no copy in the runs directory it names, which [`take`] and
+//! [`sweep`] (`playpen cleanup`, for its own runs directory) check.
 //!
 //! Processes are read from `/proc`: with `hidepid` there the processes of
 //! other IDs are hidden, so no slot could be verified free, and the profile
@@ -475,6 +475,64 @@ fn names_runs(path: &Path, runs: &Path) -> bool {
     std::fs::read(path).is_ok_and(|bytes| parse_state(&bytes) == State::Busy(runs.to_path_buf()))
 }
 
+/// The launcher that took a slot: its process ID and its start time, in
+/// clock ticks after boot, which tell it from a later process given the
+/// same ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Launcher {
+    pid: u32,
+    start: u64,
+}
+
+impl Launcher {
+    /// This process.
+    fn me() -> Result<Self, String> {
+        let pid = std::process::id();
+        let (_, start) = stat_of(pid)
+            .ok_or_else(|| "cannot read this process's start time in /proc/self/stat".to_owned())?;
+        Ok(Self { pid, start })
+    }
+
+    /// Whether the launcher still runs: a process with its ID and start
+    /// time that has not ended. A zombie has closed its files, its lock
+    /// with them.
+    fn alive(self) -> bool {
+        stat_of(self.pid)
+            .is_some_and(|(state, start)| start == self.start && !matches!(state, 'Z' | 'X'))
+    }
+}
+
+/// The state letter and start time of process `pid`, from
+/// `/proc/PID/stat`; `None` when it is gone or unreadable.
+fn stat_of(pid: u32) -> Option<(char, u64)> {
+    parse_stat(&std::fs::read(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// The state letter and start time (fields 3 and 22) of a `stat` line. The
+/// command name, field 2, is in parentheses and may hold anything, so the
+/// fields are counted from its last `)`.
+fn parse_stat(bytes: &[u8]) -> Option<(char, u64)> {
+    let close = bytes.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let start = fields.nth(18)?.parse().ok()?;
+    Some((state, start))
+}
+
+/// The launcher a busy slot's file names, if it names one.
+fn parse_launcher(bytes: &[u8]) -> Option<Launcher> {
+    let head = &bytes[..bytes.iter().position(|&b| b == b'\n')?];
+    let mut words = std::str::from_utf8(head.strip_prefix(b"busy ")?)
+        .ok()?
+        .split(' ');
+    let launcher = Launcher {
+        pid: words.next()?.parse().ok()?,
+        start: words.next()?.parse().ok()?,
+    };
+    words.next().is_none().then_some(launcher)
+}
+
 /// What a slot's file says.
 #[derive(Debug, PartialEq, Eq)]
 enum State {
@@ -485,8 +543,9 @@ enum State {
     Busy(PathBuf),
 }
 
-/// What a locked slot's file says: `busy`, a newline and the runs
-/// directory, or anything else for free.
+/// What a locked slot's file says: a first line of `busy` (with the
+/// launcher, [`parse_launcher`]), then the runs directory; or anything
+/// else for free.
 fn state(file: &mut File) -> Result<State, String> {
     let mut bytes = Vec::new();
     file.rewind()
@@ -497,23 +556,42 @@ fn state(file: &mut File) -> Result<State, String> {
 
 fn parse_state(bytes: &[u8]) -> State {
     use std::os::unix::ffi::OsStrExt as _;
-    bytes.strip_prefix(b"busy\n").map_or(State::Free, |rest| {
-        let path = rest.strip_suffix(b"\n").unwrap_or(rest);
-        State::Busy(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
-    })
+    let Some(nl) = bytes.iter().position(|&b| b == b'\n') else {
+        return State::Free;
+    };
+    let (head, rest) = (&bytes[..nl], &bytes[nl + 1..]);
+    if head != b"busy" && !head.starts_with(b"busy ") {
+        return State::Free;
+    }
+    let path = rest.strip_suffix(b"\n").unwrap_or(rest);
+    State::Busy(PathBuf::from(std::ffi::OsStr::from_bytes(path)))
 }
 
-/// Writes a locked slot's state: `busy` with the runs directory the run's
-/// copy goes in, or `free`.
-fn set(file: &mut File, to: &State) -> Result<(), String> {
+/// A busy slot's file: taken by `by` for a run whose copy goes in `runs`.
+fn busy(runs: &Path, by: Launcher) -> Vec<u8> {
     use std::os::unix::ffi::OsStrExt as _;
+    [
+        format!("busy {} {}\n", by.pid, by.start).as_bytes(),
+        runs.as_os_str().as_bytes(),
+        b"\n",
+    ]
+    .concat()
+}
+
+/// Writes a locked slot's state: `busy`, by this process, with the runs
+/// directory the run's copy goes in; or `free`.
+fn set(file: &mut File, to: &State) -> Result<(), String> {
     let bytes = match to {
         State::Free => b"free\n".to_vec(),
-        State::Busy(runs) => [b"busy\n", runs.as_os_str().as_bytes(), b"\n"].concat(),
+        State::Busy(runs) => busy(runs, Launcher::me()?),
     };
+    put(file, &bytes)
+}
+
+fn put(file: &mut File, bytes: &[u8]) -> Result<(), String> {
     file.set_len(0)
         .and_then(|()| file.rewind())
-        .and_then(|()| file.write_all(&bytes))
+        .and_then(|()| file.write_all(bytes))
         .map_err(|e| format!("cannot write a slot's lock: {e}"))
 }
 
@@ -619,13 +697,15 @@ pub struct Swept {
     /// Quarantined slots still not free, with why.
     pub kept: Vec<(u32, String)>,
     /// Slots naming the swept runs directory whose locks stayed taken for
-    /// the whole retry while a process runs as their IDs: runs alive now,
-    /// which are not the sweep's.
+    /// the whole retry while the launcher their files name still runs:
+    /// runs alive now, which are not the sweep's.
     pub held: Vec<u32>,
     /// Slots naming the swept runs directory whose locks stayed taken for
-    /// the whole retry with no process running as their IDs: another
-    /// playpen process held them throughout, so they were not judged and a
-    /// later sweep must look again (review cr-2dzf3g).
+    /// the whole retry though the launcher their files name has ended:
+    /// another process (a cleanup, a run's take, or one its launcher left)
+    /// held them throughout, so they were not judged and a later sweep must
+    /// look again (review cr-2dzf3g, bn-6ey). A process running as their
+    /// IDs does not make them held: a dead run can leave one.
     pub unjudged: Vec<u32>,
 }
 
@@ -705,11 +785,15 @@ fn sweep_in(
         }
         contended = still;
     }
-    // A lock held throughout proves a live run only when something runs as
-    // its IDs; otherwise another cleanup or a starting run held it, and
-    // the slot is left for a later sweep, which cleanup reports.
-    for (uid, gid) in contended {
-        if procs.runs_as(uid, gid) {
+    // A lock held throughout is a live run's only while the launcher the
+    // slot names still runs; otherwise another process held it, and the
+    // slot is left for a later sweep, which cleanup reports. The file is
+    // read again: a run that took the slot meanwhile has named itself.
+    for (uid, _) in contended {
+        let launcher = std::fs::read(slots.join(uid.to_string()))
+            .ok()
+            .and_then(|bytes| parse_launcher(&bytes));
+        if launcher.is_some_and(Launcher::alive) {
             out.held.push(uid);
         } else {
             out.unjudged.push(uid);
@@ -722,14 +806,14 @@ fn sweep_in(
 mod tests {
     use super::*;
 
-    /// Marks slot `uid` busy for `runs`, then takes its lock as another
-    /// process would, and returns that lock.
-    fn busy_and_locked(dir: &OwnedFd, slots: &Path, runs: &Path, uid: u32) -> File {
+    /// Marks slot `uid` busy for `runs` by launcher `by`, then takes its
+    /// lock as another process would, and returns that lock.
+    fn busy_and_locked(dir: &OwnedFd, slots: &Path, runs: &Path, uid: u32, by: Launcher) -> File {
         use std::os::fd::AsRawFd as _;
         let mut file = lock(dir, uid)
             .unwrap_or_else(|e| panic!("{e}"))
             .unwrap_or_else(|| panic!("the slot is locked"));
-        set(&mut file, &State::Busy(runs.to_path_buf())).unwrap_or_else(|e| panic!("{e}"));
+        put(&mut file, &busy(runs, by)).unwrap_or_else(|e| panic!("{e}"));
         drop(file);
         let other = File::open(slots.join(uid.to_string())).unwrap_or_else(|e| panic!("{e}"));
         // SAFETY: flock on a descriptor this test owns.
@@ -738,9 +822,10 @@ mod tests {
     }
 
     /// A dead run's slot whose lock another process takes for a moment is
-    /// still freed, even after live runs' slots that stay held; those are
-    /// reported held, and the waiting is bounded by one BRIEF (bn-1uo,
-    /// review cr-2dzf3g).
+    /// still freed, even after slots whose locks stay taken; those are
+    /// reported held while the launcher they name runs, and unjudged when
+    /// it has ended, even with a process running as their IDs (bn-6ey).
+    /// The waiting is bounded by one BRIEF (bn-1uo, review cr-2dzf3g).
     #[test]
     fn the_sweep_frees_a_dead_slot_locked_for_a_moment_after_held_ones() {
         // IDs no process runs as and no file is owned by. ids() gives them
@@ -751,22 +836,32 @@ mod tests {
         let runs = tmp.join("runs");
         std::fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
         let dir = open_dir(&slots).unwrap_or_else(|e| panic!("{e}"));
-        let live: Vec<u32> = (0..3).map(|k| ids(range, range, k).0).collect();
+        let locked: Vec<u32> = (0..3).map(|k| ids(range, range, k).0).collect();
         let (dead, _) = ids(range, range, 3);
-        let holders: Vec<File> = live
+        // Slot 0 names this process, which runs: a live run's. Slots 1 and
+        // 2 name a launcher that has ended (this process ID with another
+        // start time, as when the ID was given again), their locks held
+        // throughout as another cleanup's or an orphan's would be.
+        let me = Launcher::me().unwrap_or_else(|e| panic!("{e}"));
+        let gone = Launcher {
+            start: me.start + 1,
+            ..me
+        };
+        let holders: Vec<File> = locked
             .iter()
-            .map(|&uid| busy_and_locked(&dir, &slots, &runs, uid))
+            .zip([me, gone, gone])
+            .map(|(&uid, by)| busy_and_locked(&dir, &slots, &runs, uid, by))
             .collect();
         // Read first, so the sweep's first pass takes no time: the dead
-        // slot's lock is still taken when that pass tries it. Two of the
-        // live slots have a process running as their IDs; the third's lock
-        // is held with nothing running as it, as a stalled cleanup would.
+        // slot's lock is still taken when that pass tries it. Slots 0 and
+        // 1 have a process running as their IDs; slot 1's is a dead run's
+        // orphan.
         let mut procs = Processes::read().unwrap_or_else(|e| panic!("{e}"));
         for k in 0..2 {
             let (uid, gid) = ids(range, range, k);
             procs.ids.push((vec![uid], vec![gid]));
         }
-        let brief = busy_and_locked(&dir, &slots, &runs, dead);
+        let brief = busy_and_locked(&dir, &slots, &runs, dead, gone);
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             drop(brief);
@@ -784,12 +879,12 @@ mod tests {
             [dead],
             "the dead slot locked for a moment: {swept:?}"
         );
-        let mut held = swept.held.clone();
-        held.sort_unstable();
-        let mut want = live[..2].to_vec();
+        assert_eq!(swept.held, [locked[0]], "{swept:?}");
+        let mut unjudged = swept.unjudged.clone();
+        unjudged.sort_unstable();
+        let mut want = locked[1..].to_vec();
         want.sort_unstable();
-        assert_eq!(held, want, "{swept:?}");
-        assert_eq!(swept.unjudged, [live[2]], "{swept:?}");
+        assert_eq!(unjudged, want, "{swept:?}");
         assert!(swept.kept.is_empty(), "{swept:?}");
         // One BRIEF of retries for all three held slots, not one each.
         assert!(took < BRIEF * 2, "the sweep took {took:?}");
@@ -888,6 +983,42 @@ mod tests {
             State::Busy("/odd\nname".into())
         );
         assert_eq!(parse_state(b"busy\n"), State::Busy(PathBuf::new()));
+        assert_eq!(
+            parse_state(b"busy 12 345\n/c/runs\n"),
+            State::Busy("/c/runs".into())
+        );
+        assert_eq!(parse_state(b"busybody\n/c/runs\n"), State::Free);
+    }
+
+    #[test]
+    fn a_busy_slot_file_names_its_launcher() {
+        let by = Launcher {
+            pid: 12,
+            start: 345,
+        };
+        let bytes = busy(Path::new("/c/runs"), by);
+        assert_eq!(parse_launcher(&bytes), Some(by));
+        assert_eq!(parse_state(&bytes), State::Busy("/c/runs".into()));
+        assert_eq!(parse_launcher(b"busy\n/c/runs\n"), None);
+        assert_eq!(parse_launcher(b"busy 12\n/c/runs\n"), None);
+        assert_eq!(parse_launcher(b"busy 12 345 6\n/c/runs\n"), None);
+        assert_eq!(parse_launcher(b"free\n"), None);
+    }
+
+    #[test]
+    fn a_stat_line_gives_state_and_start_time_after_the_name() {
+        let line = b"77 (a) b) c) S 1 77 77 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 98765 0 0\n";
+        assert_eq!(parse_stat(line), Some(('S', 98765)));
+        assert_eq!(parse_stat(b"77 (x) Z 1"), None);
+        let me = Launcher::me().unwrap_or_else(|e| panic!("{e}"));
+        assert!(me.alive());
+        assert!(
+            !Launcher {
+                start: me.start + 1,
+                ..me
+            }
+            .alive()
+        );
     }
 
     #[test]
