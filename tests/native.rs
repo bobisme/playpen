@@ -3901,8 +3901,8 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
     assert!(seen.quarantined.contains(&top), "{seen:?}");
     assert_ne!(slot.uid, top);
     // The slot taken names its launcher, this process (bn-6ey).
-    let text = std::fs::read_to_string(slots.join(slot.uid.to_string()))
-        .unwrap_or_else(|e| panic!("{e}"));
+    let text =
+        std::fs::read_to_string(slots.join(slot.uid.to_string())).unwrap_or_else(|e| panic!("{e}"));
     assert!(
         text.starts_with(&format!("busy {} ", std::process::id())),
         "{text:?}"

@@ -20,7 +20,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nix::fcntl::OFlag;
 use nix::unistd::pipe2;
@@ -183,6 +183,28 @@ fn start(dir: &Path, args: &[&str]) -> Run {
 }
 
 impl Run {
+    /// Waits until at least `n` `denied` records have been read, or
+    /// `limit` has passed; true when they have.
+    fn wait_for_denied(&self, n: usize, limit: Duration) -> bool {
+        let deadline = std::time::Instant::now() + limit;
+        loop {
+            let seen = self.events.0.lock().map_or(0, |l| {
+                l.iter()
+                    .filter(|(_, l)| {
+                        serde_json::from_str::<Value>(l).is_ok_and(|e| e["event"] == "denied")
+                    })
+                    .count()
+            });
+            if seen >= n {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn finish(mut self, dir: &Path) -> Finished {
         let status = self.child.wait().unwrap_or_else(|e| panic!("{e}"));
         let _ = self.stderr.1.join();
@@ -472,24 +494,29 @@ fn a_burst_is_bounded_on_stderr_and_complete_in_the_report() {
     }
 }
 
-/// The evaluation's decoy flood: UDP to ports 1 to 1024 of one address
-/// fills the IPv4 drop set, then one TCP connection goes to the real
-/// target. The per-address record still has the target, so the report, the
-/// summary and the `denied` records name it, and stderr stays short.
-#[test]
-fn a_port_sweep_does_not_hide_the_real_target() {
-    require_sandbox!(false);
-    let dir = tmpdir("decoys");
+/// Runs the decoy flood of [`a_port_sweep_does_not_hide_the_real_target`]
+/// and keeps the command alive until the test has read `n` `denied`
+/// records or 30 s have passed; says whether they came in time.
+fn decoy_flood(dir: &Path, n: usize) -> (Finished, bool) {
     let mut script = String::from("\"$0\" probe reach");
     for port in 1..=1024 {
         script.push_str(" --try 203.0.113.5:");
         script.push_str(&port.to_string());
         script.push_str("/udp");
     }
-    // Long enough for a reading after the last packet.
-    script.push_str(" --try 198.51.100.66:443/tcp >/dev/null; sleep 2.5");
-    let f = start(
-        &dir,
+    // Alive until the test has the records, or for at most 60 s.
+    script.push_str(
+        " --try 198.51.100.66:443/tcp >/dev/null; i=0; while [ ! -e \"$1\" ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done",
+    );
+    // The directory is named by process ID: a marker an earlier process
+    // left would end the command at once (review cr-1w1jko).
+    let go = dir.join("go");
+    match std::fs::remove_file(&go) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+        _ => {}
+    }
+    let run = start(
+        dir,
         &[
             "--no-network",
             "--lo-addr",
@@ -502,9 +529,28 @@ fn a_port_sweep_does_not_hide_the_real_target() {
             "-c",
             &script,
             BIN,
+            go.to_str().unwrap_or_else(|| panic!("{}", go.display())),
         ],
-    )
-    .finish(&dir);
+    );
+    let seen = run.wait_for_denied(n, Duration::from_secs(30));
+    std::fs::write(&go, "").unwrap_or_else(|e| panic!("{e}"));
+    (run.finish(dir), seen)
+}
+
+/// The evaluation's decoy flood: UDP to ports 1 to 1024 of one address
+/// fills the IPv4 drop set, then one TCP connection goes to the real
+/// target. The per-address record still has the target, so the report, the
+/// summary and the `denied` records name it, and stderr stays short.
+///
+/// The command stays alive until the test has read the records, up to a
+/// limit: a destination first dropped in the last reading interval before
+/// the command ends can have none (spec, section 4.1), and under heavy load
+/// a reading can come later than its 2 s schedule (bn-1cr).
+#[test]
+fn a_port_sweep_does_not_hide_the_real_target() {
+    require_sandbox!(false);
+    let dir = tmpdir("decoys");
+    let (f, seen) = decoy_flood(&dir, 1025);
     let err = f.err();
     let context = format!("stderr {err}; report {}", f.report);
     assert_eq!(f.code, Some(0), "{context}");
@@ -552,7 +598,12 @@ fn a_port_sweep_does_not_hide_the_real_target() {
     // The live records: every decoy, and the target from the address
     // record, once.
     let denied = f.denied();
-    assert_eq!(denied.len(), 1025, "{:?}", denied.last());
+    assert_eq!(
+        denied.len(),
+        1025,
+        "seen in time: {seen}; {:?}",
+        denied.last()
+    );
     let target: Vec<&Value> = denied
         .iter()
         .map(|(_, e)| &e["details"])
