@@ -422,7 +422,8 @@ struct RunArgs {
     #[arg(help_heading = "Native profile", long = "tasks-max", value_name = "N")]
     tasks_max: Option<u64>,
     /// With --profile native, run without the memory and task ceilings, for a host whose user manager delegates no cgroup
-    /// (the report says so).
+    /// (the report says so). The default, separate ID still needs the user manager, to lock the ID each run takes; with
+    /// --identity caller none is needed.
     #[arg(help_heading = "Native profile", long = "without-limits")]
     without_limits: bool,
     /// `native` also confines the command on the host: it runs as an ID

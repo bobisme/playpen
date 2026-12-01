@@ -768,11 +768,15 @@ the copy is always discarded.
   user namespace that maps only one ID and without no_new_privs. Its
   `native:` rows in `playpen doctor` check the range, the namespace and
   that both helpers are installed, not that they can map an ID; a run
-  whose mapping fails is refused and names the helper. `--identity
-  caller` needs none of these;
+  whose mapping fails is refused and names the helper. The separate ID
+  also needs your systemd user manager and its `/run/user/UID`, where
+  each run locks the ID it takes, so that two runs never share one.
+  `--identity caller` needs none of these;
 - a systemd user manager that delegates the memory and pids controllers,
-  for the ceilings; without it the run is refused unless you pass
-  `--without-limits`;
+  for the ceilings. `--without-limits` drops only the ceilings: without a
+  user manager, only `--identity caller --without-limits` runs. `playpen
+  doctor` checks both in its `native: ID lock` and `native: user manager`
+  rows;
 - Landlock, for its file rules; there is no `--without-landlock` for this
   profile.
 

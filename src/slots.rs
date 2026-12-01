@@ -88,19 +88,35 @@ pub struct Taken {
 /// When `/run/user/UID` is absent, not a directory, or not the caller's
 /// alone.
 pub fn dir() -> Result<PathBuf, String> {
-    use std::os::unix::fs::MetadataExt as _;
     let uid = nix::unistd::getuid().as_raw();
     let base = PathBuf::from(format!("/run/user/{uid}"));
-    let ok = std::fs::symlink_metadata(&base)
-        .is_ok_and(|m| m.is_dir() && m.uid() == uid && (m.mode() & 0o777) == 0o700);
+    yours_alone(&base, uid)?;
+    with_your_manager(uid)?;
+    Ok(base.join("playpen/slots"))
+}
+
+/// Refuses unless `base` is a directory of `uid`'s alone (mode 0700), and
+/// says so plainly when it does not exist (bn-pej).
+fn yours_alone(base: &Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(base);
+    if meta
+        .as_ref()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(format!(
+            "--profile native keeps the lock of each run's ID in {}, which does not exist: a login session, or systemd's user instance, makes it; pass --identity caller to run the command as you, with everything else of the profile",
+            base.display()
+        ));
+    }
+    let ok = meta.is_ok_and(|m| m.is_dir() && m.uid() == uid && (m.mode() & 0o777) == 0o700);
     if !ok {
         return Err(format!(
             "--profile native keeps the lock of each run's ID in {}, which is not a directory that is yours alone, as a login session makes it; pass --identity caller to run the command as you, with everything else of the profile",
             base.display()
         ));
     }
-    with_your_manager(uid)?;
-    Ok(base.join("playpen/slots"))
+    Ok(())
 }
 
 /// Refuses unless this process reaches the same `/run/user/UID` mount as
@@ -638,6 +654,24 @@ pub fn sweep(uids: Range, gids: Range, runs: &Path, slots: &Path) -> Result<Swep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_runtime_directory_is_called_missing() {
+        let uid = nix::unistd::getuid().as_raw();
+        let tmp = std::env::temp_dir().join(format!("playpen-yours-alone-{}", std::process::id()));
+        let missing = tmp.join("absent");
+        let e = yours_alone(&missing, uid).err().unwrap_or_default();
+        assert!(e.contains("which does not exist"), "{e}");
+        std::fs::create_dir_all(&tmp).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let e = yours_alone(&tmp, uid).err().unwrap_or_default();
+        assert!(e.contains("not a directory that is yours alone"), "{e}");
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(yours_alone(&tmp, uid), Ok(()));
+        std::fs::remove_dir(&tmp).unwrap_or_else(|e| panic!("{e}"));
+    }
 
     #[test]
     fn the_mount_holding_a_path_is_the_topmost_longest_prefix() {

@@ -818,14 +818,27 @@ fn native_filter_blocker(native: &[Check], filter: Result<(), String>) -> Option
 }
 
 fn native_checks() -> Vec<Check> {
-    crate::identity::conditions()
+    let mut checks: Vec<Check> = crate::identity::conditions()
         .into_iter()
         .map(|c| Check {
             name: c.name,
             ok: c.ok,
             detail: c.detail,
         })
-        .collect()
+        .collect();
+    // Without these every default native run is refused, whatever the
+    // rows above say (found by bn-j64, bn-pej).
+    let check = |name, r: Result<String, String>| Check {
+        name,
+        ok: r.is_ok(),
+        detail: r.unwrap_or_else(|e| e),
+    };
+    checks.push(check(
+        "native: ID lock",
+        crate::slots::dir().map(|d| format!("each run locks its ID in {}", d.display())),
+    ));
+    checks.push(check("native: user manager", crate::cgroup::manager()));
+    checks
 }
 
 /// The probes a mode runs, by name, for the report when none could.

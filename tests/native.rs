@@ -722,6 +722,8 @@ fn doctor_shows_each_condition_of_the_separate_id() {
             "native: IDs not yours",
             "native: newuidmap",
             "native: newgidmap",
+            "native: ID lock",
+            "native: user manager",
         ],
         "{v}"
     );
@@ -731,6 +733,53 @@ fn doctor_shows_each_condition_of_the_separate_id() {
             assert_eq!(c["ok"], true, "{c}");
         }
     }
+    // With no user manager to reach, its row says so (bn-pej).
+    let out = Command::new(BIN)
+        .args(["doctor", "--json"])
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run doctor: {e}"));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let manager = v["native"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["name"] == "native: user manager"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(manager["ok"], false, "{v}");
+    assert!(
+        manager["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("systemd user manager"),
+        "{manager}"
+    );
+    // A bus address that answers nothing is no user manager (review
+    // cr-18ns08).
+    let out = Command::new(BIN)
+        .args(["doctor", "--json"])
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent/playpen-test-bus",
+        )
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run doctor: {e}"));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let manager = v["native"]
+        .as_array()
+        .and_then(|a| a.iter().find(|c| c["name"] == "native: user manager"))
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(manager["ok"], false, "{v}");
+    assert!(
+        manager["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not answer"),
+        "{manager}"
+    );
     // Under no_new_privs the first condition says so.
     let out = Command::new("setpriv")
         .args(["--no-new-privs", BIN, "doctor", "--json"])

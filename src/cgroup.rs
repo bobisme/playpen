@@ -174,6 +174,69 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
     Ok(bytes)
 }
 
+/// Whether the caller's user manager can give the native profile its ceilings.
+///
+/// Checked without starting a unit: `busctl` is there, the manager answers
+/// a query for its version on the user bus (review cr-18ns08: a set but
+/// stale bus address is not a manager), and its own cgroup has the memory
+/// and pids controllers to delegate (bn-pej). The scope a run asks for is
+/// checked again then.
+///
+/// # Errors
+/// What is missing.
+pub fn manager() -> Result<String, String> {
+    bus()?;
+    let busctl = crate::tools::find("PLAYPEN_BUSCTL", "busctl")
+        .ok_or("busctl (from systemd), to ask the user manager for a cgroup, is not found")?;
+    let out = Command::new(&busctl)
+        .args([
+            "--user",
+            "get-property",
+            "org.freedesktop.systemd1",
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+            "Version",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", busctl.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "the user manager does not answer on the user bus ({}: {})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let uid = nix::unistd::getuid().as_raw();
+    let at =
+        format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers");
+    let text = fs::read_to_string(&at)
+        .map_err(|e| format!("your user manager's cgroup is not found ({at}: {e})"))?;
+    delegates(&text)
+}
+
+/// Whether a `cgroup.controllers` text has the controllers the ceilings need.
+fn delegates(text: &str) -> Result<String, String> {
+    let have: Vec<&str> = text.split_whitespace().collect();
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .filter(|c| !have.contains(c))
+        .copied()
+        .collect();
+    if missing.is_empty() {
+        Ok(format!(
+            "the user manager can delegate [{}]",
+            have.join(" ")
+        ))
+    } else {
+        Err(format!(
+            "the user manager has the controllers [{}], without {}: the memory and task limits cannot be set",
+            have.join(" "),
+            missing.join(" and ")
+        ))
+    }
+}
+
 /// Where a user manager can be reached, or why none can.
 fn bus() -> Result<(), String> {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
@@ -432,6 +495,15 @@ fn remove(group: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ceilings_need_memory_and_pids_from_the_manager() {
+        assert!(delegates("cpu memory pids").is_ok());
+        let e = delegates("cpu memory").err().unwrap_or_default();
+        assert!(e.contains("without pids"), "{e}");
+        let e = delegates("").err().unwrap_or_default();
+        assert!(e.contains("without memory and pids"), "{e}");
+    }
 
     #[test]
     fn sizes_take_binary_suffixes_and_refuse_nonsense() {
