@@ -159,7 +159,7 @@ fn self_run(run_args: &[&str], probe: &[&str]) -> Result<String, String> {
         .map_err(|e| format!("cannot run {}: {e}", me.display()))?;
     if !out.status.success() {
         return Err(format!(
-            "exit status {}: {}",
+            "{}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
                 .trim()
@@ -205,7 +205,7 @@ fn self_command(run_args: &[&str], command: &[&str]) -> Check {
             name,
             ok: false,
             detail: format!(
-                "exit status {}: {}",
+                "{}: {}",
                 o.status,
                 String::from_utf8_lossy(&o.stderr)
                     .trim()
@@ -235,7 +235,7 @@ fn self_report(run_args: &[&str], probe: &[&str]) -> Result<serde_json::Value, S
         .map_err(|e| format!("cannot run {}: {e}", me.display()))?;
     serde_json::from_slice(&out.stdout).map_err(|e| {
         format!(
-            "no report ({e}), exit status {}: {}",
+            "no report ({e}), {}: {}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
                 .trim()
@@ -728,14 +728,12 @@ fn syscall_filter_check() -> Check {
         detail,
     };
     let me = match std::env::current_exe() {
-        Ok(me) => me.display().to_string(),
+        Ok(me) => me,
         Err(e) => return fail(format!("cannot find own binary: {e}")),
     };
-    // The private root has no playpen of its own: grant this one.
-    let out = match self_run(
-        &["--profile", "native", "--no-network", "--ro", &me],
-        &["syscalls"],
-    ) {
+    let args = filter_probe_args(&me);
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let out = match self_run(&args, &["syscalls"]) {
         Ok(out) => out,
         Err(e) => return fail(e),
     };
@@ -772,6 +770,19 @@ fn syscall_filter_check() -> Check {
 }
 
 const SYSCALL_FILTER: &str = "native system call filter";
+
+/// The run options of the filter probe. The private root has no playpen of
+/// its own, so the probe grants this binary read-only, unless the root
+/// shows it already: installed under `/usr`, a grant of it is refused.
+fn filter_probe_args(me: &Path) -> Vec<String> {
+    let mut args = ["--profile", "native", "--no-network"]
+        .map(String::from)
+        .to_vec();
+    if !crate::grants::shown_by_root(me) {
+        args.extend(["--ro".to_owned(), me.display().to_string()]);
+    }
+    args
+}
 
 /// The native filter's check where the native profile can run; elsewhere
 /// an untested probe, not a failed one (the native conditions, or the
@@ -1079,7 +1090,27 @@ mod tests {
         );
     }
 
-    use super::{Check, apparmor_userns_check, native_filter_blocker, prerequisites_ok};
+    use super::{
+        Check, apparmor_userns_check, filter_probe_args, native_filter_blocker, prerequisites_ok,
+    };
+
+    /// A binary the private root shows already (under `/usr`, as an
+    /// installed playpen is) gets no `--ro`, which would be refused; one
+    /// elsewhere is granted (found on hosts in bn-j64, bn-2vu).
+    #[test]
+    fn the_filter_probe_grants_its_binary_only_where_the_root_does_not_show_it() {
+        let installed = std::path::Path::new("/usr/bin/true");
+        assert!(
+            crate::grants::check(installed, &[]).is_err(),
+            "a grant under /usr is refused"
+        );
+        let args = filter_probe_args(installed);
+        assert_eq!(args, ["--profile", "native", "--no-network"]);
+        let built = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let args = filter_probe_args(&built);
+        assert_eq!(args[3..], ["--ro".to_owned(), built.display().to_string()]);
+        assert!(crate::grants::check(&built, &[]).is_ok());
+    }
 
     #[test]
     fn unavailable_shared_prerequisite_blocks_either_mode() {

@@ -34,6 +34,19 @@ const UNDER: [&str; 8] = [
     "/usr", "/bin", "/lib", "/lib64", "/sbin", "/proc", "/dev", "/sys",
 ];
 
+/// Directories the private root shows read-only from the host, where they exist.
+const SHOWN: [&str; 5] = ["/usr", "/bin", "/lib", "/lib64", "/sbin"];
+
+/// Whether the private root shows `path` already, read-only, at its place.
+///
+/// It does when the path lies, canonically, under one of the host
+/// directories the root brings in. Such a path needs no `--ro` grant, and
+/// is refused one.
+#[must_use]
+pub fn shown_by_root(path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|p| SHOWN.iter().any(|s| p.starts_with(s)))
+}
+
 /// Directories the private root makes, which a grant may not replace.
 const BUILT: [&str; 5] = ["/etc", "/tmp", "/var", "/var/tmp", "/home"];
 
