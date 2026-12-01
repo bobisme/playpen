@@ -403,8 +403,11 @@ struct RunArgs {
     ro: Vec<PathBuf>,
     /// With --profile native, give the command its own copy of the
     /// directory DIR, at DIR's host path, as its working directory.
-    /// The host's DIR is only read; the copy and every change in it are
-    /// discarded when the run ends.
+    /// The copy is the lower layer of an overlay and is not written: the
+    /// changes are held in memory, on a tmpfs bounded by --write-max, and
+    /// renaming a directory that came from DIR fails (EXDEV). The host's
+    /// DIR is only read; the copy and every change are discarded when the
+    /// run ends.
     #[arg(
         help_heading = "Native profile",
         long = "workspace-copy",
@@ -417,7 +420,7 @@ struct RunArgs {
     /// DIR and the cache directory must be on one btrfs or xfs filesystem,
     /// and with a subordinate ID the kernel must be Linux 7.3 or later;
     /// elsewhere it is refused. The host's DIR is only read; the changes
-    /// are held in memory, on a tmpfs bounded by --overlay-max, and are
+    /// are held in memory, on a tmpfs bounded by --write-max, and are
     /// discarded with the import when the run ends.
     #[arg(
         help_heading = "Native profile",
@@ -426,16 +429,16 @@ struct RunArgs {
         conflicts_with = "workspace_copy"
     )]
     workspace_overlay: Option<PathBuf>,
-    /// With --workspace-overlay, the most the overlay's changes may hold, in bytes or with K, M, G or T (default: the
-    /// --memory-max ceiling, 8G without one), and one inode per 4 KiB of it (at least 1024); past either, writes fail
-    /// with "no space left on device". The changes are held in memory and count against --memory-max.
+    /// With --workspace-copy or --workspace-overlay, the most the command's changes to its workspace may hold, in bytes
+    /// or with K, M, G or T (default: the --memory-max ceiling, 8G without one), and one inode per 4 KiB of it (at least
+    /// 1024); past either, writes fail with "no space left on device". The changes are held in memory and count
+    /// against --memory-max.
     #[arg(
         help_heading = "Native profile",
-        long = "overlay-max",
-        value_name = "SIZE",
-        requires = "workspace_overlay"
+        long = "write-max",
+        value_name = "SIZE"
     )]
-    overlay_max: Option<String>,
+    write_max: Option<String>,
     /// With --profile native, the most memory the command's processes may use together, in bytes or with K, M, G or T
     /// (default 8G); past it the run is killed and the report says it ran
     /// out of memory. Swap is not used.
@@ -808,7 +811,7 @@ struct Checked {
     /// Which of the two.
     workspace_kind: crate::workspace::Kind,
     /// With `--workspace-overlay`: the upper layer's bound.
-    overlay_max: Option<crate::overlay::Bound>,
+    write_max: Option<crate::overlay::Bound>,
     /// `--env`.
     env: Vec<crate::environ::EnvArg>,
     /// `--profile native`: the run's memory and task ceilings.
@@ -1335,7 +1338,7 @@ struct NativeInputs {
     substitutes: Vec<crate::grants::Object>,
     workspace: Option<crate::grants::Object>,
     workspace_kind: crate::workspace::Kind,
-    overlay_max: Option<crate::overlay::Bound>,
+    write_max: Option<crate::overlay::Bound>,
     limits: Option<crate::cgroup::Limits>,
 }
 
@@ -1344,18 +1347,19 @@ fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, Stri
     let (grants, substitutes) = check_grants(args, subordinate)?;
     let (workspace, workspace_kind) = check_workspace(args, &grants)?;
     let limits = check_limits(args)?;
+    let write_max = check_write_max(args, workspace.is_some(), limits.as_ref())?;
     Ok(NativeInputs {
         env,
         grants,
         substitutes,
         workspace,
         workspace_kind,
-        overlay_max: check_overlay_max(args, workspace_kind, limits.as_ref())?,
+        write_max,
         limits,
     })
 }
 
-/// The start line's words for the overlay's upper bound.
+/// The start line's words for the bound of the workspace's changes.
 fn upper_clause(
     bound: Option<crate::overlay::Bound>,
     limits: Option<&crate::cgroup::Limits>,
@@ -1373,25 +1377,30 @@ fn upper_clause(
         },
     );
     format!(
-        "at most {} and {} inodes (--overlay-max; past either, writes fail with no space left), {counted}",
+        "at most {} and {} inodes (--write-max; past either, writes fail with no space left on device), {counted}",
         crate::cgroup::human(b.bytes),
         b.inodes
     )
 }
 
-/// `--overlay-max`: the overlay's upper bound, by default the memory
-/// ceiling, or [`crate::cgroup::DEFAULT_MEMORY_MAX`] without one, so that it
-/// is finite with `--without-limits` too.
-fn check_overlay_max(
+/// `--write-max`: the bound of the workspace's changes (its overlay's upper
+/// tmpfs), by default the memory ceiling, or
+/// [`crate::cgroup::DEFAULT_MEMORY_MAX`] without one, so that it is finite
+/// with `--without-limits` too; refused without a workspace.
+fn check_write_max(
     args: &RunArgs,
-    kind: crate::workspace::Kind,
+    workspace: bool,
     limits: Option<&crate::cgroup::Limits>,
 ) -> Result<Option<crate::overlay::Bound>, String> {
-    if args.workspace_overlay.is_none() || kind != crate::workspace::Kind::Overlay {
-        return Ok(None);
+    if !workspace {
+        return if args.write_max.is_some() {
+            Err("--write-max bounds the changes to a workspace: it needs --workspace-copy or --workspace-overlay".into())
+        } else {
+            Ok(None)
+        };
     }
-    let bytes = match args.overlay_max.as_deref() {
-        Some(text) => crate::cgroup::parse_size(text).map_err(|e| format!("--overlay-max: {e}"))?,
+    let bytes = match args.write_max.as_deref() {
+        Some(text) => crate::cgroup::parse_size(text).map_err(|e| format!("--write-max: {e}"))?,
         None => limits.map_or(crate::cgroup::DEFAULT_MEMORY_MAX, |l| l.memory_max),
     };
     crate::overlay::Bound::of(bytes).map(Some)
@@ -1565,7 +1574,7 @@ fn copy_workspace(
     w: &crate::grants::Object,
     kind: crate::workspace::Kind,
     subordinate: bool,
-    overlay_max: Option<crate::overlay::Bound>,
+    write_max: Option<crate::overlay::Bound>,
 ) -> Result<(crate::workspace::RunDir, crate::report::WorkspaceReport), String> {
     use crate::workspace::Kind;
     if kind == Kind::Overlay && subordinate {
@@ -1596,13 +1605,11 @@ fn copy_workspace(
     let seen = crate::report::WorkspaceReport {
         mode: kind.name(),
         lower: (kind == Kind::Overlay).then_some("reflink import"),
-        upper: overlay_max
-            .filter(|_| kind == Kind::Overlay)
-            .map(|b| crate::report::UpperReport {
-                held_in: "memory",
-                max_bytes: b.bytes,
-                max_inodes: b.inodes,
-            }),
+        upper: write_max.map(|b| crate::report::UpperReport {
+            held_in: "memory",
+            max_bytes: b.bytes,
+            max_inodes: b.inodes,
+        }),
         source: w.path.display().to_string(),
         input: "captured bytes",
         files: c.files,
@@ -1848,7 +1855,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         substitutes: inputs.substitutes,
         workspace: inputs.workspace,
         workspace_kind: inputs.workspace_kind,
-        overlay_max: inputs.overlay_max,
+        write_max: inputs.write_max,
         workload,
         env: inputs.env,
         limits: inputs.limits,
@@ -2195,13 +2202,14 @@ fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
     if let Some(w) = &c.workspace {
         out.push(match c.workspace_kind {
             crate::workspace::Kind::Copy => format!(
-                "workspace: a copy of {} at its host path, owned by the command and its working directory; the host's directory is only read, and the copy and every change in it are discarded when the run ends",
-                w.path.display()
+                "workspace: a copy of {} at its host path, owned by the command and its working directory, without setuid programs or devices; the copy is the lower layer of an overlay and is not written, and every change goes to its upper layer, held in memory on a tmpfs no host path reaches, {}; renaming a directory that came from the tree fails (EXDEV: invalid cross-device link), as tools that fall back to copying handle; the host's directory is only read, and the copy and every change are discarded when the run ends",
+                w.path.display(),
+                upper_clause(c.write_max, c.limits.as_ref())
             ),
             crate::workspace::Kind::Overlay => format!(
-                "workspace: an overlay at {}'s host path, owned by the command and its working directory, without setuid programs or devices; its lower layer is this run's reflink import of the directory, which nothing writes, and every change goes to its upper layer, held in memory on a tmpfs no host path reaches, {}; the host's directory is only read, and the import and every change are discarded when the run ends",
+                "workspace: an overlay at {}'s host path, owned by the command and its working directory, without setuid programs or devices; its lower layer is this run's reflink import of the directory, which nothing writes, and every change goes to its upper layer, held in memory on a tmpfs no host path reaches, {}; renaming a directory that came from the tree fails (EXDEV: invalid cross-device link), as tools that fall back to copying handle; the host's directory is only read, and the import and every change are discarded when the run ends",
                 w.path.display(),
-                upper_clause(c.overlay_max, c.limits.as_ref())
+                upper_clause(c.write_max, c.limits.as_ref())
             ),
         });
     }
@@ -3177,7 +3185,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
                 w,
                 checked.workspace_kind,
                 checked.workload.is_some(),
-                checked.overlay_max,
+                checked.write_max,
             )
         })
         .transpose()
@@ -3224,7 +3232,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             host: run_host(checked.workspace.as_ref()),
             copy: run.tree.clone(),
             kind: checked.workspace_kind,
-            overlay_max: checked.overlay_max,
+            write_max: checked.write_max,
         }),
         home: checked
             .native
@@ -3492,22 +3500,17 @@ mod tests {
         assert_eq!(limits_reached(Some(&usage(Some(0), None))).0, None);
     }
 
-    /// A copy whose removal failed is never reported as discarded
-    /// (review cr-d15j48).
-    /// `--overlay-max`: given, or the memory ceiling, or 8G with no
-    /// ceiling; zero, a size that is none, and the option without an
-    /// overlay are refused (review cr-1jbt7k).
+    /// `--write-max`: given, or the memory ceiling, or 8G with no
+    /// ceiling, for a copy and an overlay alike; zero, a size that is none,
+    /// and the option without a workspace are refused (reviews cr-1jbt7k,
+    /// bn-2z7).
     #[test]
-    fn the_overlay_bound_defaults_to_the_memory_ceiling_and_refuses_nonsense() {
-        let bound = |extra: &[&str]| {
-            let mut argv = vec![
-                "playpen",
-                "run",
-                "--profile",
-                "native",
-                "--workspace-overlay",
-                "/tmp",
-            ];
+    fn the_write_bound_defaults_to_the_memory_ceiling_and_refuses_nonsense() {
+        let bound = |workspace: &str, extra: &[&str]| {
+            let mut argv = vec!["playpen", "run", "--profile", "native"];
+            if !workspace.is_empty() {
+                argv.extend_from_slice(&[workspace, "/tmp"]);
+            }
             argv.extend_from_slice(extra);
             argv.extend_from_slice(&["--", "true"]);
             let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
@@ -3515,42 +3518,46 @@ mod tests {
                 return Err("not a run".to_owned());
             };
             let limits = check_limits(&run)?;
-            check_overlay_max(&run, crate::workspace::Kind::Overlay, limits.as_ref())
+            check_write_max(&run, !workspace.is_empty(), limits.as_ref())
         };
         let of = |bytes: u64, inodes: u64| Ok(Some(crate::overlay::Bound { bytes, inodes }));
-        assert_eq!(bound(&["--overlay-max", "64M"]), of(64 << 20, 16384));
-        assert_eq!(bound(&[]), of(8 << 30, 2 << 20));
-        assert_eq!(bound(&["--memory-max", "512M"]), of(512 << 20, 131_072));
-        assert_eq!(bound(&["--without-limits"]), of(8 << 30, 2 << 20));
-        assert_eq!(bound(&["--overlay-max", "1M"]), of(1 << 20, 1024));
-        for bad in ["0", "lots", "0G", "-5"] {
+        for w in ["--workspace-copy", "--workspace-overlay"] {
+            assert_eq!(
+                bound(w, &["--write-max", "64M"]),
+                of(64 << 20, 16384),
+                "{w}"
+            );
+            assert_eq!(bound(w, &[]), of(8 << 30, 2 << 20), "{w}");
+            assert_eq!(
+                bound(w, &["--memory-max", "512M"]),
+                of(512 << 20, 131_072),
+                "{w}"
+            );
+            assert_eq!(bound(w, &["--without-limits"]), of(8 << 30, 2 << 20), "{w}");
+            assert_eq!(bound(w, &["--write-max", "1M"]), of(1 << 20, 1024), "{w}");
+            for bad in ["0", "lots", "0G", "-5"] {
+                assert!(
+                    bound(w, &["--write-max", bad]).is_err_and(|e| e.contains("--write-max")
+                        || e.contains("unexpected argument")
+                        || e.contains("is not a size")),
+                    "{w} {bad}"
+                );
+            }
             assert!(
-                bound(&["--overlay-max", bad]).is_err_and(|e| e.contains("--overlay-max")
-                    || e.contains("unexpected argument")
-                    || e.contains("is not a size")),
-                "{bad}"
+                bound(w, &["--write-max", "0"]).is_err_and(|e| e.starts_with("--write-max")),
+                "{w} zero"
             );
         }
+        assert_eq!(bound("", &[]), Ok(None));
         assert!(
-            bound(&["--overlay-max", "0"]).is_err_and(|e| e.starts_with("--overlay-max")),
-            "zero"
-        );
-        let alone = Cli::try_parse_from([
-            "playpen",
-            "run",
-            "--profile",
-            "native",
-            "--overlay-max",
-            "64M",
-            "--",
-            "true",
-        ]);
-        assert!(
-            alone.is_err_and(|e| e.to_string().contains("--workspace-overlay")),
-            "--overlay-max without an overlay"
+            bound("", &["--write-max", "64M"])
+                .is_err_and(|e| e.contains("needs --workspace-copy or --workspace-overlay")),
+            "--write-max without a workspace"
         );
     }
 
+    /// A copy whose removal failed is never reported as discarded
+    /// (review cr-d15j48).
     #[test]
     fn a_workspace_left_behind_is_not_called_discarded() {
         use crate::workspace::Kind;

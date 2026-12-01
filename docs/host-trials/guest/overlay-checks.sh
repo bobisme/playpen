@@ -258,7 +258,7 @@ run_case() {
     fi
 }
 
-# The bound, with --overlay-max 64M (16384 inodes) under --memory-max 512M,
+# The bound, with --write-max 64M (16384 inodes) under --memory-max 512M,
 # so that what stops the command is the tmpfs, not the memory ceiling.
 FILL='out=$(dd if=/dev/zero of=fill bs=1M count=256 2>&1); echo "DD rc=$?: $out" | tr "\n" " "; echo
 echo "FILLED $(stat -c %s fill)"
@@ -290,7 +290,7 @@ bound_case() {
     free_before=$(df -B1 --output=avail "/mnt/$fs" | tail -1)
     as_tester "$o/stdout" "$o/stderr" "$cache" "/usr/local/bin/$bin" run --profile native \
         --identity "$id" --no-network --report "$base/report.json" \
-        --overlay-max 64M --memory-max 512M \
+        --write-max 64M --memory-max 512M \
         --workspace-overlay "$tree" -- /bin/sh -c "$script" &
     local runner=$!
     if [ "$what" = bytes ]; then
@@ -391,7 +391,7 @@ killed_case() {
         systemd-run --user --wait --pipe --quiet --collect --unit="$unit" \
         -p KillMode=process -E XDG_CACHE_HOME="$cache" \
         -- "/usr/local/bin/$bin" run --profile native --identity "$id" --no-network \
-        --overlay-max 64M --memory-max 512M \
+        --write-max 64M --memory-max 512M \
         --workspace-overlay "$tree" -- /bin/sh -c "$KILLED" \
         >"$o/stdout" 2>"$o/stderr" </dev/null &
     local runner=$!

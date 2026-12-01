@@ -283,7 +283,9 @@ fn the_bones_tests_end_alike_under_native_and_unconfined() {
         .current_dir(&control)
         .env("CARGO_TARGET_DIR", s.base.join("control-target"))
         .stdin(Stdio::null());
+    let started = Instant::now();
     let (code, out) = interleaved(cmd);
+    let control_time = started.elapsed();
     assert_eq!(code, Some(0), "the control run failed:\n{out}");
     let expected = results(&out);
     let control_tools = toolchain(
@@ -295,7 +297,28 @@ fn the_bones_tests_end_alike_under_native_and_unconfined() {
     let before = manifest(&s.host);
     let report = s.base.join("report.json");
     let cmd = native(&s, &[], Some(&report), &["cargo", "test", "--offline"]);
+    let started = Instant::now();
     let (code, out) = interleaved(cmd);
+    let native_time = started.elapsed();
+    // The cost of the run, for whoever reads the test's output: the times,
+    // and what the report says the run used (its changes are in memory
+    // since bn-2z7).
+    let used: serde_json::Value = std::fs::read(&report)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    eprintln!(
+        "acceptance: cargo test --offline took {:.1} s unconfined and {:.1} s under native; resources {}; workspace upper {}",
+        control_time.as_secs_f64(),
+        native_time.as_secs_f64(),
+        used["resources"],
+        used["workspace"]["upper"]
+    );
+    for word in ["Invalid cross-device link", "No space left on device"] {
+        if out.contains(word) {
+            eprintln!("acceptance: the native run's output says {word:?}");
+        }
+    }
     assert_eq!(code, Some(0), "the native run failed:\n{out}");
     let got = results(&out);
     assert!(

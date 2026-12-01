@@ -6,7 +6,7 @@
 //! the run holds a path into it, so it does not change while it is mounted.
 //!
 //! The upper and work directories are on a tmpfs of their own with a size
-//! and an inode bound ([`Bound`], `--overlay-max`; review cr-1jbt7k): an
+//! and an inode bound ([`Bound`], `--write-max`; review cr-1jbt7k): an
 //! unprivileged launcher can bound no host directory (quotas, qgroups and
 //! loop images all need root), but it can bound a tmpfs. Stage I makes it
 //! in the run's user and mount namespaces and never attaches it anywhere,
@@ -261,7 +261,7 @@ impl Bound {
     pub fn of(bytes: u64) -> Result<Self, String> {
         if bytes == 0 {
             return Err(
-                "--overlay-max: a size of zero would leave the command nothing to write".into(),
+                "--write-max: a size of zero would leave the command nothing to write".into(),
             );
         }
         Ok(Self {
@@ -272,8 +272,8 @@ impl Bound {
 }
 
 /// The upper's tmpfs, detached, with `upper` and `work` made in it; the
-/// upper's root takes the mode and times of the tree's top, `tree`.
-fn make_upper(bound: Bound, tree: &OwnedFd) -> Result<OwnedFd, String> {
+/// upper's root takes the owner, mode and times of the lower's top.
+fn make_upper(bound: Bound, lower: &OwnedFd) -> Result<OwnedFd, String> {
     let fc =
         fsopen(c"tmpfs").map_err(|e| format!("cannot open a tmpfs for the upper layer: {e}"))?;
     let size = CString::new(bound.bytes.to_string()).map_err(|e| e.to_string())?;
@@ -295,8 +295,8 @@ fn make_upper(bound: Bound, tree: &OwnedFd) -> Result<OwnedFd, String> {
         .map_err(|e| format!("cannot create the upper layer's tmpfs: {e}{}", logged(&fc)))?;
     let tmp = fsmount(&fc, MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV)
         .map_err(|e| format!("cannot mount the upper layer's tmpfs: {e}{}", logged(&fc)))?;
-    let top = nix::sys::stat::fstat(tree).map_err(|e| format!("cannot stat the import: {e}"))?;
-    let me = nix::unistd::geteuid().as_raw();
+    let top =
+        nix::sys::stat::fstat(lower).map_err(|e| format!("cannot stat the lower layer: {e}"))?;
     for name in [UPPER, WORK] {
         nix::sys::stat::mkdirat(&tmp, name, nix::sys::stat::Mode::from_bits_truncate(0o700))
             .map_err(|e| format!("cannot make the overlay's {name} directory: {e}"))?;
@@ -309,7 +309,13 @@ fn make_upper(bound: Bound, tree: &OwnedFd) -> Result<OwnedFd, String> {
     )
     .map_err(|e| format!("cannot open the overlay's upper directory: {e}"))?;
     // The overlay's root takes the upper directory's owner, mode and times:
-    // the caller's, and the tree's.
+    // the lower's (the caller's import, or the copy given to the command).
+    nix::unistd::fchown(
+        &upper,
+        Some(nix::unistd::Uid::from_raw(top.st_uid)),
+        Some(nix::unistd::Gid::from_raw(top.st_gid)),
+    )
+    .map_err(|e| format!("cannot give the upper directory the lower's owner: {e}"))?;
     nix::sys::stat::fchmod(
         &upper,
         nix::sys::stat::Mode::from_bits_truncate(top.st_mode & 0o7777),
@@ -324,59 +330,56 @@ fn make_upper(bound: Bound, tree: &OwnedFd) -> Result<OwnedFd, String> {
     .map_err(|e| format!("cannot set the upper directory's times: {e}"))?;
     let st = nix::sys::stat::fstat(&upper)
         .map_err(|e| format!("cannot stat the upper directory: {e}"))?;
-    if st.st_uid != me {
+    if (st.st_uid, st.st_gid) != (top.st_uid, top.st_gid) {
         return Err(format!(
-            "the overlay's upper directory is owned by {}, not by the run's root {me}",
-            st.st_uid
+            "the overlay's upper directory is owned by {}:{}, not by the lower's {}:{}",
+            st.st_uid, st.st_gid, top.st_uid, top.st_gid
         ));
     }
     Ok(tmp)
 }
 
-/// Mounts the overlay of the run's directory `run` at `target`, in stage I.
+/// Mounts an overlay of the directory `lower` at `target`, in stage I.
 ///
-/// The lower layer is [`crate::workspace`]'s tree in `run`; the upper and
-/// work directories are on a tmpfs bounded by `bound`, made here. With
+/// It is the workspace of `--workspace-overlay` (lower: the run's reflink import)
+/// or of `--workspace-copy` (lower: the run's copy, given to the command's
+/// ID; bn-2z7).
+///
+/// The upper and work directories are on a tmpfs bounded by `bound`, made
+/// here; the overlay's root takes `lower`'s owner, mode and times. With
 /// `view_as`, the mount is ID-mapped first so that the caller's files
-/// appear owned by that ID of the run's namespace.
+/// appear owned by that ID of the run's namespace. Messages begin with
+/// `flag`, the workspace's option.
 ///
 /// # Errors
 /// With the step that failed; the mount is never attached then.
 pub fn mount_workspace(
-    run: &OwnedFd,
+    lower: &OwnedFd,
     target: &str,
     view_as: Option<u32>,
     bound: Bound,
+    flag: &str,
 ) -> Result<(), String> {
-    let lower = CString::new(format!(
-        "/proc/self/fd/{}/{}",
-        run.as_raw_fd(),
-        crate::workspace::TREE
-    ))
-    .map_err(|e| format!("--workspace-overlay: {e}"))?;
-    let tree = nix::fcntl::openat(
-        run,
-        crate::workspace::TREE,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        nix::sys::stat::Mode::empty(),
-    )
-    .map_err(|e| format!("--workspace-overlay: cannot open the import: {e}"))?;
-    let tmp = make_upper(bound, &tree).map_err(|e| format!("--workspace-overlay: {e}"))?;
-    let at = |name: &str| {
-        CString::new(format!("/proc/self/fd/{}/{name}", tmp.as_raw_fd()))
-            .map_err(|e| format!("--workspace-overlay: {e}"))
+    let path = |fd: &OwnedFd, name: &str| {
+        CString::new(format!("/proc/self/fd/{}{name}", fd.as_raw_fd()))
+            .map_err(|e| format!("{flag}: {e}"))
     };
-    let (upper, work) = (at(UPPER)?, at(WORK)?);
-    let mnt = make(&lower, &upper, &work).map_err(|e| format!("--workspace-overlay: {e}"))?;
-    drop((tree, tmp));
+    let tmp = make_upper(bound, lower).map_err(|e| format!("{flag}: {e}"))?;
+    let mnt = make(
+        &path(lower, "")?,
+        &path(&tmp, &format!("/{UPPER}"))?,
+        &path(&tmp, &format!("/{WORK}"))?,
+    )
+    .map_err(|e| format!("{flag}: {e}"))?;
+    drop(tmp);
     if let Some(id) = view_as {
-        let ns = idmap_userns(id).map_err(|e| format!("--workspace-overlay: {e}"))?;
+        let ns = idmap_userns(id).map_err(|e| format!("{flag}: {e}"))?;
         idmap(&mnt, &ns).map_err(|e| match e {
             Errno::EINVAL => refusal(e),
-            _ => format!("--workspace-overlay: cannot ID-map the overlay for the command: {e}"),
+            _ => format!("{flag}: cannot ID-map the overlay for the command: {e}"),
         })?;
     }
-    let target = CString::new(target).map_err(|e| format!("--workspace-overlay: {e}"))?;
+    let target = CString::new(target).map_err(|e| format!("{flag}: {e}"))?;
     // SAFETY: NUL-terminated paths and plain flags.
     ok_of(unsafe {
         libc::syscall(
@@ -388,7 +391,7 @@ pub fn mount_workspace(
             MOVE_MOUNT_F_EMPTY_PATH,
         )
     })
-    .map_err(|e| format!("--workspace-overlay: cannot attach the overlay: {e}"))
+    .map_err(|e| format!("{flag}: cannot attach the overlay: {e}"))
 }
 
 /// `playpen probe overlay-idmap`: whether this kernel ID-maps an overlay.
@@ -497,6 +500,6 @@ mod tests {
         assert_eq!(Bound::of(8 << 30).map(|b| b.inodes), Ok(2 << 20));
         assert_eq!(Bound::of(1 << 20).map(|b| b.inodes), Ok(MIN_INODES));
         assert_eq!(Bound::of(1).map(|b| b.inodes), Ok(MIN_INODES));
-        assert!(Bound::of(0).is_err_and(|e| e.starts_with("--overlay-max")));
+        assert!(Bound::of(0).is_err_and(|e| e.starts_with("--write-max")));
     }
 }

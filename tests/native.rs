@@ -2095,6 +2095,8 @@ fn native_refuses_a_workspace_copy_that_cannot_be_kept_apart() {
 fn native_removes_a_copy_the_command_made_deeper_than_any_descriptor_limit() {
     require_native!();
     let (tree, cache) = workspace_tree("deep");
+    // Since bn-2z7 what the command makes is in the bounded tmpfs upper, not
+    // in the copy on disk; the depth still has to be within the bound.
     // Deeper than the 256 descriptors playpen is given here, which a remover
     // holding one per level would run out of. (Each level costs the shell
     // more as it goes deeper, here as outside playpen.)
@@ -4247,4 +4249,162 @@ fn assert_installed(rep: &serde_json::Value, granted: &Path) {
     assert!(n["landlock"].get("error").is_none(), "{n}");
     assert_eq!(n["workspace"], "copy, discarded", "{n}");
     assert_eq!(rep["workspace"]["removed"], true);
+}
+
+/// Free bytes of the filesystem holding `path`, after a `sync`.
+fn free_bytes(path: &Path) -> u64 {
+    // SAFETY: sync takes no arguments.
+    unsafe { libc::sync() };
+    let v = nix::sys::statvfs::statvfs(path).unwrap_or_else(|e| panic!("statvfs: {e}"));
+    v.blocks_available() * v.fragment_size()
+}
+
+/// A copy workspace's changes are bounded (bn-2z7): the command writes
+/// until refused and gets `ENOSPC` at `--write-max`, with the host
+/// filesystem's free space unchanged while it is full, then makes empty
+/// files until the inode bound refuses one; the run ends normally, and the
+/// report and start line give the bound.
+#[test]
+fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
+    use std::io::BufRead as _;
+    use std::io::Read as _;
+    require_native!();
+    let (tree, cache) = workspace_tree("bounded");
+    let script = "out=$(dd if=/dev/zero of=fill bs=1M count=64 2>&1); echo \"DD rc=$? $out\" | tr '\\n' ' ' >&2; echo >&2; \
+                  echo \"FILLED $(stat -c %s fill)\" >&2; sleep 3; rm fill; \
+                  i=0; while [ $i -lt 5000 ]; do true 2>/dev/null >\"e$i\" || break; i=$((i+1)); done; \
+                  echo \"CREATED $i\"; echo \"LAST $(true 2>&1 >again)\"";
+    let mut child = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--write-max",
+            "8M",
+            "--workspace-copy",
+        ])
+        .arg(&tree)
+        .args(["--", "sh", "-c", script])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let before = free_bytes(&cache);
+    let mut stderr =
+        std::io::BufReader::new(child.stderr.take().unwrap_or_else(|| panic!("stderr")));
+    let mut seen = String::new();
+    let mut at_bound = None;
+    let mut line = String::new();
+    while stderr.read_line(&mut line).unwrap_or(0) > 0 {
+        seen.push_str(&line);
+        if line.starts_with("FILLED ") {
+            at_bound = Some(free_bytes(&cache));
+            break;
+        }
+        line.clear();
+    }
+    let _ = stderr.read_to_string(&mut seen);
+    let mut stdout = String::new();
+    let _ = child
+        .stdout
+        .take()
+        .map(|mut s| s.read_to_string(&mut stdout));
+    let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(status.code(), Some(0), "{seen}");
+    let filled: u64 = line_of(&seen, "FILLED ").parse().unwrap_or(u64::MAX);
+    let at_bound = at_bound.unwrap_or_else(|| panic!("never full: {seen}"));
+    // The host's own work may move the free space a little; the 64 MiB the
+    // command tried to write would show.
+    let used = before.saturating_sub(at_bound);
+    eprintln!(
+        "host free space: {before} before, {at_bound} at the bound, {used} bytes used; the command wrote {filled}"
+    );
+    assert!(
+        used < 4 << 20,
+        "the host filesystem lost {used} bytes while the command wrote {filled}\n{seen}"
+    );
+    let dd = line_of(&seen, "DD rc=");
+    assert!(
+        dd.starts_with("1 ") && dd.contains("No space left on device"),
+        "dd was not refused: {dd}\n{seen}"
+    );
+    assert!(
+        filled <= 8 << 20,
+        "{filled} bytes written past the 8M bound\n{seen}"
+    );
+    // With --json the command's output is on stderr, beside playpen's.
+    let created: u64 = line_of(&seen, "CREATED ").parse().unwrap_or(u64::MAX);
+    assert!(
+        created <= 2048,
+        "{created} files past the 2048-inode bound\n{seen}"
+    );
+    assert!(
+        line_of(&seen, "LAST ").contains("No space left on device"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("at most 8M and 2048 inodes (--write-max")
+            && seen.contains("held in memory on a tmpfs no host path reaches"),
+        "{seen}"
+    );
+    let report = json_after(&stdout);
+    assert_eq!(report["workspace"]["mode"], "copy", "{report}");
+    assert_eq!(
+        report["workspace"]["upper"]["held_in"], "memory",
+        "{report}"
+    );
+    assert_eq!(
+        report["workspace"]["upper"]["max_bytes"],
+        8 << 20,
+        "{report}"
+    );
+    assert_eq!(report["workspace"]["upper"]["max_inodes"], 2048, "{report}");
+    assert_eq!(report["workspace"]["removed"], true, "{report}");
+    assert_eq!(runs_left(&cache), Vec::<std::path::PathBuf>::new());
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
+/// The cost of the bound (bn-2z7): the copy is an overlay's lower layer, so
+/// `rename(2)` of a directory that came from the tree fails with `EXDEV`,
+/// which the start line names; `mv` falls back to copying and works, and so
+/// does renaming a file or a directory the command made.
+#[test]
+fn native_says_a_copy_workspace_cannot_rename_a_directory_from_the_tree() {
+    require_native!();
+    let (tree, cache) = workspace_tree("exdev");
+    let script = "python3 -c 'import os; os.rename(\"src\", \"src2\")'; echo \"DIR rc=$?\"; \
+                  mv src src3; echo \"MV rc=$?\"; \
+                  mkdir made && mv made made2; echo \"NEW rc=$?\"; \
+                  mv rename-me renamed; echo \"FILE rc=$?\"";
+    let out = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--workspace-copy",
+        ])
+        .arg(&tree)
+        .args(["--", "sh", "-c", script])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_ne!(line_of(&stdout, "DIR rc="), "0", "{stdout}{stderr}");
+    assert!(stderr.contains("Invalid cross-device link"), "{stderr}");
+    assert_eq!(line_of(&stdout, "MV rc="), "0", "{stdout}{stderr}");
+    assert_eq!(line_of(&stdout, "NEW rc="), "0", "{stdout}{stderr}");
+    assert_eq!(line_of(&stdout, "FILE rc="), "0", "{stdout}{stderr}");
+    assert!(
+        stderr.contains("renaming a directory that came from the tree fails (EXDEV"),
+        "{stderr}"
+    );
+    assert!(tree.join("src/deep/lib.rs").exists() && tree.join("rename-me").exists());
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
 }

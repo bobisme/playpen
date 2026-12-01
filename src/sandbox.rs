@@ -373,8 +373,8 @@ pub struct WorkspacePlan {
     pub copy: crate::grants::Object,
     /// A copy, or an overlay over it.
     pub kind: crate::workspace::Kind,
-    /// With an overlay: its upper tmpfs's bound (`--overlay-max`).
-    pub overlay_max: Option<crate::overlay::Bound>,
+    /// With an overlay: its upper tmpfs's bound (`--write-max`).
+    pub write_max: Option<crate::overlay::Bound>,
 }
 
 impl Plan {
@@ -3374,6 +3374,9 @@ fn enter_native_root(
             crate::workspace::Kind::Copy => Ok::<_, String>(crate::root::Workspace::Copy {
                 host: w.host.as_path(),
                 top,
+                bound: w
+                    .write_max
+                    .ok_or("--workspace-copy: the plan has no bound for the changes")?,
             }),
             // The view the command gets: with a subordinate ID, mapped so
             // that the caller's files are its own.
@@ -3382,7 +3385,7 @@ fn enter_native_root(
                 run,
                 view_as: plan.workload.as_ref().map(|_| crate::identity::INNER),
                 bound: w
-                    .overlay_max
+                    .write_max
                     .ok_or("--workspace-overlay: the plan has no bound for the upper layer")?,
             }),
         })

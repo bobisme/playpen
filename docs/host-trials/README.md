@@ -264,7 +264,7 @@ it checks:
   `max_bytes`, `max_inodes`).
 
 Two more cases per file system and identity test the bound, with
-`--overlay-max 64M` (16384 inodes) under `--memory-max 512M`, so that the
+`--write-max 64M` (16384 inodes) under `--memory-max 512M`, so that the
 tmpfs stops the command before the memory ceiling does:
 
 - **bytes**: `dd` writes 256 MiB of zeros into the workspace. It must get
@@ -290,7 +290,7 @@ In each PASS case, the report said `"mode": "overlay"`,
 `"lower": "reflink import"`, `"removed": true`, `"workspace": "overlay, discarded"`
 and `"upper": {"held_in": "memory", ...}` with the bound, and the start line
 gave the bound, for example
-`at most 64M and 16384 inodes (--overlay-max; ...), counted against the memory ceiling (512M)`.
+`at most 64M and 16384 inodes (--write-max; ...), counted against the memory ceiling (512M)`.
 
 Each planted binary was built from this tree with one change, then the
 tree was restored and its hash checked. Each fails the checks aimed at it:

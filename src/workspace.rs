@@ -3,10 +3,13 @@
 //! P copies DIR, as the caller, into a directory of its own for the run
 //! under the caller's cache ([`runs_dir`]), holding a lock file there for the
 //! run's lifetime. Stage I, root of the run's user namespace, gives the copy
-//! to the command's ID, binds it at DIR's host path (nosuid, nodev) as the
-//! command's working directory, and removes it once the command and
-//! everything it left running have ended: the caller cannot remove files a
-//! subordinate ID owns (plan §14.5). P then removes the run's directory.
+//! to the command's ID and mounts an overlay at DIR's host path (nosuid,
+//! nodev) as the command's working directory: the copy is its lower layer,
+//! never written again, and the command's changes go to a bounded tmpfs
+//! upper ([`crate::overlay`], `--write-max`; bn-2z7). Stage I removes the
+//! copy once the command and everything it left running have ended: the
+//! caller cannot remove files a subordinate ID owns (plan §14.5). P then
+//! removes the run's directory.
 //!
 //! The host tree is only read. Links are copied as links and never followed;
 //! hard links within the tree stay linked; sockets, FIFOs and devices are

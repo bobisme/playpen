@@ -771,8 +771,8 @@ pub struct WorkspaceReport {
     /// counts below are the import's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lower: Option<&'static str>,
-    /// With an overlay, its upper layer: where the changes were held and
-    /// their bound.
+    /// Where the command's changes were held (the upper layer of the
+    /// overlay over the copy or the import) and their bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upper: Option<UpperReport>,
     /// The host directory, canonical.
@@ -800,7 +800,7 @@ pub struct WorkspaceReport {
     pub removed: bool,
 }
 
-/// An overlay's upper layer (`--overlay-max`).
+/// A workspace's changes: its overlay's upper layer (`--write-max`).
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct UpperReport {
     /// Always `"memory"`: a tmpfs in the run's namespaces, which no host

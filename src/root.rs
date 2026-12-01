@@ -245,37 +245,6 @@ fn bind_ro_from(source: &str, from: &str, target: &str) -> Result<(), String> {
     }
 }
 
-/// Binds the directory at `from` onto `target`, writable, without setuid
-/// programs or device nodes, and checks the result.
-fn bind_rw_from(from: &str, target: &str) -> Result<(), String> {
-    mount(
-        Some(from),
-        target,
-        None::<&str>,
-        MsFlags::MS_BIND,
-        None::<&str>,
-    )
-    .map_err(|e| err("bind the workspace copy", e))?;
-    let flags = MsFlags::MS_BIND
-        | MsFlags::MS_REMOUNT
-        | MsFlags::MS_NOSUID
-        | MsFlags::MS_NODEV
-        | (kept_flags(target)? & !MsFlags::MS_RDONLY);
-    mount(None::<&str>, target, None::<&str>, flags, None::<&str>)
-        .map_err(|e| err(&format!("remount {target}"), e))?;
-    let got = statvfs(target)
-        .map_err(|e| err(&format!("statvfs {target}"), e))?
-        .flags();
-    if got.contains(FsFlags::ST_NOSUID | FsFlags::ST_NODEV) && !got.contains(FsFlags::ST_RDONLY) {
-        Ok(())
-    } else {
-        Err(err(
-            &format!("{target} is not writable, nosuid and nodev after its remount"),
-            format!("{got:?}"),
-        ))
-    }
-}
-
 fn write(path: &str, contents: &str, mode: u32) -> Result<(), String> {
     fs::write(path, contents).map_err(|e| err(&format!("write {path}"), e))?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
@@ -743,9 +712,14 @@ pub fn enter(
 /// Puts the workspace at its host path below [`BUILD`].
 fn mount_workspace(workspace: &Workspace<'_>, owner: u32, home: &str) -> Result<(), String> {
     match workspace {
-        Workspace::Copy { host, top } => {
+        // The copy, given to the command's ID, is the overlay's lower and
+        // is never written again; the command's changes go to the bounded
+        // upper (bn-2z7). No mapping is needed: the copy is the command's.
+        Workspace::Copy { host, top, bound } => {
             grant_point(host, true, owner, home)?;
-            bind_rw_from(&fd_path(*top), &at_build(host))
+            let target = at_build(host);
+            crate::overlay::mount_workspace(top, &target, None, *bound, "--workspace-copy")?;
+            check_workspace_mount(&target, owner)
         }
         Workspace::Overlay {
             host,
@@ -755,7 +729,23 @@ fn mount_workspace(workspace: &Workspace<'_>, owner: u32, home: &str) -> Result<
         } => {
             grant_point(host, true, owner, home)?;
             let target = at_build(host);
-            crate::overlay::mount_workspace(run, &target, *view_as, *bound)?;
+            let tree = nix::fcntl::openat(
+                *run,
+                crate::workspace::TREE,
+                nix::fcntl::OFlag::O_RDONLY
+                    | nix::fcntl::OFlag::O_DIRECTORY
+                    | nix::fcntl::OFlag::O_NOFOLLOW
+                    | nix::fcntl::OFlag::O_CLOEXEC,
+                nix::sys::stat::Mode::empty(),
+            )
+            .map_err(|e| err("--workspace-overlay: open the import", e))?;
+            crate::overlay::mount_workspace(
+                &tree,
+                &target,
+                *view_as,
+                *bound,
+                "--workspace-overlay",
+            )?;
             check_workspace_mount(&target, view_as.unwrap_or(0))
         }
     }
@@ -763,12 +753,15 @@ fn mount_workspace(workspace: &Workspace<'_>, owner: u32, home: &str) -> Result<
 
 /// The workspace stage I puts at its host path in the root.
 pub enum Workspace<'a> {
-    /// `--workspace-copy`: the copy, bound writable.
+    /// `--workspace-copy`: an overlay over the copy, given to the
+    /// command's ID, with its upper layer on a bounded tmpfs.
     Copy {
         /// The host directory, canonical.
         host: &'a std::path::Path,
         /// The copy's top directory.
         top: &'a std::os::fd::OwnedFd,
+        /// The upper tmpfs's bound (`--write-max`).
+        bound: crate::overlay::Bound,
     },
     /// `--workspace-overlay`: an overlay over the run's directory's import,
     /// with its upper layer on a bounded tmpfs ([`crate::overlay`]).
@@ -780,7 +773,7 @@ pub enum Workspace<'a> {
         /// With a subordinate ID: the command's ID in the run's namespace,
         /// which the view shows as the owner of the caller's files.
         view_as: Option<u32>,
-        /// The upper tmpfs's bound (`--overlay-max`).
+        /// The upper tmpfs's bound (`--write-max`).
         bound: crate::overlay::Bound,
     },
 }

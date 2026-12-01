@@ -709,7 +709,11 @@ and an empty home, and nothing else of your files unless you grant it.
 Landlock, a system call filter, and memory and task ceilings from a
 cgroup your user manager delegates also apply. `--workspace-copy DIR`
 gives it a copy of DIR to work in; your DIR is only read, and the copy and
-every change in it are discarded when the run ends:
+every change are discarded when the run ends. Its changes are held in
+memory, on a tmpfs bounded by `--write-max` (default: the `--memory-max`
+ceiling) and one inode per 4 KiB of it; past the bound, writes fail with
+"no space left on device". Renaming a directory that came from DIR with
+`rename(2)` fails with `EXDEV`; `mv` copies instead:
 
 ```sh
 playpen run --profile native --workspace-copy . --no-network \
@@ -721,9 +725,7 @@ import of DIR that shares DIR's file data, so a large tree costs a walk of
 its names rather than a copy of its bytes. It needs DIR and the cache
 directory on one btrfs or xfs filesystem and, with the subordinate ID,
 Linux 7.3 or later; elsewhere it is refused and names `--workspace-copy`.
-Its changes are held in memory, on a tmpfs bounded by `--overlay-max`
-(default: the `--memory-max` ceiling) and one inode per 4 KiB of it; past
-the bound, writes fail with "no space left on device".
+Its changes are bounded and held the same way.
 
 `--ro PATH` shows a toolchain or cache read-only at its host path. See
 [Requirements](#requirements) for what the host needs; `playpen doctor`

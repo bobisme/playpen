@@ -695,9 +695,12 @@ the message names the rights missing.
 **Workspaces under `--profile native`.** `--workspace-copy DIR` copies DIR,
 as you, into a directory of the run's own under the cache
 (`$XDG_CACHE_HOME/playpen/runs`, or `~/.cache/playpen/runs`), gives the
-copy to the command's ID and binds it at DIR's host path, writable,
-`nosuid` and `nodev`, as the command's working directory. Files are cloned
-where the filesystem can (a reflink) and copied otherwise.
+copy to the command's ID and makes it the lower layer of an overlay
+(`userxattr`, `nosuid`, `nodev`) at DIR's host path, as the command's
+working directory. Files are cloned where the filesystem can (a reflink)
+and copied otherwise. The copy is not written again: the command's changes
+go to the overlay's upper layer, bounded as below. The copy is the
+command's, so no ID mapping is needed and any supported kernel will do.
 `--workspace-overlay DIR` (not with `--workspace-copy`) makes the same
 copy with every file that has data a reflink of DIR's file, sharing its
 blocks: the import costs a walk of the tree's metadata, not its bytes. If
@@ -708,24 +711,28 @@ no file that has data is imported anywhere. That import, which nothing
 outside the run has a path into, is the lower layer of an overlay
 (`userxattr`, `nosuid`, `nodev`) mounted at DIR's host path as the
 command's working directory; the import stays yours and is never written.
-The run's directory, which holds the import, is set to mode `0700` and
-checked (whatever the umask; the run is refused otherwise), also while a
-killed run's directory waits for removal. Every change goes to the
-overlay's upper directory, which is not on disk: it is on a tmpfs that the
+The run's directory, which holds the copy or the import, is set to mode
+`0700` and checked (whatever the umask; the run is refused otherwise), also
+while a killed run's directory waits for removal. In both modes every
+change goes to the overlay's upper directory, which is not on disk: it is on a tmpfs that the
 run makes in its own namespaces and never attaches, so no path of the host
 or of the run reaches it and no other host user, a subordinate ID of
 another run included, can reach what the command leaves there, such as a
 set-user-ID file, which is yours. It goes with the run. The tmpfs is
-bounded by `--overlay-max SIZE` (default: the `--memory-max` ceiling, so
+bounded by `--write-max SIZE` (default: the `--memory-max` ceiling, so
 8G by default, and 8G with `--without-limits`) and by one inode per 4 KiB
 of it, at least 1024: an unprivileged launcher can bound no host
 directory, since quotas, qgroups and loop images all need root. Past either
 bound, writes in the workspace fail with `ENOSPC`, and the run goes on to
 its end and report. The changes are held in memory and count against
-`--memory-max`, so with `--overlay-max` at or above the ceiling the
+`--memory-max`, so with `--write-max` at or above the ceiling the
 memory ceiling can end the run first. The first write to a file of the
 tree copies the whole file into the upper layer. The start line and the
-report give both bounds. With the subordinate ID the overlay is ID-mapped before
+report give both bounds. An unprivileged overlay cannot record a renamed
+directory, so `rename(2)` of a directory that came from the tree fails with
+`EXDEV` (invalid cross-device link); `mv` and most tools then copy and
+delete instead, and the start line says so. Renaming a file, or a directory
+the command made, works. With the subordinate ID the overlay is ID-mapped before
 it is attached, so that the command owns every file of the tree in its
 view (it reads `0600` files and enters `0700` directories) and what it
 creates is yours on disk. Linux before 7.3 cannot ID-map an overlay
@@ -1989,7 +1996,7 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `resources` | object or absent | under `--profile native` with ceilings: `memory_max` and `tasks_max` as set, `controllers` (those the user manager delegated), `memory_peak` (bytes) and `tasks_peak`, `oom_kills` (processes the kernel killed for memory, at the ceiling or in a host-wide shortage), `ceiling_ooms` (times the run reached its own memory ceiling; a kill with none of these was for a shortage outside the run, and playpen says so) and `tasks_refused` (task creations refused at the task ceiling), each `null` when it could not be read; `cleanup` when the run's group could not be removed. Absent without the profile, with `--without-limits`, and when the run did not start |
 | `without_limits` | `true` or absent | `--without-limits`: a native run with no memory or task ceilings |
 | `native` | object or absent | under `--profile native` once the sandbox was set up: what confined the command, as playpen set it up. `profile` (`"native"`); `observation` (always `"self diagnostics"`: playpen reports its own setup) and `effect_coverage` (always `"not_assessed"`: nothing outside the run checked what the command did); `identity` (`"subordinate"` or `"caller"`), `host_uid` and `host_gid` (the command's IDs on the host, as its stage reported them once its privilege drop was verified, and only when `startup_evidence` is `exec_and_exit`; null with `identity_error` otherwise); `root`: `entries` (the entries of `/` inside, as the sandbox listed them once it had entered the root, grants' top directories included; `entries_error` when it did not report them) and `home` (its path, the caller's home path, so that name is visible inside, though nothing of the home is); `landlock`: `abi` (the kernel's), `rules` (each rule as the command's own stage installed it and reported it before it ran the command, in order: `/` with `REFER` only, then each path inside with the names of the file system rights granted beneath it, a file's only those a file can have, every other right denied; `error` when that stage did not report them) and `unix_sockets` (the paths among those rules it may connect a Unix socket at); `seccomp`: `arch`, `instructions` and `digest` (SHA-256 of the filter as the kernel takes it), as the command's stage reported installing it just before it ran the command, or `error` when it did not; `workspace` (with `--workspace-copy` or `--workspace-overlay`, from the removal's outcome: `"copy, discarded"` or `"overlay, discarded"`, or `"copy, left on the host: its removal failed"` or `"overlay, left on the host: its removal failed"`); `limits_reached` (`"memory"` when the memory ceiling killed a process, `"tasks"` when the task ceiling refused one; null with `limits_error` when the cgroup's event counters could not be read). The IDs, the root's entries, the Landlock rules and the seccomp filter are what the sandbox's stages reported having set up; `profile`, the home's path and the Landlock ABI come from playpen itself, and the workspace and ceilings from the run's outcome. Never in the shareable report |
-| `workspace` | object or absent | with `--workspace-copy` or `--workspace-overlay` once the workspace was made: `mode` (`"copy"` or `"overlay"`); `lower`, with an overlay only: `"reflink import"`, the run's own import of `source` as the overlay's lower layer, to which the counts below belong; `source` (the host directory, canonical); `input` (always `"captured bytes"`: what the tree held while it was read file by file, so its version is not established); `files` (regular files, a hard-linked one once), `dirs`, `symlinks`, `hard_links`, `bytes` (file content; with an overlay shared with `source`, not written); `copy_ms` (how long the copy or import took); `upper`, with an overlay only: `held_in` (always `"memory"`: a tmpfs in the run's namespaces that no host path reaches, counted against the memory ceiling), `max_bytes` and `max_inodes` (its bound, from `--overlay-max`); `skipped` (what was left out, with why); `removed` (whether everything the run made is gone again). Not in the shareable report, which has `workspace_removed` |
+| `workspace` | object or absent | with `--workspace-copy` or `--workspace-overlay` once the workspace was made: `mode` (`"copy"` or `"overlay"`); `lower`, with an overlay only: `"reflink import"`, the run's own import of `source` as the overlay's lower layer, to which the counts below belong; `source` (the host directory, canonical); `input` (always `"captured bytes"`: what the tree held while it was read file by file, so its version is not established); `files` (regular files, a hard-linked one once), `dirs`, `symlinks`, `hard_links`, `bytes` (file content; with an overlay shared with `source`, not written); `copy_ms` (how long the copy or import took); `upper`: `held_in` (always `"memory"`: the overlay's upper layer over the copy or the import, a tmpfs in the run's namespaces that no host path reaches, counted against the memory ceiling), `max_bytes` and `max_inodes` (its bound, from `--write-max`); `skipped` (what was left out, with why); `removed` (whether everything the run made is gone again). Not in the shareable report, which has `workspace_removed` |
 | `workload_ids` | object or absent | under `--profile native` with a subordinate ID: `uid` and `gid`, the run's host IDs; `busy` (IDs other runs held), `quarantined` (IDs killed runs left in use), `in_use_elsewhere` (IDs a process not of playpen ran as), `others_in_range` (processes running as other IDs of your ranges), and `release_error` when the ID could not be freed after the run |
 | `exposed` | array of strings | every exposed path (`--expose` and `--display`), canonical once checked; the `--expose` values as typed when refused |
 | `private_tty` | bool | whether the command had a private controlling terminal: requested with `--private-tty`, or the native profile's default at a prompt |
