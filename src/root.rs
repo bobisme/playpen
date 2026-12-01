@@ -635,7 +635,7 @@ pub fn enter(
     owner: u32,
     home: &std::path::Path,
     grants: &Grants<'_>,
-    workspace: Option<(&std::path::Path, &std::os::fd::OwnedFd)>,
+    workspace: Option<&Workspace<'_>>,
     terminal: Option<RawFd>,
     open_dir: bool,
 ) -> Result<(), String> {
@@ -725,9 +725,8 @@ pub fn enter(
             .ok_or("the pass broker's directory is not UTF-8")?;
         bind_ro_from(source, &fd_path(f), &at(crate::broker::NATIVE_DIR))?;
     }
-    if let Some((host, top)) = workspace {
-        grant_point(host, true, owner, home)?;
-        bind_rw_from(&fd_path(top), &at_build(host))?;
+    if let Some(w) = workspace {
+        mount_workspace(w, owner, home)?;
     }
 
     nix::unistd::chdir(BUILD).map_err(|e| err("chdir", e))?;
@@ -735,9 +734,89 @@ pub fn enter(
     nix::unistd::chdir("/").map_err(|e| err("chdir /", e))?;
     umount2("/.old", MntFlags::MNT_DETACH).map_err(|e| err("detach the host's root", e))?;
     fs::remove_dir("/.old").map_err(|e| err("remove /.old", e))?;
+    workspace.map_or_else(
+        || nix::unistd::chdir(home).map_err(|e| err("chdir to the home", e)),
+        |w| nix::unistd::chdir(w.host()).map_err(|e| err("chdir to the workspace", e)),
+    )
+}
+
+/// Puts the workspace at its host path below [`BUILD`].
+fn mount_workspace(workspace: &Workspace<'_>, owner: u32, home: &str) -> Result<(), String> {
     match workspace {
-        Some((host, _)) => nix::unistd::chdir(host).map_err(|e| err("chdir to the workspace", e)),
-        None => nix::unistd::chdir(home).map_err(|e| err("chdir to the home", e)),
+        Workspace::Copy { host, top } => {
+            grant_point(host, true, owner, home)?;
+            bind_rw_from(&fd_path(*top), &at_build(host))
+        }
+        Workspace::Overlay {
+            host,
+            run,
+            view_as,
+            bound,
+        } => {
+            grant_point(host, true, owner, home)?;
+            let target = at_build(host);
+            crate::overlay::mount_workspace(run, &target, *view_as, *bound)?;
+            check_workspace_mount(&target, view_as.unwrap_or(0))
+        }
+    }
+}
+
+/// The workspace stage I puts at its host path in the root.
+pub enum Workspace<'a> {
+    /// `--workspace-copy`: the copy, bound writable.
+    Copy {
+        /// The host directory, canonical.
+        host: &'a std::path::Path,
+        /// The copy's top directory.
+        top: &'a std::os::fd::OwnedFd,
+    },
+    /// `--workspace-overlay`: an overlay over the run's directory's import,
+    /// with its upper layer on a bounded tmpfs ([`crate::overlay`]).
+    Overlay {
+        /// The host directory, canonical.
+        host: &'a std::path::Path,
+        /// The run's directory.
+        run: &'a std::os::fd::OwnedFd,
+        /// With a subordinate ID: the command's ID in the run's namespace,
+        /// which the view shows as the owner of the caller's files.
+        view_as: Option<u32>,
+        /// The upper tmpfs's bound (`--overlay-max`).
+        bound: crate::overlay::Bound,
+    },
+}
+
+impl Workspace<'_> {
+    const fn host(&self) -> &std::path::Path {
+        match self {
+            Self::Copy { host, .. } | Self::Overlay { host, .. } => host,
+        }
+    }
+}
+
+/// Checks the overlay as the command will find it: writable, without
+/// setuid programs or device nodes, and its root owned by `owner` (the
+/// command's ID in the run's namespace, through the mapping).
+fn check_workspace_mount(target: &str, owner: u32) -> Result<(), String> {
+    let got = statvfs(target)
+        .map_err(|e| err(&format!("statvfs {target}"), e))?
+        .flags();
+    if !got.contains(FsFlags::ST_NOSUID | FsFlags::ST_NODEV) || got.contains(FsFlags::ST_RDONLY) {
+        return Err(err(
+            &format!("{target} is not writable, nosuid and nodev as mounted"),
+            format!("{got:?}"),
+        ));
+    }
+    let st = nix::sys::stat::stat(target).map_err(|e| err(&format!("stat {target}"), e))?;
+    if (st.st_uid, st.st_gid) == (owner, owner) {
+        Ok(())
+    } else {
+        Err(err(
+            &format!("the overlay at {target} is not owned by the command"),
+            format!(
+                "owner {}:{}, expected {owner}:{owner}",
+                st.st_uid, st.st_gid
+            ),
+        ))
     }
 }
 

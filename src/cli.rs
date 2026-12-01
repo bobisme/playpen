@@ -202,6 +202,9 @@ enum ProbeCmd {
     Syscalls,
     /// List interfaces visible in this network namespace.
     Interfaces,
+    /// Whether this kernel ID-maps an overlay mounted in a user namespace
+    /// (--workspace-overlay with a subordinate ID asks it before a run).
+    OverlayIdmap,
     /// Read this network namespace's VSOCK mode, create an `AF_VSOCK` socket
     /// and, with --try PORT, connect it to CID 1 at PORT.
     Vsock {
@@ -408,6 +411,31 @@ struct RunArgs {
         value_name = "DIR"
     )]
     workspace_copy: Option<PathBuf>,
+    /// With --profile native, give the command a writable overlay at DIR's
+    /// host path, as its working directory, over this run's own reflink
+    /// import of DIR, which shares DIR's file data instead of copying it.
+    /// DIR and the cache directory must be on one btrfs or xfs filesystem,
+    /// and with a subordinate ID the kernel must be Linux 7.3 or later;
+    /// elsewhere it is refused. The host's DIR is only read; the changes
+    /// are held in memory, on a tmpfs bounded by --overlay-max, and are
+    /// discarded with the import when the run ends.
+    #[arg(
+        help_heading = "Native profile",
+        long = "workspace-overlay",
+        value_name = "DIR",
+        conflicts_with = "workspace_copy"
+    )]
+    workspace_overlay: Option<PathBuf>,
+    /// With --workspace-overlay, the most the overlay's changes may hold, in bytes or with K, M, G or T (default: the
+    /// --memory-max ceiling, 8G without one), and one inode per 4 KiB of it (at least 1024); past either, writes fail
+    /// with "no space left on device". The changes are held in memory and count against --memory-max.
+    #[arg(
+        help_heading = "Native profile",
+        long = "overlay-max",
+        value_name = "SIZE",
+        requires = "workspace_overlay"
+    )]
+    overlay_max: Option<String>,
     /// With --profile native, the most memory the command's processes may use together, in bytes or with K, M, G or T
     /// (default 8G); past it the run is killed and the report says it ran
     /// out of memory. Swap is not used.
@@ -666,6 +694,10 @@ fn probe(what: ProbeCmd) -> i32 {
             outln!("{}", crate::probe::interfaces());
             0
         }
+        ProbeCmd::OverlayIdmap => {
+            outln!("{}", crate::overlay::probe_idmap());
+            0
+        }
         ProbeCmd::Vsock { port } => {
             outln!("{}", crate::probe::vsock(port));
             0
@@ -771,8 +803,12 @@ struct Checked {
     grants: Vec<crate::grants::Object>,
     /// Files in the grants shown as readable copies.
     substitutes: Vec<crate::grants::Object>,
-    /// `--workspace-copy`, canonical.
+    /// `--workspace-copy` or `--workspace-overlay`, canonical.
     workspace: Option<crate::grants::Object>,
+    /// Which of the two.
+    workspace_kind: crate::workspace::Kind,
+    /// With `--workspace-overlay`: the upper layer's bound.
+    overlay_max: Option<crate::overlay::Bound>,
     /// `--env`.
     env: Vec<crate::environ::EnvArg>,
     /// `--profile native`: the run's memory and task ceilings.
@@ -1014,7 +1050,7 @@ fn native_report(
         workspace: plan
             .workspace
             .as_ref()
-            .map(|_| workspace_disposition(workspace.map(|w| w.removed))),
+            .map(|w| workspace_disposition(w.kind, workspace.map(|w| w.removed))),
         limits_reached,
         limits_error,
     })
@@ -1067,13 +1103,20 @@ fn limits_reached(
     (Some(out), None)
 }
 
-/// What became of a native run's workspace copy, from whether its removal
-/// succeeded (`None`: not recorded).
-const fn workspace_disposition(removed: Option<bool>) -> &'static str {
-    match removed {
-        Some(true) => "copy, discarded",
-        Some(false) => "copy, left on the host: its removal failed",
-        None => "copy, removal not recorded",
+/// What became of a native run's workspace, a copy or an overlay, from
+/// whether its removal succeeded (`None`: not recorded).
+const fn workspace_disposition(
+    kind: crate::workspace::Kind,
+    removed: Option<bool>,
+) -> &'static str {
+    use crate::workspace::Kind;
+    match (kind, removed) {
+        (Kind::Copy, Some(true)) => "copy, discarded",
+        (Kind::Copy, Some(false)) => "copy, left on the host: its removal failed",
+        (Kind::Copy, None) => "copy, removal not recorded",
+        (Kind::Overlay, Some(true)) => "overlay, discarded",
+        (Kind::Overlay, Some(false)) => "overlay, left on the host: its removal failed",
+        (Kind::Overlay, None) => "overlay, removal not recorded",
     }
 }
 
@@ -1285,26 +1328,73 @@ fn hostname_hint(
     )
 }
 
-/// `--env`, `--ro` and `--workspace-copy`, checked.
+/// `--env`, `--ro` and `--workspace-copy` or `--workspace-overlay`, checked.
 struct NativeInputs {
     env: Vec<crate::environ::EnvArg>,
     grants: Vec<crate::grants::Object>,
     substitutes: Vec<crate::grants::Object>,
     workspace: Option<crate::grants::Object>,
+    workspace_kind: crate::workspace::Kind,
+    overlay_max: Option<crate::overlay::Bound>,
     limits: Option<crate::cgroup::Limits>,
 }
 
 fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, String> {
     let env = parse_env(&args.env)?;
     let (grants, substitutes) = check_grants(args, subordinate)?;
-    let workspace = check_workspace(args, &grants)?;
+    let (workspace, workspace_kind) = check_workspace(args, &grants)?;
+    let limits = check_limits(args)?;
     Ok(NativeInputs {
         env,
         grants,
         substitutes,
         workspace,
-        limits: check_limits(args)?,
+        workspace_kind,
+        overlay_max: check_overlay_max(args, workspace_kind, limits.as_ref())?,
+        limits,
     })
+}
+
+/// The start line's words for the overlay's upper bound.
+fn upper_clause(
+    bound: Option<crate::overlay::Bound>,
+    limits: Option<&crate::cgroup::Limits>,
+) -> String {
+    let Some(b) = bound else {
+        return "with no bound recorded".into();
+    };
+    let counted = limits.map_or_else(
+        || "with --without-limits, no memory ceiling counts it".to_owned(),
+        |l| {
+            format!(
+                "counted against the memory ceiling ({})",
+                crate::cgroup::human(l.memory_max)
+            )
+        },
+    );
+    format!(
+        "at most {} and {} inodes (--overlay-max; past either, writes fail with no space left), {counted}",
+        crate::cgroup::human(b.bytes),
+        b.inodes
+    )
+}
+
+/// `--overlay-max`: the overlay's upper bound, by default the memory
+/// ceiling, or [`crate::cgroup::DEFAULT_MEMORY_MAX`] without one, so that it
+/// is finite with `--without-limits` too.
+fn check_overlay_max(
+    args: &RunArgs,
+    kind: crate::workspace::Kind,
+    limits: Option<&crate::cgroup::Limits>,
+) -> Result<Option<crate::overlay::Bound>, String> {
+    if args.workspace_overlay.is_none() || kind != crate::workspace::Kind::Overlay {
+        return Ok(None);
+    }
+    let bytes = match args.overlay_max.as_deref() {
+        Some(text) => crate::cgroup::parse_size(text).map_err(|e| format!("--overlay-max: {e}"))?,
+        None => limits.map_or(crate::cgroup::DEFAULT_MEMORY_MAX, |l| l.memory_max),
+    };
+    crate::overlay::Bound::of(bytes).map(Some)
 }
 
 /// `--memory-max` and `--tasks-max`: the native profile's ceilings, its
@@ -1467,26 +1557,52 @@ fn run_host(w: Option<&crate::grants::Object>) -> PathBuf {
     w.map_or_else(PathBuf::new, |o| o.path.clone())
 }
 
-/// Copies the `--workspace-copy` tree for the run ([`crate::workspace`]) and
-/// says what was copied.
+/// Copies the `--workspace-copy` tree for the run ([`crate::workspace`]),
+/// or imports the `--workspace-overlay` tree by reflink, and says what was
+/// copied. With an overlay for a subordinate ID, the kernel is asked first
+/// whether it can give that ID its view ([`crate::overlay::check_idmap`]).
 fn copy_workspace(
     w: &crate::grants::Object,
+    kind: crate::workspace::Kind,
+    subordinate: bool,
+    overlay_max: Option<crate::overlay::Bound>,
 ) -> Result<(crate::workspace::RunDir, crate::report::WorkspaceReport), String> {
-    let runs = crate::workspace::runs_dir()?;
-    let (run, c) = crate::workspace::prepare(w, &runs)?;
+    use crate::workspace::Kind;
+    if kind == Kind::Overlay && subordinate {
+        crate::overlay::check_idmap()?;
+    }
+    let runs = crate::workspace::runs_dir().map_err(|e| kind.named(e))?;
+    let (run, c) = crate::workspace::prepare(w, &runs, kind)?;
     #[expect(clippy::cast_precision_loss, reason = "a size shown in MiB")]
     let mib = c.bytes as f64 / (1024.0 * 1024.0);
-    let mut line = format!(
-        "playpen: copied {} ({} file(s), {mib:.1} MiB) to work in, in {} ms",
-        w.path.display(),
-        c.files,
-        c.millis
-    );
+    let mut line = match kind {
+        Kind::Copy => format!(
+            "playpen: copied {} ({} file(s), {mib:.1} MiB) to work in, in {} ms",
+            w.path.display(),
+            c.files,
+            c.millis
+        ),
+        Kind::Overlay => format!(
+            "playpen: imported {} by reflink ({} file(s), {mib:.1} MiB shared with it, not copied) as the overlay's lower layer, in {} ms",
+            w.path.display(),
+            c.files,
+            c.millis
+        ),
+    };
     if !c.skipped.is_empty() {
         let _ = write!(line, "; left out: {}", crate::workspace::listed(&c.skipped));
     }
     sayln!("{line}");
     let seen = crate::report::WorkspaceReport {
+        mode: kind.name(),
+        lower: (kind == Kind::Overlay).then_some("reflink import"),
+        upper: overlay_max
+            .filter(|_| kind == Kind::Overlay)
+            .map(|b| crate::report::UpperReport {
+                held_in: "memory",
+                max_bytes: b.bytes,
+                max_inodes: b.inodes,
+            }),
         source: w.path.display().to_string(),
         input: "captured bytes",
         files: c.files,
@@ -1523,22 +1639,36 @@ fn remove_workspace(
     })
 }
 
-/// `--workspace-copy`: a directory that is not `/`, a home or a directory
-/// holding one, nor a directory the private root makes or brings in, and
-/// that no `--ro` grant is, lies in, or covers.
+/// `--workspace-copy` or `--workspace-overlay`: a directory that is not
+/// `/`, a home or a directory holding one, nor a directory the private root
+/// makes or brings in, and that no `--ro` grant is, lies in, or covers.
 fn check_workspace(
     args: &RunArgs,
     grants: &[crate::grants::Object],
-) -> Result<Option<crate::grants::Object>, String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let Some(dir) = args.workspace_copy.as_deref() else {
-        return Ok(None);
+) -> Result<(Option<crate::grants::Object>, crate::workspace::Kind), String> {
+    use crate::workspace::Kind;
+    let (dir, kind) = match (&args.workspace_copy, &args.workspace_overlay) {
+        (Some(d), _) => (d, Kind::Copy),
+        (None, Some(d)) => (d, Kind::Overlay),
+        (None, None) => return Ok((None, Kind::Copy)),
     };
+    check_workspace_dir(args, grants, dir, kind)
+        .map(|w| (Some(w), kind))
+        .map_err(|e| kind.named(e))
+}
+
+fn check_workspace_dir(
+    args: &RunArgs,
+    grants: &[crate::grants::Object],
+    dir: &Path,
+    kind: crate::workspace::Kind,
+) -> Result<crate::grants::Object, String> {
+    use std::os::unix::fs::MetadataExt as _;
     if args.profile != Profile::Native {
-        return Err(
-            "--workspace-copy applies only to --profile native: the default profile works in the host's tree as it is"
-                .into(),
-        );
+        return Err(format!(
+            "{} applies only to --profile native: the default profile works in the host's tree as it is",
+            kind.flag()
+        ));
     }
     let env_home = std::env::var_os("HOME").map(PathBuf::from);
     let private = crate::root::home_for(env_home.as_deref().map(std::path::Path::as_os_str));
@@ -1566,16 +1696,16 @@ fn check_workspace(
     }
     if let Some(g) = grants.iter().find(|g| g.path.starts_with(&path)) {
         return Err(format!(
-            "--workspace-copy {}: the grant --ro {} lies in it and would hide the copy there; grant what the command needs outside it",
+            "--workspace-copy {}: the grant --ro {} lies in it and would hide the workspace there; grant what the command needs outside it",
             dir.display(),
             g.path.display()
         ));
     }
-    Ok(Some(crate::grants::Object {
+    Ok(crate::grants::Object {
         path,
         dev: meta.dev(),
         ino: meta.ino(),
-    }))
+    })
 }
 
 /// `--ro`: the grants and, for a subordinate ID, the files to substitute.
@@ -1717,6 +1847,8 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         grants: inputs.grants,
         substitutes: inputs.substitutes,
         workspace: inputs.workspace,
+        workspace_kind: inputs.workspace_kind,
+        overlay_max: inputs.overlay_max,
         workload,
         env: inputs.env,
         limits: inputs.limits,
@@ -2061,10 +2193,17 @@ fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
         out.push(line);
     }
     if let Some(w) = &c.workspace {
-        out.push(format!(
-            "workspace: a copy of {} at its host path, owned by the command and its working directory; the host's directory is only read, and the copy and every change in it are discarded when the run ends",
-            w.path.display()
-        ));
+        out.push(match c.workspace_kind {
+            crate::workspace::Kind::Copy => format!(
+                "workspace: a copy of {} at its host path, owned by the command and its working directory; the host's directory is only read, and the copy and every change in it are discarded when the run ends",
+                w.path.display()
+            ),
+            crate::workspace::Kind::Overlay => format!(
+                "workspace: an overlay at {}'s host path, owned by the command and its working directory, without setuid programs or devices; its lower layer is this run's reflink import of the directory, which nothing writes, and every change goes to its upper layer, held in memory on a tmpfs no host path reaches, {}; the host's directory is only read, and the import and every change are discarded when the run ends",
+                w.path.display(),
+                upper_clause(c.overlay_max, c.limits.as_ref())
+            ),
+        });
     }
     if !args.hide.is_empty() {
         out.push(format!(
@@ -3030,7 +3169,19 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         }
     }
     // The copy last, just before the run: nothing refused it before.
-    let mut workspace = match checked.workspace.as_ref().map(copy_workspace).transpose() {
+    let mut workspace = match checked
+        .workspace
+        .as_ref()
+        .map(|w| {
+            copy_workspace(
+                w,
+                checked.workspace_kind,
+                checked.workload.is_some(),
+                checked.overlay_max,
+            )
+        })
+        .transpose()
+    {
         Ok(w) => w,
         Err(e) => {
             discard();
@@ -3072,6 +3223,8 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         workspace: workspace.as_ref().map(|(run, _)| sandbox::WorkspacePlan {
             host: run_host(checked.workspace.as_ref()),
             copy: run.tree.clone(),
+            kind: checked.workspace_kind,
+            overlay_max: checked.overlay_max,
         }),
         home: checked
             .native
@@ -3341,12 +3494,80 @@ mod tests {
 
     /// A copy whose removal failed is never reported as discarded
     /// (review cr-d15j48).
+    /// `--overlay-max`: given, or the memory ceiling, or 8G with no
+    /// ceiling; zero, a size that is none, and the option without an
+    /// overlay are refused (review cr-1jbt7k).
+    #[test]
+    fn the_overlay_bound_defaults_to_the_memory_ceiling_and_refuses_nonsense() {
+        let bound = |extra: &[&str]| {
+            let mut argv = vec![
+                "playpen",
+                "run",
+                "--profile",
+                "native",
+                "--workspace-overlay",
+                "/tmp",
+            ];
+            argv.extend_from_slice(extra);
+            argv.extend_from_slice(&["--", "true"]);
+            let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
+            let Some(Cmd::Run(run)) = cli.command else {
+                return Err("not a run".to_owned());
+            };
+            let limits = check_limits(&run)?;
+            check_overlay_max(&run, crate::workspace::Kind::Overlay, limits.as_ref())
+        };
+        let of = |bytes: u64, inodes: u64| Ok(Some(crate::overlay::Bound { bytes, inodes }));
+        assert_eq!(bound(&["--overlay-max", "64M"]), of(64 << 20, 16384));
+        assert_eq!(bound(&[]), of(8 << 30, 2 << 20));
+        assert_eq!(bound(&["--memory-max", "512M"]), of(512 << 20, 131_072));
+        assert_eq!(bound(&["--without-limits"]), of(8 << 30, 2 << 20));
+        assert_eq!(bound(&["--overlay-max", "1M"]), of(1 << 20, 1024));
+        for bad in ["0", "lots", "0G", "-5"] {
+            assert!(
+                bound(&["--overlay-max", bad]).is_err_and(|e| e.contains("--overlay-max")
+                    || e.contains("unexpected argument")
+                    || e.contains("is not a size")),
+                "{bad}"
+            );
+        }
+        assert!(
+            bound(&["--overlay-max", "0"]).is_err_and(|e| e.starts_with("--overlay-max")),
+            "zero"
+        );
+        let alone = Cli::try_parse_from([
+            "playpen",
+            "run",
+            "--profile",
+            "native",
+            "--overlay-max",
+            "64M",
+            "--",
+            "true",
+        ]);
+        assert!(
+            alone.is_err_and(|e| e.to_string().contains("--workspace-overlay")),
+            "--overlay-max without an overlay"
+        );
+    }
+
     #[test]
     fn a_workspace_left_behind_is_not_called_discarded() {
-        assert_eq!(workspace_disposition(Some(true)), "copy, discarded");
-        assert!(!workspace_disposition(Some(false)).contains("discarded"));
-        assert!(workspace_disposition(Some(false)).contains("left on the host"));
-        assert!(!workspace_disposition(None).contains("discarded"));
+        use crate::workspace::Kind;
+        assert_eq!(
+            workspace_disposition(Kind::Copy, Some(true)),
+            "copy, discarded"
+        );
+        assert_eq!(
+            workspace_disposition(Kind::Overlay, Some(true)),
+            "overlay, discarded"
+        );
+        for kind in [Kind::Copy, Kind::Overlay] {
+            let left = workspace_disposition(kind, Some(false));
+            assert!(left.starts_with(kind.name()), "{left}");
+            assert!(!left.contains("discarded") && left.contains("left on the host"));
+            assert!(!workspace_disposition(kind, None).contains("discarded"));
+        }
     }
 
     #[test]

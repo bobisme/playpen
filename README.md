@@ -716,6 +716,15 @@ playpen run --profile native --workspace-copy . --no-network \
   --ro ~/.cargo/registry --ro ~/.cargo/git --ro ~/.rustup -- cargo test --offline
 ```
 
+`--workspace-overlay DIR` gives it an overlay instead, over a reflink
+import of DIR that shares DIR's file data, so a large tree costs a walk of
+its names rather than a copy of its bytes. It needs DIR and the cache
+directory on one btrfs or xfs filesystem and, with the subordinate ID,
+Linux 7.3 or later; elsewhere it is refused and names `--workspace-copy`.
+Its changes are held in memory, on a tmpfs bounded by `--overlay-max`
+(default: the `--memory-max` ceiling) and one inode per 4 KiB of it; past
+the bound, writes fail with "no space left on device".
+
 `--ro PATH` shows a toolchain or cache read-only at its host path. See
 [Requirements](#requirements) for what the host needs; `playpen doctor`
 checks the separate ID in its `native:` rows. The report's

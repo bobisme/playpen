@@ -1943,6 +1943,117 @@ fn native_removes_the_copy_after_a_command_that_leaves_processes_and_closed_dirs
     let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
 }
 
+/// Whether the filesystem of `dir` makes reflinks (`FICLONE`), asked of it
+/// directly with two files made there and removed again.
+fn makes_reflinks(dir: &Path) -> bool {
+    use std::os::fd::AsRawFd as _;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let (a, b) = (dir.join(".reflink-from"), dir.join(".reflink-to"));
+    std::fs::write(&a, "data").unwrap_or_else(|e| panic!("{e}"));
+    let from = std::fs::File::open(&a).unwrap_or_else(|e| panic!("{e}"));
+    let to = std::fs::File::create(&b).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: both descriptors are open; FICLONE writes no memory.
+    let made = unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0;
+    let _ = std::fs::remove_file(&a);
+    let _ = std::fs::remove_file(&b);
+    made
+}
+
+/// A native `--workspace-overlay` run of a command that says `ran-42`,
+/// which its own command line does not.
+fn overlay_run(identity: &str, tree: &Path, cache: &Path) -> Output {
+    Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--identity",
+            identity,
+            "--no-network",
+            "--json",
+            "--workspace-overlay",
+        ])
+        .arg(tree)
+        .args(["--", "sh", "-c", "echo ran-$((6*7))"])
+        .env("XDG_CACHE_HOME", cache)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"))
+}
+
+/// The refusal of a run that never started: nothing ran, nothing is left in
+/// the runs directory, and the report says so.
+fn assert_not_started(out: &Output, cache: &Path, want: &[&str]) {
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    for w in want {
+        assert!(stderr.contains(w), "wants {w:?}: {stderr}");
+    }
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    let stdout = text(&out.stdout);
+    assert!(!stdout.contains("ran-42"), "{stdout}");
+    assert_eq!(json_after(&stdout)["outcome"], "not_started", "{stdout}");
+    assert_eq!(runs_left(cache), Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+fn native_refuses_an_overlay_where_the_tree_cannot_share_its_data() {
+    require_native!();
+    // The caller's identity: no ID mapping is needed, so the kernel's
+    // version does not decide; the filesystem does.
+    let (tree, cache) = workspace_tree("overlay-ext");
+    if makes_reflinks(&cache) {
+        eprintln!(
+            "SKIPPED: {} makes reflinks; the refusal needs a filesystem that does not",
+            cache.display()
+        );
+        return;
+    }
+    let out = overlay_run("caller", &tree, &cache);
+    assert_not_started(
+        &out,
+        &cache,
+        &[
+            "--workspace-overlay needs",
+            "(btrfs or xfs)",
+            "could not be made",
+            "use --workspace-copy",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
+/// Linux before 7.3 cannot ID-map an overlay (plan §7.1), which a
+/// subordinate ID needs; the release is the kernel's own.
+fn below_7_3() -> Option<bool> {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
+    let mut parts = release.trim().split(['.', '-']);
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: u32 = parts.next()?.parse().ok()?;
+    Some((major, minor) < (7, 3))
+}
+
+#[test]
+fn native_refuses_an_overlay_for_a_subordinate_id_before_linux_7_3() {
+    require_native!();
+    if below_7_3() != Some(true) {
+        eprintln!("SKIPPED: this kernel is Linux 7.3 or later, or its release cannot be read");
+        return;
+    }
+    let (tree, cache) = workspace_tree("overlay-kernel");
+    let out = overlay_run("subordinate", &tree, &cache);
+    assert_not_started(
+        &out,
+        &cache,
+        &[
+            "needs a kernel that can ID-map an overlay (Linux 7.3 or later)",
+            "mount_setattr: EINVAL",
+            "use --workspace-copy",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
 #[test]
 fn native_refuses_a_workspace_copy_that_cannot_be_kept_apart() {
     require_native!();

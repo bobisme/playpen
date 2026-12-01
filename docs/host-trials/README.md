@@ -215,6 +215,102 @@ under `tester`'s user manager (`Delegate=yes`, `cpu memory pids`):
    shows the command (`dd`) killed under that UID. Conservative rather than
    unsafe; noted for the lead to judge.
 
+## 4. The overlay workspace on Linux 7.3 (bn-16s)
+
+Stage `arch-overlay`: the Arch guest of section 1 (Linux
+7.3.6-arch1-2, util-linux 2.42.4, systemd user manager), with
+`btrfs-progs` and `xfsprogs` from the same mirror snapshot and
+`docs/host-trials/guest/overlay-checks.sh` as its trial script. The
+script makes a btrfs, an XFS and an ext4 file system on loop devices.
+User `tester` (1000, subordinate range 100000–165535; the command ran as
+165535) is the operator.
+User `other` (2000) is a second host user. The command runs through
+`systemd-run --user`.
+
+The source tree has a 0600 file, a 0700 directory with a 0600 file in it,
+a 0700 program, an 8 MiB file and a hard link. The command:
+
+- reads, enters, runs, modifies, creates, deletes and makes a directory;
+- makes a setuid copy of `id` (`suid-id`);
+- checks that running it inside gives no other effective UID;
+- sleeps while the script checks from outside.
+
+The overlay's upper layer is a tmpfs that the run makes in its own
+namespaces and never attaches (review cr-1jbt7k), so no host path reaches
+it. The script therefore looks at the workspace through the run's own
+view, `/proc/PID/root` of the command's `sleep`. During and after the run
+it checks:
+
+- the source's manifest, before and after;
+- the lower layer's manifest during the run;
+- that the run directory is `700 tester` and holds only `lock` and `tree`;
+- that `find` over every host filesystem (`-xdev`) finds none of the
+  files the command made;
+- the owners of those files through the view: the view maps only the
+  operator's stored ID, to the command's, so a file shown as the command's
+  is stored as the operator's (and one stored as anything else would show
+  as the overflow ID);
+- that UIDs 2000, 165534 and 100001 (other IDs of the operator's
+  subordinate range, which another run or user could hold) get `EACCES`
+  when they open or run `suid-id` through `/proc/PID/root`, with no
+  inherited capabilities;
+- that `other`, running it through a file descriptor root opened in the
+  run's mount, gets no other effective UID;
+- a control: a copy of the same file promoted to `/var/tmp`, owner and mode
+  kept, does give `other` another effective UID, so the check can see
+  setuid honoured;
+- that the runs directory is empty after the run;
+- the report's `workspace` object, including `upper` (`held_in`,
+  `max_bytes`, `max_inodes`).
+
+Two more cases per file system and identity test the bound, with
+`--overlay-max 64M` (16384 inodes) under `--memory-max 512M`, so that the
+tmpfs stops the command before the memory ceiling does:
+
+- **bytes**: `dd` writes 256 MiB of zeros into the workspace. It must get
+  `ENOSPC` with at most 64 MiB written. The host filesystem's free space,
+  taken just before the run and again at the bound (after `sync`), must
+  have dropped by less than 16 MiB. The run must end with status 0 and a
+  report.
+- **inodes**: the command creates up to 40,000 empty files. It must get
+  `ENOSPC` after at most 16384.
+
+| Case | Result |
+|---|---|
+| `probe overlay-idmap` | `ok` (the host, 7.2.8, answers `refused 22`) |
+| ext4, `--identity caller` | refused before anything ran, naming btrfs/xfs and `--workspace-copy`; runs directory empty |
+| ext4, subordinate ID | the same |
+| tree on btrfs, `XDG_CACHE_HOME` on XFS | refused (`EXDEV`), naming `XDG_CACHE_HOME` |
+| btrfs and XFS, subordinate ID | PASS; mount `rw,nosuid,nodev,idmapped`; the command ran as 165535, and its files showed as `165535:165535` |
+| btrfs and XFS, `--identity caller` | PASS; mount `rw,nosuid,nodev`, not idmapped; files `1000:1000` |
+| bytes, all four | PASS: `dd: error writing 'fill': No space left on device` at 67108864 bytes; host free space unchanged (0 bytes used) |
+| inodes, all four | PASS: 16378 files made, then `No space left on device` (the other 6 of 16384 are `many` and the directories of the tmpfs and the overlay; not itemized) |
+
+In each PASS case, the report said `"mode": "overlay"`,
+`"lower": "reflink import"`, `"removed": true`, `"workspace": "overlay, discarded"`
+and `"upper": {"held_in": "memory", ...}` with the bound, and the start line
+gave the bound, for example
+`at most 64M and 16384 inodes (--overlay-max; ...), counted against the memory ceiling (512M)`.
+
+Each planted binary was built from this tree with one change, then the
+tree was restored and its hash checked. Each fails the checks aimed at it:
+
+| Plant | main case | bytes | inodes |
+|---|---|---|---|
+| `nosize`: tmpfs without `size=` | PASS | FAIL in all four: 268435456 bytes written, no `ENOSPC` | PASS |
+| `noinodes`: tmpfs without `nr_inodes=` | PASS | PASS | FAIL in all four: 40000 files made, no `ENOSPC` |
+| `bindlower`: the import bound read-write, no overlay | FAIL: caller, the lower changed and the new files have host paths; subordinate, the command cannot write | FAIL: caller, 268435456 bytes on the host filesystem and no `ENOSPC` | FAIL |
+| `noidmap`: no idmapped view | FAIL with the subordinate ID (the command cannot write); PASS with caller, which uses no idmap | the same | the same |
+| `runmode`: run directory 0755, check skipped | FAIL in all four: run directory not `700` | PASS | PASS |
+| `keep`: run directory not removed | FAIL in all four: left in runs | FAIL | FAIL |
+
+`bindlower` puts the changes on disk, so it is also the negative of the
+host-free-space check: that check saw 268435456 bytes used.
+
+With overlayfs on these file systems the kernel logs
+`upper fs does not support file handles, falling back to index=off` and
+`xino=off`. This is expected with `userxattr`, and it is harmless here.
+
 ## Not tried, or not verified
 
 - The official Arch cloud image (signature not checkable against the Arch
@@ -231,7 +327,9 @@ under `tester`'s user manager (`Delegate=yes`, `cpu memory pids`):
   was reached on 26.10 with the same AppArmor sysctls.
 - Removing the restriction with the sysctl instead of the profile.
 - `qualify --source`, the `bones` acceptance tree (`tests/acceptance.rs`),
-  egress with a real network (no guest has a NIC), the overlay workspace,
+  egress with a real network (no guest has a NIC), the overlay workspace
+  outside section 4's cases (`--identity caller` with an overlay on a
+  reflink file system under 7.2, a killed overlay run and its cleanup),
   a terminal (`--private-tty`), `--tasks-max`, and killing playpen mid-run.
 - aarch64, SELinux, swap on, and a real 7.3 machine rather than a guest.
 
@@ -241,7 +339,11 @@ under `tester`'s user manager (`Delegate=yes`, `cpu memory pids`):
 cargo build --release
 docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-trial ubuntu2604-trial ubuntu2610-trial
 python3 -I docs/host-trials/scan-reports.py /some/empty/dir/results
+PLANTS=/dir/of/playpen-plant-binaries docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-overlay
 ```
+
+`arch-overlay` writes `results/arch-overlay/overlay.log` (one `RESULT` line
+for each case) and a directory for each binary and case.
 
 `fetch` takes packages of the same version from `/var/cache/pacman/pkg`
 when they are there; the mirror's current databases decide the versions,

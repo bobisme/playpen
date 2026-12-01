@@ -761,9 +761,20 @@ fn lookups_summary(out: &mut String, r: &Report) {
     }
 }
 
-/// `--workspace-copy`: what the command worked in.
+/// `--workspace-copy` or `--workspace-overlay`: what the command worked in.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct WorkspaceReport {
+    /// `"copy"` (`--workspace-copy`) or `"overlay"` (`--workspace-overlay`).
+    pub mode: &'static str,
+    /// With an overlay, what its lower layer is: always `"reflink import"`,
+    /// this run's own import of `source`, whose files share its data. The
+    /// counts below are the import's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lower: Option<&'static str>,
+    /// With an overlay, its upper layer: where the changes were held and
+    /// their bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub upper: Option<UpperReport>,
     /// The host directory, canonical.
     pub source: String,
     /// Always `"captured bytes"`: the copy is what the tree held while it
@@ -787,6 +798,18 @@ pub struct WorkspaceReport {
     pub skipped: Vec<String>,
     /// Whether the copy and the run's directory are gone again.
     pub removed: bool,
+}
+
+/// An overlay's upper layer (`--overlay-max`).
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct UpperReport {
+    /// Always `"memory"`: a tmpfs in the run's namespaces, which no host
+    /// path reaches; its pages count against the memory ceiling.
+    pub held_in: &'static str,
+    /// The most bytes of file data it could hold (`size=`).
+    pub max_bytes: u64,
+    /// The most inodes it could hold (`nr_inodes=`).
+    pub max_inodes: u64,
 }
 
 #[cfg(test)]

@@ -22,6 +22,10 @@
 #                  (AppArmor restricts unprivileged user namespaces); on
 #                  26.10 again after installing uidmap; then again with the
 #                  DESIGN.md profile loaded
+#   arch-overlay   boot the installed Arch system again with btrfs-progs and
+#                  xfsprogs added: --workspace-overlay on btrfs and xfs
+#                  (bn-16s, guest/overlay-checks.sh), with PLAYPEN and every
+#                  playpen-plant-NAME binary in the directory PLANTS
 #
 # The guests have no network device and no host share. Inputs go in on a
 # read-only ext4 disk made with mkfs.ext4 -d and a cloud-init NoCloud seed;
@@ -35,6 +39,7 @@ DIR=$(realpath "$1")
 shift
 HERE=$(cd "$(dirname "$0")" && pwd)
 PLAYPEN=${PLAYPEN:-$HERE/../../target/release/playpen}
+PLANTS=${PLANTS:-}
 MIRROR=https://geo.mirror.pkgbuild.com
 ISO_DATE=2026.11.01
 ISO=archlinux-$ISO_DATE-x86_64.iso
@@ -95,6 +100,16 @@ stage_fetch() {
         "$MIRROR/\$repo/os/\$arch" "$MIRROR/\$repo/os/\$arch" >"$DIR/work/resolve.conf"
     pacman -Sp --dbpath "$DIR/work/pacdb" --config "$DIR/work/resolve.conf" \
         base linux mkinitcpio nftables passt >"$DIR/work/urls.txt"
+    # For arch-overlay: the filesystem tools and what they need beyond the
+    # installed system (pacman -U in the guest refuses a missing one).
+    mkdir -p "$DIR/dl-archpkgs-fs"
+    pacman -Sp --nodeps --nodeps --dbpath "$DIR/work/pacdb" --config "$DIR/work/resolve.conf" \
+        btrfs-progs xfsprogs libedit libinih liburcu lzo | while read -r u; do
+        case $u in
+        file://*) cp "${u#file://}" "${u#file://}.sig" "$DIR/dl-archpkgs-fs/" ;;
+        *) fetch "$DIR/dl-archpkgs-fs" "$u" "$u.sig" ;;
+        esac
+    done
     local u f
     while read -r u; do
         f=${u##*/}
@@ -131,7 +146,7 @@ stage_verify() {
     gpg -q --import /usr/share/pacman/keyrings/archlinux.gpg 2>/dev/null
     (cd "$DIR/dl-archiso" && arch_gpg_verify "$ISO.sig" "$ISO" && grep " $ISO\$" sha256sums.txt | sha256sum -c)
     local p n=0
-    for p in "$DIR"/dl-archpkgs/pkgs/*.pkg.tar.zst; do
+    for p in "$DIR"/dl-archpkgs/pkgs/*.pkg.tar.zst "$DIR"/dl-archpkgs-fs/*.pkg.tar.zst; do
         arch_gpg_verify "$p.sig" "$p"
         n=$((n + 1))
     done
@@ -268,6 +283,31 @@ stage_arch_trial() {
     collect arch-trial "$w/out.img" "$w/serial.log"
 }
 
+stage_arch_overlay() {
+    local w=$DIR/work/arch-overlay p
+    mkdir -p "$w/data/pkgs"
+    rm -f "$w"/data/playpen* "$w"/data/pkgs/*
+    install -m 0755 "$PLAYPEN" "$w/data/playpen"
+    for p in ${PLANTS:+"$PLANTS"/playpen-plant-*}; do install -m 0755 "$p" "$w/data/"; done
+    install -m 0755 "$HERE/guest/overlay-checks.sh" "$w/data/trial-root.sh"
+    cp "$DIR"/dl-archpkgs-fs/* "$w/data/pkgs/"
+    printf '[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\nLocalFileSigLevel = Required\n' \
+        >"$w/data/pacman-local.conf"
+    sha256sum "$w"/data/playpen* "$w"/data/pkgs/*.zst
+    mkdisk "$w/data.img" 512M PPDATA "$w/data"
+    mkdisk "$w/out.img" 512M PPOUT
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$DIR/work/arch-target.qcow2" -F qcow2 "$w/root.qcow2"
+    timeout 5400 "${QEMU[@]}" -serial "file:$w/serial.log" \
+        -kernel "$DIR/results/arch-install/boot/vmlinuz" \
+        -initrd "$DIR/results/arch-install/boot/initramfs.img" \
+        -append "root=LABEL=pproot rw console=ttyS0 systemd.firstboot=off" \
+        -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+        -drive "file=$w/data.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/out.img,format=raw,if=virtio"
+    collect arch-overlay "$w/out.img" "$w/serial.log"
+}
+
 stage_ubuntu_trial() { # 2604|2610
     local rel=$1 w=$DIR/work/ubuntu$1-trial
     trial_data "$w/data"
@@ -295,6 +335,7 @@ for s in "$@"; do
     arch-trial) stage_arch_trial ;;
     ubuntu2604-trial) stage_ubuntu_trial 2604 ;;
     ubuntu2610-trial) stage_ubuntu_trial 2610 ;;
+    arch-overlay) stage_arch_overlay ;;
     *)
         echo "unknown stage $s" >&2
         exit 2

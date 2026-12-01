@@ -34,6 +34,7 @@ pub mod landlock;
 pub mod live_drops;
 pub mod netlink;
 mod nft_readback;
+pub mod overlay;
 pub mod pass;
 pub mod pasta;
 pub mod probe;

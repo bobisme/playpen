@@ -213,7 +213,8 @@ pub struct Plan {
     /// Files in the grants shown as readable copies (empty with
     /// `--identity caller`, which reads them as the caller).
     pub substitutes: Vec<crate::grants::Object>,
-    /// `--workspace-copy`: where the copy goes inside and the copy P made.
+    /// `--workspace-copy` or `--workspace-overlay`: where the workspace goes
+    /// inside and what P made for it.
     pub workspace: Option<WorkspacePlan>,
     /// `--env`: under `native` added to the allowlisted environment
     /// ([`crate::environ`]); under the default profile a `NAME=VALUE` sets
@@ -359,14 +360,21 @@ pub enum DirGuard {
     Hidden(PathBuf),
 }
 
-/// `--workspace-copy` in the plan: the directory's host path, where the copy
-/// appears inside, and the copy P made, which stage I must find again.
+/// `--workspace-copy` or `--workspace-overlay` in the plan.
+///
+/// The directory's host path, where the workspace appears inside, and the
+/// copy P made (with an overlay, its lower layer), which stage I must find
+/// again.
 #[derive(Debug, Clone)]
 pub struct WorkspacePlan {
     /// The host directory, canonical.
     pub host: PathBuf,
     /// The copy in the run's directory.
     pub copy: crate::grants::Object,
+    /// A copy, or an overlay over it.
+    pub kind: crate::workspace::Kind,
+    /// With an overlay: its upper tmpfs's bound (`--overlay-max`).
+    pub overlay_max: Option<crate::overlay::Bound>,
 }
 
 impl Plan {
@@ -3354,10 +3362,31 @@ fn mounts_private_error(e: Errno) -> String {
 fn enter_native_root(
     plan: &Plan,
     files: &SandboxFiles,
-    workspace: Option<&OwnedFd>,
+    workspace: Option<&(OwnedFd, OwnedFd)>,
     terminal: Option<RawFd>,
 ) -> Result<(), String> {
     let hide = resolve_native_hides(&files.hide)?;
+    let workspace = plan
+        .workspace
+        .as_ref()
+        .zip(workspace)
+        .map(|(w, (run, top))| match w.kind {
+            crate::workspace::Kind::Copy => Ok::<_, String>(crate::root::Workspace::Copy {
+                host: w.host.as_path(),
+                top,
+            }),
+            // The view the command gets: with a subordinate ID, mapped so
+            // that the caller's files are its own.
+            crate::workspace::Kind::Overlay => Ok(crate::root::Workspace::Overlay {
+                host: w.host.as_path(),
+                run,
+                view_as: plan.workload.as_ref().map(|_| crate::identity::INNER),
+                bound: w
+                    .overlay_max
+                    .ok_or("--workspace-overlay: the plan has no bound for the upper layer")?,
+            }),
+        })
+        .transpose()?;
     crate::root::enter(
         &crate::root::EtcFiles {
             hosts: &files.hosts,
@@ -3379,10 +3408,7 @@ fn enter_native_root(
             substitutes: &plan.substitutes,
             broker: plan.broker.as_ref().and_then(|b| b.run_dir()),
         },
-        plan.workspace
-            .as_ref()
-            .zip(workspace)
-            .map(|(w, top)| (w.host.as_path(), top)),
+        workspace.as_ref(),
         terminal,
         plan.test_open_dir != TestOpenDir::Absent,
     )?;
@@ -3426,8 +3452,15 @@ fn stage_i(
         drop(top);
         end_the_rest();
         // P finds the copy still there and says so in the report; this
-        // says why.
-        if let Err(e) = crate::workspace::remove_tree(&run, crate::workspace::TREE) {
+        // says why. An overlay's import is the caller's, and P removes it
+        // once the run's mounts are gone with its namespaces; its upper
+        // tmpfs goes with them.
+        if plan
+            .workspace
+            .as_ref()
+            .is_some_and(|w| w.kind == crate::workspace::Kind::Copy)
+            && let Err(e) = crate::workspace::remove_tree(&run, crate::workspace::TREE)
+        {
             sayln!("playpen: {e}");
         }
     }
@@ -3497,21 +3530,19 @@ fn stage_i_run(
     )
     .map_err(|e| format!("cannot mount /proc for the new PID namespace: {e}"))?;
     if let Some(w) = plan.workspace.as_ref() {
-        let (run, top) = crate::workspace::open_held(&w.copy)?;
+        let (run, top) = crate::workspace::open_held(&w.copy).map_err(|e| w.kind.named(e))?;
         *held = Some((run, top));
+        // An overlay's lower layer stays the caller's and is never written:
+        // the command's ID gets the tree through the mapped view.
         if let Some((_, top)) = held.as_ref()
             && plan.workload.is_some()
+            && w.kind == crate::workspace::Kind::Copy
         {
             crate::workspace::chown_tree(top, crate::identity::INNER)?;
         }
     }
     if plan.native {
-        enter_native_root(
-            plan,
-            files,
-            held.as_ref().map(|(_, top)| top),
-            private_fds.map(|f| f.slave),
-        )?;
+        enter_native_root(plan, files, held.as_ref(), private_fds.map(|f| f.slave))?;
         // What is at / now, for the report (bn-1ze, review cr-d15j48).
         write_line(up_w, &root_entries_line()?);
     } else {

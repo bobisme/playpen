@@ -27,6 +27,7 @@ pub(super) const RUN: &str = "Examples
   playpen run --allow 192.0.2.0/24:8000-8099/tcp --report-contacts --report wide.json -- true
   playpen run --allow 192.0.2.10:443/tcp --on-drop stop --report run.json -- ./scan
   playpen run --profile native --workspace-copy . --no-network --ro ~/.cargo/registry --ro ~/.rustup -- cargo test --offline
+  playpen run --profile native --workspace-overlay . --no-network -- make check
 
 Agent workflow
   Choose --no-network, explicit --allow grants, or --pass FILE. Use plan with the same command and policy first, then pass its digest to --expect-plan.

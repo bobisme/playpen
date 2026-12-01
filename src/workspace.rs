@@ -13,6 +13,14 @@
 //! left out and listed, and so is anything on another filesystem below DIR.
 //! Set-user-ID and set-group-ID bits are dropped. A tree that changes while
 //! it is copied yields a mix: the report calls the input captured bytes.
+//!
+//! `--workspace-overlay DIR` (plan §7.1, `overlay`; bn-16s) makes the same
+//! copy with one difference: every file with data must be a reflink of
+//! DIR's file (`FICLONE`), sharing its blocks, and the run is refused when
+//! one cannot be. That copy is the overlay's lower layer, which nothing
+//! writes, and stays the caller's; P removes it. The upper and work
+//! directories are not here: they are on a bounded tmpfs that stage I makes
+//! in the run's namespaces ([`crate::overlay`]), gone with them.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -30,8 +38,47 @@ use nix::sys::stat::{FileStat, Mode, SFlag, fstat, fstatat};
 const DEPTH: usize = 256;
 /// Entries listed by name in a report or refusal.
 const LISTED: usize = 10;
-/// The copy's name in the run's directory.
+/// The copy's name in the run's directory: with an overlay, its lower layer.
 pub const TREE: &str = "tree";
+
+/// How the command gets its workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `--workspace-copy`: a copy, the command's own.
+    Copy,
+    /// `--workspace-overlay`: an overlay over a reflink import.
+    Overlay,
+}
+
+impl Kind {
+    /// The option that asks for it.
+    #[must_use]
+    pub const fn flag(self) -> &'static str {
+        match self {
+            Self::Copy => "--workspace-copy",
+            Self::Overlay => "--workspace-overlay",
+        }
+    }
+
+    /// The report's name for it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Overlay => "overlay",
+        }
+    }
+
+    /// `message` with its leading `--workspace-copy` (the copy's own
+    /// messages) naming this mode's option instead.
+    #[must_use]
+    pub fn named(self, message: String) -> String {
+        match message.strip_prefix(Self::Copy.flag()) {
+            Some(rest) if self == Self::Overlay => format!("{}{rest}", self.flag()),
+            _ => message,
+        }
+    }
+}
 
 /// What was copied.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -170,6 +217,9 @@ struct Copier {
     out: Copied,
     /// The copy's top directory, for `linkat`.
     top: OwnedFd,
+    /// With `--workspace-overlay`: the tree and the runs directory, named
+    /// when a file cannot be a reflink; every file with data must be.
+    reflink: Option<(PathBuf, PathBuf)>,
 }
 
 impl Copier {
@@ -326,9 +376,15 @@ impl Copier {
         )
         .map_err(|e| err(&format!("create the copy of {}", path.display()), e))?;
         let (from, to) = (fs::File::from(from), fs::File::from(to));
-        if !clone_file(&from, &to) {
-            std::io::copy(&mut &from, &mut &to)
-                .map_err(|e| err(&format!("copy {}", path.display()), e))?;
+        match (clone_file(&from, &to), &self.reflink) {
+            (Ok(()), _) => {}
+            // Nothing to share: an empty file is complete as made.
+            (Err(_), Some(_)) if now.st_size == 0 => {}
+            (Err(e), Some((tree, runs))) => return Err(unshared(tree, runs, path, e)),
+            (Err(_), None) => {
+                std::io::copy(&mut &from, &mut &to)
+                    .map_err(|e| err(&format!("copy {}", path.display()), e))?;
+            }
         }
         let to = OwnedFd::from(to);
         finish(&to, &now, path)?;
@@ -347,12 +403,34 @@ fn readlinkat(dir: &OwnedFd, name: &OsStr, path: &Path) -> Result<OsString, Stri
 }
 
 /// A reflink of `from` into `to` where the filesystem has them.
-fn clone_file(from: &fs::File, to: &fs::File) -> bool {
+fn clone_file(from: &fs::File, to: &fs::File) -> Result<(), Errno> {
     // FICLONE, _IOW(0x94, 9, int).
     const FICLONE: libc::c_ulong = 0x4004_9409;
     // SAFETY: both descriptors are open for the call; FICLONE takes the
     // source descriptor as its argument and writes no memory.
-    unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) == 0 }
+    if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(Errno::last())
+    }
+}
+
+/// Why `--workspace-overlay` stops at `path`, which could not be a reflink
+/// of the tree's file: a refusal naming `--workspace-copy` where the
+/// filesystems cannot share data, an error otherwise.
+fn unshared(tree: &Path, runs: &Path, path: &Path, e: Errno) -> String {
+    match e {
+        Errno::EOPNOTSUPP | Errno::EXDEV | Errno::EINVAL | Errno::ENOTTY => format!(
+            "--workspace-overlay needs {} and playpen's run directories ({}) on one filesystem that can share file data (btrfs or xfs), for the overlay's lower layer: a reflink of {} could not be made ({e}); use --workspace-copy, or set XDG_CACHE_HOME to a directory on the tree's filesystem",
+            tree.display(),
+            runs.display(),
+            path.display()
+        ),
+        _ => format!(
+            "--workspace-overlay: cannot make a reflink of {} for the overlay's lower layer: {e}",
+            path.display()
+        ),
+    }
 }
 
 /// Sets a copy's mode and times from `st`, once its contents are in.
@@ -373,12 +451,24 @@ fn finish(fd: &OwnedFd, st: &FileStat, path: &Path) -> Result<(), String> {
 }
 
 /// Makes the run's directory below `runs`, locks it, and copies `source`
-/// into it.
+/// into it; with [`Kind::Overlay`], by reflink only.
 ///
 /// # Errors
 /// When the directory cannot be made or the copy fails; what was copied is
-/// removed again then.
-pub fn prepare(source: &crate::grants::Object, runs: &Path) -> Result<(RunDir, Copied), String> {
+/// removed again then. Messages name `mode`'s option.
+pub fn prepare(
+    source: &crate::grants::Object,
+    runs: &Path,
+    kind: Kind,
+) -> Result<(RunDir, Copied), String> {
+    prepare_as(source, runs, kind).map_err(|e| kind.named(e))
+}
+
+fn prepare_as(
+    source: &crate::grants::Object,
+    runs: &Path,
+    kind: Kind,
+) -> Result<(RunDir, Copied), String> {
     use std::os::unix::fs::MetadataExt as _;
     // Only plain names: a `..` after a part that does not exist yet cannot
     // be resolved before it is made (review cr-1j0gyw).
@@ -402,7 +492,8 @@ pub fn prepare(source: &crate::grants::Object, runs: &Path) -> Result<(RunDir, C
     let path = fresh_dir(runs)?;
     let made = (|| {
         let lock = lock_file(&path)?;
-        let copied = copy_into(source, &path)?;
+        let reflink = (kind == Kind::Overlay).then(|| (source.path.clone(), made_at.clone()));
+        let copied = copy_into(source, &path, reflink)?;
         let meta = fs::symlink_metadata(path.join(TREE)).map_err(|e| err("inspect the copy", e))?;
         Ok::<_, String>((lock, copied, meta))
     })();
@@ -466,7 +557,38 @@ fn fresh_dir(runs: &Path) -> Result<PathBuf, String> {
         .mode(0o700)
         .create(&path)
         .map_err(|e| err(&format!("create {}", path.display()), e))?;
-    Ok(path)
+    match private(&path) {
+        Ok(()) => Ok(path),
+        Err(e) => {
+            let _ = fs::remove_dir(&path);
+            Err(e)
+        }
+    }
+}
+
+/// Makes the run's directory the caller's alone, whatever the umask, and
+/// checks it: no other host user may reach what is in it, the copy or the
+/// overlay's import, which are the caller's (plan §7.1).
+fn private(path: &Path) -> Result<(), String> {
+    let fd = nix::fcntl::open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| err(&format!("open {}", path.display()), e))?;
+    nix::sys::stat::fchmod(&fd, Mode::from_bits_truncate(0o700))
+        .map_err(|e| err(&format!("set the mode of {}", path.display()), e))?;
+    let st = fstat(&fd).map_err(|e| err(&format!("stat {}", path.display()), e))?;
+    if st.st_uid == nix::unistd::getuid().as_raw() && st.st_mode & 0o7777 == 0o700 {
+        Ok(())
+    } else {
+        Err(format!(
+            "--workspace-copy: the run's directory {} is not yours alone (owner {}, mode {:o}); nothing was run",
+            path.display(),
+            st.st_uid,
+            st.st_mode & 0o7777
+        ))
+    }
 }
 
 fn lock_file(run: &Path) -> Result<fs::File, String> {
@@ -485,7 +607,11 @@ fn lock_file(run: &Path) -> Result<fs::File, String> {
     Ok(lock)
 }
 
-fn copy_into(source: &crate::grants::Object, run: &Path) -> Result<Copied, String> {
+fn copy_into(
+    source: &crate::grants::Object,
+    run: &Path,
+    reflink: Option<(PathBuf, PathBuf)>,
+) -> Result<Copied, String> {
     let src = open_source(source)?;
     let st = fstat(&src).map_err(|e| err("stat the tree", e))?;
     let run_fd = fs::File::open(run).map_err(|e| err(&format!("open {}", run.display()), e))?;
@@ -500,6 +626,7 @@ fn copy_into(source: &crate::grants::Object, run: &Path) -> Result<Copied, Strin
             ..Copied::default()
         },
         top: top.try_clone().map_err(|e| err("dup", e))?,
+        reflink,
     };
     c.dir(&src, &top, Path::new(""), 0)?;
     finish(&top, &st, Path::new("."))?;
@@ -780,7 +907,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
 
         let runs = base.join("runs");
-        let (run, copied) = prepare(&object(&src), &runs).unwrap_or_else(|e| panic!("{e}"));
+        let (run, copied) =
+            prepare(&object(&src), &runs, Kind::Copy).unwrap_or_else(|e| panic!("{e}"));
         let copy = run.path.join(TREE);
         assert_eq!(
             fs::read_to_string(copy.join("a/secret")).unwrap_or_default(),
@@ -808,6 +936,11 @@ mod tests {
             (2, 1, 1, 3)
         );
         assert!(run.path.join("lock").exists());
+        assert_eq!(
+            fs::metadata(&run.path).map_or(0, |m| m.mode() & 0o7777),
+            0o700,
+            "the run's directory is the caller's alone"
+        );
 
         let run_fd = OwnedFd::from(fs::File::open(&run.path).unwrap_or_else(|e| panic!("{e}")));
         remove_tree(&run_fd, TREE).unwrap_or_else(|e| panic!("{e}"));
@@ -820,6 +953,58 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_import_is_made_of_reflinks_or_refused_naming_the_copy() {
+        let base = tree("reflink");
+        let src = base.join("src");
+        fs::create_dir_all(src.join("d")).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(src.join("d/f"), "data").unwrap_or_else(|e| panic!("{e}"));
+        fs::write(src.join("empty"), "").unwrap_or_else(|e| panic!("{e}"));
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750))
+            .unwrap_or_else(|e| panic!("{e}"));
+        // Whether this filesystem shares file data, asked of it directly.
+        let shares = {
+            let from = fs::File::open(src.join("d/f")).unwrap_or_else(|e| panic!("{e}"));
+            let to = fs::File::create(base.join("probe")).unwrap_or_else(|e| panic!("{e}"));
+            clone_file(&from, &to).is_ok()
+        };
+        let runs = base.join("runs");
+        match prepare(&object(&src), &runs, Kind::Overlay) {
+            Ok((run, copied)) => {
+                assert!(shares, "imported where FICLONE fails");
+                assert_eq!((copied.files, copied.bytes), (2, 4));
+                assert_eq!(
+                    fs::read_to_string(run.path.join("tree/d/f")).unwrap_or_default(),
+                    "data"
+                );
+                let mode =
+                    |p: &str| fs::metadata(run.path.join(p)).map_or(0, |m| m.mode() & 0o7777);
+                assert_eq!((mode("."), mode(TREE)), (0o700, 0o750));
+                // The run's directory holds the lock and the import only:
+                // the upper layer is never on disk.
+                let mut names: Vec<_> = fs::read_dir(&run.path).map_or_else(
+                    |_| Vec::new(),
+                    |d| d.filter_map(|e| e.ok().map(|e| e.file_name())).collect(),
+                );
+                names.sort();
+                assert_eq!(names, ["lock", TREE]);
+                drop(run.lock);
+                remove_run_dir(&run.path).unwrap_or_else(|e| panic!("{e}"));
+            }
+            Err(e) => {
+                assert!(!shares, "{e}");
+                assert!(
+                    e.starts_with("--workspace-overlay needs")
+                        && e.contains("d/f")
+                        && e.contains("use --workspace-copy"),
+                    "{e}"
+                );
+                assert_eq!(fs::read_dir(&runs).map_or(9, Iterator::count), 0, "{e}");
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn a_tree_swapped_after_the_check_is_not_copied() {
         let base = tree("swap");
         fs::create_dir_all(base.join("src")).unwrap_or_else(|e| panic!("{e}"));
@@ -828,7 +1013,7 @@ mod tests {
         fs::rename(base.join("src"), base.join("src.old")).unwrap_or_else(|e| panic!("{e}"));
         std::os::unix::fs::symlink(base.join("other"), base.join("src"))
             .unwrap_or_else(|e| panic!("{e}"));
-        let e = prepare(&checked, &base.join("runs"))
+        let e = prepare(&checked, &base.join("runs"), Kind::Copy)
             .err()
             .unwrap_or_default();
         assert!(e.contains("without following a link"), "{e}");
@@ -848,23 +1033,31 @@ mod tests {
         fs::write(src.join("f"), "x").unwrap_or_else(|e| panic!("{e}"));
         // Inside the tree, not made yet.
         let inside = src.join(".cache/playpen/runs");
-        let e = prepare(&object(&src), &inside).err().unwrap_or_default();
+        let e = prepare(&object(&src), &inside, Kind::Copy)
+            .err()
+            .unwrap_or_default();
         assert!(e.contains("would copy itself"), "{e}");
         assert!(!src.join(".cache").exists(), "nothing made");
         // Through a link that leads into the tree.
         std::os::unix::fs::symlink(&src, base.join("link")).unwrap_or_else(|e| panic!("{e}"));
-        let e = prepare(&object(&src), &base.join("link/cache/runs"))
+        let e = prepare(&object(&src), &base.join("link/cache/runs"), Kind::Copy)
             .err()
             .unwrap_or_default();
         assert!(e.contains("would copy itself"), "{e}");
         // Through `..` after a part that does not exist yet.
-        let e = prepare(&object(&src), &base.join("unmade/../src/.cache"))
-            .err()
-            .unwrap_or_default();
+        let e = prepare(
+            &object(&src),
+            &base.join("unmade/../src/.cache"),
+            Kind::Copy,
+        )
+        .err()
+        .unwrap_or_default();
         assert!(e.contains("without . or .."), "{e}");
         assert!(!base.join("unmade").exists() && !src.join(".cache").exists());
         // Holding the tree.
-        let e = prepare(&object(&src), &base).err().unwrap_or_default();
+        let e = prepare(&object(&src), &base, Kind::Copy)
+            .err()
+            .unwrap_or_default();
         assert!(e.contains("would copy itself"), "{e}");
         assert!(!src.join("cache").exists());
         let _ = fs::remove_dir_all(&base);
@@ -968,7 +1161,7 @@ mod tests {
             {
                 return 77;
             }
-            let Ok((run, copied)) = prepare(&object(&src2), &base2.join("runs")) else {
+            let Ok((run, copied)) = prepare(&object(&src2), &base2.join("runs"), Kind::Copy) else {
                 return 2;
             };
             let copy = run.path.join(TREE);
