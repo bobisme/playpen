@@ -464,13 +464,54 @@ fn an_earlier_until_is_honoured() {
 
 const RECHECK_MS: &str = "200";
 
+/// How long a [`run_then`] run took, compared as a `Duration`. Shown, it
+/// says when each phase began, so a run over its bound says which phase
+/// was slow (bn-2dt): playpen started, `change` was applied, the command
+/// was released and ended (the report's times), and playpen exited.
+struct Took {
+    total: Duration,
+    spawned: OffsetDateTime,
+    changed: OffsetDateTime,
+    exited: OffsetDateTime,
+    started_at: serde_json::Value,
+    ended_at: serde_json::Value,
+}
+
+impl PartialEq<Duration> for Took {
+    fn eq(&self, other: &Duration) -> bool {
+        self.total == *other
+    }
+}
+
+impl PartialOrd<Duration> for Took {
+    fn partial_cmp(&self, other: &Duration) -> Option<std::cmp::Ordering> {
+        self.total.partial_cmp(other)
+    }
+}
+
+impl std::fmt::Debug for Took {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let stamp = |t: OffsetDateTime| t.format(&Rfc3339).unwrap_or_default();
+        write!(
+            f,
+            "{:?} (spawned {}, changed {}, released {}, ended {}, exited {})",
+            self.total,
+            stamp(self.spawned),
+            stamp(self.changed),
+            self.started_at,
+            self.ended_at,
+            stamp(self.exited)
+        )
+    }
+}
+
 /// Starts `sleep 30` under the pass, waits `after`, applies `change`, and
 /// returns playpen's output, how long the whole run took, and the report.
 fn run_then(
     pass: &Path,
     after: Duration,
     change: impl FnOnce(),
-) -> (Output, Duration, serde_json::Value) {
+) -> (Output, Took, serde_json::Value) {
     run_cmd_then(pass, &["sleep", "30"], after, change)
 }
 
@@ -480,9 +521,10 @@ fn run_cmd_then(
     command: &[&str],
     after: Duration,
     change: impl FnOnce(),
-) -> (Output, Duration, serde_json::Value) {
+) -> (Output, Took, serde_json::Value) {
     let rep = pass.with_extension("report.json");
     let started = Instant::now();
+    let spawned = OffsetDateTime::now_utc();
     let mut args = vec![
         "run",
         "--pass",
@@ -496,9 +538,20 @@ fn run_cmd_then(
     args.extend_from_slice(command);
     let mut child = spawn(&args);
     std::thread::sleep(after);
+    let changed = OffsetDateTime::now_utc();
     change();
     let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
-    (out, started.elapsed(), report(&rep))
+    let total = started.elapsed();
+    let json = report(&rep);
+    let took = Took {
+        total,
+        spawned,
+        changed,
+        exited: OffsetDateTime::now_utc(),
+        started_at: json["started_at"].clone(),
+        ended_at: json["ended_at"].clone(),
+    };
+    (out, took, json)
 }
 
 /// playpen stopped (SIGSTOP) from before the pass's end until after it:
