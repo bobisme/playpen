@@ -1518,7 +1518,7 @@ fn cleanup(quiet: bool) -> i32 {
     for line in &lines {
         sayln!("{line}");
     }
-    let slots_kept = sweep_slots(&runs);
+    let slots_kept = sweep_slots(&runs, quiet);
     if reaped.left_something() || slots_kept {
         EXIT_ERROR
     } else {
@@ -1527,9 +1527,10 @@ fn cleanup(quiet: bool) -> i32 {
 }
 
 /// Frees the IDs of killed runs once nothing of theirs is left (bn-3g9);
-/// true when one stays out of use or the slots could not be read. A caller
-/// with no subordinate range or no runtime directory has no slots.
-fn sweep_slots(runs: &Path) -> bool {
+/// true when one stays out of use, one could not be judged, or the slots
+/// could not be read. A caller with no subordinate range or no runtime
+/// directory has no slots.
+fn sweep_slots(runs: &Path, quiet: bool) -> bool {
     let Ok((uids, gids)) = crate::identity::caller_ranges() else {
         return false;
     };
@@ -1538,27 +1539,50 @@ fn sweep_slots(runs: &Path) -> bool {
     };
     match crate::slots::sweep(uids, gids, runs, &slots) {
         Ok(s) => {
-            if !s.freed.is_empty() {
-                sayln!(
-                    "playpen: freed {} ID(s) that killed runs held: {}",
-                    s.freed.len(),
-                    s.freed
-                        .iter()
-                        .map(u32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+            let (lines, unfinished) = swept_outcome(&s, quiet);
+            for line in lines {
+                sayln!("{line}");
             }
-            for (uid, why) in &s.kept {
-                sayln!("playpen: user ID {uid}, which a killed run held, stays out of use: {why}");
-            }
-            !s.kept.is_empty()
+            unfinished
         }
         Err(e) => {
             sayln!("playpen: cannot look for the IDs killed runs held: {e}");
             true
         }
     }
+}
+
+/// What cleanup says of a sweep, and whether it is unfinished: an ID kept
+/// out of use, or one not judged because another playpen process held its
+/// lock throughout (review cr-2dzf3g). Runs alive now (`held`) are neither.
+/// Not judged is not said under `--quiet`, at launch, where a run starting
+/// is the usual holder; the exit status still says so.
+fn swept_outcome(s: &crate::slots::Swept, quiet: bool) -> (Vec<String>, bool) {
+    let mut lines = Vec::new();
+    if !s.freed.is_empty() {
+        lines.push(format!(
+            "playpen: freed {} ID(s) that killed runs held: {}",
+            s.freed.len(),
+            s.freed
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (uid, why) in &s.kept {
+        lines.push(format!(
+            "playpen: user ID {uid}, which a killed run held, stays out of use: {why}"
+        ));
+    }
+    if !quiet {
+        for uid in &s.unjudged {
+            lines.push(format!(
+                "playpen: user ID {uid} was not judged: another playpen process held its lock throughout; `playpen cleanup` looks again"
+            ));
+        }
+    }
+    (lines, !s.kept.is_empty() || !s.unjudged.is_empty())
 }
 
 /// The `--workspace-copy` host path, which the plan has only with one.
@@ -3558,6 +3582,32 @@ mod tests {
 
     /// A copy whose removal failed is never reported as discarded
     /// (review cr-d15j48).
+    /// A slot not judged leaves cleanup unfinished and is said, except
+    /// under --quiet; a live run's slot does neither (review cr-2dzf3g).
+    #[test]
+    fn cleanup_is_unfinished_while_a_slot_was_not_judged() {
+        use crate::slots::Swept;
+        let live = Swept {
+            held: vec![7],
+            ..Swept::default()
+        };
+        assert_eq!(swept_outcome(&live, false), (Vec::new(), false));
+        let unjudged = Swept {
+            unjudged: vec![9],
+            ..Swept::default()
+        };
+        let (lines, unfinished) = swept_outcome(&unjudged, false);
+        assert!(unfinished);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("user ID 9 was not judged"), "{lines:?}");
+        assert_eq!(swept_outcome(&unjudged, true), (Vec::new(), true));
+        let kept = Swept {
+            kept: vec![(5, "a process still runs".to_owned())],
+            ..Swept::default()
+        };
+        assert!(swept_outcome(&kept, true).1);
+    }
+
     #[test]
     fn a_workspace_left_behind_is_not_called_discarded() {
         use crate::workspace::Kind;

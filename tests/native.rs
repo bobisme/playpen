@@ -3355,15 +3355,57 @@ fn slot_file(rt: &Path, uid: u32) -> std::path::PathBuf {
     rt.join("playpen/slots").join(uid.to_string())
 }
 
-/// Whether a slot's lock is free now; the file's first line.
+/// Whether a slot's lock is free; the file's first line.
+///
+/// The lock counts as held only if it stays taken for two seconds: other
+/// tests' `playpen cleanup` and run starts lock every slot they look at for
+/// a moment, in the same runtime directory (bn-1uo).
 fn slot_state(rt: &Path, uid: u32) -> (bool, String) {
-    use std::os::fd::AsRawFd as _;
     let path = slot_file(rt, uid);
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    // SAFETY: flock on a descriptor this test owns; closing it releases.
-    let free = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    let free = lock_free_within(&path, std::time::Duration::from_secs(2));
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     (free, text.lines().next().unwrap_or_default().to_owned())
+}
+
+/// Whether the lock of `path` can be taken at some moment within `window`.
+fn lock_free_within(path: &Path, window: std::time::Duration) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let deadline = std::time::Instant::now() + window;
+    loop {
+        // SAFETY: flock on a descriptor this test owns; closing it releases.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The slot probe sees a lock taken for a moment as free, and one held
+/// throughout as held (bn-1uo).
+#[test]
+fn the_slot_probe_waits_out_a_brief_lock_but_not_a_held_one() {
+    use std::os::fd::AsRawFd as _;
+    let path =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("slot-probe-{}", std::process::id()));
+    std::fs::write(&path, "busy\n").unwrap_or_else(|e| panic!("{e}"));
+    let holder = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let window = std::time::Duration::from_millis(300);
+    assert!(!lock_free_within(&path, window), "a lock held throughout");
+    let brief = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(holder);
+    });
+    assert!(lock_free_within(&path, window), "a lock held for 100 ms");
+    brief
+        .join()
+        .unwrap_or_else(|_| panic!("the holder thread panicked"));
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Starts a native `--workspace-copy` run of `sleep TOKEN` and waits until

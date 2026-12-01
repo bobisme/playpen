@@ -464,6 +464,17 @@ fn lock(dir: &OwnedFd, uid: u32) -> Result<Option<File>, String> {
     }
 }
 
+/// How long one sweep retries, in all, the slots whose files name the
+/// runs directory it sweeps but whose locks another process holds.
+const BRIEF: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Whether a slot's file names `runs` as busy, read without its lock: it
+/// only decides whether the sweep tries the lock again. What the sweep
+/// does is judged under the lock.
+fn names_runs(path: &Path, runs: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| parse_state(&bytes) == State::Busy(runs.to_path_buf()))
+}
+
 /// What a slot's file says.
 #[derive(Debug, PartialEq, Eq)]
 enum State {
@@ -607,6 +618,15 @@ pub struct Swept {
     pub freed: Vec<u32>,
     /// Quarantined slots still not free, with why.
     pub kept: Vec<(u32, String)>,
+    /// Slots naming the swept runs directory whose locks stayed taken for
+    /// the whole retry while a process runs as their IDs: runs alive now,
+    /// which are not the sweep's.
+    pub held: Vec<u32>,
+    /// Slots naming the swept runs directory whose locks stayed taken for
+    /// the whole retry with no process running as their IDs: another
+    /// playpen process held them throughout, so they were not judged and a
+    /// later sweep must look again (review cr-2dzf3g).
+    pub unjudged: Vec<u32>,
 }
 
 /// Releases the quarantined slots whose IDs own nothing any more
@@ -621,10 +641,45 @@ pub fn sweep(uids: Range, gids: Range, runs: &Path, slots: &Path) -> Result<Swep
     }
     let procs = Processes::read()?;
     let dir = open_dir(slots)?;
+    sweep_in(&procs, &dir, slots, (uids, gids), runs, &mut out)?;
+    Ok(out)
+}
+
+/// [`sweep`] over the slots in `dir` (`slots`), with `procs` read.
+fn sweep_in(
+    procs: &Processes,
+    dir: &OwnedFd,
+    slots: &Path,
+    (uids, gids): (Range, Range),
+    runs: &Path,
+    out: &mut Swept,
+) -> Result<(), String> {
+    let judge = |file: &mut File, uid: u32, gid: u32, out: &mut Swept| -> Result<(), String> {
+        // Only the slots of runs whose copies go in `runs`: another runs
+        // directory's are its own cleanup's, and every take respects them.
+        if state(file)? != State::Busy(runs.to_path_buf()) {
+            return Ok(());
+        }
+        match left(procs, runs, uid, gid) {
+            Ok(None) => {
+                set(file, &State::Free)?;
+                out.freed.push(uid);
+            }
+            Ok(Some(why)) | Err(why) => out.kept.push((uid, why)),
+        }
+        Ok(())
+    };
+    // Another cleanup or a run's take locks every slot it looks at for a
+    // moment. A slot of `runs` found locked is tried again, with all the
+    // others found so, for BRIEF after this first pass: a dead run's slot
+    // locked for a moment is still freed, and live runs, which hold their
+    // locks for their whole lives, cost the sweep BRIEF in all (bn-1uo,
+    // review cr-2dzf3g).
+    let mut contended = Vec::new();
     for k in 0..count(uids, gids) {
         let (uid, gid) = ids(uids, gids, k);
         if nix::sys::stat::fstatat(
-            &dir,
+            dir,
             uid.to_string().as_str(),
             nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW,
         )
@@ -632,28 +687,115 @@ pub fn sweep(uids: Range, gids: Range, runs: &Path, slots: &Path) -> Result<Swep
         {
             continue;
         }
-        let Some(mut file) = lock(&dir, uid)? else {
-            continue;
-        };
-        // Only the slots of runs whose copies go in `runs`: another runs
-        // directory's are its own cleanup's, and every take respects them.
-        if state(&mut file)? != State::Busy(runs.to_path_buf()) {
-            continue;
-        }
-        match left(&procs, runs, uid, gid) {
-            Ok(None) => {
-                set(&mut file, &State::Free)?;
-                out.freed.push(uid);
-            }
-            Ok(Some(why)) | Err(why) => out.kept.push((uid, why)),
+        match lock(dir, uid)? {
+            Some(mut file) => judge(&mut file, uid, gid, out)?,
+            None if names_runs(&slots.join(uid.to_string()), runs) => contended.push((uid, gid)),
+            None => {}
         }
     }
-    Ok(out)
+    let deadline = Instant::now() + BRIEF;
+    while !contended.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        let mut still = Vec::new();
+        for (uid, gid) in contended {
+            match lock(dir, uid)? {
+                Some(mut file) => judge(&mut file, uid, gid, out)?,
+                None => still.push((uid, gid)),
+            }
+        }
+        contended = still;
+    }
+    // A lock held throughout proves a live run only when something runs as
+    // its IDs; otherwise another cleanup or a starting run held it, and
+    // the slot is left for a later sweep, which cleanup reports.
+    for (uid, gid) in contended {
+        if procs.runs_as(uid, gid) {
+            out.held.push(uid);
+        } else {
+            out.unjudged.push(uid);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Marks slot `uid` busy for `runs`, then takes its lock as another
+    /// process would, and returns that lock.
+    fn busy_and_locked(dir: &OwnedFd, slots: &Path, runs: &Path, uid: u32) -> File {
+        use std::os::fd::AsRawFd as _;
+        let mut file = lock(dir, uid)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("the slot is locked"));
+        set(&mut file, &State::Busy(runs.to_path_buf())).unwrap_or_else(|e| panic!("{e}"));
+        drop(file);
+        let other = File::open(slots.join(uid.to_string())).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+        other
+    }
+
+    /// A dead run's slot whose lock another process takes for a moment is
+    /// still freed, even after live runs' slots that stay held; those are
+    /// reported held, and the waiting is bounded by one BRIEF (bn-1uo,
+    /// review cr-2dzf3g).
+    #[test]
+    fn the_sweep_frees_a_dead_slot_locked_for_a_moment_after_held_ones() {
+        // IDs no process runs as and no file is owned by. ids() gives them
+        // from the top, so k = 0..3 are swept before k = 3.
+        let range: Range = (4_000_000_000, 4);
+        let tmp = std::env::temp_dir().join(format!("playpen-sweep-{}", std::process::id()));
+        let slots = tmp.join("slots");
+        let runs = tmp.join("runs");
+        std::fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
+        let dir = open_dir(&slots).unwrap_or_else(|e| panic!("{e}"));
+        let live: Vec<u32> = (0..3).map(|k| ids(range, range, k).0).collect();
+        let (dead, _) = ids(range, range, 3);
+        let holders: Vec<File> = live
+            .iter()
+            .map(|&uid| busy_and_locked(&dir, &slots, &runs, uid))
+            .collect();
+        // Read first, so the sweep's first pass takes no time: the dead
+        // slot's lock is still taken when that pass tries it. Two of the
+        // live slots have a process running as their IDs; the third's lock
+        // is held with nothing running as it, as a stalled cleanup would.
+        let mut procs = Processes::read().unwrap_or_else(|e| panic!("{e}"));
+        for k in 0..2 {
+            let (uid, gid) = ids(range, range, k);
+            procs.ids.push((vec![uid], vec![gid]));
+        }
+        let brief = busy_and_locked(&dir, &slots, &runs, dead);
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(brief);
+        });
+        let start = Instant::now();
+        let mut swept = Swept::default();
+        sweep_in(&procs, &dir, &slots, (range, range), &runs, &mut swept)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let took = start.elapsed();
+        releaser
+            .join()
+            .unwrap_or_else(|_| panic!("the releasing thread panicked"));
+        assert_eq!(
+            swept.freed,
+            [dead],
+            "the dead slot locked for a moment: {swept:?}"
+        );
+        let mut held = swept.held.clone();
+        held.sort_unstable();
+        let mut want = live[..2].to_vec();
+        want.sort_unstable();
+        assert_eq!(held, want, "{swept:?}");
+        assert_eq!(swept.unjudged, [live[2]], "{swept:?}");
+        assert!(swept.kept.is_empty(), "{swept:?}");
+        // One BRIEF of retries for all three held slots, not one each.
+        assert!(took < BRIEF * 2, "the sweep took {took:?}");
+        drop(holders);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn a_missing_runtime_directory_is_called_missing() {
