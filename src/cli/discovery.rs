@@ -26,6 +26,7 @@ pub(super) const RUN: &str = "Examples
   playpen run --allow 192.0.2.10:443/tcp --live-drops --events-fd 3 -- ./scan 3> >(jq -c .)
   playpen run --allow 192.0.2.0/24:8000-8099/tcp --report-contacts --report wide.json -- true
   playpen run --allow 192.0.2.10:443/tcp --on-drop stop --report run.json -- ./scan
+  playpen run --profile native --workspace-copy . --no-network --ro ~/.cargo/registry --ro ~/.rustup -- cargo test --offline
 
 Agent workflow
   Choose --no-network, explicit --allow grants, or --pass FILE. Use plan with the same command and policy first, then pass its digest to --expect-plan.
@@ -102,6 +103,12 @@ pub(super) const VERSION: &str = "Examples
 
 Agent workflow
   Include version in bug reports and host qualification records. capabilities lists pass-broker-v1 when run --pass-broker is available, and hallpass_revision is the exact hallpass commit whose ledger format the broker writes. A caller that needs the broker must refuse to start when either is absent or different. Exit 0 means the version was printed.";
+pub(super) const CLEANUP: &str = "Examples
+  playpen cleanup
+  playpen cleanup --quiet
+
+Agent workflow
+  Each --profile native run already does this as it starts; run it after a native run was killed to free the space and IDs it held at once. It removes only what runs no longer alive left. Exit 0 means nothing killed runs left remains; 1 means something could not be read or removed, and the message names it.";
 pub(super) const HELP: &str = "Examples
   playpen help
   playpen help plan --format json

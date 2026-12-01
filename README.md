@@ -699,6 +699,43 @@ address taken from the host, and without them it takes svc0's, so the service
 would be the sandbox's own.
 Do not run playpen inside `playpen run`; the inner one cannot start.
 
+### Confine a build to its own copy of the tree
+
+`--profile native` confines the command on the host as well as on the
+network. It runs as an ID from your subordinate range, not as you, in a
+private root: the host's `/usr` read-only, its own `/etc`, `/dev`, `/tmp`
+and an empty home, and nothing else of your files unless you grant it.
+Landlock, a system call filter, and memory and task ceilings from a
+cgroup your user manager delegates also apply. `--workspace-copy DIR`
+gives it a copy of DIR to work in; your DIR is only read, and the copy and
+every change in it are discarded when the run ends:
+
+```sh
+playpen run --profile native --workspace-copy . --no-network \
+  --ro ~/.cargo/registry --ro ~/.cargo/git --ro ~/.rustup -- cargo test --offline
+```
+
+`--ro PATH` shows a toolchain or cache read-only at its host path. Run
+`playpen doctor` first: its `native:` rows list what the host needs (a
+subordinate ID range, `newuidmap` and `newgidmap`, Landlock and a user
+manager that delegates the memory and pids controllers). The report's
+`native` object says which layers the run had, as playpen set them up; it
+is not an outside check of what the command did. After a run that was
+killed, `playpen cleanup` removes the copy it left.
+
+What was tested, on the Arch host in the table below (2026-11-30), with a
+release build: the test suite of a Rust workspace with 46 test binaries
+(about 2,500 tests, including an ONNX Runtime build that reads its
+download cache, granted with `--ro`) ended with the same result for each
+binary as an unconfined run on an identical copy, with the same
+toolchain; the host tree was unchanged afterwards; a write outside the
+workspace failed inside the run while the same write in the workspace
+succeeded; killing playpen mid-build left no process of the run and
+removed its cgroup. `tests/acceptance.rs` repeats these checks on a
+checkout you name. Not tested: other distributions and kernels, hosts
+without a systemd user manager, and keeping anything the build produced:
+the copy is always discarded.
+
 ## Requirements
 
 - Linux with unprivileged user namespaces enabled (the default on most
@@ -783,7 +820,7 @@ requests arrived, and playpen reports which packets it dropped.
 
 | Tested Linux configuration | nftables | pasta | Landlock | Checks that ran |
 | --- | --- | --- | --- | --- |
-| Arch host, 7.2.8-arch1-2 | 1.1.7 | 2026_09_25.df90211 | ABI 10 | All 12 qualification scenarios, including private-terminal signal delivery |
+| Arch host, 7.2.8-arch1-2 | 1.1.7 | 2026_09_25.df90211 | ABI 10 | All 15 qualification scenarios, including private-terminal signal delivery and the native system call filter (2026-11-30) |
 | Isolated Arch guest, 7.1.4-arch1-1 | 1.1.6 | 2026_07_28.f8df3f1 | ABI 9 | Egress doctor, offline command and routed-peer fixture |
 
 The guest had no external network interface. Its test servers ran inside the
@@ -853,9 +890,11 @@ playpen does not guard against:
 - a kernel exploit, or a bug in nftables, pasta or Landlock;
 - processes started outside playpen;
 - whatever the daemon behind a socket you exposed does for the command;
-- host processes acting on files the command writes (a sync client
-  watching your home directory, a print spooler), and network file
-  systems: playpen does not confine files;
+- without `--profile native`, the files the command can reach: it runs as
+  you, with your files ([Confine a build to its own copy of the
+  tree](#confine-a-build-to-its-own-copy-of-the-tree) is the exception);
+  in either profile, host processes acting on files the command writes
+  (a sync client watching your home directory, a print spooler);
 - on kernels without Landlock ABI 9 (`--without-landlock`), host sockets
   outside `/run`, `/tmp`, `/var/tmp` and the runtime directory;
 - the approved destination itself forwarding traffic elsewhere (an approved

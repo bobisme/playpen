@@ -24,8 +24,9 @@
 //! reads for these (an `int`, or for `clone` its lower 32 bits).
 //!
 //! Hand-written classic BPF with a small builder, not a filter crate: the
-//! program is about 110 instructions, follows the prototype's
-//! `docs/native-slice-prototype/mkfilter.c` one for one, adds no
+//! program is about 110 instructions, follows the shell prototype's
+//! `mkfilter.c` one for one (docs/native-slice-prototype/, last in commit
+//! `bd2aea0`), adds no
 //! dependency to the path every native command takes, and the tests run it
 //! through an interpreter for every decision ([`tests`]).
 

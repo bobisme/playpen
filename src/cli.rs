@@ -135,10 +135,9 @@ enum Cmd {
     /// Print the installed Playpen version.
     #[command(display_order = 11, after_help = discovery::VERSION)]
     Version,
-    /// Not released yet: remove what killed --workspace-copy runs left
-    /// under the cache, from inside their ID mapping. Runs still alive are
-    /// not touched.
-    #[command(hide = true)]
+    /// Remove what killed --profile native runs left under the cache,
+    /// from inside their ID mapping. Runs still alive are not touched.
+    #[command(display_order = 12, after_help = discovery::CLEANUP)]
     Cleanup {
         /// Say nothing when nothing was left (as each native run starts).
         #[arg(long)]
@@ -383,49 +382,59 @@ struct RunArgs {
     /// Test aid: add ADDR to the sandbox's lo before the ruleset loads.
     #[arg(long = "lo-addr", hide = true, value_name = "ADDR")]
     lo_addr: Vec<String>,
-    /// Not released yet: pass the caller's variable NAME to the command, or set
-    /// NAME to VALUE (bytes, as given). Under --profile native the command
-    /// gets only HOME, PATH, TERM, LANG, LANGUAGE, LC_*, USER and LOGNAME
-    /// otherwise. Repeatable; a later one wins.
-    #[arg(long = "env", hide = true, value_name = "NAME[=VALUE]")]
+    /// Pass the caller's variable NAME to the command, or set NAME to VALUE
+    /// (bytes, as given). Under --profile native the command gets only
+    /// HOME, PATH, TERM, LANG, LANGUAGE, LC_*, USER and LOGNAME otherwise.
+    /// Repeatable; a later one wins.
+    #[arg(
+        help_heading = "Native profile",
+        long = "env",
+        value_name = "NAME[=VALUE]"
+    )]
     env: Vec<OsString>,
-    /// Not released yet: with --profile native, show the directory or file
-    /// PATH inside at its host path, read-only, without setuid programs or
+    /// With --profile native, show the directory or file PATH inside at its
+    /// host path, read-only, without setuid programs or
     /// devices. Files the command's ID could not read appear as readable
     /// copies, listed in the report. Repeatable.
-    #[arg(long = "ro", hide = true, value_name = "PATH")]
+    #[arg(help_heading = "Native profile", long = "ro", value_name = "PATH")]
     ro: Vec<PathBuf>,
-    /// Not released yet: with --profile native, give the command its own copy
-    /// of the directory DIR, at DIR's host path, as its working directory.
+    /// With --profile native, give the command its own copy of the
+    /// directory DIR, at DIR's host path, as its working directory.
     /// The host's DIR is only read; the copy and every change in it are
     /// discarded when the run ends.
-    #[arg(long = "workspace-copy", hide = true, value_name = "DIR")]
+    #[arg(
+        help_heading = "Native profile",
+        long = "workspace-copy",
+        value_name = "DIR"
+    )]
     workspace_copy: Option<PathBuf>,
-    /// Not released yet: with --profile native, the most memory the
-    /// command's processes may use together, in bytes or with K, M, G or T
+    /// With --profile native, the most memory the command's processes may use together, in bytes or with K, M, G or T
     /// (default 8G); past it the run is killed and the report says it ran
     /// out of memory. Swap is not used.
-    #[arg(long = "memory-max", hide = true, value_name = "SIZE")]
+    #[arg(
+        help_heading = "Native profile",
+        long = "memory-max",
+        value_name = "SIZE"
+    )]
     memory_max: Option<String>,
-    /// Not released yet: with --profile native, the most processes and
-    /// threads the command may have at once (default 4096); past it new
+    /// With --profile native, the most processes and threads the command may have at once (default 4096); past it new
     /// ones are refused.
-    #[arg(long = "tasks-max", hide = true, value_name = "N")]
+    #[arg(help_heading = "Native profile", long = "tasks-max", value_name = "N")]
     tasks_max: Option<u64>,
-    /// Not released yet: with --profile native, run without the memory and
-    /// task ceilings, for a host whose user manager delegates no cgroup
+    /// With --profile native, run without the memory and task ceilings, for a host whose user manager delegates no cgroup
     /// (the report says so).
-    #[arg(long = "without-limits", hide = true)]
+    #[arg(help_heading = "Native profile", long = "without-limits")]
     without_limits: bool,
-    /// Not released yet: `native` runs the command as an ID from your
-    /// subordinate range instead of as you (docs/sandbox-plan.md, section 7).
-    #[arg(long, hide = true, value_enum, default_value_t = Profile::Default)]
+    /// `native` also confines the command on the host: it runs as an ID
+    /// from your subordinate range instead of as you, in a private root
+    /// with Landlock, a system call filter and memory and task ceilings
+    /// (`playpen doctor` checks the host; docs/spec.md describes it).
+    #[arg(help_heading = "Native profile", long, value_enum, default_value_t = Profile::Default)]
     profile: Profile,
-    /// Not released yet: with --profile native, `caller` runs the command as
-    /// you instead of as a subordinate ID, with the rest of the profile; for
+    /// With --profile native, `caller` runs the command as you instead of as a subordinate ID, with the rest of the profile; for
     /// a host where the separate ID is not available (`playpen doctor` says
     /// why). The start line and the report say which.
-    #[arg(long, hide = true, value_enum, default_value_t = Identity::Subordinate)]
+    #[arg(help_heading = "Native profile", long, value_enum, default_value_t = Identity::Subordinate)]
     identity: Identity,
     /// Test aid: re-read the pass every MS milliseconds (50 up to the
     /// default interval; never longer).
