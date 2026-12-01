@@ -77,7 +77,7 @@ fn packets() -> Vec<Target> {
     for ip in addresses {
         for port in (1..=8).chain(441..=447).chain(65533..=65535) {
             for protocol in [Protocol::Tcp, Protocol::Udp] {
-                packets.push(Target { ip, port, protocol });
+                packets.push(Target::new(ip, port, protocol).unwrap_or_else(|e| panic!("{e}")));
             }
         }
     }
@@ -100,11 +100,11 @@ fn reference(pass: &Pass, packets: &[Target]) -> Vec<bool> {
 }
 
 fn allows(approval: &Approval, target: Target) -> bool {
-    let proto = match target.protocol {
+    let proto = match target.protocol() {
         Protocol::Tcp => Proto::Tcp,
         Protocol::Udp => Proto::Udp,
     };
-    approval.permits_packet(target.ip, proto, target.port)
+    approval.permits_packet(target.ip(), proto, target.port())
 }
 
 fn disagreement(approval: &Approval, packets: &[Target], reference: &[bool]) -> Option<Target> {

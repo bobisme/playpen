@@ -160,8 +160,9 @@ impl Fixture {
 
     /// The ledger as hallpass verifies it on the host, with the witness.
     fn verified(&self) -> hallpass::LedgerView {
-        let loaded = hallpass::load(&self.pass).unwrap_or_else(|e| panic!("{e}"));
-        hallpass::read_ledger(&loaded, &hallpass::StateDir::new(self.state()))
+        hallpass::Hallpass::open(&self.pass)
+            .state_dir(hallpass::StateDir::new(self.state()))
+            .ledger()
             .unwrap_or_else(|e| panic!("the host ledger does not verify: {e}"))
     }
 }
@@ -216,7 +217,7 @@ for tag, req in [
     ("block", {"op": "block-spend", "counter": "calls", "n": 2, "to": "192.0.2.1:9101/tcp"}),
     ("ref", {"op": "referenced-spend", "charges": [{"counter": "calls", "n": 1}],
              "to": ["192.0.2.1:9101/tcp"], "caller_ref": "job-1", "require_new_ref": True,
-             "record_target": True}),
+             "record_target": False}),
     ("dup", {"op": "referenced-spend", "charges": [{"counter": "calls", "amount": 1}],
              "caller_ref": "job-1", "require_new_ref": True}),
     ("dry", {"op": "block-spend", "counter": "calls", "dry_run": True}),
@@ -226,6 +227,7 @@ for tag, req in [
              "units": [{"caller_ref": "v-%d" % i} for i in range(6)]}),
     ("wrongto", {"op": "block-spend", "counter": "calls", "to": "192.0.2.9:9101/tcp"}),
     ("receipt", {"op": "receipt", "caller_ref": "u-1"}),
+    ("plainref", {"op": "referenced-spend", "charges": [{"counter": "calls", "n": 1}]}),
     ("ledger", {"op": "verified-ledger"}),
 ]:
     r = ask(f, req)
@@ -257,7 +259,7 @@ fn the_command_reads_the_pass_and_its_spends_persist_in_the_host_ledger_and_witn
     assert_eq!(hello["protocol"], "pass-broker-v1");
     assert_eq!(
         hello["hallpass_revision"],
-        "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"
+        "c49daca22181193d5b0299a6767336c96d3707f8"
     );
     for op in [
         "hello",
@@ -302,10 +304,25 @@ fn assert_spends(fx: &Fixture, r: &[Value]) {
     assert_eq!(block["seq"], 1);
     assert_eq!(block["spent"], 2);
     assert_eq!(block["label"], "web");
+    // hallpass 0.2.0: a spend with `to` writes a debit line that records
+    // the checked target, and the reply carries that receipt.
+    assert_eq!(
+        block["receipt"],
+        serde_json::json!({"caller_ref": null, "targets": [
+            {"target": "192.0.2.1:9101/tcp", "name": null, "label": "web"}
+        ]}),
+        "{block}"
+    );
+    // `record_target: false` is accepted and has no effect: the checked
+    // target is recorded all the same.
     let reference = by_tag(r, "ref");
     assert_eq!(reference["result"], "allowed", "{reference}");
     assert_eq!(reference["receipt"]["caller_ref"], "job-1");
-    assert_eq!(reference["receipt"]["targets"][0]["label"], "web");
+    assert_eq!(
+        reference["receipt"]["targets"],
+        serde_json::json!([{"target": "192.0.2.1:9101/tcp", "name": null, "label": "web"}]),
+        "{reference}"
+    );
     let dup = by_tag(r, "dup");
     assert_eq!(dup["result"], "refused", "{dup}");
     assert_eq!(dup["refusal"]["code"], "duplicate-reference", "{dup}");
@@ -345,6 +362,30 @@ fn assert_spends(fx: &Fixture, r: &[Value]) {
     assert_eq!(ledger["verified"], true);
     assert_eq!(ledger["witness"], "matches");
     assert_eq!(ledger["totals"][0]["spent"], 5);
+    // One charge with no caller_ref and no `to` would be a plain spend line
+    // with no receipt in hallpass 0.2.0: the broker refuses that
+    // referenced-spend and records nothing.
+    let plain = by_tag(r, "plainref");
+    assert_eq!(plain["result"], "error", "{plain}");
+    assert_eq!(plain["error"]["code"], "usage", "{plain}");
+    assert_eq!(plain["error"]["recording"], "not-recorded", "{plain}");
+    assert!(
+        plain["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("needs a caller_ref")),
+        "{plain}"
+    );
+    let events = ledger["entries"].as_array().cloned().unwrap_or_default();
+    assert_eq!(events.len(), 4, "{ledger}");
+    assert!(events.iter().all(|e| e["event"] == "debit"), "{ledger}");
+    // The block spend with `to` is a debit line with its target recorded.
+    let first = &ledger["entries"][0];
+    assert_eq!(first["seq"], 1, "{ledger}");
+    assert_eq!(first["event"], "debit", "{ledger}");
+    assert_eq!(
+        first["receipt"]["targets"][0]["target"], "192.0.2.1:9101/tcp",
+        "{ledger}"
+    );
     assert_eq!(
         ledger["ledger"],
         format!("{}.ledger", Fixture::s(&fx.pass)),
@@ -373,7 +414,7 @@ fn assert_host(fx: &Fixture, r: &[Value], out: &Output, report: &Path) {
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(found.result, "found", "{reference}");
     }
-    assert!(fx.state().join("broker-pass-1.witness").is_file());
+    assert!(fx.state().join("broker-pass-1.state").is_file());
 
     // The socket the command was given is the one the start line named,
     // and it is gone with its directory after the run.
@@ -523,7 +564,7 @@ def umount(path, flags):
         raise OSError(ctypes.get_errno(), "umount2")
 forged = os.path.join(os.path.dirname(scratch), "forged")
 os.makedirs(os.path.join(forged, "hallpass"), exist_ok=True)
-open(os.path.join(forged, "hallpass", "broker-pass-1.witness"), "w").close()
+open(os.path.join(forged, "hallpass", "broker-pass-1.state"), "w").close()
 dirs = set()
 for start in (state, os.path.dirname(pass_)):
     d = start
@@ -558,19 +599,14 @@ fn the_command_cannot_replace_the_pass_roll_back_the_ledger_or_remove_the_witnes
                 .unwrap_or_else(|e| panic!("{e}"));
         }
         // A spend on the host first, so the ledger and the witness exist.
-        let loaded = hallpass::load(&fx.pass).unwrap_or_else(|e| panic!("{e}"));
-        let request = hallpass::SpendRequest::new("calls", 1);
-        let first = hallpass::spend_in(
-            &fx.pass,
-            &request,
-            OffsetDateTime::now_utc(),
-            &hallpass::StateDir::new(fx.state()),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
+        let request = hallpass::SpendRequest::new(hallpass::Charge::new("calls", 1));
+        let first = hallpass::Hallpass::open(&fx.pass)
+            .state_dir(hallpass::StateDir::new(fx.state()))
+            .spend(&request)
+            .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(first.seq, Some(1));
-        drop(loaded);
         let ledger = PathBuf::from(format!("{}.ledger", Fixture::s(&fx.pass)));
-        let witness = fx.state().join("broker-pass-1.witness");
+        let witness = fx.state().join("broker-pass-1.state");
         let before = (
             std::fs::read(&fx.pass).unwrap_or_default(),
             std::fs::read(&ledger).unwrap_or_default(),
@@ -961,6 +997,61 @@ say({"tag": "after", "reply": ask(f, {"op": "block-spend", "counter": "calls"})}
     assert_eq!(fx.verified().tally.spent("calls"), 1);
 }
 
+/// `verified-ledger` reads the ledger twice through hallpass 0.2.0's API.
+/// A pass replaced between the reads (same id, another ceiling) is never
+/// reported as verified together with the ledger: the reply is an error,
+/// and the next request reports the new pass whole.
+#[test]
+fn a_pass_replaced_while_the_ledger_is_read_is_not_reported_as_verified() {
+    require_sandbox!();
+    let fx = Fixture::new("snapshot", 1000);
+    let gate = fx.dir.join("gate");
+    std::fs::create_dir_all(&gate).unwrap_or_else(|e| panic!("{e}"));
+    let body = r#"
+s, f = conn()
+say({"tag": "spend", "reply": ask(f, {"op": "block-spend", "counter": "calls"})})
+say({"tag": "during", "reply": ask(f, {"op": "verified-ledger"})})
+say({"tag": "after", "reply": ask(f, {"op": "verified-ledger"})})
+"#;
+    let mut child = Guard::spawn(
+        fx.command(&[], &script(body), &[])
+            .env("PLAYPEN_TEST_BROKER_LEDGER_GATE", &gate)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let start = Instant::now();
+    while !gate.join("reached").exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never reached");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let wider = pass_text(false, "9101", 2000);
+    write_pass(&fx.pass, &wider);
+    std::fs::write(gate.join("go"), "").unwrap_or_else(|e| panic!("{e}"));
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let err = text(&out.stderr);
+    let r = lines(&out);
+    assert_eq!(by_tag(&r, "spend")["reply"]["result"], "allowed", "{err}");
+    let during = &by_tag(&r, "during")["reply"];
+    assert_eq!(during["result"], "error", "{during}");
+    assert_eq!(
+        during["error"]["code"], "pass-changed-while-read",
+        "{during}"
+    );
+    assert_eq!(during["error"]["recording"], "not-recorded", "{during}");
+    assert!(during.get("verified").is_none(), "{during}");
+    let after = &by_tag(&r, "after")["reply"];
+    assert_eq!(after["result"], "ok", "{after}");
+    assert_eq!(after["verified"], true, "{after}");
+    assert_eq!(
+        after["digest"],
+        hallpass::Digest::of(wider.as_bytes()).to_string(),
+        "{after}"
+    );
+    assert_eq!(after["totals"][0]["total"], 2000, "{after}");
+    assert_eq!(after["totals"][0]["spent"], 1, "{after}");
+}
+
 /// `plan` names the broker only when it is given; it needs `--pass` and
 /// cannot be combined with `--pass-dir-writable`.
 #[test]
@@ -985,7 +1076,7 @@ fn the_plan_has_the_broker_key_only_when_given() {
     assert_eq!(b["protocol"], "pass-broker-v1", "{with}");
     assert_eq!(
         b["hallpass_revision"],
-        "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"
+        "c49daca22181193d5b0299a6767336c96d3707f8"
     );
     assert_eq!(b["state_directory"], Fixture::s(&fx.state()));
     assert_ne!(with["digest"], without["digest"]);

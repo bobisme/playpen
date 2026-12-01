@@ -309,13 +309,29 @@ impl PassDir {
 
     /// As [`PassDir::load`], with the exact bytes the digest is of.
     ///
+    /// hallpass 0.2.0 keeps its loader that returns the bytes private, so
+    /// this loads with the public [`hallpass::load`], reads the file again
+    /// (without following a link, at most [`hallpass::MAX_PASS_BYTES`]) and
+    /// keeps the bytes only when their digest is the loaded pass's digest.
+    ///
     /// # Errors
-    /// Every error of [`hallpass::load`].
+    /// Every error of [`hallpass::load`]; hallpass's `io` error when the
+    /// second read fails or reads other bytes than the loaded ones (the
+    /// file changed in between).
     pub fn load_bytes(
         &self,
         shown: &Path,
     ) -> Result<(hallpass::LoadedPass, Vec<u8>), hallpass::Error> {
-        hallpass::load_with_bytes(&self.through()).map_err(|e| naming(e, shown))
+        let through = self.through();
+        let loaded = hallpass::load(&through).map_err(|e| naming(e, shown))?;
+        let bytes = read_pass_bytes(&through).map_err(|message| hallpass::Error::Io {
+            path: shown.to_path_buf(),
+            message,
+        })?;
+        check_bytes(loaded, bytes).map_err(|message| hallpass::Error::Io {
+            path: shown.to_path_buf(),
+            message,
+        })
     }
 
     /// The held directory as a path of this process: `/proc/self/fd/N`.
@@ -417,6 +433,39 @@ impl HeldDir {
                 now_at(&self.fd)
             )),
         }
+    }
+}
+
+/// The pass file's bytes, read without following a link and refused past
+/// [`hallpass::MAX_PASS_BYTES`].
+fn read_pass_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| format!("cannot read the pass again for its text: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(hallpass::MAX_PASS_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read the pass again for its text: {e}"))?;
+    Ok(bytes)
+}
+
+/// `bytes` when they are the bytes `loaded` was read from (same digest).
+fn check_bytes(
+    loaded: hallpass::LoadedPass,
+    bytes: Vec<u8>,
+) -> Result<(hallpass::LoadedPass, Vec<u8>), String> {
+    let read = Digest::of(&bytes);
+    if read == loaded.digest {
+        Ok((loaded, bytes))
+    } else {
+        Err(format!(
+            "the pass changed while it was read: it was loaded with digest {} but its text now has digest {read}; nothing was used from the second read, so read it again once the save has finished",
+            loaded.digest
+        ))
     }
 }
 
@@ -859,7 +908,7 @@ pub fn describe(identity: &PassIdentity) -> String {
         identity.name,
         identity.owner,
         identity.digest,
-        hallpass::stamp(identity.valid_until),
+        crate::hallpass_local::stamp(identity.valid_until),
         identity.labels.join(", ")
     )
 }
@@ -979,6 +1028,26 @@ calls = 6
     }
 
     #[test]
+    fn the_text_of_the_pass_is_the_text_its_digest_is_of() {
+        let root = tmpdir("bytes");
+        let path = root.join("p.pass.toml");
+        replace_file(&path, PASS);
+        let (loaded, bytes) = dir_of(&path)
+            .load_bytes(&path)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(bytes, PASS.as_bytes());
+        assert_eq!(Digest::of(&bytes), loaded.digest);
+        // Bytes read after an edit are refused, never paired with the
+        // digest of the pass that was loaded.
+        let edited = PASS.replace("revoked = false", "revoked = true");
+        let e = check_bytes(loaded, edited.into_bytes())
+            .err()
+            .unwrap_or_default();
+        assert!(e.contains("the pass changed while it was read"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_pass_is_read_through_its_directory_and_a_moved_directory_stops_the_run() {
         let root = tmpdir("moved");
         let sub = root.join("eng");
@@ -1086,7 +1155,8 @@ calls = 6
         ] {
             let ip: std::net::Ipv6Addr = text.parse().unwrap_or_else(|e| panic!("{e}"));
             assert!(
-                hallpass::ipv6_transition(ip).is_some() || hallpass::embedded_ipv4(ip).is_some(),
+                crate::hallpass_local::ipv6_transition(ip).is_some()
+                    || crate::hallpass_local::embedded_ipv4(ip).is_some(),
                 "{text}"
             );
             for prefix in 0..=128 {

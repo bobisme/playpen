@@ -16,7 +16,7 @@ unnecessary_wraps = "allow"
 
 [dependencies]
 # The pass loader and its checks; the library only (no clap of its own).
-hallpass = { git = "https://github.com/bobisme/hallpass", rev = "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff", default-features = false }
+hallpass = { version = "=0.2.0", default-features = false }
 clap = { version = "4.6.8", features = ["derive"] }
 libc = "0.2.191"
 nix = { version = "0.32.0", features = ["dir", "sched", "mount", "signal", "process", "user", "socket", "fs", "poll", "mman", "uio", "net", "term"] }
@@ -25,6 +25,12 @@ serde_json = "1.0.154"
 # The digest of a packet capture, read in pieces; already in the tree for hallpass.
 sha2 = "0.11.1"
 time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
+
+[build-dependencies]
+# build.rs reads the published hallpass crate's .cargo_vcs_info.json, and
+# checks the downloaded .crate against the checksum in Cargo.lock.
+serde_json = "1.0.154"
+sha2 = "0.11.1"
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }

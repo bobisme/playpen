@@ -102,7 +102,7 @@ pub(super) const VERSION: &str = "Examples
   playpen version --format json
 
 Agent workflow
-  Include version in bug reports and host qualification records. capabilities lists pass-broker-v1 when run --pass-broker is available, and hallpass_revision is the exact hallpass commit whose ledger format the broker writes. A caller that needs the broker must refuse to start when either is absent or different. Exit 0 means the version was printed.";
+  Include version in bug reports and host qualification records. capabilities lists pass-broker-v1 when run --pass-broker is available, and hallpass_revision is the exact hallpass commit that the published hallpass crate this build links was built from, which names the ledger format the broker writes. A caller that needs the broker must refuse to start when either is absent or different. Exit 0 means the version was printed.";
 pub(super) const CLEANUP: &str = "Examples
   playpen cleanup
   playpen cleanup --quiet

@@ -14,7 +14,8 @@ If you used v0.1, these will be different:
   section 4). With `--pass`, the command can no longer rename or remove
   the pass's directory or any directory above it (section 4.1). `playpen version --format json` has the new fields
   `capabilities` (`["pass-broker-v1"]`) and `hallpass_revision`. playpen
-  now links hallpass 7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff. Runs without
+  now links hallpass 0.2.0 from crates.io, built from hallpass commit
+  c49daca22181193d5b0299a6767336c96d3707f8. Runs without
   the option, and their plan digests, do not change.
 
 - **A command that crashes inside leaves no core dump, where the host's
@@ -237,7 +238,7 @@ text. Workload argv starts after `--`. `playpen help [COMMAND] --format json`
 describes the public command tree, argument requirements, examples and workflow.
 `playpen version --format json` returns the binary version, `capabilities`
 (`["pass-broker-v1"]`) and `hallpass_revision` (the full hallpass commit that
-this build links). JSON objects include
+the published hallpass crate this build links was built from). JSON objects include
 an `advice` array. In JSON mode a usage error produces an error object on stderr
 and exits 2.
 
@@ -1391,7 +1392,9 @@ pass, its ledger, the hallpass witness or the state directory. DESIGN.md,
 
 **Capability check.** `playpen version --format json` has `"capabilities":
 ["pass-broker-v1"]` and `"hallpass_revision"`. The revision is the full
-hallpass commit (from `Cargo.lock`) whose ledger format the broker writes.
+hallpass commit that the published hallpass crate this build links was built
+from (the `git.sha1` of the crate's `.cargo_vcs_info.json`, for the version
+locked in `Cargo.lock`); it names the ledger format the broker writes.
 Inside the sandbox, `hello` gives both again. A client must fail closed. When
 `pass-broker-v1` is not listed, when `PLAYPEN_PASS_BROKER` is not set, or
 when `hallpass_revision` is not the one it expects, the client must not run
@@ -1496,8 +1499,11 @@ of hallpass.
   The broker sends an event once for each finding and digest. A watcher
   that does not read is dropped after 64 queued events. The stream ends
   when the run ends.
-- `block-spend`: as `hallpass spend FILE COUNTER --n N`, the scalar spend
-  (`hallpass::spend`). Fields: `counter` (required), `n` (default 1), `to`
+- `block-spend`: as `hallpass spend --pass FILE --charge COUNTER=N`, one
+  charge (`Hallpass::spend`). Without `to` it writes a plain spend line.
+  With `to` it writes a `debit` line that records the checked targets, and
+  the reply has that `receipt` (hallpass 0.2.0 always records checked
+  targets). Fields: `counter` (required), `n` (default 1), `to`
   (one `ADDR:PORT/PROTO[@NAME]` or a list), `name`, `digest` (refuse unless
   the pass still has it), `duration` (seconds the window must stay open),
   `note`, `dry_run` and `lock_timeout_ms`. Reply: the reply of `hallpass
@@ -1506,17 +1512,24 @@ of hallpass.
   `{"counter", "n", "total", "spent", "remaining", "projected_spent"}`),
   `counter`, `n`, `total`, `spent`, `remaining`, `projected_spent`, `seq`,
   `note`, `targets` (each `{"target", "name", "label"}`), `refused_target`,
-  `target`, `name`, `label`, `receipt` (null), `refusal` (`{"code",
+  `target`, `name`, `label`, `receipt` (null without `to`; after a commit
+  with `to`, `{"caller_ref": null, "targets"}`), `refusal` (`{"code",
   "message"}`), `reference_evidence` (null) and `warnings`.
-- `referenced-spend`: as `hallpass spend FILE --charge COUNTER=N ...
-  [--caller-ref REF]`, one versioned debit (`hallpass::spend_charges`).
+- `referenced-spend`: as `hallpass spend --pass FILE --charge COUNTER=N
+  ... [--caller-ref REF]`, one debit (`Hallpass::spend`).
   Fields: `charges` (required, a list of `{"counter", "n"}`; `amount` is
   accepted for `n`, but not both; default 1), `to`, `name`, `digest`,
-  `duration`, `note`, `caller_ref`, `require_new_ref`, `record_target`,
-  `dry_run` and `lock_timeout_ms`. Reply: as `block-spend`, with `receipt`
+  `duration`, `note`, `caller_ref`, `require_new_ref`, `dry_run` and
+  `lock_timeout_ms`. `record_target` is deprecated and has no effect: it
+  is still accepted, but the checked targets of a spend with `to` are
+  always recorded in its receipt. Every accepted request records one
+  debit: a request with one charge, no `caller_ref`, no
+  `require_new_ref` and no `to` is refused as a `usage` error and records
+  nothing, because hallpass 0.2.0 would write it as a plain spend line
+  with no receipt (use `block-spend` for that). Reply: as `block-spend`, with `receipt`
   (`{"caller_ref", "targets"}`) after a commit, and `reference_evidence`
   for a duplicate or inconclusive reference.
-- `spend-batch`: `hallpass::spend_charges_batch`, all or none. Fields:
+- `spend-batch`: `Hallpass::spend_batch`, all or none. Fields:
   `counter` (required), `units` (required, 1 to 1024, each `{"caller_ref",
   "to"}`; `to` is optional and is one target), `digest`, `duration` and
   `lock_timeout_ms`. Every unit charges 1 from `counter`, requires a new
@@ -1529,16 +1542,16 @@ of hallpass.
   `refused_unit` (1-based, on a refusal), `refusal`, `reference_evidence`,
   `units` and `warnings`. On success `units` is in request order, each
   `{"caller_ref", "seq", "labels", "receipt"}`; on a refusal it is empty.
-  hallpass has no CLI command for a batch, so the fields follow
-  `SpendChargesBatchOutcome`.
+  The fields follow hallpass's `SpendBatchOutcome`; `counter`, `total`,
+  `spent` and `remaining` are its balance for `counter`.
 - `receipt`: as `hallpass receipt FILE --caller-ref REF`
   (`hallpass::evidence::lookup_receipt`). Fields: `caller_ref` (required)
   and `lock_timeout_ms`. Reply: the receipt report of hallpass (`pass_id`,
   `caller_ref`, `result`, `match_count`, `matches`, `truncated`,
   `adoption_count`, `reconciled_at`, `witness`, `warnings`), with
   `command` and `file`.
-- `verified-ledger`: as `hallpass ledger FILE --format json`
-  (`hallpass::read_ledger`): the whole chain verified and compared with the
+- `verified-ledger`: as `hallpass ledger show --pass FILE --format json`
+  (`Hallpass::ledger`): the whole chain verified and compared with the
   witness. Fields: `counter`, `tail`, `since` (as `--counter`, `--tail`,
   `--since`; the whole chain is verified in every case) and
   `lock_timeout_ms`. Reply: `command: "ledger"`, `file`, `ledger`,
@@ -1547,7 +1560,14 @@ of hallpass.
   `entries`, `adoptions`, `reference_reconciliations`,
   `unreconciled_adoption`, `totals` and `warnings`. A chain that does not
   verify is an `error` (`ledger-corrupt`, `ledger-changed`,
-  `ledger-missing`, ...). Use it to reconcile after an `uncertain` outcome,
+  `ledger-missing`, ...). The reply's pass (`pass_id`, `digest`, the
+  ceilings in `totals`) is the one the ledger was verified against: the
+  broker reads the pass, the full ledger, then the pass with the ledger's
+  summary again, and answers only when all three agree. Otherwise it
+  answers an `error` with `recording: "not-recorded"` and the code
+  `pass-changed-while-read` (the pass was replaced in between) or
+  `ledger-changed-while-read` (a spend was recorded in between); ask
+  again. Use it to reconcile after an `uncertain` outcome,
   and to refuse accounting that has adoptions or does not match its
   witness.
 
@@ -1572,8 +1592,8 @@ shortened):
 
 ```text
 > {"op":"hello","id":1}
-< {"op":"hello","id":1,"command":"hello","result":"ok","protocol":"pass-broker-v1","hallpass_revision":"7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff","capabilities":["hello","pass","watch","block-spend","referenced-spend","spend-batch","receipt","verified-ledger"],...}
-> {"op":"referenced-spend","charges":[{"counter":"calls","n":1}],"to":"192.0.2.1:9101/tcp","caller_ref":"job-1","require_new_ref":true,"record_target":true}
+< {"op":"hello","id":1,"command":"hello","result":"ok","protocol":"pass-broker-v1","hallpass_revision":"c49daca22181193d5b0299a6767336c96d3707f8","capabilities":["hello","pass","watch","block-spend","referenced-spend","spend-batch","receipt","verified-ledger"],...}
+> {"op":"referenced-spend","charges":[{"counter":"calls","n":1}],"to":"192.0.2.1:9101/tcp","caller_ref":"job-1","require_new_ref":true}
 < {"op":"referenced-spend","command":"spend","result":"allowed","seq":2,"spent":3,"remaining":3,"receipt":{"caller_ref":"job-1","targets":[{"target":"192.0.2.1:9101/tcp","name":null,"label":"web"}]},...}
 > {"op":"block-spend","counter":"calls","n":5}
 < {"op":"block-spend","command":"spend","result":"refused","seq":null,"refusal":{"code":"ceiling-reached","message":"..."},...}

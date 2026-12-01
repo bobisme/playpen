@@ -220,7 +220,8 @@ dependencies = [
 [[package]]
 name = "hallpass"
 version = "0.2.0"
-source = "git+https://github.com/bobisme/hallpass?rev=7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff#7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e6adbc72c0cd9a9ce2d337faf5b435c5c512477a60197636e221cebad39c0e7"
 dependencies = [
  "rustix",
  "serde",

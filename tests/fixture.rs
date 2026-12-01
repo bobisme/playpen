@@ -81,7 +81,7 @@ fn check_cleanup(mode: &str) {
     cmd.args(["run", "--no-network", "--fixture"]).arg(file);
     if mode == "expiry" {
         let until = time::OffsetDateTime::now_utc() + time::Duration::seconds(2);
-        cmd.args(["--until", &hallpass::stamp(until)]);
+        cmd.args(["--until", &playpen::hallpass_local::stamp(until)]);
     }
     let script = if mode == "exit" {
         "printf 'ready\\n'; read done"

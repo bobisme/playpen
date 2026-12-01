@@ -1257,8 +1257,13 @@ run, and the message gives where the held directory is now
 
 **The version check.** The ledger format is hallpass's. A client that
 writes receipts or reads the ledger must know which hallpass it talks to,
-so the build takes the exact hallpass commit from `Cargo.lock` (`build.rs`,
-no new crate), and `version` and `hello` name it. A client fails closed if
+so the build takes the exact hallpass commit (`build.rs`): for the version
+`Cargo.lock` pins from crates.io, the `git.sha1` that `cargo publish` wrote
+to the unpacked crate's `.cargo_vcs_info.json`, read only from a copy whose
+downloaded `.crate` has the SHA-256 checksum `Cargo.lock` locks (every such
+copy must agree); for a git source, the commit in `Cargo.lock`. Any other
+case fails the build. `version` and `hello` name
+it. A client fails closed if
 the capability or the revision is not the one it expects.
 
 **What the command can still do.**

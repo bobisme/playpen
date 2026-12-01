@@ -471,7 +471,7 @@ fn pass_broker_is_listed_and_version_names_the_capability() {
     );
     assert_eq!(
         version["hallpass_revision"],
-        "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"
+        "c49daca22181193d5b0299a6767336c96d3707f8"
     );
     let help = json(&invoke(&["help", "version", "--format", "json"], None).stdout);
     assert!(

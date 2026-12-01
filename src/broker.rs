@@ -34,8 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hallpass::{
-    Charge, Digest, Error as HpError, NamedTarget, Refusal, SpendChargesBatchRequest,
-    SpendChargesRequest, SpendRequest, StateDir,
+    Charge, Digest, Error as HpError, Hallpass, NamedTarget, Refusal, SpendOutcome, SpendRequest,
+    StateDir,
 };
 use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
@@ -52,7 +52,8 @@ pub const PROTOCOL: &str = "pass-broker-v1";
 /// The environment variable that holds the socket's path inside.
 pub const ENV: &str = "PLAYPEN_PASS_BROKER";
 
-/// The hallpass revision this build links, from `Cargo.lock`.
+/// The hallpass commit this build links: the commit the published crate
+/// was built from (its `.cargo_vcs_info.json`), as `build.rs` reads it.
 pub const HALLPASS_REVISION: &str = env!("PLAYPEN_HALLPASS_REVISION");
 
 /// The operations of [`PROTOCOL`], as `hello` lists them.
@@ -869,7 +870,7 @@ impl Shared {
         event.insert("message".into(), json!(message));
         event.insert(
             "at".into(),
-            json!(hallpass::stamp(OffsetDateTime::now_utc())),
+            json!(crate::hallpass_local::stamp(OffsetDateTime::now_utc())),
         );
         let line = self.finish_reply(Value::Object(event)).to_string();
         lock(&self.subscribers).retain(|s| match s.try_send(line.clone()) {
@@ -1271,7 +1272,11 @@ struct ReferencedSpend {
     caller_ref: Option<String>,
     #[serde(default)]
     require_new_ref: bool,
+    /// Deprecated, with no effect: hallpass 0.2.0 always records the
+    /// checked targets. Still accepted so that older callers are not
+    /// refused for sending it.
     #[serde(default)]
+    #[expect(dead_code, reason = "accepted for older callers; has no effect")]
     record_target: bool,
     #[serde(default)]
     dry_run: bool,
@@ -1377,7 +1382,7 @@ fn pass_reply(shared: &Shared) -> Value {
 fn window_json(pass: &hallpass::Pass, state: &hallpass::WindowState) -> Value {
     use hallpass::WindowState as W;
     let seconds = |d: &time::Duration| d.whole_seconds().max(0);
-    let up = |d: &time::Duration| hallpass::whole_seconds_up(*d);
+    let up = |d: &time::Duration| crate::hallpass_local::whole_seconds_up(*d);
     let (remaining, opens, ended, reason) = match state {
         W::Valid { remaining } => (Some(seconds(remaining)), None, None, None),
         W::NotYetValid { opens_in } => (None, Some(up(opens_in)), None, None),
@@ -1386,8 +1391,8 @@ fn window_json(pass: &hallpass::Pass, state: &hallpass::WindowState) -> Value {
     };
     json!({
         "state": state.as_str(),
-        "valid_from": hallpass::stamp(pass.approval.valid_from),
-        "valid_until": hallpass::stamp(pass.approval.valid_until),
+        "valid_from": crate::hallpass_local::stamp(pass.approval.valid_from),
+        "valid_until": crate::hallpass_local::stamp(pass.approval.valid_until),
         "seconds_remaining": remaining,
         "seconds_until_open": opens,
         "seconds_since_end": ended,
@@ -1417,16 +1422,15 @@ fn recording(op: &str, error: &HpError) -> Option<&'static str> {
 
 /// An error reply in the shape of `hallpass --format json`.
 fn error_json(op: &str, error: &HpError) -> Value {
-    let writes = matches!(op, "block-spend" | "referenced-spend" | "spend-batch");
     let problems: &[hallpass::Problem] = match error {
         HpError::Invalid { problems, .. } => problems,
         _ => &[],
     };
-    let message = if writes {
-        error.to_string()
-    } else {
-        error.read_only_message()
-    };
+    // hallpass 0.2.0 keeps its read-only rewording of these messages
+    // (`Error::read_only_message`) crate-private, and it rests on further
+    // private text and quoting helpers, so every reply carries the error's
+    // own message.
+    let message = error.to_string();
     json!({
         "command": op,
         "result": "error",
@@ -1600,7 +1604,7 @@ impl SpendReply<'_> {
             "file": self.file.display().to_string(),
             "digest": self.digest.to_string(),
             "pass_id": self.pass_id,
-            "now": hallpass::stamp(self.now),
+            "now": crate::hallpass_local::stamp(self.now),
             "test_clock": false,
             "charges": self.charges,
             "counter": pick("counter"),
@@ -1624,135 +1628,29 @@ impl SpendReply<'_> {
     }
 }
 
-fn now() -> OffsetDateTime {
-    OffsetDateTime::now_utc()
+/// A hallpass handle on the held pass, its witness in the held state
+/// directory, waiting at most `timeout` for its locks. The clock is the
+/// system clock, sampled by hallpass under the locks.
+fn hallpass_for(shared: &Shared, timeout: Duration) -> Hallpass {
+    Hallpass::open(shared.dir.through())
+        .state_dir(shared.broker.state.state_dir())
+        .lock_timeout(timeout)
 }
 
-/// `block-spend`: `hallpass spend FILE COUNTER --n N`, the scalar spend.
-fn block_spend(shared: &Shared, r: &BlockSpend) -> Value {
-    const OP: &str = "block-spend";
-    if let Some(w) = shared.withdrawn() {
-        return withdrawn_reply(shared, OP, &w);
-    }
-    let timeout = match lock_timeout(r.lock_timeout_ms) {
-        Ok(t) => t,
-        Err(e) => return error_json(OP, &HpError::Usage(e)),
-    };
-    let inputs = parse_digest(r.digest.as_deref())
-        .and_then(|d| parse_targets(&r.to.list(), r.name.as_deref()).map(|t| (d, t)));
-    let (digest, targets) = match inputs {
-        Ok(i) => i,
-        Err(e) => return error_json(OP, &e),
-    };
-    let mut request = SpendRequest::new(&r.counter, r.n.unwrap_or(1));
-    request.expect_digest = digest;
-    request.needed = time::Duration::seconds(i64::from(r.duration));
-    request.target = targets.first().map(|t| t.target);
-    request.name = targets.first().and_then(|t| t.name.as_ref());
-    request.additional_targets = targets.get(1..).unwrap_or_default();
-    request.lock_timeout = Some(timeout);
-    request.note = r.note.as_deref();
-    let state = shared.broker.state.state_dir();
-    let path = shared.dir.through();
-    let answer = if r.dry_run {
-        hallpass::preview_spend_with_clock_in(&path, &request, &state, now)
-    } else {
-        hallpass::spend_with_clock_in(&path, &request, &state, now)
-    };
-    let outcome = match answer {
-        Ok(o) => o,
-        Err(e) => return error_json(OP, &e),
-    };
-    let projected = (r.dry_run && outcome.refusal.is_none())
-        .then(|| outcome.spent.checked_add(outcome.amount))
-        .flatten();
-    SpendReply {
-        result: if outcome.refusal.is_some() {
-            "refused"
-        } else if r.dry_run {
-            "would-allow"
-        } else {
-            "allowed"
-        },
-        file: &shared.shown,
-        digest: outcome.digest,
-        pass_id: &outcome.pass_id,
-        now: outcome.now,
-        charges: vec![charge_json(
-            &outcome.counter,
-            outcome.amount,
-            outcome.total,
-            outcome.spent,
-            outcome.remaining(),
-            projected,
-        )],
-        seq: outcome.seq,
-        note: r.note.as_deref(),
-        targets: &targets,
-        labels: &outcome.labels,
-        refused_target: outcome.refused_target,
-        receipt: None,
-        refusal: outcome.refusal.as_ref(),
-        reference_evidence: None,
-        warnings: &outcome.warnings,
-    }
-    .json()
+/// The one-based index playpen's replies give for hallpass 0.2.0's
+/// zero-based `refused_target` and `refused_unit`.
+const fn one_based(index: usize) -> usize {
+    index.saturating_add(1)
 }
 
-/// `referenced-spend`: `hallpass spend --charge ... [--caller-ref]`, one
-/// versioned debit.
-fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
-    const OP: &str = "referenced-spend";
-    if let Some(w) = shared.withdrawn() {
-        return withdrawn_reply(shared, OP, &w);
-    }
-    let timeout = match lock_timeout(r.lock_timeout_ms) {
-        Ok(t) => t,
-        Err(e) => return error_json(OP, &HpError::Usage(e)),
-    };
-    let mut charges = Vec::new();
-    for c in &r.charges {
-        let amount = match (c.n, c.amount) {
-            (Some(n), None) | (None, Some(n)) => n,
-            (None, None) => 1,
-            (Some(_), Some(_)) => {
-                return error_json(
-                    OP,
-                    &HpError::Usage(
-                        "a charge has n or amount, not both; nothing was recorded".into(),
-                    ),
-                );
-            }
-        };
-        charges.push(Charge {
-            counter: &c.counter,
-            amount,
-        });
-    }
-    let inputs = parse_digest(r.digest.as_deref())
-        .and_then(|d| parse_targets(&r.to.list(), r.name.as_deref()).map(|t| (d, t)));
-    let (digest, targets) = match inputs {
-        Ok(i) => i,
-        Err(e) => return error_json(OP, &e),
-    };
-    let mut request = SpendChargesRequest::new(&charges);
-    request.policy.expect_digest = digest;
-    request.policy.needed = time::Duration::seconds(i64::from(r.duration));
-    request.policy.target = targets.first().map(|t| t.target);
-    request.policy.name = targets.first().and_then(|t| t.name.as_ref());
-    request.policy.additional_targets = targets.get(1..).unwrap_or_default();
-    request.policy.lock_timeout = Some(timeout);
-    request.policy.note = r.note.as_deref();
-    request.caller_ref = r.caller_ref.as_deref();
-    request.require_new_ref = r.require_new_ref;
-    request.record_targets = r.record_target;
-    request.dry_run = r.dry_run;
-    let state = shared.broker.state.state_dir();
-    let outcome =
-        match hallpass::spend_charges_with_clock_in(&shared.dir.through(), &request, &state, now) {
-            Ok(o) => o,
-            Err(e) => return error_json(OP, &e),
-        };
+/// The reply to a spend, from its request's note and targets and
+/// hallpass's outcome.
+fn spend_json(
+    shared: &Shared,
+    note: Option<&str>,
+    targets: &[NamedTarget],
+    outcome: &SpendOutcome,
+) -> Value {
     let result = match (&outcome.refusal, outcome.seq) {
         (Some(_), _) => "refused",
         (None, Some(_)) => "allowed",
@@ -1779,10 +1677,10 @@ fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
             })
             .collect(),
         seq: outcome.seq,
-        note: r.note.as_deref(),
-        targets: &targets,
+        note,
+        targets,
         labels: &outcome.labels,
-        refused_target: outcome.refused_target,
+        refused_target: outcome.refused_target.map(one_based),
         receipt: outcome.receipt.as_ref(),
         refusal: outcome.refusal.as_ref(),
         reference_evidence: outcome.reference_evidence.as_ref(),
@@ -1791,7 +1689,102 @@ fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
     .json()
 }
 
-/// `spend-batch`: `spend_charges_batch`, all or none, for 1 to 1024
+/// `block-spend`: `hallpass spend --pass FILE --charge COUNTER=N`, one
+/// charge. Without `to` hallpass writes a plain spend line; with `to` it
+/// writes a `debit` line that records the checked targets, and the reply
+/// carries that receipt (hallpass 0.2.0 always records checked targets).
+fn block_spend(shared: &Shared, r: &BlockSpend) -> Value {
+    const OP: &str = "block-spend";
+    if let Some(w) = shared.withdrawn() {
+        return withdrawn_reply(shared, OP, &w);
+    }
+    let timeout = match lock_timeout(r.lock_timeout_ms) {
+        Ok(t) => t,
+        Err(e) => return error_json(OP, &HpError::Usage(e)),
+    };
+    let inputs = parse_digest(r.digest.as_deref())
+        .and_then(|d| parse_targets(&r.to.list(), r.name.as_deref()).map(|t| (d, t)));
+    let (digest, targets) = match inputs {
+        Ok(i) => i,
+        Err(e) => return error_json(OP, &e),
+    };
+    let mut request = SpendRequest::new(Charge::new(r.counter.as_str(), r.n.unwrap_or(1)))
+        .duration(time::Duration::seconds(i64::from(r.duration)));
+    request.targets.clone_from(&targets);
+    request.digest = digest;
+    request.note.clone_from(&r.note);
+    request.dry_run = r.dry_run;
+    match hallpass_for(shared, timeout).spend(&request) {
+        Ok(outcome) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
+        Err(e) => error_json(OP, &e),
+    }
+}
+
+/// `referenced-spend`: `hallpass spend --pass FILE --charge COUNTER=N ...
+/// [--caller-ref REF]`, one debit. The checked targets are always
+/// recorded; `record_target` is accepted for older callers and has no
+/// effect (deprecated since hallpass 0.2.0, which removed the choice).
+fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
+    const OP: &str = "referenced-spend";
+    if let Some(w) = shared.withdrawn() {
+        return withdrawn_reply(shared, OP, &w);
+    }
+    let timeout = match lock_timeout(r.lock_timeout_ms) {
+        Ok(t) => t,
+        Err(e) => return error_json(OP, &HpError::Usage(e)),
+    };
+    let mut charges = Vec::new();
+    for c in &r.charges {
+        let amount = match (c.n, c.amount) {
+            (Some(n), None) | (None, Some(n)) => n,
+            (None, None) => 1,
+            (Some(_), Some(_)) => {
+                return error_json(
+                    OP,
+                    &HpError::Usage(
+                        "a charge has n or amount, not both; nothing was recorded".into(),
+                    ),
+                );
+            }
+        };
+        charges.push(Charge::new(c.counter.as_str(), amount));
+    }
+    let inputs = parse_digest(r.digest.as_deref())
+        .and_then(|d| parse_targets(&r.to.list(), r.name.as_deref()).map(|t| (d, t)));
+    let (digest, targets) = match inputs {
+        Ok(i) => i,
+        Err(e) => return error_json(OP, &e),
+    };
+    // hallpass 0.2.0 writes a plain spend line, with no receipt, for one
+    // charge with no caller reference and no target, and its public API has
+    // no way to ask for a debit instead. A referenced spend always records a
+    // debit, so that shape is refused here and nothing is recorded.
+    if charges.len() == 1 && r.caller_ref.is_none() && !r.require_new_ref && targets.is_empty() {
+        return error_json(
+            OP,
+            &HpError::Usage(
+                "a referenced-spend records a debit, which needs a caller_ref, a to target or more than one charge; give one, or use block-spend for one plain charge. Nothing was recorded".into(),
+            ),
+        );
+    }
+    // The charges are set as given, an empty list too: hallpass checks
+    // them when the request is used and refuses with its own usage error.
+    let mut request = SpendRequest::new(Charge::new("", 0))
+        .duration(time::Duration::seconds(i64::from(r.duration)));
+    request.charges = charges;
+    request.targets.clone_from(&targets);
+    request.digest = digest;
+    request.note.clone_from(&r.note);
+    request.caller_ref.clone_from(&r.caller_ref);
+    request.require_new_ref = r.require_new_ref;
+    request.dry_run = r.dry_run;
+    match hallpass_for(shared, timeout).spend(&request) {
+        Ok(outcome) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
+        Err(e) => error_json(OP, &e),
+    }
+}
+
+/// `spend-batch`: `Hallpass::spend_batch`, all or none, for 1 to 1024
 /// one-unit debits with distinct caller references.
 fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
     const OP: &str = "spend-batch";
@@ -1806,70 +1799,52 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
         Ok(d) => d,
         Err(e) => return error_json(OP, &e),
     };
-    let mut targets = Vec::new();
+    let mut units = Vec::new();
     for (i, u) in r.units.iter().enumerate() {
-        match u.to.as_deref().map(str::parse::<NamedTarget>).transpose() {
-            Ok(t) => targets.push(t),
+        let target = match u.to.as_deref().map(str::parse::<NamedTarget>).transpose() {
+            Ok(t) => t,
             Err(e) => {
                 return error_json(
                     OP,
                     &HpError::Usage(format!("unit {}: to: {e}; nothing was recorded", i + 1)),
                 );
             }
-        }
+        };
+        let mut unit = SpendRequest::new(Charge::new(r.counter.as_str(), 1))
+            .caller_ref(u.caller_ref.as_str())
+            .require_new_ref()
+            .duration(time::Duration::seconds(i64::from(r.duration)));
+        unit.digest = digest;
+        unit.targets.extend(target);
+        units.push(unit);
     }
-    let charge = [Charge {
-        counter: &r.counter,
-        amount: 1,
-    }];
-    let units: Vec<SpendChargesRequest<'_>> = r
-        .units
-        .iter()
-        .zip(&targets)
-        .map(|(u, t)| {
-            let mut unit = SpendChargesRequest::new(&charge);
-            unit.caller_ref = Some(&u.caller_ref);
-            unit.require_new_ref = true;
-            unit.policy.expect_digest = digest;
-            unit.policy.needed = time::Duration::seconds(i64::from(r.duration));
-            unit.policy.target = t.as_ref().map(|t| t.target);
-            unit.policy.name = t.as_ref().and_then(|t| t.name.as_ref());
-            unit.record_targets = t.is_some();
-            unit
-        })
-        .collect();
-    let mut request = SpendChargesBatchRequest::new(&units);
-    request.lock_timeout = Some(timeout);
-    let state = shared.broker.state.state_dir();
-    let outcome = match hallpass::spend_charges_batch_with_clock_in(
-        &shared.dir.through(),
-        &request,
-        &state,
-        now,
-    ) {
+    let outcome = match hallpass_for(shared, timeout).spend_batch(&units) {
         Ok(o) => o,
         Err(e) => return error_json(OP, &e),
     };
+    // Every unit charges `counter` only, so the batch has one balance.
+    let balance = outcome.charges.iter().find(|c| c.counter == r.counter);
+    let spent = balance.map_or(0, |c| c.spent);
     let requested = u64::try_from(units.len()).unwrap_or(u64::MAX);
     let committed = u64::try_from(outcome.units.len()).unwrap_or(u64::MAX);
-    let before = outcome.spent.saturating_sub(committed);
+    let before = spent.saturating_sub(committed);
     json!({
         "command": "spend-batch",
         "result": if outcome.refusal.is_some() { "refused" } else { "allowed" },
         "file": shared.shown.display().to_string(),
         "digest": outcome.digest.to_string(),
         "pass_id": outcome.pass_id,
-        "now": hallpass::stamp(outcome.now),
+        "now": crate::hallpass_local::stamp(outcome.now),
         "test_clock": false,
-        "counter": outcome.counter,
-        "total": outcome.total,
+        "counter": r.counter,
+        "total": balance.and_then(|c| c.total),
         "spent_before": before,
-        "spent": outcome.spent,
-        "remaining": outcome.remaining,
+        "spent": spent,
+        "remaining": balance.and_then(|c| c.remaining),
         "requested": requested,
         "committed": committed,
         "projected_spent": before.checked_add(requested),
-        "refused_unit": outcome.refused_unit,
+        "refused_unit": outcome.refused_unit.map(one_based),
         "refusal": outcome.refusal.as_ref().map(refusal_json),
         "reference_evidence": outcome.reference_evidence,
         "units": outcome.units.iter().map(|u| json!({
@@ -1926,7 +1901,7 @@ fn receipt(shared: &Shared, r: &ReceiptReq) -> Value {
 fn verified_ledger(shared: &Shared, r: &LedgerReq) -> Value {
     const OP: &str = "verified-ledger";
     if let Some(name) = r.counter.as_deref()
-        && !hallpass::is_counter_name(name)
+        && !crate::hallpass_local::is_counter_name(name)
     {
         return error_json(
             OP,
@@ -1943,14 +1918,70 @@ fn verified_ledger(shared: &Shared, r: &LedgerReq) -> Value {
         Ok(l) => l,
         Err(v) => return v,
     };
-    let state = shared.broker.state.state_dir();
-    let view = match hallpass::with_lock_wait(Some(timeout), None, || {
-        hallpass::read_ledger(&loaded, &state)
-    }) {
+    let pass = hallpass_for(shared, timeout);
+    let view = match pass.ledger() {
         Ok(v) => v,
         Err(e) => return error_json(OP, &e),
     };
+    ledger_gate();
+    // `Hallpass::ledger` loads the pass again and does not say which pass
+    // it verified the ledger against. `Hallpass::status` loads it once and
+    // verifies the ledger's summary against that one load. The reply is
+    // built only when the pass read first, the pass of that status and the
+    // ledger of both reads are the same; otherwise nothing is reported as
+    // verified.
+    let status = match pass.status() {
+        Ok(s) => s,
+        Err(e) => return error_json(OP, &e),
+    };
+    if let Some(why) = snapshot_mismatch(&loaded, &status, &view) {
+        return protocol_error(Some(OP), None, why.0, &why.1);
+    }
     ledger_json(shared, &loaded, &view, r)
+}
+
+/// Why the pass read first, the pass and ledger summary of `status`, and
+/// the full ledger `view` are not one snapshot: a code and a message.
+fn snapshot_mismatch(
+    loaded: &hallpass::LoadedPass,
+    status: &hallpass::Status,
+    view: &hallpass::LedgerView,
+) -> Option<(&'static str, String)> {
+    if status.loaded.digest != loaded.digest {
+        return Some((
+            "pass-changed-while-read",
+            format!(
+                "the pass changed while its ledger was read (digest {} became {}), so no ledger is reported as verified against it; nothing was recorded. Ask again",
+                loaded.digest, status.loaded.digest
+            ),
+        ));
+    }
+    let summary = &status.ledger;
+    if summary.tip != view.tip || summary.tally != view.tally || summary.witness != view.witness {
+        return Some((
+            "ledger-changed-while-read",
+            "the ledger changed while it was read (another spend was recorded), so no ledger is reported as verified; nothing was recorded. Ask again".to_owned(),
+        ));
+    }
+    None
+}
+
+/// For the tests only: the broker stops between its two reads of the
+/// ledger for `verified-ledger` until the test has changed the pass.
+/// When the variable names a directory, the broker creates `reached` in
+/// it and waits up to 30 s for `go`. It lets the test do no more than it
+/// could do with the pass anyway (replace it), at a known moment.
+const LEDGER_GATE: &str = "PLAYPEN_TEST_BROKER_LEDGER_GATE";
+
+fn ledger_gate() {
+    let Some(dir) = std::env::var_os(LEDGER_GATE).map(PathBuf::from) else {
+        return;
+    };
+    let _ = std::fs::File::create(dir.join("reached"));
+    let end = Instant::now() + Duration::from_secs(30);
+    while !dir.join("go").exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[expect(
@@ -2008,7 +2039,7 @@ fn ledger_json(
                 e.seq,
                 json!({
                     "seq": e.seq,
-                    "time": hallpass::rfc3339(e.time),
+                    "time": crate::hallpass_local::rfc3339(e.time),
                     "counter": e.counter,
                     "n": e.amount,
                     "digest": e.digest.to_string(),
@@ -2021,7 +2052,7 @@ fn ledger_json(
                 e.seq,
                 json!({
                     "seq": e.seq,
-                    "time": hallpass::rfc3339(e.time),
+                    "time": crate::hallpass_local::rfc3339(e.time),
                     "event": "debit",
                     "version": 1,
                     "charges": e.charges,
@@ -2050,7 +2081,6 @@ fn ledger_json(
         .iter()
         .map(|n| (*n, (view.tally.spent(n), pass.ceilings.get(*n).copied())))
         .collect();
-    let witnessed = |w: &hallpass::Witnessed| json!({"ledger": w.ledger, "seq": w.seq, "totals": w.totals, "updated": w.updated});
     json!({
         "command": "ledger",
         "result": "ok",
@@ -2067,16 +2097,16 @@ fn ledger_json(
         "entries": events.into_iter().map(|(_, e)| e).collect::<Vec<_>>(),
         "adoptions": adoptions.iter().map(|a| json!({
             "seq": a.seq,
-            "time": hallpass::rfc3339(a.time),
+            "time": crate::hallpass_local::rfc3339(a.time),
             "reason": a.reason,
             "digest": a.digest.to_string(),
             "carried": a.carried,
-            "previous": a.previous.as_ref().map(witnessed),
+            "previous": a.previous.as_ref().map(|w| json!({"ledger": w.ledger, "seq": w.seq, "totals": w.totals, "updated": w.updated})),
             "may_have_lost_references": a.makes_references_inconclusive(),
         })).collect::<Vec<_>>(),
         "reference_reconciliations": reconciliations.iter().map(|x| json!({
             "seq": x.seq,
-            "time": hallpass::rfc3339(x.time),
+            "time": crate::hallpass_local::rfc3339(x.time),
             "adoption": x.adoption,
             "reason": x.reason,
             "digest": x.digest.to_string(),
@@ -2163,7 +2193,7 @@ mod tests {
         assert_eq!(HALLPASS_REVISION.len(), 40, "{HALLPASS_REVISION}");
         assert_eq!(
             HALLPASS_REVISION,
-            "7c06ea837ab6aa98858dc18e4be1fbaf6f3e85ff"
+            "c49daca22181193d5b0299a6767336c96d3707f8"
         );
     }
 

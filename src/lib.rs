@@ -27,6 +27,7 @@ pub mod environ;
 pub mod fixture;
 mod grant_use;
 pub mod grants;
+pub mod hallpass_local;
 pub mod hold;
 pub mod identity;
 pub mod landlock;

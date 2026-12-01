@@ -603,7 +603,7 @@ fn pass_report(id: &pass::PassIdentity) -> PassReport {
         name: Some(id.name.clone()),
         owner: Some(id.owner.clone()),
         digest: Some(id.digest.to_string()),
-        valid_until: Some(hallpass::stamp(id.valid_until)),
+        valid_until: Some(crate::hallpass_local::stamp(id.valid_until)),
         labels: id.labels.clone(),
         directory: None,
         broker: None,
@@ -1211,8 +1211,8 @@ fn check_until_in_pass(until: EndsAt, valid_until: OffsetDateTime) -> Result<(),
         return Err(format!(
             "--until {} is later than the pass's valid_until {}; --until can only end the run earlier than the window the owner approved. Leave --until out to run until {}",
             until.to_rfc3339(),
-            hallpass::stamp(valid_until),
-            hallpass::stamp(valid_until)
+            crate::hallpass_local::stamp(valid_until),
+            crate::hallpass_local::stamp(valid_until)
         ));
     }
     Ok(())
