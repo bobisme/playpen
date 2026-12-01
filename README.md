@@ -702,8 +702,9 @@ Do not run playpen inside `playpen run`; the inner one cannot start.
 ### Confine a build to its own copy of the tree
 
 `--profile native` confines the command on the host as well as on the
-network. It runs as an ID from your subordinate range, not as you, in a
-private root: the host's `/usr` read-only, its own `/etc`, `/dev`, `/tmp`
+network. By default it runs as an ID from your subordinate range, not as
+you (`--identity caller` runs it as you, with the rest of the profile, on
+a host where the separate ID is not available), in a private root: the host's `/usr` read-only, its own `/etc`, `/dev`, `/tmp`
 and an empty home, and nothing else of your files unless you grant it.
 Landlock, a system call filter, and memory and task ceilings from a
 cgroup your user manager delegates also apply. `--workspace-copy DIR`
@@ -715,10 +716,9 @@ playpen run --profile native --workspace-copy . --no-network \
   --ro ~/.cargo/registry --ro ~/.cargo/git --ro ~/.rustup -- cargo test --offline
 ```
 
-`--ro PATH` shows a toolchain or cache read-only at its host path. Run
-`playpen doctor` first: its `native:` rows list what the host needs (a
-subordinate ID range, `newuidmap` and `newgidmap`, Landlock and a user
-manager that delegates the memory and pids controllers). The report's
+`--ro PATH` shows a toolchain or cache read-only at its host path. See
+[Requirements](#requirements) for what the host needs; `playpen doctor`
+checks the separate ID in its `native:` rows. The report's
 `native` object says which layers the run had, as playpen set them up; it
 is not an outside check of what the command did. After a run that was
 killed, `playpen cleanup` removes the copy it left.
@@ -751,13 +751,30 @@ the copy is always discarded.
 - Linux 7.0 or later to keep VM sockets (AF_VSOCK) inside the sandbox.
   On older kernels with VM sockets, the start line says that they are not
   confined.
-- No root, no setuid helper, no subuid/subgid ranges, no change to host
-  settings, with one exception: where the `vsock` module is not loaded,
+- No root, no setuid helper, no subuid/subgid ranges (except for
+  `--profile native`, below), no change to host settings, with one
+  exception: where the `vsock` module is not loaded,
   playpen loads it before it builds the sandbox, by creating and closing
   one AF_VSOCK socket, as any program can. A network namespace that exists
   when the module is loaded cannot keep VM sockets in, and the command
   could load it itself from inside. The module stays loaded. playpen
   refuses to run as root.
+
+`--profile native` needs, in addition:
+
+- for its default, separate ID: a subordinate user and group range for
+  you in `/etc/subuid` and `/etc/subgid`, the setuid `newuidmap` and
+  `newgidmap` helpers (shadow-utils), and playpen started outside any
+  user namespace that maps only one ID and without no_new_privs. Its
+  `native:` rows in `playpen doctor` check the range, the namespace and
+  that both helpers are installed, not that they can map an ID; a run
+  whose mapping fails is refused and names the helper. `--identity
+  caller` needs none of these;
+- a systemd user manager that delegates the memory and pids controllers,
+  for the ceilings; without it the run is refused unless you pass
+  `--without-limits`;
+- Landlock, for its file rules; there is no `--without-landlock` for this
+  profile.
 
 Build with a stable Rust toolchain: `cargo build --release`. Run the tests
 with `cargo test`; they need the same requirements and send nothing to any
