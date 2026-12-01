@@ -368,10 +368,10 @@ Offer four workspace semantics:
 |---|---|
 | `snapshot` | Immutable source/runtime inputs plus private writable output. Default for hostile work and reproducible analysis. |
 | `copy` | A private editable import of the selected working files, and the recommended default for an editable working tree. The staged bytes are hashed in protected staging, so what the command received is known exactly. Imported file by file from a tree that is changing, that input is a set of captured bytes and can be a combination that never existed in the source (§14.6); a caller that needs one coherent source version supplies a verified manifest or a qualified snapshot. Export requires a separate transaction. |
-| `overlay` | A never-written lower layer under a private upper layer. The upper layer holds the run's changes; export entries are derived from the qualified merged view and its recorded base. The lower must be stable for as long as it is mounted: an authorized immutable tree, a point-in-time snapshot, or a reflink import, with its identity recorded and its acquisition charged separately from the mount. Directly over the operator's live checkout the mode exists only as an explicit `unpinned` variant, offered if S04 shows its behavior is bounded: it starts in constant time and never writes the host tree, but the kernel leaves the merged view undefined when the lower changes, so the report records the source version as not established and the run cannot serve a reproducible or evidence-consuming request. Everything in the lower remains readable. |
+| `overlay` | A never-written lower layer under a private upper layer. The upper layer holds the run's changes; export entries are derived from the qualified merged view and its recorded base. The lower must be stable for as long as it is mounted: an authorized immutable tree, a point-in-time snapshot, or a reflink import, with its identity recorded and its acquisition charged separately from the mount. Directly over the operator's live checkout the mode is not offered: S04 measured the merged view mixing versions without a time bound when the lower changes (§15, S04). The first version takes as its lower the run's own reflink import of the tree, and refuses where the filesystem cannot reflink. Everything in the lower remains readable. |
 | `live` | Explicit host directory grants for editor-like workflows. Reports host watcher/deferred execution risk and inode-sharing assumptions. Cannot claim isolated artifact promotion. |
 
-Measured on Linux 7.2 without privilege (§14.4): an overlay over a 3.1 GB, 20,214-file tree mounted in 2 ms; modification, creation, deletion, rename, and a write through an in-tree hard link all landed only in the upper layer, as files and whiteouts; the host tree was unchanged afterwards; merged, lower, and upper had three different device IDs. A full copy of the same tree on a filesystem without reflinks is 3.1 GB of I/O before the first instruction. The mode's limits belong in its contract. Changes to the lower tree while it is mounted are undefined behavior for overlayfs, and a launcher cannot hold a developer's checkout still: editors, indexers, and other builds write to it, and neither a watcher nor a second pass over timestamps can establish that nothing changed. A claim about a run's inputs therefore needs a lower that is stable for as long as it is mounted: an operator-selected revision, a separately qualified point-in-time snapshot with explicit handling of nested mounts and subvolumes, or a reflink import. An ordinary editable checkout qualifies for private import with its stated capture semantics, or for the `unpinned` variant with none. Unprivileged overlays cannot use metadata-only copy-up or directory redirects, so the first write to a large file copies it, and `rename(2)` of a directory that exists in the lower layer fails with `EXDEV`; most tools fall back to copying, and the compatibility corpus must include one that does not. The hard-link result of §14.2 still applies to reads. [L17]
+Measured on Linux 7.2 without privilege (§14.4): an overlay over a 3.1 GB, 20,214-file tree mounted in 2 ms; modification, creation, deletion, rename, and a write through an in-tree hard link all landed only in the upper layer, as files and whiteouts; the host tree was unchanged afterwards; merged, lower, and upper had three different device IDs. A full copy of the same tree on a filesystem without reflinks is 3.1 GB of I/O before the first instruction. The mode's limits belong in its contract. Changes to the lower tree while it is mounted are undefined behavior for overlayfs, and a launcher cannot hold a developer's checkout still: editors, indexers, and other builds write to it, and neither a watcher nor a second pass over timestamps can establish that nothing changed. A claim about a run's inputs therefore needs a lower that is stable for as long as it is mounted: an operator-selected revision, a separately qualified point-in-time snapshot with explicit handling of nested mounts and subvolumes, or a reflink import. An ordinary editable checkout qualifies for private import with its stated capture semantics, or for an overlay over its reflink import, which has the same capture semantics; never for an overlay over the checkout itself (S04). Unprivileged overlays cannot use metadata-only copy-up or directory redirects, so the first write to a large file copies it, and `rename(2)` of a directory that exists in the lower layer fails with `EXDEV`; most tools fall back to copying, and the compatibility corpus must include one that does not. The hard-link result of §14.2 still applies to reads. [L17]
 
 Workspace mode and workload identity (§7.2) are not independent:
 
@@ -1171,6 +1171,39 @@ Run the supplied Landlock fixture on supported kernels, then test preopened read
 
 Record which files a working-tree import includes, how nested mount/subvolume boundaries are handled and whether a single source version was established. A coherent-revision request must reject mixed-generation input. A private working copy may report the exact staged manifest under its weaker capture contract. Measure what a workload sees through an overlay when its lower changes, by a rename-over save and by an in-place write, on each supported filesystem; the `unpinned` variant of §7.1 is offered only if the result is bounded staleness.
 
+**Measured 2026-11-30 (bn-3c1): not bounded; `unpinned` is not offered.** An unprivileged overlay was mounted over a lower on ext4 and tmpfs on Linux 7.2.8, and on ext4, btrfs, xfs and tmpfs in a disposable Arch guest on 7.3.6, both plain and through the ID-mapped view the subordinate-ID workload gets. Then the lower was changed at its host path while mounted. All eight combinations gave the same result:
+
+| Change in the lower | What the merged view showed |
+|---|---|
+| In-place write: unread, after a read, with an fd held, size grown | The new content, at once |
+| New file, after the directory was listed | The file, also in a new listing |
+| Rename-over save, never read through the view | The new content |
+| Rename-over save, after a read | The old content, still at 300 s |
+| Delete, after a read | The deleted file, still readable at 300 s |
+| Directory renamed | Listed under both names |
+| File already copied up | The upper's content |
+
+So the view mixes versions that never existed together, without a time bound. This is how editors save (rename-over), so it is the common case.
+
+Reflink import as the stable lower was measured in the guest. The tree had 20,000 files and 2.96 GB, and the guest disk was backed by host RAM, so the times are lower bounds and the byte counts are the robust figure:
+
+| Filesystem | Reflink copy (`cp -a --reflink=always`) | Full copy |
+|---|---|---|
+| btrfs | 0.29-0.30 s, 39-41 MB written | 1.9-5.6 s, 3.0 GB written |
+| xfs | 0.40-0.46 s, 10-15 MB written | 1.7-1.8 s, 3.0 GB written |
+
+Further results:
+- An unprivileged user made the import (FICLONE needs no privilege).
+- The copy shares every extent with the source.
+- An overlay mount over it took 1-12 ms.
+- On 7.2.8 the ID-mapped view was refused (`EINVAL`), as §7.1 records.
+
+**Decision for the first overlay workspace (bn-16s):**
+- The lower is the run's own reflink import of the tree, made by the supervisor stage, never the operator's tree. It is stable because nothing outside the run holds a path into it.
+- Where the tree's filesystem cannot reflink (ext4, tmpfs, or across filesystems), `overlay` is refused, naming `--workspace-copy`.
+- The import costs a walk of the tree's metadata, not its bytes. Its capture semantics are those of `copy`: file by file, from a tree that may be changing.
+- Not measured: cloning into a directory owned by the subordinate ID, copy-up cost on a large file, and times on a real disk.
+
 ### S05 — Successful-effect observer positive controls
 
 **Question:** Does the observer detect actual unauthorized effects when prevention fails?
@@ -1670,7 +1703,7 @@ Do not commit now to emulating Linux semantics inaccurately. Reuse authority/evi
 | Native constructor | Generalize Ward's strict launch primitives while comparing mature adapters. | S03/S04, build/maintenance review. |
 | Host sensor implementation | Minimal Playpen-owned sensor with inline refusal where hooks allow; Tetragon as the differential reference. | S05–S09; coverage, identity, overhead, loss, privilege; BPF LSM availability on each supported distribution. |
 | Supported Linux floor | Provisionally Linux 7.3 for the new profiles: the only maintained kernel that meets the 7.1 requirement the shipped firewall already has, and the first on which the rootless design is complete (§7.1). The alternative is a floor per profile, with Linux 6.18 for `hostile` and for a `copy`-only `native` (S02). Feature probes decide admission; the version is the documented expectation. Expect 7.4 to replace 7.3 as the maintained series. | S02 on the floor kernel, on 6.18, and on the newest stable kernel; the list of distributions that currently meet each; the hostile backend's validated host kernels (§11.1). |
-| Filesystem default | Private import (`copy`) for an editable working tree. Overlay over a stable lower where one can be had cheaply (a snapshot or a reflink import) and the identity and filesystem combination is qualified, which for a subordinate-ID workload means Linux 7.3 or later. An authorized immutable version for hostile or reproducible work. Explicit `live` grants. Overlay directly over a live checkout only as the reported `unpinned` variant, and only if S04 shows its behavior is bounded. | S04/S14/S20, including concurrent ordinary edits, scoped snapshot acquisition, behavior when the lower tree changes, the ID-mapped overlay on a real host, and total time to usable work. |
+| Filesystem default | Private import (`copy`) for an editable working tree. Overlay over a stable lower where one can be had cheaply (a snapshot or a reflink import) and the identity and filesystem combination is qualified, which for a subordinate-ID workload means Linux 7.3 or later. An authorized immutable version for hostile or reproducible work. Explicit `live` grants. No overlay directly over a live checkout: S04 showed its view unbounded (§15); the overlay's lower is the run's reflink import. | S04/S14/S20, including concurrent ordinary edits, scoped snapshot acquisition, behavior when the lower tree changes, the ID-mapped overlay on a real host, and total time to usable work. |
 | Privileged service | Optional installation; mandatory only for host observation, a protected observer identity, and hosts without subordinate IDs or cgroup delegation. Workload identity separation and resource limits do not wait for it. | S09/S10; no claim that rootless is equally observable. |
 | Required LSM integration | Separate identity plus qualified host protection; exact SELinux/AppArmor/domain arrangement undecided. | Target distributions and S02/S09. |
 | gVisor | Time-bounded evaluation, no automatic third production backend. | S17. |
