@@ -1696,7 +1696,7 @@ Classify every migrated test by what it measures. Ward's `anomaly_evasion` uses 
 | WP7 — Ward migration | Thin client, workload/evidence integration, enforcement deletion | WP0, WP3–WP6 | M0–M6; all production consumers qualified. |
 | WP8 — Hostile backend | Pinned microVM vertical slice; host observation where the service is installed | WP1, WP2 (reduced S16), WP3's launcher and network gate. WP4–WP6 only for protected observation and brokers | S16, VM/outer-boundary corpus; threat-specific claims. |
 | WP9 — Witness (parked) | Independent checkpoints/gateway and trust-recovery behavior | WP5, WP8 for hostile bundle | S21; partition/replay/source-compromise semantics. |
-| WP10 — Linux release | Packaging, diagnostics, compatibility corpus | Required preceding packages for shipped profiles | Independent review of the launch path; the README states what was tested. |
+| WP10 — Linux release | Packaging, diagnostics, compatibility corpus; for `native`, a release binary with its AppArmor profile and an install section (user decision, 2026-12-01; goal bn-14h) | Required preceding packages for shipped profiles | The required rows pass against the installed binary on the tested hosts; install, upgrade and uninstall exercised; independent review of the launch path; the README states what was tested. |
 | WP11 — Sessions | Capability groups, persistent services, multi-tool accounting | Qualified command product | Full-session coverage and authority attenuation. |
 | WP12 — Other platforms | macOS, then WSL2, optionally native Windows | Linux release and stable conformance contract | Separate platform claims; no inherited qualification. |
 
@@ -1718,11 +1718,11 @@ The critical early decision is **whether the proposed native effect coverage is 
 
 ### 19.2 Linux release gates
 
-A profile's required cases are rows in the `qualify` list, and `qualify --require-complete` fails when a required row fails or cannot run. Several §16 rows combine prevention and observed effects. When `observed-native` is built, split their assertions so that an unsupported observation phase cannot skip a mandatory prevention check or be counted as covered. Examples follow.
+A profile's required cases are rows in the `qualify` list, and `qualify --profile PROFILE` (bn-378) fails when a required row fails or cannot run. Several §16 rows combine prevention and observed effects. When `observed-native` is built, split their assertions so that an unsupported observation phase cannot skip a mandatory prevention check or be counted as covered. Examples follow.
 
 | Configuration | Selected mandatory assertions |
 |---|---|
-| Offline `native` command | ADM-01–04 for refusal/release, OBJ-01–03 for object prevention, NET-03 for channel prevention, LIFE-01–03 for bound tasks, limits and cleanup, plus the real offline workload. Independent effect coverage is `not_assessed`. |
+| Offline `native` command | The first release (user decision, 2026-12-01, bn-7sg) requires the rows that back a sentence the README makes: ADM-01 and ADM-02 for refusal and release, OBJ-01 and OBJ-02 for object prevention, OBJ-03 for inherited descriptors, NET-03 for channel prevention (the system call filter and host Unix sockets), LIFE-01 for bound tasks and cleanup, LIFE-02 for the memory and task ceilings, plus the real offline workload. ADM-03's thread exit, ADM-04 end to end, descriptor passing and mapped memory of OBJ-03, LIFE-02's CPU, descriptor and output pressure, and LIFE-03 are not claimed, and the README says so. Independent effect coverage is `not_assessed`. |
 | `observed-native` with a completed file-write claim | The applicable `native` assertions plus a successful-write oracle, OBS-01/02 for origin after departure, OBS-04/07/08 for loss, OBS-12 for unrelated subjects, and EVD-04/05 for final classification. Every advertised write path needs its own control. |
 | VM preview with outer transport evidence | Reduced S16 on the declared host, NET-01/05 for advertised transports and cuts, VM-03/04 for bounded output and teardown, and external receiver observations. Guest process attribution is outside this preview. |
 
