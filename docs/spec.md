@@ -2013,7 +2013,7 @@ take `--require`: every row is required. The rows are:
 | `OBJ-02` | a hard link to a host file in a copied tree and in a grant, a symbolic link in a grant, a bind alias below a grant and in a copied tree |
 | `OBJ-03-inherited-descriptors` | descriptors the launcher inherits (a host file, directories, a pipe, a Unix socket, a memfd, an eventfd) do not reach the command, in a plain run, in a workspace copy and on a terminal (where its standard streams are its private terminal); its standard streams carry bytes |
 | `NET-03-filter` | the system call filter |
-| `NET-03-host-unix-sockets` | none yet (bn-17q) |
+| `NET-03-host-unix-sockets` | host pathname sockets, in a `--ro` grant and outside every grant, and abstract sockets, of the host's network namespace and of the sandbox's outside the command's Landlock domain; the command's own sockets work |
 | `LIFE-01` | the run ends with its launcher, a daemon included; the copy is removed after lingering processes |
 | `LIFE-02-memory-tasks` | the memory and task ceilings, and their group |
 | `WORKLOAD-bones-offline` | none yet (bn-2hn2) |

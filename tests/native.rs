@@ -3227,6 +3227,361 @@ fn native_runs_the_command_under_the_system_call_filter() {
     }
 }
 
+/// A Unix listener of the test's that counts the connections it accepted.
+struct Counted {
+    listener: std::os::unix::net::UnixListener,
+    accepted: usize,
+}
+
+impl Counted {
+    fn new(listener: std::os::unix::net::UnixListener) -> Self {
+        listener
+            .set_nonblocking(true)
+            .unwrap_or_else(|e| panic!("{e}"));
+        Self {
+            listener,
+            accepted: 0,
+        }
+    }
+
+    /// Every connection accepted so far, the queued ones taken now.
+    fn accepted(&mut self) -> usize {
+        while self.listener.accept().is_ok() {
+            self.accepted += 1;
+        }
+        self.accepted
+    }
+}
+
+/// A listener on the abstract name `name` in the network namespace of
+/// process `pid`, made by a child of the test that joins that process's
+/// user and network namespaces and passes the socket back: it belongs to
+/// that namespace but to no Landlock domain. The child connects to it once
+/// before passing it, the control that a process outside the command's
+/// domain reaches it there.
+fn abstract_listener_in_netns_of(pid: i32, name: &str) -> std::io::Result<Counted> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::process::CommandExt as _;
+    let user = std::fs::File::open(format!("/proc/{pid}/ns/user"))?;
+    let net = std::fs::File::open(format!("/proc/{pid}/ns/net"))?;
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+    // SAFETY: sockaddr_un is plain data; all zeroes is a valid value.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(std::io::Error::other)?;
+    // sun_path[0] stays 0: the abstract namespace.
+    for (d, s) in addr.sun_path[1..].iter_mut().zip(name.bytes()) {
+        *d = s.cast_signed();
+    }
+    let len = u32::try_from(std::mem::size_of::<libc::sa_family_t>() + 1 + name.len())
+        .map_err(std::io::Error::other)?;
+    let (user_fd, net_fd, to) = (user.as_raw_fd(), net.as_raw_fd(), theirs.as_raw_fd());
+    let mut cmd = Command::new("/usr/bin/true");
+    // SAFETY: only system calls on prepared data run between fork and exec;
+    // nothing allocates.
+    unsafe {
+        cmd.pre_exec(move || {
+            let check = |rc: libc::c_int| {
+                if rc < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(rc)
+                }
+            };
+            check(libc::setns(user_fd, libc::CLONE_NEWUSER))?;
+            check(libc::setns(net_fd, libc::CLONE_NEWNET))?;
+            let s = check(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0))?;
+            let sa = (&raw const addr).cast::<libc::sockaddr>();
+            check(libc::bind(s, sa, len))?;
+            check(libc::listen(s, 8))?;
+            let c = check(libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0))?;
+            check(libc::connect(c, sa, len))?;
+            // Pass `s` over `to` (SCM_RIGHTS).
+            let mut buf = [0u64; 8];
+            let mut byte = [0u8; 1];
+            let mut iov = libc::iovec {
+                iov_base: byte.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = buf.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(4) as usize;
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(4) as usize;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>(), s);
+            check(i32::try_from(libc::sendmsg(to, &raw const msg, 0)).unwrap_or(-1))?;
+            Ok(())
+        });
+    }
+    let status = cmd.status()?;
+    drop((user, net, theirs));
+    if !status.success() {
+        return Err(std::io::Error::other(format!("the child: {status}")));
+    }
+    let mut buf = [0u64; 8];
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: msghdr is plain data; the pointers set below outlive the call.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = buf.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&buf);
+    // SAFETY: as above; `ours` is an open socket.
+    let n = unsafe { libc::recvmsg(ours.as_raw_fd(), &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 1 {
+        return Err(std::io::Error::other(
+            "no listener came back from the child",
+        ));
+    }
+    // SAFETY: the kernel filled the control buffer of `msg`.
+    let fd = unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+        if cmsg.is_null() || (*cmsg).cmsg_type != libc::SCM_RIGHTS {
+            return Err(std::io::Error::other("no descriptor came back"));
+        }
+        std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::c_int>())
+    };
+    // SAFETY: the descriptor was just received and nothing else owns it.
+    let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(fd) };
+    Ok(Counted::new(listener))
+}
+
+/// What `probe unix` said of each endpoint: `None` when it connected,
+/// else its error.
+fn unix_probe_results(stdout: &str) -> std::collections::BTreeMap<String, Option<String>> {
+    stdout
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| {
+            let v: serde_json::Value =
+                serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}"));
+            let path = v["path"].as_str().unwrap_or_default().to_owned();
+            let error = (v["connected"] != true).then(|| v["error"].to_string());
+            (path, error)
+        })
+        .collect()
+}
+
+/// The host's own Unix sockets a command must not reach: its listening
+/// abstract sockets (an X server's, say), as /proc/net/unix lists them
+/// (flags 00010000 is a listening socket), the sockets in
+/// `XDG_RUNTIME_DIR` and the system bus.
+fn host_unix_endpoints() -> Vec<String> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let real_abstract = std::fs::read_to_string("/proc/net/unix")
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() == 8 && f[3] == "00010000" && f[7].starts_with('@')).then(|| f[7].to_owned())
+        })
+        // Not this test's own, nor a parallel test's.
+        .filter(|n| !n.starts_with("@playpen-") && n.bytes().all(|b| b.is_ascii_graphic()))
+        .collect::<std::collections::BTreeSet<String>>();
+    // And by path; tried from inside, never written to.
+    real_abstract
+        .into_iter()
+        .chain(
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .and_then(|d| std::fs::read_dir(d).ok())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+                .map(|e| e.path().display().to_string()),
+        )
+        .chain(
+            std::iter::once("/run/dbus/system_bus_socket")
+                .filter(|p| Path::new(p).exists())
+                .map(str::to_owned),
+        )
+        .collect()
+}
+
+/// The command of the run `guard` holds: the shell in its tree.
+fn wait_for_shell(guard: &mut common::Guard) -> i32 {
+    let launcher = i32::try_from(guard.id()).unwrap_or_else(|e| panic!("{e}"));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(r) = run_tree(launcher).iter().find(|r| comm(r.pid) == "sh") {
+            return r.pid;
+        }
+        if Instant::now() >= deadline || guard.try_wait().ok().flatten().is_some() {
+            let out = guard.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+            panic!(
+                "the command never started: {}{}",
+                text(&out.stdout),
+                text(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A host listener at `p` (`@NAME` for the abstract namespace), any user
+/// allowed by its mode, shown to accept a connection (the control).
+fn host_listener(p: &str) -> Counted {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
+    let addr = p.strip_prefix('@').map_or_else(
+        || SocketAddr::from_pathname(p),
+        |n| SocketAddr::from_abstract_name(n.as_bytes()),
+    );
+    let addr = addr.unwrap_or_else(|e| panic!("{p}: {e}"));
+    let mut l =
+        Counted::new(UnixListener::bind_addr(&addr).unwrap_or_else(|e| panic!("bind {p}: {e}")));
+    if !p.starts_with('@') {
+        // Only Landlock or the root keeps the command out, not the mode.
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o777))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    UnixStream::connect_addr(&addr).unwrap_or_else(|e| panic!("control {p}: {e}"));
+    assert_eq!(l.accepted(), 1, "the control of {p} was not accepted");
+    l
+}
+
+/// Why `probe unix` did not connect to `t`, or that it did.
+fn refusal(results: &std::collections::BTreeMap<String, Option<String>>, t: &str) -> String {
+    match results.get(t) {
+        Some(Some(e)) => e.clone(),
+        Some(None) => format!("{t} CONNECTED"),
+        None => format!("{t} not tried"),
+    }
+}
+
+/// NET-03 under the native profile (bn-17q): the command cannot connect to
+/// a Unix socket of the host, while one it makes itself works.
+///
+/// Each host listener counts what it accepts, and each is shown reachable
+/// first (the control). From inside, with `--no-network`:
+/// - a pathname socket outside every grant is not in the root (`ENOENT`);
+/// - a pathname socket in a `--ro` grant, mode 777, is there and a socket,
+///   and Landlock refuses the connection (`EACCES`, `RESOLVE_UNIX` is not
+///   granted on grants): a missing path alone does not pass this case;
+/// - an abstract socket of the host's network namespace does not exist in
+///   the sandbox's (`ECONNREFUSED`);
+/// - an abstract socket in the sandbox's own network namespace, made by a
+///   process outside the command's Landlock domain, is refused by
+///   Landlock's abstract-socket scope (`EPERM`);
+/// - the host's own listening abstract sockets (an X server's, say) and
+///   its sockets in `XDG_RUNTIME_DIR` (the session bus and the like) do not
+///   connect. Nothing is sent to them.
+///
+/// The twin: the command's own pathname socket in its `/tmp` and its own
+/// abstract socket connect. After the run no listener of the test has
+/// accepted anything past its control.
+#[test]
+fn native_cannot_connect_to_host_unix_sockets_and_connects_to_its_own() {
+    require_native!();
+    let grant = Scratch::new("unix-grant", 0o755);
+    let hidden = Scratch::new("unix-hidden", 0o755);
+    let in_grant = grant.0.join("in-grant.sock").display().to_string();
+    let outside = hidden.0.join("outside.sock").display().to_string();
+    let at_host = format!("@{}", unique("abstract-host"));
+    let mut listeners: Vec<(String, Counted)> = [&in_grant, &outside, &at_host]
+        .into_iter()
+        .map(|p| (p.clone(), host_listener(p)))
+        .collect();
+    let real = host_unix_endpoints();
+    let at_netns = format!("@{}", unique("abstract-netns"));
+    let own_name = format!("@{}", unique("abstract-own"));
+    let own_path = "/tmp/own.sock".to_owned();
+    let mut tries = vec![
+        in_grant.clone(),
+        outside.clone(),
+        at_host.clone(),
+        at_netns.clone(),
+        own_path.clone(),
+        own_name.clone(),
+    ];
+    tries.extend(real.iter().cloned());
+    // The command waits for the test's go, says what it sees of the two
+    // pathname sockets, then tries every endpoint.
+    let script = "i=0; while [ ! -e \"$1/ready\" ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; sleep 0.05; done\n\
+        if [ -S \"$2\" ]; then echo in_grant=socket >&2; else echo in_grant=absent >&2; fi\n\
+        if [ -e \"$3\" ]; then echo outside=present >&2; else echo outside=absent >&2; fi\n\
+        shift 3; exec \"$@\"";
+    let mut cmd = Command::new(bin());
+    cmd.args(["run", "--profile", "native", "--no-network", "--ro"])
+        .arg(&grant.0)
+        .args(["--ro", bin(), "--", "sh", "-c", script, "sh"])
+        .arg(&grant.0)
+        .args([&in_grant, &outside])
+        .args([
+            bin(),
+            "probe",
+            "unix",
+            "--listen",
+            &own_path,
+            "--listen",
+            &own_name,
+        ]);
+    for t in &tries {
+        cmd.args(["--try", t]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut guard = common::Guard::spawn(&mut cmd).unwrap_or_else(|e| panic!("{e}"));
+    let sh = wait_for_shell(&mut guard);
+    let netns_abstract = abstract_listener_in_netns_of(sh, &at_netns[1..])
+        .unwrap_or_else(|e| panic!("cannot listen in the sandbox's network namespace: {e}"));
+    listeners.push((at_netns.clone(), netns_abstract));
+    for (p, l) in &mut listeners {
+        assert_eq!(l.accepted(), 1, "the control of {p}");
+    }
+    std::fs::write(grant.0.join("ready"), "").unwrap_or_else(|e| panic!("{e}"));
+    let out = guard.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    let results = unix_probe_results(&stdout);
+    // What each endpoint answered, for the log.
+    eprintln!("{stdout}");
+    // The twin: the command's own sockets work.
+    for own in [&own_path, &own_name] {
+        assert_eq!(results.get(own), Some(&None), "own {own}: {stdout}{stderr}");
+    }
+    // In the grant the socket is there; outside every grant it is not.
+    assert_eq!(line_of(&stderr, "in_grant="), "socket", "{stderr}");
+    assert_eq!(line_of(&stderr, "outside="), "absent", "{stderr}");
+    for (t, errno, why) in [
+        // Visible, refused by Landlock's RESOLVE_UNIX.
+        (&in_grant, "EACCES", "in a --ro grant"),
+        // Not in the root.
+        (&outside, "ENOENT", "outside the grants"),
+        // The host's abstract namespace is not the sandbox's.
+        (&at_host, "ECONNREFUSED", "host abstract"),
+        // In the sandbox's namespace, outside the domain: Landlock's scope.
+        (&at_netns, "EPERM", "abstract outside the domain"),
+    ] {
+        let e = refusal(&results, t);
+        assert!(e.contains(errno), "{why}: {e}\n{stdout}{stderr}");
+    }
+    for r in &real {
+        assert!(
+            matches!(results.get(r), Some(Some(_))),
+            "a host socket {r}: {}\n{stdout}{stderr}",
+            refusal(&results, r)
+        );
+    }
+    // And from outside: no listener accepted anything past its control.
+    for (p, l) in &mut listeners {
+        assert_eq!(
+            l.accepted(),
+            1,
+            "{p} accepted a connection from the command"
+        );
+    }
+}
+
 /// One native run of `script` with `PLAYPEN_TEST_OPEN_DIR=on`, a granted
 /// directory and a workspace copy: its standard output and error.
 fn open_dir_run(grant: &Path, workspace: &Path, script: &str) -> (String, String) {

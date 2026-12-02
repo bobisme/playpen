@@ -152,8 +152,10 @@ const NATIVE_ROWS: &[Row] = &[
     Row {
         id: "NET-03-host-unix-sockets",
         claim: "host Unix sockets are unreachable under the native profile",
-        cases: &[],
-        pending: Some("bn-17q"),
+        cases: &[native(
+            "native_cannot_connect_to_host_unix_sockets_and_connects_to_its_own",
+        )],
+        pending: None,
         prerequisites: &[],
     },
     Row {
