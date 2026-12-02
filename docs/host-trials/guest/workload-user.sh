@@ -63,6 +63,33 @@ mv "$ORT" "$ORT.held-back" || { echo "### cannot move the ONNX Runtime cache awa
 cache_state qualify-without-onnx-cache absent
 step qualify-without-onnx-cache "$P" qualify --profile native --source "$HOME/src/playpen" --bones "$HOME/src/bones" --format json
 mv "$ORT.held-back" "$ORT" || { echo "### cannot put the ONNX Runtime cache back"; exit 1; }
+# What the native root shows of the system's tools, and a confined build of
+# the workload with its whole output: qualify keeps only the last lines of a
+# failed case (bn-10hk). Evidence only; neither changes the result check.
+# shellcheck disable=SC2016
+step native-tools "$P" run --profile native --no-network -- sh -c '
+for t in awk cc c++ ld make pkg-config python3 perl git; do
+    printf "%s: %s -> %s\n" "$t" "$(command -v "$t" || echo missing)" "$(readlink -f "$(command -v "$t")")"
+done
+awk "BEGIN { print \"awk=ok\" }"
+printf "int main(void) { return 0; }\n" >/tmp/h.c && cc -o /tmp/h /tmp/h.c && /tmp/h && echo cc=ok
+printf "int main() { return 0; }\n" >/tmp/h.cc && c++ -o /tmp/hh /tmp/h.cc && /tmp/hh && echo c++=ok
+python3 -I -c "print(\"python3=ok\")"
+perl -e "print qq(perl=ok\n)"
+ls -A /etc
+'
+step native-build "$P" run --profile native --workspace-copy "$HOME/src/bones" --no-network \
+    --ro "$HOME/.cargo/registry" --ro "$HOME/.cargo/git" --ro "$HOME/.rustup" --ro "$ORT" \
+    -- cargo build --offline --locked
+# The alternatives test of tests/native.rs in the trusted source, with the
+# installed playpen (bn-10hk). A planted binary elsewhere would not do: on
+# Ubuntu the AppArmor profile lets only /usr/local/bin/playpen make user
+# namespaces.
+if grep -q native_runs_a_command_reached_through_etc_alternatives "$HOME/src/playpen/tests/native.rs"; then
+    step alternatives-test env PLAYPEN_BIN="$P" cargo test \
+        --manifest-path "$HOME/src/playpen/Cargo.toml" --offline --locked --test native -- \
+        --exact native_runs_a_command_reached_through_etc_alternatives --nocapture
+fi
 df -h "$HOME"
 # A nonzero qualify is evidence, not a failure of this script; a run that
 # left no exit status is.

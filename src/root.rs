@@ -8,7 +8,9 @@
 //! - `/usr` read-only, and `bin`, `lib`, `lib64` and `sbin` as the host has
 //!   them: the same links on a merged-`/usr` host, read-only binds otherwise;
 //! - `/etc` with only the files Playpen writes: `passwd` and `group` naming
-//!   the command's user, and the resolver files of the DNS stub;
+//!   the command's user, the resolver files of the DNS stub, and, where the
+//!   host has `/etc/alternatives`, the symbolic links in it, made again with
+//!   the same targets ([`copy_alternatives`]; bn-10hk);
 //! - `/dev` on a tmpfs, with five device nodes bound from the host (a user
 //!   namespace cannot make device nodes), the `fd` links and `/dev/shm`;
 //!   with a private terminal, also `/dev/tty` and that one terminal at its
@@ -575,6 +577,46 @@ fn bind_terminal(dev_dir: &str, slave: RawFd) -> Result<(), String> {
     .map_err(|e| err("bind /dev/tty", e))
 }
 
+/// The links of the Debian family's alternatives system. On Debian and
+/// Ubuntu `/usr/bin/awk`, `cc`, `c++` and others are links to
+/// `/etc/alternatives/NAME`, itself a link to the program chosen; without
+/// it they are missing inside (bn-10hk).
+const ALTERNATIVES: &str = "/etc/alternatives";
+
+/// Makes `to` with a link for each symbolic link in the host's directory
+/// `from`, with the same name and target; nothing when the host has no
+/// such directory. Anything else in it (Debian keeps a `README` there) is
+/// left out, so the root holds link names and targets only, never a host
+/// file's contents. A target is resolved inside the root: one outside what
+/// the root shows leads to nothing.
+fn copy_alternatives(from: &str, to: &str) -> Result<(), String> {
+    match fs::symlink_metadata(from) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(err(&format!("stat {from}"), e)),
+    }
+    let entries = fs::read_dir(from).map_err(|e| err(&format!("read {from}"), e))?;
+    mkdir(to, 0o755)?;
+    for entry in entries {
+        let entry = entry.map_err(|e| err(&format!("read {from}"), e))?;
+        let is_link = entry
+            .file_type()
+            .map_err(|e| err(&format!("read {from}"), e))?
+            .is_symlink();
+        if !is_link {
+            continue;
+        }
+        let host = entry.path();
+        let target =
+            fs::read_link(&host).map_err(|e| err(&format!("readlink {}", host.display()), e))?;
+        let inside = std::path::Path::new(to).join(entry.file_name());
+        std::os::unix::fs::symlink(&target, &inside)
+            .map_err(|e| err(&format!("symlink {}", inside.display()), e))?;
+    }
+    Ok(())
+}
+
 /// Makes `home` and its parents below `build`: the parents 0755, the home
 /// 0700.
 fn make_home(build: &str, home: &str) -> Result<(), String> {
@@ -665,6 +707,7 @@ pub fn enter(
     if let Some(ns) = etc.nsswitch {
         write(&at("/etc/nsswitch.conf"), ns, 0o644)?;
     }
+    copy_alternatives(ALTERNATIVES, &at(ALTERNATIVES))?;
 
     make_dev(&at("/dev"), terminal)?;
 
@@ -849,6 +892,52 @@ mod tests {
             broker: None,
         })
         .map(|_| ())
+    }
+
+    /// The host's alternatives links are made again with their targets,
+    /// and nothing else of the directory is (bn-10hk); a host without the
+    /// directory gets none.
+    #[test]
+    fn alternatives_links_are_copied_and_nothing_else() {
+        let base =
+            std::env::temp_dir().join(format!("playpen-alternatives-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let host = base.join("host");
+        fs::create_dir_all(host.join("subdir")).unwrap_or_else(|e| panic!("{e}"));
+        fs::write(host.join("README"), "host file").unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink("/usr/bin/mawk", host.join("awk"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink("/usr/bin/gcc", host.join("cc"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let path = |p: &std::path::Path| p.to_str().unwrap_or_else(|| panic!("UTF-8")).to_owned();
+        let inside = base.join("inside");
+        copy_alternatives(&path(&host), &path(&inside)).unwrap_or_else(|e| panic!("{e}"));
+        let mut names: Vec<String> = fs::read_dir(&inside)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .map(|e| {
+                e.unwrap_or_else(|e| panic!("{e}"))
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(names, ["awk", "cc"]);
+        for (name, target) in [("awk", "/usr/bin/mawk"), ("cc", "/usr/bin/gcc")] {
+            assert_eq!(
+                fs::read_link(inside.join(name)).unwrap_or_else(|e| panic!("{e}")),
+                std::path::Path::new(target)
+            );
+        }
+        let none = base.join("none");
+        copy_alternatives(&path(&base.join("absent")), &path(&none))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            fs::symlink_metadata(&none).is_err(),
+            "made {}",
+            none.display()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

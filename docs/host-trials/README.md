@@ -513,6 +513,7 @@ Serial logs: Arch `2edda1d0…` (the second guest), `bbb2a45b…` (the third), `
    as advice of type `export-failed`; a missing toolchain is a missing
    prerequisite, not a failed export.
 9. **On Ubuntu the native private root breaks `/etc/alternatives` links.**
+   (Fixed by bn-10hk; below.)
    The run's `/etc` holds only the files Playpen writes (src/root.rs), so
    every program reached through `/etc/alternatives` is missing inside:
    `awk` (`sh: 11: awk: not found` in `OBJ-01`), and likely `cc`, which
@@ -520,6 +521,43 @@ Serial logs: Arch `2edda1d0…` (the second guest), `bbb2a45b…` (the third), `
    while the control builds (the build error itself is cut from the
    case's detail; not verified). Arch has no alternatives links, and the
    same build passes there.
+
+### Ubuntu 26.10 again, with `/etc/alternatives` in the root (bn-10hk)
+
+On 2026-12-02, two more 26.10 guests (12 CPUs, 24 GiB) ran the
+`ubuntu2610-workload` stage with the steps after the two qualify runs that
+`workload-user.sh` now has: the system tools under the native profile, a
+confined `cargo build --offline --locked` of the Bones checkout with its
+whole output, and the alternatives test of `tests/native.rs`.
+
+Before the fix (the inputs disk above, bundle of `bed1882`): inside,
+`awk`, `cc` and `c++` were `missing`, and the confined build failed with
+``error: linker `cc` not found`` and ``= note: No such file or directory (os
+error 2)``, then `could not compile` for the build scripts of quote,
+proc-macro2, serde_core, libc and serde (exit 101). So defect 9's cause is
+the one it guessed: rustc links build scripts with `cc`, which Ubuntu
+reaches only through `/etc/alternatives/cc`. The qualify rows were as
+above. Serial log `d2cc30db…`.
+
+After the fix (bundle of `9ba4970`, SHA-256 `a814f16c…`, a new inputs disk
+`e045e58b…`): inside, `awk` led to `/usr/bin/gawk`, `cc` and `c++` to
+`x86_64-linux-gnu-gcc-15` and `g++-15`; a C and a C++ program compiled
+and ran; `python3` and `perl` ran; `/etc` listed `alternatives group hosts
+nsswitch.conf passwd resolv.conf`. The confined Bones build finished (20
+s), and the alternatives test passed with the installed playpen. In the
+first qualify (171 s, exit 1), each `OBJ-01` case reported `ok`; the row
+and every other row still failed with `cargo exited 101 after reporting
+ok`, because `OBJ-02`'s bind-alias test fails in the same `cargo test`
+(the `/etc/subuid` fixture above; bn-1mxw). `WORKLOAD-bones-offline`
+was `incomplete`: its three cases passed, `unverified` only because the
+same failure fails the selection check. The second qualify's workload row
+was `unsupported` as before, and the result check passed. No
+`ld.so.cache` or `ld.so.conf.d` was needed. Serial log `9b2e29e3…`.
+
+A planted binary of `9ba4970` without the links, installed as
+`/usr/local/bin/playpen` in an overlay of the second guest's disk (where
+else the AppArmor profile refuses it its user namespaces), failed the
+alternatives test: `sh: 1: awk: not found`. Serial log `9918f17c…`.
 
 ## Not tried, or not verified
 

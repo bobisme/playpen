@@ -1340,6 +1340,20 @@ fn host_top_dirs() -> Vec<&'static str> {
         .collect()
 }
 
+/// What `ls -A /etc` lists inside: the files Playpen writes, and
+/// `alternatives` where the host has that directory (bn-10hk).
+fn expected_etc() -> String {
+    let mut etc = vec!["group", "hosts", "passwd", "resolv.conf"];
+    if Path::new("/etc/nsswitch.conf").exists() {
+        etc.push("nsswitch.conf");
+    }
+    if std::fs::symlink_metadata("/etc/alternatives").is_ok_and(|m| m.is_dir()) {
+        etc.push("alternatives");
+    }
+    etc.sort_unstable();
+    etc.join(" ")
+}
+
 #[test]
 fn native_sees_only_the_root_playpen_built() {
     require_native!();
@@ -1400,12 +1414,7 @@ fn native_sees_only_the_root_playpen_built() {
         format!("tmpfs {}", 20 * (want.len() + 2)),
         "{stdout}"
     );
-    let mut etc = vec!["group", "hosts", "passwd", "resolv.conf"];
-    if Path::new("/etc/nsswitch.conf").exists() {
-        etc.push("nsswitch.conf");
-    }
-    etc.sort_unstable();
-    assert_eq!(line("etc:"), etc.join(" "), "{stdout}");
+    assert_eq!(line("etc:"), expected_etc(), "{stdout}");
     // The caller's home path is an empty private directory of the command's
     // (bn-vsa): nothing of the caller's home is in it.
     assert_eq!(line("home:"), "0 user 700", "{stdout}");
@@ -1450,6 +1459,79 @@ fn native_sees_only_the_root_playpen_built() {
         "{stdout}"
     );
     assert!(stdout.contains("lookup=0"), "{stdout}");
+}
+
+/// The symbolic links of the host's `/etc/alternatives`, by name, with
+/// their targets; `None` where the host has no such directory.
+fn host_alternatives() -> Option<Vec<(String, PathBuf)>> {
+    let entries = std::fs::read_dir("/etc/alternatives").ok()?;
+    let mut links: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        .filter_map(|e| {
+            let target = std::fs::read_link(e.path()).ok()?;
+            Some((e.file_name().to_string_lossy().into_owned(), target))
+        })
+        .collect();
+    links.sort();
+    Some(links)
+}
+
+/// On Debian and Ubuntu, `/usr/bin/awk` is a link to `/etc/alternatives/awk`,
+/// a link to the awk chosen (bn-10hk): inside, the same chain leads to the
+/// same program, and `awk` runs. `/etc/alternatives` holds the host's links,
+/// with the same targets, and nothing else of the host's directory. Where
+/// the host has no `/etc/alternatives` with an `awk` link that `/usr/bin/awk`
+/// reaches, SKIPPED (a fixture of one on such a host needs a mount over the
+/// host's `/etc`, not done here).
+#[test]
+fn native_runs_a_command_reached_through_etc_alternatives() {
+    require_native!();
+    let Some(links) = host_alternatives() else {
+        eprintln!("SKIPPED: this host has no /etc/alternatives");
+        return;
+    };
+    let chain = std::fs::read_link("/usr/bin/awk").ok();
+    let Some((_, awk_target)) = links.iter().find(|(n, _)| n == "awk") else {
+        eprintln!("SKIPPED: this host's /etc/alternatives has no awk link");
+        return;
+    };
+    if chain.as_deref() != Some(Path::new("/etc/alternatives/awk")) {
+        eprintln!("SKIPPED: /usr/bin/awk is not a link to /etc/alternatives/awk here");
+        return;
+    }
+    let script = "awk 'BEGIN { print \"awk=\" 6 * 7 }'; \
+         echo \"usr=$(readlink /usr/bin/awk)\"; echo \"link=$(readlink /etc/alternatives/awk)\"; \
+         for n in /etc/alternatives/* /etc/alternatives/.[!.]*; do \
+           if test -L \"$n\"; then printf 'entry %s %s\\n' \"${n##*/}\" \"$(readlink \"$n\")\"; \
+           elif test -e \"$n\"; then echo \"not_a_link=$n\"; fi; done";
+    let out = run("native", &["--no-network", "--", "sh", "-c", script]);
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(stdout.lines().any(|l| l == "awk=42"), "{stdout}{stderr}");
+    assert!(
+        stdout.lines().any(|l| l == "usr=/etc/alternatives/awk"),
+        "{stdout}"
+    );
+    assert_eq!(
+        line_of(&stdout, "link="),
+        awk_target.to_string_lossy(),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("not_a_link="), "{stdout}");
+    let mut inside: Vec<String> = stdout
+        .lines()
+        .filter_map(|l| l.strip_prefix("entry "))
+        .map(str::to_owned)
+        .collect();
+    inside.sort();
+    let mut want: Vec<String> = links
+        .iter()
+        .map(|(n, t)| format!("{n} {}", t.display()))
+        .collect();
+    want.sort();
+    assert_eq!(inside, want, "{stdout}");
 }
 
 #[test]
@@ -4032,7 +4114,7 @@ fn native_landlock_refuses_what_no_rule_grants() {
         ls / >/dev/null 2>&1; echo list_root=$?\n\
         for d in \"$HOME\" /tmp /var/tmp \"$PWD\"; do touch \"$d/w\" || echo own_failed=$d; done\n\
         touch \"$1/w\" 2>/dev/null; echo grant=$?\n\
-        cp /usr/bin/true /tmp/t && /tmp/t; echo exec_tmp=$?\n\
+        cp /usr/bin/true /tmp/true && /tmp/true; echo exec_tmp=$?\n\
         cat /etc/passwd >/dev/null; echo etc=$?\n\
         echo x >/dev/null; echo dev=$?\n\
         echo s >/dev/shm/x && cat /dev/shm/x >/dev/null && rm /dev/shm/x; echo shm=$?\n\

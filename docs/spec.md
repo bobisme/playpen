@@ -690,6 +690,20 @@ redirected keeps the caller's terminal, with no terminal device inside;
 `--new-session` gives none. The digest covers only the flag. There is no
 `/dev/ptmx` inside: the command cannot make terminals of its own.
 
+**The private root's `/etc` under `--profile native`.** It holds only
+what playpen writes for the run: `passwd` and `group` naming the
+command's user, and `hosts`, `resolv.conf` and `nsswitch.conf` as section
+7 gives them. Where the host has a directory `/etc/alternatives`, it also
+holds one, with a symbolic link of the same name and target for each
+symbolic link in the host's, and nothing else of that directory (Debian's
+`README` there is left out). Debian and Ubuntu reach `awk`, `cc`, `c++`
+and other programs through these links (`/usr/bin/awk` to
+`/etc/alternatives/awk` to `/usr/bin/mawk`, say); a target is resolved in
+the private root, so one outside what the root shows leads to nothing.
+The link names and targets are visible to the command. Nothing else of
+the host's `/etc` is in the root unless `--ro` grants it (`--ro /etc/ssl`,
+say).
+
 **Files under `--profile native`.** Landlock restricts the command's file
 access inside the private root, under the mounts and modes: read and
 execute in `/usr` (and `/bin`, `/lib`, `/lib64`, `/sbin`) and each `--ro`

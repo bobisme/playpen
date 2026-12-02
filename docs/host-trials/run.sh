@@ -412,8 +412,14 @@ stage_ubuntu2604hwe_trial() {
 #                  and runs guest/workload-user.sh under its user manager:
 #                  qualify --profile native --source --bones twice, first
 #                  with every input, then with the ONNX Runtime cache held
-#                  back (a planted missing input). The stage fails unless
-#                  check:NAME passes on its results
+#                  back (a planted missing input); then, as evidence that
+#                  the check does not read, the system tools and a build
+#                  of the workload under the native profile with their
+#                  whole output, and the alternatives test of
+#                  tests/native.rs with the installed playpen (bn-10hk). The
+#                  stage fails unless check:NAME passes on its results.
+#                  GUEST_CPUS and GUEST_MEM (MiB) size the guest (default
+#                  16 and 32768)
 # check:NAME       check results/NAME of a workload stage (see
 #                  check_workload_results; a nonzero qualify is evidence,
 #                  not a failure of the stage)
@@ -428,7 +434,7 @@ ORT_CACHE=${ORT_CACHE:-$HOME/.cache/ort.pyke.io}
 ARCH_TOOLS="gcc binutils make pkgconf git rustup python"
 UBUNTU_TOOLS="build-essential libssl-dev pkgconf git rustup python3"
 UBUNTU_README="uidmap nftables passt"
-WORKLOAD_QEMU=(qemu-system-x86_64 -nodefaults -machine q35,accel=kvm -cpu host -m 32768 -smp 16
+WORKLOAD_QEMU=(qemu-system-x86_64 -nodefaults -machine q35,accel=kvm -cpu host -m "${GUEST_MEM:-32768}" -smp "${GUEST_CPUS:-16}"
     -display none -no-reboot)
 ubuntu_codename() { case $1 in 2604) echo resolute ;; 2610) echo stonking ;; esac }
 

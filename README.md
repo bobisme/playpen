@@ -749,6 +749,11 @@ killed, `playpen cleanup` removes the copy it left.
 
 Know these before a first run:
 
+- The private `/etc` holds only `passwd`, `group` and the resolver files
+  playpen writes, and, on a host with `/etc/alternatives` (Debian,
+  Ubuntu), the links in it with the same targets, so `awk`, `cc` and the
+  other programs reached through them run. Nothing else of the host's
+  `/etc` is there unless you grant it.
 - The private `/etc` has no CA certificates. A TLS client that reads the
   host's trust store, such as `curl`, fails (`curl` exited 77), and
   playpen does not say why. Grant the store read-only: on Arch,

@@ -2400,7 +2400,7 @@ const NATIVE_WRITES: &str = "Landlock lets the command write only in its home, /
 /// paths they would act on are named as absent.
 fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
     let mut out = vec![format!(
-        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run; nothing else of the host's tree; {NATIVE_WRITES}, and keeps it from any host Unix socket",
+        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run, /etc with copies of the links in the host's /etc/alternatives where it has one; nothing else of the host's tree; {NATIVE_WRITES}, and keeps it from any host Unix socket",
         crate::root::home_for(std::env::var_os("HOME").as_deref()).display()
     )];
     let mut env = vec![
