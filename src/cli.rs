@@ -1472,15 +1472,9 @@ fn reap_at_launch() {
             return;
         }
     };
-    let deadline = std::time::Instant::now() + REAP_AT_LAUNCH;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            _ => break,
-        }
+    if ended_within(&child, REAP_AT_LAUNCH) {
+        let _ = child.wait();
+        return;
     }
     if let Ok(pid) = i32::try_from(child.id()) {
         let _ =
@@ -1491,6 +1485,58 @@ fn reap_at_launch() {
         "playpen: stopped removing what killed runs left after {} s; the rest waits for the next run or `playpen cleanup`",
         REAP_AT_LAUNCH.as_secs()
     );
+}
+
+/// Whether `child` has ended within `limit`, without reaping it, so its ID
+/// names it until it is waited for. Polls a pidfd: the launch goes on as
+/// soon as the child ends, and no thread is started, since the launcher
+/// must be single-threaded to create a user namespace (bn-1ho). A pidfd
+/// that cannot be had counts as not ended, so the child is stopped.
+fn ended_within(child: &std::process::Child, limit: std::time::Duration) -> bool {
+    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
+        return false;
+    };
+    // SAFETY: pidfd_open takes a process ID and flags and returns a new
+    // descriptor or -1.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    let Ok(fd) = i32::try_from(fd) else {
+        return false;
+    };
+    if fd < 0 {
+        return false;
+    }
+    // SAFETY: the descriptor was just returned and nothing else owns it.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    readable_within(limit, |ms| {
+        let mut fds = [nix::poll::PollFd::new(
+            fd.as_fd(),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(ms))
+    })
+}
+
+/// Calls `poll` with what is left of `limit` in milliseconds until it
+/// reports a ready descriptor (true) or `limit` has passed (false). An
+/// interrupted call is retried only while time is left, so a `poll` that
+/// is always interrupted, as under a filter that makes it fail with EINTR,
+/// still ends at the limit (review cr-236pg9). Any other error is false.
+fn readable_within(
+    limit: std::time::Duration,
+    mut poll: impl FnMut(u16) -> nix::Result<i32>,
+) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ms = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
+        match poll(ms) {
+            Ok(n) if n > 0 => return true,
+            Ok(_) | Err(nix::errno::Errno::EINTR) if left.is_zero() => return false,
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// `playpen cleanup`: 0 when nothing dead is left, 1 otherwise.
@@ -3489,6 +3535,27 @@ fn explicitly_missing(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A poll that is always interrupted ends at the limit (review
+    /// cr-236pg9); a ready descriptor ends it at once.
+    #[test]
+    fn an_always_interrupted_poll_ends_at_the_limit() {
+        let limit = std::time::Duration::from_millis(30);
+        let start = std::time::Instant::now();
+        let mut calls = 0_u64;
+        let ready = super::readable_within(limit, |_| {
+            calls += 1;
+            // A guard, so a loop that never ends fails rather than hangs.
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "never ended after {calls} calls"
+            );
+            Err(nix::errno::Errno::EINTR)
+        });
+        assert!(!ready);
+        assert!(start.elapsed() >= limit);
+        assert!(super::readable_within(limit, |_| Ok(1)));
+    }
+
     use super::*;
 
     /// No IDs without the stage's report and exec evidence; a ceiling

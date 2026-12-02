@@ -223,7 +223,7 @@ pub fn count((_, uc): Range, (_, gc): Range) -> u32 {
 /// supplementary group IDs.
 #[derive(Debug, Default)]
 pub struct Processes {
-    ids: Vec<(Vec<u32>, Vec<u32>)>,
+    ids: Vec<Ids>,
 }
 
 impl Processes {
@@ -236,25 +236,37 @@ impl Processes {
     /// ended meanwhile is skipped.
     pub fn read() -> Result<Self, String> {
         hidepid()?;
-        let mut ids = Vec::new();
-        for pid in numbered(Path::new("/proc"))?.unwrap_or_default() {
-            // Credentials are per thread (review cr-8nrpc0): every thread's
-            // are read, not the leader's only.
-            let tasks = Path::new("/proc").join(&pid).join("task");
-            for tid in threads(Path::new("/proc"), &pid)? {
-                let path = tasks.join(tid).join("status");
-                let text = match std::fs::read_to_string(&path) {
-                    Ok(t) => t,
-                    // Ended meanwhile: gone, which is what is asked.
-                    Err(e) if gone(&e) => continue,
-                    Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
-                };
-                ids.push(status_ids(&text).ok_or_else(|| {
-                    format!("{} gives no complete user and group IDs", path.display())
-                })?);
+        Self::read_in(Path::new("/proc"))
+    }
+
+    /// Reads the `/proc` at `proc`: every thread of every process.
+    fn read_in(proc: &Path) -> Result<Self, String> {
+        let pids = numbered(proc)?.unwrap_or_default();
+        // The kernel writes each status as it is read, which is most of a
+        // reading's time (bn-1ho), so a few threads share the processes;
+        // every one of them is still read.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, READERS);
+        let share = pids.len().div_ceil(workers).max(1);
+        let before = crate::sandbox::thread_count()?;
+        let read = std::thread::scope(|scope| {
+            // Every reader starts before any is joined.
+            let mut readers = Vec::new();
+            for part in pids.chunks(share) {
+                readers.push(scope.spawn(move || read_part(proc, part)));
             }
-        }
-        Ok(Self { ids })
+            let mut ids = Vec::new();
+            for reader in readers {
+                let part = reader
+                    .join()
+                    .unwrap_or_else(|_| Err("a /proc reader failed".into()));
+                ids.extend(part?);
+            }
+            Ok(Self { ids })
+        });
+        settle(before)?;
+        read
     }
 
     /// Whether a process runs as user ID `uid` or group ID `gid`.
@@ -278,6 +290,87 @@ impl Processes {
                     || g.iter().any(|&id| within(id, gs, gc, skip.min(gc)))
             })
             .count()
+    }
+}
+
+/// The most threads [`Processes::read`] reads `/proc` with.
+const READERS: usize = 8;
+
+/// Waits until this process has no more threads than `before`: a joined
+/// thread is counted until the kernel has finished removing it, and the
+/// launcher must be single-threaded to create a user namespace (bn-1ho).
+///
+/// # Errors
+/// When the count cannot be read or stays higher for a second.
+fn settle(before: u32) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let now = crate::sandbox::thread_count()?;
+        if now <= before {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the threads that read /proc have not ended: {now} threads, {before} before them"
+            ));
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+}
+
+/// A thread's user IDs and group IDs.
+type Ids = (Vec<u32>, Vec<u32>);
+
+/// Every thread's IDs of the processes `pids` under `proc`.
+fn read_part(proc: &Path, pids: &[std::ffi::OsString]) -> Result<Vec<Ids>, String> {
+    let mut ids = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+    for pid in pids {
+        // Credentials are per thread (review cr-8nrpc0): every thread's
+        // are read, not the leader's only.
+        let tasks = proc.join(pid).join("task");
+        for tid in threads(proc, pid)? {
+            let path = tasks.join(tid).join("status");
+            match read_proc(&path, &mut buf) {
+                Ok(()) => {}
+                // Ended meanwhile: gone, which is what is asked.
+                Err(e) if gone(&e) => continue,
+                Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+            }
+            let text =
+                std::str::from_utf8(&buf).map_err(|_| format!("{} is not text", path.display()))?;
+            ids.push(status_ids(text).ok_or_else(|| {
+                format!("{} gives no complete user and group IDs", path.display())
+            })?);
+        }
+    }
+    Ok(ids)
+}
+
+/// Reads a `/proc` file whole into `buf`. `/proc` gives no size, so this
+/// reads until the end rather than asking for one first, as
+/// `read_to_string` does (bn-1ho).
+fn read_proc(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut file = File::open(path)?;
+    buf.clear();
+    loop {
+        if buf.capacity() - buf.len() < 1024 {
+            buf.reserve(4096);
+        }
+        let start = buf.len();
+        buf.resize(buf.capacity(), 0);
+        match file.read(&mut buf[start..]) {
+            Ok(0) => {
+                buf.truncate(start);
+                return Ok(());
+            }
+            Ok(n) => buf.truncate(start + n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => buf.truncate(start),
+            Err(e) => {
+                buf.truncate(start);
+                return Err(e);
+            }
+        }
     }
 }
 
@@ -1028,6 +1121,53 @@ mod tests {
         assert_eq!(ids(u, g, 3), (165_532, 265_532));
         assert_eq!(count(u, g), SLOTS);
         assert_eq!(count((5, 3), (9, 70)), 3);
+    }
+
+    /// Every thread of every process is read, however the processes are
+    /// shared among the readers, and a status longer than one read is read
+    /// whole (bn-1ho).
+    #[test]
+    fn a_reading_sees_every_thread_of_every_process() {
+        let proc = std::env::temp_dir().join(format!("playpen-proc-{}", std::process::id()));
+        // More processes than readers times two, so each reader has more
+        // than one, with two threads each and an ID of their own.
+        let n: u32 = u32::try_from(READERS).unwrap_or(8) * 2 + 3;
+        let long: Vec<String> = (0..1500).map(|g| (70_000 + g).to_string()).collect();
+        for pid in 1..=n {
+            for (t, tid) in [pid, pid + 1000].into_iter().enumerate() {
+                let dir = proc
+                    .join(pid.to_string())
+                    .join("task")
+                    .join(tid.to_string());
+                std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+                let uid = 10_000 + pid * 2 + u32::try_from(t).unwrap_or(0);
+                // The last thread's groups make its status far longer than
+                // one read.
+                let groups = if pid == n && t == 1 {
+                    long.join(" ")
+                } else {
+                    String::new()
+                };
+                let status = format!(
+                    "Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\nGroups:\t{groups}\nVmRSS:\t1 kB\n"
+                );
+                std::fs::write(dir.join("status"), status).unwrap_or_else(|e| panic!("{e}"));
+            }
+        }
+        let read = Processes::read_in(&proc);
+        let _ = std::fs::remove_dir_all(&proc);
+        let procs = read.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(procs.ids.len(), usize::try_from(n * 2).unwrap_or(0));
+        for pid in 1..=n {
+            for t in 0..2 {
+                let uid = 10_000 + pid * 2 + t;
+                assert!(procs.runs_as(uid, u32::MAX), "thread {t} of {pid} not seen");
+            }
+        }
+        assert!(
+            procs.runs_as(u32::MAX, 71_499),
+            "the long status was cut short"
+        );
     }
 
     #[test]

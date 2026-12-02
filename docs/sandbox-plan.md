@@ -1147,6 +1147,8 @@ Where a native launch goes (an instrumented build, not committed, 20 launches, m
 
 **Against §19.3.** The p95 of the native launch is 131 ms above the default profile's in the second run, and the ceiling is 100 ms. The three stages that hold a reading of `/proc` (the cleanup process, the take with the preparation, the release with the teardown) take about 110 ms together; that is an upper bound for what the readings and the second process cost, since each stage does more, and the readings were not timed alone. No reading can stand in for another: the take must read after the cleanup has finished, since a process can come to hold an ID in between, and the release must read after the command and the workspace removal. What could shrink is the cost: the cleanup could run in the launcher's own process instead of a second one, and a reading could be made cheaper only if it still sees every thread's IDs. How much either saves is not measured.
 
+**After bn-1ho (2026-12-01).** `playpen cleanup --quiet` took 32 ms, nearly all of it reading every thread's `status` (4,485 threads): `read_to_string` asked each file's size, which `/proc` does not give, then read it in about seven pieces. A reading now reads each file into one reused buffer, about two reads each, and shares the processes among up to eight threads, each process still read whole; it returns only once those threads are gone, since the launcher must be single-threaded to create a user namespace (without that wait, 3 of 4 runs of the native tests were refused for it). The readings stay where they were. The launcher waits for its cleanup process on a pidfd instead of looking every 10 ms. Alone, `cleanup` went from 36.8 ms to 15.5 ms. 50 warm launches each, back to back, the machine loaded (load average 23 to 27): native p95 107.4 ms against the default profile's 29.1 ms, 78.3 ms added, inside the 100 ms ceiling; the old binary 175.2 ms against 31.2 ms, 144.0 ms added. Without limits, 81.1 ms p95.
+
 Each workload ran with `--workspace-copy TREE --no-network`, beside the same command unconfined on a copy of the tree.
 
 | Workload | Unconfined on a copy | Native | Notes |
@@ -1168,7 +1170,7 @@ The bones test compares a manifest of the host tree's contents before and after 
 
 **What this changes.**
 
-- **The launch ceiling is not met.** The benchmark test of §19.1 would fail today. Either the launcher runs the cleanup in its own process and each of the three readings gets cheaper, each still taken where it is now, or the ceiling moves; the breakdown (bn-7sg) decides with the user.
+- **The launch ceiling was not met.** The user chose to make the launch faster rather than move the ceiling; bn-1ho brought the added p95 to 78.3 ms (above).
 - **TLS needs the trust store.** `curl`, which reads the host's trust store under `/etc`, failed until the distribution's certificate directories were granted, and nothing said so. Clients that bring their own certificates were not tried. The README must say it; a named grant could be offered.
 - **A copy takes build outputs.** `--workspace-copy` of a Rust tree copies its `target/`. A way to leave paths out of the copy would make language servers and builds start in a fraction of the time.
 - **The memory default is close.** The bones build used 88% of the 8 GB default. A larger build needs `--memory-max`.
