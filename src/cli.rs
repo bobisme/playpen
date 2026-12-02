@@ -1631,6 +1631,7 @@ fn cleanup_json(
     complete: bool,
 ) -> serde_json::Value {
     use serde_json::json;
+    let ids_in = ids;
     let ids = ids.map(|ids| match ids {
         Ok(s) => json!({
             "freed": s.freed,
@@ -1643,15 +1644,43 @@ fn cleanup_json(
             "freed": [], "kept": [], "unjudged": [], "held": [], "error": e,
         }),
     });
-    let advice = if complete {
-        json!([])
-    } else {
-        json!([{
+    let elsewhere = match ids_in {
+        Some(Ok(s)) => elsewhere_by_dir(s),
+        _ => Vec::new(),
+    };
+    let here = reaped.left_something()
+        || match ids_in {
+            Some(Ok(s)) => !s.kept.is_empty() || !s.unjudged.is_empty(),
+            Some(Err(_)) => true,
+            None => false,
+        };
+    let mut advice = Vec::new();
+    if !complete && (here || elsewhere.is_empty()) {
+        advice.push(json!({
             "level": "warn",
             "type": "unfinished",
             "message": "Something killed runs left remains or could not be looked for: read not_removed, error and ids. Fix the cause named, then run playpen cleanup again.",
-        }])
-    };
+        }));
+    }
+    if !complete {
+        for (dir, _) in &elsewhere {
+            let command = cleanup_command(dir);
+            advice.push(json!({
+                "level": "warn",
+                "type": "elsewhere",
+                "runs_dir": dir.display().to_string(),
+                "command": command,
+                "message": format!(
+                    "A killed run left something under another cache's runs directory, {}, which this cleanup does not sweep: run {} to remove it and free its IDs.",
+                    dir.display(),
+                    command.as_deref().map_or_else(
+                        || "playpen cleanup with the XDG_CACHE_HOME whose runs directory that is".to_owned(),
+                        |c| format!("`{c}`"),
+                    )
+                ),
+            }));
+        }
+    }
     json!({
         "runs_dir": runs.map(|r| r.display().to_string()),
         "removed": reaped.removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
@@ -1659,9 +1688,48 @@ fn cleanup_json(
         "live": reaped.live,
         "error": reaped.error,
         "ids": ids,
+        "elsewhere": elsewhere.iter().map(|(dir, ids)| json!({
+            "runs_dir": dir.display().to_string(),
+            "command": cleanup_command(dir),
+            "ids": ids.iter().map(|(uid, why)| json!({"uid": uid, "error": why})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
         "complete": complete,
         "advice": advice,
     })
+}
+
+/// The dead runs' slots a sweep found naming other runs directories,
+/// grouped by runs directory, in the order first seen.
+fn elsewhere_by_dir(s: &crate::slots::Swept) -> Vec<(PathBuf, Vec<(u32, String)>)> {
+    let mut out: Vec<(PathBuf, Vec<(u32, String)>)> = Vec::new();
+    for (dir, uid, why) in &s.elsewhere {
+        match out.iter_mut().find(|(d, _)| d == dir) {
+            Some((_, ids)) => ids.push((*uid, why.clone())),
+            None => out.push((dir.clone(), vec![(*uid, why.clone())])),
+        }
+    }
+    out
+}
+
+/// The command that cleans the runs directory `runs` of another cache:
+/// `XDG_CACHE_HOME=CACHE playpen cleanup`, the cache quoted for a POSIX
+/// shell. `None` when `runs` is not a cache's `playpen/runs`, as no
+/// playpen names one.
+fn cleanup_command(runs: &Path) -> Option<String> {
+    if !runs.is_absolute() || !runs.ends_with("playpen/runs") {
+        return None;
+    }
+    let cache = runs.parent()?.parent()?.to_str()?;
+    let bare = !cache.is_empty()
+        && cache
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-+:,@%".contains(&b));
+    let cache = if bare {
+        cache.to_owned()
+    } else {
+        format!("'{}'", cache.replace('\'', "'\\''"))
+    };
+    Some(format!("XDG_CACHE_HOME={cache} playpen cleanup"))
 }
 
 /// Frees the IDs of killed runs once nothing of theirs is left (bn-3g9).
@@ -1703,7 +1771,33 @@ fn swept_outcome(s: &crate::slots::Swept, quiet: bool) -> (Vec<String>, bool) {
             ));
         }
     }
-    (lines, !s.kept.is_empty() || !s.unjudged.is_empty())
+    // Another cache's dead runs are its cleanup's; said, not swept
+    // (bn-20mt). Not said under --quiet, at launch, where it would repeat
+    // on every run; the exit status still says so.
+    if !quiet {
+        for (dir, ids) in elsewhere_by_dir(s) {
+            lines.push(format!(
+                "playpen: user ID(s) {}, which killed runs held, are kept for {}, the runs directory of another cache, which this cleanup does not sweep: {}; {}",
+                ids.iter()
+                    .map(|(uid, _)| uid.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                dir.display(),
+                ids.iter()
+                    .map(|(_, why)| why.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                cleanup_command(&dir).map_or_else(
+                    || "run playpen cleanup with the XDG_CACHE_HOME whose runs directory that is".to_owned(),
+                    |c| format!("run `{c}`"),
+                )
+            ));
+        }
+    }
+    (
+        lines,
+        !s.kept.is_empty() || !s.unjudged.is_empty() || !s.elsewhere.is_empty(),
+    )
 }
 
 /// The `--workspace-copy` host path, which the plan has only with one.
@@ -3808,6 +3902,7 @@ mod tests {
             kept: vec![(5, "a process still runs".to_owned())],
             held: vec![7],
             unjudged: vec![9],
+            elsewhere: Vec::new(),
         });
         let v = cleanup_json(
             Some(Path::new("/c/playpen/runs")),
@@ -3832,6 +3927,66 @@ mod tests {
         let v = cleanup_json(None, &Reaped::default(), None, true);
         assert_eq!(v["ids"], serde_json::Value::Null, "{v}");
         assert_eq!(v["advice"], serde_json::json!([]), "{v}");
+    }
+
+    /// A dead run's slot of another cache leaves cleanup unfinished, said
+    /// except under --quiet, with the runs directory and the command that
+    /// sweeps it in the JSON and its advice (bn-20mt).
+    #[test]
+    fn cleanup_names_another_caches_dead_runs_and_the_command_for_them() {
+        use crate::reap::Reaped;
+        use crate::slots::Swept;
+        let a = PathBuf::from("/c/a b/playpen/runs");
+        let swept = Swept {
+            elsewhere: vec![
+                (a.clone(), 5, "a process still runs".to_owned()),
+                (a, 6, "a copy is left".to_owned()),
+            ],
+            ..Swept::default()
+        };
+        let command = "XDG_CACHE_HOME='/c/a b' playpen cleanup";
+        let (lines, unfinished) = swept_outcome(&swept, false);
+        assert!(unfinished);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("user ID(s) 5, 6"), "{lines:?}");
+        assert!(lines[0].contains("/c/a b/playpen/runs"), "{lines:?}");
+        assert!(lines[0].contains(command), "{lines:?}");
+        assert_eq!(swept_outcome(&swept, true), (Vec::new(), true));
+        let v = cleanup_json(
+            Some(Path::new("/c/b/playpen/runs")),
+            &Reaped::default(),
+            Some(&Ok(swept)),
+            false,
+        );
+        assert_eq!(
+            v["elsewhere"],
+            serde_json::json!([{
+                "runs_dir": "/c/a b/playpen/runs",
+                "command": command,
+                "ids": [
+                    {"uid": 5, "error": "a process still runs"},
+                    {"uid": 6, "error": "a copy is left"},
+                ],
+            }]),
+            "{v}"
+        );
+        // Only the other cache is unfinished: one advice entry, for it.
+        assert_eq!(v["advice"].as_array().map(Vec::len), Some(1), "{v}");
+        assert_eq!(v["advice"][0]["type"], "elsewhere", "{v}");
+        assert_eq!(v["advice"][0]["runs_dir"], "/c/a b/playpen/runs", "{v}");
+        assert_eq!(v["advice"][0]["command"], command, "{v}");
+        let v = cleanup_json(None, &Reaped::default(), None, true);
+        assert_eq!(v["elsewhere"], serde_json::json!([]), "{v}");
+        assert_eq!(
+            cleanup_command(Path::new("/h/.cache/playpen/runs")).as_deref(),
+            Some("XDG_CACHE_HOME=/h/.cache playpen cleanup")
+        );
+        assert_eq!(
+            cleanup_command(Path::new("/c/it's/playpen/runs")).as_deref(),
+            Some("XDG_CACHE_HOME='/c/it'\\''s' playpen cleanup")
+        );
+        assert_eq!(cleanup_command(Path::new("/odd")), None);
+        assert_eq!(cleanup_command(Path::new("")), None);
     }
 
     #[test]

@@ -340,6 +340,53 @@ pub fn assert_none_left(token: &str) {
     }
 }
 
+/// Whether a `playpen cleanup` of `cache` (without `--quiet`) left nothing
+/// of that cache: exit 0, or exit 1 where every line that says something is
+/// left names the runs directory of another cache (bn-20mt). The slots are
+/// shared by every run of the caller, so another test's killed run under
+/// its own cache can make this cleanup unfinished for a moment.
+///
+/// # Errors
+///
+/// Why the cleanup did not finish with `cache`.
+pub fn cleanup_done_here(out: &Output, cache: &std::path::Path) -> Result<(), String> {
+    let code = out.status.code();
+    if code == Some(0) {
+        return Ok(());
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    if code != Some(1) {
+        return Err(format!("cleanup exited {code:?}: {said}"));
+    }
+    let own = cache.join("playpen/runs").display().to_string();
+    let mut elsewhere = 0;
+    for line in said.lines() {
+        if line.contains("the runs directory of another cache") {
+            if line.contains(&format!(" {own}, ")) {
+                return Err(format!(
+                    "cleanup named its own runs directory as another's: {said}"
+                ));
+            }
+            elsewhere += 1;
+        } else if [
+            "cannot",
+            "stays out of use",
+            "not judged",
+            "stopped removing",
+        ]
+        .iter()
+        .any(|w| line.contains(w))
+        {
+            return Err(format!("cleanup left something in {own}: {said}"));
+        }
+    }
+    if elsewhere == 0 {
+        return Err(format!("cleanup exited 1 and named no other cache: {said}"));
+    }
+    eprintln!("cleanup of {own} was unfinished only for other caches: {said}");
+    Ok(())
+}
+
 // ------------------------------------------------- pseudo-terminal
 
 /// A new pseudo-terminal of 24 rows and 80 columns: (master, slave).

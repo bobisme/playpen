@@ -1698,12 +1698,11 @@ fn killing_the_launcher_mid_build_leaves_no_process_and_no_group() {
         .stdin(Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "confined run failed: cleanup after the killed run: {}{}",
-        text(&out.stdout),
-        text(&out.stderr)
-    );
+    common::cleanup_done_here(&out, &s.cache).unwrap_or_else(|e| {
+        panic!(
+            "confined run failed: cleanup after the killed run: {e}{}",
+            text(&out.stdout)
+        )
+    });
     confirm_selected(&s, file);
 }

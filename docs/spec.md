@@ -2233,10 +2233,20 @@ to `run-...`, so a run's directory never shows without its lock taken; a
 its lock is free. Each native run does the
 same as it starts, with `--quiet`, for at most 5 s.
 
+The IDs' locks are shared by every run of the caller, whatever its cache.
+A killed run's lock that names the runs directory of another cache, while
+its IDs still own a process or a copy there, or while another process
+held its lock throughout the sweep's retries though the run that had it
+has ended, is reported and not swept:
+that cache's cleanup removes it, from the command cleanup names
+(`XDG_CACHE_HOME=CACHE playpen cleanup`). A run alive under another
+cache is not reported.
+
 In every format the messages go to stderr: what was removed, what could
 not be removed and why, the IDs freed or kept, and, without `--quiet`, a
-line when nothing was left and one for each ID not judged. `--quiet` drops
-those two kinds of line only. Text and pretty print nothing on stdout.
+line when nothing was left, one for each ID not judged and one for each
+other cache's runs directory with killed runs left. `--quiet` drops those
+three kinds of line only. Text and pretty print nothing on stdout.
 
 JSON prints one object on stdout, with or without `--quiet`:
 
@@ -2248,8 +2258,9 @@ JSON prints one object on stdout, with or without `--quiet`:
 | `live` | number | the runs still alive, or being made, left alone |
 | `error` | string or null | why the runs directory could not be read; nothing was removed then. An absent runs directory is not an error |
 | `ids` | object or null | the IDs of killed runs (below); null when they were not looked at: the caller's subordinate ranges could not be read, `/run/user/UID` is absent or not the caller's alone, or the runs directory could not be found |
-| `complete` | boolean | true when nothing dead is known to be left: the exit status is 0 |
-| `advice` | array | empty when complete; otherwise one entry of type `unfinished` |
+| `elsewhere` | array of objects | the runs directories of other caches where killed runs left something, from their IDs' locks (below); empty when none or when the IDs were not looked at |
+| `complete` | boolean | true when nothing dead is known to be left, here or elsewhere: the exit status is 0 |
+| `advice` | array | empty when complete; otherwise one entry of type `unfinished` when something is left or unread in this runs directory or its IDs, and one entry of type `elsewhere` for each `elsewhere` object |
 
 `ids` has `freed` (user IDs released), `kept` (objects with `uid` and
 `error`: IDs that stay out of use), `unjudged` (user IDs whose lock another
@@ -2257,9 +2268,16 @@ playpen process held throughout; a later cleanup looks again), `held`
 (user IDs of runs alive now, left alone) and `error` (why the slots could
 not be read, else null).
 
+Each `elsewhere` object has `runs_dir`, `command` (the command that sweeps
+it, `XDG_CACHE_HOME=CACHE playpen cleanup` with the cache quoted for a
+POSIX shell; null when the runs directory is not a cache's `playpen/runs`)
+and `ids` (objects with `uid` and `error`: what is left of that ID). An
+`elsewhere` advice entry has `runs_dir`, `command` and `message`.
+
 Exit 0 means nothing that killed runs left remains. Exit 1 means something
-could not be read or removed, an ID stays out of use, or an ID was not
-judged: `not_removed`, `error` and `ids` say which.
+could not be read or removed, an ID stays out of use, an ID was not
+judged, or killed runs of another cache left something: `not_removed`,
+`error`, `ids` and `elsewhere` say which.
 
 ### 4.5 JSON report fields
 
