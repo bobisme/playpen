@@ -147,7 +147,7 @@ fn native(checked: &Checked) -> Option<Value> {
             "write_max": checked.write_max.map(|b| json!({"bytes": b.bytes, "inodes": b.inodes})),
         })
     });
-    Some(json!({
+    let mut native = json!({
         "profile": "native",
         "identity": if checked.workload.is_some() { "subordinate" } else { "caller" },
         "ro": path_set(&checked.grants),
@@ -155,7 +155,15 @@ fn native(checked: &Checked) -> Option<Value> {
         "workspace": workspace,
         "limits": checked.limits.map(|l| json!({"memory_max": l.memory_max, "tasks_max": l.tasks_max})),
         "env": env,
-    }))
+    });
+    // The tests' hook adds `/open` to the private root (bn-cwk), so a plan
+    // made without it does not match a run with it, nor the other way
+    // round (review bn-1gw F3). Absent without it, so the digests of plans
+    // made before stay valid.
+    if checked.test_open_dir == crate::sandbox::TestOpenDir::Present {
+        native["test_open_dir"] = json!(true);
+    }
+    Some(native)
 }
 
 fn digest(value: &Value) -> hallpass::Digest {
@@ -197,7 +205,7 @@ pub(super) fn match_pin(args: &RunArgs, checked: &Checked) -> Result<(), String>
 }
 
 /// What a v2 plan's `native` does not bind, said with every native preview.
-const NATIVE_LIMITS: &str = " Under --profile native the plan is playpen.plan.v2 and its native field binds the profile, the identity, the --ro paths and the files shown as readable copies, the workspace and its write bound, the ceilings, and each --env name with whether its value is the caller's or given; it does not bind --env values, the subordinate ID a run takes, or what the granted paths hold.";
+const NATIVE_LIMITS: &str = " Under --profile native the plan is playpen.plan.v2 and its native field binds the profile, the identity, the --ro paths and the files shown as readable copies, the workspace and its write bound, the ceilings, each --env name with whether its value is the caller's or given, and the tests' PLAYPEN_TEST_OPEN_DIR hook; it does not bind --env values, the subordinate ID a run takes, or what the granted paths hold.";
 
 pub(super) fn print(args: &RunArgs, format: Format) -> i32 {
     let scope = match check(args).and_then(|checked| {
@@ -263,6 +271,8 @@ mod tests {
         limits: Option<(u64, u64)>,
         /// Name and, for `NAME=VALUE`, the value.
         env: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+        /// `PLAYPEN_TEST_OPEN_DIR=on`.
+        open_dir: bool,
     }
 
     /// The authority the inputs give, worked out apart from `native`:
@@ -276,6 +286,7 @@ mod tests {
         Option<(bool, Vec<u8>, u64)>,
         Option<(u64, u64)>,
         BTreeMap<Vec<u8>, bool>,
+        bool,
     );
 
     fn model(i: &Inputs) -> Model {
@@ -293,6 +304,7 @@ mod tests {
                 .iter()
                 .map(|(n, v)| (n.clone(), v.is_some()))
                 .collect(),
+            i.open_dir,
         )
     }
 
@@ -367,6 +379,11 @@ mod tests {
                     memory_max,
                     tasks_max,
                 }),
+            test_open_dir: if i.open_dir {
+                crate::sandbox::TestOpenDir::Present
+            } else {
+                crate::sandbox::TestOpenDir::Absent
+            },
         }
     }
 
@@ -406,9 +423,10 @@ mod tests {
                 prop_oneof![Just(64u64), Just(4096u64)],
             )),
             proptest::collection::vec((name, value), 0..4),
+            any::<bool>(),
         )
             .prop_map(
-                |(native, subordinate, ro, copies, workspace, limits, env)| {
+                |(native, subordinate, ro, copies, workspace, limits, env, open_dir)| {
                     // Native inputs only where the profile takes them, as `check`.
                     Inputs {
                         native,
@@ -422,6 +440,7 @@ mod tests {
                         workspace: workspace.filter(|_| native),
                         limits: limits.filter(|_| native),
                         env,
+                        open_dir: native && open_dir,
                     }
                 },
             )
@@ -443,6 +462,7 @@ mod tests {
         TasksMax,
         AddEnv,
         EnvSource,
+        OpenDir,
     }
 
     fn change(before: &Inputs, what: &Change) -> Inputs {
@@ -455,6 +475,7 @@ mod tests {
                 o.copies.clear();
                 o.workspace = None;
                 o.limits = None;
+                o.open_dir = false;
             }
             Change::Identity => {
                 o.subordinate = !o.subordinate;
@@ -513,6 +534,11 @@ mod tests {
                 }
             }
             Change::AddEnv => o.env.push((b"NEW".to_vec(), None)),
+            // The hook exists only under the native profile.
+            Change::OpenDir => {
+                o.open_dir = !o.open_dir;
+                o.native |= o.open_dir;
+            }
             Change::EnvSource => {
                 let (name, value) = o
                     .env
@@ -547,6 +573,7 @@ mod tests {
             Just(Change::TasksMax),
             Just(Change::AddEnv),
             Just(Change::EnvSource),
+            Just(Change::OpenDir),
         ]
     }
 
@@ -630,6 +657,7 @@ mod tests {
             workspace: None,
             limits: None,
             env,
+            open_dir: false,
         }
     }
 
@@ -744,6 +772,7 @@ mod tests {
             workspace: None,
             limits: None,
             env: vec![(b"TOKEN".to_vec(), Some(b"secret-one".to_vec()))],
+            open_dir: false,
         };
         let p = plan(&default);
         assert_eq!(p["schema"], "playpen.plan.v1");

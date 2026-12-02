@@ -1427,8 +1427,11 @@ fn native_sees_only_the_root_playpen_built() {
         stdout.contains("192.0.2.1") && stdout.contains("lookup=0"),
         "{stdout}"
     );
+    // Every place the Landlock rules let it write (review bn-1gw F6).
+    let writes = "write only in its home, /tmp, /var/tmp, /dev/shm and its workspace, \
+                  and to the device nodes already in /dev";
     assert!(
-        stderr.contains("private root: the host's /usr read-only"),
+        stderr.contains("private root: the host's /usr read-only") && stderr.contains(writes),
         "{stderr}"
     );
     assert_eq!(before, after, "the caller's mount table changed");
@@ -3845,6 +3848,62 @@ fn native_refuses_an_unknown_open_dir_hook_value() {
         "{}",
         text(&out.stderr)
     );
+}
+
+/// The tests' `/open` hook is part of the plan (review bn-1gw F3): it
+/// changes the private root, so a plan made without it refuses a run with
+/// it, a plan made with it refuses a run without it, and a run pinned to
+/// the plan it was made under starts and has `/open`.
+#[test]
+fn the_open_dir_hook_is_bound_by_the_plan() {
+    require_native!();
+    let cmd = ["--no-network", "--", "test", "-d", "/open"];
+    let with = |c: &mut Command, on: bool| {
+        if on {
+            c.env("PLAYPEN_TEST_OPEN_DIR", "on");
+        } else {
+            c.env_remove("PLAYPEN_TEST_OPEN_DIR");
+        }
+    };
+    let plan = |on: bool| {
+        let mut c = Command::new(bin());
+        c.args(["plan", "--format", "json", "--profile", "native"])
+            .args(cmd);
+        with(&mut c, on);
+        let out = c.stdin(Stdio::null()).output().expect("plan");
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).expect("plan JSON")
+    };
+    let pinned = |digest: &str, on: bool| {
+        let mut c = Command::new(bin());
+        c.args(["run", "--profile", "native", "--expect-plan", digest])
+            .args(cmd);
+        with(&mut c, on);
+        c.stdin(Stdio::null()).output().expect("run")
+    };
+    let (without, hooked) = (plan(false), plan(true));
+    assert_eq!(hooked["plan"]["native"]["test_open_dir"], true, "{hooked}");
+    assert!(
+        without["plan"]["native"].get("test_open_dir").is_none(),
+        "{without}"
+    );
+    let digest = |p: &serde_json::Value| p["digest"].as_str().expect("digest").to_owned();
+    for (planned, on) in [(&without, true), (&hooked, false)] {
+        let out = pinned(&digest(planned), on);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "hook {on}: {stderr}");
+        assert!(stderr.contains("differs from current scope"), "{stderr}");
+    }
+    for (planned, on) in [(&without, false), (&hooked, true)] {
+        let out = pinned(&digest(planned), on);
+        // `test -d /open`: 0 with the hook, 1 without.
+        assert_eq!(
+            out.status.code(),
+            Some(i32::from(!on)),
+            "hook {on}: {}",
+            text(&out.stderr)
+        );
+    }
 }
 
 /// One native run with `--json` and `limits`: the exit code, the command's

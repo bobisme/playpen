@@ -492,16 +492,15 @@ fn prepare_as(
         fs::canonicalize(runs).map_err(|e| err(&format!("resolve {}", runs.display()), e))?;
     refuse_overlap(&made_at, source)?;
     let started = Instant::now();
-    let path = fresh_dir(runs)?;
+    let (path, lock) = fresh_dir(runs)?;
     let made = (|| {
-        let lock = lock_file(&path)?;
         let reflink = (kind == Kind::Overlay).then(|| (source.path.clone(), made_at.clone()));
         let copied = copy_into(source, &path, reflink)?;
         let meta = fs::symlink_metadata(path.join(TREE)).map_err(|e| err("inspect the copy", e))?;
-        Ok::<_, String>((lock, copied, meta))
+        Ok::<_, String>((copied, meta))
     })();
     match made {
-        Ok((lock, mut copied, meta)) => {
+        Ok((mut copied, meta)) => {
             copied.millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let tree = crate::grants::Object {
                 path: path.join(TREE),
@@ -550,20 +549,53 @@ fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-fn fresh_dir(runs: &Path) -> Result<PathBuf, String> {
+/// The prefix of a run's directory while it is made, before it holds its
+/// lock: [`crate::reap`] leaves such a directory alone until it is older
+/// than a launch takes to get that far.
+pub const FORMING_PREFIX: &str = "forming-";
+
+/// A new run directory below `runs`, the caller's alone, and its lock,
+/// held.
+///
+/// It is made and locked as `forming-...` and only then renamed to
+/// `run-...`: a directory with the `run-` prefix always has its lock held
+/// from the moment it can be seen, so [`crate::reap`], which takes a
+/// `run-` directory whose lock it can take for a dead run's, cannot remove
+/// it while it starts (review bn-1gw F4).
+fn fresh_dir(runs: &Path) -> Result<(PathBuf, fs::File), String> {
     use std::os::unix::fs::DirBuilderExt as _;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let path = runs.join(format!("run-{}-{stamp}", std::process::id()));
+    let name = format!("{}-{stamp}", std::process::id());
+    let forming = runs.join(format!("{FORMING_PREFIX}{name}"));
+    let path = runs.join(format!("run-{name}"));
     fs::DirBuilder::new()
         .mode(0o700)
-        .create(&path)
-        .map_err(|e| err(&format!("create {}", path.display()), e))?;
-    match private(&path) {
-        Ok(()) => Ok(path),
+        .create(&forming)
+        .map_err(|e| err(&format!("create {}", forming.display()), e))?;
+    let locked = private(&forming)
+        .and_then(|()| lock_file(&forming))
+        .and_then(|lock| {
+            nix::fcntl::renameat2(
+                nix::fcntl::AT_FDCWD,
+                &forming,
+                nix::fcntl::AT_FDCWD,
+                &path,
+                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
+            )
+            .map(|()| lock)
+            .map_err(|e| {
+                err(
+                    &format!("rename {} to {}", forming.display(), path.display()),
+                    e,
+                )
+            })
+        });
+    match locked {
+        Ok(lock) => Ok((path, lock)),
         Err(e) => {
-            let _ = fs::remove_dir(&path);
+            let _ = remove_run_dir(&forming);
             Err(e)
         }
     }
@@ -953,6 +985,59 @@ mod tests {
         fs::set_permissions(src.join("a"), fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|e| panic!("{e}"));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Review bn-1gw F4: a sweep for dead runs ([`crate::reap`]) running
+    /// in a loop the whole time run directories are made never takes one
+    /// of them: each launch gets its directory, which still has its lock.
+    /// A `run-` directory holds its lock from the moment it can be seen.
+    #[test]
+    fn a_sweep_never_takes_a_run_directory_being_made() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const LAUNCHES: usize = 20_000;
+        let base = tree("forming");
+        let runs = base.join("runs");
+        fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = {
+            let (stop, runs) = (Arc::clone(&stop), runs.clone());
+            std::thread::spawn(move || {
+                let mut sweeps = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    // What it reports removed is not checked: it can name a
+                    // directory this test removed after the sweep opened
+                    // its lock, which it then finds gone.
+                    let _ = crate::reap::reap(&runs);
+                    sweeps += 1;
+                }
+                sweeps
+            })
+        };
+        let mut lost = Vec::new();
+        for _ in 0..LAUNCHES {
+            match fresh_dir(&runs) {
+                Ok((path, lock)) => {
+                    if !path.join("lock").exists() {
+                        lost.push(format!("{}: its lock is gone", path.display()));
+                    }
+                    // Removed while the lock is still held, as a run does.
+                    let _ = remove_run_dir(&path);
+                    drop(lock);
+                }
+                Err(e) => lost.push(e),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let sweeps = sweeper.join().unwrap_or_else(|_| panic!("sweeper"));
+        let _ = fs::remove_dir_all(&base);
+        assert!(sweeps > 100, "only {sweeps} sweeps ran");
+        assert!(
+            lost.is_empty(),
+            "{} of {LAUNCHES} launches lost their directory during {sweeps} sweeps: {:?}",
+            lost.len(),
+            lost.iter().take(3).collect::<Vec<_>>()
+        );
     }
 
     #[test]

@@ -1275,6 +1275,15 @@ it would have exited 0. Any other status is kept: a command that exited 3
 gives 3, and one killed by SIGTERM 143. The report's `playpen_exit_status`
 holds the status playpen exits with.
 
+Under `--profile native`, an ID that cannot be freed after the run does
+not change the exit status either: the status says how the command ended.
+After the workspace is removed, playpen waits up to 5 s until no process
+runs as the run's IDs and no copy they own is left. When one still is,
+playpen says so on stderr and in the report's `workload_ids.release_error`,
+and the ID stays out of use until `playpen cleanup`, or a later native run
+as it starts, finds nothing of it left (see "IDs under `--profile
+native`").
+
 A stdout that cannot be written never changes an exit status. The listing commands (`rules`, `plan`, `suggest`, `doctor`, `compare`, `help`) stop writing at the first failed write and exit with the status they would have had, normally 0. With `--format json` and no `--report`, `run` loses the report when stdout is closed (`EPIPE` or `EIO`), says so on stderr, and exits with the status it would have had.
 
 With `--on-drop stop`, a run whose cut tripped never exits 0. That covers
@@ -1734,7 +1743,12 @@ run. `native` is computed from the same checked inputs the launch uses:
   "tasks_max"}` in bytes and tasks, defaults included;
 - `env`: one `{"name", "source"}` for each `--env` name, sorted by its
   bytes, from the last `--env` for that name, as at launch: `source` is
-  `"caller"` for `--env NAME` and `"given"` for `--env NAME=VALUE`.
+  `"caller"` for `--env NAME` and `"given"` for `--env NAME=VALUE`;
+- `test_open_dir`: `true` with `PLAYPEN_TEST_OPEN_DIR=on`, a hook for
+  playpen's own tests that adds a world-writable `/open` outside every
+  Landlock rule to the private root; absent without it, so older digests
+  stay valid. A plan made without the hook does not match a run with it,
+  and the other way round.
 
 The last `--env` for a name decides, under both profiles, and the earlier
 ones for that name have no effect. A last `--env NAME` that the caller does
@@ -2212,7 +2226,11 @@ its own `XDG_CACHE_HOME` (`$XDG_CACHE_HOME/playpen/runs`, or
 `~/.cache/playpen/runs` without an absolute one), from inside
 their ID mapping, then frees the IDs those runs held once nothing of
 theirs is left. A run still alive, or a directory without a lock made less
-than 60 s ago (a run being made), is not touched. Each native run does the
+than 60 s ago (a run being made), is not touched. A run makes its
+directory as `forming-...`, takes its lock there, and only then renames it
+to `run-...`, so a run's directory never shows without its lock taken; a
+`forming-...` directory is left alone for 60 s, and removed after that when
+its lock is free. Each native run does the
 same as it starts, with `--quiet`, for at most 5 s.
 
 In every format the messages go to stderr: what was removed, what could

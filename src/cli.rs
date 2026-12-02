@@ -836,6 +836,9 @@ struct Checked {
     env: Vec<crate::environ::EnvArg>,
     /// `--profile native`: the run's memory and task ceilings.
     limits: Option<crate::cgroup::Limits>,
+    /// `PLAYPEN_TEST_OPEN_DIR`, for the tests: it changes the private root,
+    /// so the plan binds it (review bn-1gw F3).
+    test_open_dir: sandbox::TestOpenDir,
 }
 
 /// With `--pass-broker`: the hallpass state directory the broker writes
@@ -2001,6 +2004,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         workload,
         env: inputs.env,
         limits: inputs.limits,
+        test_open_dir: sandbox::TestOpenDir::from_env(args.profile == Profile::Native)?,
     })
 }
 
@@ -2290,13 +2294,19 @@ fn stopping(cut: &sandbox::Cut) -> String {
     }
 }
 
+/// Where the native profile's Landlock rules let the command write
+/// ([`crate::landlock::native_rules`]), as the start line says it: every
+/// rule with a right beyond reading and executing, as the report lists
+/// them (review bn-1gw F6).
+const NATIVE_WRITES: &str = "Landlock lets the command write only in its home, /tmp, /var/tmp, /dev/shm and its workspace, and to the device nodes already in /dev (it cannot make new ones)";
+
 /// The start-line clauses about host paths under `--profile native`: the
 /// command's root holds nothing of the host's tree but `/usr` (read-only),
 /// so the masks and guards of the default profile are not applied, and the
 /// paths they would act on are named as absent.
 fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
     let mut out = vec![format!(
-        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run; nothing else of the host's tree; Landlock lets the command write only in its home, /tmp, /var/tmp and its workspace, and keeps it from any host Unix socket",
+        "private root: the host's /usr read-only, and /etc, /dev, /tmp and an empty home at {} made for the run; nothing else of the host's tree; {NATIVE_WRITES}, and keeps it from any host Unix socket",
         crate::root::home_for(std::env::var_os("HOME").as_deref()).display()
     )];
     let mut env = vec![
@@ -3380,10 +3390,8 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             .native
             .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
         env: checked.env.clone(),
-        // Checked in `check`; a value that no longer reads leaves the
-        // file rules on.
-        test_open_dir: sandbox::TestOpenDir::from_env(checked.native)
-            .unwrap_or(sandbox::TestOpenDir::Absent),
+        // As checked, and bound by the plan: the variable is not read again.
+        test_open_dir: checked.test_open_dir,
         limits: checked.limits,
     };
     if std::env::var_os(STOP_BEFORE_LAUNCH).is_some() {
@@ -3629,6 +3637,48 @@ mod tests {
     }
 
     use super::*;
+
+    /// The start line names every place the native Landlock rules let the
+    /// command write (review bn-1gw F6): each rule with a right beyond
+    /// reading and executing, a directory where files can be made by its
+    /// path (home and workspace by name), and `/dev`, where only the
+    /// nodes already there take writes, as the device nodes.
+    #[test]
+    fn the_start_line_names_every_place_landlock_lets_the_command_write() {
+        let (home, ws) = (Path::new("/home/u"), Path::new("/work/ws"));
+        let rules = crate::landlock::native_rules(home, &[PathBuf::from("/srv/grant")], Some(ws));
+        let mut writable = 0;
+        for (path, rights) in &rules {
+            let names = crate::landlock::right_names(*rights);
+            if names
+                .iter()
+                .all(|n| ["EXECUTE", "READ_FILE", "READ_DIR"].contains(n))
+            {
+                continue;
+            }
+            writable += 1;
+            let said = if path == home {
+                "its home".to_owned()
+            } else if path == ws {
+                "its workspace".to_owned()
+            } else if names.contains(&"MAKE_REG") {
+                path.display().to_string()
+            } else {
+                format!("the device nodes already in {}", path.display())
+            };
+            let listed = NATIVE_WRITES
+                .split([',', ' '])
+                .collect::<Vec<_>>()
+                .windows(said.split(' ').count())
+                .any(|w| w.join(" ") == said);
+            assert!(
+                listed,
+                "{} ({names:?}) is not named: {NATIVE_WRITES}",
+                path.display()
+            );
+        }
+        assert_eq!(writable, 6, "{rules:?}");
+    }
 
     /// No IDs without the stage's report and exec evidence; a ceiling
     /// count that could not be read leaves the list unknown, not empty

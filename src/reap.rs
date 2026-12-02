@@ -1,7 +1,9 @@
 //! Removing what killed native runs left (bn-3i2).
 //!
 //! A `--workspace-copy` run keeps its directory under [`runs_dir`] locked
-//! with `flock` for its lifetime ([`crate::workspace`]). When the launcher
+//! with `flock` for its lifetime ([`crate::workspace`]), from before the
+//! directory has its `run-` name: it is made and locked as `forming-...`
+//! and renamed after (review bn-1gw F4). When the launcher
 //! is killed, stage I never removes the copy, and the caller cannot: it
 //! belongs to a subordinate ID (plan §14.5). A directory whose lock can be
 //! taken belongs to a dead run. [`reap`] takes the lock and removes the
@@ -29,8 +31,13 @@ use nix::unistd::{ForkResult, Pid};
 
 use crate::workspace::{names, open_dir_beneath, remove_tree};
 
-/// A directory without a lock file is taken for one being made unless it
-/// is older than this.
+/// A directory without a lock file, or one whose name starts with
+/// [`FORMING_PREFIX`], is taken for one being made unless it is older than
+/// this. A run holds the lock of a `run-` directory from the moment
+/// the name appears ([`crate::workspace`]); a `forming-` directory may hold
+/// a lock not taken yet, so its lock says nothing until it is this old.
+///
+/// [`FORMING_PREFIX`]: crate::workspace::FORMING_PREFIX
 const FORMING: Duration = Duration::from_secs(60);
 
 /// What [`reap`] found and did.
@@ -121,7 +128,11 @@ pub fn reap(runs: &Path) -> Reaped {
     };
     let mut entries: Vec<OsString> = entries
         .into_iter()
-        .filter(|n| n.as_bytes().starts_with(b"run-"))
+        .filter(|n| {
+            n.as_bytes().starts_with(b"run-")
+                || n.as_bytes()
+                    .starts_with(crate::workspace::FORMING_PREFIX.as_bytes())
+        })
         .collect();
     entries.sort();
     for name in entries {
@@ -170,6 +181,18 @@ fn dead(runs: &OwnedFd, name: &OsStr) -> Result<Option<Dead>, String> {
         // Playpen makes directories only.
         return Err("it is not a directory, so not one playpen made".into());
     }
+    let age = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        .saturating_sub(u64::try_from(st.st_mtime).unwrap_or(0));
+    // Being made: its lock may exist before it is taken.
+    if name
+        .as_bytes()
+        .starts_with(crate::workspace::FORMING_PREFIX.as_bytes())
+        && age < FORMING.as_secs()
+    {
+        return Ok(None);
+    }
     let run =
         open_dir_beneath(runs, Path::new(name)).map_err(|e| format!("cannot open it: {e}"))?;
     let beneath = |file: &str, flags: OFlag| {
@@ -204,10 +227,6 @@ fn dead(runs: &OwnedFd, name: &OsStr) -> Result<Option<Dead>, String> {
             None
         }
         Err(Errno::ENOENT) => {
-            let age = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-                .saturating_sub(u64::try_from(st.st_mtime).unwrap_or(0));
             if age < FORMING.as_secs() {
                 return Ok(None);
             }
@@ -440,6 +459,37 @@ mod tests {
         assert_eq!(got.live, 1, "{got:?}");
         assert!(!cut.exists());
         assert!(forming.exists());
+        let _ = fs::remove_dir_all(&b);
+    }
+
+    /// A directory still named `forming-...` is being made: its lock may
+    /// not be taken yet, so it is left alone while it is young, and removed
+    /// once it is older than [`FORMING`] and its lock is free (review bn-1gw
+    /// F4).
+    #[test]
+    fn a_forming_directory_is_left_alone_until_it_is_old() {
+        let b = base("forming");
+        let runs = b.join("runs");
+        let prefix = crate::workspace::FORMING_PREFIX;
+        let young = runs.join(format!("{prefix}1-1"));
+        let old = runs.join(format!("{prefix}2-2"));
+        for d in [&young, &old] {
+            fs::create_dir(d).unwrap_or_else(|e| panic!("{e}"));
+            fs::write(d.join("lock"), "").unwrap_or_else(|e| panic!("{e}"));
+        }
+        let then = nix::sys::time::TimeSpec::new(1_000_000, 0);
+        nix::sys::stat::utimensat(
+            nix::fcntl::AT_FDCWD,
+            &old,
+            &then,
+            &then,
+            nix::sys::stat::UtimensatFlags::NoFollowSymlink,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let got = reap_within(&runs, 10);
+        assert_eq!(got.removed, vec![old.clone()], "{got:?}");
+        assert_eq!(got.live, 1, "{got:?}");
+        assert!(young.join("lock").exists() && !old.exists());
         let _ = fs::remove_dir_all(&b);
     }
 
