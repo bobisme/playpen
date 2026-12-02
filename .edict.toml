@@ -11,7 +11,7 @@ type = ["cli"]
 languages = ["rust"]
 default_agent = "playpen-dev"
 channel = "playpen"
-install_command = "just install"
+install_command = "cargo install --locked --path ."
 check_command = "cargo check"
 
 # Companion tools to enable

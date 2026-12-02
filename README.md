@@ -743,33 +743,34 @@ checks the separate ID in its `native:` rows. The report's
 is not an outside check of what the command did. After a run that was
 killed, `playpen cleanup` removes the copy it left.
 
-What was tested, on the Arch host in the table below (2026-11-30), with a
-release build: the test suite of a Rust workspace with 46 test binaries
-(about 2,500 tests, including an ONNX Runtime build that reads its
-download cache, granted with `--ro`) ended with the same result for each
-binary as an unconfined run on an identical copy, with the same
-toolchain; the host tree was unchanged afterwards; a write outside the
-workspace failed inside the run while the same write in the workspace
-succeeded; killing playpen mid-build left no process of the run and
-removed its cgroup. `tests/acceptance.rs` repeats these checks on a
-checkout you name. In disposable guests (docs/host-trials/), smaller
-checks passed (writes in a workspace copy succeeded and writes outside it
-failed, a memory ceiling killed the command, and the report listed every
-layer) on Arch with Linux 7.3.6, and on Ubuntu 26.10 with Linux 7.3.0
-once DESIGN.md's AppArmor profile was loaded. Without the profile,
-Ubuntu refused the run and named the AppArmor setting. Ubuntu 26.04 LTS
-(Linux 7.0) refused it for its Landlock ABI. For an account with no systemd
-user manager, only `--identity caller --without-limits` ran; the separate
-ID was refused. Not tested: a build on those hosts, a distribution without
-systemd, other architectures, and keeping anything the build produced: the
-copy is always discarded.
+Know these before a first run:
+
+- The private `/etc` has no CA certificates. A TLS client that reads the
+  host's trust store, such as `curl`, fails (`curl` exited 77), and
+  playpen does not say why. Grant the store read-only: on Arch,
+  `--ro /etc/ssl --ro /etc/ca-certificates` let `curl` fetch an `https://`
+  URL with nothing dropped. Other distributions' layouts were not tried.
+- A service on this host's own address (its LAN address, for example)
+  cannot be reached, even when approved: the sandbox has the host's
+  addresses, and playpen says so in a NOTE. See [Reach a test service on
+  this machine](#reach-a-test-service-on-this-machine).
+- The memory ceiling is 8G unless you set `--memory-max`. The Rust
+  workspace test below peaked at 7.05 GB; a larger build needs a higher
+  ceiling.
+- `--workspace-copy` copies the whole tree, build outputs included.
+  rust-analyzer on playpen's own tree waited 4.3 s for a copy of its
+  `target/` (36,397 files, 7.28 GB). Remove the outputs first, or use
+  `--workspace-overlay` where it works.
+
+Where this profile was tested, and what it does not claim, is under
+[Install](#install).
 
 ## Requirements
 
 - Linux with unprivileged user namespaces enabled (the default on most
   distributions; `playpen doctor` checks). On distributions that restrict
   them with AppArmor (Ubuntu 24.04 and later, for example), an
-  administrator must allow playpen; DESIGN.md shows a profile.
+  administrator must allow playpen with the profile under [Install](#install).
 - Landlock ABI 9 or later, to refuse host Unix sockets. On older kernels
   `--without-landlock` runs with weaker, mount-only hiding.
 - `nft` (nftables) and `pasta` (from the passt package). `--no-network`
@@ -875,6 +876,193 @@ requests arrived, and playpen reports which packets it dropped.
 The guest had no external network interface. Its test servers ran inside the
 guest. See the [guest qualification record](docs/qualification-second-linux.md)
 and the [qualification command reference](docs/spec.md#441-playpen-qualify).
+
+## Install
+
+There is no distribution package. On Ubuntu, install a release bundle; on
+Arch, install the bundle or build a pinned revision from source. Steps
+marked `sudo` need root once. `playpen doctor` then says what is missing.
+
+### From a release bundle
+
+A bundle is `playpen-VERSION-x86_64-linux-gnu.tar.gz`. It holds the
+binary (glibc, needs GLIBC_2.39), the AppArmor profile
+`apparmor/playpen`, `REVISION` (the commit it was built from) and
+`SHA256SUMS`. None is published yet: `packaging/build-release.sh` builds
+one from a clean checkout and prints its digest. Get the tarball's
+SHA-256 from a source you trust apart from the download. Then, in the
+directory that holds the download, copy the tarball into a new directory
+only you can write, check that copy and install from it. The commands
+are joined with `&&`, so a failed check stops before anything is
+extracted or installed:
+
+```sh
+d=$(mktemp -d) &&
+  cp playpen-0.2.0-x86_64-linux-gnu.tar.gz "$d/" &&
+  cd "$d" &&
+  echo 'SHA256  playpen-0.2.0-x86_64-linux-gnu.tar.gz' | sha256sum -c &&
+  tar -xzf playpen-0.2.0-x86_64-linux-gnu.tar.gz &&
+  cd playpen-0.2.0-x86_64-linux-gnu &&
+  sha256sum -c SHA256SUMS &&
+  sudo install -m 0755 playpen /usr/local/bin/playpen
+```
+
+This installs the binary at `/usr/local/bin/playpen`, the path the
+profile names, and leaves you in the bundle's directory. If you have a
+playpen checkout, `verify-release.sh` checks more than the digest; put
+it in place of the `sha256sum -c` line that names the tarball, with the
+checkout's path (here `CHECKOUT`) written out:
+
+```sh
+  CHECKOUT/packaging/verify-release.sh "$d/playpen-0.2.0-x86_64-linux-gnu.tar.gz" SHA256 REVISION &&
+```
+
+It runs nothing from the tarball. A pass proves that the tarball has
+that digest, holds only the expected four files with the expected modes,
+that they match `SHA256SUMS`, and that `REVISION` names the commit you
+gave. `REVISION` is the builder's claim: to tie the bundle to a commit,
+rebuild that commit with `packaging/build-release.sh` and compare the
+digests.
+
+The `.sha256` file published next to a tarball proves only that the
+download is whole: whoever can replace the tarball can replace it too.
+
+On Ubuntu, install the packages and load the profile, from the bundle's
+directory. `passt` is needed only for runs with network access. The
+profile grants `userns` to `/usr/local/bin/playpen` only: a binary
+elsewhere is refused, naming the AppArmor setting. Do not point the
+profile at a path you can write; it would let anything you put there
+create user namespaces.
+
+```sh
+sudo apt install uidmap nftables passt
+sudo install -m 0644 apparmor/playpen /etc/apparmor.d/playpen
+sudo apparmor_parser -r /etc/apparmor.d/playpen
+```
+
+On Arch, `newuidmap` is in the base system and no profile is needed:
+
+```sh
+sudo pacman -S --needed nftables passt
+```
+
+`--profile native` also needs a subordinate ID range for your account in
+`/etc/subuid` and `/etc/subgid` (`useradd -m` makes one on both
+distributions) and a systemd user manager, which a login session or
+`loginctl enable-linger` gives. Then check the host and run a command:
+
+```sh
+playpen doctor --mode offline
+playpen doctor
+playpen run --profile native --no-network -- true
+```
+
+Each `doctor` exits 0 when its mode works; its `native:` rows check what
+the profile needs. See [Check this host](#check-this-host).
+
+### From source on Arch
+
+The crate named `playpen` on crates.io is a different project: do not
+run `cargo install playpen`. Install a revision you chose, with the
+locked dependencies, from the repository or from a checkout at that
+revision:
+
+```sh
+cargo install --locked --git https://github.com/bobisme/playpen.git --rev REVISION
+cargo install --locked --path .
+```
+
+The binary goes to `~/.cargo/bin/playpen`. Install `nftables` and
+`passt` as above. Do not use this on Ubuntu: the profile would have to
+name a path you can write.
+
+### Uninstall
+
+Run `playpen cleanup` first. A killed native run can leave a copy owned
+by a subordinate ID under `~/.cache/playpen/runs`, which `rm` cannot
+remove and `playpen cleanup` can. Then remove the binary and, on Ubuntu,
+unload and remove the profile:
+
+```sh
+playpen cleanup
+sudo rm /usr/local/bin/playpen
+sudo apparmor_parser -R /etc/apparmor.d/playpen   # Ubuntu
+sudo rm /etc/apparmor.d/playpen                   # Ubuntu
+```
+
+For a source install, `cargo uninstall playpen` removes the binary.
+
+### Where the native profile was tested
+
+| Host | Kernel | Result |
+| --- | --- | --- |
+| Arch Linux | 7.3.6-arch1-2 | runs |
+| Ubuntu 26.10 | 7.3.0-11-generic | runs, once `uidmap` is installed and the profile loaded |
+| Ubuntu 26.04 LTS, HWE edge kernel | 7.3.0-10.10~26.04.1 | runs, once `uidmap` is installed and the profile loaded; on 2026-12-01 this kernel was only in `resolute-proposed` |
+| Ubuntu 26.04 LTS, its own kernel | 7.0.0-43-generic | refused: Landlock ABI 8 is too old for either profile; nothing is run |
+
+These are disposable guests without a network device
+([docs/host-trials/](docs/host-trials/README.md)), on 2026-11-30 and
+2026-12-01, each with a release build of `c184c79` or `d2ff0e5` copied
+to `/usr/local/bin/playpen` by hand, not from a bundle. On the three
+hosts that run it, a workspace copy took writes and the `--ro` directory
+beside it refused them, the host tree was unchanged, a memory ceiling
+killed the command and said so. Of the 31 native runs that started, 28
+reports showed every layer. The other three, the memory-ceiling runs, claim
+no identity: a run killed by a signal shows no proof that the command
+started, so the report gives only an identity error. The kernel log, not
+the report, showed those commands killed under the subordinate ID. On
+Ubuntu, before the steps above, each run was refused with a message that
+names `newuidmap` or the AppArmor setting. For an account with no
+systemd user manager, only `--identity caller --without-limits` ran.
+Egress was not tried in a guest.
+
+Workloads, on an Arch host with Linux 7.3.6 (2026-12-01, `d2ff0e5`),
+against the same command unconfined. The first four ran with
+`--workspace-copy` and `--no-network`, the unconfined command on a copy:
+
+- a Rust workspace's `cargo test --offline`, with the same toolchain
+  inside and the download cache of its ONNX Runtime build granted
+  `--ro`: 46 test binaries (about 2,500 tests) ended alike, the host tree
+  was unchanged, a write outside the workspace failed, and killing
+  playpen mid-build left no process of the run and removed its cgroup.
+  `tests/acceptance.rs` repeats this on a checkout you name;
+- `bun test`, with bun's directory from the version manager granted
+  `--ro`: 55 of 55 passed in both;
+- a Python suite through `mise exec`, with `--env MISE_DATA_DIR` and
+  mise's data, configuration and state directories granted `--ro`: 138
+  passed in both;
+- `rust-analyzer analysis-stats` on playpen's tree, with the cargo
+  registry and the toolchains granted: it ran to the end;
+- `curl`, without a workspace and with network access: it reached an
+  approved `https://` server once the trust store was granted, and was
+  refused on a port that was not approved.
+
+Not tested: a distribution without systemd, architectures other than
+x86_64, SELinux, Ubuntu on real hardware rather than in a guest,
+the workloads above on Ubuntu, and keeping what a build produced: the
+copy is always discarded. playpen does not build for musl:
+`nix` lacks `ST_RELATIME` there, and three `ioctl` calls pass the
+request as `u64` where musl takes `i32`.
+
+### What the native profile does not claim
+
+The report's `native` object is playpen's account of what it set up
+(`"observation": "self diagnostics"`). Nothing outside the run checks
+what the command did: `"effect_coverage": "not_assessed"`. Of the native
+checks, `playpen qualify` runs only `native-syscall-filter` against an
+installed binary; the others are tests run from a source checkout.
+
+These cases are not tested and not claimed:
+
+- the thread that started the sandbox exiting while the rest of playpen
+  goes on (playpen's whole process dying is tested);
+- losing the message that says the command started, followed end to end;
+- descriptors passed to the command over a socket, and mapped memory
+  (standard streams and `/dev/shm` are tested);
+- CPU, descriptor and output pressure (the memory and task ceilings are
+  tested);
+- a freeze racing a kill or the command's exit.
 
 ## Threat model
 

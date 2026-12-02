@@ -147,7 +147,9 @@ is dropped, counted and reported. It runs as an ordinary user on Linux.
 Non-goals:
 
 - limiting how much is sent or inspecting what is sent;
-- confining anything except network egress (files, other processes, CPU);
+- in the default profile, confining anything except network egress
+  (files, other processes, CPU). `--profile native` (section 4.1) also
+  confines files, IDs, system calls, memory and tasks;
 - resolving names: there is no DNS inside the sandbox. A stub on the
   sandbox's loopback answers the `--host` names, says every other name
   does not exist, and forwards nothing ("Name lookups", section 4.1). DNS
