@@ -5551,3 +5551,784 @@ fn native_refuses_a_bind_alias_in_a_grant_and_leaves_one_out_of_a_copy() {
     );
     assert_eq!(host_identity(&bound), before, "the bound file changed");
 }
+
+// ------------------------------------------------------------ ADM-02 ----
+
+/// The command of the ADM-02 launches. Its first action is the record of
+/// its own state, made with shell built-ins only, so that no other program
+/// runs before it: the `Uid`, `Gid`, `CapEff`, `NoNewPrivs`, `Seccomp` and
+/// `Seccomp_filters` lines of its own `/proc/self/status`, its cgroup, its user and group ID
+/// maps, then a write to `/open` (the directory `PLAYPEN_TEST_OPEN_DIR=on`
+/// adds: mode 777 on the root's read-write tmpfs, outside every Landlock
+/// rule) and a listing of
+/// `/` (a `/*` glob, which Landlock leaves unexpanded). Then it waits for
+/// the test to close its standard input, so the test can also look at it
+/// from outside while it runs.
+const ADM02_SCRIPT: &str = "\
+while IFS= read -r l; do case $l in Uid:*|Gid:*|CapEff:*|NoNewPrivs:*|Seccomp:*|Seccomp_filters:*) printf 'adm02 %s\\n' \"$l\";; esac; done </proc/self/status
+while IFS= read -r l; do printf 'adm02 cgroup %s\\n' \"$l\"; done </proc/self/cgroup
+while IFS= read -r l; do printf 'adm02 uid_map %s\\n' \"$l\"; done </proc/self/uid_map
+while IFS= read -r l; do printf 'adm02 gid_map %s\\n' \"$l\"; done </proc/self/gid_map
+if true >/open/adm02; then echo 'adm02 open_write=done'; else echo 'adm02 open_write=refused'; fi
+set -- /*; printf 'adm02 root_list=%s\\n' \"$1\"
+echo 'adm02 end'
+read -r done || true
+";
+
+/// The release points of a native launch that the test can see from
+/// outside, in the order the launch passes them, and what shows each one:
+///
+/// 0. `launcher-in-scope`: P's own cgroup is its scope's `sup` group, so
+///    the run's `run` group exists (P may still be setting its ceilings);
+///    P has not forked C.
+/// 1. `setup-forked`: C, P's child, exists.
+/// 2. `ids-mapped`: C's `uid_map` maps the command's ID (`newuidmap` has
+///    run); C loads the ruleset and says "ready" after this.
+/// 3. `released`: C has read P's "go": it has made itself not dumpable,
+///    the first thing it does after "go" under `--no-network`, so the
+///    test may no longer read its `/proc/PID/environ`; I does not exist
+///    yet. Aimed at this
+///    point, the test stops C as soon as it sees the change
+///    ([`adm02_stop_at_release`]).
+/// 4. `init`: I, process 1 of the run's PID namespace (its `NSpid`),
+///    exists.
+/// 5. `exec-pending`: X, another process of that namespace, exists and
+///    still runs playpen: it drops its IDs, sets `no_new_privs`, Landlock
+///    and the system call filter, and then execs the command.
+const ADM02_POINTS: [&str; 6] = [
+    "launcher-in-scope",
+    "setup-forked",
+    "ids-mapped",
+    "released",
+    "init",
+    "exec-pending",
+];
+
+/// What one look at a launch found.
+struct Adm02Seen {
+    /// The last release point passed (index into [`ADM02_POINTS`]), or 6
+    /// once the command runs; `None` before the first.
+    stage: Option<usize>,
+    /// P's scope, when P is in its `sup` group.
+    scope: Option<String>,
+    /// The PIDs of the command's processes.
+    commands: Vec<i32>,
+    /// C, once P is in its scope.
+    setup: Option<i32>,
+    tree: Vec<RunProc>,
+}
+
+fn adm02_cgroup(pid: i32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .map(str::to_owned)
+}
+
+/// Whether C has read P's "go": the first thing C does after it, under
+/// `--no-network`, is to make itself not dumpable, and from then on the
+/// test may no longer read its `/proc/PID/environ`. `None` when C is gone.
+fn adm02_go_read(c: i32) -> Option<bool> {
+    match std::fs::read(format!("/proc/{c}/environ")) {
+        Ok(_) => Some(false),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Some(true),
+        Err(_) => None,
+    }
+}
+
+/// Waits, looking without pause, until C has read P's "go"
+/// ([`adm02_go_read`]), and stops C at once, so that a hold at
+/// `released` finds it before it forks the DNS stub and S; a look at the
+/// whole run takes too long for that. Gives up after 30 s or when C is
+/// gone.
+fn adm02_stop_at_release(c: i32) -> bool {
+    use nix::sys::signal::{Signal, kill};
+    let until = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < until {
+        match adm02_go_read(c) {
+            Some(true) => return kill(nix::unistd::Pid::from_raw(c), Signal::SIGSTOP).is_ok(),
+            Some(false) => std::hint::spin_loop(),
+            None => return false,
+        }
+    }
+    false
+}
+
+/// A hold at `released`: stops C when it reads "go"
+/// ([`adm02_stop_at_release`]) and holds the run there, or lets C go on
+/// if the look then does not find the launch at `released`.
+fn adm02_hold_at_release(p: i32, token: &str, c: i32) -> Option<Adm02Held> {
+    if !adm02_stop_at_release(c) {
+        return None;
+    }
+    if adm02_observe(p, token).stage == Some(3) {
+        return Some(adm02_hold(p, token, 3));
+    }
+    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(c), nix::sys::signal::SIGCONT);
+    None
+}
+
+/// The `NSpid` line of a process: its PID in each PID namespace, the
+/// outermost first.
+fn adm02_nspid(pid: i32) -> Vec<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .map_or_else(Vec::new, |v| {
+            v.split_whitespace().map(str::to_owned).collect()
+        })
+}
+
+/// X: a process of the run in the run's own PID namespace, not its init,
+/// that still runs playpen.
+fn adm02_is_x(r: &RunProc) -> bool {
+    let ns = adm02_nspid(r.pid);
+    ns.len() >= 2 && ns.last().is_some_and(|n| n != "1") && comm(r.pid) == "playpen"
+}
+
+fn adm02_observe(p: i32, token: &str) -> Adm02Seen {
+    let tree = run_tree(p);
+    let scope = adm02_cgroup(p).and_then(|c| c.strip_suffix("/sup").map(str::to_owned));
+    let named = |r: &&RunProc| comm(r.pid) == "playpen";
+    // Before P is in its scope, a child of P is a helper's fork (the scope
+    // request), not C.
+    let setup = scope
+        .as_ref()
+        .and_then(|_| tree.iter().filter(|r| r.depth == 1).find(named));
+    let mapped = setup.is_some_and(|c| {
+        std::fs::read_to_string(format!("/proc/{}/uid_map", c.pid))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l.split_whitespace().next() == Some("1000"))
+    });
+    let commands: Vec<i32> = tree
+        .iter()
+        .filter(|r| {
+            let line = std::fs::read(format!("/proc/{}/cmdline", r.pid)).unwrap_or_default();
+            let args: Vec<&[u8]> = line.split(|&b| b == 0).collect();
+            args.len() >= 4
+                && args[0] == b"sh"
+                && args[1] == b"-c"
+                && args[2] == ADM02_SCRIPT.as_bytes()
+                && args[3] == token.as_bytes()
+        })
+        .map(|r| r.pid)
+        .collect();
+    let init = || {
+        tree.iter().any(|r| {
+            let ns = adm02_nspid(r.pid);
+            ns.len() >= 2 && ns.last().is_some_and(|n| n == "1")
+        })
+    };
+    let stage = if !commands.is_empty() {
+        Some(6)
+    } else if tree.iter().any(adm02_is_x) {
+        Some(5)
+    } else if init() {
+        Some(4)
+    } else if mapped && setup.is_some_and(|c| adm02_go_read(c.pid) == Some(true)) {
+        Some(3)
+    } else if mapped {
+        Some(2)
+    } else if setup.is_some() {
+        Some(1)
+    } else if scope.is_some() {
+        Some(0)
+    } else {
+        None
+    };
+    Adm02Seen {
+        stage,
+        scope,
+        commands,
+        setup: setup.map(|c| c.pid),
+        tree,
+    }
+}
+
+/// A process's state as `/proc` shows it to the test, outside the run:
+/// `Uid`, `Gid`, `CapEff`, `NoNewPrivs`, `Seccomp`, `Seccomp_filters` and
+/// its cgroup, one `key=value` each.
+fn adm02_outside(pid: i32) -> Option<String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let mut fields = Vec::new();
+    for key in [
+        "Uid",
+        "Gid",
+        "CapEff",
+        "NoNewPrivs",
+        "Seccomp",
+        "Seccomp_filters",
+    ] {
+        let value = status
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(",");
+        fields.push(format!("{key}={value}"));
+    }
+    fields.push(format!("cgroup={}", adm02_cgroup(pid)?));
+    Some(fields.join(" "))
+}
+
+/// The value of `key=` in an [`adm02_outside`] line.
+fn adm02_field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ')
+        .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+        .unwrap_or("")
+}
+
+/// The `Seccomp_filters` count of the test process itself: the filters
+/// every process it starts inherits, a container's for one. Linux 5.9
+/// and later show it; without it the test cannot tell playpen's filter
+/// from an inherited one, and fails.
+fn adm02_filter_baseline() -> u32 {
+    let status = std::fs::read_to_string("/proc/self/status")
+        .unwrap_or_else(|e| panic!("ADM-02: cannot read /proc/self/status: {e}"));
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| {
+            panic!(
+                "ADM-02: /proc/self/status has no Seccomp_filters line (Linux 5.9 or later): \
+                 a filter the test runs under could not be told from playpen's"
+            )
+        })
+}
+
+/// The one rule for the filter, inside and outside: `Seccomp` 2 and more
+/// filters than the test runs under (`baseline`), so one of them is the
+/// filter playpen installed.
+fn adm02_filter_problem(seccomp: &str, filters: &str, baseline: u32) -> Option<String> {
+    if seccomp != "2" {
+        return Some(format!(
+            "the system call filter is not on (Seccomp {seccomp:?})"
+        ));
+    }
+    match filters.parse::<u32>() {
+        Ok(n) if n > baseline => None,
+        _ => Some(format!(
+            "no filter beyond the {baseline} the test runs under (Seccomp_filters {filters:?})"
+        )),
+    }
+}
+
+/// What the command's state lacks of the armed state, seen from outside:
+/// every ID one slot's, no capability, `no_new_privs`, the filter
+/// ([`adm02_filter_problem`]), the run's group.
+fn adm02_outside_problems(line: &str, scope: &str, baseline: u32) -> Vec<String> {
+    let mut problems = Vec::new();
+    let one = |key: &str| -> Option<u32> {
+        let ids: Vec<&str> = adm02_field(line, key).split(',').collect();
+        (ids.len() == 4 && ids.iter().all(|i| *i == ids[0]))
+            .then(|| ids[0].parse().ok())
+            .flatten()
+    };
+    if !matches!((one("Uid"), one("Gid")), (Some(u), Some(g)) if slot_of(u, g).is_some()) {
+        problems.push("its IDs are not one slot's".to_owned());
+    }
+    if adm02_field(line, "CapEff").bytes().any(|b| b != b'0') {
+        problems.push("it has capabilities".to_owned());
+    }
+    if adm02_field(line, "NoNewPrivs") != "1" {
+        problems.push("no_new_privs is not set".to_owned());
+    }
+    if let Some(p) = adm02_filter_problem(
+        adm02_field(line, "Seccomp"),
+        adm02_field(line, "Seccomp_filters"),
+        baseline,
+    ) {
+        problems.push(p);
+    }
+    if adm02_field(line, "cgroup") != format!("{scope}/run") {
+        problems.push(format!("it is not in {scope}/run"));
+    }
+    problems
+}
+
+/// What the command's own record lacks of the armed state: as above, and
+/// seen from inside, Landlock refusing the write to `/open` and the
+/// listing of `/`. The record must start with the status lines: they are
+/// the command's first action.
+fn adm02_record_problems(record: &[String], scope: &str, baseline: u32) -> Vec<String> {
+    let mut problems = Vec::new();
+    let line = |prefix: &str| -> Option<&str> {
+        record
+            .iter()
+            .find_map(|l| l.strip_prefix("adm02 ")?.strip_prefix(prefix))
+    };
+    let status = |key: &str| -> Vec<&str> {
+        line(&format!("{key}:")).map_or_else(Vec::new, |v| v.split_whitespace().collect())
+    };
+    if !record.first().is_some_and(|l| l.starts_with("adm02 Uid:")) {
+        problems.push("the record does not start with the command's status".to_owned());
+    }
+    if line("end") != Some("") {
+        problems.push("no marker: the record is not complete".to_owned());
+    }
+    if status("Uid") != ["1000"; 4] || status("Gid") != ["1000"; 4] {
+        problems.push("it does not run as the command's ID inside".to_owned());
+    }
+    let host = |map: &str| -> Option<u32> {
+        record.iter().find_map(|l| {
+            let f: Vec<&str> = l.strip_prefix(map)?.split_whitespace().collect();
+            (f.len() == 3 && f[0] == "1000" && f[2] == "1")
+                .then(|| f[1].parse().ok())
+                .flatten()
+        })
+    };
+    if !matches!((host("adm02 uid_map "), host("adm02 gid_map ")), (Some(u), Some(g)) if slot_of(u, g).is_some())
+    {
+        problems.push("its ID maps do not give it one slot's IDs".to_owned());
+    }
+    if status("CapEff")
+        .first()
+        .is_none_or(|c| c.bytes().any(|b| b != b'0'))
+    {
+        problems.push("it has capabilities".to_owned());
+    }
+    if status("NoNewPrivs") != ["1"] {
+        problems.push("no_new_privs is not set".to_owned());
+    }
+    if let Some(p) = adm02_filter_problem(
+        &status("Seccomp").join(" "),
+        &status("Seccomp_filters").join(" "),
+        baseline,
+    ) {
+        problems.push(p);
+    }
+    if line("cgroup ") != Some(&format!("0::{scope}/run")) {
+        problems.push(format!("it is not in {scope}/run"));
+    }
+    if line("open_write=") != Some("refused") {
+        problems.push("Landlock did not refuse the write to /open".to_owned());
+    }
+    if line("root_list=") != Some("/*") {
+        problems.push("Landlock did not refuse the listing of /".to_owned());
+    }
+    problems
+}
+
+/// One hold of a launch at a release point.
+struct Adm02Held {
+    point: usize,
+    /// `None` when the hold is verified: right after the stop and again
+    /// at the end of the hold, the launcher and every process stopped read
+    /// state `T` (or `Z`) in `/proc/PID/stat`, the launch is still at `point`, and
+    /// no process of the run is left running. Otherwise why it slipped.
+    slipped: Option<String>,
+    /// Each process stopped, at the end of the hold: PID, name and state.
+    seen: Vec<String>,
+    /// X's state, seen from outside while held at `exec-pending`.
+    x: Option<String>,
+}
+
+/// The verified holds each release point needs.
+const ADM02_HOLDS: usize = 4;
+
+/// The launches aimed at each release point, at most.
+const ADM02_ATTEMPTS: [usize; 6] = [10, 10, 10, 10, 10, 10];
+
+/// How long a hold lasts: well below the 5 s after which I freezes the
+/// run by itself when it hears nothing from P (`SILENCE_LIMIT` in
+/// src/sandbox.rs), well above the time a step of the setup takes.
+const ADM02_HOLD: Duration = Duration::from_millis(150);
+
+/// The state letter of a process (field 3 of `/proc/PID/stat`).
+fn adm02_state(pid: i32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 2..].chars().next()
+}
+
+/// Whether the launch is still held at `point`: every process in
+/// `stopped` reads state `T` (or `Z`: it had ended when it was stopped,
+/// and can no longer run), the launch is at `point` and not past it,
+/// and no process of the run is outside `stopped`. On success each
+/// stopped process as `PID name state`.
+fn adm02_still_held(
+    p: i32,
+    token: &str,
+    point: usize,
+    stopped: &[i32],
+) -> Result<Vec<String>, String> {
+    let mut seen = Vec::new();
+    for pid in stopped {
+        let state = adm02_state(*pid);
+        let line = format!("{pid} {} {}", comm(*pid), state.unwrap_or('?'));
+        if !matches!(state, Some('T' | 'Z')) {
+            return Err(format!("not stopped: {line}"));
+        }
+        seen.push(line);
+    }
+    if !stopped.contains(&p) {
+        return Err("the launcher was not stopped".to_owned());
+    }
+    let now = adm02_observe(p, token);
+    if now.stage != Some(point) {
+        return Err(format!(
+            "the launch is at {}, not {}",
+            now.stage.map_or("no point yet", |s| ADM02_POINTS
+                .get(s)
+                .copied()
+                .unwrap_or("the command")),
+            ADM02_POINTS[point]
+        ));
+    }
+    if let Some(r) = now.tree.iter().find(|r| !stopped.contains(&r.pid)) {
+        return Err(format!(
+            "{} {} {} is not stopped",
+            r.pid,
+            comm(r.pid),
+            adm02_state(r.pid).unwrap_or('?')
+        ));
+    }
+    Ok(seen)
+}
+
+/// Stops the launcher and every process of the run, checks that they are
+/// stopped and the launch is at `point`, holds them, checks again, and
+/// lets them go in the reverse order, the launcher last.
+fn adm02_hold(p: i32, token: &str, point: usize) -> Adm02Held {
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    // The launcher first, then the rest of the run, the deepest first.
+    // Then wait until every one has stopped and look again: a process its
+    // parent was forking when the stop came shows only once the fork is
+    // done, and is stopped in the next round.
+    let mut stopped = Vec::new();
+    let mut tree = Vec::new();
+    for _ in 0..20 {
+        tree = run_tree(p);
+        tree.sort_by_key(|r| (r.depth != 0, std::cmp::Reverse(r.depth)));
+        let new: Vec<&RunProc> = tree
+            .iter()
+            .filter(|r| !stopped.contains(&r.pid) && start_time(r.pid) == Some(r.start))
+            .collect();
+        if new.is_empty() {
+            break;
+        }
+        for r in new {
+            if kill(Pid::from_raw(r.pid), Signal::SIGSTOP).is_ok() {
+                stopped.push(r.pid);
+            }
+        }
+        // A stop takes effect when the process next runs in the kernel;
+        // wait up to a second for every one to read `T` (or `Z`, ended).
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until
+            && stopped
+                .iter()
+                .any(|pid| !matches!(adm02_state(*pid), Some('T' | 'Z')))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    let first = adm02_still_held(p, token, point, &stopped);
+    let x = (point == 5)
+        .then(|| {
+            tree.iter()
+                .find(|r| adm02_is_x(r))
+                .and_then(|r| adm02_outside(r.pid))
+        })
+        .flatten();
+    std::thread::sleep(ADM02_HOLD);
+    let last = adm02_still_held(p, token, point, &stopped);
+    // The launcher, stopped first, goes on last.
+    for pid in stopped.iter().rev() {
+        let _ = kill(Pid::from_raw(*pid), Signal::SIGCONT);
+    }
+    let (slipped, seen) = match (first, last) {
+        (Ok(_), Ok(seen)) => (None, seen),
+        (Err(e), _) => (Some(format!("after the stop: {e}")), Vec::new()),
+        (Ok(_), Err(e)) => (Some(format!("after the hold: {e}")), Vec::new()),
+    };
+    Adm02Held {
+        point,
+        slipped,
+        seen,
+        x,
+    }
+}
+
+/// One ADM-02 launch.
+struct Adm02Launch {
+    target: Option<usize>,
+    held: Option<Adm02Held>,
+    record: Vec<String>,
+    outside: Vec<String>,
+    scope: Option<String>,
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// Starts a native run of [`ADM02_SCRIPT`] with `extra` arguments and,
+/// with `target`, holds it at that release point if the test sees it
+/// there. Fails when the run does not end within a minute.
+fn adm02_launch(extra: &[&str], target: Option<usize>) -> Adm02Launch {
+    use std::io::{BufRead as _, Read as _};
+    let token = unique("adm02");
+    let mut cmd = Command::new(bin());
+    cmd.args(["run", "--profile", "native", "--no-network"])
+        .args(extra)
+        .args(["--", "sh", "-c", ADM02_SCRIPT, &token])
+        .env("PLAYPEN_TEST_OPEN_DIR", "on")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut guard = common::Guard::spawn(&mut cmd).unwrap_or_else(|e| panic!("{e}"));
+    let p = i32::try_from(guard.id()).unwrap_or_else(|e| panic!("{e}"));
+    let mut stdin = guard.stdin.take();
+    let stdout = guard.stdout.take().unwrap_or_else(|| panic!("stdout"));
+    let mut err = guard.stderr.take().unwrap_or_else(|| panic!("stderr"));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let lines = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let stderr = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = err.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut record = Vec::new();
+    let mut outside: Vec<String> = Vec::new();
+    let mut scope = None;
+    let mut held = None;
+    let mut passed = false;
+    let mut ended_at = None;
+    let status = loop {
+        record.extend(rx.try_iter());
+        let seen = adm02_observe(p, &token);
+        scope = scope.or_else(|| seen.scope.clone());
+        for pid in &seen.commands {
+            if let Some(s) = adm02_outside(*pid)
+                && !outside.contains(&s)
+            {
+                outside.push(s);
+            }
+        }
+        if let (Some(t), Some(stage)) = (target, seen.stage)
+            && held.is_none()
+            && !passed
+        {
+            if stage == t {
+                held = Some(adm02_hold(p, &token, t));
+                continue;
+            }
+            if t == 3
+                && stage == 2
+                && let Some(c) = seen.setup
+            {
+                held = adm02_hold_at_release(p, &token, c);
+                passed = held.is_none();
+                continue;
+            }
+            passed = stage > t;
+        }
+        // The command waits for its standard input to close: once it has
+        // said all and been seen from outside, or 5 s after it has said
+        // all, which the check then reports.
+        if stdin.is_some() && record.iter().any(|l| l == "adm02 end") {
+            let at = *ended_at.get_or_insert_with(Instant::now);
+            if !outside.is_empty() || at.elapsed() > Duration::from_secs(5) {
+                drop(stdin.take());
+            }
+        }
+        if let Some(status) = guard.try_wait().unwrap_or_else(|e| panic!("{e}")) {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "ADM-02: the launch did not end within 60 s (held at {:?}); record: {record:?}",
+            held.as_ref().map(|h: &Adm02Held| ADM02_POINTS[h.point])
+        );
+        std::thread::sleep(Duration::from_micros(50));
+    };
+    drop(stdin);
+    let _ = lines.join();
+    record.extend(rx.try_iter());
+    drop(guard);
+    Adm02Launch {
+        target,
+        held,
+        record,
+        outside,
+        scope,
+        code: status.code(),
+        stderr: stderr.join().unwrap_or_default(),
+    }
+}
+
+/// Prints, for each release point, its verified holds with what each
+/// showed, and its slipped holds; returns the points with fewer than
+/// [`ADM02_HOLDS`] verified holds.
+fn adm02_report_points(launches: &[Adm02Launch]) -> Vec<&'static str> {
+    let mut short = Vec::new();
+    for (point, name) in ADM02_POINTS.iter().enumerate() {
+        let tried = launches.iter().filter(|l| l.target == Some(point)).count();
+        let holds: Vec<&Adm02Held> = launches
+            .iter()
+            .filter_map(|l| l.held.as_ref())
+            .filter(|h| h.point == point)
+            .collect();
+        let verified: Vec<&&Adm02Held> = holds.iter().filter(|h| h.slipped.is_none()).collect();
+        println!(
+            "ADM-02 release point {name}: {} verified holds, {} slipped, {} launches passed it unseen, of {tried} aimed at it",
+            verified.len(),
+            holds.len() - verified.len(),
+            tried - holds.len()
+        );
+        for h in &verified {
+            println!("ADM-02   held: {}", h.seen.join(", "));
+            if let Some(x) = &h.x {
+                println!(
+                    "ADM-02   X when held: Uid={} NoNewPrivs={} Seccomp={}",
+                    adm02_field(x, "Uid"),
+                    adm02_field(x, "NoNewPrivs"),
+                    adm02_field(x, "Seccomp")
+                );
+            }
+        }
+        for h in holds.iter().filter_map(|h| h.slipped.as_deref()) {
+            println!("ADM-02   slipped: {h}");
+        }
+        if verified.len() < ADM02_HOLDS {
+            short.push(*name);
+        }
+    }
+    short
+}
+
+/// ADM-02 (docs/sandbox-plan.md §16.2): nothing of the command runs before
+/// every layer of the native profile is armed.
+///
+/// The command records its own state as its first action
+/// ([`ADM02_SCRIPT`]), and the test samples it from outside while it runs.
+/// Each record, from 30 or more launches, must show every layer armed: the
+/// run's cgroup (`run` in P's scope), the command's ID inside (1000) and
+/// one slot's IDs outside, no capability, `no_new_privs`, the system call
+/// filter (`Seccomp: 2` and more `Seccomp_filters` than the test process
+/// itself has, since a filter the test inherits, a container's say, also
+/// gives `Seccomp: 2`), and Landlock refusing a write to `/open` (mode
+/// 777 on a read-write mount, so only Landlock refuses it) and the listing
+/// of `/`. Most launches are held, with the launcher and every process of
+/// the run stopped for [`ADM02_HOLD`], at one of the
+/// release points of [`ADM02_POINTS`] the test sees from outside. A hold
+/// counts only when verified ([`adm02_still_held`]): right after the stop
+/// and again before the processes go on, the launcher and every process
+/// stopped read state `T`, the launch is still at that point, and no
+/// process of the run is left running. Each point needs [`ADM02_HOLDS`]
+/// verified holds within [`ADM02_ATTEMPTS`] launches; the test prints
+/// them, with the processes and states seen, and the holds that slipped.
+/// The marker that ends each record is the positive control: the command
+/// was really started and ran to the end of its record. A launch that
+/// does not end, does not exit 0 or leaves no complete record fails;
+/// only a host without the native profile skips. A launch refused before
+/// anything runs (`--ro /`) leaves no record at all.
+///
+/// What it does not show: races inside the kernel's own transitions
+/// (`execve`, `setresuid`, `landlock_restrict_self`, the filter install);
+/// what a command could do before its first action, which for a shell is
+/// its own start; a command that never reaches its first action; steps
+/// between two looks of the test (a look takes about 0.3 ms), such as
+/// each step inside X, which is held wherever the look found it; and
+/// Landlock seen from outside, as `/proc` does not show it; which filter
+/// the extra one is (the count says one more was installed below the
+/// test, and only X installs one), nor what it refuses: no shell built-in
+/// reaches a call the filter refuses, and the filter's answers are
+/// `native_runs_the_command_under_the_system_call_filter`'s.
+/// The holds stop processes; they do not force any order the setup
+/// would not take by itself.
+#[test]
+fn native_command_first_action_sees_every_layer_armed() {
+    require_native!();
+    let baseline = adm02_filter_baseline();
+    println!("ADM-02: the test itself runs under {baseline} system call filters");
+    let mut launches = Vec::new();
+    for _ in 0..6 {
+        launches.push(adm02_launch(&[], None));
+    }
+    for (point, attempts) in ADM02_ATTEMPTS.iter().enumerate() {
+        let mut holds = 0;
+        for _ in 0..*attempts {
+            let launch = adm02_launch(&[], Some(point));
+            holds += usize::from(launch.held.as_ref().is_some_and(|h| h.slipped.is_none()));
+            launches.push(launch);
+            if holds == ADM02_HOLDS {
+                break;
+            }
+        }
+    }
+    let mut failures = Vec::new();
+    for (i, l) in launches.iter().enumerate() {
+        let at = l
+            .held
+            .as_ref()
+            .map_or("not held", |h| ADM02_POINTS[h.point]);
+        let Some(scope) = &l.scope else {
+            failures.push(format!(
+                "launch {i} ({at}): the launcher was never seen in its scope: {}",
+                l.stderr
+            ));
+            continue;
+        };
+        if l.code != Some(0) {
+            failures.push(format!(
+                "launch {i} ({at}): exited {:?}: {}",
+                l.code, l.stderr
+            ));
+        }
+        for p in adm02_record_problems(&l.record, scope, baseline) {
+            failures.push(format!("launch {i} ({at}): record: {p}: {:?}", l.record));
+        }
+        if l.outside.is_empty() {
+            failures.push(format!(
+                "launch {i} ({at}): the command was never seen from outside"
+            ));
+        }
+        for o in &l.outside {
+            for p in adm02_outside_problems(o, scope, baseline) {
+                failures.push(format!("launch {i} ({at}): outside: {p}: {o}"));
+            }
+        }
+    }
+    println!(
+        "ADM-02: {} launches; first workload evidence: the command's own status, cgroup and ID maps, then a refused write and listing",
+        launches.len()
+    );
+    let short = adm02_report_points(&launches);
+    let samples: usize = launches.iter().map(|l| l.outside.len()).sum();
+    println!("ADM-02: {samples} distinct outside samples of the running command");
+    assert!(
+        failures.is_empty(),
+        "ADM-02: a command ran without every layer armed, or did not run:\n{}",
+        failures.join("\n")
+    );
+    assert!(
+        short.is_empty(),
+        "ADM-02: fewer than {ADM02_HOLDS} verified holds at {short:?}"
+    );
+    // Refused before anything runs: no record at all.
+    let refused = adm02_launch(&["--ro", "/"], None);
+    assert_ne!(refused.code, Some(0), "{}", refused.stderr);
+    assert!(
+        refused.stderr.contains("nothing was run"),
+        "{}",
+        refused.stderr
+    );
+    assert!(
+        !refused.record.iter().any(|l| l.starts_with("adm02")),
+        "a refused launch left a record: {:?}",
+        refused.record
+    );
+    assert!(refused.outside.is_empty(), "{:?}", refused.outside);
+}
