@@ -31,11 +31,13 @@ fn scratch(name: &str) -> PathBuf {
 /// for anything else it records `PLAYPEN_BIN`, the SHA-256 of the file it
 /// names, its arguments, its working directory (`CWD=`) and the first line
 /// of `tests/native.rs` there (`FIXTURE=`), how many CR bytes that file
-/// has (`CR=`) and the names, never the
+/// has (`CR=`), the three `PLAYPEN_ACCEPTANCE_*` values (`ACCEPTANCE_BIN=`,
+/// `ACCEPTANCE_BONES=`, `ACCEPTANCE_REVISION=`) and the names, never the
 /// values, of its environment (`ENV=`) in `dir/cargo.log`, runs `dir/hook` if
 /// there is one, prints `dir/stdout` with `@BIN@` replaced by
 /// `PLAYPEN_BIN` and `@INO@` by the `DEV:INO` of the file there then, runs
-/// `dir/after` if there is one, and exits with `status`.
+/// `dir/after` if there is one, and exits with what `dir/status` holds if
+/// there is one (a hook may write it), else with `status`.
 fn fake_cargo(dir: &Path, stdout: &str, status: i32) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).expect("mkdir bin");
@@ -50,17 +52,20 @@ fn fake_cargo(dir: &Path, stdout: &str, status: i32) -> PathBuf {
          printf '%s\\n' \"$@\" >> '{log}'\n\
          printf 'CWD=%s\\nFIXTURE=%s\\n' \"$PWD\" \"$(head -n 1 tests/native.rs)\" >> '{log}'\n\
          printf 'CR=%s\\n' \"$(tr -cd '\\r' < tests/native.rs | wc -c)\" >> '{log}'\n\
+         printf 'ACCEPTANCE_BIN=%s\\nACCEPTANCE_BONES=%s\\nACCEPTANCE_REVISION=%s\\n' \"$PLAYPEN_ACCEPTANCE_BIN\" \"$PLAYPEN_ACCEPTANCE_BONES\" \"$PLAYPEN_ACCEPTANCE_BONES_REVISION\" >> '{log}'\n\
          awk 'BEGIN {{ for (k in ENVIRON) print \"ENV=\" k }}' >> '{log}'\n\
          if [ -x '{hook}' ]; then '{hook}'; fi\n\
          ino=$(stat -L -c '%d:%i' \"$PLAYPEN_BIN\")\n\
          sed -e \"s|@BIN@|$PLAYPEN_BIN|g\" -e \"s|@INO@|$ino|g\" '{out}'\n\
          if [ -x '{after}' ]; then '{after}'; fi\n\
+         if [ -f '{code}' ]; then exit \"$(cat '{code}')\"; fi\n\
          exit {status}\n",
         log = dir.join("cargo.log").display(),
         meta = dir.join("metadata").display(),
         out = dir.join("stdout").display(),
         hook = dir.join("hook").display(),
         after = dir.join("after").display(),
+        code = dir.join("status").display(),
     );
     let cargo = bin.join("cargo");
     std::fs::write(&cargo, script).expect("write cargo");
@@ -140,7 +145,7 @@ fn json(out: &Output) -> Value {
 }
 
 /// A directory `validate_source` takes as a playpen checkout, with
-/// `tests/native.rs` only when `fixture` is true.
+/// `tests/native.rs` and `tests/acceptance.rs` only when `fixture` is true.
 fn fake_source(dir: &Path, fixture: bool) -> PathBuf {
     fake_source_ignoring(dir, fixture, "target/\n")
 }
@@ -160,6 +165,7 @@ fn fake_source_ignoring(dir: &Path, fixture: bool, gitignore: &str) -> PathBuf {
     std::fs::write(src.join(".gitignore"), gitignore).expect("gitignore");
     if fixture {
         std::fs::write(src.join("tests/native.rs"), "").expect("write fixture");
+        std::fs::write(src.join("tests/acceptance.rs"), "").expect("write fixture");
     }
     git_in(&src, &["init", "-q"]);
     git_in(&src, &["add", "-A"]);
@@ -309,6 +315,24 @@ fn a_source_without_the_fixture_is_named_and_starts_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The row of the Bones workload (bn-2hn2), whose cases run only with
+/// `--bones`.
+const WORKLOAD: &str = "WORKLOAD-bones-offline";
+
+/// The names of the workload row's cases, from the list.
+fn workload_names() -> Vec<String> {
+    let (listed, _) = listed_names();
+    rows(&listed)
+        .iter()
+        .filter(|r| r["id"] == WORKLOAD)
+        .flat_map(|r| r["cases"].as_array().expect("cases").clone())
+        .map(|c| {
+            assert_eq!(c["suite"], "acceptance", "{c}");
+            c["test"].as_str().expect("test").to_owned()
+        })
+        .collect()
+}
+
 /// Every name the list gives, the selection check first.
 fn listed_names() -> (Value, Vec<String>) {
     let listed = json(&qualify(
@@ -437,15 +461,20 @@ fn the_cases_run_the_qualifying_executable_and_empty_rows_fail_the_profile() {
     ] {
         assert!(args.contains(&want), "{want}: {args:?}");
     }
+    let workload = workload_names();
     for name in &names {
-        assert!(
+        // Without --bones the workload's cases are not started.
+        assert_eq!(
             args.contains(&name.as_str()),
-            "{name} not started: {args:?}"
+            !workload.contains(name),
+            "{name}: {args:?}"
         );
     }
     assert_eq!(ran["selection_check"]["status"], "passed", "{ran}");
     for row in rows(&ran) {
-        let want = if row["implementation"] == "implemented" {
+        let want = if row["id"] == WORKLOAD {
+            "unsupported"
+        } else if row["implementation"] == "implemented" {
             "passed"
         } else {
             "not_implemented"
@@ -483,7 +512,7 @@ fn a_skipped_case_or_an_empty_selection_is_not_a_pass() {
     assert_eq!(ran["selection_check"]["status"], "not_run", "{ran}");
     for row in rows(&ran)
         .iter()
-        .filter(|r| r["implementation"] == "implemented")
+        .filter(|r| r["implementation"] == "implemented" && r["id"] != WORKLOAD)
     {
         assert_eq!(row["status"], "incomplete", "{row}");
     }
@@ -504,7 +533,7 @@ fn a_selection_check_that_saw_another_playpen_fails_the_profile() {
     assert_eq!(ran["selection_check"]["status"], "failed", "{ran}");
     for row in rows(&ran)
         .iter()
-        .filter(|r| r["implementation"] == "implemented")
+        .filter(|r| r["implementation"] == "implemented" && r["id"] != WORKLOAD)
     {
         assert_eq!(row["status"], "incomplete", "{row}");
         assert_eq!(row["results"][0]["status"], "unverified", "{row}");
@@ -1527,4 +1556,275 @@ fn a_profile_takes_no_scenarios() {
         &["--profile", "native", "--require", "offline-command"],
     );
     assert_eq!(out.status.code(), Some(2));
+}
+
+/// A profile run with `--bones PATH` (or without), the fake cargo printing
+/// `stdout` and exiting `status` for every suite: the exit status, the
+/// JSON, the workload row and what cargo recorded.
+fn run_workload(
+    name: &str,
+    stdout: &str,
+    status: i32,
+    bones: Option<&str>,
+) -> (Option<i32>, Value, Value, String) {
+    run_workload_hooked(name, stdout, status, bones, &[])
+}
+
+/// [`run_workload`] with `scripts` (file name under the test's directory,
+/// text), as for [`run_hooked`].
+fn run_workload_hooked(
+    name: &str,
+    stdout: &str,
+    status: i32,
+    bones: Option<&str>,
+    scripts: &[(&str, &str)],
+) -> (Option<i32>, Value, Value, String) {
+    let dir = scratch(name);
+    let bin = fake_cargo(&dir, stdout, status);
+    let src = fake_source(&dir, true);
+    for (file, text) in scripts {
+        write_executable(&dir.join(file), text);
+    }
+    let mut args = vec![
+        "--profile",
+        "native",
+        "--source",
+        src.to_str().expect("utf-8"),
+        "--format",
+        "json",
+    ];
+    if let Some(bones) = bones {
+        args.extend(["--bones", bones]);
+    }
+    let out = qualify(&bin, &args);
+    let log = std::fs::read_to_string(dir.join("cargo.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    let ran = json(&out);
+    let row = rows(&ran)
+        .iter()
+        .find(|r| r["id"] == WORKLOAD)
+        .expect("workload row")
+        .clone();
+    (out.status.code(), ran, row, log)
+}
+
+/// cargo test's output when every listed case passed, each workload case
+/// printing `body` (with `@NAME@` for its own name) as its captured output.
+fn workload_ok(body: &str) -> String {
+    let (_, names) = listed_names();
+    let mut out = all_ok(&names, None);
+    let end = out.rfind("\nsuccesses:").expect("successes");
+    let mut sections = String::new();
+    for name in workload_names() {
+        let _ = write!(
+            sections,
+            "---- {name} stdout ----\n{}\n\n",
+            body.replace("@NAME@", &name)
+        );
+    }
+    out.insert_str(end, &sections);
+    out
+}
+
+/// What an acceptance case prints when it passed against `ran`.
+const WORKLOAD_PASSED: &str = "acceptance: workload /b at 86de2f863a238399b96d3c1392a4705bd433e3aa (the named revision); working tree differs in 1 paths: ?? x; copy digest sha256:abc\n\
+     playpen that ran: @BIN@\nplaypen inode that ran: @INO@";
+
+#[test]
+fn the_workload_row_without_bones_is_unsupported_and_names_the_flag() {
+    let (code, ran, row, log) = run_workload("no-bones", &workload_ok(WORKLOAD_PASSED), 0, None);
+    assert_eq!(code, Some(1));
+    assert_eq!(row["status"], "unsupported", "{row}");
+    assert!(
+        row["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("--bones")),
+        "{row}"
+    );
+    assert!(
+        advice_of(&ran, "missing-prerequisite")
+            .iter()
+            .any(|m| m.contains("--bones")),
+        "{ran}"
+    );
+    assert!(!log.contains("--ignored"), "the workload started: {log}");
+    assert_eq!(row["workload"]["bones"], Value::Null, "{row}");
+}
+
+#[test]
+fn the_workload_cases_run_alone_against_the_bones_checkout_and_report_it() {
+    let (_, ran, row, log) = run_workload("bones", &workload_ok(WORKLOAD_PASSED), 0, Some("/b"));
+    assert_eq!(row["status"], "passed", "{row}");
+    // After the native suite, each workload case runs in a cargo test of
+    // its own, ignored tests included, against the executable and the
+    // named revision.
+    let runs: Vec<&str> = log.split("PLAYPEN_BIN=").skip(1).collect();
+    let names = workload_names();
+    assert_eq!(runs.len(), 1 + names.len(), "{log}");
+    let exe = ran["executable"]["path"].as_str().expect("path");
+    for (name, run) in names.iter().zip(&runs[1..]) {
+        let args: Vec<&str> = run.lines().collect();
+        for want in [
+            "acceptance",
+            "--ignored",
+            "--test-threads=1",
+            "--exact",
+            name.as_str(),
+            &format!("ACCEPTANCE_BIN={exe}"),
+            "ACCEPTANCE_BONES=/b",
+            "ACCEPTANCE_REVISION=86de2f863a238399b96d3c1392a4705bd433e3aa",
+        ] {
+            assert!(args.contains(&want), "{want}: {args:?}");
+        }
+        assert!(!args.contains(&"--test-threads=4"), "{args:?}");
+        for other in names.iter().filter(|n| *n != name) {
+            assert!(!args.contains(&other.as_str()), "{other} with {name}");
+        }
+        assert!(
+            !runs[0].contains(name.as_str()),
+            "{name} ran with the native suite"
+        );
+    }
+    assert_eq!(row["workload"]["bones"], "/b", "{row}");
+    assert_eq!(
+        row["workload"]["required_revision"], "86de2f863a238399b96d3c1392a4705bd433e3aa",
+        "{row}"
+    );
+    let recorded = row["workload"]["recorded"].as_array().expect("recorded");
+    assert_eq!(recorded.len(), 1, "{row}");
+    assert!(
+        recorded[0]
+            .as_str()
+            .is_some_and(|r| r.contains("copy digest sha256:abc") && r.contains("?? x")),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_workload_case_that_saw_another_playpen_is_unverified() {
+    let other = WORKLOAD_PASSED.replace(
+        "playpen inode that ran: @INO@",
+        "playpen inode that ran: 1:2",
+    );
+    let (_, ran, row, _) = run_workload("bones-other", &workload_ok(&other), 0, Some("/b"));
+    // The native selection check saw the right file; the workload's own
+    // lines did not.
+    assert_eq!(ran["selection_check"]["status"], "passed", "{ran}");
+    assert_eq!(row["status"], "incomplete", "{row}");
+    for result in row["results"].as_array().expect("results") {
+        assert_eq!(result["status"], "unverified", "{result}");
+        assert!(
+            result["detail"].as_str().is_some_and(|d| d.contains("1:2")),
+            "{result}"
+        );
+    }
+}
+
+/// cargo test's output when every workload case failed with `body`.
+fn workload_failed(body: &str) -> String {
+    let mut out = String::from("\nrunning 3 tests\n");
+    for name in workload_names() {
+        let _ = writeln!(out, "test {name} ... FAILED");
+    }
+    out.push_str("\nfailures:\n\n");
+    for name in workload_names() {
+        let _ = write!(out, "---- {name} stdout ----\n{body}\n\n");
+    }
+    out.push_str("\nfailures:\n\ntest result: FAILED. 0 passed; 3 failed\n");
+    out
+}
+
+#[test]
+fn a_missing_workload_input_is_unsupported_and_named() {
+    let body = "\nthread 'x' (1) panicked at tests/acceptance.rs:1:1:\nmissing prerequisite: the workload PLAYPEN_ACCEPTANCE_BONES=/nonexistent is not a directory\nnote: run with `RUST_BACKTRACE=1`";
+    let (code, ran, row, _) = run_workload(
+        "bones-missing",
+        &workload_failed(body),
+        101,
+        Some("/nonexistent"),
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(row["status"], "unsupported", "{row}");
+    for result in row["results"].as_array().expect("results") {
+        assert_eq!(result["status"], "unsupported", "{result}");
+    }
+    assert!(
+        advice_of(&ran, "missing-prerequisite")
+            .iter()
+            .any(|m| m.contains("/nonexistent is not a directory")),
+        "{ran}"
+    );
+}
+
+#[test]
+fn a_failed_control_is_a_failed_row_that_names_the_side() {
+    let body = "acceptance: workload /b at 86de2f86; working tree clean; copy digest sha256:abc\n\
+        thread 'x' (1) panicked at tests/acceptance.rs:9:5:\n\
+        control failed: the unconfined cargo test --offline on the copy; exit Some(101)\n\
+        --- its output ---\n(many lines)\n--- end ---\n\
+        control failed: the unconfined cargo test --offline on the copy; exit Some(101); what failed:\n\
+        test db::rebuild::tests::rebuild_performance_reasonable ... FAILED";
+    let (code, _, row, _) = run_workload("bones-control", &workload_failed(body), 101, Some("/b"));
+    assert_eq!(code, Some(1));
+    assert_eq!(row["status"], "failed", "{row}");
+    assert!(
+        row["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("failed: control failed")),
+        "{row}"
+    );
+    assert_eq!(
+        row["workload"]["recorded"][0],
+        "/b at 86de2f86; working tree clean; copy digest sha256:abc",
+        "{row}"
+    );
+}
+
+/// One workload case's failure (here the control's, in the first case's
+/// own cargo test, which exits 101) leaves the others' passes standing,
+/// and the row fails naming the side.
+#[test]
+fn one_failed_workload_case_does_not_fail_the_others() {
+    let names = workload_names();
+    let body = "acceptance: workload /b at 86de2f86; working tree clean; copy digest sha256:abc\n\
+        thread 'x' (1) panicked at tests/acceptance.rs:9:5:\n\
+        control failed: it ran no test binary; exit Some(0)\n\
+        --- its output ---\n  | failures:\n  | ---- inner stdout ----\n  | test result: FAILED. 1 passed\n--- end ---\n\
+        control failed: it ran no test binary; exit Some(0); what failed:\nno failed test named";
+    let failed = format!(
+        "\nrunning 1 test\ntest {first} ... FAILED\n\nfailures:\n\n---- {first} stdout ----\n{body}\n\n\nfailures:\n    {first}\n\ntest result: FAILED. 0 passed; 1 failed\n",
+        first = names[0]
+    );
+    let dir_file = |f: &str| format!("\"$(dirname \"$0\")/{f}\"");
+    // The second cargo run (the first workload case) prints `failed` and
+    // exits 101; every other run prints the passing output.
+    let hook = format!(
+        "#!/bin/sh\nn=$(grep -c '^PLAYPEN_BIN=' {log})\nif [ \"$n\" -eq 2 ]; then cp {failed} {out}; echo 101 > {status}; else cp {ok} {out}; rm -f {status}; fi\n",
+        log = dir_file("cargo.log"),
+        failed = dir_file("failed"),
+        ok = dir_file("ok"),
+        out = dir_file("stdout"),
+        status = dir_file("status"),
+    );
+    let ok = workload_ok(WORKLOAD_PASSED);
+    let (code, _, row, _) = run_workload_hooked(
+        "bones-one",
+        &ok,
+        0,
+        Some("/b"),
+        &[("hook", &hook), ("failed", &failed), ("ok", &ok)],
+    );
+    assert_eq!(code, Some(1));
+    assert_eq!(row["status"], "failed", "{row}");
+    let results = row["results"].as_array().expect("results");
+    assert_eq!(results[0]["status"], "failed", "{row}");
+    assert!(
+        results[0]["detail"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("control failed: it ran no test binary")),
+        "{row}"
+    );
+    for result in &results[1..] {
+        assert_eq!(result["status"], "passed", "{result}");
+    }
 }

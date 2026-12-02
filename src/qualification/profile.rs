@@ -51,6 +51,26 @@ const fn native(test: &'static str) -> Case {
     }
 }
 
+/// A case of `tests/acceptance.rs`, the real Bones workload (bn-2hn2).
+/// Each is `#[ignore]`d in the source and runs only with `--ignored`.
+const fn acceptance(test: &'static str) -> Case {
+    Case {
+        suite: ACCEPTANCE,
+        test,
+    }
+}
+
+const ACCEPTANCE: &str = "acceptance";
+
+/// The Bones commit the workload row tests: `--bones` must name a
+/// checkout at it, or the cases refuse to start.
+macro_rules! bones_revision {
+    () => {
+        "86de2f863a238399b96d3c1392a4705bd433e3aa"
+    };
+}
+const BONES_REVISION: &str = bones_revision!();
+
 /// A required row: it passes only when every case ran and passed against
 /// the executable under test. No cases means not yet implemented.
 #[derive(Debug, Clone, Copy)]
@@ -183,9 +203,17 @@ const NATIVE_ROWS: &[Row] = &[
     Row {
         id: "WORKLOAD-bones-offline",
         claim: "the real offline Bones build and test workload matches its unconfined control",
-        cases: &[],
-        pending: Some("bn-2hn2"),
-        prerequisites: &[],
+        cases: &[
+            acceptance("the_bones_tests_end_alike_under_native_and_unconfined"),
+            acceptance("a_write_outside_the_workspace_fails_inside_the_run_and_inside_succeeds"),
+            acceptance("killing_the_launcher_mid_build_leaves_no_process_and_no_group"),
+        ],
+        pending: None,
+        prerequisites: &[
+            concat!("--bones PATH: a Bones checkout at ", bones_revision!()),
+            "the cargo registry and git checkouts, the rustup toolchains and the ONNX Runtime download cache (~/.cache/ort.pyke.io) on the host",
+            "a host quiet enough for the Bones control's timing tests",
+        ],
     },
 ];
 
@@ -289,6 +317,7 @@ fn row_descriptor(row: &Row) -> Value {
 fn fixture(suite: &str) -> &'static str {
     match suite {
         "native" => "tests/native.rs in the source",
+        ACCEPTANCE => "tests/acceptance.rs in the source",
         _ => "the suite's tests/SUITE.rs in the source",
     }
 }
@@ -693,30 +722,70 @@ fn driver(
 }
 
 /// Runs `cases` of one suite with one `cargo test` in the export of HEAD,
-/// `PLAYPEN_BIN` set to the executable under test.
+/// `PLAYPEN_BIN` set to the executable under test. The acceptance suite's
+/// cases are ignored by default and each builds Bones twice: each runs in
+/// a `cargo test` of its own, so one case's failure does not fail the
+/// others, with `--ignored`, against the Bones checkout `bones` at
+/// [`BONES_REVISION`], with `PLAYPEN_ACCEPTANCE_BIN` set to the executable.
 fn run_suite(
     export: &Export,
     exe: &Path,
+    bones: Option<&Path>,
     suite: &str,
     cases: &[&str],
 ) -> Vec<(CaseStatus, String)> {
-    let output = cargo()
-        .env("PLAYPEN_BIN", exe)
+    if suite == ACCEPTANCE {
+        cases
+            .iter()
+            .flat_map(|case| cargo_test(export, exe, bones, suite, &[case]))
+            .collect()
+    } else {
+        cargo_test(export, exe, bones, suite, cases)
+    }
+}
+
+/// One `cargo test` of `cases` of `suite`, as [`run_suite`] says.
+fn cargo_test(
+    export: &Export,
+    exe: &Path,
+    bones: Option<&Path>,
+    suite: &str,
+    cases: &[&str],
+) -> Vec<(CaseStatus, String)> {
+    let mut cmd = cargo();
+    cmd.env("PLAYPEN_BIN", exe)
         .env("CARGO_TARGET_DIR", &export.build)
         .args(["test", "--locked", "--offline", "--manifest-path"])
         .arg(export.dir.join("Cargo.toml"))
-        .args(["--test", suite, "--", "--exact", "--show-output"])
-        .arg(format!("--test-threads={TEST_THREADS}"))
-        .args(cases)
-        .current_dir(&export.dir)
-        .output();
+        .args(["--test", suite, "--", "--exact", "--show-output"]);
+    if suite == ACCEPTANCE {
+        cmd.env("PLAYPEN_ACCEPTANCE_BIN", exe)
+            .env("PLAYPEN_ACCEPTANCE_BONES_REVISION", BONES_REVISION)
+            .args(["--ignored", "--test-threads=1"]);
+        match bones {
+            Some(bones) => cmd.env("PLAYPEN_ACCEPTANCE_BONES", bones),
+            None => cmd.env_remove("PLAYPEN_ACCEPTANCE_BONES"),
+        };
+    } else {
+        cmd.arg(format!("--test-threads={TEST_THREADS}"));
+    }
+    let output = cmd.args(cases).current_dir(&export.dir).output();
     match output {
-        Ok(output) => classify(
-            &exit_of(output.status),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
-            cases,
-        ),
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut results = classify(
+                &exit_of(output.status),
+                &stdout,
+                &String::from_utf8_lossy(&output.stderr),
+                cases,
+            );
+            if suite == ACCEPTANCE {
+                for (name, result) in cases.iter().zip(&mut results) {
+                    annotate_workload(&stdout, name, result);
+                }
+            }
+            results
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             vec![
                 (
@@ -821,7 +890,10 @@ pub(super) fn classify(
                 .flat_map(|(_, body)| body)
                 .find(|l| l.contains("SKIPPED:"));
             match result.as_deref() {
-                Some("FAILED") => (CaseStatus::Failed, failure_detail(&sections, name)),
+                Some("FAILED") => missing_prerequisite(&sections, name).map_or_else(
+                    || (CaseStatus::Failed, failure_detail(&sections, name)),
+                    |line| (CaseStatus::Unsupported, line),
+                ),
                 Some(r) if r.starts_with("ignored") => (CaseStatus::Ignored, format!("test {r}")),
                 Some("ok") => ok_result(
                     skipped,
@@ -900,6 +972,64 @@ fn passed_detail(sections: &[(String, Vec<String>)], name: &str) -> String {
             "passed: {}",
             lines[lines.len().saturating_sub(5)..].join("\n")
         )
+    }
+}
+
+/// The line from `missing prerequisite:` on in a failed case's captured
+/// output, if it has one: the test did not start what it tests.
+fn missing_prerequisite(sections: &[(String, Vec<String>)], name: &str) -> Option<String> {
+    sections
+        .iter()
+        .filter(|(n, _)| n == name)
+        .flat_map(|(_, body)| body)
+        .find_map(|l| {
+            l.find("missing prerequisite:")
+                .map(|i| l[i..].trim().to_owned())
+        })
+}
+
+/// The lines of `name`'s captured output in cargo test's `stdout`.
+fn section<'a>(stdout: &'a str, name: &str) -> Vec<&'a str> {
+    let head = format!("---- {name} stdout ----");
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for line in stdout.lines() {
+        if line.starts_with("---- ") && line.ends_with(" stdout ----") {
+            inside = line == head;
+        } else if line == "successes:" || line == "failures:" || line.starts_with("test result: ") {
+            inside = false;
+        } else if inside {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// What an acceptance case printed of its workload is added to its
+/// result: the side that failed (`control failed`, `confined run failed`,
+/// `unexplained difference`) first, and the `acceptance: workload` line,
+/// which names the Bones checkout, its commit, how its working tree
+/// differs and the digest of the copy, last.
+fn annotate_workload(stdout: &str, name: &str, result: &mut (CaseStatus, String)) {
+    let lines = section(stdout, name);
+    if result.0 == CaseStatus::Failed
+        && let Some(side) = lines.iter().rev().map(|l| l.trim()).find(|l| {
+            [
+                "control failed",
+                "confined run failed",
+                "unexplained difference",
+            ]
+            .iter()
+            .any(|p| l.starts_with(p))
+        })
+    {
+        result.1 = format!("{side}\n{}", result.1);
+    }
+    if let Some(workload) = lines
+        .iter()
+        .find_map(|l| l.trim().strip_prefix("acceptance: workload "))
+    {
+        let _ = write!(result.1, "\nworkload: {workload}");
     }
 }
 
@@ -1762,6 +1892,32 @@ struct RowResult {
     status: RowStatus,
     detail: String,
     results: Vec<CaseResult>,
+    /// For the workload row: the Bones checkout given, the commit it must
+    /// be at, and what each case recorded of the copy it ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workload: Option<Value>,
+}
+
+/// The `workload` of a row with acceptance cases, else `None`.
+fn workload_record(row: &Row, bones: Option<&Path>, results: &[CaseResult]) -> Option<Value> {
+    if !row.cases.iter().any(|c| c.suite == ACCEPTANCE) {
+        return None;
+    }
+    let mut recorded: Vec<&str> = Vec::new();
+    for line in results
+        .iter()
+        .flat_map(|r| r.detail.lines())
+        .filter_map(|l| l.strip_prefix("workload: "))
+    {
+        if !recorded.contains(&line) {
+            recorded.push(line);
+        }
+    }
+    Some(json!({
+        "bones": bones.map(|b| b.display().to_string()),
+        "required_revision": BONES_REVISION,
+        "recorded": recorded,
+    }))
 }
 
 /// The results of one suite's cases: run from the export of HEAD, or
@@ -1769,6 +1925,7 @@ struct RowResult {
 /// an input missing from HEAD.
 fn suite_outcome(
     export: Option<&Result<Export, Refusal>>,
+    bones: Option<&Path>,
     suite: &str,
     names: &[&str],
     identity: &Identity,
@@ -1787,6 +1944,17 @@ fn suite_outcome(
             Err(refusal) => Some((refusal.kind, refusal.why.clone(), CaseStatus::Unsupported)),
             Ok(export) => missing_input(export, suite)
                 .map(|why| ("missing-fixture", why, CaseStatus::Unsupported)),
+        })
+        .or_else(|| {
+            (suite == ACCEPTANCE && bones.is_none()).then(|| {
+                (
+                    "missing-prerequisite",
+                    format!(
+                        "the Bones workload needs --bones PATH, a Bones checkout at {BONES_REVISION}"
+                    ),
+                    CaseStatus::Unsupported,
+                )
+            })
         });
     match (refused, export) {
         (Some((kind, why, status)), _) => {
@@ -1794,7 +1962,17 @@ fn suite_outcome(
             vec![(status, why); names.len()]
         }
         (None, Ok(export)) => {
-            let outcome = run_suite(export, exe, suite, names);
+            let mut outcome = run_suite(export, exe, bones, suite, names);
+            if suite == ACCEPTANCE {
+                for result in &mut outcome {
+                    confirm_acceptance(result, exe, &identity.dev_ino());
+                    if result.0 == CaseStatus::Unsupported
+                        && result.1.starts_with("missing prerequisite:")
+                    {
+                        push_advice(advice, "missing-prerequisite", &result.1);
+                    }
+                }
+            }
             // Latches what the watch saw while the suite ran; the check
             // after the last suite fails the selection.
             let _ = identity.drift();
@@ -1808,10 +1986,15 @@ fn suite_outcome(
 fn execute(
     rows: &[Row],
     export: Option<&Result<Export, Refusal>>,
+    bones: Option<&Path>,
     identity: &Identity,
     advice: &mut Vec<Value>,
 ) -> (CaseResult, Vec<RowResult>) {
     let exe = identity.path.as_path();
+    // The Bones checkout is an input from outside the source: the tests
+    // report its path, commit, working-tree differences and digest.
+    let bones = bones.map(|b| std::path::absolute(b).unwrap_or_else(|_| b.to_path_buf()));
+    let bones = bones.as_deref();
     let mut all: Vec<Case> = vec![SELECTION_CHECK];
     for row in rows {
         all.extend(row.cases.iter().copied());
@@ -1827,7 +2010,7 @@ fn execute(
             }
             names
         };
-        let outcome = suite_outcome(export, suite, &names, identity, advice);
+        let outcome = suite_outcome(export, bones, suite, &names, identity, advice);
         for (name, (status, detail)) in names.iter().zip(outcome) {
             if let Some(case) = all.iter().find(|c| c.suite == suite && c.test == *name) {
                 results.push((*case, status, detail));
@@ -1888,6 +2071,7 @@ fn execute(
                 descriptor: row_descriptor(row),
                 status,
                 detail,
+                workload: workload_record(row, bones, &results),
                 results,
             }
         })
@@ -1943,9 +2127,19 @@ fn confirm_selection(mut check: CaseResult, exe: &Path, dev_ino: &str) -> CaseRe
     if check.status != CaseStatus::Passed {
         return check;
     }
+    if let Some(why) = selection_mismatch(&check.detail, exe, dev_ino, "the native tests") {
+        check.status = CaseStatus::Failed;
+        check.detail = why;
+    }
+    check
+}
+
+/// Why the `playpen that ran:` and `playpen inode that ran:` lines of a
+/// passed case's `detail` do not show the executable under test, if they
+/// do not; `who` names what printed them.
+fn selection_mismatch(detail: &str, exe: &Path, dev_ino: &str, who: &str) -> Option<String> {
     let line = |prefix: &str| {
-        check
-            .detail
+        detail
             .lines()
             .map(|l| l.trim().trim_start_matches("passed: "))
             .find_map(|l| l.strip_prefix(prefix))
@@ -1954,20 +2148,48 @@ fn confirm_selection(mut check: CaseResult, exe: &Path, dev_ino: &str) -> CaseRe
     let ran = line("playpen that ran: ");
     let inode = line("playpen inode that ran: ");
     if ran.as_deref() != Some(&*exe.to_string_lossy()) {
-        check.status = CaseStatus::Failed;
-        check.detail = format!(
-            "the native tests ran {}, not the executable under test {}",
+        Some(format!(
+            "{who} ran {}, not the executable under test {}",
             ran.as_deref().unwrap_or("a playpen they did not name"),
             exe.display()
-        );
+        ))
     } else if inode.as_deref() != Some(dev_ino) {
-        check.status = CaseStatus::Failed;
-        check.detail = format!(
-            "the native tests ran the file with device and inode {}, not {dev_ino}, the executable under test",
+        Some(format!(
+            "{who} ran the file with device and inode {}, not {dev_ino}, the executable under test",
             inode.as_deref().unwrap_or("they did not report")
+        ))
+    } else {
+        None
+    }
+}
+
+/// A passed acceptance case must itself show that the launcher it started
+/// was the executable under test (its own lines, apart from the native
+/// selection check), or its pass is `unverified`.
+fn confirm_acceptance(result: &mut (CaseStatus, String), exe: &Path, dev_ino: &str) {
+    if result.0 != CaseStatus::Passed {
+        return;
+    }
+    if let Some(why) = selection_mismatch(&result.1, exe, dev_ino, "the acceptance case") {
+        result.0 = CaseStatus::Unverified;
+        result.1 = format!("passed, but {why}");
+    }
+}
+
+/// Advice naming the required rows that have no cases yet, if any.
+fn advise_pending(rows: &[RowResult], advice: &mut Vec<Value>) {
+    let pending: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.status == RowStatus::NotImplemented)
+        .filter_map(|r| r.descriptor["id"].as_str())
+        .collect();
+    if !pending.is_empty() {
+        push_advice(
+            advice,
+            "not-implemented",
+            &format!("required rows not yet implemented: {}", pending.join(", ")),
         );
     }
-    check
 }
 
 fn push_advice(advice: &mut Vec<Value>, kind: &str, message: &str) {
@@ -2001,7 +2223,7 @@ const fn row_word(status: RowStatus) -> &'static str {
 
 /// `qualify --profile P [--source PATH]`. Exit 0 only when the profile
 /// passed, 1 otherwise, 2 when the request is invalid.
-pub fn run(profile: Profile, source: Option<&Path>, format: Format) -> i32 {
+pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format: Format) -> i32 {
     let source = match source.map(super::validate_source).transpose() {
         Ok(source) => source,
         Err(e) => {
@@ -2049,7 +2271,13 @@ pub fn run(profile: Profile, source: Option<&Path>, format: Format) -> i32 {
     if let Some(Ok(export)) = &export {
         driver["export_dir"] = json!(export.dir.display().to_string());
     }
-    let (selection, rows) = execute(profile.rows(), export.as_ref(), &identity, &mut advice);
+    let (selection, rows) = execute(
+        profile.rows(),
+        export.as_ref(),
+        bones,
+        &identity,
+        &mut advice,
+    );
     drop(export);
     drop(mirror);
     if driver["modified"] == true {
@@ -2066,18 +2294,7 @@ pub fn run(profile: Profile, source: Option<&Path>, format: Format) -> i32 {
     }
     let statuses: Vec<RowStatus> = rows.iter().map(|r| r.status).collect();
     let ok = profile_ok(selection.status, &statuses);
-    let pending: Vec<&str> = rows
-        .iter()
-        .filter(|r| r.status == RowStatus::NotImplemented)
-        .filter_map(|r| r.descriptor["id"].as_str())
-        .collect();
-    if !pending.is_empty() {
-        push_advice(
-            &mut advice,
-            "not-implemented",
-            &format!("required rows not yet implemented: {}", pending.join(", ")),
-        );
-    }
+    advise_pending(&rows, &mut advice);
     if format == Format::Json {
         outln!(
             "{}",
@@ -2102,6 +2319,21 @@ pub fn run(profile: Profile, source: Option<&Path>, format: Format) -> i32 {
         }
     }
     i32::from(!ok)
+}
+
+/// The Bones checkout of the workload row and what its cases recorded.
+fn print_workload(row: &RowResult) {
+    let Some(workload) = &row.workload else {
+        return;
+    };
+    outln!(
+        "  bones: {} (must be at {})",
+        workload["bones"].as_str().unwrap_or("not given (--bones)"),
+        BONES_REVISION
+    );
+    for line in workload["recorded"].as_array().into_iter().flatten() {
+        outln!("  workload {}", line.as_str().unwrap_or_default());
+    }
 }
 
 fn print_text(
@@ -2180,6 +2412,7 @@ fn print_text(
             row.descriptor["id"].as_str().unwrap_or_default(),
             row.detail
         );
+        print_workload(row);
         // A row whose failing cases share one reason already says it.
         if !row.detail.contains("did not pass") {
             continue;

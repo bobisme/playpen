@@ -1941,7 +1941,7 @@ otherwise. Existing JSON check objects retain `name`, `ok`, and `detail`.
 playpen qualify --list [--format text|pretty|json]
 playpen qualify [--source TRUSTED_PATH] [--require SCENARIO]... [--format text|pretty|json]
 playpen qualify --profile native --list [--format text|pretty|json]
-playpen qualify --profile native [--source TRUSTED_PATH] [--format text|pretty|json]
+playpen qualify --profile native [--source TRUSTED_PATH] [--bones PATH] [--format text|pretty|json]
 ```
 
 `--list` prints the scenario catalog and prerequisites without executing checks.
@@ -2016,10 +2016,10 @@ take `--require`: every row is required. The rows are:
 | `NET-03-host-unix-sockets` | host pathname sockets, in a `--ro` grant and outside every grant, and abstract sockets, of the host's network namespace and of the sandbox's outside the command's Landlock domain; the command's own sockets work |
 | `LIFE-01` | the run ends with its launcher, a daemon included; the copy is removed after lingering processes |
 | `LIFE-02-memory-tasks` | the memory and task ceilings, and their group |
-| `WORKLOAD-bones-offline` | none yet (bn-2hn2) |
+| `WORKLOAD-bones-offline` | the three cases of `tests/acceptance.rs` on the Bones checkout `--bones` names: its tests under native end as on an unconfined control, a write outside fails and inside succeeds, killing the launcher leaves no process and no group |
 
-Each case is a named test in `tests/native.rs` of the trusted `--source`
-checkout's HEAD. The tests never run from the working tree. The caller's
+Each case is a named test in `tests/native.rs`, or for the workload row
+`tests/acceptance.rs`, of the trusted `--source` checkout's HEAD. The tests never run from the working tree. The caller's
 toolchain is trusted: `cargo` and `rustc` on PATH, and `CARGO_HOME`
 (default `~/.cargo`) with its config. Nothing in SOURCE outside the
 commit C is trusted, and that includes SOURCE's `.git`: its config,
@@ -2107,6 +2107,48 @@ and prints both. qualify checks that both are those of the executable
 under test, so another file swapped in at the same path, even one put back
 before the check after the last suite, fails it. Until it passes, every
 other case that passed is `unverified`.
+
+The workload row (bn-2hn2) builds and tests a real project, Bones, twice:
+unconfined on one copy (the control), then under native on an identical
+copy. Bones is an input from outside the source, given by `--bones PATH`
+and passed to the tests as `PLAYPEN_ACCEPTANCE_BONES`; it must be at the
+commit qualify names, `86de2f863a238399b96d3c1392a4705bd433e3aa`, passed as
+`PLAYPEN_ACCEPTANCE_BONES_REVISION`. Without `--bones` the row's cases are
+`unsupported` with advice of type `missing-prerequisite` naming the flag,
+and they do not start. Its cases are ignored by default. Each runs in a
+`cargo test ... --test acceptance -- --exact --show-output --ignored
+--test-threads=1 NAME` of its own, one after another, so one case's
+failure does not fail the others, with
+`PLAYPEN_ACCEPTANCE_BIN` and `PLAYPEN_BIN` set to the executable under
+test. A case that cannot start prints `missing prerequisite:` and what is
+missing (the checkout, its commit, a grant such as the ONNX Runtime
+download cache); that case is `unsupported`, with the line as
+`missing-prerequisite` advice. A failed case's detail starts with the side
+that failed (the case quotes the nested cargo output behind `  | `, so
+its harness lines are not read as the case's own): `control failed` (the unconfined run; the confined run was
+not started), `confined run failed` or `unexplained difference` (a test
+binary one side ran and the other did not, or whose counts differ). Each
+case prints the `playpen that ran:` and `playpen inode that ran:` lines of
+the launcher it started; a passed case whose lines are not those of the
+executable under test is `unverified`. The row's `workload` in JSON has
+`bones` (the path given), `required_revision` and `recorded`: what the
+cases printed of the copy they ran (the commit, its tree, how many files,
+a SHA-256 over the copy's files, and each path where the checkout's
+working tree differs from the commit, which the copy did not use). The
+copy is that commit, never the working tree: the cases write it from the
+commit's raw blobs, read in a fresh repository that shares only the
+checkout's objects, at safe relative paths, with regular files (modes
+100644 and 100755) and links (120000) only. A link's target must be
+non-empty UTF-8, a relative path with no empty, `.`, `..` or `.git`
+component, that names from the link's own directory a regular file of
+the same commit (not a directory, a missing path or another link); it is
+written with exactly the blob's bytes. Any other entry is refused, naming
+it. The cases check every regular file with `git hash-object
+--no-filters`, every link's `readlink` against its blob, and that each
+link leads to a regular file of the copy; the copy holds no other link
+or special file. The control and the confined run each get a copy of it.
+The cargo registry, the toolchains and the ONNX Runtime download cache
+are host inputs, granted read-only and reported.
 
 Each case is `passed` (its `test NAME ... ok` line, no `SKIPPED:` line
 in its captured output, the harness's final `test result: ok.` line and

@@ -120,7 +120,7 @@ enum Cmd {
     #[command(display_order = 9, after_help = discovery::QUALIFY)]
     Qualify {
         /// List scenario IDs and prerequisites, or a profile's rows, without executing any probes or tests.
-        #[arg(long, conflicts_with_all = ["source", "required"])]
+        #[arg(long, conflicts_with_all = ["source", "required", "bones"])]
         list: bool,
         /// Explicit trusted source tree for integration-test scenarios and profile rows.
         #[arg(long, value_name = "PATH")]
@@ -131,6 +131,9 @@ enum Cmd {
         /// Run every required row of a profile against this executable instead of the scenarios.
         #[arg(long, value_enum, value_name = "PROFILE", conflicts_with = "required")]
         profile: Option<crate::qualification::Profile>,
+        /// The Bones checkout the profile's workload row builds and tests (an input outside the source).
+        #[arg(long, value_name = "PATH", requires = "profile")]
+        bones: Option<PathBuf>,
     },
     /// Show usage, examples and the suggested workflow for a public command.
     #[command(display_order = 10, after_help = discovery::HELP)]
@@ -549,8 +552,11 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Qualify {
             source,
             profile: Some(profile),
+            bones,
             ..
-        } => crate::qualification::run_profile(profile, source.as_deref(), format),
+        } => {
+            crate::qualification::run_profile(profile, source.as_deref(), bones.as_deref(), format)
+        }
         Cmd::Qualify {
             source, required, ..
         } => crate::qualification::run_formatted(&required, source.as_deref(), format),

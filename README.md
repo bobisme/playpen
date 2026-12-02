@@ -825,7 +825,8 @@ Every process those tests start then runs that file. A `PLAYPEN_BIN` that
 does not name an executable file fails the tests; they do not fall back
 to cargo's. The file must be named `playpen`: some terminal tests find
 its processes by that name. The workload test (`tests/acceptance.rs`) takes its
-executable from `PLAYPEN_ACCEPTANCE_BIN`.
+executable from `PLAYPEN_ACCEPTANCE_BIN`, also an absolute path, and prints
+the playpen that ran and the bones revision it tested.
 
 Rootless Podman workloads that require a nested mount setup or subordinate
 UID/GID mappings are outside the supported configuration. Playpen runs the

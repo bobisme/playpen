@@ -36,6 +36,16 @@ pub fn bin() -> &'static str {
 
 /// [`bin`]'s choice: `explicit` if given, else `default`.
 pub fn select_bin(explicit: Option<std::ffi::OsString>, default: &str) -> Result<String, String> {
+    select_named(BIN_VAR, explicit, default)
+}
+
+/// The same choice for an executable named by the variable `var`; its
+/// messages name `var`.
+pub fn select_named(
+    var: &str,
+    explicit: Option<std::ffi::OsString>,
+    default: &str,
+) -> Result<String, String> {
     use std::os::unix::fs::PermissionsExt as _;
     let Some(path) = explicit else {
         return Ok(default.to_owned());
@@ -43,19 +53,16 @@ pub fn select_bin(explicit: Option<std::ffi::OsString>, default: &str) -> Result
     let path = std::path::PathBuf::from(path);
     let shown = path.display();
     if !path.is_absolute() {
-        return Err(format!("{BIN_VAR}={shown} is not an absolute path"));
+        return Err(format!("{var}={shown} is not an absolute path"));
     }
     let meta =
-        std::fs::metadata(&path).map_err(|e| format!("{BIN_VAR}={shown} cannot be used: {e}"))?;
+        std::fs::metadata(&path).map_err(|e| format!("{var}={shown} cannot be used: {e}"))?;
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
-        return Err(format!("{BIN_VAR}={shown} is not an executable file"));
+        return Err(format!("{var}={shown} is not an executable file"));
     }
-    path.into_os_string().into_string().map_err(|p| {
-        format!(
-            "{BIN_VAR}={} is not UTF-8",
-            std::path::Path::new(&p).display()
-        )
-    })
+    path.into_os_string()
+        .into_string()
+        .map_err(|p| format!("{var}={} is not UTF-8", std::path::Path::new(&p).display()))
 }
 
 /// A child process that runs in a session of its own and is killed, with
