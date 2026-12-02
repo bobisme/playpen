@@ -1805,34 +1805,16 @@ fn witness_stopped_run(victim: Victim) {
     } else {
         ""
     };
-    t.send(&format!("{refuse}PLAYPEN_TEST_STOP_WITNESS=1 \"$P\" run --profile native --no-network -- sh -c '(setsid sleep 300 </dev/null >/dev/null 2>&1 &); echo st\"\"arted; exec sleep 300' | cat\n"));
+    // Both sleeps (the command and a daemon in a session of its own) run
+    // for `token` seconds, a number no other run uses, so the test finds
+    // this run's sleeps by their command line.
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let token = format!("{}.{n}", 900_000 + std::process::id() % 90_000);
+    t.send(&format!("{refuse}PLAYPEN_TEST_STOP_WITNESS=1 \"$P\" run --profile native --no-network -- sh -c '(setsid sleep {token} </dev/null >/dev/null 2>&1 &); echo st\"\"arted; exec sleep {token}' | cat\n"));
     t.expect("started");
-    let shell = i32::try_from(t.child.id()).unwrap_or_else(|e| panic!("{e}"));
-    let p = children_of(shell)
-        .into_iter()
-        .find(|c| {
-            std::fs::read_to_string(format!("/proc/{c}/comm")).is_ok_and(|n| n.trim() == "playpen")
-        })
-        .unwrap_or_else(|| panic!("no playpen under the shell"));
-    // W is forked once P has read "init"; it stops itself at birth.
-    let stopped = |pid: i32| {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('T')))
-    };
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    let w = loop {
-        if let Some(w) = children_of(p)
-            .into_iter()
-            .find(|c| children_of(*c).is_empty() && stopped(*c))
-        {
-            break w;
-        }
-        assert!(
-            std::time::Instant::now() < until,
-            "no stopped witness under playpen"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    };
+    let (p, w) = witness_run_ready(&mut t, &token);
     let mut tree = vec![p];
     let mut i = 0;
     while i < tree.len() {
@@ -1855,9 +1837,7 @@ fn witness_stopped_run(victim: Victim) {
     // Both sleeps (the command and the daemon) must be in the snapshot.
     let sleeps = snap
         .iter()
-        .filter(|(pid, _)| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|n| n.trim() == "sleep")
-        })
+        .filter(|(pid, _)| is_sleep_of(*pid, &token))
         .count();
     assert_eq!(sleeps, 2, "the run is not all there: {tree:?}");
     nix::sys::signal::kill(
@@ -1886,6 +1866,69 @@ fn witness_stopped_run(victim: Victim) {
     );
     if victim == Victim::SetupWithWitnessUnkillable {
         t.expect("cannot end the witness process and wait for it");
+    }
+}
+
+/// Whether `pid` runs `sleep token`: one of the two sleeps of the run that
+/// `witness_stopped_run` started with `token`.
+fn is_sleep_of(pid: i32, token: &str) -> bool {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|c| c == format!("sleep\0{token}\0").as_bytes())
+}
+
+/// Waits up to 10 s until the run of `witness_stopped_run` is all there:
+/// playpen (P) under the shell, its stopped witness (W) and, under P, both
+/// sleeps of `token` (bn-3jcu). "started" comes before the command execs
+/// its sleep and maybe before the daemon execs its own. Returns (P, W).
+///
+/// # Panics
+///
+/// When the run is not all there in time, with what the terminal showed
+/// and the processes seen. The caller's [`Pty`] then ends the run.
+fn witness_run_ready(t: &mut Pty, token: &str) -> (i32, i32) {
+    let shell = i32::try_from(t.child.id()).unwrap_or_else(|e| panic!("{e}"));
+    // W is forked once P has read "init"; it stops itself at birth.
+    let stopped = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, r)| r.starts_with('T')))
+    };
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let p = children_of(shell).into_iter().find(|c| {
+            std::fs::read_to_string(format!("/proc/{c}/comm")).is_ok_and(|n| n.trim() == "playpen")
+        });
+        let w = p.and_then(|p| {
+            children_of(p)
+                .into_iter()
+                .find(|c| children_of(*c).is_empty() && stopped(*c))
+        });
+        let mut tree: Vec<i32> = p.into_iter().collect();
+        let mut i = 0;
+        while i < tree.len() {
+            let kids = children_of(tree[i]);
+            tree.extend(kids);
+            i += 1;
+        }
+        let sleeps = tree.iter().filter(|pid| is_sleep_of(**pid, token)).count();
+        if let (Some(p), Some(w), 2) = (p, w, sleeps) {
+            return (p, w);
+        }
+        if Instant::now() >= until {
+            t.read_for(Duration::from_millis(100));
+            let everywhere: Vec<i32> = common::processes_with(token)
+                .iter()
+                .filter_map(|pid| pid.parse().ok())
+                .collect();
+            panic!(
+                "the run is not all there after 10 s: playpen {p:?}, stopped witness {w:?}, \
+                 {sleeps} of 2 sleeps of {token} under playpen; under playpen: {}; \
+                 on the host with {token}: {}; terminal shows: {:?}",
+                described(&tree),
+                described(&everywhere),
+                text(&t.seen)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
