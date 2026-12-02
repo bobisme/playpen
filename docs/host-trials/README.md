@@ -352,6 +352,52 @@ With overlayfs on these file systems the kernel logs
 `upper fs does not support file handles, falling back to index=off` and
 `xino=off`. This is expected with `userxattr`, and it is harmless here.
 
+## 5. Ubuntu 26.04 LTS on its HWE edge kernel, and the other hosts again (bn-2y9)
+
+On 2026-12-01 the release binary of `d2ff0e5` (SHA-256
+`06ad65c6a0f589cb2a7edd035602989f9b2ee5bbf10dd1a08f5cc868e6885308`) ran
+the same checks in a fifth guest, `ubuntu2604hwe-trial`, and again in the
+three of sections 1 to 3.
+
+**The fifth guest.** The 26.04 cloud image, booted once to install
+`linux-image-generic-hwe-26.04-edge`'s kernel, `7.3.0-10.10~26.04.1`, from
+`resolute-proposed` (the only pocket that has it; `resolute-updates` has
+7.0.0-44), then booted again on that kernel with a new cloud-init
+instance. Landlock ABI 11, `kernel.apparmor_restrict_unprivileged_userns =
+1`. The image has `nftables` but not `uidmap` or `passt`; `uidmap
+1:4.17.4-2ubuntu3` came from the release pocket.
+
+| Context | Result |
+|---|---|
+| `manager` (no `uidmap`) | every native run refused naming `newuidmap` (exit 2); `--identity caller` and the default profile refused naming the AppArmor setting and the profile remedy (exit 1); nothing was run |
+| `uidmap` | every run refused (exit 1) by the AppArmor restriction: `cannot create the sandbox's network namespace (EPERM …)` (6) or `cannot write /proc/self/setgroups` (4), each naming the setting and the profile remedy |
+| `apparmor` (DESIGN.md's profile loaded for `/usr/local/bin/playpen`) | every run started: native under subordinate ID 231071, Landlock ABI 11; the workspace copy wrote inside, the `--ro` sibling refused both writes, the host tree was unchanged; `--memory-max 64M` killed `dd` and said so (137); `doctor --mode offline` 0; `qualify` 0, its six `installed_binary` offline rows executed, `native-syscall-filter` among them |
+
+`doctor` (egress) failed in every context for want of `pasta`, as on the
+first 26.04 run.
+
+**All four trials.** `scan-reports.py` over the four results (110 reports):
+36 runs started, 31 native and 5 default-profile. 28 native runs show every
+layer. The other three are the `--memory-max` runs on Arch, Ubuntu 26.10
+and the 26.04 HWE guest: their reports claim no identity, since a run
+killed by a signal shows no proof of exec (bn-23r kept that rule; spec
+§4.5), so the scan counts them and exits 1. All 74 runs that did not start
+said `nothing was run`.
+
+| File | SHA-256 | Checked against |
+|---|---|---|
+| `linux-image-7.3.0-10-generic_7.3.0-10.10~26.04.1_amd64.deb` | `372e2f547cef62a654ed745d3e2403bb56f070560b5e2cc58ba80d851e30997b` | `resolute-proposed` `InRelease` signed by `F6ECB3762474EDA9D21B7022871920D1991BC93C`, then SHA-256 of `Packages.xz`, then of each package (26.04's `InRelease` lists no SHA-512) |
+| `linux-modules-7.3.0-10-generic_…` | `a7349db3d9daa0016d2b37cd6aa1c9fc1986dff5ed2df2f1d4c464082eb4ceb0` | as above |
+| `linux-main-modules-zfs-7.3.0-10-generic_…` | `e58955a1571a4fcef37fea2a8a588ea2a20d0f6ad6a1f31cce301c1f138c83f3` | as above |
+| `linux-main-modules-v4l2loopback-7.3.0-10-generic_…` | `c3b943643d8a7bfe49ca1d9fdc1e10252316673fe93bcb9626b12285431f9ef8` | as above |
+| `uidmap_4.17.4-2ubuntu3_amd64.deb`, `libsubid5_4.17.4-2ubuntu3_amd64.deb` (26.04 `main`) | `b4942df2976de17739887a170d51060c30ae5433fd7123b444c9ec5cef9490ff`, `d05f5f5bda0288dffa12f01f1edbc934c477e915f6cb6d85ee5f995c75947993` | `resolute` `InRelease`, the same way |
+| Serial log, 26.04 HWE install | `714d8905796c7f6c8b00d23749dd3f9b4c4df65451661bd62f180a6a8165056c` | |
+| Serial log, 26.04 HWE trial | `0799035cdd5c64ebc0219a4cd64a2a41e6261b392651fa92bfe99ec47dac8fa1` | |
+| Serial logs of the reruns: Arch, 26.04, 26.10 | `d06dfb208d0b6aa17c5c7508e96810205f33a244be2ebb48f954bcdafb5917d8`, `c3cc7b768dc192260258198c9d861d3ff044dfe2c048cc9597bbce3ee507b845`, `c88a304cb09cf6a093a396df33135e3d97d0b21a7cdc06adee2f84f7dec3e84c` | |
+
+One byte appended to the 26.04 `uidmap` package made `verify` fail
+(`sha256sum: WARNING: 1 computed checksum did NOT match`, exit 1).
+
 ## Not tried, or not verified
 
 - The official Arch cloud image (signature not checkable against the Arch
@@ -363,9 +409,8 @@ With overlayfs on these file systems the kernel logs
   systemd host. Alpine 3.24 (the newest stable with a cloud image) ships
   Linux 6.18, below the Landlock ABI 9 that both profiles need; 3.25 was at
   rc1 with no cloud image.
-- Ubuntu 26.04 LTS with a kernel of 7.1 or later (no HWE kernel yet), so
-  the LTS release's user namespace restriction itself was not reached; it
-  was reached on 26.10 with the same AppArmor sysctls.
+- Ubuntu 26.04 LTS on a 7.1 or later kernel from `resolute-updates`:
+  on 2026-12-01 only `resolute-proposed` had one (section 5).
 - Removing the restriction with the sysctl instead of the profile.
 - `qualify --source`, the `bones` acceptance tree (`tests/acceptance.rs`),
   egress with a real network (no guest has a NIC), the overlay workspace
@@ -379,7 +424,7 @@ With overlayfs on these file systems the kernel logs
 
 ```
 cargo build --release
-docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-trial ubuntu2604-trial ubuntu2610-trial
+docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-trial ubuntu2604-trial ubuntu2610-trial ubuntu2604hwe-trial
 python3 -I docs/host-trials/scan-reports.py /some/empty/dir/results
 PLANTS=/dir/of/playpen-plant-binaries docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-overlay
 ```

@@ -22,6 +22,11 @@
 #                  (AppArmor restricts unprivileged user namespaces); on
 #                  26.10 again after installing uidmap; then again with the
 #                  DESIGN.md profile loaded
+#   ubuntu2604hwe-trial
+#                  the 26.04 LTS image again, first booted to install the
+#                  HWE edge kernel (Linux 7.3, from resolute-proposed), then
+#                  on that kernel: trial 3 on an LTS release with Landlock
+#                  ABI 9, with uidmap from the release pocket (bn-2y9)
 #   arch-overlay   boot the installed Arch system again with btrfs-progs and
 #                  xfsprogs added: --workspace-overlay on btrfs and xfs
 #                  (bn-16s, guest/overlay-checks.sh), with PLAYPEN and every
@@ -52,6 +57,14 @@ ubuntu_url() { # 2604|2610
     esac
 }
 ubuntu_img() { echo "ubuntu-${1:0:2}.${1:2:2}-server-cloudimg-amd64.img"; }
+# Archive packages a trial installs: DIR POCKET POOL-PATH... (bn-2y9 adds
+# the 26.04 HWE edge kernel and 26.04's uidmap to 26.10's uidmap).
+HWE=7.3.0-10-generic_7.3.0-10.10~26.04.1_amd64.deb
+POCKETS=(
+    "dl-ubuntu2610-uidmap stonking pool/main/s/shadow/uidmap_4.19.3-2ubuntu2_amd64.deb pool/main/s/shadow/libsubid5_4.19.3-2ubuntu2_amd64.deb"
+    "dl-ubuntu2604-uidmap resolute pool/main/s/shadow/uidmap_4.17.4-2ubuntu3_amd64.deb pool/main/s/shadow/libsubid5_4.17.4-2ubuntu3_amd64.deb"
+    "dl-ubuntu2604-hwe resolute-proposed pool/main/l/linux-signed-hwe-7.3/linux-image-$HWE pool/main/l/linux-hwe-7.3/linux-modules-$HWE pool/main/l/linux-main-signed-hwe-7.3/linux-main-modules-zfs-$HWE pool/main/l/linux-main-signed-hwe-7.3/linux-main-modules-v4l2loopback-$HWE"
+)
 QEMU=(qemu-system-x86_64 -nodefaults -machine q35,accel=kvm -cpu host -m 4096 -smp 4
     -display none -no-reboot)
 
@@ -84,13 +97,18 @@ stage_fetch() {
         "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$UBUNTU_ARCHIVE_KEY"
     [ -s "$k/archive-launchpad.gpg" ] || curl -sSf -o "$k/archive-launchpad.gpg" \
         "$lp/ubuntu-archive-keyring.gpg?h=ubuntu/devel"
-    # uidmap for 26.10, which the cloud image lacks: the release pocket's
-    # signed InRelease, its Packages index, and the two packages.
-    local u=$DIR/dl-ubuntu2610-uidmap
-    fetch "$u" http://archive.ubuntu.com/ubuntu/dists/stonking/InRelease \
-        http://archive.ubuntu.com/ubuntu/dists/stonking/main/binary-amd64/Packages.xz
-    fetch "$u/debs" http://archive.ubuntu.com/ubuntu/pool/main/s/shadow/uidmap_4.19.3-2ubuntu2_amd64.deb \
-        http://archive.ubuntu.com/ubuntu/pool/main/s/shadow/libsubid5_4.19.3-2ubuntu2_amd64.deb
+    # Archive packages the cloud images lack (POCKETS): each pocket's
+    # signed InRelease, its Packages index, and the packages.
+    local entry u pocket f
+    for entry in "${POCKETS[@]}"; do
+        read -r u pocket f <<<"$entry"
+        u=$DIR/$u
+        fetch "$u" "http://archive.ubuntu.com/ubuntu/dists/$pocket/InRelease" \
+            "http://archive.ubuntu.com/ubuntu/dists/$pocket/main/binary-amd64/Packages.xz"
+        for f in ${entry#* * }; do
+            fetch "$u/debs" "http://archive.ubuntu.com/ubuntu/$f"
+        done
+    done
     # The installed system's packages: resolve the closure against the
     # mirror's current databases with a throwaway pacman database.
     fetch "$DIR/dl-archpkgs/sync" "$MIRROR/core/os/x86_64/core.db" "$MIRROR/extra/os/x86_64/extra.db"
@@ -175,22 +193,30 @@ stage_verify() {
             grep -q "VALIDSIG $UBUNTU_KEY" || { echo "BAD signature: $d/SHA256SUMS"; return 1; }
         (cd "$d" && grep "[ *]$img\$" SHA256SUMS | sed 's/ \*/  /' | sha256sum -c)
     done
-    # uidmap: InRelease signature, then SHA-512 of the index, then of each
-    # package as the index lists it.
-    local u=$DIR/dl-ubuntu2610-uidmap deb h
-    gpg --status-fd 1 --verify "$u/InRelease" 2>/dev/null |
-        grep -q "VALIDSIG $UBUNTU_ARCHIVE_KEY" || { echo "BAD signature: $u/InRelease"; return 1; }
-    h=$(sha512sum "$u/Packages.xz" | cut -d' ' -f1)
-    grep -q " $h .* main/binary-amd64/Packages.xz\$" "$u/InRelease" || {
-        echo "Packages.xz does not match InRelease"
-        return 1
-    }
-    for deb in "$u"/debs/*.deb; do
-        h=$(xz -dc "$u/Packages.xz" | awk -v RS= -v f="/${deb##*/}" 'index($0, f "\n") {print}' |
-            sed -n 's/^SHA512: //p')
-        echo "$h  $deb" | sha512sum -c
+    # Archive packages: InRelease signature, then the hash of the index,
+    # then of each package as the index lists it. 26.10's InRelease lists
+    # only SHA-512 and 26.04's only SHA-256; take SHA-512 where it is.
+    local entry u deb h alg field
+    for entry in "${POCKETS[@]}"; do
+        u=$DIR/${entry%% *}
+        gpg --status-fd 1 --verify "$u/InRelease" 2>/dev/null |
+            grep -q "VALIDSIG $UBUNTU_ARCHIVE_KEY" || { echo "BAD signature: $u/InRelease"; return 1; }
+        alg=sha256 field=SHA256
+        grep -q '^SHA512:' "$u/InRelease" && alg=sha512 field=SHA512
+        h=$("${alg}sum" "$u/Packages.xz" | cut -d' ' -f1)
+        grep -q " $h .* main/binary-amd64/Packages.xz\$" "$u/InRelease" || {
+            echo "Packages.xz does not match InRelease: $u"
+            return 1
+        }
+        for deb in "$u"/debs/*.deb; do
+            h=$(xz -dc "$u/Packages.xz" | awk -v RS= -v f="/${deb##*/}" 'index($0, f "\n") {print}' |
+                sed -n "s/^$field: //p")
+            [ -n "$h" ] || { echo "not in the index: $deb"; return 1; }
+            echo "$h  $deb" | "${alg}sum" -c
+        done
     done
-    sha256sum "$DIR/dl-archiso/$ISO" "$DIR"/dl-ubuntu26*/*.img "$u"/debs/*.deb | tee "$DIR/work/image-sha256.txt"
+    sha256sum "$DIR/dl-archiso/$ISO" "$DIR"/dl-ubuntu26*/*.img "$DIR"/dl-ubuntu26*-*/debs/*.deb |
+        tee "$DIR/work/image-sha256.txt"
 }
 
 # mkdisk IMAGE SIZE LABEL [SOURCE_DIR]
@@ -327,6 +353,40 @@ stage_ubuntu_trial() { # 2604|2610
     collect "ubuntu$rel-trial" "$w/out.img" "$w/serial.log"
 }
 
+# The 26.04 image on the HWE edge kernel: a first boot installs the kernel
+# and powers off; the second, a new cloud-init instance on the same disk,
+# boots it (grub's first entry is the newest kernel) and runs the trial.
+stage_ubuntu2604hwe_trial() {
+    local w=$DIR/work/ubuntu2604hwe-trial
+    mkdir -p "$w/install/hwe"
+    cp "$DIR"/dl-ubuntu2604-hwe/debs/*.deb "$w/install/hwe/"
+    mkdisk "$w/install.img" 512M PPDATA "$w/install"
+    mkdisk "$w/install-out.img" 64M PPOUT
+    mkseed "$w/seed-install.iso" "$HERE/guest/ubuntu-hwe-install.user-data" pptrial-ubuntu2604hwe-install
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$DIR/dl-ubuntu2604/$(ubuntu_img 2604)" -F qcow2 "$w/root.qcow2" 10G
+    timeout 3600 "${QEMU[@]}" -serial "file:$w/serial-install.log" \
+        -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+        -drive "file=$w/install.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/install-out.img,format=raw,if=virtio" \
+        -drive "file=$w/seed-install.iso,format=raw,if=virtio,readonly=on"
+    collect ubuntu2604hwe-install "$w/install-out.img" "$w/serial-install.log"
+    grep -q '^hwe-install-exit=0' "$DIR/results/ubuntu2604hwe-install/install.log" ||
+        { echo "the HWE kernel did not install"; return 1; }
+    trial_data "$w/data"
+    mkdir -p "$w/data/debs"
+    cp "$DIR"/dl-ubuntu2604-uidmap/debs/*.deb "$w/data/debs/"
+    mkdisk "$w/data.img" 64M PPDATA "$w/data"
+    mkdisk "$w/out.img" 512M PPOUT
+    mkseed "$w/seed.iso" "$HERE/guest/ubuntu.user-data" pptrial-ubuntu2604hwe
+    timeout 3600 "${QEMU[@]}" -serial "file:$w/serial.log" \
+        -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+        -drive "file=$w/data.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/out.img,format=raw,if=virtio" \
+        -drive "file=$w/seed.iso,format=raw,if=virtio,readonly=on"
+    collect ubuntu2604hwe-trial "$w/out.img" "$w/serial.log"
+}
+
 for s in "$@"; do
     case $s in
     fetch) stage_fetch ;;
@@ -335,6 +395,7 @@ for s in "$@"; do
     arch-trial) stage_arch_trial ;;
     ubuntu2604-trial) stage_ubuntu_trial 2604 ;;
     ubuntu2610-trial) stage_ubuntu_trial 2610 ;;
+    ubuntu2604hwe-trial) stage_ubuntu2604hwe_trial ;;
     arch-overlay) stage_arch_overlay ;;
     *)
         echo "unknown stage $s" >&2

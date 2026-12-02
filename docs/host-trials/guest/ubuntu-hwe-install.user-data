@@ -1,0 +1,7 @@
+#cloud-config
+# NoCloud seed for the first boot of ubuntu2604hwe-trial: install the
+# verified HWE edge kernel packages from the PPDATA disk, then power off.
+# No SSH keys or passwords; the image's default user stays locked.
+ssh_pwauth: false
+runcmd:
+  - [bash, -c, "mkdir -p /data /out && mount -o ro LABEL=PPDATA /data && mount LABEL=PPOUT /out && { uname -r; dpkg -i /data/hwe/*.deb; echo hwe-install-exit=$?; ls /boot; grep -m3 menuentry /boot/grub/grub.cfg; } 2>&1 | tee -a /out/install.log /dev/ttyS0; sync; umount /out; poweroff"]

@@ -20,7 +20,7 @@ show either way (an identity given only as identity_error, for example) is
 NOT-SHOWN: the run may have had it, but this report is no evidence that it
 did. Either counts against the run, and the exit status is 1 if any run has
 one. DIR/results must hold every trial (CONTEXTS: arch-trial,
-ubuntu2604-trial, ubuntu2610-trial), every context guest/trial-root.sh runs
+ubuntu2604-trial, ubuntu2610-trial, ubuntu2604hwe-trial), every context guest/trial-root.sh runs
 for each with its exit-codes.txt, and every
 report guest/user-checks.sh asks for must be in it; whatever is missing
 counts as well.
@@ -40,6 +40,7 @@ CONTEXTS = {
     "arch-trial": ["manager", "nomanager-noruntime", "nomanager-runtime"],
     "ubuntu2604-trial": ["manager", "apparmor"],
     "ubuntu2610-trial": ["manager", "uidmap", "apparmor"],
+    "ubuntu2604hwe-trial": ["manager", "uidmap", "apparmor"],
 }
 
 
