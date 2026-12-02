@@ -1767,6 +1767,14 @@ impl Export {
                     ),
                 ));
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(refuse(
+                    "missing-prerequisite",
+                    format!(
+                        "missing prerequisite: cargo is not on PATH (cannot run cargo metadata: {e})"
+                    ),
+                ));
+            }
             Err(e) => {
                 return Err(refuse(
                     "export-failed",
@@ -2058,9 +2066,12 @@ fn execute(
                     .filter(|r| r.status == CaseStatus::Passed)
                 {
                     result.status = CaseStatus::Unverified;
+                    // The reason comes first; what the case recorded stays
+                    // below it, as the evidence of what ran.
                     result.detail = format!(
-                        "passed, but the selection check {}: not shown to be the executable under test",
-                        status_word(selection.status)
+                        "passed, but the selection check {}: not shown to be the executable under test\n{}",
+                        status_word(selection.status),
+                        result.detail
                     );
                 }
             }
@@ -2172,7 +2183,7 @@ fn confirm_acceptance(result: &mut (CaseStatus, String), exe: &Path, dev_ino: &s
     }
     if let Some(why) = selection_mismatch(&result.1, exe, dev_ino, "the acceptance case") {
         result.0 = CaseStatus::Unverified;
-        result.1 = format!("passed, but {why}");
+        result.1 = format!("passed, but {why}\n{}", result.1);
     }
 }
 

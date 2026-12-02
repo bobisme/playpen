@@ -1828,3 +1828,77 @@ fn one_failed_workload_case_does_not_fail_the_others() {
         assert_eq!(result["status"], "passed", "{result}");
     }
 }
+
+/// The native selection check saw another playpen: the workload cases
+/// are unverified, and keep what they recorded of the copy they ran,
+/// below the reason.
+#[test]
+fn a_failed_selection_check_keeps_the_workload_evidence() {
+    // The first inode line is the native selection check's; the workload
+    // cases' own sections follow it and stay right.
+    let stdout = workload_ok(WORKLOAD_PASSED).replacen(
+        "playpen inode that ran: @INO@",
+        "playpen inode that ran: 1:2",
+        1,
+    );
+    let (_, ran, row, _) = run_workload("selection-keeps", &stdout, 0, Some("/b"));
+    assert_ne!(ran["selection_check"]["status"], "passed", "{ran}");
+    assert_eq!(row["status"], "incomplete", "{row}");
+    for result in row["results"].as_array().expect("results") {
+        assert_eq!(result["status"], "unverified", "{result}");
+        let detail = result["detail"].as_str().expect("detail");
+        assert!(detail.contains("the selection check"), "{result}");
+        assert!(
+            detail.contains("workload: /b at 86de2f86")
+                && detail.contains("copy digest sha256:abc"),
+            "{result}"
+        );
+    }
+    let recorded = row["workload"]["recorded"].as_array().expect("recorded");
+    assert_eq!(recorded.len(), 1, "{row}");
+}
+
+/// No cargo on PATH: the workload row is unsupported, and names cargo as
+/// the missing prerequisite.
+#[test]
+fn the_workload_row_without_cargo_names_cargo_as_the_missing_prerequisite() {
+    let dir = scratch("no-cargo");
+    let src = fake_source(&dir, true);
+    let only_git = dir.join("only-git");
+    std::fs::create_dir_all(&only_git).expect("mkdir");
+    let git = ["/usr/bin/git", "/bin/git"]
+        .into_iter()
+        .find(|g| Path::new(g).exists())
+        .expect("git");
+    std::os::unix::fs::symlink(git, only_git.join("git")).expect("link git");
+    let out = Command::new(BIN)
+        .args(["qualify", "--profile", "native", "--source"])
+        .arg(&src)
+        .args(["--bones", "/b", "--format", "json"])
+        .env_remove("FORMAT")
+        .env("PATH", &only_git)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .output()
+        .expect("launch playpen");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ran = json(&out);
+    let row = rows(&ran)
+        .iter()
+        .find(|r| r["id"] == WORKLOAD)
+        .expect("workload row")
+        .clone();
+    assert_eq!(row["status"], "unsupported", "{row}");
+    assert!(
+        row["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("missing prerequisite: cargo")),
+        "{row}"
+    );
+    assert!(
+        advice_of(&ran, "missing-prerequisite")
+            .iter()
+            .any(|m| m.contains("missing prerequisite: cargo")),
+        "{ran}"
+    );
+    assert!(advice_of(&ran, "export-failed").is_empty(), "{ran}");
+}

@@ -2078,8 +2078,10 @@ outside the export. Before cargo starts, qualify also refuses
 a `.cargo/config` or `.cargo/config.toml` in the export (one tracked in
 C) or in any directory above it up to `/`, except in `CARGO_HOME`, since
 such a file could set a `runner` that forges passing output. A refusal makes every case `unsupported`
-with advice of type `external-input`, `export-mismatch` or
-`export-failed`, and cargo test does not start. The export and the fresh
+with advice of type `external-input`, `export-mismatch`,
+`export-failed` or `missing-prerequisite` (no `cargo` on PATH: the detail
+reads `missing prerequisite: cargo is not on PATH`), and cargo test does
+not start. The export and the fresh
 repository are removed when qualify ends; a qualify killed with SIGKILL
 leaves them in the cache. The
 tests of a suite run in the export, in one `cargo test --locked --offline
@@ -2120,7 +2122,9 @@ inode of the file that link leads to, replaced or removed ones included,
 and prints both. qualify checks that both are those of the executable
 under test, so another file swapped in at the same path, even one put back
 before the check after the last suite, fails it. Until it passes, every
-other case that passed is `unverified`.
+other case that passed is `unverified`. An `unverified` case keeps what it
+recorded: its detail starts with the reason and the case's own output
+follows, so the workload's `recorded` lines stay in the report.
 
 The workload row (bn-2hn2) builds and tests a real project, Bones, twice:
 unconfined on one copy (the control), then under native on an identical
