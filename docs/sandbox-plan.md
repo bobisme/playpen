@@ -1129,6 +1129,51 @@ Not covered: Landlock file rules and seccomp of §7.2–§7.3 in the launcher, t
 
 No report shows a native run that started with a required layer missing: of 22 that started, 20 show root, Landlock rules, seccomp filter, identity with host IDs, and ceilings or `without_limits`; the two out-of-memory runs show all but the identity, which their reports leave unknown (bn-23r). 54 runs did not start, each saying `nothing was run`. Defects found, for their own bones: the AppArmor hint is appended to refusals it did not cause (26.04's Landlock refusal, even with the profile loaded); `doctor`'s native filter probe passes `--ro` of its own path and so fails, with offline `failed` and `qualify` failing, wherever playpen is installed under `/usr`; `--without-limits` does not run the default identity without a user manager; `doctor` has no row for the user manager; an out-of-memory kill leaves the report's startup evidence `unknown` and no identity although the kernel shows the command killed under the subordinate UID.
 
+### 14.9 S20 for the native slice: launch cost and ordinary workloads
+
+*Added 2026-12-01 (bn-14q), reference host on Linux 7.3.6, systemd 262.2.* The release build of `d2ff0e5` (SHA-256 `06ad65c6a0f589cb2a7edd035602989f9b2ee5bbf10dd1a08f5cc868e6885308`), copied out of the tree, ran one launch at a time after five discarded warm-up launches. Times are end to end, from spawn to exit, measured by the caller.
+
+| 50 warm launches of `/usr/bin/true` | median | p95 | max |
+|---|---|---|---|
+| the bare command | 0.21 ms | 0.34 ms | 0.53 ms |
+| `run --no-network` (default profile) | 22.5 ms | 27.7 ms | 29.2 ms |
+| `run --profile native --no-network`, second run | 148.7 ms | 159.0 ms | 164.2 ms |
+| the same, first run | 304.4 ms | 336.4 ms | 341.9 ms |
+| `run --profile native --no-network --without-limits` | 133.2 ms | 140.9 ms | 143.1 ms |
+
+The two runs with limits differ by the user manager's answer to `StartTransientUnit`: about 160 ms in the first, which followed an hour of load tests, and 12 to 18 ms in the second and in every later measurement, run back to back or 0.5 s or 2 s apart. The first run's cause was not found. `systemd-run --user --scope` took 4 ms at the same time as the second.
+
+Where a native launch goes (an instrumented build, not committed, 20 launches, medians): the launch-time cleanup, a second `playpen cleanup --quiet` process, 40 ms; the slot take, which reads every thread's status in `/proc` (about 4,300 threads here), with the rest of the preparation, 34 ms; the scope, 17 ms (busctl 2 ms, then about 15 ms until the manager has moved the launcher); namespaces to release, 18 ms; the command, 6 ms; the slot release, which reads `/proc` again, and teardown, 35 ms. Without limits the scope's 17 ms is gone.
+
+**Against §19.3.** The p95 of the native launch is 131 ms above the default profile's in the second run, and the ceiling is 100 ms. The three stages that hold a reading of `/proc` (the cleanup process, the take with the preparation, the release with the teardown) take about 110 ms together; that is an upper bound for what the readings and the second process cost, since each stage does more, and the readings were not timed alone. No reading can stand in for another: the take must read after the cleanup has finished, since a process can come to hold an ID in between, and the release must read after the command and the workspace removal. What could shrink is the cost: the cleanup could run in the launcher's own process instead of a second one, and a reading could be made cheaper only if it still sees every thread's IDs. How much either saves is not measured.
+
+Each workload ran with `--workspace-copy TREE --no-network`, beside the same command unconfined on a copy of the tree.
+
+| Workload | Unconfined on a copy | Native | Notes |
+|---|---|---|---|
+| bones `cargo test --offline` (`tests/acceptance.rs`, the installed binary) | 64.1 s | 62.1 s | 46 test binaries ended alike; peak memory 7.05 GB of the 8 GB default, peak tasks 315; killing the launcher mid-build left no process (42) and no group |
+| ysaw `bun test`, bun from the version manager's directory granted read-only | 55 of 55, 2.8 s | 55 of 55, 4.3 s | copy of 12 MB in 52 ms |
+| forge Python suite through `mise exec`, with `--env MISE_DATA_DIR` and the version manager's data, configuration and state granted read-only | 138 OK, 1.4 s | 138 OK, 3.0 s | copy of 448 MB in 0.7 s. A baseline copy without `.git` fails one test module (it runs `git rev-parse`); the workspace copy includes `.git` |
+| `rust-analyzer analysis-stats` on playpen's own tree, the cargo registry and the toolchains granted | 6.1 s | 11.7 s | the copy took in `target/`: 36,397 files, 7.28 GB, 4.3 s |
+
+The network checks ran `curl` with no workspace, beside the same `curl` unconfined on this host.
+
+| Check | Unconfined | Native | Notes |
+|---|---|---|---|
+| `curl https://` a public mirror file, `--allow IP:443/tcp --host NAME=IP` | 200 | exit 77 | the private `/etc` has no CA certificates; with `--ro /etc/ssl --ro /etc/ca-certificates` added (Arch's layout), 200 and nothing dropped |
+| the same URL with only `--allow IP:444/tcp` | 200 (port 443) | refused, exit 7, one packet dropped | |
+| a server on this host's own LAN address, `--allow ADDR:PORT/tcp` | 200 | not reached, exit 7 | the sandbox has the host's addresses (DESIGN.md, "The host's own addresses"); playpen says so in a NOTE |
+
+The bones test compares a manifest of the host tree's contents before and after (`tests/acceptance.rs`); it was unchanged. For ysaw, forge and playpen only `git status --porcelain` was compared, and it was the same before and after; that does not cover ignored files, the contents of files that were already untracked, or `.git`.
+
+**What this changes.**
+
+- **The launch ceiling is not met.** The benchmark test of §19.1 would fail today. Either the launcher runs the cleanup in its own process and each of the three readings gets cheaper, each still taken where it is now, or the ceiling moves; the breakdown (bn-7sg) decides with the user.
+- **TLS needs the trust store.** `curl`, which reads the host's trust store under `/etc`, failed until the distribution's certificate directories were granted, and nothing said so. Clients that bring their own certificates were not tried. The README must say it; a named grant could be offered.
+- **A copy takes build outputs.** `--workspace-copy` of a Rust tree copies its `target/`. A way to leave paths out of the copy would make language servers and builds start in a fraction of the time.
+- **The memory default is close.** The bones build used 88% of the 8 GB default. A larger build needs `--memory-max`.
+- **README workload list.** Ran: a Rust workspace build and test, bun, Python through a version manager, a language server, an HTTPS client with the trust store granted. Known not to work without a grant: clients that read the host's trust store, such as `curl`; a service on the host's own address cannot be reached at all.
+
 ## 15. Required on-machine research before committing the architecture
 
 Schedule feasibility by the claim it decides. The common request and refusal contract comes first. For `native`, resolve S02/S03 and the workspace, network, host-helper and cleanup paths in S04/S11/S13/S15 for the shipped configuration. §14 holds the results so far. A shell prototype (§14.5) has settled the minimal root, the delegated scope, Landlock and seccomp under the identity arrangement of §7.4, `newuidmap` around an in-process `unshare`, and the ID-mapped overlay under that arrangement, and has carried a second Rust workspace, a Python suite, and a bun suite. Playpen's own launcher now runs the command under a separate subordinate ID with the network gate unchanged (§14.7). Its private root is in place too, and so is the rest of that sequence (goal bn-3b8, closed 2026-12-01): Landlock file rules (bn-cwk), the seccomp baseline (bn-7vr), the toolchain grants (bn-m3v), the copy and overlay workspaces (bn-cno, bn-16s, bn-2z7), the broker (bn-y5f), and a working terminal (bn-h8l); the acceptance run of §19.1 passes (bn-284). A full Linux 7.3 system, an account without a systemd user manager, and a distribution that restricts unprivileged user namespaces have each been tried in a guest (§14.8): the first runs, the other two refuse with messages that name the cause, and the defects found have their own bones. Still open of those: a distribution with another init, as opposed to an account without a user manager on a systemd host (the stable Alpine release ships Linux 6.18, below Landlock ABI 9); an Ubuntu LTS kernel with Landlock ABI 9, on which the LTS restriction itself is reached (26.10 reached it); and a 7.3 machine rather than a guest: since 2026-12-01 the reference host runs Linux 7.3.6 and `playpen probe overlay-idmap` answers `ok` there, but an overlay run on it still needs a btrfs or xfs tree, which it does not have. The release spikes of WP10 (bn-14q for S20, bn-2y9 for installed-binary qualification and the remaining hosts) take these up. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S20 contributes the performance cases each released slice needs. S01, S18, S21 and S22 wait with the parked work they serve. S17 is a bounded comparison. Record each result, and the decision it led to, in §14.
