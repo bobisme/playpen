@@ -2205,6 +2205,8 @@ fn native_never_exits_0_when_the_copy_cannot_be_removed() {
 /// which the killed run left.
 fn killed_run(tree: &Path, cache: &Path, other: Option<&Path>) -> std::path::PathBuf {
     use std::os::unix::fs::MetadataExt as _;
+    let stderr = cache.parent().unwrap_or(cache).join("killed-run-stderr");
+    let file = std::fs::File::create(&stderr).unwrap_or_else(|e| panic!("{e}"));
     let mut child = Command::new(BIN)
         .args([
             "run",
@@ -2218,12 +2220,13 @@ fn killed_run(tree: &Path, cache: &Path, other: Option<&Path>) -> std::path::Pat
         .env("XDG_CACHE_HOME", cache)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(file)
         .spawn()
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
     let me = nix::unistd::getuid().as_raw();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let run = loop {
+        // Only this test's cache: no other test's or suite's run is in it.
         let given = runs_left(cache)
             .into_iter()
             .filter(|r| Some(r.as_path()) != other)
@@ -2231,10 +2234,16 @@ fn killed_run(tree: &Path, cache: &Path, other: Option<&Path>) -> std::path::Pat
         if let Some(r) = given {
             break r;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the copy was never given to the command"
-        );
+        // A run refused or ended early says why, not a timeout (bn-391).
+        let ended = child.try_wait().unwrap_or_else(|e| panic!("{e}"));
+        if ended.is_some() || std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
+            panic!(
+                "the copy was never given to the command ({status}): {}",
+                std::fs::read_to_string(&stderr).unwrap_or_default()
+            );
+        }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     // The command is running in it: kill the whole run at once, as the OOM
@@ -3618,20 +3627,63 @@ fn the_slot_probe_waits_out_a_brief_lock_but_not_a_held_one() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// A token for a `sleep` that only this test process's runs use: the test
+/// process's own ID, which no other process alive has, and `k` (bn-391).
+/// Other suites run at once, so a token from a share of the ID could be
+/// another suite's.
+fn own_token(k: u32) -> String {
+    format!("{}.{k}", 1_000_000_000 + std::process::id())
+}
+
+/// The processes that are `sleep TOKEN` exactly: the command of a run
+/// started with [`own_token`], never another test's or another suite's.
+fn sleeps_of(token: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        let args: Vec<&[u8]> = cmdline
+            .split(|&b| b == 0)
+            .filter(|a| !a.is_empty())
+            .collect();
+        if comm.trim() == "sleep" && args.len() == 2 && args[1] == token.as_bytes() {
+            found.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    found
+}
+
+/// The login's user bus, for a run whose `XDG_RUNTIME_DIR` is changed:
+/// without it, playpen looks for the bus in the changed directory, finds
+/// none, and refuses before the run starts, which is not what such a test
+/// is about (bn-391).
+fn login_bus() -> (&'static str, String) {
+    (
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path={}/bus", run_user().display()),
+    )
+}
+
+/// A run a test started, given once its command runs.
+struct CopyRun {
+    child: std::process::Child,
+    /// The run's directory in its cache.
+    run: PathBuf,
+    /// The command's process ID.
+    pid: String,
+    /// Where the run's stderr goes.
+    stderr: PathBuf,
+}
+
 /// Starts a native `--workspace-copy` run of `sleep TOKEN` and waits until
-/// its copy is the command's: the run, its copy's directory and the
-/// sleep's process ID.
-#[expect(
-    clippy::zombie_processes,
-    reason = "the caller waits for the run it is given"
-)]
-fn copy_run(
-    name: &str,
-    token: &str,
-    runtime: Option<&Path>,
-) -> (std::process::Child, std::path::PathBuf, String) {
+/// its copy is the command's. A run that ends or does not start in time
+/// fails the test with its exit status and its stderr, so a refusal is not
+/// taken for a slow start (bn-391).
+fn copy_run(name: &str, token: &str, runtime: Option<&Path>) -> CopyRun {
     use std::os::unix::fs::MetadataExt as _;
     let (tree, cache) = workspace_tree(name);
+    let stderr = tree.parent().unwrap_or(&tree).join("stderr");
+    let file = std::fs::File::create(&stderr).unwrap_or_else(|e| panic!("{e}"));
     let mut child = Command::new(BIN)
         .args([
             "run",
@@ -3644,9 +3696,10 @@ fn copy_run(
         .args(["--", "sleep", token])
         .env("XDG_CACHE_HOME", &cache)
         .envs(runtime.map(|r| ("XDG_RUNTIME_DIR", r)))
+        .envs(runtime.map(|_| login_bus()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(file)
         .spawn()
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
     let me = nix::unistd::getuid().as_raw();
@@ -3655,16 +3708,99 @@ fn copy_run(
         let given = runs_left(&cache)
             .into_iter()
             .find(|r| std::fs::symlink_metadata(r.join("tree")).is_ok_and(|m| m.uid() != me));
-        let sleeps = processes_with(token, true);
+        let sleeps = sleeps_of(token);
         if let (Some(run), [pid]) = (given, sleeps.as_slice()) {
-            return (child, run, pid.clone());
+            return CopyRun {
+                child,
+                run,
+                pid: pid.clone(),
+                stderr,
+            };
         }
-        if Instant::now() >= deadline {
+        let ended = child.try_wait().unwrap_or_else(|e| panic!("{e}"));
+        if ended.is_some() || Instant::now() >= deadline {
             let _ = child.kill();
-            let _ = child.wait();
-            panic!("{name}: the run never started");
+            let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
+            let what = if ended.is_some() {
+                "ended before its command ran"
+            } else {
+                "did not start its command within 20 s"
+            };
+            panic!(
+                "{name}: the run {what} ({status}; sleeps {sleeps:?}): {}",
+                std::fs::read_to_string(&stderr).unwrap_or_default()
+            );
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a slot's file says, in the exact format `playpen::slots` writes:
+/// `free\n`, or `busy PID START\n` and the runs directory with a newline.
+#[derive(Debug, PartialEq, Eq)]
+enum SlotText {
+    Free,
+    Busy { launcher: u32, runs: PathBuf },
+}
+
+/// A slot file's text, or `None` for anything not in that format.
+fn parse_slot(bytes: &[u8]) -> Option<SlotText> {
+    if bytes == b"free\n" {
+        return Some(SlotText::Free);
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let (head, tail) = text.strip_prefix("busy ")?.split_once('\n')?;
+    let runs = tail.strip_suffix('\n')?;
+    let (pid, start) = head.split_once(' ')?;
+    let number = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    if !number(pid) || !number(start) || !runs.starts_with('/') || runs.contains('\n') {
+        return None;
+    }
+    start.parse::<u64>().ok()?;
+    Some(SlotText::Busy {
+        launcher: pid.parse().ok()?,
+        runs: PathBuf::from(runs),
+    })
+}
+
+/// Checks that slot `uid` was released by the run whose launcher was
+/// `launcher` and whose copies went in `runs`: its file exists, is in the
+/// slot format, and says `free` or names another run, neither that
+/// launcher nor that runs directory (another run may take a released slot
+/// at once). Anything else is an error with the file's text (bn-391). A
+/// file that is not in the format while another process holds its lock is
+/// read again for up to two seconds: a run taking the slot writes it under
+/// the lock.
+fn released(rt: &Path, uid: u32, launcher: u32, runs: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+    use std::os::fd::AsRawFd as _;
+    let path = slot_file(rt, uid);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut file = std::fs::File::open(&path)
+            .map_err(|e| format!("slot {uid}: cannot open {}: {e}", path.display()))?;
+        // SAFETY: flock on a descriptor this test owns; closing it releases.
+        let stable = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|e| format!("slot {uid}: cannot read {}: {e}", path.display()))?;
+        let shown = String::from_utf8_lossy(&bytes).into_owned();
+        match parse_slot(&bytes) {
+            Some(SlotText::Free) => return Ok(()),
+            Some(SlotText::Busy {
+                launcher: l,
+                runs: r,
+            }) => {
+                if l == launcher || r == runs {
+                    return Err(format!("slot {uid} still names this run: {shown:?}"));
+                }
+                return Ok(());
+            }
+            None if stable || Instant::now() >= deadline => {
+                return Err(format!("slot {uid} is not in the slot format: {shown:?}"));
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
 }
 
@@ -3718,32 +3854,26 @@ fn two_native_runs_at_once_have_ids_of_their_own() {
         eprintln!("SKIPPED: {tool} is not installed");
         return;
     }
-    let tokens = [
-        format!("{}.1", 910_000 + std::process::id() % 80_000),
-        format!("{}.2", 910_000 + std::process::id() % 80_000),
-    ];
-    let (mut a, run_a, pid_a) = copy_run("pair-a", &tokens[0], None);
-    let (mut b, run_b, pid_b) = copy_run("pair-b", &tokens[1], None);
+    let tokens = [own_token(1), own_token(2)];
+    let a = copy_run("pair-a", &tokens[0], None);
+    let b = copy_run("pair-b", &tokens[1], None);
+    let (pid_a, pid_b) = (a.pid.clone(), b.pid.clone());
     let (ids_a, ids_b) = (real_ids(&pid_a), real_ids(&pid_b));
-    let secret_b = run_b.join("tree/secret");
-    let secret_a = run_a.join("tree/secret");
+    let secret_b = b.run.join("tree/secret");
+    let secret_a = a.run.join("tree/secret");
     let a_on_b = as_ids(ids_a, &secret_b, &pid_b);
     let b_on_b = as_ids(ids_b, &secret_b, &pid_b);
     let b_on_a = as_ids(ids_b, &secret_a, &pid_a);
     for p in [&pid_a, &pid_b] {
         let _ = Command::new("kill").arg(p).status();
     }
-    let (out_a, out_b) = (
-        a.wait().unwrap_or_else(|e| panic!("{e}")),
-        b.wait().unwrap_or_else(|e| panic!("{e}")),
-    );
-    let mut err = String::new();
-    for c in [&mut a, &mut b] {
-        if let Some(mut e) = c.stderr.take() {
-            use std::io::Read as _;
-            let _ = e.read_to_string(&mut err);
-        }
+    let mut ended = Vec::new();
+    for mut r in [a, b] {
+        let status = r.child.wait().unwrap_or_else(|e| panic!("{e}"));
+        let err = std::fs::read_to_string(&r.stderr).unwrap_or_default();
+        ended.push((r.child.id(), status.code(), err, r.run));
     }
+    let err = format!("{}{}", ended[0].2, ended[1].2);
     assert!(slot_of(ids_a.0, ids_a.1).is_some(), "{ids_a:?}");
     assert!(slot_of(ids_b.0, ids_b.1).is_some(), "{ids_b:?}");
     assert_ne!(ids_a, ids_b, "two runs at once share IDs");
@@ -3752,16 +3882,17 @@ fn two_native_runs_at_once_have_ids_of_their_own() {
     // Twin: B's own IDs reach B's file and process.
     assert_eq!(b_on_b, "read=0\nsignal=0\n");
     // Ended by SIGTERM to the sleep: 143 each.
-    assert_eq!(
-        (out_a.code(), out_b.code()),
-        (Some(143), Some(143)),
-        "{err}"
-    );
+    assert_eq!((ended[0].1, ended[1].1), (Some(143), Some(143)), "{err}");
+    // Each run released its slot: its file no longer names it. Another
+    // run, of this suite or another, may have taken the slot since, so the
+    // lock and the word are not asked (bn-391).
     let rt = run_user();
-    for (uid, _) in [ids_a, ids_b] {
-        assert_eq!(slot_state(&rt, uid), (true, "free".to_owned()), "{uid}");
+    assert!(!err.contains("stays out of use"), "{err}");
+    for ((uid, _), (launcher, .., run)) in [ids_a, ids_b].into_iter().zip(&ended) {
+        let runs = run.parent().unwrap_or(run);
+        released(&rt, uid, *launcher, runs).unwrap_or_else(|e| panic!("{e}\n{err}"));
     }
-    for r in [run_a, run_b] {
+    for (.., r) in ended {
         // base/cache/playpen/runs/run-N
         let base = r
             .ancestors()
@@ -3797,24 +3928,45 @@ fn a_killed_runs_ids_stay_out_of_use_until_cleanup() {
     let slots = rt.join("playpen/slots");
     // Slots are given from the top and other tests' runs hold some: take
     // and hold until a slot below the dead one comes, so its take passed
-    // the dead slot.
+    // the dead slot. Every take of a slot locks it for a moment, so one
+    // can find the dead slot's lock taken by another suite's take or
+    // cleanup, count it busy, and pass it; that take gives its slot back
+    // and the next is judged (bn-391). No take may give the dead slot.
     let mut taken = Vec::new();
-    let seen = loop {
+    let mut passed = Vec::new();
+    loop {
         let (slot, seen) =
             playpen::slots::take((u, ucount), (g, gcount), &runs, &slots, &|_, _| Ok(()))
                 .unwrap_or_else(|e| panic!("{e}"));
-        let below = slot.uid < dead;
         assert_ne!(slot.uid, dead, "the killed run's ID was given again");
-        taken.push(slot);
-        if below {
-            break seen;
+        if slot.uid > dead {
+            taken.push(slot);
+            continue;
         }
-    };
-    assert!(seen.quarantined.contains(&dead), "{seen:?}");
+        let quarantined = seen.quarantined.contains(&dead);
+        passed.push(seen);
+        taken.push(slot);
+        if quarantined {
+            break;
+        }
+        assert!(
+            passed.len() < 20,
+            "no take that passed slot {dead} found it kept out of use: {passed:?}"
+        );
+        if let Some(slot) = taken.pop() {
+            slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if passed.len() > 1 {
+        eprintln!("bn-391: slot {dead} was found locked by another: {passed:?}");
+    }
+    // Released: no slot names this test's runs directory any more. Another
+    // run may have taken one since, so the lock and the word are not asked.
     for slot in taken {
         let uid = slot.uid;
         slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(slot_state(&rt, uid), (true, "free".to_owned()));
+        released(&rt, uid, std::process::id(), &runs).unwrap_or_else(|e| panic!("{e}"));
     }
     let out = Command::new(BIN)
         .arg("cleanup")
@@ -3827,16 +3979,13 @@ fn a_killed_runs_ids_stay_out_of_use_until_cleanup() {
     // Freed by this cleanup, or, once the copy was gone, by a run of
     // another test that took it meanwhile: either way no longer kept for
     // the killed run.
-    let after = std::fs::read_to_string(slot_file(&rt, dead)).unwrap_or_default();
-    assert!(
-        stderr.contains(&format!("freed 1 ID(s) that killed runs held: {dead}"))
-            || !after.contains(&runs_of(&cache).display().to_string()),
-        "{stderr}{after}"
-    );
-    assert!(
-        !after.contains(&runs_of(&cache).display().to_string()),
-        "{after}"
-    );
+    let Some(SlotText::Busy {
+        launcher: killed, ..
+    }) = parse_slot(named.as_bytes())
+    else {
+        panic!("the killed run's slot is not in the slot format: {named:?}");
+    };
+    released(&rt, dead, killed, &runs_of(&cache)).unwrap_or_else(|e| panic!("{e}\n{stderr}"));
     let _ = std::fs::remove_dir_all(base);
 }
 
@@ -3964,17 +4113,21 @@ fn runs_with_different_runtime_dirs_get_different_ids() {
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))
             .unwrap_or_else(|e| panic!("{e}"));
     }
-    let tokens = [
-        format!("{}.3", 910_000 + std::process::id() % 80_000),
-        format!("{}.4", 910_000 + std::process::id() % 80_000),
-    ];
-    let (mut a, _, pid_a) = copy_run("rt-a", &tokens[0], Some(&one));
-    let (mut b, _, pid_b) = copy_run("rt-b", &tokens[1], Some(&two));
-    let (ids_a, ids_b) = (real_ids(&pid_a), real_ids(&pid_b));
-    for p in [&pid_a, &pid_b] {
+    let tokens = [own_token(3), own_token(4)];
+    let mut a = copy_run("rt-a", &tokens[0], Some(&one));
+    let mut b = copy_run("rt-b", &tokens[1], Some(&two));
+    let (ids_a, ids_b) = (real_ids(&a.pid), real_ids(&b.pid));
+    for p in [&a.pid, &b.pid] {
         let _ = Command::new("kill").arg(p).status();
     }
-    let _ = (a.wait(), b.wait());
+    let _ = (a.child.wait(), b.child.wait());
+    for r in [&a, &b] {
+        let base = r
+            .stderr
+            .parent()
+            .map_or_else(PathBuf::new, Path::to_path_buf);
+        let _ = std::fs::remove_dir_all(base);
+    }
     assert!(slot_of(ids_a.0, ids_a.1).is_some(), "{ids_a:?}");
     assert_ne!(ids_a, ids_b, "two runs at once share IDs");
     for d in [one, two] {

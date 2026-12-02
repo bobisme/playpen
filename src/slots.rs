@@ -249,23 +249,40 @@ impl Processes {
             .map_or(1, std::num::NonZero::get)
             .clamp(1, READERS);
         let share = pids.len().div_ceil(workers).max(1);
-        let before = crate::sandbox::thread_count()?;
+        // Each reader names its thread first, so the wait below is for the
+        // readers only, whatever other threads this process starts or ends
+        // meanwhile (bn-391).
+        let tids = std::sync::Mutex::new(Vec::new());
         let read = std::thread::scope(|scope| {
             // Every reader starts before any is joined.
             let mut readers = Vec::new();
             for part in pids.chunks(share) {
-                readers.push(scope.spawn(move || read_part(proc, part)));
+                let tids = &tids;
+                readers.push(scope.spawn(move || {
+                    // SAFETY: gettid has no preconditions.
+                    let tid = unsafe { libc::gettid() };
+                    tids.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(tid);
+                    read_part(proc, part)
+                }));
             }
             let mut ids = Vec::new();
+            let mut failed = None;
             for reader in readers {
-                let part = reader
-                    .join()
-                    .unwrap_or_else(|_| Err("a /proc reader failed".into()));
-                ids.extend(part?);
+                match reader.join() {
+                    Ok(Ok(part)) => ids.extend(part),
+                    Ok(Err(e)) => drop(failed.get_or_insert(e)),
+                    Err(_) => drop(failed.get_or_insert_with(|| "a /proc reader failed".into())),
+                }
             }
-            Ok(Self { ids })
+            failed.map_or(Ok(Self { ids }), Err)
         });
-        settle(before)?;
+        settle(
+            &tids
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )?;
         read
     }
 
@@ -296,22 +313,32 @@ impl Processes {
 /// The most threads [`Processes::read`] reads `/proc` with.
 const READERS: usize = 8;
 
-/// Waits until this process has no more threads than `before`: a joined
-/// thread is counted until the kernel has finished removing it, and the
-/// launcher must be single-threaded to create a user namespace (bn-1ho).
+/// Waits until the reader threads `tids` are gone from this process: a
+/// joined thread is still a task of the process until the kernel has
+/// finished removing it, and the launcher must be single-threaded to
+/// create a user namespace (bn-1ho). Only the readers are waited for, not
+/// the process's thread count, which other threads of a caller that is not
+/// single-threaded change at any time (bn-391).
 ///
 /// # Errors
-/// When the count cannot be read or stays higher for a second.
-fn settle(before: u32) -> Result<(), String> {
+/// When a reader is still a task of this process after a second.
+fn settle(tids: &[libc::pid_t]) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(1);
     loop {
-        let now = crate::sandbox::thread_count()?;
-        if now <= before {
+        let left: Vec<libc::pid_t> = tids
+            .iter()
+            .copied()
+            .filter(|tid| {
+                !matches!(std::fs::symlink_metadata(format!("/proc/self/task/{tid}")), Err(ref e) if gone(e))
+            })
+            .collect();
+        if left.is_empty() {
             return Ok(());
         }
         if Instant::now() >= deadline {
             return Err(format!(
-                "the threads that read /proc have not ended: {now} threads, {before} before them"
+                "the threads that read /proc have not ended: {left:?} of {} are still there",
+                tids.len()
             ));
         }
         std::thread::sleep(Duration::from_micros(50));
@@ -1168,6 +1195,44 @@ mod tests {
             procs.runs_as(u32::MAX, 71_499),
             "the long status was cut short"
         );
+    }
+
+    /// A reading waits for its own readers only: a thread of the caller
+    /// started while the reading runs, and alive after it, does not make it
+    /// fail (bn-391). The one status is a FIFO, so the thread starts once
+    /// a reader is in the reading and before that reader ends.
+    #[test]
+    fn a_reading_is_not_held_up_by_a_thread_of_the_caller() {
+        let proc = std::env::temp_dir().join(format!("playpen-proc-busy-{}", std::process::id()));
+        let task = proc.join("7/task/7");
+        std::fs::create_dir_all(&task).unwrap_or_else(|e| panic!("{e}"));
+        let status = task.join("status");
+        nix::unistd::mkfifo(&status, Mode::from_bits_truncate(0o600))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let reading = std::thread::spawn({
+            let proc = proc.clone();
+            move || Processes::read_in(&proc)
+        });
+        // Opening the write end waits for the reader to open the other.
+        let mut fifo = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&status)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _ = stopped.recv();
+        });
+        fifo.write_all(b"Uid:\t5\t5\t5\t5\nGid:\t6\t6\t6\t6\nGroups:\t\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        drop(fifo);
+        let read = reading
+            .join()
+            .unwrap_or_else(|_| panic!("the reading panicked"));
+        drop(stop);
+        let _ = other.join();
+        let _ = std::fs::remove_dir_all(&proc);
+        let procs = read.unwrap_or_else(|e| panic!("{e}"));
+        assert!(procs.runs_as(5, 6), "{procs:?}");
     }
 
     #[test]
