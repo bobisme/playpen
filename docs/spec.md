@@ -8,6 +8,14 @@ analysis are in [DESIGN.md](DESIGN.md).
 
 If you used v0.1, these will be different:
 
+- **A `--profile native` plan is `playpen.plan.v2`.** It adds a `native`
+  object with the profile, the identity, the `--ro` grants and readable
+  copies, the workspace, the ceilings and the `--env` names ("Previewing a
+  run", section 4). Before, a native plan was v1 and its digest was the
+  default profile's: it did not cover what the profile gives the command.
+  Such a digest no longer starts a native run; review a new plan.
+  Default-profile plans and their digests do not change.
+
 - **Version 0.2.0 adds `--pass-broker`.** With `--pass`, the command can
   read the pass and spend from its ceilings over one Unix socket, while
   playpen writes the ledger and the witness ("The pass broker",
@@ -1683,7 +1691,7 @@ true`, for `--report-contacts` and `"report_contacts": true`, for
 pass's directory as `run` does (4.1, "The pass inside the sandbox") and
 refuses the same layouts.
 
-The top-level `digest` is SHA-256 of the compact JSON encoding of the v1
+The top-level `digest` is SHA-256 of the compact JSON encoding of the
 plan (object keys in lexical order). Give it to `run --expect-plan DIGEST`
 to require the same effective settings, working directory, argument bytes,
 and original pass bytes. Playpen compares at validation and again before it
@@ -1702,6 +1710,57 @@ The digest binds exactly the keys of the plan object. Always present:
 `new_session`. Present only when given, so that older digests stay valid:
 `private_tty`, `pass_hosts`, `capture`, `live_drops`, `report_contacts`,
 `on_drop` and `pass_dir_writable`.
+
+Under `--profile native` the plan is `playpen.plan.v2`: the same keys,
+`schema` set to `"playpen.plan.v2"`, and one more key, `native`, always
+present in v2. A default-profile plan has no `native` key and stays
+`playpen.plan.v1`, so its bytes and digest are what they were. A v1 digest
+never matches a native run, and a v2 digest never matches a default-profile
+run. `native` is computed from the same checked inputs the launch uses:
+
+- `profile`: `"native"`;
+- `identity`: `"subordinate"` or `"caller"` (`--identity`);
+- `ro`: the `--ro` paths, canonical, sorted by their bytes, without
+  repeats. The order of `--ro` does not change what the command sees;
+- `readable_copies`: the files in those grants that the command's ID could
+  not read and that playpen shows as readable copies, sorted the same way
+  (empty with `--identity caller`);
+- `workspace`: null, or `{"kind", "path", "write_max"}`: `"copy"` or
+  `"overlay"`, the canonical directory, and the bound of its changes as
+  `{"bytes", "inodes"}`;
+- `limits`: null with `--without-limits`, else `{"memory_max",
+  "tasks_max"}` in bytes and tasks, defaults included;
+- `env`: one `{"name", "source"}` for each `--env` name, sorted by its
+  bytes, from the last `--env` for that name, as at launch: `source` is
+  `"caller"` for `--env NAME` and `"given"` for `--env NAME=VALUE`.
+
+The last `--env` for a name decides, under both profiles, and the earlier
+ones for that name have no effect. A last `--env NAME` that the caller does
+not have leaves `NAME` as it would be with no `--env NAME` at all: under
+`--profile native`, `HOME`, `PATH`, `USER` and `LOGNAME` keep playpen's
+values and any other name is unset; under the default profile the variable
+is as inherited. So `--env TOKEN=x --env TOKEN` from a caller without
+`TOKEN` gives the command no `TOKEN`, as `--env TOKEN` does, and both have
+one digest.
+
+Paths and names use the same encoding as the rest of the plan. The native
+preview's `at_launch` repeats what `native` does not bind:
+
+- the values of `--env`. A value given on the command line is not printed
+  by `plan` or by a refusal, and a hash of it would let anyone who reads
+  the plan test guesses of a short secret. A changed value keeps the
+  digest; a changed name or source changes it;
+- the subordinate ID: each run takes a free slot of the caller's range at
+  launch (`--identity subordinate` is bound, the number is not);
+- the device and inode numbers of the grants and the workspace, which a
+  remount can change, and what the granted paths and the workspace hold;
+- the system call filter and the Landlock rules, which follow from the
+  playpen release and the fields above.
+
+The variables the command keeps under `--profile native` without
+`--env` (`HOME`, `PATH`, `TERM`, `LANG`, `LANGUAGE`, `LC_*`, `USER` and
+`LOGNAME`, `playpen help run`) are fixed by the release; their values are
+not bound either.
 
 The digest does not bind: the environment the command inherits (`PATH`,
 `LD_PRELOAD`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and

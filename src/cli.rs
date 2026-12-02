@@ -388,7 +388,8 @@ struct RunArgs {
     /// Pass the caller's variable NAME to the command, or set NAME to VALUE
     /// (bytes, as given). Under --profile native the command gets only
     /// HOME, PATH, TERM, LANG, LANGUAGE, LC_*, USER and LOGNAME otherwise.
-    /// Repeatable; a later one wins.
+    /// Repeatable; the last one for a NAME decides, and a last bare NAME the
+    /// caller does not have leaves NAME as without --env.
     #[arg(
         help_heading = "Native profile",
         long = "env",

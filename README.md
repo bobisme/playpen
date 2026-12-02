@@ -443,12 +443,21 @@ prints. It binds exactly the fields of that `plan` object:
 - when given, `--private-tty`, `--pass-hosts`, `--capture` (the path),
   `--live-drops`, `--report-contacts`, `--report-grant-use`, `--on-drop`
   and `--pass-dir-writable`.
+- under `--profile native`, a `native` object, and the plan is
+  `playpen.plan.v2`: the identity choice, the `--ro` paths and the files
+  shown as readable copies, the workspace and its write bound, the
+  ceilings, and each `--env` name with whether its value is the caller's
+  or given. Default-profile plans stay `playpen.plan.v1` with the same
+  digests, and neither version's digest starts a run of the other profile.
 
 It does not bind:
 
 - the environment the command inherits: `FOO=bar playpen plan ...` gives
   the same digest. That includes `PATH`, `LD_PRELOAD`, `HTTP_PROXY`,
   `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`;
+- the values of `--env`, which neither `plan` nor a refusal prints, the
+  subordinate ID a native run takes, and the device and inode numbers of
+  native grants;
 - the program the first argument names: it is not resolved to a path, so
   a different `PATH` can run a different program, and the contents of
   that program and of every file the command reads are not hashed;

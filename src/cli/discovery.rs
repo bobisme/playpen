@@ -45,9 +45,11 @@ Agent workflow
 pub(super) const PLAN: &str = "Examples
   playpen plan --no-network -- printf hello
   playpen plan --format json --allow 192.0.2.10:443/tcp -- true
+  playpen plan --format json --profile native --workspace-copy . --no-network -- make check
 
 Agent workflow
-  Read plan and digest from stdout, then use playpen run --expect-plan DIGEST with the same policy and argv. Planning starts no workload, probes no host capabilities and writes no report. Exit 0 means the plan validated. Invalid policy exits 2.";
+  Read plan and digest from stdout, then use playpen run --expect-plan DIGEST with the same policy and argv. Planning starts no workload, probes no host capabilities and writes no report. Exit 0 means the plan validated. Invalid policy exits 2.
+  A default-profile plan is playpen.plan.v1. Under --profile native it is playpen.plan.v2, with a native object: identity, --ro paths, readable copies, workspace, write bound, ceilings, and --env names with source (caller or given); --env values and the subordinate ID are not bound. A digest of one version never starts a run of the other profile.";
 pub(super) const RULES: &str = "Examples
   playpen rules --allow 192.0.2.10:443/tcp
   playpen rules --allow 192.0.2.0/24:8000-8099/tcp --report-contacts

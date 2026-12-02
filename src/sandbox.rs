@@ -218,7 +218,8 @@ pub struct Plan {
     pub workspace: Option<WorkspacePlan>,
     /// `--env`: under `native` added to the allowlisted environment
     /// ([`crate::environ`]); under the default profile a `NAME=VALUE` sets
-    /// the variable and a bare `NAME` changes nothing.
+    /// the variable and a bare `NAME` changes nothing. Under both, the last
+    /// option for a name decides ([`crate::environ::deciding`]).
     pub env: Vec<crate::environ::EnvArg>,
     /// `PLAYPEN_TEST_OPEN_DIR`, for the tests only (bn-cwk).
     pub test_open_dir: TestOpenDir,
@@ -4533,7 +4534,9 @@ fn exec_command(
             &plan.env,
         ));
     } else {
-        for arg in &plan.env {
+        // The last option for each name decides: a last bare NAME leaves
+        // the inherited variable as it is (bn-1odz).
+        for arg in crate::environ::deciding(&plan.env) {
             if let crate::environ::EnvArg::Set(name, value) = arg {
                 cmd.env(name, value);
             }

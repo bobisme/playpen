@@ -4667,3 +4667,200 @@ fn native_says_a_copy_workspace_cannot_rename_a_directory_from_the_tree() {
     assert!(tree.join("src/deep/lib.rs").exists() && tree.join("rename-me").exists());
     let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
 }
+
+/// `playpen plan --format json --profile native ARGS`, which must succeed
+/// and must not show `secret`.
+fn native_plan(args: &[&str], secret: &str) -> serde_json::Value {
+    let out = Command::new(BIN)
+        .args(["plan", "--format", "json", "--profile", "native"])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("plan");
+    assert!(out.status.success(), "{args:?}: {}", text(&out.stderr));
+    assert!(!text(&out.stdout).contains(secret), "{}", text(&out.stdout));
+    serde_json::from_slice(&out.stdout).expect("plan JSON")
+}
+
+/// A native run of `printenv TOKEN` with `flags`, pinned to `digest`, is
+/// refused before anything runs, and nothing it prints shows `secret`.
+fn refused_pin(digest: &str, flags: &[&str], secret: &str) {
+    let args = [
+        &["--expect-plan", digest][..],
+        flags,
+        &["--", "printenv", "TOKEN"],
+    ]
+    .concat();
+    let refused = run("native", &args);
+    let stderr = text(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{flags:?}: {stderr}");
+    assert!(
+        stderr.contains("differs from current scope"),
+        "{flags:?}: {stderr}"
+    );
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(!stderr.contains(secret), "{stderr}");
+    assert!(!text(&refused.stdout).contains(secret));
+}
+
+/// A native consumer of `plan` (bn-1odz): the preview is
+/// `playpen.plan.v2` and names the authority the profile gives the
+/// command, without the value of an `--env` given on the command line; a
+/// run pinned to it starts, the same authority given another way keeps the
+/// digest, and every change of that authority, or a default-profile
+/// digest, is refused before anything runs, again without the value.
+#[test]
+fn a_native_plan_binds_the_profiles_authority() {
+    use serde_json::json;
+    require_native!();
+    let dir = grant_dir("plan");
+    let ro = dir.to_str().expect("UTF-8 grant path").to_owned();
+    let sub = format!("{ro}/sub");
+    let secret = "plan-secret-3f1c";
+    let token = format!("TOKEN={secret}");
+    let (net, mem, tasks) = (
+        ["--no-network"],
+        ["--memory-max", "1G"],
+        ["--tasks-max", "256"],
+    );
+    let grant = ["--ro", ro.as_str()];
+    let env = ["--env", token.as_str()];
+    let cmd = ["--", "printenv", "TOKEN"];
+    let p = native_plan(
+        &[&net[..], &grant, &mem, &tasks, &env, &cmd].concat(),
+        secret,
+    );
+    let native = &p["plan"]["native"];
+    assert_eq!(p["plan"]["schema"], "playpen.plan.v2");
+    assert_eq!(native["profile"], "native");
+    assert_eq!(native["identity"], "subordinate");
+    assert_eq!(native["ro"], json!([ro]));
+    assert_eq!(native["workspace"], serde_json::Value::Null);
+    assert_eq!(
+        native["limits"],
+        json!({"memory_max": 1u64 << 30, "tasks_max": 256})
+    );
+    assert_eq!(native["env"], json!([{"name": "TOKEN", "source": "given"}]));
+    assert!(
+        p["at_launch"]
+            .as_str()
+            .expect("at_launch")
+            .contains("playpen.plan.v2")
+    );
+    let digest = p["digest"].as_str().expect("digest").to_owned();
+
+    // The same authority given another way: the grant twice, the options
+    // in another order, the ceiling in other units, another value for the
+    // variable (values are not bound). It runs.
+    let same = [
+        &net[..],
+        &grant,
+        &grant,
+        &tasks,
+        &["--memory-max", "1024M"],
+        &["--env", "TOKEN=another"],
+        &cmd,
+    ]
+    .concat();
+    assert_eq!(native_plan(&same, secret)["digest"], p["digest"]);
+    let ran = run(
+        "native",
+        &[&["--expect-plan", digest.as_str()][..], &same].concat(),
+    );
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout).lines().next(), Some("another"));
+
+    // Each change of the authority is refused.
+    for flags in [
+        [&net[..], &mem, &tasks, &env].concat(),
+        [&net[..], &grant, &["--ro", &sub], &mem, &tasks, &env].concat(),
+        [&net[..], &grant, &mem, &["--tasks-max", "257"], &env].concat(),
+        [&net[..], &grant, &["--without-limits"], &env].concat(),
+        [&net[..], &grant, &mem, &tasks, &["--env", "TOKEN"]].concat(),
+        [
+            &net[..],
+            &grant,
+            &mem,
+            &tasks,
+            &env,
+            &["--identity", "caller"],
+        ]
+        .concat(),
+        [
+            &net[..],
+            &grant,
+            &mem,
+            &tasks,
+            &env,
+            &["--workspace-copy", &sub],
+        ]
+        .concat(),
+    ] {
+        refused_pin(&digest, &flags, secret);
+    }
+
+    // A default-profile digest of the same command is v1 and does not
+    // start a native run.
+    let legacy = Command::new(BIN)
+        .args(["plan", "--format", "json", "--no-network"])
+        .args(cmd)
+        .output()
+        .expect("default plan");
+    let legacy: serde_json::Value = serde_json::from_slice(&legacy.stdout).expect("plan JSON");
+    assert_eq!(legacy["plan"]["schema"], "playpen.plan.v1");
+    refused_pin(legacy["digest"].as_str().expect("digest"), &net, secret);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Review cr-350qg5: the last `--env` for a name decides. A plan reviewed
+/// with `--env TOKEN`, from a caller without `TOKEN`, must not let a run
+/// pinned to it add `--env TOKEN=attacker` before the bare `--env TOKEN`
+/// and have the command see that value. The default profile follows the
+/// same rule.
+#[test]
+fn an_earlier_env_value_does_not_survive_a_last_bare_name() {
+    require_native!();
+    let cmd = ["--", "printenv", "TOKEN"];
+    let planned = Command::new(BIN)
+        .args([
+            "plan",
+            "--format",
+            "json",
+            "--profile",
+            "native",
+            "--no-network",
+        ])
+        .args(["--env", "TOKEN"])
+        .args(cmd)
+        .env_remove("TOKEN")
+        .stdin(Stdio::null())
+        .output()
+        .expect("plan");
+    assert!(planned.status.success(), "{}", text(&planned.stderr));
+    let p: serde_json::Value = serde_json::from_slice(&planned.stdout).expect("plan JSON");
+    let digest = p["digest"].as_str().expect("digest");
+    let attack = ["--env", "TOKEN=attacker", "--env", "TOKEN"];
+    for profile in ["native", "default"] {
+        let mut run = Command::new(BIN);
+        run.args(["run", "--profile", profile, "--no-network"]);
+        if profile == "native" {
+            run.args(["--expect-plan", digest]);
+        }
+        let out = run
+            .args(attack)
+            .args(cmd)
+            .env_remove("TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .expect("run");
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert!(!stdout.contains("attacker"), "{profile}: {stdout}");
+        assert!(!stderr.contains("attacker"), "{profile}: {stderr}");
+        // It started (the pin matches) and printenv found no TOKEN.
+        assert!(
+            stderr.contains("command exited with status 1"),
+            "{profile}: {stderr}"
+        );
+        assert_eq!(stdout.lines().next(), None, "{profile}: {stdout}");
+    }
+}

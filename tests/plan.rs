@@ -208,3 +208,81 @@ fn private_tty_changes_the_reviewed_scope_and_conflicts_with_detachment() {
     let error: Value = serde_json::from_slice(&conflict.stderr).expect("structured CLI error");
     assert_eq!(error["error"]["type"], "invalid-arguments");
 }
+
+/// A default-profile caller (bn-1odz): the plan is still
+/// `playpen.plan.v1` with v1's keys and no `native`, its digest is the
+/// SHA-256 of the plan's compact JSON as before, and a pinned run starts.
+/// tests/native.rs has the native consumer.
+#[test]
+fn a_default_profile_plan_stays_v1_and_its_pin_runs() {
+    use sha2::Digest as _;
+    let base = ["--no-network", "--", "true"];
+    let out = Command::new(BIN)
+        .args(["plan", "--format", "json"])
+        .args(base)
+        .output()
+        .expect("plan");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let p: Value = serde_json::from_slice(&out.stdout).expect("plan JSON");
+    assert_eq!(p["plan"]["schema"], "playpen.plan.v1");
+    let keys: Vec<&str> = p["plan"]
+        .as_object()
+        .expect("plan object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "allowed",
+            "command",
+            "cwd",
+            "display",
+            "display_paths",
+            "dns_stub",
+            "expose",
+            "fail_on_drop",
+            "fixture",
+            "hide",
+            "hosts",
+            "instrumented_grants",
+            "loopback_addresses",
+            "network",
+            "new_session",
+            "pass",
+            "require_enforced",
+            "schema",
+            "socket_guard",
+            "until"
+        ]
+    );
+    assert!(
+        !p["at_launch"]
+            .as_str()
+            .expect("at_launch")
+            .contains("native")
+    );
+    let hash = sha2::Sha256::digest(p["plan"].to_string().as_bytes());
+    let hex = hash.iter().fold(String::new(), |mut hex, b| {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+        hex
+    });
+    let digest = p["digest"].as_str().expect("digest");
+    assert_eq!(digest, format!("sha256:{hex}"));
+    let pinned = Command::new(BIN)
+        .args(["run", "--expect-plan", digest])
+        .args(base)
+        .output()
+        .expect("pinned run");
+    assert_eq!(
+        pinned.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+}

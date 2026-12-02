@@ -75,6 +75,24 @@ pub fn names(args: &[EnvArg]) -> Vec<String> {
         .collect()
 }
 
+/// The `--env` options that decide, one per name, sorted by the name's
+/// bytes: the last option given for each name (bn-1odz).
+///
+/// The earlier ones
+/// have no effect at all, so a last `--env NAME` that the caller does not
+/// have leaves `NAME` as it would be without any `--env NAME`, never with
+/// an earlier option's value. The plan binds exactly this list
+/// (`playpen.plan.v2`'s `native.env`), and both profiles apply it.
+#[must_use]
+pub fn deciding(args: &[EnvArg]) -> Vec<&EnvArg> {
+    let mut last: BTreeMap<&[u8], &EnvArg> = BTreeMap::new();
+    for a in args {
+        let (EnvArg::Pass(n) | EnvArg::Set(n, _)) = a;
+        last.insert(n.as_bytes(), a);
+    }
+    last.into_values().collect()
+}
+
 /// Whether the caller's variable `name` is kept by default.
 fn kept(name: &[u8]) -> bool {
     matches!(name, b"TERM" | b"LANG" | b"LANGUAGE") || name.starts_with(b"LC_")
@@ -82,7 +100,7 @@ fn kept(name: &[u8]) -> bool {
 
 /// The command's environment: from the caller's variables `caller`, the
 /// private `home`, which `PATH` entries exist inside (`exists`), and the
-/// `--env` options in order (a later one wins).
+/// `--env` options, of which the last for each name decides ([`deciding`]).
 #[must_use]
 pub fn build<I>(
     caller: I,
@@ -113,7 +131,7 @@ where
     out.insert("HOME".into(), home.as_os_str().to_owned());
     out.insert("USER".into(), USER.into());
     out.insert("LOGNAME".into(), USER.into());
-    for a in args {
+    for a in deciding(args) {
         match a {
             EnvArg::Pass(n) => {
                 if let Some(v) = caller.get(n) {
@@ -184,6 +202,69 @@ mod tests {
         assert_eq!(env[&os("NEW")], os("a=b"));
         assert_eq!(env[&os("TERM")], os("dumb"));
         assert!(!env.contains_key(&os("NOT_SET_BY_CALLER")));
+    }
+
+    /// The last `--env` for a name decides (review cr-350qg5): a last bare
+    /// NAME the caller does not have leaves the name as without any
+    /// `--env` for it, never with an earlier option's value.
+    #[test]
+    fn the_last_option_for_a_name_decides() {
+        let set = |n: &str, v: &str| EnvArg::Set(os(n), os(v));
+        let pass = |n: &str| EnvArg::Pass(os(n));
+        let home = Path::new("/home/c");
+        let base = build(caller(), home, inside, &[]);
+        // Set, then a bare name the caller does not have: unset, or the
+        // base value for the names playpen sets itself.
+        let env = build(
+            caller(),
+            home,
+            inside,
+            &[set("TOKEN", "attacker"), pass("TOKEN")],
+        );
+        assert!(!env.contains_key(&os("TOKEN")), "{env:?}");
+        let no_path: Vec<_> = caller()
+            .into_iter()
+            .filter(|(k, _)| k != "PATH" && k != "USER")
+            .collect();
+        let base_no_path = build(no_path.clone(), home, inside, &[]);
+        for name in ["PATH", "HOME", "USER", "LOGNAME"] {
+            let env = build(
+                no_path.clone(),
+                home,
+                inside,
+                &[set(name, "attacker"), pass(name)],
+            );
+            assert_eq!(env.get(&os(name)), base_no_path.get(&os(name)), "{name}");
+            assert_ne!(env.get(&os(name)), Some(&os("attacker")), "{name}");
+        }
+        assert_eq!(base_no_path[&os("PATH")], os(FALLBACK_PATH));
+        // Set, then a bare name the caller has: the caller's value.
+        let env = build(
+            caller(),
+            home,
+            inside,
+            &[
+                set("AWS_SECRET_ACCESS_KEY", "attacker"),
+                pass("AWS_SECRET_ACCESS_KEY"),
+            ],
+        );
+        assert_eq!(env[&os("AWS_SECRET_ACCESS_KEY")], os("s3cr3t"));
+        // A bare name, then Set: the given value.
+        let env = build(
+            caller(),
+            home,
+            inside,
+            &[
+                pass("AWS_SECRET_ACCESS_KEY"),
+                set("AWS_SECRET_ACCESS_KEY", "given"),
+            ],
+        );
+        assert_eq!(env[&os("AWS_SECRET_ACCESS_KEY")], os("given"));
+        // Nothing else changes.
+        assert_eq!(
+            build(caller(), home, inside, &[set("TOKEN", "x"), pass("TOKEN")]),
+            base
+        );
     }
 
     #[test]
