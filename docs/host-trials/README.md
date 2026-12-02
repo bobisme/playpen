@@ -398,6 +398,129 @@ said `nothing was run`.
 One byte appended to the 26.04 `uidmap` package made `verify` fail
 (`sha256sum: WARNING: 1 computed checksum did NOT match`, exit 1).
 
+## 6. `qualify --profile native` with its source and workload, offline (bn-330b)
+
+On 2026-12-02 the release bundle of `bed1882` was installed in new guests
+as README "Install" says, and `playpen qualify --profile native --source
+--bones` ran there as a user under its user manager. The guests had no
+network device and no host share. Everything the rows need came in on
+disk images:
+
+| Input | What and from where |
+|---|---|
+| Candidate | `playpen-0.2.0-x86_64-linux-gnu.tar.gz` from `packaging/build-release.sh` at `bed1882a7f2c35d121ce99ec85c451f58009589d`, SHA-256 `cd479c71b15a05a3290fbf094dafc39b04bf7e824a0a65de85d56ece357b1ef7` (binary `39cb680c8b92dc1ad91c8be213b2ebf7be35f185bd769cc83402a6085d665886`). In the guest: `sha256sum -c` of the copy, `packaging/verify-release.sh` from root's own clone of the source bundle, `tar -x`, `sha256sum -c SHA256SUMS`, `install -m 0755 playpen /usr/local/bin/playpen`; on Ubuntu also `apt install uidmap nftables passt` and the profile with `apparmor_parser -r` |
+| Trusted source | a git bundle of that commit's history (`d9ecee94…`), cloned in the guest by the test user (full history, not shallow) |
+| Workload | a git bundle of Bones `86de2f863a238399b96d3c1392a4705bd433e3aa` and its history only (`732de37e…`), made in a throwaway bare clone of `~/src/bones` |
+| Toolchain | the host's rustup toolchain `stable-x86_64-unknown-linux-gnu` (rustc 1.100.0 `0ef1bc386`, cargo 1.100.0, LLVM 23.1.5), copied whole into `~/.rustup` with a `settings.toml` naming it; `rustup` itself from each distribution (Arch `rustup 1.29.3`, Ubuntu `rustup 1.27.1`). Not the distributions' rust: `tests/acceptance.rs` asks `rustup which rustc` and compares the toolchain inside and outside, and the same toolchain on every guest keeps the build the same |
+| Dependencies | the 483 registry crates the two `Cargo.lock` files name (neither has git sources): each `.crate` and its sparse-index cache entry, copied from the host's `~/.cargo/registry`, nothing else of it; `~/.cargo/git` empty. `cargo --offline` unpacks them in the guest |
+| ONNX Runtime cache | the host's `~/.cache/ort.pyke.io` (1.6G, 15 files) |
+| Build tools | Arch: `gcc binutils make pkgconf git rustup python` and what they need beyond the installed system (18 packages from the same mirror snapshot, each `.sig` checked against the Arch keyring and the revoked list, and again by `pacman -U` with `SigLevel = Required`). Ubuntu: `build-essential libssl-dev pkgconf git rustup python3` and the README's `uidmap nftables passt`, from a local copy of the archive: each pocket's (`release`, `-updates`, `-security`) signed `InRelease` and `main`/`universe` `Packages.xz`, and the packages `deb-closure.py` chose against the image's `.manifest` (checked against the signed `SHA256SUMS`); `run.sh` checks the signature, the index hashes and each package's hash, and apt checks them again in the guest with the image's archive keyring |
+
+The test user `tester` came from `useradd -m` (65536 subordinate IDs;
+the script refuses fewer than 3000), was lingered, and ran
+`guest/workload-user.sh` through `systemd-run --user` (`Delegate=yes`,
+`cpu memory pids`). Guests: QEMU, KVM, 16 CPUs, 32 GiB, an 80G root
+overlay.
+
+`workload-user.sh` runs qualify twice. The first run has every input. The
+second has the ONNX Runtime cache moved away, a planted missing input.
+
+### Arch Linux, 7.3.6-arch1-2
+
+Installed from `archlinux-2026.11.01-x86_64.iso` (`01bcdcf0…`) and 142
+signed packages (base disk SHA-256 `79c6e1ff…`), as in section 1. The
+guest ran twice, the second time with the committed scripts; in both the
+first qualify exited 1 (439 s, then 171 s):
+
+| Row | Result |
+|---|---|
+| `WORKLOAD-bones-offline` | all three cases passed (Bones' tests alike under native and unconfined, the write outside refused and inside allowed, the killed launcher leaving nothing); reported `unverified` because the selection check failed (below) |
+| `NET-03-filter`, `NET-03-host-unix-sockets` | failed: the tests pass `--ro /usr/local/bin/playpen` to give the command the binary, and playpen refuses it: `/usr/local/bin/playpen is under /usr, which the private root brings in read-only already or keeps out` (defect 6) |
+| `ADM-02` | failed in the first guest only: `fewer than 4 verified holds at ["launcher-in-scope"]`; it reported `ok` in that guest's second qualify and in the second guest |
+| every other row, and the selection check | each case reported `ok`, then failed as `cargo exited 101 after reporting ok`, since the failures above end the same `cargo test` |
+
+The second qualify (23 s and 32 s, exit 1) reported `WORKLOAD-bones-offline`
+`unsupported`, each case with `missing prerequisite: the ONNX Runtime
+download cache, /home/tester/.cache/ort.pyke.io, is not a directory`, and
+the same advice as `missing-prerequisite`.
+
+An earlier boot of this guest without `python` showed `OBJ-03` cases
+`SKIPPED: python3 is not installed` and `LIFE-02` runs refused with
+`cannot run python3`; `python` is now among the tools.
+
+### Ubuntu 26.10 (7.3.0-11-generic) and 26.04.1 LTS on the HWE kernel (7.3.0-10-generic)
+
+The cloud images of section 3 (`3b7000fa…` and `7b90593f…`; the 26.04
+guest first booted once to install the HWE kernel, as in section 5). apt
+installed 37 (26.10) and 38 new packages and upgraded `git` and `git-man` (26.04)
+from the local mirror, then the README's packages, and loaded the profile.
+Both guests gave the same result. The first qualify (149 s on 26.10, 112
+s on 26.04) exited 1:
+
+| Row | Result |
+|---|---|
+| `WORKLOAD-bones-offline` | failed: the control (unconfined `cargo test --offline`) passed; the confined run exited 101, because cargo could not compile the build scripts of proc-macro2, quote, libc, serde_core and others. Recorded: `/home/tester/src/bones at 86de2f863a238399b96d3c1392a4705bd433e3aa (the named revision), tree fa29cd8c9b23c553da45f68be406841840b7e85c, 398 files exported from the commit; copy digest sha256:c61a21939a97aad98f771edb47edc88e544dfde499ac5395fced97330fa78dd5; working tree as committed`. The other two cases `unverified` |
+| `OBJ-01` | `native_landlock_refuses_what_no_rule_grants` failed: inside the run, `sh: 11: awk: not found` (defect 9) |
+| `OBJ-02` | `native_refuses_a_bind_alias_in_a_grant_and_leaves_one_out_of_a_copy` failed: its fixture's `mount: /etc/subuid: filesystem was mounted, but any subsequent operation failed: Operation not permitted.` (not investigated) |
+| `NET-03-filter`, `NET-03-host-unix-sockets` | failed as on Arch (defect 6) |
+| every other row, and the selection check | `cargo exited 101 after reporting ok` |
+
+The second qualify reported `WORKLOAD-bones-offline` `unsupported` with
+the same `missing prerequisite:` line as on Arch.
+
+The first boots of the 26.10 guest had no build tools (apt refused the
+mirror for want of command-not-found and DEP-11 metadata, since turned
+off): every case of every row was `unsupported` with `cannot run cargo
+metadata: No such file or directory (os error 2)` (defect 8), and both
+qualify runs exited 1.
+
+A third Arch guest, after the result check was added (review
+cr-3fub7h), gave the same rows (193 s) and passed the check
+(`workload-setup=ok`, `systemd-run=0`, both reports, exits 1 and 1).
+
+After the second review round of cr-3fub7h, a fourth Arch guest and a
+second Ubuntu 26.10 guest ran with the stricter check, and both passed
+it. The 26.10 guest recorded `apparmor-parser=0` and `apparmor=loaded
+playpen (unconfined)` from the kernel's profile list; the Arch guest
+recorded `apparmor=not applicable`. Both recorded `tools=ok` and the
+cache `present` before the first qualify and `absent` before the second.
+In each guest the second run's workload row was `unsupported` because the
+ONNX Runtime download cache was missing. The first run's workload row was
+`failed` on 26.10 and `incomplete` on Arch, as in the earlier guests.
+
+Serial logs: Arch `2edda1d0…` (the second guest), `bbb2a45b…` (the third), `3d553f7b…` (the fourth), 26.10 `183706ef…`, `0d0d7435…` (the second), 26.04 HWE install
+`49d44b5d…`, 26.04 HWE `9c052ad5…`.
+
+### Defects found (not fixed here)
+
+6. **The native tests cannot run an installed playpen under `/usr`.**
+   `syscall_answers` (tests/native.rs:3303) and the host Unix socket test
+   (tests/native.rs:3690) pass `--ro` with the binary under test, which
+   playpen refuses for a path under `/usr`; README "Install" puts it at
+   `/usr/local/bin/playpen`. The same cause as defect 2, in the tests.
+   Until it is fixed no installed candidate can pass `--profile native`:
+   the failure ends the suite's `cargo test` with 101, which fails the
+   selection check and every other case of the suite.
+7. **An unverified workload case loses what it recorded.** When the
+   selection check fails, the workload cases' detail becomes `passed, but
+   the selection check failed`, and the row's `workload.recorded` is
+   empty, though each case printed its `acceptance: workload` line. The
+   revision is still in `required_revision` and the checkout's HEAD, but
+   not the copy's digest.
+8. **Without cargo, every row says `export-failed`.** With no `cargo` on
+   PATH (the first Ubuntu 26.10 boot, whose apt step failed), every case is
+   `unsupported` with `cannot run cargo metadata: No such file or directory`
+   as advice of type `export-failed`; a missing toolchain is a missing
+   prerequisite, not a failed export.
+9. **On Ubuntu the native private root breaks `/etc/alternatives` links.**
+   The run's `/etc` holds only the files Playpen writes (src/root.rs), so
+   every program reached through `/etc/alternatives` is missing inside:
+   `awk` (`sh: 11: awk: not found` in `OBJ-01`), and likely `cc`, which
+   would explain the Bones build scripts that fail to link under native
+   while the control builds (the build error itself is cut from the
+   case's detail; not verified). Arch has no alternatives links, and the
+   same build passes there.
+
 ## Not tried, or not verified
 
 - The official Arch cloud image (signature not checkable against the Arch
@@ -412,8 +535,8 @@ One byte appended to the 26.04 `uidmap` package made `verify` fail
 - Ubuntu 26.04 LTS on a 7.1 or later kernel from `resolute-updates`:
   on 2026-12-01 only `resolute-proposed` had one (section 5).
 - Removing the restriction with the sysctl instead of the profile.
-- `qualify --source`, the `bones` acceptance tree (`tests/acceptance.rs`),
-  egress with a real network (no guest has a NIC), the overlay workspace
+- `qualify --source` and the `bones` acceptance tree (`tests/acceptance.rs`)
+  outside section 6, egress with a real network (no guest has a NIC), the overlay workspace
   outside section 4's cases (`--identity caller` with an overlay on a
   reflink file system under 7.2, a killed overlay run on XFS), a terminal
   (`--private-tty`), `--tasks-max`, and killing playpen mid-run beyond
@@ -428,6 +551,44 @@ docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-trial ubu
 python3 -I docs/host-trials/scan-reports.py /some/empty/dir/results
 PLANTS=/dir/of/playpen-plant-binaries docs/host-trials/run.sh /some/empty/dir fetch verify arch-install arch-overlay
 ```
+
+For section 6, after `fetch verify arch-install` (`arch-install` only for
+the Arch guest), with a bundle built from a clean checkout:
+
+```
+packaging/build-release.sh --out /some/bundle/dir   # prints the digest
+BUNDLE=/some/bundle/dir/playpen-0.2.0-x86_64-linux-gnu.tar.gz BUNDLE_SHA256=DIGEST REV=COMMIT \
+  docs/host-trials/run.sh /some/empty/dir workload-fetch workload-inputs \
+  arch-workload ubuntu2610-workload ubuntu2604hwe-workload
+```
+
+`REV` is the commit the bundle was built from (default: HEAD of `SOURCE`,
+the checkout `run.sh` is in); `BONES` (default `~/src/bones`) must hold
+the pinned commit; `TOOLCHAIN` and `ORT_CACHE` name the host's toolchain
+and ONNX Runtime cache. `workload-fetch` needs `python3` on the host for
+`deb-closure.py`. Each guest writes `results/<stage>/guest.txt` (the
+image, kernel and machine), `installed-sha256.txt`, `trial.log` and
+`user/`, with each qualify's JSON (`qualify.out`,
+`qualify-without-onnx-cache.out`), its stderr and `exit-codes.txt`.
+A setup failure in the guest (a package, the install, the AppArmor
+profile, a required tool, the subordinate range, the user manager, an
+input) stops the guest script and writes `workload-setup=failed: WHY` to
+`result.txt`. Before that point the script records there
+`apparmor-parser=STATUS` and `apparmor=loaded playpen (unconfined)` (the
+kernel's `/sys/kernel/security/apparmor/profiles`) on Ubuntu, or
+`apparmor=not applicable` on Arch, and `tools=ok: …`; then
+`workload-setup=ok` and `systemd-run=STATUS`. `workload-user.sh` checks
+each move of the ONNX Runtime cache and records in
+`user/cache-state.txt` that it was present before the first qualify and
+absent before the second. The stage then fails, with a summary, unless
+all of these hold, both qualify runs left an exit status and a report
+with the executable, the revision and the workload row, and the second
+run's workload row is `unsupported` with each case and a
+`missing-prerequisite` advice naming the ONNX Runtime download cache. A
+nonzero qualify is a result, not a failure of the stage. `run.sh DIR
+check:NAME` runs the same check on `results/NAME`.
+After the package installation the serial console of these guests stops
+showing the script's output; `trial.log` has all of it.
 
 `arch-overlay` writes `results/arch-overlay/overlay.log` (one `RESULT` line
 for each case) and a directory for each binary and case.

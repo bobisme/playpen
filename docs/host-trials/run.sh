@@ -37,7 +37,8 @@
 # results come back on a second ext4 disk read with debugfs, and on the
 # serial log; scan-reports.py summarizes the reports. PLAYPEN names the binary to test (default: the workspace's
 # target/release/playpen). Needs qemu, xorriso, e2fsprogs, gpg, curl,
-# pacman (for -Sp and repo-add) and KVM; no root.
+# pacman (for -Sp and repo-add) and KVM; no root. The workload stages also
+# need python3 and jq.
 set -euo pipefail
 
 DIR=$(realpath "$1")
@@ -387,6 +388,353 @@ stage_ubuntu2604hwe_trial() {
     collect ubuntu2604hwe-trial "$w/out.img" "$w/serial.log"
 }
 
+# ---- The native qualification workload in offline guests (bn-330b) ----
+#
+# workload-fetch   the build tools the workload needs and the guests lack,
+#                  each distribution's own signed packages: for Arch the
+#                  closure of ARCH_TOOLS beyond the installed system, for
+#                  each Ubuntu release a local mirror (signed InRelease and
+#                  Packages.xz of the release, -updates and -security
+#                  pockets, main and universe) with the closure of
+#                  UBUNTU_TOOLS and the README's packages; verified here,
+#                  and by pacman or apt again in the guest
+# workload-inputs  one read-only disk with the inputs: the release bundle
+#                  (BUNDLE, with the digest BUNDLE_SHA256 its build
+#                  printed), git bundles of the Playpen revision REV (from
+#                  SOURCE) and of the pinned Bones commit (from BONES), the
+#                  rustup toolchain TOOLCHAIN, the cargo registry entries of
+#                  both Cargo.lock files, and the ONNX Runtime cache
+# arch-workload, ubuntu2604hwe-workload, ubuntu2610-workload
+#                  a new guest (an overlay on the installed Arch system, on
+#                  the 26.04 image after the HWE kernel boot, or on the
+#                  26.10 image): guest/workload-root.sh installs the bundle
+#                  as the README says, adds the tools, makes the test user
+#                  and runs guest/workload-user.sh under its user manager:
+#                  qualify --profile native --source --bones twice, first
+#                  with every input, then with the ONNX Runtime cache held
+#                  back (a planted missing input). The stage fails unless
+#                  check:NAME passes on its results
+# check:NAME       check results/NAME of a workload stage (see
+#                  check_workload_results; a nonzero qualify is evidence,
+#                  not a failure of the stage)
+SOURCE=${SOURCE:-$(cd "$HERE/../.." && pwd)}
+REV=${REV:-$(git -C "$SOURCE" rev-parse --verify 'HEAD^{commit}')}
+BUNDLE=${BUNDLE:-}
+BUNDLE_SHA256=${BUNDLE_SHA256:-}
+BONES=${BONES:-$HOME/src/bones}
+BONES_REV=86de2f863a238399b96d3c1392a4705bd433e3aa # tests/acceptance.rs, spec 4.4.1
+TOOLCHAIN=${TOOLCHAIN:-stable-x86_64-unknown-linux-gnu}
+ORT_CACHE=${ORT_CACHE:-$HOME/.cache/ort.pyke.io}
+ARCH_TOOLS="gcc binutils make pkgconf git rustup python"
+UBUNTU_TOOLS="build-essential libssl-dev pkgconf git rustup python3"
+UBUNTU_README="uidmap nftables passt"
+WORKLOAD_QEMU=(qemu-system-x86_64 -nodefaults -machine q35,accel=kvm -cpu host -m 32768 -smp 16
+    -display none -no-reboot)
+ubuntu_codename() { case $1 in 2604) echo resolute ;; 2610) echo stonking ;; esac }
+
+stage_workload_fetch() {
+    # Arch: the installed system's closure with the tools, less the closure
+    # without them, from the mirror snapshot that arch-install used.
+    pacman -Sp --dbpath "$DIR/work/pacdb" --config "$DIR/work/resolve.conf" \
+        base linux mkinitcpio nftables passt $ARCH_TOOLS >"$DIR/work/urls-tools.txt"
+    sed 's,.*/,,' "$DIR/work/urls.txt" >"$DIR/work/names-installed.txt"
+    mkdir -p "$DIR/dl-archpkgs-build"
+    local u f n=0
+    while read -r u; do
+        f=${u##*/}
+        grep -qxF "$f" "$DIR/work/names-installed.txt" && continue
+        case $u in
+        file://*) cp "${u#file://}" "${u#file://}.sig" "$DIR/dl-archpkgs-build/" ;;
+        *) fetch "$DIR/dl-archpkgs-build" "$u" "$u.sig" ;;
+        esac
+    done <"$DIR/work/urls-tools.txt"
+    export GNUPGHOME=$DIR/gnupg-arch
+    for f in "$DIR"/dl-archpkgs-build/*.pkg.tar.zst; do
+        arch_gpg_verify "$f.sig" "$f"
+        n=$((n + 1))
+    done
+    echo "arch build packages: $n signatures good"
+
+    # Ubuntu: the image's manifest, checked against its signed SHA256SUMS,
+    # and the pockets' signed indexes; then the packages they list.
+    export GNUPGHOME=$DIR/gnupg-ubuntu
+    local rel c m pocket comp d h alg file sum
+    for rel in 2604 2610; do
+        c=$(ubuntu_codename $rel)
+        m=$DIR/dl-ubuntu$rel-mirror
+        f=$(ubuntu_img $rel | sed 's/\.img$/.manifest/')
+        fetch "$DIR/dl-ubuntu$rel-manifest" "$(ubuntu_url $rel)/$f"
+        gpg --status-fd 1 --verify "$DIR/dl-ubuntu$rel/SHA256SUMS.gpg" "$DIR/dl-ubuntu$rel/SHA256SUMS" 2>/dev/null |
+            grep -q "VALIDSIG $UBUNTU_KEY" || { echo "BAD signature: dl-ubuntu$rel/SHA256SUMS"; return 1; }
+        (cd "$DIR/dl-ubuntu$rel-manifest" && grep "[ *]$f\$" "$DIR/dl-ubuntu$rel/SHA256SUMS" | sed 's/ \*/  /' | sha256sum -c)
+        local indexes=()
+        for pocket in "$c" "$c-updates" "$c-security"; do
+            d=$m/dists/$pocket
+            fetch "$d" "http://archive.ubuntu.com/ubuntu/dists/$pocket/InRelease"
+            gpg --status-fd 1 --verify "$d/InRelease" 2>/dev/null |
+                grep -q "VALIDSIG $UBUNTU_ARCHIVE_KEY" || { echo "BAD signature: $d/InRelease"; return 1; }
+            alg=sha256
+            grep -q '^SHA512:' "$d/InRelease" && alg=sha512
+            for comp in main universe; do
+                fetch "$d/$comp/binary-amd64" \
+                    "http://archive.ubuntu.com/ubuntu/dists/$pocket/$comp/binary-amd64/Packages.xz"
+                h=$("${alg}sum" "$d/$comp/binary-amd64/Packages.xz" | cut -d' ' -f1)
+                grep -q " $h .* $comp/binary-amd64/Packages.xz\$" "$d/InRelease" || {
+                    echo "Packages.xz does not match InRelease: $d/$comp"
+                    return 1
+                }
+                indexes+=("$d/$comp/binary-amd64/Packages.xz")
+            done
+        done
+        echo "ubuntu $rel: InRelease signatures and index hashes good"
+        python3 -I "$HERE/deb-closure.py" "$DIR/dl-ubuntu$rel-manifest/$f" "${indexes[@]}" -- \
+            $UBUNTU_TOOLS $UBUNTU_README >"$DIR/work/ubuntu$rel-debs.txt"
+        n=0
+        while read -r file alg sum; do
+            mkdir -p "$m/${file%/*}"
+            [ -s "$m/$file" ] || curl -sSf -o "$m/$file" "http://archive.ubuntu.com/ubuntu/$file"
+            echo "$sum  $m/$file" | "${alg}sum" -c --quiet || return 1
+            n=$((n + 1))
+        done <"$DIR/work/ubuntu$rel-debs.txt"
+        echo "ubuntu $rel: $n packages match their verified index"
+    done
+}
+
+stage_workload_inputs() {
+    [ -n "$BUNDLE" ] && [ -n "$BUNDLE_SHA256" ] || {
+        echo "set BUNDLE to a tarball from packaging/build-release.sh and BUNDLE_SHA256 to the digest it printed"
+        return 1
+    }
+    local w=$DIR/work/workload-inputs t
+    [ -e "$w" ] && rm -r "$w"
+    mkdir -p "$w/bundle" "$w/git" "$w/rustup/toolchains" "$w/cargo/git" "$w/tmp"
+    echo "$BUNDLE_SHA256  ${BUNDLE##*/}" | (cd "${BUNDLE%/*}" && sha256sum -c)
+    cp "$BUNDLE" "$w/bundle/"
+    echo "$BUNDLE_SHA256" >"$w/bundle/SHA256"
+    # Git bundles of exactly one commit's history each, made in throwaway
+    # bare clones so that no ref is added to either repository.
+    local name repo rev
+    for name in playpen bones; do
+        repo=$SOURCE rev=$REV
+        [ $name = bones ] && repo=$BONES rev=$BONES_REV
+        t=$w/tmp/$name.git
+        git clone -q --bare --no-hardlinks "$repo" "$t"
+        git -C "$t" update-ref refs/heads/trial "$rev"
+        git -C "$t" symbolic-ref HEAD refs/heads/trial
+        git -C "$t" bundle create -q "$w/git/$name.bundle" HEAD refs/heads/trial
+        echo "$rev" >"$w/git/$name.rev"
+        rm -r "$t"
+    done
+    # The toolchain the host builds with, and a settings file naming it.
+    cp -a "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$TOOLCHAIN" "$w/rustup/toolchains/"
+    printf 'default_toolchain = "%s"\nprofile = "default"\nversion = "12"\n' "$TOOLCHAIN" \
+        >"$w/rustup/settings.toml"
+    # The registry entries both lock files name (no git sources in either):
+    # each crate file and its index cache entry, nothing else of the host's.
+    local reg=${CARGO_HOME:-$HOME/.cargo}/registry idx crate lc path
+    idx=$(cd "$reg/index" && ls -d index.crates.io-*)
+    mkdir -p "$w/cargo/registry/index/$idx/.cache" "$w/cargo/registry/cache/$idx"
+    cp "$reg/index/$idx/config.json" "$w/cargo/registry/index/$idx/"
+    { git -C "$SOURCE" show "$REV:Cargo.lock"; git -C "$BONES" show "$BONES_REV:Cargo.lock"; } |
+        awk '/^\[\[package\]\]/ {n = v = s = ""} /^name = / {n = $3} /^version = / {v = $3}
+             /^source = "registry\+/ {gsub(/"/, "", n); gsub(/"/, "", v); print n, v}' | sort -u >"$w/tmp/crates.txt"
+    while read -r crate rev; do
+        lc=${crate,,}
+        case ${#lc} in
+        1) path=1/$lc ;; 2) path=2/$lc ;; 3) path=3/${lc:0:1}/$lc ;;
+        *) path=${lc:0:2}/${lc:2:2}/$lc ;;
+        esac
+        mkdir -p "$w/cargo/registry/index/$idx/.cache/${path%/*}"
+        cp "$reg/index/$idx/.cache/$path" "$w/cargo/registry/index/$idx/.cache/$path"
+        cp "$reg/cache/$idx/$crate-$rev.crate" "$w/cargo/registry/cache/$idx/"
+    done <"$w/tmp/crates.txt"
+    cp -a "$ORT_CACHE" "$w/ort.pyke.io"
+    {
+        echo "playpen $REV; bones $BONES_REV"
+        sha256sum "$w"/bundle/*.tar.gz "$w"/git/*.bundle | sed "s,$w/,,"
+        "$w/rustup/toolchains/$TOOLCHAIN/bin/rustc" -vV
+        "$w/rustup/toolchains/$TOOLCHAIN/bin/cargo" -V
+        echo "crates: $(wc -l <"$w/tmp/crates.txt") from both Cargo.lock files"
+        echo "ONNX Runtime cache: $(du -sh "$w/ort.pyke.io" | cut -f1), $(find "$w/ort.pyke.io" -type f | wc -l) files"
+    } | tee "$w/MANIFEST.txt"
+    rm -r "$w/tmp"
+    local size
+    size=$(du -sm "$w" | cut -f1)
+    mkdisk "$DIR/work/workload-inputs.img" "$((size * 5 / 4 + 512))M" PPWORK "$w"
+    sha256sum "$DIR/work/workload-inputs.img" | tee "$DIR/work/workload-inputs.img.sha256"
+}
+
+# workload_data DIR DISTRO: the small per-guest disk with the scripts, the
+# guest's facts and its packages.
+workload_data() {
+    local d=$1 distro=$2
+    [ -e "$d" ] && rm -r "$d"
+    mkdir -p "$d"
+    install -m 0755 "$HERE/guest/workload-root.sh" "$d/trial-root.sh"
+    install -m 0755 "$HERE/guest/workload-user.sh" "$d/"
+    case $distro in
+    arch)
+        mkdir -p "$d/pkgs"
+        cp "$DIR"/dl-archpkgs-build/* "$d/pkgs/"
+        printf '[options]\nArchitecture = x86_64\nSigLevel = Required DatabaseOptional\nLocalFileSigLevel = Required\n' \
+            >"$d/pacman-local.conf"
+        ;;
+    ubuntu*)
+        # apt reads the mirror as the archive: the signed InRelease, the
+        # indexes also under by-hash, and the packages at their pool paths.
+        local m=$DIR/dl-$distro-mirror f h
+        cp -a "$m" "$d/mirror"
+        for f in "$d"/mirror/dists/*/*/binary-amd64/Packages.xz; do
+            for h in SHA256 SHA512; do
+                mkdir -p "${f%/*}/by-hash/$h"
+                cp "$f" "${f%/*}/by-hash/$h/$("${h,,}sum" "$f" | cut -d' ' -f1)"
+            done
+        done
+        echo "$UBUNTU_TOOLS" >"$d/tools.txt"
+        echo "$UBUNTU_README" >"$d/readme-packages.txt"
+        ;;
+    esac
+}
+
+# workload_boot NAME DATA_DIR ROOT_QCOW2 GUEST_FACTS [QEMU ARGS...]: boots
+# the guest with the data disk, the inputs disk and a result disk.
+workload_boot() {
+    local name=$1 d=$2 root=$3 facts=$4 w=$DIR/work/$1
+    shift 4
+    echo "$facts" >"$d/guest.txt"
+    mkdisk "$w/data.img" "$(($(du -sm "$d" | cut -f1) + 64))M" PPDATA "$d"
+    mkdisk "$w/out.img" 1G PPOUT
+    # The root disk first: the firmware boots the first disk (the Ubuntu
+    # images have no -kernel), and the extra arguments come after it.
+    timeout 14400 "${WORKLOAD_QEMU[@]}" -serial "file:$w/serial.log" \
+        -drive "file=$root,format=qcow2,if=virtio" \
+        -drive "file=$w/data.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/out.img,format=raw,if=virtio" \
+        -drive "file=$DIR/work/workload-inputs.img,format=raw,if=virtio,readonly=on" "$@"
+    collect "$name" "$w/out.img" "$w/serial.log"
+    check_workload_results "$DIR/results/$name"
+}
+
+# check_workload_results DIR: prints what the guest left and fails (1)
+# unless:
+# - setup was ok and the user manager's run exited 0;
+# - the required tools were present, and on Ubuntu apparmor_parser exited
+#   0 and the kernel lists the profile "playpen (unconfined)" (on Arch,
+#   "apparmor=not applicable");
+# - the ONNX Runtime cache was present before the first qualify and absent
+#   before the second;
+# - both qualify runs left an exit status and a report with the executable,
+#   the driver's revision and a WORKLOAD-bones-offline row;
+# - in the second run that row is unsupported, each case and an advice of
+#   type missing-prerequisite naming the ONNX Runtime download cache.
+# A nonzero qualify is a result, not a failure of the stage.
+check_workload_results() {
+    local r=$1 bad=() name code line distro want
+    marker() { grep "^$1=" "$r/result.txt" | tail -1 | cut -d= -f2-; }
+    distro=$(grep '^distro: ' "$r/guest.txt" | cut -d' ' -f2) || true
+    echo "check $r (${distro:-unknown distro}):"
+    for name in workload-setup systemd-run tools apparmor-parser apparmor; do
+        line=$(marker "$name") || true
+        echo "  $name: ${line:-absent}"
+    done
+    [ "$(marker workload-setup)" = ok ] || bad+=("setup is not ok")
+    [ "$(marker systemd-run)" = 0 ] || bad+=("systemd-run did not exit 0")
+    case $(marker tools) in ok:*) ;; *) bad+=("the required tools were not all present") ;; esac
+    case $distro in
+    Ubuntu)
+        [ "$(marker apparmor-parser)" = 0 ] || bad+=("apparmor_parser did not exit 0")
+        [ "$(marker apparmor)" = "loaded playpen (unconfined)" ] || bad+=("the profile playpen is not shown loaded unconfined")
+        ;;
+    Arch)
+        [ "$(marker apparmor)" = "not applicable" ] || bad+=("apparmor is not recorded as not applicable")
+        ;;
+    *) bad+=("guest.txt names no known distribution") ;;
+    esac
+    for name in qualify qualify-without-onnx-cache; do
+        want=present
+        [ $name = qualify ] || want=absent
+        line=$(grep "^$name " "$r/user/cache-state.txt" | tail -1 | cut -d' ' -f2) || true
+        echo "  ONNX Runtime cache before $name: ${line:-not recorded} (want $want)"
+        [ "$line" = "$want" ] || bad+=("the ONNX Runtime cache was ${line:-not recorded} before $name")
+        code=$(awk -v n="$name" '$1 == n && $2 ~ /^[0-9]+$/ {print $2}' "$r/user/exit-codes.txt" | tail -1) || true
+        echo "  $name exit: ${code:-absent}"
+        [ -n "$code" ] || bad+=("no exit status for $name")
+        if [ ! -s "$r/user/$name.out" ]; then
+            echo "  $name.out: absent or empty"
+            bad+=("$name.out absent or empty")
+        elif ! jq -e '(.executable.sha256 | type == "string") and (.driver.revision | type == "string")
+                and (.ok | type == "boolean")
+                and ([.rows[] | select(.id == "WORKLOAD-bones-offline")] | length == 1)' \
+            "$r/user/$name.out" >/dev/null; then
+            echo "  $name.out: not a qualify report with a workload row"
+            bad+=("$name.out is not a qualify report with a workload row")
+        else
+            echo "  $name.out: ok=$(jq -r .ok "$r/user/$name.out"), workload row $(jq -r '.rows[] | select(.id == "WORKLOAD-bones-offline") | .status' "$r/user/$name.out")"
+        fi
+    done
+    # The planted missing input must be what the second run's workload row
+    # reports, and nothing else.
+    if [ -s "$r/user/qualify-without-onnx-cache.out" ] && ! jq -e '
+        ([.rows[] | select(.id == "WORKLOAD-bones-offline")][0]) as $w
+        | $w.status == "unsupported"
+          and ($w.results | length > 0)
+          and all($w.results[]; .status == "unsupported"
+                  and (.detail | startswith("missing prerequisite: the ONNX Runtime download cache")))
+          and any(.advice[]; .type == "missing-prerequisite"
+                  and (.message | startswith("missing prerequisite: the ONNX Runtime download cache")))' \
+        "$r/user/qualify-without-onnx-cache.out" >/dev/null; then
+        bad+=("the second run's workload row does not report the missing ONNX Runtime download cache alone")
+    fi
+    if [ ${#bad[@]} -gt 0 ]; then
+        printf '  FAILED: %s\n' "${bad[@]}"
+        return 1
+    fi
+    echo "  complete"
+}
+
+stage_arch_workload() {
+    local w=$DIR/work/arch-workload base=$DIR/work/arch-target.qcow2
+    mkdir -p "$w"
+    workload_data "$w/data" arch
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$base" -F qcow2 "$w/root.qcow2" 80G
+    workload_boot arch-workload "$w/data" "$w/root.qcow2" \
+        "arch: installed from $ISO ($(cut -d' ' -f1 <"$DIR/work/image-sha256.txt" | head -1)) and $(wc -l <"$DIR/work/urls.txt") signed packages; base disk $(sha256sum "$base" | cut -d' ' -f1)" \
+        -kernel "$DIR/results/arch-install/boot/vmlinuz" \
+        -initrd "$DIR/results/arch-install/boot/initramfs.img" \
+        -append "root=LABEL=pproot rw console=ttyS0 systemd.firstboot=off"
+}
+
+stage_ubuntu_workload() { # 2604hwe|2610
+    local rel=$1 w=$DIR/work/ubuntu$1-workload img
+    img=$DIR/dl-ubuntu${rel:0:4}/$(ubuntu_img "${rel:0:4}")
+    mkdir -p "$w"
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$img" -F qcow2 "$w/root.qcow2" 80G
+    if [ "$rel" = 2604hwe ]; then
+        # As in stage_ubuntu2604hwe_trial: a first boot installs the HWE
+        # kernel and powers off; the workload boot is a new instance.
+        mkdir -p "$w/install/hwe"
+        cp "$DIR"/dl-ubuntu2604-hwe/debs/*.deb "$w/install/hwe/"
+        mkdisk "$w/install.img" 512M PPDATA "$w/install"
+        mkdisk "$w/install-out.img" 64M PPOUT
+        mkseed "$w/seed-install.iso" "$HERE/guest/ubuntu-hwe-install.user-data" pptrial-ubuntu2604hwe-wl-install
+        timeout 3600 "${QEMU[@]}" -serial "file:$w/serial-install.log" \
+            -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+            -drive "file=$w/install.img,format=raw,if=virtio,readonly=on" \
+            -drive "file=$w/install-out.img,format=raw,if=virtio" \
+            -drive "file=$w/seed-install.iso,format=raw,if=virtio,readonly=on"
+        collect ubuntu2604hwe-workload-install "$w/install-out.img" "$w/serial-install.log"
+        grep -q '^hwe-install-exit=0' "$DIR/results/ubuntu2604hwe-workload-install/install.log" ||
+            { echo "the HWE kernel did not install"; return 1; }
+    fi
+    workload_data "$w/data" "ubuntu${rel:0:4}"
+    mkseed "$w/seed.iso" "$HERE/guest/ubuntu.user-data" "pptrial-ubuntu$rel-workload"
+    workload_boot "ubuntu$rel-workload" "$w/data" "$w/root.qcow2" \
+        "ubuntu $rel: ${img##*/} $(sha256sum "$img" | cut -d' ' -f1)" \
+        -drive "file=$w/seed.iso,format=raw,if=virtio,readonly=on"
+}
+
 for s in "$@"; do
     case $s in
     fetch) stage_fetch ;;
@@ -397,6 +745,12 @@ for s in "$@"; do
     ubuntu2610-trial) stage_ubuntu_trial 2610 ;;
     ubuntu2604hwe-trial) stage_ubuntu2604hwe_trial ;;
     arch-overlay) stage_arch_overlay ;;
+    workload-fetch) stage_workload_fetch ;;
+    workload-inputs) stage_workload_inputs ;;
+    check:*) check_workload_results "$DIR/results/${s#check:}" ;;
+    arch-workload) stage_arch_workload ;;
+    ubuntu2604hwe-workload) stage_ubuntu_workload 2604hwe ;;
+    ubuntu2610-workload) stage_ubuntu_workload 2610 ;;
     *)
         echo "unknown stage $s" >&2
         exit 2
