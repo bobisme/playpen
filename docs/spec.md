@@ -1940,6 +1940,8 @@ otherwise. Existing JSON check objects retain `name`, `ok`, and `detail`.
 ```text
 playpen qualify --list [--format text|pretty|json]
 playpen qualify [--source TRUSTED_PATH] [--require SCENARIO]... [--format text|pretty|json]
+playpen qualify --profile native --list [--format text|pretty|json]
+playpen qualify --profile native [--source TRUSTED_PATH] [--format text|pretty|json]
 ```
 
 `--list` prints the scenario catalog and prerequisites without executing checks.
@@ -1996,6 +1998,161 @@ against the qualifying executable. It needs Python 3, ip, unshare, curl,
 dummy-interface support and the egress prerequisites. HTTP and UDP listeners
 record actual deliveries in an isolated namespace. The fixture compares these
 observations with the command outcome and firewall counters for each run.
+
+#### Profile qualification
+
+`--profile native` runs the rows that a release of the native profile
+requires (docs/sandbox-plan.md §19.2) instead of the scenarios. It does not
+take `--require`: every row is required. The rows are:
+
+| Row | Cases |
+| --- | --- |
+| `ADM-01` | five refusals of a missing or disabled requirement, each with a control that runs |
+| `ADM-02` | none yet (bn-71v) |
+| `OBJ-01` | hidden paths, links, the built root, Landlock rules, a caller-only file |
+| `OBJ-02` | none yet (bn-k0w) |
+| `OBJ-03-inherited-descriptors` | none yet (bn-jmx) |
+| `NET-03-filter` | the system call filter |
+| `NET-03-host-unix-sockets` | none yet (bn-17q) |
+| `LIFE-01` | the run ends with its launcher, a daemon included; the copy is removed after lingering processes |
+| `LIFE-02-memory-tasks` | the memory and task ceilings, and their group |
+| `WORKLOAD-bones-offline` | none yet (bn-2hn2) |
+
+Each case is a named test in `tests/native.rs` of the trusted `--source`
+checkout's HEAD. The tests never run from the working tree. The caller's
+toolchain is trusted: `cargo` and `rustc` on PATH, and `CARGO_HOME`
+(default `~/.cargo`) with its config. Nothing in SOURCE outside the
+commit C is trusted, and that includes SOURCE's `.git`: its config,
+refs, replacement refs, grafts, hooks and attributes. Every git call runs
+with `GIT_NO_REPLACE_OBJECTS=1`, `GIT_CONFIG_NOSYSTEM=1`,
+`GIT_ATTR_NOSYSTEM=1`, `core.fsmonitor=false`,
+`core.hooksPath=/dev/null`, `core.untrackedCache=false`,
+`core.attributesFile=/dev/null` and `core.autocrlf=false`, and without
+the caller's `GIT_DIR`-style variables; the caller's global git config is
+trusted. At the start qualify resolves HEAD once (`git rev-parse --verify
+HEAD^{commit}`) to a full commit SHA C, and every later git call names C,
+never `HEAD`, so a commit or checkout during the run cannot change what
+is reported. It refuses a shallow SOURCE and one with `info/grafts`
+(`external-input`). It then makes a fresh repository in a mode 0700
+`git-XXXXXX` under `$XDG_CACHE_HOME/playpen/qualify/` (default
+`~/.cache`), in SOURCE's object format, that reads SOURCE's objects
+through an alternate and nothing else of SOURCE's `.git`. It checks there
+that C's commit object hashes to C and takes C's tree from it; the
+report's `export_tree` is that tree. Every later read of C runs in that
+repository, and `git status` for the working-tree fields runs there too,
+from a copy of SOURCE's index, so no command named in SOURCE's config
+runs. qualify exports C as the raw bytes of its blobs, never through
+`git archive`, `tar` or anything that applies attributes, so no
+`text`, `eol`, `working-tree-encoding`, `ident`, `export-subst` or filter
+attribute in C can change what cargo compiles. It lists C's tree (`git
+ls-tree -r -z --full-tree C`) and refuses a tree with a symlink (mode
+120000) or a submodule (mode 160000), since either can lead outside the
+revision, or with a path that is absolute or has an empty, `.`, `..` or
+`.git` component. It checks that the listing is C's tree: built into an
+empty index from the listing alone (`git update-index -z --index-info`)
+it must write C's tree ID (`git write-tree`). It then streams the blob
+IDs through `git cat-file --batch` and writes each file into a new mode
+0700 directory `src-XXXXXX` in the same cache directory, outside the
+source, so no file of the source is an ancestor of where cargo runs:
+mode 0755 for 100755 and 0644 otherwise. After writing, it walks the
+export and checks that it holds only regular files and directories,
+exactly C's files, each with its mode's permission bits and, hashed with
+no filters (`git hash-object --no-filters --stdin-paths`), its blob ID.
+Any difference is `export-mismatch`, naming the paths. It also
+checks that `cargo metadata --offline --locked` finds no path dependency
+outside the export. Before cargo starts, qualify also refuses
+a `.cargo/config` or `.cargo/config.toml` in the export (one tracked in
+C) or in any directory above it up to `/`, except in `CARGO_HOME`, since
+such a file could set a `runner` that forges passing output. A refusal makes every case `unsupported`
+with advice of type `external-input`, `export-mismatch` or
+`export-failed`, and cargo test does not start. The export and the fresh
+repository are removed when qualify ends; a qualify killed with SIGKILL
+leaves them in the cache. The
+tests of a suite run in the export, in one `cargo test --locked --offline
+--manifest-path EXPORT/Cargo.toml --test SUITE -- --exact --show-output
+--test-threads=4 NAME...`, with `PLAYPEN_BIN` set to the executable under
+test and `CARGO_TARGET_DIR` set to `build/` in the same cache directory.
+That directory is a build cache reused between runs, not an input; the
+first run builds from cold. qualify starts cargo (for `metadata` and for
+`test`) without every `CARGO_*` variable but `CARGO_HOME`, and without
+`RUSTFLAGS`, `RUSTDOCFLAGS`, `RUSTC`, `RUSTC_WRAPPER`,
+`RUSTC_WORKSPACE_WRAPPER`, `RUSTDOC` and `RUSTUP_TOOLCHAIN`, so the
+caller's environment cannot set a runner, wrapper or flags; PATH, HOME
+and the rest are kept. Four at a time keeps a
+run within the 64 subordinate-ID slots when other native runs share the
+host. The executable under test is the installed file this playpen runs
+from, at its canonical path, which must be named `playpen`. The tests run
+it at that path, so a host grant for the path (the AppArmor `userns` rule
+of an Ubuntu install) applies to them. At the start qualify sets inotify
+watches on the file (`IN_ATTRIB`, `IN_MODIFY`, `IN_CLOSE_WRITE`,
+`IN_DELETE_SELF`, `IN_MOVE_SELF`) and on each directory above it up to `/`
+(`IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM`, `IN_MOVED_TO`, `IN_ATTRIB`; an
+event counts only for the name of the path in that directory). Then it
+opens the path and records its device, inode, size, modification time and
+SHA-256; the device and inode must be those of `/proc/self/exe`, the
+running image, and no event may have arrived. Before each suite, after
+it, and at the end, qualify reads the events, checks the path again and
+hashes it again. A matching event, a lost watch, a full event queue or a
+changed file is drift. Drift before a suite fails that suite's cases
+without starting it; drift during or after a suite fails the selection
+check, so every pass is `unverified`; both give advice of type
+`executable-drift` naming the event or change. A file swapped in and put
+back while a case runs is caught by the watch. If the watches cannot be
+set (an inotify limit), the selection check fails with advice of type
+`executable-unwatched`. The test
+`native_tests_run_the_selected_playpen` runs with every profile: it reads
+the path of `/proc/PID/exe` of a launcher it started and the device and
+inode of the file that link leads to, replaced or removed ones included,
+and prints both. qualify checks that both are those of the executable
+under test, so another file swapped in at the same path, even one put back
+before the check after the last suite, fails it. Until it passes, every
+other case that passed is `unverified`.
+
+Each case is `passed` (its `test NAME ... ok` line, no `SKIPPED:` line
+in its captured output, the harness's final `test result: ok.` line and
+cargo's exit 0; a case reported ok in a run where cargo then exited
+nonzero or was killed is `failed`, "cargo exited N after reporting ok" or
+the signal's name), `failed`, `skipped` (it printed `SKIPPED:`; a
+`SKIPPED:` line outside every test's output makes each case of that run
+`skipped`), `ignored`, `not_run` (cargo test did not report it, for example
+when it ran 0 tests), `unverified` or `unsupported` (not started: no
+`--source`, the export was refused, one of the suite's inputs is not in
+HEAD's tree, or no cargo). The inputs of a suite are `tests/SUITE.rs`,
+`tests/common/mod.rs`, `Cargo.toml`, `Cargo.lock` and `build.rs` when
+HEAD has one; when one is missing from the export the suite's cases are
+`unsupported` with "tests/native.rs is not in the tree of HEAD (REV)" and
+cargo does not start. A row is
+`passed` only when it has cases and every case passed. Otherwise it is
+`failed` (a case failed), `unsupported`, `incomplete`, or
+`not_implemented` (no cases yet). The profile passes, and the command exits
+0, only when the selection check and every row passed. While a required row
+is `not_implemented` the profile does not pass.
+
+JSON output has `ok`, `profile`, `executable` (canonical `path`,
+`sha256`, `dev_ino` as `DEV:INO`, and `version`), `driver` (`source`,
+`revision` (C), `tested` ("export of HEAD"), `export_tree` (`git
+rev-parse C^{tree}`), `export_dir` (null when no export was made),
+`build_cache`, `toolchain_config` (the `path` and `sha256` of each of
+`CARGO_HOME/config` and `config.toml` that exists, for information),
+`modified`, `dirty_paths`,
+`dirty_count` and `test_threads`), `selection_check`, `rows` and
+`advice`. `modified`, `dirty_paths` (the first 20) and `dirty_count`
+describe the working tree, not the tests: changed, untracked and ignored
+files other than `target/` (`git status --ignored=matching
+--untracked-files=all`). When the working tree differs, advice of type
+`modified-source` says "the working tree differs from HEAD in N paths; the
+tests ran from HEAD, not from those changes". It does not fail the
+profile. Each row has `id`,
+`claim`, `required`, `implementation`, `pending` (the bone that adds its
+cases), `evidence`, `prerequisites` and `cases`, as `--list` prints them,
+then `status`, `detail` and `results`, one per case. Advice of type
+`missing-source`, `missing-fixture` or `not-implemented` names what is
+missing.
+
+`--profile native --list` prints the same row fields from the same table
+with `selection_check` and `test_threads`. It starts no process and reads
+no file. An executable not named `playpen` exits 1 before anything runs;
+an invalid `--source` exits 2.
 
 Read qualification as evidence for the named host scenarios only. The
 ordinary Rust unit and integration tests remain useful on constrained hosts,

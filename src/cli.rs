@@ -119,15 +119,18 @@ enum Cmd {
     /// Run native sandbox qualification scenarios and report what executed.
     #[command(display_order = 9, after_help = discovery::QUALIFY)]
     Qualify {
-        /// List scenario IDs and prerequisites without executing any probes or tests.
+        /// List scenario IDs and prerequisites, or a profile's rows, without executing any probes or tests.
         #[arg(long, conflicts_with_all = ["source", "required"])]
         list: bool,
-        /// Explicit trusted source tree for integration-test scenarios.
+        /// Explicit trusted source tree for integration-test scenarios and profile rows.
         #[arg(long, value_name = "PATH")]
         source: Option<PathBuf>,
         /// A scenario that this qualification job requires to execute.
         #[arg(long = "require", value_name = "SCENARIO")]
         required: Vec<String>,
+        /// Run every required row of a profile against this executable instead of the scenarios.
+        #[arg(long, value_enum, value_name = "PROFILE", conflicts_with = "required")]
+        profile: Option<crate::qualification::Profile>,
     },
     /// Show usage, examples and the suggested workflow for a public command.
     #[command(display_order = 10, after_help = discovery::HELP)]
@@ -537,7 +540,17 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         ),
         Cmd::Doctor { mode } => crate::doctor::run_formatted(mode, format),
         Cmd::Cleanup { quiet } => cleanup(quiet, format),
+        Cmd::Qualify {
+            list: true,
+            profile: Some(profile),
+            ..
+        } => crate::qualification::list_profile(profile, format),
         Cmd::Qualify { list: true, .. } => crate::qualification::list(format),
+        Cmd::Qualify {
+            source,
+            profile: Some(profile),
+            ..
+        } => crate::qualification::run_profile(profile, source.as_deref(), format),
         Cmd::Qualify {
             source, required, ..
         } => crate::qualification::run_formatted(&required, source.as_deref(), format),

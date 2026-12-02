@@ -2,6 +2,11 @@
 
 use crate::cli::discovery::{self, Format};
 use std::path::{Path, PathBuf};
+
+mod profile;
+
+pub use profile::Profile;
+pub(crate) use profile::{list as list_profile, run as run_profile};
 use std::process::Command;
 
 use serde::Serialize;

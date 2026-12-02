@@ -160,6 +160,9 @@ fn native_tests_run_the_selected_playpen() {
         Duration::from_secs(10),
     );
     let ran = std::fs::read_link(format!("/proc/{}/exe", started.guard.id()));
+    // The file the launcher runs, followed to its inode even if it was
+    // replaced or removed: qualify (bn-378) checks it is the one it hashed.
+    let inode = std::fs::metadata(format!("/proc/{}/exe", started.guard.id()));
     let line = started.line.clone();
     let stderr = started.stop();
     assert_none_left(&token);
@@ -169,7 +172,9 @@ fn native_tests_run_the_selected_playpen() {
         "the native command did not start: {stderr}"
     );
     let ran = ran.unwrap_or_else(|e| panic!("read the launcher's exe: {e}"));
+    let inode = inode.unwrap_or_else(|e| panic!("stat the launcher's exe: {e}"));
     eprintln!("playpen that ran: {}", ran.display());
+    eprintln!("playpen inode that ran: {}:{}", inode.dev(), inode.ino());
     assert_eq!(ran, expected, "the launcher is not the selected playpen");
 }
 
