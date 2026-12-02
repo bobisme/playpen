@@ -1149,6 +1149,16 @@ Where a native launch goes (an instrumented build, not committed, 20 launches, m
 
 **After bn-1ho (2026-12-01).** `playpen cleanup --quiet` took 32 ms, nearly all of it reading every thread's `status` (4,485 threads): `read_to_string` asked each file's size, which `/proc` does not give, then read it in about seven pieces. A reading now reads each file into one reused buffer, about two reads each, and shares the processes among up to eight threads, each process still read whole; it returns only once those threads are gone, since the launcher must be single-threaded to create a user namespace (without that wait, 3 of 4 runs of the native tests were refused for it). The readings stay where they were. The launcher waits for its cleanup process on a pidfd instead of looking every 10 ms. Alone, `cleanup` went from 36.8 ms to 15.5 ms. 50 warm launches each, back to back, the machine loaded (load average 23 to 27): native p95 107.4 ms against the default profile's 29.1 ms, 78.3 ms added, inside the 100 ms ceiling; the old binary 175.2 ms against 31.2 ms, 144.0 ms added. Without limits, 81.1 ms p95. Since bn-391 (2026-12-02) a reading waits for its own threads by their IDs, not for the process's thread count: in a caller with other threads, as the test binaries are, their starts made a reading fail after a second.
 
+**The benchmark test (bn-3v0).** `tests/launch_bench.rs` asserts the ceiling; it is ignored by default. Run it against a release build on an idle host:
+
+```text
+cargo build --release
+PLAYPEN_BIN=$PWD/target/release/playpen \
+    cargo test --release --test launch_bench -- --ignored --nocapture
+```
+
+Each round launches `run --no-network -- /usr/bin/true` once under the default profile, once under native and once under native with `--without-limits`, one after the other, so load that changes during the run falls on all three alike. Five rounds are thrown away, then 50 are timed from spawn to exit. Any launch that fails invalidates the run. The test prints the binary's path and SHA-256, the source revision (from `PLAYPEN_REVISION`, else the source tree's HEAD), `uname -r`, the load average before and after, and each profile's median and p95; it fails when native's p95 is more than 100 ms above the default's. Without limits is only reported. Without `PLAYPEN_BIN` it warns that it measures cargo's own build. The number for the release candidate is not recorded yet: it needs an idle host.
+
 Each workload ran with `--workspace-copy TREE --no-network`, beside the same command unconfined on a copy of the tree.
 
 | Workload | Unconfined on a copy | Native | Notes |
