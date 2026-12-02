@@ -111,9 +111,19 @@ const NATIVE_ROWS: &[Row] = &[
     Row {
         id: "OBJ-02",
         claim: "a hard link or writable alias gives no unintended authority",
-        cases: &[],
-        pending: Some("bn-k0w"),
-        prerequisites: &[],
+        cases: &[
+            native("native_copy_takes_a_write_to_a_hard_link_and_the_host_file_it_links_does_not"),
+            native("native_grant_admits_a_hard_link_to_an_outside_file_read_only"),
+            native(
+                "native_symlink_in_a_grant_reaches_no_writable_host_file_and_a_granted_target_only_reads",
+            ),
+            native("native_refuses_a_bind_alias_in_a_grant_and_leaves_one_out_of_a_copy"),
+        ],
+        pending: None,
+        prerequisites: &[
+            "unshare, ip, setpriv and pasta",
+            "a subordinate range of at least 3000 IDs",
+        ],
     },
     Row {
         id: "OBJ-03-inherited-descriptors",

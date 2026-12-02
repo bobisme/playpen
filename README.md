@@ -1065,10 +1065,10 @@ The report's `native` object is playpen's account of what it set up
 (`"observation": "self diagnostics"`). Nothing outside the run checks
 what the command did: `"effect_coverage": "not_assessed"`. `playpen
 qualify --profile native --source CHECKOUT` runs the native rows ADM-01,
-OBJ-01, LIFE-01, LIFE-02 (memory and tasks) and NET-03 (the system call
-filter) from the checkout's tests against the installed binary, and names
-its path and SHA-256. The other required rows are listed but have no
-check yet: ADM-02, OBJ-02, OBJ-03 for inherited descriptors, NET-03 for
+OBJ-01, OBJ-02, LIFE-01, LIFE-02 (memory and tasks) and NET-03 (the system
+call filter) from the checkout's tests against the installed binary, and
+names its path and SHA-256. The other required rows are listed but have no
+check yet: ADM-02, OBJ-03 for inherited descriptors, NET-03 for
 host Unix sockets under the native profile, and the offline Bones
 workload. Until they have one, the profile does not qualify.
 

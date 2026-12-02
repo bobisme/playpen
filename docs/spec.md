@@ -2010,7 +2010,7 @@ take `--require`: every row is required. The rows are:
 | `ADM-01` | five refusals of a missing or disabled requirement, each with a control that runs |
 | `ADM-02` | none yet (bn-71v) |
 | `OBJ-01` | hidden paths, links, the built root, Landlock rules, a caller-only file |
-| `OBJ-02` | none yet (bn-k0w) |
+| `OBJ-02` | a hard link to a host file in a copied tree and in a grant, a symbolic link in a grant, a bind alias below a grant and in a copied tree |
 | `OBJ-03-inherited-descriptors` | none yet (bn-jmx) |
 | `NET-03-filter` | the system call filter |
 | `NET-03-host-unix-sockets` | none yet (bn-17q) |
