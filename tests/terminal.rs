@@ -16,13 +16,17 @@ use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_playpen");
+mod common;
+
+use common::bin;
 
 fn skip_reason() -> Option<String> {
+    // A bad PLAYPEN_BIN fails here, before any skip.
+    bin();
     let max = std::fs::read_to_string("/proc/sys/user/max_user_namespaces").unwrap_or_default();
     if max.trim().is_empty() || max.trim() == "0" {
         return Some("user namespaces are not available".into());
@@ -111,13 +115,13 @@ fn inherited_descriptors_do_not_reach_the_command() {
         pipe_r.as_raw_fd(),
     ];
     // Without playpen the probe sees them: the test itself works.
-    let direct = with_fds(Command::new(BIN).args(["probe", "fds"]), &extra);
+    let direct = with_fds(Command::new(bin()).args(["probe", "fds"]), &extra);
     let seen = listed_fds(&text(&direct.stdout));
     for n in 500..506 {
         assert!(seen.contains(&n), "fd {n} not inherited directly: {seen:?}");
     }
     let inside = with_fds(
-        Command::new(BIN).args(["run", "--no-network", "--", BIN, "probe", "fds"]),
+        Command::new(bin()).args(["run", "--no-network", "--", bin(), "probe", "fds"]),
         &extra,
     );
     assert_eq!(inside.status.code(), Some(0), "{}", text(&inside.stderr));
@@ -128,7 +132,7 @@ fn inherited_descriptors_do_not_reach_the_command() {
 // ------------------------------------------- stdio that is a socket
 
 fn run_with_stdout(stdout: OwnedFd, stdin: Stdio) -> Output {
-    Command::new(BIN)
+    Command::new(bin())
         .args(["run", "--no-network", "--", "echo", "hi"])
         .stdin(stdin)
         .stdout(Stdio::from(stdout))
@@ -172,7 +176,7 @@ fn stdio_sockets_that_reach_the_host_network_are_refused() {
     }
     // The same check covers standard input.
     let udp_in = UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--no-network", "--", "true"])
         .stdin(Stdio::from(OwnedFd::from(udp_in)))
         .output()
@@ -195,10 +199,10 @@ fn connected_unix_stdio_works() {
 /// Runs `probe stdout-reconnect TARGET` in a sandbox with `stdout` as its
 /// standard output; returns playpen's exit status and standard error.
 fn reconnect_stdout(extra: &[&str], stdout: OwnedFd, target: &str) -> (Option<i32>, String) {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--no-network"])
         .args(extra)
-        .args(["--", BIN, "probe", "stdout-reconnect", target])
+        .args(["--", bin(), "probe", "stdout-reconnect", target])
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::piped())
@@ -320,44 +324,36 @@ struct Pty {
 
 impl Pty {
     fn shell() -> Option<Self> {
+        Self::shell_with(bin(), Path::new(env!("CARGO_TARGET_TMPDIR")))
+    }
+
+    /// An interactive shell whose `$P` runs the playpen at `bin`; under
+    /// `PLAYPEN_TEST_PROFILE=native`, through a wrapper made in `dir`.
+    fn shell_with(bin: &str, dir: &Path) -> Option<Self> {
         if !Path::new("/usr/bin/bash").exists() && !Path::new("/bin/bash").exists() {
             return None;
         }
-        let (master, slave) = Self::pair();
-        let mut cmd = Command::new("bash");
-        cmd.args(["--norc", "--noprofile", "-i"])
-            .env("PS1", "$ ")
-            .env("TERM", "dumb")
-            .env("P", BIN)
-            .env("PLAYPEN_BIN", BIN);
-        let mut pty = Self::spawn(master, &slave, &mut cmd);
-        drop(slave);
-        pty.expect("$ ");
         // With PLAYPEN_TEST_PROFILE=native, every `$P <subcommand>` of the
         // tests runs under the native profile (bn-h8l), to see which of
         // them hold there.
-        if std::env::var("PLAYPEN_TEST_PROFILE").as_deref() == Ok("native") {
-            // A script, not a function: some tests hand `$P` to `exec`.
-            let wrapper = Path::new(env!("CARGO_TARGET_TMPDIR")).join("playpen-native");
-            std::fs::write(
-                &wrapper,
-                format!(
-                    "#!/bin/sh\n\
-                     # Tests run playpen inside too (`$P probe ...`): grant it and this.\n\
-                     test \"$1\" = run || exec '{BIN}' \"$@\"\n\
-                     shift\n\
-                     exec '{BIN}' run --profile native --ro '{BIN}' --ro \"$0\" \"$@\"\n"
-                ),
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
-            std::fs::set_permissions(
-                &wrapper,
-                std::os::unix::fs::PermissionsExt::from_mode(0o755),
-            )
-            .unwrap_or_else(|e| panic!("{e}"));
-            pty.send(&format!("P='{}'\n", wrapper.display()));
-            pty.expect("$ ");
-        }
+        let p = if std::env::var("PLAYPEN_TEST_PROFILE").as_deref() == Ok("native") {
+            let wrapper = dir.join("playpen-native");
+            native_wrapper(&wrapper, bin);
+            wrapper
+        } else {
+            PathBuf::from(bin)
+        };
+        let (master, slave) = Self::pair();
+        let mut cmd = Command::new("bash");
+        // Paths reach the shell through its environment, never its input.
+        cmd.args(["--norc", "--noprofile", "-i"])
+            .env("PS1", "$ ")
+            .env("TERM", "dumb")
+            .env("P", &p)
+            .env("PLAYPEN_BIN", bin);
+        let mut pty = Self::spawn(master, &slave, &mut cmd);
+        drop(slave);
+        pty.expect("$ ");
         Some(pty)
     }
 
@@ -685,7 +681,7 @@ macro_rules! require_pty {
 #[test]
 fn ctrl_c_reaches_the_command() {
     require_pty!(t);
-    t.send("$P run --no-network -- sh -c 'echo st\"\"arted; sleep 30'\n");
+    t.send("\"$P\" run --no-network -- sh -c 'echo st\"\"arted; sleep 30'\n");
     t.expect("started");
     t.send("\x03");
     assert_eq!(t.status(), "130");
@@ -697,7 +693,7 @@ fn ctrl_z_stops_the_whole_sandbox_and_fg_resumes_it() {
     // The loop runs in its own session, so the terminal's SIGTSTP never
     // reaches it: only playpen's freeze can stop it.
     t.send(
-        "$P run --no-network -- sh -c 'setsid sh -c \"while :; do echo t\\\"\\\"ick; sleep 0.1; done\" & wait'\n",
+        "\"$P\" run --no-network -- sh -c 'setsid sh -c \"while :; do echo t\\\"\\\"ick; sleep 0.1; done\" & wait'\n",
     );
     t.expect("tick");
     t.send("\x1a");
@@ -770,7 +766,7 @@ fn a_stopped_run_ends_when_its_shell_is_killed() {
     for mode in ["", "--new-session ", "--private-tty "] {
         require_pty!(t);
         t.send(&format!(
-            "$P run --no-network {mode}-- sh -c 'echo st\"\"arted; while :; do sleep 1; done'\n"
+            "\"$P\" run --no-network {mode}-- sh -c 'echo st\"\"arted; while :; do sleep 1; done'\n"
         ));
         t.expect("started");
         t.send("\x1a");
@@ -793,7 +789,7 @@ fn a_stopped_run_ends_when_its_shell_is_killed() {
 fn a_stopped_attached_run_that_ignores_hangups_runs_on_when_its_shell_is_killed() {
     require_pty!(t);
     t.send(
-        "$P run --no-network -- sh -c 'trap \"\" HUP; while :; do echo t\"\"ick; sleep 0.2; done'\n",
+        "\"$P\" run --no-network -- sh -c 'trap \"\" HUP; while :; do echo t\"\"ick; sleep 0.2; done'\n",
     );
     t.expect("tick");
     t.send("\x1a");
@@ -837,7 +833,7 @@ fn a_stopped_attached_run_of_a_shell_ends_when_the_outer_shell_is_killed() {
     use nix::unistd::Pid;
 
     require_pty!(t);
-    t.send("$P run --no-network -- bash --norc --noprofile -i\n");
+    t.send("\"$P\" run --no-network -- bash --norc --noprofile -i\n");
     t.expect("(AF_VSOCK)");
     t.expect("$ ");
     let supervisor = playpen_processes(t.child.id())[0].0;
@@ -858,7 +854,7 @@ fn a_stopped_attached_run_of_a_shell_ends_when_the_outer_shell_is_killed() {
 fn a_terminal_resize_reaches_the_command() {
     require_pty!(t);
     t.send(
-        "$P run --no-network -- sh -c 'trap \"stty size\" WINCH; echo re\"\"ady; while :; do sleep 0.1; done'\n",
+        "\"$P\" run --no-network -- sh -c 'trap \"stty size\" WINCH; echo re\"\"ady; while :; do sleep 0.1; done'\n",
     );
     t.expect("ready");
     t.set_size(40, 100);
@@ -870,7 +866,7 @@ fn a_terminal_resize_reaches_the_command() {
 #[test]
 fn the_command_reads_from_the_terminal() {
     require_pty!(t);
-    t.send("$P run --no-network -- sh -c 'read x; echo \"got-$x\"'\n");
+    t.send("\"$P\" run --no-network -- sh -c 'read x; echo \"got-$x\"'\n");
     // Wait for the sandbox to be up before typing.
     t.expect("(AF_VSOCK)");
     t.send("hello\n");
@@ -881,7 +877,7 @@ fn the_command_reads_from_the_terminal() {
 #[test]
 fn job_control_works_in_a_shell_inside() {
     require_pty!(t);
-    t.send("$P run --no-network -- bash --norc --noprofile -i\n");
+    t.send("\"$P\" run --no-network -- bash --norc --noprofile -i\n");
     t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("sleep 30\n");
@@ -903,8 +899,53 @@ fn job_control_works_in_a_shell_inside() {
 #[test]
 fn the_command_cannot_type_into_the_terminal() {
     require_pty!(t);
+    cannot_type_into(&mut t);
+}
+
+/// As [`the_command_cannot_type_into_the_terminal`], which runs `$P` at
+/// the prompt and inside the sandbox, with `$P` a playpen whose path holds
+/// spaces: the tests' shell lines quote `$P` (review cr-obksf5).
+#[test]
+fn a_playpen_whose_path_holds_spaces_runs_from_the_shell_lines() {
+    /// The test's directory, removed when the test ends.
+    struct Remove(PathBuf);
+    impl Remove {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    require_sandbox!();
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let dir =
+        Remove(std::env::temp_dir().join(format!("playpen spaced {}-{n}", std::process::id())));
+    let spaced = dir.path().join("a b");
+    std::fs::create_dir_all(&spaced).unwrap_or_else(|e| panic!("{e}"));
+    for d in [dir.path(), &spaced] {
+        std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let copy = spaced.join("play pen");
+    std::fs::copy(bin(), &copy).unwrap_or_else(|e| panic!("copy playpen: {e}"));
+    let copy = copy.to_str().unwrap_or_else(|| panic!("not UTF-8"));
+    let Some(mut t) = Pty::shell_with(copy, dir.path()) else {
+        eprintln!("SKIPPED: bash is not installed");
+        return;
+    };
+    cannot_type_into(&mut t);
+}
+
+fn cannot_type_into(t: &mut Pty) {
     for extra in ["", "--new-session "] {
-        t.send(&format!("$P run --no-network {extra}-- $P probe tty\n"));
+        t.send(&format!(
+            "\"$P\" run --no-network {extra}-- \"$P\" probe tty\n"
+        ));
         let line = t.expect("\"tiocsti\"");
         let rest = t.expect("}");
         assert!(rest.contains("denied"), "{extra}: {line}{rest}");
@@ -922,7 +963,7 @@ fn the_command_cannot_type_into_the_terminal() {
 fn in_a_new_session_ctrl_c_ctrl_z_resize_and_input_still_work() {
     require_pty!(t);
     t.send(
-        "$P run --no-network --new-session -- sh -c 'trap \"stty size\" WINCH; read x; echo \"got-$x\"; echo t\"\"ick; while :; do sleep 0.1; done'\n",
+        "\"$P\" run --no-network --new-session -- sh -c 'trap \"stty size\" WINCH; read x; echo \"got-$x\"; echo t\"\"ick; while :; do sleep 0.1; done'\n",
     );
     t.expect("own session");
     t.send("hello\n");
@@ -943,7 +984,9 @@ fn in_a_new_session_ctrl_c_ctrl_z_resize_and_input_still_work() {
 #[test]
 fn background_and_foreground_resume_a_sandbox_pipeline() {
     require_pty!(t);
-    t.send("$P run --no-network -- sh -c 'while :; do echo p\"\"ulse; sleep 0.1; done' | cat\n");
+    t.send(
+        "\"$P\" run --no-network -- sh -c 'while :; do echo p\"\"ulse; sleep 0.1; done' | cat\n",
+    );
     t.expect("pulse");
     t.send("\x1a");
     t.expect("Stopped");
@@ -969,7 +1012,7 @@ fn nested_interactive_pipeline_can_stop_background_foreground_and_interrupt() {
         return;
     }
     require_pty!(t);
-    t.send("$P run --no-network -- bash --norc --noprofile -i\n");
+    t.send("\"$P\" run --no-network -- bash --norc --noprofile -i\n");
     t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("while :; do echo n\"\"ested-pulse; sleep 0.1; done | cat\n");
@@ -999,7 +1042,7 @@ fn nested_interactive_pipeline_can_stop_background_foreground_and_interrupt() {
 #[test]
 fn foreground_pipeline_host_stage_can_read_terminal_input() {
     require_pty!(t);
-    t.send("bash -c 'echo host-\"\"ready >/dev/tty; IFS= read -r word; printf \"host-read:%s\\n\" \"$word\"' | $P run --no-network -- cat\n");
+    t.send("bash -c 'echo host-\"\"ready >/dev/tty; IFS= read -r word; printf \"host-read:%s\\n\" \"$word\"' | \"$P\" run --no-network -- cat\n");
     t.expect("host-ready");
     t.send("pipeline-input\n");
     t.expect("host-read:pipeline-input");
@@ -1013,7 +1056,7 @@ fn redirected_workload_can_use_its_controlling_terminal() {
         return;
     }
     require_pty!(t);
-    t.send("$P run --no-network -- sh -c 'echo tty-\"\"ready >/dev/tty; IFS= read -r word </dev/tty; printf \"tty-read:%s\\n\" \"$word\" >/dev/tty' </dev/null >/dev/null 2>&1\n");
+    t.send("\"$P\" run --no-network -- sh -c 'echo tty-\"\"ready >/dev/tty; IFS= read -r word </dev/tty; printf \"tty-read:%s\\n\" \"$word\" >/dev/tty' </dev/null >/dev/null 2>&1\n");
     t.expect("tty-ready");
     t.send("terminal-input\n");
     t.expect("tty-read:terminal-input");
@@ -1033,7 +1076,7 @@ fn attached_and_new_session_pid_and_group_signals_have_one_delivery() {
         ("", true),
     ] {
         t.send(&format!(
-            "$P run --no-network {option} -- $P probe signals\n"
+            "\"$P\" run --no-network {option} -- \"$P\" probe signals\n"
         ));
         t.expect("ready");
         // SAFETY: master is the live master fd for this test's private PTY.
@@ -1081,7 +1124,7 @@ fn renamed_probe(tag: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).expect("directory for the renamed probe");
     let link = dir.join("sigcount");
     let _ = std::fs::remove_file(&link);
-    std::os::unix::fs::symlink(BIN, &link).expect("link the probe");
+    std::os::unix::fs::symlink(bin(), &link).expect("link the probe");
     link
 }
 
@@ -1098,7 +1141,7 @@ fn attached_signal_for_each_playpen_process_has_one_delivery() {
     let probe = renamed_probe("each-playpen");
     for descending in [false, true] {
         t.send(&format!(
-            "$P run --no-network -- {} probe signals\n",
+            "\"$P\" run --no-network -- {} probe signals\n",
             probe.display()
         ));
         t.expect("ready");
@@ -1143,7 +1186,7 @@ fn attached_group_signal_reaches_a_shell_that_left_the_group() {
         return;
     }
     require_pty!(t);
-    t.send("$P run --no-network -- bash --norc --noprofile -i\n");
+    t.send("\"$P\" run --no-network -- bash --norc --noprofile -i\n");
     t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("trap 'echo got-us\"\"r1' USR1\n");
@@ -1173,8 +1216,8 @@ fn attached_group_signal_reaches_a_shell_that_left_the_group() {
 fn attached_group_signal_from_inside_has_one_delivery() {
     require_pty!(t);
     t.send(concat!(
-        "$P run --no-network -- sh -c '(trap \"\" USR1; sleep 0.5; kill -USR1 0; sleep 0.5; ",
-        "kill -USR1 0; sleep 0.5; kill -TERM 0) & exec \"$0\" probe signals' $P\n"
+        "\"$P\" run --no-network -- sh -c '(trap \"\" USR1; sleep 0.5; kill -USR1 0; sleep 0.5; ",
+        "kill -USR1 0; sleep 0.5; kill -TERM 0) & exec \"$0\" probe signals' \"$P\"\n"
     ));
     t.expect("ready");
     for _ in 0..2 {
@@ -1192,7 +1235,7 @@ fn private_tty_opens_a_controlling_terminal_and_preserves_redirected_stdout() {
     t.send("output=$(mktemp); before=$(stty -g)\n");
     t.expect("$ ");
     t.send(
-        r#"$P run --no-network --private-tty -- sh -c 'test ! -t 1 || exit 41; printf "tty-%s\n" private >/dev/tty || exit 42; IFS= read -r value </dev/tty || exit 43; printf "file-%s\n" "$value"' >"$output"
+        r#""$P" run --no-network --private-tty -- sh -c 'test ! -t 1 || exit 41; printf "tty-%s\n" private >/dev/tty || exit 42; IFS= read -r value </dev/tty || exit 43; printf "file-%s\n" "$value"' >"$output"
 "#,
     );
     t.expect("tty-private\r\n");
@@ -1257,7 +1300,7 @@ fn private_tty_outer_stop_freezes_detached_descendant_until_fg() {
             .len()
     };
     t.send(&format!(
-        r#"$P run --no-network --private-tty -- sh -c 'trap "kill -STOP $$" TSTP; setsid sh -c "while :; do echo private-\"tick\"; printf . >&2; sleep 0.1; done" & while :; do if IFS= read -r value </dev/tty && test "$value" = quit; then exit 0; fi; done' 2>'{shell_path}'
+        r#""$P" run --no-network --private-tty -- sh -c 'trap "kill -STOP $$" TSTP; setsid sh -c "while :; do echo private-\"tick\"; printf . >&2; sleep 0.1; done" & while :; do if IFS= read -r value </dev/tty && test "$value" = quit; then exit 0; fi; done' 2>'{shell_path}'
 "#,
     ));
     t.expect("private-tick\r\n");
@@ -1282,7 +1325,7 @@ fn private_tty_outer_stop_freezes_detached_descendant_until_fg() {
 #[test]
 fn private_tty_inner_bash_controls_a_pipeline() {
     require_pty!(t);
-    t.send("$P run --no-network --private-tty -- bash --norc --noprofile -i\n");
+    t.send("\"$P\" run --no-network --private-tty -- bash --norc --noprofile -i\n");
     t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("sleep 30 | sh -c 'echo pipe-\"ready\"; cat'\n");
@@ -1321,7 +1364,7 @@ fn private_tty_resizes_and_restores_the_outer_terminal_after_interrupt() {
     // command, and loops on: about 1 run in 100 under load. A SIGINT trap
     // runs however that command ends.
     t.send(
-        r#"$P run --no-network --private-tty -- sh -c 'trap "exit 130" INT; trap "stty size </dev/tty" WINCH; printf "resize-%s\n" ready; while :; do sleep 0.1; done'
+        r#""$P" run --no-network --private-tty -- sh -c 'trap "exit 130" INT; trap "stty size </dev/tty" WINCH; printf "resize-%s\n" ready; while :; do sleep 0.1; done'
 "#,
     );
     t.expect("resize-ready\r\n");
@@ -1338,7 +1381,7 @@ fn private_tty_resizes_and_restores_the_outer_terminal_after_interrupt() {
 #[test]
 fn private_tty_refuses_a_session_without_controlling_terminal() {
     require_sandbox!();
-    let mut command = Command::new(BIN);
+    let mut command = Command::new(bin());
     command
         .args([
             "run",
@@ -1376,7 +1419,7 @@ fn private_tty_inner_job_control_keeps_the_outer_output_pipeline_running() {
     require_pty!(t);
     t.send("set -o pipefail\n");
     t.expect("$ ");
-    t.send("$P run --private-tty --no-network -- env 'PS1=private-test> ' bash --norc --noprofile -i | cat\n");
+    t.send("\"$P\" run --private-tty --no-network -- env 'PS1=private-test> ' bash --norc --noprofile -i | cat\n");
     t.expect("(AF_VSOCK)");
     t.expect("private-test> ");
     t.send("sleep 30 | sh -c 'echo nested-\"pipeline-ready\"; cat'\n");
@@ -1423,7 +1466,7 @@ fn private_tty_inner_job_control_keeps_the_outer_output_pipeline_running() {
 #[test]
 fn private_tty_drains_the_last_output_before_reporting_exit() {
     require_pty!(t);
-    t.send("$P run --private-tty --no-network -- sh -c 'printf \"BE%sGIN\\n\" -; head -c 98304 /dev/zero | tr \"\\000\" x; printf \"FIN%sISH\\n\" -; exit 23'\n");
+    t.send("\"$P\" run --private-tty --no-network -- sh -c 'printf \"BE%sGIN\\n\" -; head -c 98304 /dev/zero | tr \"\\000\" x; printf \"FIN%sISH\\n\" -; exit 23'\n");
     t.expect("BE-GIN\r\n");
     let payload = t.expect("FIN-ISH\r\n");
     assert_eq!(payload.len(), 98_304, "wrong final PTY byte count");
@@ -1531,12 +1574,12 @@ fn assert_private_tty_restored_after_leader_kill(leader: Leader) {
     };
     let before = mode();
     let mut cmd = match leader {
-        Leader::Playpen => Command::new(BIN),
+        Leader::Playpen => Command::new(bin()),
         // The fixture gives the shell a controlling terminal. It keeps
         // the same session-leader PID when it execs Playpen with a null fd 0.
         Leader::PlaypenWithoutStdin => {
             let mut shell = Command::new("sh");
-            shell.args(["-c", "exec \"$@\" </dev/null", "session-leader", BIN]);
+            shell.args(["-c", "exec \"$@\" </dev/null", "session-leader", bin()]);
             shell
         }
         // Playpen is the shell's child in the shell's process group, which
@@ -1544,7 +1587,7 @@ fn assert_private_tty_restored_after_leader_kill(leader: Leader) {
         // shell from replacing itself with playpen.
         Leader::Shell => {
             let mut shell = Command::new("sh");
-            shell.args(["-c", "\"$@\"; :", "session-leader", BIN]);
+            shell.args(["-c", "\"$@\"; :", "session-leader", bin()]);
             shell
         }
     };
@@ -1605,7 +1648,7 @@ fn private_tty_separates_keyboard_input_when_all_stdio_are_redirected() {
     );
     t.expect("$ ");
     t.send(
-        r#"$P run --no-network --private-tty -- sh -c 'test ! -t 0 && test ! -t 1 && test ! -t 2 || exit 41; IFS= read -r data || exit 42; printf "keyboard-%s\n" ready >/dev/tty || exit 43; IFS= read -r key </dev/tty || exit 44; if IFS= read -r extra; then exit 45; fi; printf "file-stdout:%s/%s\n" "$data" "$key"; printf "file-stderr:%s/%s\n" "$data" "$key" >&2' <"$scratch/input" >"$scratch/output" 2>"$scratch/error"
+        r#""$P" run --no-network --private-tty -- sh -c 'test ! -t 0 && test ! -t 1 && test ! -t 2 || exit 41; IFS= read -r data || exit 42; printf "keyboard-%s\n" ready >/dev/tty || exit 43; IFS= read -r key </dev/tty || exit 44; if IFS= read -r extra; then exit 45; fi; printf "file-stdout:%s/%s\n" "$data" "$key"; printf "file-stderr:%s/%s\n" "$data" "$key" >&2' <"$scratch/input" >"$scratch/output" 2>"$scratch/error"
 "#,
     );
     t.expect("keyboard-ready\r\n");
@@ -1630,7 +1673,7 @@ fn private_tty_keeps_piped_stdin_separate_from_dev_tty_keyboard_input() {
     t.send("set -o pipefail\n");
     t.expect("$ ");
     t.send(
-        r#"printf '%s\n' pipe-first pipe-last | $P run --no-network --private-tty -- sh -c 'test ! -t 0 || exit 41; IFS= read -r first || exit 42; printf "pipe-keyboard-%s\n" ready >/dev/tty || exit 43; IFS= read -r key </dev/tty || exit 44; IFS= read -r last || exit 45; if IFS= read -r extra; then exit 46; fi; printf "channels:%s/%s/%s\n" "$first" "$key" "$last"'
+        r#"printf '%s\n' pipe-first pipe-last | "$P" run --no-network --private-tty -- sh -c 'test ! -t 0 || exit 41; IFS= read -r first || exit 42; printf "pipe-keyboard-%s\n" ready >/dev/tty || exit 43; IFS= read -r key </dev/tty || exit 44; IFS= read -r last || exit 45; if IFS= read -r extra; then exit 46; fi; printf "channels:%s/%s/%s\n" "$first" "$key" "$last"'
 "#,
     );
     t.expect("pipe-keyboard-ready\r\n");
@@ -1651,7 +1694,7 @@ fn live_lines_only_when_asked(t: &mut Pty, mode: &str) {
     for live in [false, true] {
         let flag = if live { " --live-drops" } else { "" };
         t.send(&format!(
-            "$P run --no-network --lo-addr 192.0.2.2 --events-fd 3{mode}{flag} -- sh -c '\"$P\" probe reach --try 192.0.2.2:9602/udp >/dev/null; sleep 3; echo fin\"\"ished' 3> >(cat >\"$events\")\n"
+            "\"$P\" run --no-network --lo-addr 192.0.2.2 --events-fd 3{mode}{flag} -- sh -c '\"$P\" probe reach --try 192.0.2.2:9602/udp >/dev/null; sleep 3; echo fin\"\"ished' 3> >(cat >\"$events\")\n"
         ));
         let during = t.expect("finished");
         let at_end = t.expect("$ ");
@@ -1762,7 +1805,7 @@ fn witness_stopped_run(victim: Victim) {
     } else {
         ""
     };
-    t.send(&format!("{refuse}PLAYPEN_TEST_STOP_WITNESS=1 $P run --profile native --no-network -- sh -c '(setsid sleep 300 </dev/null >/dev/null 2>&1 &); echo st\"\"arted; exec sleep 300' | cat\n"));
+    t.send(&format!("{refuse}PLAYPEN_TEST_STOP_WITNESS=1 \"$P\" run --profile native --no-network -- sh -c '(setsid sleep 300 </dev/null >/dev/null 2>&1 &); echo st\"\"arted; exec sleep 300' | cat\n"));
     t.expect("started");
     let shell = i32::try_from(t.child.id()).unwrap_or_else(|e| panic!("{e}"));
     let p = children_of(shell)
@@ -1846,9 +1889,131 @@ fn witness_stopped_run(victim: Victim) {
     }
 }
 
+/// Writes at `path` the `$P` of `PLAYPEN_TEST_PROFILE=native`: a script
+/// that runs the playpen at `bin`, with `run` under the native profile.
+/// The script holds no path. It reads `bin`, one line, from the file `PATH.bin`
+/// beside it, as data, so no character of the path is shell code (review
+/// cr-obksf5). Each file is written whole under another name and renamed
+/// into place, as tests running at once write the same wrapper.
+fn native_wrapper(path: &Path, bin: &str) {
+    const SCRIPT: &str = "#!/bin/sh\n\
+        # The playpen to run is in the file beside this one.\n\
+        IFS= read -r real <\"$0.bin\" || exit 127\n\
+        # Tests run playpen inside too (`$P probe ...`): grant it and this.\n\
+        test \"$1\" = run || exec \"$real\" \"$@\"\n\
+        shift\n\
+        exec \"$real\" run --profile native --ro \"$real\" --ro \"$0\" --ro \"$0.bin\" \"$@\"\n";
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let name = path
+        .file_name()
+        .unwrap_or_else(|| panic!("{} has no file name", path.display()))
+        .to_string_lossy()
+        .into_owned();
+    let put = |to: &Path, text: &[u8], mode: u32| {
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = to.with_file_name(format!(".{name}.{}.{n}", std::process::id()));
+        std::fs::write(&tmp, text).unwrap_or_else(|e| panic!("{}: {e}", tmp.display()));
+        std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .unwrap_or_else(|e| panic!("{e}"));
+        std::fs::rename(&tmp, to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    };
+    assert!(!bin.contains('\n'), "{bin:?} holds a newline");
+    put(
+        &path.with_file_name(format!("{name}.bin")),
+        format!("{bin}\n").as_bytes(),
+        0o644,
+    );
+    put(path, SCRIPT.as_bytes(), 0o755);
+}
+
+/// The native wrapper runs a playpen whose path holds shell text (a quote,
+/// `;`, `$()` and a space), as that playpen, and runs none of the text:
+/// were the path shell code, it would make the file `injected` (review
+/// cr-obksf5).
+#[test]
+fn the_native_wrapper_runs_a_playpen_whose_path_is_shell_text_as_data() {
+    /// The test's directory, removed when the test ends.
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    if let Some(why) = skip_reason() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    if !native_runs() {
+        return;
+    }
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let base = std::env::temp_dir().join(format!("playpen-wrapper-{}-{n}", std::process::id()));
+    let _remove = Remove(base.clone());
+    let odd = base.join("a'$(touch injected; true) 'b");
+    std::fs::create_dir_all(&odd).unwrap_or_else(|e| panic!("{e}"));
+    for dir in [&base, &odd] {
+        std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let copy = odd.join("playpen");
+    std::fs::copy(bin(), &copy).unwrap_or_else(|e| panic!("copy playpen: {e}"));
+    let wrapper = base.join("wrapper");
+    native_wrapper(
+        &wrapper,
+        copy.to_str().unwrap_or_else(|| panic!("not UTF-8")),
+    );
+    let marker = base.join("injected");
+
+    // Not `run`: the arguments go to that playpen as they are.
+    let out = Command::new(&wrapper)
+        .arg("--version")
+        .current_dir(&base)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run the wrapper: {e}"));
+    assert!(!marker.exists(), "the path ran as shell code: {out:?}");
+    assert!(
+        out.status.success() && text(&out.stdout).starts_with("playpen "),
+        "{out:?}"
+    );
+
+    // `run`: a native run, whose launcher is the copy.
+    let token = format!("{}.{n}", 900_000 + std::process::id() % 90_000);
+    let script = format!("echo ready; exec sleep {token}");
+    let started = common::Started::first_line(
+        Command::new(&wrapper)
+            .args([
+                "run",
+                "--no-network",
+                "--new-session",
+                "--",
+                "sh",
+                "-c",
+                &script,
+            ])
+            .current_dir(&base)
+            .stdin(Stdio::null()),
+        Duration::from_secs(10),
+    );
+    let ran = std::fs::read_link(format!("/proc/{}/exe", started.guard.id()));
+    let line = started.line.clone();
+    let stderr = started.stop();
+    common::assert_none_left(&token);
+    assert!(!marker.exists(), "the path ran as shell code");
+    assert_eq!(
+        line.as_deref().map(str::trim),
+        Some("ready"),
+        "the native run did not start: {stderr}"
+    );
+    let ran = ran.unwrap_or_else(|e| panic!("read the launcher's exe: {e}"));
+    assert_eq!(ran, copy, "the launcher is not the copy");
+}
+
 /// Whether a native run can start here; the native tests skip otherwise.
 fn native_runs() -> bool {
-    let ok = Command::new(BIN)
+    let ok = Command::new(bin())
         // A new session: whether a native run starts, apart from how its
         // terminal is chosen, which the tests check.
         .args([
@@ -1880,7 +2045,7 @@ fn a_native_run_at_a_prompt_gets_a_private_terminal_it_can_name() {
         return;
     }
     t.send(concat!(
-        "$P run --profile native --no-network -- sh -c '",
+        "\"$P\" run --profile native --no-network -- sh -c '",
         "p=$(tty) && test -c \"$p\" && echo \"na\"\"me-ok:$p\"; ",
         "echo \"si\"\"ze:$(stty size)\"; ",
         "{ exec 3</dev/tty; } && echo \"dev\"\"-tty-opens\"; ",
@@ -1907,7 +2072,7 @@ fn a_native_run_of_an_interactive_shell_has_job_control() {
     if !native_runs() {
         return;
     }
-    t.send("$P run --profile native --no-network -- bash --norc --noprofile -i\n");
+    t.send("\"$P\" run --profile native --no-network -- bash --norc --noprofile -i\n");
     t.expect("(AF_VSOCK)");
     t.expect("$ ");
     t.send("sleep 100 &\n");
@@ -1939,7 +2104,7 @@ fn a_native_run_with_piped_output_has_no_terminal_inside() {
         return;
     }
     t.send(concat!(
-        "$P run --profile native --no-network -- sh -c '",
+        "\"$P\" run --profile native --no-network -- sh -c '",
         "test -e /dev/tty || echo \"no\"\"-dev-tty\"; test -e /dev/pts || echo \"no\"\"-pts\"' | cat\n"
     ));
     t.expect("no-dev-tty");
@@ -1959,7 +2124,7 @@ fn a_native_run_moved_to_the_background_before_launch_refuses() {
     if !native_runs() {
         return;
     }
-    t.send("PLAYPEN_TEST_STOP_BEFORE_LAUNCH=1 $P run --profile native --no-network -- sh -c 'echo ra\"\"n'\n");
+    t.send("PLAYPEN_TEST_STOP_BEFORE_LAUNCH=1 \"$P\" run --profile native --no-network -- sh -c 'echo ra\"\"n'\n");
     t.expect("Stopped");
     t.expect("$ ");
     t.send("bg; wait; echo \"do\"\"ne\"\n");

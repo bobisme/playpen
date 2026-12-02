@@ -26,11 +26,11 @@ use time::format_description::well_known::Rfc3339;
 
 mod common;
 
-use common::Guard;
-
-const BIN: &str = env!("CARGO_BIN_EXE_playpen");
+use common::{Guard, bin};
 
 fn skip_reason() -> Option<String> {
+    // A bad PLAYPEN_BIN fails here, before any skip.
+    bin();
     let max = std::fs::read_to_string("/proc/sys/user/max_user_namespaces").unwrap_or_default();
     if max.trim().is_empty() || max.trim() == "0" {
         return Some("user namespaces are not available".into());
@@ -138,7 +138,7 @@ impl Fixture {
 
     /// `playpen run --pass PASS --pass-broker EXTRA -- python3 -I -c SCRIPT ARGS`.
     fn command(&self, extra: &[&str], script: &str, args: &[&str]) -> Command {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(bin());
         cmd.arg("run")
             .arg("--pass")
             .arg(&self.pass)
@@ -1058,7 +1058,7 @@ say({"tag": "after", "reply": ask(f, {"op": "verified-ledger"})})
 fn the_plan_has_the_broker_key_only_when_given() {
     let fx = Fixture::new("plan", 10);
     let plan = |extra: &[&str]| {
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .args(["plan", "--format", "json", "--pass"])
             .arg(&fx.pass)
             .args(extra)
@@ -1086,14 +1086,14 @@ fn the_plan_has_the_broker_key_only_when_given() {
         &["run", "--pass-broker", "--no-network", "--", "true"][..],
         &["plan", "--pass-broker", "--no-network", "--", "true"][..],
     ] {
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .args(args)
             .output()
             .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out.status.code(), Some(2), "{args:?}");
         assert!(text(&out.stderr).contains("--pass <FILE>"), "{args:?}");
     }
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--pass"])
         .arg(&fx.pass)
         .args(["--pass-broker", "--pass-dir-writable", "--", "true"])

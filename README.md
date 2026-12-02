@@ -813,6 +813,16 @@ Build with a stable Rust toolchain: `cargo build --release`. Run the tests
 with `cargo test`; they need the same requirements and send nothing to any
 other host.
 
+The tests in `tests/native.rs`, `tests/terminal.rs` and `tests/broker.rs`
+run the `playpen` that cargo built. To run them against another
+executable, such as an installed one, set `PLAYPEN_BIN` to its absolute
+path: `PLAYPEN_BIN=/usr/local/bin/playpen cargo test --test native`.
+Every process those tests start then runs that file. A `PLAYPEN_BIN` that
+does not name an executable file fails the tests; they do not fall back
+to cargo's. The file must be named `playpen`: some terminal tests find
+its processes by that name. The workload test (`tests/acceptance.rs`) takes its
+executable from `PLAYPEN_ACCEPTANCE_BIN`.
+
 Rootless Podman workloads that require a nested mount setup or subordinate
 UID/GID mappings are outside the supported configuration. Playpen runs the
 command with no new privileges and applies Landlock by default. Use the

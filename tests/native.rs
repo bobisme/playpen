@@ -22,10 +22,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const BIN: &str = env!("CARGO_BIN_EXE_playpen");
+mod common;
 
-/// Why the native profile cannot run here, if it cannot.
+use common::{BIN_VAR, Started, assert_none_left, bin, select_bin};
+
+/// Why the native profile cannot run here, if it cannot. A bad
+/// `PLAYPEN_BIN` fails here, before any skip.
 fn skip_reason() -> Option<String> {
+    bin();
     let max = std::fs::read_to_string("/proc/sys/user/max_user_namespaces").unwrap_or_default();
     if max.trim().is_empty() || max.trim() == "0" {
         return Some("user namespaces are not available".into());
@@ -89,7 +93,7 @@ fn text(b: &[u8]) -> String {
 }
 
 fn run(profile: &str, args: &[&str]) -> Output {
-    Command::new(BIN)
+    Command::new(bin())
         .args(["run", "--profile", profile])
         .args(args)
         .stdin(Stdio::null())
@@ -123,6 +127,78 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A native run started by these tests is the executable `PLAYPEN_BIN`
+/// names, read here apart from [`bin`], or cargo's without it (bn-3mvx).
+/// The kernel's link to the running launcher's file says which ran, so a
+/// test run against an installed copy shows that copy ran.
+#[test]
+fn native_tests_run_the_selected_playpen() {
+    require_native!();
+    let named = std::env::var_os(BIN_VAR).map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_playpen")),
+        PathBuf::from,
+    );
+    let expected = std::fs::canonicalize(&named)
+        .unwrap_or_else(|e| panic!("canonicalize {}: {e}", named.display()));
+    // A number no other process uses, in the launcher's command line and
+    // the sleep's, so the check after counts only this run.
+    let token = format!(
+        "{}.{}",
+        900_000 + std::process::id() % 90_000,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos())
+    );
+    let script = format!("echo ready; exec sleep {token}");
+    let started = Started::first_line(
+        Command::new(bin())
+            .args(["run", "--profile", "native", "--no-network", "--"])
+            .args(["sh", "-c", &script])
+            .stdin(Stdio::null()),
+        Duration::from_secs(10),
+    );
+    let ran = std::fs::read_link(format!("/proc/{}/exe", started.guard.id()));
+    let line = started.line.clone();
+    let stderr = started.stop();
+    assert_none_left(&token);
+    assert_eq!(
+        line.as_deref().map(str::trim),
+        Some("ready"),
+        "the native command did not start: {stderr}"
+    );
+    let ran = ran.unwrap_or_else(|e| panic!("read the launcher's exe: {e}"));
+    eprintln!("playpen that ran: {}", ran.display());
+    assert_eq!(ran, expected, "the launcher is not the selected playpen");
+}
+
+#[test]
+fn a_playpen_bin_that_is_not_an_executable_file_is_refused() {
+    let dir = Scratch::new("bin-var", 0o755);
+    let plain = dir.0.join("plain");
+    std::fs::write(&plain, "").unwrap_or_else(|e| panic!("{e}"));
+    let cargo = env!("CARGO_BIN_EXE_playpen");
+    for (value, why) in [
+        (dir.0.join("missing"), "cannot be used"),
+        (plain.clone(), "not an executable file"),
+        (dir.0.clone(), "not an executable file"),
+        (PathBuf::from("playpen"), "not an absolute path"),
+    ] {
+        let got = select_bin(Some(value.clone().into()), cargo);
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains(why)),
+            "{}: {got:?}",
+            value.display()
+        );
+    }
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        select_bin(Some(plain.clone().into()), cargo).as_deref(),
+        Ok(plain.to_str().unwrap_or_default())
+    );
+    assert_eq!(select_bin(None, cargo).as_deref(), Ok(cargo));
 }
 
 #[test]
@@ -401,7 +477,7 @@ fn native_dies_with_the_launcher() {
     );
     let script =
         format!("(setsid sh -c 'sleep {token}' &); sleep {token} & while :; do sleep 0.1; done");
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -536,7 +612,7 @@ fn native_refuses_to_run_without_landlock_and_default_runs() {
 fn a_mapping_that_fails_stops_the_run_and_names_the_tool() {
     require_native!();
     let touch = "echo command-ran".to_owned();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .env("PLAYPEN_NEWUIDMAP", "/bin/false")
         .args([
             "run",
@@ -580,7 +656,7 @@ fn inside_a_user_namespace_with_one_id_native_is_refused_and_default_runs() {
                 &format!("--map-user={uid}"),
                 &format!("--map-group={gid}"),
             ])
-            .args([BIN, "run"])
+            .args([bin(), "run"])
             .args(args)
             .args(["--no-network", "--", "sh", "-c", "echo command-ran"])
             .stdin(Stdio::null())
@@ -612,7 +688,7 @@ fn under_no_new_privs_native_is_refused_and_the_caller_identity_runs_and_says_so
     require_native!();
     let setpriv = |extra: &[&str], json: bool| {
         let mut cmd = Command::new("setpriv");
-        cmd.args(["--no-new-privs", BIN, "run", "--profile", "native"])
+        cmd.args(["--no-new-privs", bin(), "run", "--profile", "native"])
             .args(extra)
             .arg("--no-network");
         if json {
@@ -702,7 +778,7 @@ fn identity_caller_needs_the_native_profile() {
 
 #[test]
 fn doctor_shows_each_condition_of_the_separate_id() {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["doctor", "--json"])
         .stdin(Stdio::null())
         .output()
@@ -734,7 +810,7 @@ fn doctor_shows_each_condition_of_the_separate_id() {
         }
     }
     // With no user manager to reach, its row says so (bn-pej).
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["doctor", "--json"])
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("XDG_RUNTIME_DIR")
@@ -757,7 +833,7 @@ fn doctor_shows_each_condition_of_the_separate_id() {
     );
     // A bus address that answers nothing is no user manager (review
     // cr-18ns08).
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["doctor", "--json"])
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
@@ -782,7 +858,7 @@ fn doctor_shows_each_condition_of_the_separate_id() {
     );
     // Under no_new_privs the first condition says so.
     let out = Command::new("setpriv")
-        .args(["--no-new-privs", BIN, "doctor", "--json"])
+        .args(["--no-new-privs", bin(), "doctor", "--json"])
         .stdin(Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("cannot run setpriv: {e}"));
@@ -918,7 +994,7 @@ impl FakeHost {
         }
         let dir = Scratch::new(name, 0o755);
         let bin = dir.0.join("playpen");
-        std::fs::copy(BIN, &bin).unwrap_or_else(|e| panic!("copy playpen: {e}"));
+        std::fs::copy(self::bin(), &bin).unwrap_or_else(|e| panic!("copy playpen: {e}"));
         std::fs::write(dir.0.join("fake-host.sh"), FAKE_HOST).unwrap_or_else(|e| panic!("{e}"));
         Some(Self { dir, bin })
     }
@@ -1271,7 +1347,7 @@ fn native_refuses_a_directory_as_a_standard_stream_and_default_runs() {
         ("stdout", "native"),
         ("stdin", "default"),
     ] {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = Command::new(bin());
         cmd.args([
             "run",
             "--profile",
@@ -1368,7 +1444,7 @@ fn native_starts_from_an_allowlisted_environment_and_default_passes_it_all() {
         <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(b"tok en\xff".to_vec());
     let script = "env -0";
     let cmd = |profile: &str, extra: &[&str]| {
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .args(["run", "--profile", profile, "--no-network"])
             .args(extra)
             .args(["--", "sh", "-c", script])
@@ -1482,7 +1558,7 @@ for p in /proc/[0-9]*; do
   if tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -q '^PLAYPEN_TEST_TOKEN='; then l=$((l+1)); fi
 done
 echo "helper=$h readable=$r leaks=$l""#;
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--fixture"])
         .arg(&file)
         .args(["--", "sh", "-c", script])
@@ -1542,7 +1618,7 @@ fn native_shows_a_grant_read_only_at_its_host_path_with_a_closed_file_readable()
          echo \"flags=$(awk '$5 == \"{d}\" {{print $6}}' /proc/self/mountinfo)\"; \
          echo \"top=$(ls -A / | tr '\\n' ' ')\""
     );
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -1677,7 +1753,7 @@ fn native_builds_a_crate_offline_from_granted_toolchain_and_registry() {
          cargo build --offline -q\n./target/debug/t\ncargo test --offline -q -- --nocapture >&2\n",
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -1730,7 +1806,7 @@ fn native_refuses_the_account_home_as_a_grant_whatever_home_says() {
     );
     for identity in ["subordinate", "caller"] {
         for home in [Some("/nonexistent-home"), Some("/tmp"), None] {
-            let mut cmd = Command::new(BIN);
+            let mut cmd = Command::new(bin());
             cmd.args([
                 "run",
                 "--profile",
@@ -1849,7 +1925,7 @@ fn native_works_in_a_private_copy_and_leaves_the_host_tree_as_it_was() {
              echo no > /usr/playpen-write-test 2>/dev/null; echo \"usr-write=$?\"; \
              echo \"flags=$(awk '$5 == \"{t}\" {{print $6}}' /proc/self/mountinfo)\""
         );
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .args([
                 "run",
                 "--profile",
@@ -1919,7 +1995,7 @@ fn native_removes_the_copy_after_a_command_that_leaves_processes_and_closed_dirs
     // removal would race it), and directories the command closed to itself.
     let script = "mkdir -p locked/in && echo x > locked/in/f && chmod 000 locked/in locked; \
                   (mkdir busy; while :; do : > busy/$RANDOM; done) & sleep 0.2; echo started";
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -1962,7 +2038,7 @@ fn makes_reflinks(dir: &Path) -> bool {
 /// A native `--workspace-overlay` run of a command that says `ran-42`,
 /// which its own command line does not.
 fn overlay_run(identity: &str, tree: &Path, cache: &Path) -> Output {
-    Command::new(BIN)
+    Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -2060,7 +2136,7 @@ fn native_refuses_a_workspace_copy_that_cannot_be_kept_apart() {
     let (tree, cache) = workspace_tree("refused");
     let home = std::env::var("HOME").unwrap_or_default();
     let refused = |extra: &[&str], dir: &Path, profile: &str, want: &str| {
-        let out = Command::new(BIN)
+        let out = Command::new(bin())
             .args(["run", "--profile", profile, "--no-network"])
             .args(extra)
             .arg("--workspace-copy")
@@ -2102,7 +2178,7 @@ fn native_removes_a_copy_the_command_made_deeper_than_any_descriptor_limit() {
     // more as it goes deeper, here as outside playpen.)
     let script = "i=0; while [ $i -lt 1100 ]; do mkdir d && cd d || break; i=$((i+1)); done; \
                   echo x > f; chmod 000 .; echo depth=$i";
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin());
     cmd.args([
         "run",
         "--profile",
@@ -2150,7 +2226,7 @@ fn native_never_exits_0_when_the_copy_cannot_be_removed() {
     require_native!();
     let (tree, cache) = workspace_tree("left");
     let report = tree.parent().unwrap_or(&tree).join("shareable.json");
-    let child = Command::new(BIN)
+    let child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -2207,7 +2283,7 @@ fn killed_run(tree: &Path, cache: &Path, other: Option<&Path>) -> std::path::Pat
     use std::os::unix::fs::MetadataExt as _;
     let stderr = cache.parent().unwrap_or(cache).join("killed-run-stderr");
     let file = std::fs::File::create(&stderr).unwrap_or_else(|e| panic!("{e}"));
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -2309,7 +2385,7 @@ fn native_cleanup_removes_what_a_killed_run_left_from_inside_its_mapping() {
     // A link planted in the dead run's directory, pointing out of it.
     std::os::unix::fs::symlink(base.join("outside"), run.join("planted"))
         .unwrap_or_else(|e| panic!("{e}"));
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("cleanup")
         .env("XDG_CACHE_HOME", &cache)
         .stdin(Stdio::null())
@@ -2334,7 +2410,7 @@ fn native_run_removes_what_a_killed_run_left_and_leaves_live_runs_alone() {
     let (tree, cache) = workspace_tree("next");
     let base = tree.parent().unwrap_or(&tree).to_path_buf();
     // A live run, still sleeping while a run is killed and the next starts.
-    let live = Command::new(BIN)
+    let live = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -2366,7 +2442,7 @@ fn native_run_removes_what_a_killed_run_left_and_leaves_live_runs_alone() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
     let dead = killed_run(&tree, &cache, Some(&alive));
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--", "true"])
         .env("XDG_CACHE_HOME", &cache)
         .stdin(Stdio::null())
@@ -2411,7 +2487,7 @@ fn native_launch_stops_a_stalled_removal_of_what_a_killed_run_left() {
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|e| panic!("{e}"));
     let started = std::time::Instant::now();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -2455,7 +2531,7 @@ fn native_launch_stops_a_stalled_removal_of_what_a_killed_run_left() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     // Without the stall, cleanup finishes the job.
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("cleanup")
         .env("XDG_CACHE_HOME", &cache)
         .stdin(Stdio::null())
@@ -2475,7 +2551,7 @@ fn cleanup_exits_1_when_it_cannot_read_the_runs_directory() {
     std::fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
     std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o000))
         .unwrap_or_else(|e| panic!("{e}"));
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("cleanup")
         .env("XDG_CACHE_HOME", base.join("cache"))
         .stdin(Stdio::null())
@@ -2503,7 +2579,7 @@ fn cleanup_exits_1_at_once_when_the_runs_directory_is_a_fifo() {
         nix::sys::stat::Mode::from_bits_truncate(0o600),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .arg("cleanup")
         .env("XDG_CACHE_HOME", base.join("cache"))
         .stdin(Stdio::null())
@@ -2531,7 +2607,7 @@ fn cleanup_exits_1_at_once_when_the_runs_directory_is_a_fifo() {
 /// `playpen cleanup` against `cache` with `args`; the output and, in JSON,
 /// stdout read as one JSON object: anything after it fails the parse.
 fn cleanup_in(cache: &Path, args: &[&str]) -> (Output, serde_json::Value) {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("cleanup")
         .args(args)
         .env("XDG_CACHE_HOME", cache)
@@ -2639,7 +2715,7 @@ fn native_cleanup_json_names_the_killed_run_it_removed_and_leaves_a_live_run() {
     require_native!();
     let (tree, cache) = workspace_tree("cleanup-json");
     let base = tree.parent().unwrap_or(&tree).to_path_buf();
-    let live = Command::new(BIN)
+    let live = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -2707,7 +2783,7 @@ fn native_launch_cleanup_prints_no_json_into_the_run() {
     let base = tree.parent().unwrap_or(&tree).to_path_buf();
     let dead = killed_run(&tree, &cache, None);
     let launch = |format: &str| {
-        Command::new(BIN)
+        Command::new(bin())
             .args(["run", "--profile", "native", "--no-network", "--"])
             .args(["printf", "workload-out"])
             .env("XDG_CACHE_HOME", &cache)
@@ -2812,7 +2888,7 @@ fn run_with_daemon() -> (std::process::Child, Vec<RunProc>) {
 )]
 fn run_with_daemon_from(ignore_sigchld: bool) -> (std::process::Child, Vec<RunProc>) {
     use std::os::unix::process::CommandExt as _;
-    let mut cmd = Command::new(BIN);
+    let mut cmd = Command::new(bin());
     if ignore_sigchld {
         // SAFETY: only signal(2) between fork and exec.
         unsafe {
@@ -2966,7 +3042,7 @@ fn native_run_ends_when_its_setup_process_is_killed_even_with_sigchld_ignored() 
 #[test]
 fn native_run_stays_stopped_not_killed_while_its_launcher_is_stopped() {
     require_native!();
-    let child = Command::new(BIN)
+    let child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -3016,7 +3092,7 @@ fn native_run_stays_stopped_not_killed_while_its_launcher_is_stopped() {
 #[test]
 fn native_report_names_the_kernel_hold_and_keeps_the_command_status() {
     require_native!();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--json", "--"])
         .args(["sh", "-c", "kill -TERM $$"])
         .stdin(Stdio::null())
@@ -3027,7 +3103,7 @@ fn native_report_names_the_kernel_hold_and_keeps_the_command_status() {
     assert_eq!(report["signal"], 15, "{report}");
     assert!(report["exit_code"].is_null(), "{report}");
     // The default profile has no hold to name.
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--no-network", "--json", "--", "true"])
         .stdin(Stdio::null())
         .output()
@@ -3041,9 +3117,9 @@ fn syscall_answers(profile: &str) -> std::collections::BTreeMap<String, String> 
     let mut args = vec!["--no-network"];
     if profile == "native" {
         // The probe is playpen itself, which the private root has not.
-        args.extend(["--ro", BIN]);
+        args.extend(["--ro", bin()]);
     }
-    args.extend(["--", BIN, "probe", "syscalls"]);
+    args.extend(["--", bin(), "probe", "syscalls"]);
     let out = run(profile, &args);
     assert_eq!(
         out.status.code(),
@@ -3146,7 +3222,7 @@ fn native_runs_the_command_under_the_system_call_filter() {
 /// One native run of `script` with `PLAYPEN_TEST_OPEN_DIR=on`, a granted
 /// directory and a workspace copy: its standard output and error.
 fn open_dir_run(grant: &Path, workspace: &Path, script: &str) -> (String, String) {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--ro"])
         .arg(grant)
         .arg("--workspace-copy")
@@ -3219,7 +3295,7 @@ fn native_landlock_refuses_what_no_rule_grants() {
 #[test]
 fn native_refuses_an_unknown_open_dir_hook_value() {
     require_native!();
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--", "true"])
         .env("PLAYPEN_TEST_OPEN_DIR", "unguarded")
         .stdin(Stdio::null())
@@ -3239,7 +3315,7 @@ fn limited_run(
     limits: &[&str],
     command: &[&str],
 ) -> (Option<i32>, String, serde_json::Value, String) {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--json"])
         .args(limits)
         .arg("--")
@@ -3358,7 +3434,7 @@ fn native_task_ceiling_refuses_tasks_past_it() {
 fn native_limits_are_set_in_the_run_group_and_gone_after() {
     use std::io::BufRead as _;
     require_native!();
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -3445,7 +3521,7 @@ fn native_refuses_without_a_user_manager_and_limits_need_the_profile() {
     require_native!();
     // A runtime directory with no bus in it, so the slots have one (bn-3g9).
     let rt = grant_dir("no-bus");
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--", "true"])
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("XDG_RUNTIME_DIR", &rt)
@@ -3502,7 +3578,7 @@ fn native_without_limits_says_so_and_takes_no_ceiling() {
 fn native_run_whose_cgroup_stays_open_says_so_and_fails() {
     use std::io::BufRead as _;
     require_native!();
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -3684,7 +3760,7 @@ fn copy_run(name: &str, token: &str, runtime: Option<&Path>) -> CopyRun {
     let (tree, cache) = workspace_tree(name);
     let stderr = tree.parent().unwrap_or(&tree).join("stderr");
     let file = std::fs::File::create(&stderr).unwrap_or_else(|e| panic!("{e}"));
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -3968,7 +4044,7 @@ fn a_killed_runs_ids_stay_out_of_use_until_cleanup() {
         slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
         released(&rt, uid, std::process::id(), &runs).unwrap_or_else(|e| panic!("{e}"));
     }
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .arg("cleanup")
         .env("XDG_CACHE_HOME", &cache)
         .stdin(Stdio::null())
@@ -4305,7 +4381,7 @@ fn native_is_refused_from_another_mount_namespace() {
         cmd.arg(format!("--setuid={me}"))
             .arg(format!("--setgid={my_gid}"))
             .args([
-                BIN,
+                bin(),
                 "run",
                 "--profile",
                 "native",
@@ -4429,7 +4505,7 @@ fn the_report_names_the_native_layers_as_the_live_run_has_them() {
         .into_iter()
         .find(|d| Path::new(d).is_dir())
         .unwrap_or_else(|| panic!("this test needs /srv or /opt on the host"));
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -4523,7 +4599,7 @@ fn the_report_names_the_native_layers_as_the_live_run_has_them() {
 fn the_start_line_names_the_ids_of_the_slot_the_run_took() {
     require_native!();
     let dir = grant_dir("start-ids");
-    let mut holder = Command::new(BIN)
+    let mut holder = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--report"])
         .arg(dir.join("holder.json"))
         .args(["--", "sh", "-c", "echo held; cat > /dev/null"])
@@ -4541,7 +4617,7 @@ fn the_start_line_names_the_ids_of_the_slot_the_run_took() {
             .unwrap_or_else(|e| panic!("{e}"));
     }
     assert_eq!(line, "held\n");
-    let second = Command::new(BIN)
+    let second = Command::new(bin())
         .args(["run", "--profile", "native", "--no-network", "--report"])
         .arg(dir.join("second.json"))
         .args(["--", "true"])
@@ -4620,7 +4696,7 @@ fn a_default_report_has_no_native_object() {
     require_native!();
     let dir = Scratch::new("report-default", 0o700);
     let report = dir.0.join("report.json");
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["run", "--no-network", "--report"])
         .arg(&report)
         .args(["--", "true"])
@@ -4762,7 +4838,7 @@ fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
                   echo \"FILLED $(stat -c %s fill) $(stat -f -c %a .)\" >&2; read x; rm fill small; \
                   i=0; while [ $i -lt 5000 ]; do true 2>/dev/null >\"e$i\" || break; i=$((i+1)); done; \
                   echo \"CREATED $i\" >&2; echo \"LAST $(true 2>&1 >again)\" >&2";
-    let mut child = Command::new(BIN)
+    let mut child = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -4862,7 +4938,7 @@ fn native_says_a_copy_workspace_cannot_rename_a_directory_from_the_tree() {
                   mv src src3; echo \"MV rc=$?\"; \
                   mkdir made && mv made made2; echo \"NEW rc=$?\"; \
                   mv rename-me renamed; echo \"FILE rc=$?\"";
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args([
             "run",
             "--profile",
@@ -4894,7 +4970,7 @@ fn native_says_a_copy_workspace_cannot_rename_a_directory_from_the_tree() {
 /// `playpen plan --format json --profile native ARGS`, which must succeed
 /// and must not show `secret`.
 fn native_plan(args: &[&str], secret: &str) -> serde_json::Value {
-    let out = Command::new(BIN)
+    let out = Command::new(bin())
         .args(["plan", "--format", "json", "--profile", "native"])
         .args(args)
         .stdin(Stdio::null())
@@ -5024,7 +5100,7 @@ fn a_native_plan_binds_the_profiles_authority() {
 
     // A default-profile digest of the same command is v1 and does not
     // start a native run.
-    let legacy = Command::new(BIN)
+    let legacy = Command::new(bin())
         .args(["plan", "--format", "json", "--no-network"])
         .args(cmd)
         .output()
@@ -5044,7 +5120,7 @@ fn a_native_plan_binds_the_profiles_authority() {
 fn an_earlier_env_value_does_not_survive_a_last_bare_name() {
     require_native!();
     let cmd = ["--", "printenv", "TOKEN"];
-    let planned = Command::new(BIN)
+    let planned = Command::new(bin())
         .args([
             "plan",
             "--format",
@@ -5064,7 +5140,7 @@ fn an_earlier_env_value_does_not_survive_a_last_bare_name() {
     let digest = p["digest"].as_str().expect("digest");
     let attack = ["--env", "TOKEN=attacker", "--env", "TOKEN"];
     for profile in ["native", "default"] {
-        let mut run = Command::new(BIN);
+        let mut run = Command::new(bin());
         run.args(["run", "--profile", profile, "--no-network"]);
         if profile == "native" {
             run.args(["--expect-plan", digest]);
