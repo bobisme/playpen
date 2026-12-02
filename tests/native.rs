@@ -4510,29 +4510,105 @@ fn assert_installed(rep: &serde_json::Value, granted: &Path) {
     assert_eq!(rep["workspace"]["removed"], true);
 }
 
-/// Free bytes of the filesystem holding `path`, after a `sync`.
-fn free_bytes(path: &Path) -> u64 {
-    // SAFETY: sync takes no arguments.
-    unsafe { libc::sync() };
-    let v = nix::sys::statvfs::statvfs(path).unwrap_or_else(|e| panic!("statvfs: {e}"));
-    v.blocks_available() * v.fragment_size()
+/// Bytes of tmpfs and shared memory charged to the run's group: `shmem` in
+/// `memory.stat` of `run`, the sibling of the group `sup` that playpen
+/// (`pid`) is in.
+fn run_shmem(pid: u32) -> u64 {
+    let own = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+    let sup = own
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap_or_else(|| panic!("no cgroup: {own}"));
+    let stat = Path::new("/sys/fs/cgroup")
+        .join(sup.trim_start_matches('/'))
+        .with_file_name("run")
+        .join("memory.stat");
+    let text = std::fs::read_to_string(&stat)
+        .unwrap_or_else(|e| panic!("{}: {e} ({own})", stat.display()));
+    line_of(&text, "shmem ")
+        .parse()
+        .unwrap_or_else(|e| panic!("shmem in {}: {e}", stat.display()))
 }
 
-/// A copy workspace's changes are bounded (bn-2z7): the command writes
-/// until refused and gets `ENOSPC` at `--write-max`, with the host
-/// filesystem's free space unchanged while it is full, then makes empty
-/// files until the inode bound refuses one; the run ends normally, and the
-/// report and start line give the bound.
+/// The fill of `native_bounds_what_the_command_writes_in_a_copy_workspace`:
+/// refused at the 8M bound, on a filesystem of that size, and charged as
+/// tmpfs to the run's group (`held` before the fill, `full` at the bound).
+fn assert_filled_to_the_bound_in_memory(seen: &str, held: u64, full: u64) {
+    let filled_line = line_of(seen, "FILLED ");
+    let mut filled_words = filled_line
+        .split(' ')
+        .map(|w| w.parse().unwrap_or(u64::MAX));
+    let (filled, free_blocks) = (
+        filled_words.next().unwrap_or(u64::MAX),
+        filled_words.next().unwrap_or(u64::MAX),
+    );
+    // Seen from outside: the bytes the command wrote are memory of this
+    // run's group, at least what it wrote and not past the bound by more
+    // than a few pages. Written to host storage they would be page cache,
+    // not shmem, and this delta would be about zero.
+    let charged = full.saturating_sub(held);
+    eprintln!(
+        "run's shmem: {held} before the fill, {full} at the bound, {charged} charged; the command wrote {filled}"
+    );
+    assert!(
+        charged >= filled && charged <= (8 << 20) + (256 << 10),
+        "the run's group gained {charged} bytes of shmem while the command wrote {filled} bytes\n{seen}"
+    );
+    // The workspace's filesystem, seen by the command: an overlay reports
+    // its upper layer's, which must be the bound's 8 MiB, full at the
+    // bound. On host storage it would report the host's size and space.
+    let size: Vec<u64> = line_of(seen, "SIZE ")
+        .split(' ')
+        .map(|w| w.parse().unwrap_or(0))
+        .collect();
+    assert_eq!(
+        size.iter().product::<u64>(),
+        8 << 20,
+        "the workspace's filesystem has {size:?} blocks and block size, not the 8M bound\n{seen}"
+    );
+    assert_eq!(
+        free_blocks, 0,
+        "the workspace's filesystem has {free_blocks} blocks free at the bound\n{seen}"
+    );
+    let dd = line_of(seen, "DD rc=");
+    assert!(
+        dd.starts_with("1 ") && dd.contains("No space left on device"),
+        "dd was not refused: {dd}\n{seen}"
+    );
+    assert!(
+        filled <= 8 << 20,
+        "{filled} bytes written past the 8M bound\n{seen}"
+    );
+    assert!(
+        filled > (8 << 20) - (64 << 10),
+        "refused at {filled} bytes, short of the 8M bound\n{seen}"
+    );
+}
+
+/// A copy workspace's changes are bounded (bn-2z7) and held in the run's
+/// memory (bn-127t): the command writes until refused and gets `ENOSPC` at
+/// `--write-max`; what it wrote is charged as tmpfs to the run's own
+/// cgroup, and the workspace's filesystem has the bound's size and no
+/// room left, so writes landing on host storage would show; it then makes
+/// empty files until the inode bound refuses one; the run ends normally,
+/// the tree is unchanged, and the report and start line give the bound.
+/// Nothing here depends on the host's free space, which other processes
+/// move.
 #[test]
 fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
     use std::io::BufRead as _;
     use std::io::Read as _;
+    use std::io::Write as _;
     require_native!();
     let (tree, cache) = workspace_tree("bounded");
-    let script = "out=$(dd if=/dev/zero of=fill bs=1M count=64 2>&1); echo \"DD rc=$? $out\" | tr '\\n' ' ' >&2; echo >&2; \
-                  echo \"FILLED $(stat -c %s fill)\" >&2; sleep 3; rm fill; \
+    let before = manifest(&tree);
+    // With --json the command's output is on stderr, beside playpen's.
+    let script = "echo \"SMALL $(echo small > small && cat small)\" >&2; \
+                  echo \"SIZE $(stat -f -c '%b %S' .)\" >&2; read x; \
+                  out=$(dd if=/dev/zero of=fill bs=1M count=64 2>&1); echo \"DD rc=$? $out\" | tr '\\n' ' ' >&2; echo >&2; \
+                  echo \"FILLED $(stat -c %s fill) $(stat -f -c %a .)\" >&2; read x; rm fill small; \
                   i=0; while [ $i -lt 5000 ]; do true 2>/dev/null >\"e$i\" || break; i=$((i+1)); done; \
-                  echo \"CREATED $i\"; echo \"LAST $(true 2>&1 >again)\"";
+                  echo \"CREATED $i\" >&2; echo \"LAST $(true 2>&1 >again)\" >&2";
     let mut child = Command::new(BIN)
         .args([
             "run",
@@ -4547,25 +4623,34 @@ fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
         .arg(&tree)
         .args(["--", "sh", "-c", script])
         .env("XDG_CACHE_HOME", &cache)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
-    let before = free_bytes(&cache);
+    let pid = child.id();
+    let mut stdin = child.stdin.take().unwrap_or_else(|| panic!("stdin"));
     let mut stderr =
         std::io::BufReader::new(child.stderr.take().unwrap_or_else(|| panic!("stderr")));
     let mut seen = String::new();
-    let mut at_bound = None;
-    let mut line = String::new();
-    while stderr.read_line(&mut line).unwrap_or(0) > 0 {
-        seen.push_str(&line);
-        if line.starts_with("FILLED ") {
-            at_bound = Some(free_bytes(&cache));
-            break;
+    // Reads stderr up to a line starting with `key`; false at its end.
+    let mut until = |key: &str, seen: &mut String| {
+        let mut line = String::new();
+        while stderr.read_line(&mut line).unwrap_or(0) > 0 {
+            seen.push_str(&line);
+            if line.starts_with(key) {
+                return true;
+            }
+            line.clear();
         }
-        line.clear();
-    }
+        false
+    };
+    // The command waits before it fills the workspace and while it is full.
+    let held = until("SIZE ", &mut seen).then(|| run_shmem(pid));
+    let _ = stdin.write_all(b"fill\n");
+    let full = until("FILLED ", &mut seen).then(|| run_shmem(pid));
+    let _ = stdin.write_all(b"go on\n");
+    drop(stdin);
     let _ = stderr.read_to_string(&mut seen);
     let mut stdout = String::new();
     let _ = child
@@ -4573,29 +4658,13 @@ fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
         .take()
         .map(|mut s| s.read_to_string(&mut stdout));
     let status = child.wait().unwrap_or_else(|e| panic!("{e}"));
+    let (held, full) = (
+        held.unwrap_or_else(|| panic!("never started: {seen}")),
+        full.unwrap_or_else(|| panic!("never full: {seen}")),
+    );
+    assert_filled_to_the_bound_in_memory(&seen, held, full);
     assert_eq!(status.code(), Some(0), "{seen}");
-    let filled: u64 = line_of(&seen, "FILLED ").parse().unwrap_or(u64::MAX);
-    let at_bound = at_bound.unwrap_or_else(|| panic!("never full: {seen}"));
-    // The host's own work may move the free space a little; the 64 MiB the
-    // command tried to write would show.
-    let used = before.saturating_sub(at_bound);
-    eprintln!(
-        "host free space: {before} before, {at_bound} at the bound, {used} bytes used; the command wrote {filled}"
-    );
-    assert!(
-        used < 4 << 20,
-        "the host filesystem lost {used} bytes while the command wrote {filled}\n{seen}"
-    );
-    let dd = line_of(&seen, "DD rc=");
-    assert!(
-        dd.starts_with("1 ") && dd.contains("No space left on device"),
-        "dd was not refused: {dd}\n{seen}"
-    );
-    assert!(
-        filled <= 8 << 20,
-        "{filled} bytes written past the 8M bound\n{seen}"
-    );
-    // With --json the command's output is on stderr, beside playpen's.
+    assert_eq!(line_of(&seen, "SMALL "), "small", "{seen}");
     let created: u64 = line_of(&seen, "CREATED ").parse().unwrap_or(u64::MAX);
     assert!(
         created <= 2048,
@@ -4610,6 +4679,7 @@ fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
             && seen.contains("held in memory on a tmpfs no host path reaches"),
         "{seen}"
     );
+    assert_eq!(manifest(&tree), before, "the tree was written");
     let report = json_after(&stdout);
     assert_eq!(report["workspace"]["mode"], "copy", "{report}");
     assert_eq!(
