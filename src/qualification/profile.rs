@@ -127,10 +127,18 @@ const NATIVE_ROWS: &[Row] = &[
     },
     Row {
         id: "OBJ-03-inherited-descriptors",
-        claim: "every descriptor the command inherits is declared",
-        cases: &[],
-        pending: Some("bn-jmx"),
-        prerequisites: &[],
+        claim: "descriptors the launcher inherits do not reach the command; its standard streams do",
+        cases: &[
+            native("native_command_gets_none_of_the_descriptors_its_launcher_inherited"),
+            native(
+                "native_command_in_a_workspace_copy_gets_none_of_the_descriptors_its_launcher_inherited",
+            ),
+            native(
+                "native_command_on_a_terminal_gets_none_of_the_descriptors_its_launcher_inherited",
+            ),
+        ],
+        pending: None,
+        prerequisites: &["python3"],
     },
     Row {
         id: "NET-03-filter",

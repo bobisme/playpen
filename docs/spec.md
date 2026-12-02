@@ -2011,7 +2011,7 @@ take `--require`: every row is required. The rows are:
 | `ADM-02` | the command's first action records every layer armed, over 30 or more launches with four verified holds at each externally visible release point, and a refused launch leaves no record |
 | `OBJ-01` | hidden paths, links, the built root, Landlock rules, a caller-only file |
 | `OBJ-02` | a hard link to a host file in a copied tree and in a grant, a symbolic link in a grant, a bind alias below a grant and in a copied tree |
-| `OBJ-03-inherited-descriptors` | none yet (bn-jmx) |
+| `OBJ-03-inherited-descriptors` | descriptors the launcher inherits (a host file, directories, a pipe, a Unix socket, a memfd, an eventfd) do not reach the command, in a plain run, in a workspace copy and on a terminal (where its standard streams are its private terminal); its standard streams carry bytes |
 | `NET-03-filter` | the system call filter |
 | `NET-03-host-unix-sockets` | none yet (bn-17q) |
 | `LIFE-01` | the run ends with its launcher, a daemon included; the copy is removed after lingering processes |

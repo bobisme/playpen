@@ -11,10 +11,12 @@
     reason = "test code may print with the std macros"
 )]
 
+use std::fs::File;
 use std::io;
 use std::ops::{Deref, DerefMut};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// The variable that names the playpen executable the tests run.
@@ -96,6 +98,21 @@ impl Guard {
             });
         }
         let child = command.spawn()?;
+        let sid = i32::try_from(child.id()).map_err(io::Error::other)?;
+        Ok(Self {
+            started: start_time(sid),
+            child: Some(child),
+            sid,
+        })
+    }
+
+    /// Takes charge of `child`, which is already the leader of a session
+    /// of its own (as [`on_terminal`] makes it).
+    ///
+    /// # Errors
+    ///
+    /// When the child's PID does not fit a PID.
+    pub fn adopt(child: Child) -> io::Result<Self> {
         let sid = i32::try_from(child.id()).map_err(io::Error::other)?;
         Ok(Self {
             started: start_time(sid),
@@ -313,5 +330,104 @@ pub fn assert_none_left(token: &str) {
         }
         assert!(Instant::now() < deadline, "left of the run: {left:?}");
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ------------------------------------------------- pseudo-terminal
+
+/// A new pseudo-terminal of 24 rows and 80 columns: (master, slave).
+///
+/// Both ends are opened close-on-exec in the same call that makes
+/// them. Tests run in parallel threads, and a child another test
+/// starts between an open and a later `FD_CLOEXEC` would keep this
+/// terminal's master. A process that holds the master of its own
+/// terminal never sees it hang up: that kept `playpen run` trees of
+/// failed tests alive for days.
+pub fn pty_pair() -> (File, OwnedFd) {
+    // SAFETY: open takes a NUL-terminated path; the result is checked.
+    let master = unsafe {
+        libc::open(
+            c"/dev/ptmx".as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(
+        master >= 0,
+        "open /dev/ptmx: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: the descriptor was just opened and is owned by nothing else.
+    let master = unsafe { File::from_raw_fd(master) };
+    // SAFETY: grantpt and unlockpt take a live master descriptor.
+    let unlocked = unsafe {
+        libc::grantpt(master.as_raw_fd()) == 0 && libc::unlockpt(master.as_raw_fd()) == 0
+    };
+    assert!(
+        unlocked,
+        "unlock the PTY: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: TIOCGPTPEER opens the slave of a live master with the
+    // given flags and returns a new descriptor; the result is checked.
+    let slave = unsafe {
+        libc::ioctl(
+            master.as_raw_fd(),
+            libc::TIOCGPTPEER,
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        )
+    };
+    assert!(
+        slave >= 0,
+        "open the PTY slave: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: the descriptor was just opened and is owned by nothing else.
+    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCSWINSZ reads one winsize struct from a live local.
+    let rc = unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &raw const size) };
+    assert_eq!(rc, 0, "TIOCSWINSZ failed");
+    (master, slave)
+}
+
+/// Puts `cmd`'s standard input, output and error on the pseudo-terminal
+/// `slave`, and makes it the controlling terminal of a new session with
+/// the job-control signals at their defaults, as a terminal emulator
+/// starts its shell.
+pub fn on_terminal(cmd: &mut Command, slave: &OwnedFd) {
+    let clone = |fd: &OwnedFd| Stdio::from(fd.try_clone().expect("duplicate PTY slave"));
+    cmd.stdin(clone(slave))
+        .stdout(clone(slave))
+        .stderr(clone(slave));
+    // SAFETY: setsid, ioctl and signal are async-signal-safe; the hook
+    // makes the pseudo-terminal the shell's controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // As a terminal emulator starts its shell. A test binary
+            // started as a background job of a script inherits SIGINT
+            // and SIGQUIT ignored, and the shell would pass that on to
+            // every command: Ctrl-C would then stop nothing.
+            for sig in [
+                libc::SIGHUP,
+                libc::SIGINT,
+                libc::SIGQUIT,
+                libc::SIGTSTP,
+                libc::SIGTTIN,
+                libc::SIGTTOU,
+            ] {
+                if libc::signal(sig, libc::SIG_DFL) == libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
 }

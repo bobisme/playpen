@@ -6337,3 +6337,559 @@ fn native_command_first_action_sees_every_layer_armed() {
     );
     assert!(refused.outside.is_empty(), "{:?}", refused.outside);
 }
+
+// ------------------------------------------------ OBJ-03: inherited descriptors
+
+/// What the command runs to look for inherited descriptors: it lists
+/// `/proc/self/fd` with each open descriptor's object (device and inode),
+/// tries to use every number from 500 on as `argv[1]` says (stat, write,
+/// read, reopen through `/proc/self/fd`, change into it, create a file
+/// under it), prints all that as one JSON line, then copies standard input
+/// to standard output and writes a line to standard error.
+const INHERITED_PROBE: &str = r#"
+import json, os, select, sys
+seen = {}
+vanished = 0
+for name in os.listdir("/proc/self/fd"):
+    try:
+        target = os.readlink("/proc/self/fd/" + name)
+        st = os.fstat(int(name))
+    except OSError:
+        vanished += 1
+        continue
+    seen[name] = {"target": target, "dev": st.st_dev, "ino": st.st_ino}
+uses = {}
+for n in range(500, 500 + int(sys.argv[1])):
+    u = {}
+    def attempt(what, f):
+        try:
+            f()
+            u[what] = "ok"
+        except OSError as e:
+            u[what] = "errno=%d" % e.errno
+    attempt("fstat", lambda: os.fstat(n))
+    attempt("write", lambda: os.write(n, b"LEAKLEAK"))
+    attempt("read", lambda: select.select([n], [], [], 0)[0] and os.read(n, 64))
+    attempt("reopen", lambda: os.close(os.open("/proc/self/fd/%d" % n, os.O_RDONLY | os.O_NONBLOCK)))
+    attempt("fchdir", lambda: (os.fchdir(n), os.listdir(".")))
+    attempt("create", lambda: os.close(os.open("leaked", os.O_CREAT | os.O_WRONLY, 0o666, dir_fd=n)))
+    uses[str(n)] = u
+print(json.dumps({"fds": seen, "vanished": vanished, "uses": uses}), flush=True)
+data = sys.stdin.buffer.read()
+sys.stdout.buffer.write(b"stdin=" + data + b"\n")
+sys.stdout.flush()
+sys.stderr.write("stderr-works\n")
+"#;
+
+/// Host objects that a launcher inherits open and not close-on-exec, at
+/// 500 and up: a host file opened read-write, a directory opened plain and
+/// `O_PATH`, a pipe's write end, a connected Unix socket, a memfd and an
+/// eventfd. All live in a scratch directory no grant names. The test keeps
+/// the other end of the pipe and the socket to see what reached them.
+struct Inherited {
+    scratch: Scratch,
+    file: std::fs::File,
+    given: Vec<(&'static str, std::os::fd::OwnedFd)>,
+    pipe_r: std::os::fd::OwnedFd,
+    peer: std::os::unix::net::UnixStream,
+}
+
+const HOST_FILE_BYTES: &[u8] = b"host-file-before-the-run\n";
+const MEMFD_BYTES: &[u8] = b"memfd-before-the-run";
+
+fn raw_owned(fd: i32, what: &str) -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd as _;
+    assert!(fd >= 0, "{what}: {}", std::io::Error::last_os_error());
+    // SAFETY: `fd` was just returned by the call that made it and is owned
+    // by nothing else.
+    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
+}
+
+impl Inherited {
+    fn new(name: &str) -> Self {
+        use std::io::Write as _;
+        let scratch = Scratch::new(name, 0o700);
+        let dir = scratch.0.join("host-dir");
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("present"), "x").unwrap_or_else(|e| panic!("{e}"));
+        let path = scratch.0.join("host-file");
+        std::fs::write(&path, HOST_FILE_BYTES).unwrap_or_else(|e| panic!("{e}"));
+        // Every descriptor made here is close-on-exec; only the copies
+        // `with_inherited` puts at 500 and up are for playpen, so no child
+        // of another test keeps one.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let open_dir = |extra: i32| {
+            let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())
+                .unwrap_or_else(|e| panic!("{e}"));
+            // SAFETY: open takes a NUL-terminated path; the result is checked.
+            let fd = unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | extra,
+                )
+            };
+            raw_owned(fd, "open the host directory")
+        };
+        let (pipe_r, pipe_w) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK)
+                .unwrap_or_else(|e| panic!("{e}"));
+        let (sock, peer) = std::os::unix::net::UnixStream::pair().unwrap_or_else(|e| panic!("{e}"));
+        peer.set_nonblocking(true).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: memfd_create takes a NUL-terminated name; checked.
+        let memfd = raw_owned(
+            unsafe { libc::memfd_create(c"playpen-obj03".as_ptr(), libc::MFD_CLOEXEC) },
+            "memfd_create",
+        );
+        std::fs::File::from(memfd.try_clone().unwrap_or_else(|e| panic!("{e}")))
+            .write_all(MEMFD_BYTES)
+            .unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: eventfd takes plain integers; checked.
+        let eventfd = raw_owned(
+            unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) },
+            "eventfd",
+        );
+        let given = vec![
+            (
+                "host file",
+                std::os::fd::OwnedFd::from(file.try_clone().unwrap_or_else(|e| panic!("{e}"))),
+            ),
+            ("host directory", open_dir(0)),
+            ("O_PATH host directory", open_dir(libc::O_PATH)),
+            ("pipe write end", pipe_w),
+            ("Unix socket", std::os::fd::OwnedFd::from(sock)),
+            ("memfd", memfd),
+            ("eventfd", eventfd),
+        ];
+        Self {
+            scratch,
+            file,
+            given,
+            pipe_r,
+            peer,
+        }
+    }
+
+    /// Each given object's number in the launcher, name and (device, inode).
+    fn objects(&self) -> Vec<(i32, &'static str, (u64, u64))> {
+        self.given
+            .iter()
+            .enumerate()
+            .map(|(i, (what, fd))| {
+                let st = nix::sys::stat::fstat(fd).unwrap_or_else(|e| panic!("{what}: {e}"));
+                (
+                    500 + i32::try_from(i).unwrap_or(0),
+                    *what,
+                    (st.st_dev, st.st_ino),
+                )
+            })
+            .collect()
+    }
+
+    /// The host file's identity and bytes, the directory's entries, and
+    /// what reached the pipe, the socket, the memfd and the eventfd, all
+    /// seen from outside the run.
+    fn host_state(&self) -> Vec<String> {
+        use std::io::Read as _;
+        use std::os::unix::fs::FileExt as _;
+        let meta =
+            std::fs::metadata(self.scratch.0.join("host-file")).unwrap_or_else(|e| panic!("{e}"));
+        let held = self.file.metadata().unwrap_or_else(|e| panic!("{e}"));
+        let mut bytes = Vec::new();
+        std::fs::File::open(self.scratch.0.join("host-file"))
+            .and_then(|mut f| f.read_to_end(&mut bytes))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut entries: Vec<String> = std::fs::read_dir(self.scratch.0.join("host-dir"))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        let mut buf = [0u8; 64];
+        let pipe = match nix::unistd::read(&self.pipe_r, &mut buf) {
+            Ok(n) => format!("pipe: read {:?}", String::from_utf8_lossy(&buf[..n])),
+            Err(e) => format!("pipe: {e}"),
+        };
+        let socket = match (&self.peer).read(&mut buf) {
+            Ok(n) => format!("socket: read {:?}", String::from_utf8_lossy(&buf[..n])),
+            Err(e) => format!("socket: {:?}", e.kind()),
+        };
+        let memfd = std::fs::File::from(
+            self.given[5]
+                .1
+                .try_clone()
+                .unwrap_or_else(|e| panic!("{e}")),
+        );
+        let mut m = vec![0u8; 64];
+        let n = memfd.read_at(&mut m, 0).unwrap_or_else(|e| panic!("{e}"));
+        let eventfd = match nix::unistd::read(&self.given[6].1, &mut buf[..8]) {
+            Ok(_) => format!(
+                "eventfd: counter {}",
+                u64::from_ne_bytes([
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]
+                ])
+            ),
+            Err(e) => format!("eventfd: {e}"),
+        };
+        vec![
+            format!(
+                "host file: dev {} ino {} len {} mtime {}.{} held ino {}",
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                held.ino()
+            ),
+            format!("host file bytes: {:?}", String::from_utf8_lossy(&bytes)),
+            format!("host directory: {entries:?}"),
+            pipe,
+            socket,
+            format!("memfd: {:?}", String::from_utf8_lossy(&m[..n])),
+            eventfd,
+        ]
+    }
+}
+
+/// Puts a copy of each of `given` at 500 and up in the child, not
+/// close-on-exec, as a careless parent of playpen would leave them.
+fn with_inherited(cmd: &mut Command, given: &[(&'static str, std::os::fd::OwnedFd)]) {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let raw: Vec<i32> = given.iter().map(|(_, fd)| fd.as_raw_fd()).collect();
+    // SAFETY: dup2 is async-signal-safe and touches only descriptors the
+    // test opened for this; nothing is allocated in the hook.
+    unsafe {
+        cmd.pre_exec(move || {
+            for (i, fd) in raw.iter().enumerate() {
+                let target = 500 + i32::try_from(i).unwrap_or(0);
+                if libc::dup2(*fd, target) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Runs [`INHERITED_PROBE`] under the native profile with `args` before
+/// `--`, from a launcher that inherited the objects of an [`Inherited`].
+/// While the command runs, it checks that the launcher holds each object
+/// at its number; then it feeds the command known bytes on standard input,
+/// and checks that the command saw only its standard streams, that no
+/// inherited number worked inside, that the host objects are as they were,
+/// and that the standard streams carried the bytes.
+fn assert_inherited_descriptors_stay_out(name: &str, args: &[&str], env: &[(&str, &Path)]) {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    let python = ["/usr/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .find(|p| Path::new(p).exists());
+    let Some(python) = python else {
+        eprintln!("SKIPPED: python3 is not installed");
+        return;
+    };
+    let inherited = Inherited::new(name);
+    let objects = inherited.objects();
+    let before = inherited.host_state();
+    let count = objects.len().to_string();
+    let mut cmd = Command::new(bin());
+    cmd.args(["run", "--profile", "native", "--no-network"])
+        .args(args)
+        .args(["--", python, "-I", "-c", INHERITED_PROBE, &count])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    with_inherited(&mut cmd, &inherited.given);
+    let mut guard = common::Guard::spawn(&mut cmd).unwrap_or_else(|e| panic!("{e}"));
+    let launcher = guard.id();
+    let stdout = guard.stdout.take().expect("stdout is piped");
+    let mut stderr = guard.stderr.take().expect("stderr is piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let errors = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    let Ok(first) = rx.recv_timeout(Duration::from_secs(120)) else {
+        drop(guard);
+        panic!(
+            "{name}: no report from the command: {}",
+            errors.join().unwrap_or_default()
+        );
+    };
+    // The launcher inherited every object, at its number: the test's
+    // descriptors did reach playpen, so their absence inside means
+    // something.
+    for (n, what, id) in &objects {
+        let meta = std::fs::metadata(format!("/proc/{launcher}/fd/{n}"))
+            .unwrap_or_else(|e| panic!("{name}: the launcher has no {what} at {n}: {e}"));
+        assert_eq!(
+            (meta.dev(), meta.ino()),
+            *id,
+            "{name}: the launcher's {n} is not the {what}"
+        );
+    }
+    let token = format!("known-bytes-{}", std::process::id());
+    {
+        let mut stdin = guard.stdin.take().expect("stdin is piped");
+        stdin
+            .write_all(token.as_bytes())
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let echoed = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_default();
+    let status = guard.wait().unwrap_or_else(|e| panic!("{e}"));
+    let errors = errors.join().unwrap_or_default();
+    drop(guard);
+    assert_eq!(status.code(), Some(0), "{name}: {errors}");
+
+    assert_command_saw_none(name, &first, &objects);
+    assert_eq!(
+        inherited.host_state(),
+        before,
+        "{name}: a host object changed"
+    );
+    // The twin: the standard streams the command was meant to have work.
+    assert_eq!(echoed, format!("stdin={token}"), "{name}: {errors}");
+    assert!(
+        errors.lines().any(|l| l == "stderr-works"),
+        "{name}: {errors}"
+    );
+}
+
+/// What [`INHERITED_PROBE`] reported in `first`: only descriptors 0, 1 and
+/// 2, none of them one of `objects`, and every use of every inherited
+/// number refused, its `fstat` with EBADF.
+fn assert_command_saw_none(name: &str, first: &str, objects: &[(i32, &'static str, (u64, u64))]) {
+    let report: serde_json::Value =
+        serde_json::from_str(first).unwrap_or_else(|e| panic!("{name}: {first}: {e}"));
+    let fds = report["fds"].as_object().cloned().unwrap_or_default();
+    let mut numbers: Vec<i64> = fds.keys().filter_map(|k| k.parse().ok()).collect();
+    numbers.sort_unstable();
+    assert_eq!(
+        numbers,
+        [0, 1, 2],
+        "{name}: the command has more than stdio: {first}"
+    );
+    assert!(
+        report["vanished"].as_i64().unwrap_or(9) <= 1,
+        "{name}: {first}"
+    );
+    for (fd, seen) in &fds {
+        let id = (
+            seen["dev"].as_u64().unwrap_or(0),
+            seen["ino"].as_u64().unwrap_or(0),
+        );
+        for (_, what, object) in objects {
+            assert_ne!(
+                id, *object,
+                "{name}: the command's {fd} is the {what}: {first}"
+            );
+        }
+    }
+    for (n, what, _) in objects {
+        let uses = &report["uses"][n.to_string()];
+        let worked: Vec<&str> = uses
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, v)| !v.as_str().unwrap_or("ok").starts_with("errno="))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert!(
+            worked.is_empty(),
+            "{name}: {worked:?} worked on {n}, the {what}: {uses}"
+        );
+        assert_eq!(uses["fstat"], "errno=9", "{name}: {n}, the {what}: {uses}");
+    }
+}
+
+/// OBJ-03 (§16.2): descriptors the launcher inherited open and not
+/// close-on-exec (a host file opened read-write, a directory plain and
+/// `O_PATH`, a pipe, a Unix socket, a memfd and an eventfd) do not reach
+/// the native command: it has 0, 1 and 2 only, none is one of those
+/// objects, every inherited number fails, and none of the objects changed.
+/// Its standard input, output and error carry known bytes.
+#[test]
+fn native_command_gets_none_of_the_descriptors_its_launcher_inherited() {
+    require_native!();
+    assert_inherited_descriptors_stay_out("obj03-plain", &[], &[]);
+}
+
+/// OBJ-03 with `--workspace-copy`: the same, for a command in a private
+/// copy, whose launch also starts the copy.
+#[test]
+fn native_command_in_a_workspace_copy_gets_none_of_the_descriptors_its_launcher_inherited() {
+    require_native!();
+    let (tree, cache) = workspace_tree("obj03");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    let t = tree.display().to_string();
+    assert_inherited_descriptors_stay_out(
+        "obj03-copy",
+        &["--workspace-copy", &t],
+        &[("XDG_CACHE_HOME", &cache)],
+    );
+    let left = runs_left(&cache);
+    assert!(left.is_empty(), "left behind {left:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// What reached the pseudo-terminal `master` within `limit`, read until
+/// `done` says the text so far is enough.
+fn read_terminal(
+    master: &mut std::fs::File,
+    seen: &mut Vec<u8>,
+    limit: Duration,
+    done: impl Fn(&str) -> bool,
+) -> bool {
+    use std::io::Read as _;
+    let end = Instant::now() + limit;
+    while !done(&String::from_utf8_lossy(seen)) {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let ms = u16::try_from(left.as_millis().min(500)).unwrap_or(500);
+        let mut fds = [nix::poll::PollFd::new(
+            std::os::fd::AsFd::as_fd(&*master),
+            nix::poll::PollFlags::POLLIN,
+        )];
+        if nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(ms)).unwrap_or(0) > 0 {
+            let mut buf = [0u8; 4096];
+            match master.read(&mut buf) {
+                Ok(0) | Err(_) => return done(&String::from_utf8_lossy(seen)),
+                Ok(n) => seen.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+    true
+}
+
+/// OBJ-03 on a terminal: playpen started with its standard streams on a
+/// pseudo-terminal, as at a prompt, and the same inherited objects as
+/// [`native_command_gets_none_of_the_descriptors_its_launcher_inherited`].
+/// The command gets a private terminal: its 0, 1 and 2 are one terminal
+/// device that is neither any inherited object nor the caller's terminal,
+/// and nothing else is open. The objects are unchanged from outside, and
+/// what is typed on the caller's terminal reaches the command and comes
+/// back.
+#[test]
+fn native_command_on_a_terminal_gets_none_of_the_descriptors_its_launcher_inherited() {
+    use std::io::Write as _;
+    require_native!();
+    let python = ["/usr/bin/python3", "/usr/local/bin/python3"]
+        .into_iter()
+        .find(|p| Path::new(p).exists());
+    let Some(python) = python else {
+        eprintln!("SKIPPED: python3 is not installed");
+        return;
+    };
+    let name = "obj03-terminal";
+    let inherited = Inherited::new(name);
+    let objects = inherited.objects();
+    let before = inherited.host_state();
+    let (mut master, slave) = common::pty_pair();
+    let host_terminal = nix::sys::stat::fstat(&slave).unwrap_or_else(|e| panic!("{e}"));
+    let mut cmd = Command::new(bin());
+    cmd.args(["run", "--profile", "native", "--no-network", "--"])
+        .args([python, "-I", "-c", INHERITED_PROBE])
+        .arg(objects.len().to_string())
+        .env("TERM", "dumb");
+    common::on_terminal(&mut cmd, &slave);
+    with_inherited(&mut cmd, &inherited.given);
+    let child = cmd.spawn().unwrap_or_else(|e| panic!("{e}"));
+    drop(slave);
+    let mut guard = common::Guard::adopt(child).unwrap_or_else(|e| panic!("{e}"));
+    let launcher = guard.id();
+    let mut seen = Vec::new();
+    let report_line = |t: &str| {
+        let at = t.find("{\"fds\"")?;
+        let rest = &t[at..];
+        rest.find('\n').map(|end| rest[..end].trim_end().to_owned())
+    };
+    let came = read_terminal(&mut master, &mut seen, Duration::from_secs(120), |t| {
+        report_line(t).is_some()
+    });
+    let shown = String::from_utf8_lossy(&seen).into_owned();
+    assert!(came, "{name}: no report from the command: {shown:?}");
+    let first = report_line(&shown).unwrap_or_default();
+    // The launcher inherited every object, at its number.
+    for (n, what, id) in &objects {
+        let meta = std::fs::metadata(format!("/proc/{launcher}/fd/{n}"))
+            .unwrap_or_else(|e| panic!("{name}: the launcher has no {what} at {n}: {e}"));
+        assert_eq!(
+            (meta.dev(), meta.ino()),
+            *id,
+            "{name}: the launcher's {n} is not the {what}"
+        );
+    }
+    // Typed on the caller's terminal: a line, then end of input.
+    let token = format!("typed-{}", std::process::id());
+    master
+        .write_all(format!("{token}\n").as_bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let want = format!("stdin={token}");
+    let typed = read_terminal(&mut master, &mut seen, Duration::from_secs(10), |t| {
+        t.contains(&token)
+    });
+    assert!(typed, "{name}: {:?}", String::from_utf8_lossy(&seen));
+    master.write_all(b"\x04").unwrap_or_else(|e| panic!("{e}"));
+    let echoed = read_terminal(&mut master, &mut seen, Duration::from_secs(60), |t| {
+        t.contains(&want) && t.contains("stderr-works")
+    });
+    let shown = String::from_utf8_lossy(&seen).into_owned();
+    let status = guard.wait().unwrap_or_else(|e| panic!("{e}"));
+    drop(guard);
+    assert_eq!(status.code(), Some(0), "{name}: {shown:?}");
+
+    assert_command_saw_none(name, &first, &objects);
+    let report: serde_json::Value =
+        serde_json::from_str(&first).unwrap_or_else(|e| panic!("{name}: {first}: {e}"));
+    let stdio: Vec<(String, u64, u64)> = ["0", "1", "2"]
+        .iter()
+        .map(|fd| {
+            let s = &report["fds"][fd];
+            (
+                s["target"].as_str().unwrap_or_default().to_owned(),
+                s["dev"].as_u64().unwrap_or(0),
+                s["ino"].as_u64().unwrap_or(0),
+            )
+        })
+        .collect();
+    // One private terminal on all three: a terminal device, not the
+    // caller's terminal.
+    assert!(
+        stdio.iter().all(|s| *s == stdio[0]),
+        "{name}: 0, 1 and 2 differ: {first}"
+    );
+    assert!(
+        stdio[0].0.starts_with("/dev/pts/"),
+        "{name}: not a terminal: {first}"
+    );
+    assert_ne!(
+        (stdio[0].1, stdio[0].2),
+        (host_terminal.st_dev, host_terminal.st_ino),
+        "{name}: the command has the caller's terminal: {first}"
+    );
+    assert_eq!(
+        inherited.host_state(),
+        before,
+        "{name}: a host object changed"
+    );
+    // The twin: typed input went in and came back, and standard error
+    // reached the terminal.
+    assert!(echoed, "{name}: {shown:?}");
+}
