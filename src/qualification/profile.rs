@@ -91,8 +91,8 @@ const NATIVE_ROWS: &[Row] = &[
     Row {
         id: "ADM-02",
         claim: "the command has no effect before the armed transition",
-        cases: &[],
-        pending: Some("bn-71v"),
+        cases: &[native("native_command_first_action_sees_every_layer_armed")],
+        pending: None,
         prerequisites: &[],
     },
     Row {

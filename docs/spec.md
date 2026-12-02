@@ -2008,7 +2008,7 @@ take `--require`: every row is required. The rows are:
 | Row | Cases |
 | --- | --- |
 | `ADM-01` | five refusals of a missing or disabled requirement, each with a control that runs |
-| `ADM-02` | none yet (bn-71v) |
+| `ADM-02` | the command's first action records every layer armed, over 30 or more launches with four verified holds at each externally visible release point, and a refused launch leaves no record |
 | `OBJ-01` | hidden paths, links, the built root, Landlock rules, a caller-only file |
 | `OBJ-02` | a hard link to a host file in a copied tree and in a grant, a symbolic link in a grant, a bind alias below a grant and in a copied tree |
 | `OBJ-03-inherited-descriptors` | none yet (bn-jmx) |
