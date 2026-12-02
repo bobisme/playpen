@@ -736,7 +736,11 @@ directory on one btrfs or xfs filesystem and, with the subordinate ID,
 Linux 7.3 or later; elsewhere it is refused and names `--workspace-copy`.
 Its changes are bounded and held the same way.
 
-`--ro PATH` shows a toolchain or cache read-only at its host path. See
+`--ro PATH` shows a toolchain or cache read-only at its host path. A
+hard link in it to a file outside it is readable, as part of the grant,
+and never writable. A symbolic link in it to a path outside every grant
+leads to nothing of the host's. A file in `--workspace-copy`'s DIR that
+is a hard link to a file outside DIR is copied, not linked. See
 [Requirements](#requirements) for what the host needs; `playpen doctor`
 checks the separate ID in its `native:` rows. The report's
 `native` object says which layers the run had, as playpen set them up; it

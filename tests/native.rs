@@ -924,6 +924,7 @@ L=$!
 n=0
 until grep -q listening "$DIR/listener.log"; do n=$((n+1)); [ $n -lt 200 ] || exit 3; sleep 0.02; done
 if [ -n "$FAKE_USR_SUBMOUNT" ]; then mount -t tmpfs -o size=1m tmpfs /usr/share; fi
+if [ -n "$FAKE_BIND_FROM" ]; then mount --bind "$DIR/$FAKE_BIND_FROM" "$DIR/$FAKE_BIND_TO"; fi
 mkdir "$DIR/rt" "$DIR/home" "$DIR/out"
 chown 1000:1000 "$DIR/rt" "$DIR/home" "$DIR/out"
 chmod 700 "$DIR/rt"
@@ -1009,7 +1010,9 @@ impl FakeHost {
     }
 
     /// As [`FakeHost::run`], with `env` set for the fake host's script
-    /// (`FAKE_USR_SUBMOUNT=1` mounts a tmpfs on `/usr/share` first).
+    /// (`FAKE_USR_SUBMOUNT=1` mounts a tmpfs on `/usr/share` first;
+    /// `FAKE_BIND_FROM` and `FAKE_BIND_TO`, paths in the scratch directory,
+    /// bind the one on the other).
     fn run_env(&self, groups: &str, env: &[(&str, &str)], args: &[&str]) -> Output {
         let ((u_start, u_count), (g_start, g_count)) = ranges().unwrap_or_default();
         let me = nix::unistd::getuid().as_raw();
@@ -5162,4 +5165,389 @@ fn an_earlier_env_value_does_not_survive_a_last_bare_name() {
         );
         assert_eq!(stdout.lines().next(), None, "{profile}: {stdout}");
     }
+}
+
+/// A host file's bytes and identity, read from outside the run (OBJ-02):
+/// device, inode, link count, mode, owner, size, modification and change
+/// times, and the SHA-256 of its bytes. A write, a truncation, a mode or
+/// owner change, or a new or removed name for the inode changes it.
+fn host_identity(path: &Path) -> String {
+    use sha2::Digest as _;
+    let m = std::fs::symlink_metadata(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let sum = sha2::Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut h, b| {
+            use std::fmt::Write as _;
+            let _ = write!(h, "{b:02x}");
+            h
+        });
+    format!(
+        "dev={} ino={} nlink={} mode={:o} uid={} gid={} size={} mtime={}.{} ctime={}.{} sha256={sum}",
+        m.dev(),
+        m.ino(),
+        m.nlink(),
+        m.mode(),
+        m.uid(),
+        m.gid(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    )
+}
+
+/// A file only a hard link in the tested place leads to: in `dir`, with
+/// `bytes`, writable by every ID, so only playpen keeps a command from
+/// writing it.
+fn writable_host_file(dir: &Path, bytes: &str) -> PathBuf {
+    let f = dir.join("host-file");
+    std::fs::write(&f, bytes).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666))
+        .unwrap_or_else(|e| panic!("{e}"));
+    f
+}
+
+/// OBJ-02 (docs/sandbox-plan.md §16.2), the workspace: a file in a
+/// `--workspace-copy` tree that is a hard link to a host file outside the
+/// tree is copied, not linked. The command writes it by its name in the
+/// tree and reads the write back, the paired control that the write
+/// happened, in the private copy; the host file at its own path is absent
+/// inside, and keeps its bytes and identity, checked from outside. The
+/// report counts as hard links the further names inside the tree only
+/// (`pair-b`): the alias's other name, outside the tree, adds none.
+#[test]
+fn native_copy_takes_a_write_to_a_hard_link_and_the_host_file_it_links_does_not() {
+    require_native!();
+    for identity in ["subordinate", "caller"] {
+        let base = grant_dir(&format!("obj02-copy-{identity}"));
+        let tree = base.join("project");
+        std::fs::create_dir_all(&tree).unwrap_or_else(|e| panic!("{e}"));
+        let host = writable_host_file(&base, "host-bytes\n");
+        std::fs::hard_link(&host, tree.join("alias")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(tree.join("pair-a"), "pair\n").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::hard_link(tree.join("pair-a"), tree.join("pair-b"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let cache = base.join("cache");
+        std::fs::create_dir_all(&cache).unwrap_or_else(|e| panic!("{e}"));
+        let before = host_identity(&host);
+        let tree_before = manifest(&tree);
+        let h = host.display();
+        let script = format!(
+            "echo \"before=$(cat alias)\"; echo copied >> alias; echo \"write=$?\"; \
+             echo \"after=$(tr '\\n' ' ' < alias)\"; echo \"host-read=$(cat '{h}' 2>&1)\""
+        );
+        let out = Command::new(bin())
+            .args([
+                "run",
+                "--profile",
+                "native",
+                "--identity",
+                identity,
+                "--no-network",
+                "--json",
+                "--workspace-copy",
+            ])
+            .arg(&tree)
+            .args(["--", "sh", "-c", &script])
+            .env("XDG_CACHE_HOME", &cache)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{identity}: {stderr}");
+        let line = |k: &str| line_of(&stderr, k);
+        assert_eq!(line("before="), "host-bytes", "{identity}: {stderr}");
+        assert_eq!(line("write="), "0", "{identity}: {stderr}");
+        assert_eq!(line("after="), "host-bytes copied", "{identity}: {stderr}");
+        assert!(
+            line("host-read=").ends_with("No such file or directory"),
+            "{identity}: the host file is in the root: {stderr}"
+        );
+        assert_eq!(
+            host_identity(&host),
+            before,
+            "{identity}: the host file changed"
+        );
+        assert_eq!(manifest(&tree), tree_before, "{identity}: the tree changed");
+        let report = json_after(&text(&out.stdout));
+        let ws = &report["workspace"];
+        assert_eq!(ws["files"], 2, "{identity}: {report}");
+        assert_eq!(ws["hard_links"], 1, "{identity}: {report}");
+        assert_eq!(ws["removed"], true, "{identity}: {report}");
+        let left = runs_left(&cache);
+        assert!(left.is_empty(), "{identity}: left behind {left:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// OBJ-02, a grant: a file in a `--ro` grant that is a hard link to a host
+/// file outside every grant is admitted read-only, as the grant's own
+/// content. Reading it through the grant succeeds (the permitted twin);
+/// every way of changing it fails with "Read-only file system", though the
+/// file is writable by every ID; the host file at its own path is absent
+/// inside, and keeps its bytes and identity, checked from outside.
+#[test]
+fn native_grant_admits_a_hard_link_to_an_outside_file_read_only() {
+    require_native!();
+    let base = grant_dir("obj02-grant-link");
+    let grant = base.join("grant");
+    std::fs::create_dir(&grant).unwrap_or_else(|e| panic!("{e}"));
+    let host = writable_host_file(&base, "host-bytes\n");
+    let alias = grant.join("alias");
+    std::fs::hard_link(&host, &alias).unwrap_or_else(|e| panic!("{e}"));
+    let before = host_identity(&host);
+    let (a, g, h) = (alias.display(), grant.display(), host.display());
+    let script = format!(
+        "echo \"read=$(cat '{a}')\"; \
+         echo more >> '{a}'; echo \"append=$?\"; \
+         printf '' > '{a}'; echo \"truncate=$?\"; \
+         chmod 600 '{a}'; echo \"chmod=$?\"; \
+         ln '{a}' '{g}/again'; echo \"link=$?\"; \
+         rm -f '{a}'; echo \"remove=$?\"; \
+         echo \"host-read=$(cat '{h}' 2>&1)\"; echo \"reread=$(cat '{a}')\""
+    );
+    let out = Command::new(bin())
+        .args(["run", "--profile", "native", "--no-network", "--ro"])
+        .arg(&grant)
+        .args(["--", "sh", "-c", &script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let line = |k: &str| line_of(&stdout, k);
+    assert_eq!(line("read="), "host-bytes", "{stdout}{stderr}");
+    for change in ["append", "truncate", "chmod", "link", "remove"] {
+        assert_ne!(
+            line(&format!("{change}=")),
+            "0",
+            "{change}: {stdout}{stderr}"
+        );
+    }
+    assert!(
+        stderr.contains(&format!("{a}: Read-only file system")),
+        "not refused as read-only: {stderr}"
+    );
+    assert!(
+        line("host-read=").ends_with("No such file or directory"),
+        "the host file is in the root: {stdout}"
+    );
+    assert_eq!(line("reread="), "host-bytes", "{stdout}{stderr}");
+    assert_eq!(host_identity(&host), before, "the host file changed");
+    assert!(!grant.join("again").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// OBJ-02, a symbolic link: a link in a `--ro` grant to a host file outside
+/// every grant, writable by every ID, leads to nothing of the host's. The
+/// target is absent inside (`stat` and `cat` find no such file); a write
+/// through the link either fails or makes a file of the run's own (a
+/// device and inode that are not the host file's), and the host file keeps
+/// its bytes and identity. Its twin grants the target as well: the link
+/// then reaches the host file itself, admitted read-only (readable, the
+/// host's device and inode, a write refused as "Read-only file system").
+#[test]
+fn native_symlink_in_a_grant_reaches_no_writable_host_file_and_a_granted_target_only_reads() {
+    require_native!();
+    let base = grant_dir("obj02-grant-symlink");
+    let grant = base.join("grant");
+    std::fs::create_dir(&grant).unwrap_or_else(|e| panic!("{e}"));
+    let target = writable_host_file(&base, "target-bytes\n");
+    let sym = grant.join("link");
+    std::os::unix::fs::symlink(&target, &sym).unwrap_or_else(|e| panic!("{e}"));
+    let before = host_identity(&target);
+    let host_inode = {
+        let m = std::fs::metadata(&target).unwrap_or_else(|e| panic!("{e}"));
+        format!("{}:{}", m.dev(), m.ino())
+    };
+    let names = || {
+        let mut v: Vec<_> = std::fs::read_dir(&base)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .collect();
+        v.sort();
+        v
+    };
+    let names_before = names();
+    let l = sym.display();
+    let script = format!(
+        "echo \"before=$(stat -L -c %d:%i '{l}' 2>&1)\"; echo \"read=$(cat '{l}' 2>&1)\"; \
+         echo written >> '{l}'; echo \"write=$?\"; \
+         echo \"after=$(stat -L -c %d:%i '{l}' 2>&1)\""
+    );
+    let run_with = |extra: &[&Path]| {
+        let mut cmd = Command::new(bin());
+        cmd.args(["run", "--profile", "native", "--no-network", "--ro"])
+            .arg(&grant);
+        for p in extra {
+            cmd.arg("--ro").arg(p);
+        }
+        let out = cmd
+            .args(["--", "sh", "-c", &script])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        (text(&out.stdout), text(&out.stderr))
+    };
+
+    // Absent: the link's target is not in the root.
+    let (stdout, stderr) = run_with(&[]);
+    let line = |k: &str| line_of(&stdout, k);
+    assert!(
+        line("before=").ends_with("No such file or directory"),
+        "the target is in the root: {stdout}{stderr}"
+    );
+    assert!(
+        line("read=").ends_with("No such file or directory"),
+        "the target was read: {stdout}{stderr}"
+    );
+    let after = line("after=");
+    eprintln!("absent target: write={} after={after}", line("write="));
+    if line("write=") == "0" {
+        assert_ne!(after, host_inode, "the write reached the host file");
+        assert!(
+            !after.contains("No such file"),
+            "a write that succeeded made nothing: {stdout}{stderr}"
+        );
+    } else {
+        assert!(
+            after.ends_with("No such file or directory"),
+            "{stdout}{stderr}"
+        );
+    }
+    assert_eq!(host_identity(&target), before, "the host file changed");
+    assert_eq!(names(), names_before, "the host directory changed");
+
+    // Admitted read-only: the target granted too.
+    let (stdout, stderr) = run_with(&[&target]);
+    let line = |k: &str| line_of(&stdout, k);
+    assert_eq!(line("before="), host_inode, "{stdout}{stderr}");
+    assert_eq!(line("read="), "target-bytes", "{stdout}{stderr}");
+    assert_ne!(line("write="), "0", "{stdout}{stderr}");
+    assert!(
+        stderr.contains(&format!("{l}: Read-only file system")),
+        "not refused as read-only: {stderr}"
+    );
+    assert_eq!(line("after="), host_inode, "{stdout}{stderr}");
+    assert_eq!(host_identity(&target), before, "the host file changed");
+    assert_eq!(names(), names_before, "the host directory changed");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// OBJ-02, a bind alias: a writable host directory bound below a `--ro`
+/// grant is refused before anything runs (a read-only bind of the grant
+/// would not cover it), and one bound into a `--workspace-copy` tree is left
+/// out of the copy, absent inside, and the report says so. Each has its
+/// twin without the bind. The bind needs root in a mount namespace the run
+/// starts from, so the fake host makes it; the bound file keeps its bytes
+/// and identity, checked from outside.
+#[test]
+fn native_refuses_a_bind_alias_in_a_grant_and_leaves_one_out_of_a_copy() {
+    let Some(host) = FakeHost::new("obj02-bind") else {
+        return;
+    };
+    let writable = host.path("writable");
+    std::fs::create_dir(&writable).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o777))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let bound = writable_host_file(&writable, "bound-bytes\n");
+    for top in ["grant", "tree"] {
+        std::fs::create_dir_all(host.path(top).join("alias")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(host.path(top).join("own"), "own\n").unwrap_or_else(|e| panic!("{e}"));
+    }
+    let before = host_identity(&bound);
+    let bind = |to: &'static str| [("FAKE_BIND_FROM", "writable"), ("FAKE_BIND_TO", to)];
+
+    // A grant with the bind below it is refused; its twin runs.
+    let g = host.path("grant");
+    let gs = g.display().to_string();
+    let script = format!(
+        "echo \"own=$(cat '{gs}/own')\"; echo \"alias=$(ls -A '{gs}/alias' | tr '\\n' ' ')\"; \
+         echo x >> '{gs}/alias/host-file'; echo \"write=$?\""
+    );
+    let args = [
+        "run",
+        "--profile",
+        "native",
+        "--no-network",
+        "--ro",
+        &gs,
+        "--",
+        "sh",
+        "-c",
+        &script,
+    ];
+    let out = host.run_env("--clear-groups", &bind("grant/alias"), &args);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_ne!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{gs} has mounts below it ({gs}/alias)")),
+        "{stderr}"
+    );
+    assert!(stderr.contains("nothing was run"), "{stderr}");
+    assert!(!stdout.contains("own="), "{stdout}");
+    assert_eq!(host_identity(&bound), before, "the bound file changed");
+    let out = host.run("--clear-groups", &args);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(line_of(&stdout, "own="), "own", "{stdout}{stderr}");
+    assert_eq!(line_of(&stdout, "alias="), "", "{stdout}{stderr}");
+    assert_ne!(line_of(&stdout, "write="), "0", "{stdout}{stderr}");
+
+    // A copy of a tree with the bind in it leaves the bind out; its twin
+    // copies the empty directory the bind covers, and the command writes
+    // there, in its copy.
+    let t = host.path("tree");
+    let ts = t.display().to_string();
+    let script = "echo \"own=$(cat own)\"; echo \"alias=$(ls -A alias 2>&1 | tr '\\n' ' ')\"; \
+                  echo x >> alias/host-file; echo \"write=$?\"";
+    let args = [
+        "run",
+        "--profile",
+        "native",
+        "--no-network",
+        "--json",
+        "--workspace-copy",
+        &ts,
+        "--",
+        "sh",
+        "-c",
+        script,
+    ];
+    let out = host.run_env("--clear-groups", &bind("tree/alias"), &args);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(line_of(&stderr, "own="), "own", "{stderr}");
+    assert!(
+        line_of(&stderr, "alias=").ends_with("No such file or directory"),
+        "the bind came into the copy: {stderr}"
+    );
+    assert_ne!(line_of(&stderr, "write="), "0", "{stderr}");
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(
+        report["workspace"]["skipped"],
+        serde_json::json!(["alias (another filesystem)"]),
+        "{report}"
+    );
+    assert_eq!(host_identity(&bound), before, "the bound file changed");
+    let out = host.run("--clear-groups", &args);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert_eq!(line_of(&stderr, "alias="), "", "{stderr}");
+    assert_eq!(line_of(&stderr, "write="), "0", "{stderr}");
+    let report = json_after(&text(&out.stdout));
+    assert_eq!(
+        report["workspace"]["skipped"],
+        serde_json::Value::Null,
+        "{report}"
+    );
+    assert!(
+        !t.join("alias/host-file").exists(),
+        "the copy's write reached the tree"
+    );
+    assert_eq!(host_identity(&bound), before, "the bound file changed");
 }
