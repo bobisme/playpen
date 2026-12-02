@@ -117,7 +117,7 @@ ubuntu)
         getcap /usr/bin/newuidmap /usr/bin/newgidmap
         as_managed_user tester uidmap
     fi
-    section "trial: tester again after loading the DESIGN.md AppArmor profile"
+    section "trial: tester again after loading the packaging/apparmor/playpen profile"
     cp /data/apparmor-playpen /etc/apparmor.d/playpen
     apparmor_parser -r /etc/apparmor.d/playpen
     echo "apparmor_parser exit=$?"

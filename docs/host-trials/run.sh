@@ -288,7 +288,7 @@ trial_data() { # DIR
     mkdir -p "$1"
     install -m 0755 "$PLAYPEN" "$1/playpen"
     install -m 0755 "$HERE/guest/trial-root.sh" "$HERE/guest/user-checks.sh" "$1/"
-    install -m 0644 "$HERE/guest/apparmor-playpen" "$1/"
+    install -m 0644 "$HERE/../../packaging/apparmor/playpen" "$1/apparmor-playpen"
     sha256sum "$1/playpen"
 }
 

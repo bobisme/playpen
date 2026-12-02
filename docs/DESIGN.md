@@ -785,19 +785,12 @@ it unless an AppArmor profile allows it. A privileged setup step can then
 fail with a permission error. `doctor` reports the global setting, including
 when a matching profile is loaded. When `run` fails during setup and the
 setting is 1, the error includes the AppArmor profile remedy.
-An administrator can allow playpen with a profile like this, saved as
-`/etc/apparmor.d/playpen` and loaded with `apparmor_parser -r
-/etc/apparmor.d/playpen` (adjust the path to the installed binary):
-
-```text
-abi <abi/4.0>,
-include <tunables/global>
-
-profile playpen /usr/local/bin/playpen flags=(unconfined) {
-  userns,
-  include if exists <local/playpen>
-}
-```
+An administrator can allow playpen with the profile in
+`packaging/apparmor/playpen`, which grants `userns,` to the binary at
+`/usr/local/bin/playpen`. The release bundle ships the same file as
+`apparmor/playpen`; save it as `/etc/apparmor.d/playpen` and load it with
+`apparmor_parser -r /etc/apparmor.d/playpen` (edit the path in the profile
+if the binary is installed elsewhere).
 
 The per-binary profile lets the administrator keep the global restriction.
 Qualify an installation with an ordinary account running

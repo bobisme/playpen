@@ -32,7 +32,7 @@ remaining 4 started reports are default-profile runs.
 |---|---|
 | Source | `c184c79cd64665d8b6257942ca302853c11486cc` (playpen 0.2.0, hallpass `c49daca`) |
 | Binary | `target/release/playpen`, glibc, needs GLIBC_2.39; SHA-256 `90d357002c561941f96ece823d7b40fe15193ae045c8e9be2fd788102cde21e8` |
-| Installed as | `/usr/local/bin/playpen` (the path DESIGN.md's AppArmor profile names) |
+| Installed as | `/usr/local/bin/playpen` (the path the AppArmor profile `packaging/apparmor/playpen` names) |
 | Test user | a new account from `useradd -m`, which gave it a 65536-ID range in `/etc/subuid` and `/etc/subgid` on both distributions |
 | Guests | QEMU 11.1.1, `-nodefaults`, KVM, 4 GB, 4 CPUs, no NIC; inputs on a read-only ext4 disk and a NoCloud seed; results on a second ext4 disk read back with `debugfs` |
 
