@@ -1019,15 +1019,7 @@ impl FakeHost {
     /// `FAKE_BIND_FROM` and `FAKE_BIND_TO`, paths in the scratch directory,
     /// bind the one on the other).
     fn run_env(&self, groups: &str, env: &[(&str, &str)], args: &[&str]) -> Output {
-        let ((u_start, u_count), (g_start, g_count)) = ranges().unwrap_or_default();
-        let me = nix::unistd::getuid().as_raw();
-        let my_gid = nix::unistd::getgid().as_raw();
-        Command::new("unshare")
-            .arg("--user")
-            .arg(format!("--map-users=0:{me}:1"))
-            .arg(format!("--map-users=1:{u_start}:{u_count}"))
-            .arg(format!("--map-groups=0:{my_gid}:1"))
-            .arg(format!("--map-groups=1:{g_start}:{g_count}"))
+        fake_host_namespace()
             .args(["--net", "--mount", "sh"])
             .arg(self.path("fake-host.sh"))
             .arg(&self.dir.0)
@@ -1041,6 +1033,189 @@ impl FakeHost {
             .output()
             .unwrap_or_else(|e| panic!("cannot run unshare: {e}"))
     }
+}
+
+/// The fake host's directory goes with the test, on a pass and on a panic
+/// (bn-130e). Its `runuser/1000` and what playpen locked there belong to
+/// fake user 1000, a subordinate ID: the caller cannot remove them, so
+/// [`remove_fake_host_dir`] does it first. [`Scratch`] then removes
+/// nothing more, or what that left.
+impl Drop for FakeHost {
+    fn drop(&mut self) {
+        if let Err(why) = remove_fake_host_dir(&self.dir.0) {
+            // No panic here: this runs while a failed test unwinds.
+            eprintln!("cannot remove {}: {why}", self.dir.0.display());
+        }
+    }
+}
+
+/// `unshare --user` with the fake host's ID maps: the caller is root, and
+/// IDs 1 and up are the caller's subordinate range.
+fn fake_host_namespace() -> Command {
+    let ((u_start, u_count), (g_start, g_count)) = ranges().unwrap_or_default();
+    let me = nix::unistd::getuid().as_raw();
+    let my_gid = nix::unistd::getgid().as_raw();
+    let mut cmd = Command::new("unshare");
+    cmd.arg("--user")
+        .arg(format!("--map-users=0:{me}:1"))
+        .arg(format!("--map-users=1:{u_start}:{u_count}"))
+        .arg(format!("--map-groups=0:{my_gid}:1"))
+        .arg(format!("--map-groups=1:{g_start}:{g_count}"));
+    cmd
+}
+
+/// Removes `dir` and all in it, also files owned by the caller's
+/// subordinate IDs: `rm -r` runs as root of a user namespace that maps
+/// them, which may remove what they own.
+fn remove_fake_host_dir(dir: &Path) -> Result<(), String> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        return Ok(());
+    }
+    let out = fake_host_namespace()
+        .args(["rm", "-r", "--one-file-system", "--"])
+        .arg(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run unshare: {e}"))?;
+    if out.status.success() && std::fs::symlink_metadata(dir).is_err() {
+        Ok(())
+    } else {
+        Err(format!(
+            "rm -r: {} {}",
+            out.status,
+            text(&out.stderr).trim()
+        ))
+    }
+}
+
+/// A fake host run leaves its `runuser/1000`, owned by a subordinate ID;
+/// dropping the fake host removes the whole directory with it (bn-130e).
+#[test]
+fn a_fake_host_leaves_nothing_in_the_temporary_directory() {
+    let Some(host) = FakeHost::new("leaves-nothing") else {
+        return;
+    };
+    let out = host.run(
+        "--clear-groups",
+        &["run", "--profile", "native", "--no-network", "--", "true"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let dir = host.dir.0.clone();
+    assert_subordinate_owned(&dir.join("runuser/1000"));
+    drop(host);
+    assert!(
+        std::fs::symlink_metadata(&dir).is_err(),
+        "the fake host left {}",
+        dir.display()
+    );
+}
+
+/// As above, when the test panics with the fake host's files in place: the
+/// unwinding drops the fake host (bn-130e).
+#[test]
+fn a_fake_host_test_that_panics_leaves_nothing_in_the_temporary_directory() {
+    let mut made: Option<PathBuf> = None;
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(host) = FakeHost::new("panics") else {
+            return;
+        };
+        made = Some(host.dir.0.clone());
+        let out = host.run(
+            "--clear-groups",
+            &["run", "--profile", "native", "--no-network", "--", "true"],
+        );
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_subordinate_owned(&host.path("runuser/1000"));
+        panic!("planted panic, with the fake host's files in place (bn-130e)");
+    }));
+    let Some(made) = made else {
+        if let Err(why) = unwound {
+            std::panic::resume_unwind(why);
+        }
+        // FakeHost::new printed why it skipped.
+        return;
+    };
+    let why = unwound
+        .err()
+        .unwrap_or_else(|| panic!("the test did not panic"));
+    let why = why
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| why.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    assert!(why.starts_with("planted panic"), "it panicked early: {why}");
+    assert!(
+        std::fs::symlink_metadata(&made).is_err(),
+        "the panicking test left {}",
+        made.display()
+    );
+}
+
+/// `path` exists and its owner is not the caller: the caller alone could
+/// not remove it.
+fn assert_subordinate_owned(path: &Path) {
+    let meta = std::fs::symlink_metadata(path)
+        .unwrap_or_else(|e| panic!("the fake host made no {}: {e}", path.display()));
+    assert_ne!(
+        meta.uid(),
+        nix::unistd::getuid().as_raw(),
+        "{} is the caller's",
+        path.display()
+    );
+}
+
+/// Removes what fake host tests left in the temporary directory before
+/// bn-130e: `playpen-native-<name>-<pid>-<nanos>` directories whose test
+/// process has ended (a running one's are kept). Run it by hand:
+/// `cargo test --offline --test native -- --ignored --exact remove_fake_host_leftovers`
+#[test]
+#[ignore = "removes other test runs' leftovers; run by hand"]
+fn remove_fake_host_leftovers() {
+    if let Some(why) = skip_reason() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    let tmp = std::env::temp_dir();
+    let entries = std::fs::read_dir(&tmp).unwrap_or_else(|e| panic!("{}: {e}", tmp.display()));
+    let me = nix::unistd::getuid().as_raw();
+    let (mut removed, mut kept, mut failed) = (0, 0, 0);
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = leftover_pid(&name) else {
+            continue;
+        };
+        let path = entry.path();
+        let ours = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && m.uid() == me);
+        if !ours {
+            continue;
+        }
+        if Path::new(&format!("/proc/{pid}")).exists() {
+            kept += 1;
+            continue;
+        }
+        match remove_fake_host_dir(&path) {
+            Ok(()) => removed += 1,
+            Err(why) => {
+                failed += 1;
+                eprintln!("{}: {why}", path.display());
+            }
+        }
+    }
+    eprintln!("removed {removed}, kept {kept} of running tests, failed {failed}");
+    assert_eq!(failed, 0);
+}
+
+/// The test process ID in `playpen-native-<name>-<pid>-<nanos>`.
+fn leftover_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("playpen-native-")?;
+    let mut parts = rest.rsplitn(3, '-');
+    let nanos = parts.next()?;
+    let pid = parts.next()?;
+    let label = parts.next()?;
+    if label.is_empty() || !nanos.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid.parse().ok()
 }
 
 #[test]
