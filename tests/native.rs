@@ -3474,20 +3474,80 @@ fn native_report_names_the_kernel_hold_and_keeps_the_command_status() {
     assert!(report.get("launcher_death").is_none(), "{report}");
 }
 
+/// How a native command reaches the playpen at `path` (bn-23ce): the
+/// arguments that bring it into the private root, and the path the command
+/// runs it by. The root has no playpen of its own. One it shows already,
+/// installed under `/usr` as the README says, runs at its canonical path
+/// with no grant: playpen refuses a `--ro` there. Any other is granted
+/// read-only and runs at `path`. The rule is the one `playpen doctor`'s
+/// filter probe uses.
+fn reach_playpen(path: &str) -> (Vec<String>, String) {
+    if playpen::grants::shown_by_root(Path::new(path)) {
+        let at = std::fs::canonicalize(path).unwrap_or_else(|e| panic!("canonicalize {path}: {e}"));
+        (Vec::new(), at.display().to_string())
+    } else {
+        (vec!["--ro".to_owned(), path.to_owned()], path.to_owned())
+    }
+}
+
+/// The device and inode of the file at `path`, as `stat -L -c %d:%i` says.
+fn file_id(path: &str) -> String {
+    let m = std::fs::metadata(path).unwrap_or_else(|e| panic!("stat {path}: {e}"));
+    format!("{}:{}", m.dev(), m.ino())
+}
+
+/// A playpen the private root shows is run at its own path, with no grant;
+/// one in the build directory is granted read-only (bn-23ce). A file under
+/// `/usr` stands in for an installed playpen: no root, no copy under `/usr`
+/// here. A link to it outside `/usr` runs by the canonical path.
+#[test]
+fn a_playpen_the_root_shows_is_reached_without_a_grant() {
+    let shown = "/usr/bin/env";
+    let (args, at) = reach_playpen(shown);
+    assert!(args.is_empty(), "{shown}: {args:?}");
+    assert!(at.starts_with("/usr/"), "{shown}: runs at {at}");
+    assert_eq!(
+        file_id(&at),
+        file_id(shown),
+        "{shown}: {at} is another file"
+    );
+    let dir = Scratch::new("reach-link", 0o755);
+    let link = dir.0.join("playpen");
+    std::os::unix::fs::symlink(shown, &link).unwrap_or_else(|e| panic!("{e}"));
+    let link = link.display().to_string();
+    let (args, at) = reach_playpen(&link);
+    assert!(args.is_empty(), "{link}: {args:?}");
+    assert!(at.starts_with("/usr/"), "{link}: runs at {at}");
+    let built = env!("CARGO_BIN_EXE_playpen");
+    let (args, at) = reach_playpen(built);
+    assert_eq!(args, ["--ro", built], "{built}");
+    assert_eq!(at, built);
+}
+
 /// The answers of `playpen probe syscalls` run under `profile`, by check.
 fn syscall_answers(profile: &str) -> std::collections::BTreeMap<String, String> {
+    // The probe is playpen itself; the default profile shows the host's.
+    let (grant, probe) = if profile == "native" {
+        reach_playpen(bin())
+    } else {
+        (Vec::new(), bin().to_owned())
+    };
     let mut args = vec!["--no-network"];
-    if profile == "native" {
-        // The probe is playpen itself, which the private root has not.
-        args.extend(["--ro", bin()]);
-    }
-    args.extend(["--", bin(), "probe", "syscalls"]);
+    args.extend(grant.iter().map(String::as_str));
+    // The command says which file it runs, then runs it.
+    let script = "echo \"probe=$(stat -L -c %d:%i \"$1\")\" >&2; exec \"$@\"";
+    args.extend(["--", "sh", "-c", script, "sh", &probe, "probe", "syscalls"]);
     let out = run(profile, &args);
     assert_eq!(
         out.status.code(),
         Some(0),
         "{profile}: {}",
         text(&out.stderr)
+    );
+    assert_eq!(
+        line_of(&text(&out.stderr), "probe="),
+        file_id(bin()),
+        "{profile}: the probe is not the playpen under test"
     );
     text(&out.stdout)
         .lines()
@@ -3862,21 +3922,18 @@ fn native_cannot_connect_to_host_unix_sockets_and_connects_to_its_own() {
     let script = "i=0; while [ ! -e \"$1/ready\" ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; sleep 0.05; done\n\
         if [ -S \"$2\" ]; then echo in_grant=socket >&2; else echo in_grant=absent >&2; fi\n\
         if [ -e \"$3\" ]; then echo outside=present >&2; else echo outside=absent >&2; fi\n\
+        echo \"probe=$(stat -L -c %d:%i \"$4\")\" >&2\n\
         shift 3; exec \"$@\"";
+    let (reach, probe) = reach_playpen(bin());
     let mut cmd = Command::new(bin());
     cmd.args(["run", "--profile", "native", "--no-network", "--ro"])
         .arg(&grant.0)
-        .args(["--ro", bin(), "--", "sh", "-c", script, "sh"])
+        .args(&reach)
+        .args(["--", "sh", "-c", script, "sh"])
         .arg(&grant.0)
         .args([&in_grant, &outside])
         .args([
-            bin(),
-            "probe",
-            "unix",
-            "--listen",
-            &own_path,
-            "--listen",
-            &own_name,
+            &probe, "probe", "unix", "--listen", &own_path, "--listen", &own_name,
         ]);
     for t in &tries {
         cmd.args(["--try", t]);
@@ -3906,6 +3963,8 @@ fn native_cannot_connect_to_host_unix_sockets_and_connects_to_its_own() {
     // In the grant the socket is there; outside every grant it is not.
     assert_eq!(line_of(&stderr, "in_grant="), "socket", "{stderr}");
     assert_eq!(line_of(&stderr, "outside="), "absent", "{stderr}");
+    // The probe the command ran is the playpen under test.
+    assert_eq!(line_of(&stderr, "probe="), file_id(bin()), "{stderr}");
     for (t, errno, why) in [
         // Visible, refused by Landlock's RESOLVE_UNIX.
         (&in_grant, "EACCES", "in a --ro grant"),
