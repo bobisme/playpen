@@ -2519,6 +2519,215 @@ fn cleanup_exits_1_at_once_when_the_runs_directory_is_a_fifo() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// `playpen cleanup` against `cache` with `args`; the output and, in JSON,
+/// stdout read as one JSON object: anything after it fails the parse.
+fn cleanup_in(cache: &Path, args: &[&str]) -> (Output, serde_json::Value) {
+    let out = Command::new(BIN)
+        .arg("cleanup")
+        .args(args)
+        .env("XDG_CACHE_HOME", cache)
+        .env_remove("FORMAT")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    if !args.contains(&"--json") {
+        return (out, serde_json::Value::Null);
+    }
+    let v: serde_json::Value = serde_json::from_str(&text(&out.stdout)).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON object: {e}: {:?} (stderr {:?})",
+            text(&out.stdout),
+            text(&out.stderr)
+        )
+    });
+    assert!(v.is_object() && v["advice"].is_array(), "{v}");
+    (out, v)
+}
+
+#[test]
+fn cleanup_json_says_nothing_was_left_in_an_empty_cache() {
+    let base = grant_dir("cleanup-empty");
+    let cache = base.join("cache");
+    let (out, v) = cleanup_in(&cache, &["--json"]);
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(v["removed"], serde_json::json!([]), "{v}");
+    assert_eq!(v["not_removed"], serde_json::json!([]), "{v}");
+    assert_eq!(v["live"], 0, "{v}");
+    assert_eq!(v["error"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["advice"], serde_json::json!([]), "{v}");
+    assert_eq!(
+        v["runs_dir"],
+        cache.join("playpen/runs").display().to_string(),
+        "{v}"
+    );
+    assert!(said.contains("nothing left by killed runs"), "{said}");
+    // Text keeps stdout empty and says the same on stderr; --quiet says
+    // nothing there, and still gives the object in JSON.
+    let (out, _) = cleanup_in(&cache, &["--format", "text"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    assert!(text(&out.stderr).contains("nothing left by killed runs"));
+    let (out, v) = cleanup_in(&cache, &["--quiet", "--json"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        !text(&out.stderr).contains("nothing left"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(v["complete"], true, "{v}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cleanup_json_names_what_it_could_not_remove_and_exits_1() {
+    let base = grant_dir("cleanup-unfinished");
+    let cache = base.join("cache");
+    let runs = cache.join("playpen/runs");
+    std::fs::create_dir_all(runs.join("run-forming")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(runs.join("run-planted"), "not a run").unwrap_or_else(|e| panic!("{e}"));
+    let (out, v) = cleanup_in(&cache, &["--json"]);
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert_eq!(v["complete"], false, "{v}");
+    assert_eq!(v["removed"], serde_json::json!([]), "{v}");
+    assert_eq!(
+        v["not_removed"][0]["path"],
+        runs.join("run-planted").display().to_string(),
+        "{v}"
+    );
+    assert!(
+        v["not_removed"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("not a directory")),
+        "{v}"
+    );
+    // A directory without a lock, just made, is a run being made: left alone.
+    assert_eq!(v["live"], 1, "{v}");
+    assert!(runs.join("run-forming").is_dir());
+    assert_eq!(v["advice"][0]["type"], "unfinished", "{v}");
+    assert!(said.contains("cannot remove"), "{said}");
+    // A runs directory that is not one: nothing could be looked for.
+    let other = base.join("other");
+    std::fs::create_dir_all(other.join("playpen")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(other.join("playpen/runs"), "").unwrap_or_else(|e| panic!("{e}"));
+    let (out, v) = cleanup_in(&other, &["--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert_eq!(v["complete"], false, "{v}");
+    assert!(
+        v["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("is not a directory")),
+        "{v}"
+    );
+    assert_eq!(v["advice"][0]["type"], "unfinished", "{v}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn native_cleanup_json_names_the_killed_run_it_removed_and_leaves_a_live_run() {
+    require_native!();
+    let (tree, cache) = workspace_tree("cleanup-json");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    let live = Command::new(BIN)
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--json",
+            "--workspace-copy",
+        ])
+        .arg(&tree)
+        .args(["--", "sleep", "15"])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let alive = loop {
+        if let Some(r) = runs_left(&cache)
+            .into_iter()
+            .find(|r| r.join("lock").exists())
+        {
+            break r;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the live run never made its directory"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let dead = killed_run(&tree, &cache, Some(&alive));
+    let (out, v) = cleanup_in(&cache, &["--json"]);
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(v["complete"], true, "{v}");
+    assert_eq!(
+        v["removed"],
+        serde_json::json!([dead.display().to_string()]),
+        "{v}"
+    );
+    assert_eq!(v["not_removed"], serde_json::json!([]), "{v}");
+    assert_eq!(v["live"], 1, "{v}");
+    assert!(v["ids"].is_object(), "{v}");
+    assert_eq!(v["ids"]["error"], serde_json::Value::Null, "{v}");
+    assert!(said.contains("removed 1 directory(ies)"), "{said}");
+    assert!(!dead.exists());
+    assert!(
+        alive.join("tree").exists(),
+        "the live run's copy was touched"
+    );
+    let live = live.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(live.status.code(), Some(0), "{}", text(&live.stderr));
+    let report = json_after(&text(&live.stdout));
+    assert_eq!(report["workspace"]["removed"], true, "{report}");
+    assert_eq!(runs_left(&cache), Vec::<std::path::PathBuf>::new());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The cleanup a native run starts with stays quiet and puts nothing on
+/// the run's stdout, though FORMAT=json reaches it too.
+#[test]
+fn native_launch_cleanup_prints_no_json_into_the_run() {
+    require_native!();
+    let (tree, cache) = workspace_tree("launch-quiet");
+    let base = tree.parent().unwrap_or(&tree).to_path_buf();
+    let dead = killed_run(&tree, &cache, None);
+    let launch = |format: &str| {
+        Command::new(BIN)
+            .args(["run", "--profile", "native", "--no-network", "--"])
+            .args(["printf", "workload-out"])
+            .env("XDG_CACHE_HOME", &cache)
+            .env("FORMAT", format)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"))
+    };
+    let out = launch("json");
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    // In JSON mode stdout is the run's report alone.
+    let report: serde_json::Value = serde_json::from_str(&text(&out.stdout))
+        .unwrap_or_else(|e| panic!("stdout is not the report alone: {e}: {}", text(&out.stdout)));
+    assert_eq!(report["outcome"], "ran", "{report}");
+    assert!(report.get("runs_dir").is_none(), "{report}");
+    assert!(said.contains("removed 1 directory(ies)"), "{said}");
+    assert!(!said.contains("\"runs_dir\""), "{said}");
+    assert!(!dead.exists());
+    // Nothing left now: the launch's cleanup says nothing at all.
+    let out = launch("text");
+    let said = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert_eq!(text(&out.stdout), "workload-out");
+    assert!(!said.contains("nothing left by killed runs"), "{said}");
+    assert!(!said.contains("runs_dir"), "{said}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// One process of a run: its PID, its start time (field 22 of `stat`,
 /// so a reused PID is not taken for it) and its depth below the launcher.
 #[derive(Debug, Clone, Copy)]

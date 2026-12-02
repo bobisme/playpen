@@ -535,7 +535,7 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
             format,
         ),
         Cmd::Doctor { mode } => crate::doctor::run_formatted(mode, format),
-        Cmd::Cleanup { quiet } => cleanup(quiet),
+        Cmd::Cleanup { quiet } => cleanup(quiet, format),
         Cmd::Qualify { list: true, .. } => crate::qualification::list(format),
         Cmd::Qualify {
             source, required, ..
@@ -1539,12 +1539,21 @@ fn readable_within(
     }
 }
 
-/// `playpen cleanup`: 0 when nothing dead is left, 1 otherwise.
-fn cleanup(quiet: bool) -> i32 {
+/// `playpen cleanup`: 0 when nothing dead is left, 1 otherwise. The lines
+/// go to stderr in every format; in JSON, stdout gets one object
+/// ([`cleanup_json`]) and nothing else.
+fn cleanup(quiet: bool, format: Format) -> i32 {
     let runs = match crate::workspace::runs_dir() {
         Ok(r) => r,
         Err(e) => {
             sayln!("playpen: {e}");
+            if format == Format::Json {
+                let reaped = crate::reap::Reaped {
+                    error: Some(e),
+                    ..crate::reap::Reaped::default()
+                };
+                outln!("{}", cleanup_json(None, &reaped, None, false));
+            }
             return EXIT_ERROR;
         }
     };
@@ -1564,38 +1573,81 @@ fn cleanup(quiet: bool) -> i32 {
     for line in &lines {
         sayln!("{line}");
     }
-    let slots_kept = sweep_slots(&runs, quiet);
-    if reaped.left_something() || slots_kept {
-        EXIT_ERROR
-    } else {
-        0
-    }
-}
-
-/// Frees the IDs of killed runs once nothing of theirs is left (bn-3g9);
-/// true when one stays out of use, one could not be judged, or the slots
-/// could not be read. A caller with no subordinate range or no runtime
-/// directory has no slots.
-fn sweep_slots(runs: &Path, quiet: bool) -> bool {
-    let Ok((uids, gids)) = crate::identity::caller_ranges() else {
-        return false;
-    };
-    let Ok(slots) = crate::slots::dir() else {
-        return false;
-    };
-    match crate::slots::sweep(uids, gids, runs, &slots) {
-        Ok(s) => {
-            let (lines, unfinished) = swept_outcome(&s, quiet);
+    let ids = sweep_slots(&runs);
+    let ids_unfinished = match &ids {
+        Some(Ok(s)) => {
+            let (lines, unfinished) = swept_outcome(s, quiet);
             for line in lines {
                 sayln!("{line}");
             }
             unfinished
         }
-        Err(e) => {
+        Some(Err(e)) => {
             sayln!("playpen: cannot look for the IDs killed runs held: {e}");
             true
         }
+        None => false,
+    };
+    let complete = !reaped.left_something() && !ids_unfinished;
+    if format == Format::Json {
+        outln!(
+            "{}",
+            cleanup_json(Some(&runs), &reaped, ids.as_ref(), complete)
+        );
     }
+    if complete { 0 } else { EXIT_ERROR }
+}
+
+/// The JSON result of `playpen cleanup` (spec 4.4.2): what it removed, what
+/// it could not and why, the runs alive it left alone, and the IDs it freed
+/// or kept. `ids` is null when the IDs were not looked at.
+fn cleanup_json(
+    runs: Option<&Path>,
+    reaped: &crate::reap::Reaped,
+    ids: Option<&Result<crate::slots::Swept, String>>,
+    complete: bool,
+) -> serde_json::Value {
+    use serde_json::json;
+    let ids = ids.map(|ids| match ids {
+        Ok(s) => json!({
+            "freed": s.freed,
+            "kept": s.kept.iter().map(|(uid, why)| json!({"uid": uid, "error": why})).collect::<Vec<_>>(),
+            "unjudged": s.unjudged,
+            "held": s.held,
+            "error": null,
+        }),
+        Err(e) => json!({
+            "freed": [], "kept": [], "unjudged": [], "held": [], "error": e,
+        }),
+    });
+    let advice = if complete {
+        json!([])
+    } else {
+        json!([{
+            "level": "warn",
+            "type": "unfinished",
+            "message": "Something killed runs left remains or could not be looked for: read not_removed, error and ids. Fix the cause named, then run playpen cleanup again.",
+        }])
+    };
+    json!({
+        "runs_dir": runs.map(|r| r.display().to_string()),
+        "removed": reaped.removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "not_removed": reaped.failed.iter().map(|(p, why)| json!({"path": p.display().to_string(), "error": why})).collect::<Vec<_>>(),
+        "live": reaped.live,
+        "error": reaped.error,
+        "ids": ids,
+        "complete": complete,
+        "advice": advice,
+    })
+}
+
+/// Frees the IDs of killed runs once nothing of theirs is left (bn-3g9).
+/// `None` when the caller has no slots: no subordinate range or no runtime
+/// directory; an error when the slots could not be read.
+fn sweep_slots(runs: &Path) -> Option<Result<crate::slots::Swept, String>> {
+    let (uids, gids) = crate::identity::caller_ranges().ok()?;
+    let slots = crate::slots::dir().ok()?;
+    Some(crate::slots::sweep(uids, gids, runs, &slots))
 }
 
 /// What cleanup says of a sweep, and whether it is unfinished: an ID kept
@@ -3673,6 +3725,43 @@ mod tests {
             ..Swept::default()
         };
         assert!(swept_outcome(&kept, true).1);
+    }
+
+    /// The IDs a cleanup kept, could not judge or could not read appear in
+    /// its JSON, and an unfinished one carries advice.
+    #[test]
+    fn cleanup_json_gives_the_ids_kept_and_why() {
+        use crate::reap::Reaped;
+        use crate::slots::Swept;
+        let swept = Ok(Swept {
+            freed: vec![3],
+            kept: vec![(5, "a process still runs".to_owned())],
+            held: vec![7],
+            unjudged: vec![9],
+        });
+        let v = cleanup_json(
+            Some(Path::new("/c/playpen/runs")),
+            &Reaped::default(),
+            Some(&swept),
+            false,
+        );
+        assert_eq!(v["ids"]["freed"], serde_json::json!([3]), "{v}");
+        assert_eq!(
+            v["ids"]["kept"],
+            serde_json::json!([{"uid": 5, "error": "a process still runs"}]),
+            "{v}"
+        );
+        assert_eq!(v["ids"]["held"], serde_json::json!([7]), "{v}");
+        assert_eq!(v["ids"]["unjudged"], serde_json::json!([9]), "{v}");
+        assert_eq!(v["complete"], false, "{v}");
+        assert_eq!(v["advice"][0]["type"], "unfinished", "{v}");
+        let unread = Err("cannot read the slots".to_owned());
+        let v = cleanup_json(None, &Reaped::default(), Some(&unread), false);
+        assert_eq!(v["ids"]["error"], "cannot read the slots", "{v}");
+        assert_eq!(v["runs_dir"], serde_json::Value::Null, "{v}");
+        let v = cleanup_json(None, &Reaped::default(), None, true);
+        assert_eq!(v["ids"], serde_json::Value::Null, "{v}");
+        assert_eq!(v["advice"], serde_json::json!([]), "{v}");
     }
 
     #[test]

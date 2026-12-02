@@ -107,9 +107,12 @@ Agent workflow
 pub(super) const CLEANUP: &str = "Examples
   playpen cleanup
   playpen cleanup --quiet
+  playpen cleanup --format json
 
 Agent workflow
-  Each --profile native run already does this as it starts; run it after a native run was killed to free the space and IDs it held at once. It removes only what runs no longer alive left. Exit 0 means nothing killed runs left remains; 1 means something could not be read or removed, and the message names it.";
+  Each --profile native run already does this as it starts; run it after a native run was killed to free the space and IDs it held at once. It removes only what runs no longer alive left. Messages go to stderr in every format.
+  In JSON, stdout holds one object: runs_dir, removed (paths), not_removed (path and error), live (runs left alone), error (the runs directory could not be read), ids (freed, kept with uid and error, unjudged, held, error; null when not looked at) and complete.
+  Exit 0 means nothing killed runs left remains (complete is true); 1 means something could not be read or removed, or an ID stays out of use or was not judged, and the message and JSON name it.";
 pub(super) const HELP: &str = "Examples
   playpen help
   playpen help plan --format json

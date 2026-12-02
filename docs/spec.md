@@ -1941,6 +1941,48 @@ ordinary Rust unit and integration tests remain useful on constrained hosts,
 and portable tests or pure Rust proofs provide separate evidence; neither
 should be mistaken for a native scenario marked `executed` here.
 
+### 4.4.2 `playpen cleanup`
+
+```text
+playpen cleanup [--quiet] [--format text|pretty|json]
+```
+
+Removes what killed `--profile native` runs left in the runs directory of
+its own `XDG_CACHE_HOME` (`$XDG_CACHE_HOME/playpen/runs`, or
+`~/.cache/playpen/runs` without an absolute one), from inside
+their ID mapping, then frees the IDs those runs held once nothing of
+theirs is left. A run still alive, or a directory without a lock made less
+than 60 s ago (a run being made), is not touched. Each native run does the
+same as it starts, with `--quiet`, for at most 5 s.
+
+In every format the messages go to stderr: what was removed, what could
+not be removed and why, the IDs freed or kept, and, without `--quiet`, a
+line when nothing was left and one for each ID not judged. `--quiet` drops
+those two kinds of line only. Text and pretty print nothing on stdout.
+
+JSON prints one object on stdout, with or without `--quiet`:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `runs_dir` | string or null | the runs directory looked at; null when it could not be found (no absolute `XDG_CACHE_HOME` and no home in the account database); `error` says so |
+| `removed` | array of strings | the directories of dead runs, removed |
+| `not_removed` | array of objects | each dead run's directory, or other entry, that could not be removed: `path` and `error` |
+| `live` | number | the runs still alive, or being made, left alone |
+| `error` | string or null | why the runs directory could not be read; nothing was removed then. An absent runs directory is not an error |
+| `ids` | object or null | the IDs of killed runs (below); null when they were not looked at: the caller's subordinate ranges could not be read, `/run/user/UID` is absent or not the caller's alone, or the runs directory could not be found |
+| `complete` | boolean | true when nothing dead is known to be left: the exit status is 0 |
+| `advice` | array | empty when complete; otherwise one entry of type `unfinished` |
+
+`ids` has `freed` (user IDs released), `kept` (objects with `uid` and
+`error`: IDs that stay out of use), `unjudged` (user IDs whose lock another
+playpen process held throughout; a later cleanup looks again), `held`
+(user IDs of runs alive now, left alone) and `error` (why the slots could
+not be read, else null).
+
+Exit 0 means nothing that killed runs left remains. Exit 1 means something
+could not be read or removed, an ID stays out of use, or an ID was not
+judged: `not_removed`, `error` and `ids` say which.
+
 ### 4.5 JSON report fields
 
 For retry decisions, read `startup_evidence`. A value of `not_started`
