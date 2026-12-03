@@ -92,6 +92,7 @@ const NATIVE_HOST: &[&str] = &[
     "Landlock ABI 9 or later",
     "a systemd user manager that delegates memory and pids",
     "cargo and cached integration-test dependencies",
+    "where AppArmor restricts unprivileged user namespaces (Ubuntu): the test-only AppArmor profile playpen-qualify loaded while qualifying (apparmor/qualify-with-test-profile.sh loads apparmor/playpen-qualify and unloads it)",
 ];
 
 const NATIVE_ROWS: &[Row] = &[
@@ -143,7 +144,7 @@ const NATIVE_ROWS: &[Row] = &[
         prerequisites: &[
             "unshare, ip, setpriv and pasta",
             "a subordinate range of at least 3000 IDs",
-            "user namespaces with capabilities for the tests' own unshare: under AppArmor's userns restriction (Ubuntu), the playpen profile, which the tests run by this command carry",
+            "user namespaces with capabilities for the tests' own unshare: under AppArmor's userns restriction (Ubuntu), the test profile playpen-qualify, which this command asks for",
             "setcap, where newuidmap and newgidmap are setuid (Ubuntu)",
         ],
     },
@@ -735,26 +736,39 @@ fn run_suite(
     bones: Option<&Path>,
     suite: &str,
     cases: &[&str],
+    apparmor: &TestLabel,
 ) -> Vec<(CaseStatus, String)> {
     if suite == ACCEPTANCE {
         cases
             .iter()
-            .flat_map(|case| cargo_test(export, exe, bones, suite, &[case]))
+            .flat_map(|case| cargo_test(export, exe, bones, suite, &[case], apparmor))
             .collect()
     } else {
-        cargo_test(export, exe, bones, suite, cases)
+        cargo_test(export, exe, bones, suite, cases, apparmor)
     }
 }
 
-/// One `cargo test` of `cases` of `suite`, as [`run_suite`] says.
+/// One `cargo test` of `cases` of `suite`, as [`run_suite`] says. Under
+/// [`TestLabel::TestProfile`] it starts under the test-only `AppArmor`
+/// profile [`TEST_PROFILE`], and so does everything it starts.
 fn cargo_test(
     export: &Export,
     exe: &Path,
     bones: Option<&Path>,
     suite: &str,
     cases: &[&str],
+    apparmor: &TestLabel,
 ) -> Vec<(CaseStatus, String)> {
     let mut cmd = cargo();
+    if *apparmor == TestLabel::TestProfile {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: ask_test_profile only makes system calls (open, write,
+        // close) on static data and allocates nothing, so it is safe to
+        // run between fork and exec.
+        unsafe {
+            cmd.pre_exec(ask_test_profile);
+        }
+    }
     cmd.env("PLAYPEN_BIN", exe)
         .env("CARGO_TARGET_DIR", &export.build)
         .args(["test", "--locked", "--offline", "--manifest-path"])
@@ -773,6 +787,15 @@ fn cargo_test(
     }
     let output = cmd.args(cases).current_dir(&export.dir).output();
     match output {
+        Err(e) if *apparmor == TestLabel::TestProfile => vec![
+            (
+                CaseStatus::Unsupported,
+                format!(
+                    "missing prerequisite: cannot start cargo test under the AppArmor test profile {TEST_PROFILE}: {e}. It needs cargo on PATH, {TEST_PROFILE} loaded, and the profile playpen of this release, whose change_profile rule allows the request"
+                )
+            );
+            cases.len()
+        ],
         Ok(output) => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let mut results = classify(
@@ -798,6 +821,254 @@ fn cargo_test(
             ]
         }
         Err(e) => vec![(CaseStatus::Failed, format!("cannot run cargo test: {e}")); cases.len()],
+    }
+}
+
+/// The test-only `AppArmor` profile `qualify` asks for on the exec of
+/// `cargo test` (bn-3r94): `packaging/apparmor/playpen-qualify`, shipped as
+/// `apparmor/playpen-qualify`.
+pub const TEST_PROFILE: &str = "playpen-qualify";
+
+/// What `qualify` does about `AppArmor` for the `cargo test` it starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum TestLabel {
+    /// Nothing: `AppArmor` does not restrict unprivileged user namespaces
+    /// here, or `qualify` does not run under the profile `playpen` alone.
+    AsIs,
+    /// Ask for [`TEST_PROFILE`] on the exec of `cargo test`. Under the
+    /// profile `playpen` that exec would otherwise get `playpen//command`
+    /// stacked on it, which refuses user namespaces to the tests and to
+    /// the playpen they run.
+    TestProfile,
+    /// [`TEST_PROFILE`] is needed and not loaded: the missing
+    /// prerequisite, which every case reports instead of running.
+    Missing(String),
+}
+
+/// The `AppArmor` facts `qualify` reports and what it does about them.
+pub(super) struct AppArmor {
+    pub(super) label: TestLabel,
+    /// The report's `apparmor` object.
+    pub(super) report: Value,
+}
+
+/// `label` without a trailing newline or NUL and without the ` (MODE)`
+/// the kernel appends.
+fn label_name(label: &str) -> &str {
+    let label = label.trim_end_matches(['\n', '\0']);
+    match label.rfind(" (") {
+        Some(i) if label.ends_with(')') => &label[..i],
+        _ => label,
+    }
+}
+
+/// The missing prerequisite when [`TEST_PROFILE`] is not loaded.
+fn test_profile_missing(how: &str) -> String {
+    format!(
+        "missing prerequisite: the AppArmor test profile {TEST_PROFILE} is not loaded{how}. \
+         This host restricts unprivileged user namespaces with AppArmor, and under the \
+         profile playpen the tests and the playpen they run get playpen//command, which \
+         refuses them user namespaces. Run qualify through \
+         apparmor/qualify-with-test-profile.sh of the release bundle, which loads \
+         apparmor/{TEST_PROFILE} only while qualify runs (README \"Qualify on Ubuntu\")"
+    )
+}
+
+/// Decides from `kernel.apparmor_restrict_unprivileged_userns`
+/// (`restrict`), this process's label (`current`) and the kernel's list of
+/// loaded profiles (`profiles`, from
+/// `/sys/kernel/security/apparmor/profiles`, which only root may read on
+/// Ubuntu). The test profile is needed only where the restriction is on
+/// and `qualify` runs under the profile `playpen` alone. When the list
+/// cannot be read, `probe` makes the request for a short program and
+/// says how it went: `ENOENT` is a profile `AppArmor` does not have.
+pub(super) fn test_label(
+    restrict: Option<&str>,
+    current: Option<&str>,
+    profiles: Result<&str, String>,
+    probe: impl FnOnce() -> std::io::Result<()>,
+) -> AppArmor {
+    let restricts = restrict.map(|v| v.trim() == "1");
+    let name = current.map(label_name);
+    let report = |state: String| {
+        json!({
+            "restricts_userns": restricts,
+            "label": name,
+            "test_profile": TEST_PROFILE,
+            "test_profile_state": state,
+        })
+    };
+    if restricts != Some(true) || name != Some("playpen") {
+        return AppArmor {
+            label: TestLabel::AsIs,
+            report: report("not needed".into()),
+        };
+    }
+    let listed = match profiles {
+        Ok(list) => list.lines().any(|l| label_name(l) == TEST_PROFILE),
+        Err(why) => {
+            return match probe() {
+                Ok(()) => AppArmor {
+                    label: TestLabel::TestProfile,
+                    report: report(format!(
+                        "loaded: the request for it was granted (the list of loaded profiles is unreadable: {why})"
+                    )),
+                },
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => AppArmor {
+                    label: TestLabel::Missing(test_profile_missing(&format!(
+                        " (AppArmor answered the request for it with: {e})"
+                    ))),
+                    report: report(format!("not loaded: the request for it failed: {e}")),
+                },
+                Err(e) => AppArmor {
+                    label: TestLabel::Missing(format!(
+                        "missing prerequisite: AppArmor refused the request for the test profile \
+                         {TEST_PROFILE}: {e}. The profile playpen loaded must be this release's \
+                         (apparmor/playpen), whose change_profile rule allows the request, and \
+                         {TEST_PROFILE} must be loaded (apparmor/qualify-with-test-profile.sh; README \"Qualify on Ubuntu\")"
+                    )),
+                    report: report(format!("unknown: the request for it failed: {e}")),
+                },
+            };
+        }
+    };
+    if listed {
+        AppArmor {
+            label: TestLabel::TestProfile,
+            report: report("loaded".into()),
+        }
+    } else {
+        AppArmor {
+            label: TestLabel::Missing(test_profile_missing("")),
+            report: report("not loaded".into()),
+        }
+    }
+}
+
+/// [`test_label`] on this host. The probe runs `playpen version` (this
+/// executable) under the request, its output discarded.
+fn host_apparmor() -> AppArmor {
+    let restrict =
+        std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").ok();
+    // The AppArmor file first: with another major security module,
+    // /proc/self/attr/current is that module's.
+    let current = match std::fs::read("/proc/self/attr/apparmor/current") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::read("/proc/self/attr/current")
+        }
+        r => r,
+    }
+    .ok()
+    .map(|b| String::from_utf8_lossy(&b).into_owned());
+    let profiles = std::fs::read_to_string(PROFILES).map_err(|e| e.to_string());
+    test_label(
+        restrict.as_deref(),
+        current.as_deref(),
+        profiles.as_deref().map_err(Clone::clone),
+        probe_test_profile,
+    )
+}
+
+/// The kernel's list of loaded `AppArmor` profiles. Only root may read it
+/// on Ubuntu.
+const PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
+
+/// Runs `playpen version` (this executable) under the request for
+/// [`TEST_PROFILE`], its output discarded: `Ok` when `AppArmor` granted
+/// the request.
+fn probe_test_profile() -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: as in cargo_test.
+    unsafe {
+        cmd.pre_exec(ask_test_profile);
+    }
+    cmd.status().map(|_| ())
+}
+
+/// Whether the kernel has [`TEST_PROFILE`] loaded, for `playpen doctor`:
+/// from the list of loaded profiles (`profiles`) when it can be read,
+/// otherwise from the request for it (`probe`), where `ENOENT` is a
+/// profile `AppArmor` does not have. `Err` says why neither tells.
+pub fn test_profile_loaded(
+    profiles: Result<&str, String>,
+    probe: impl FnOnce() -> std::io::Result<()>,
+) -> Result<bool, String> {
+    match profiles {
+        Ok(list) => Ok(list.lines().any(|l| label_name(l) == TEST_PROFILE)),
+        Err(why) => match probe() {
+            Ok(()) => Ok(true),
+            // No such profile, or no /proc/self/attr/apparmor at all.
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(false),
+            // AppArmor is not active for this task (the kernel's answer
+            // where AppArmor is built in and disabled, as on Arch).
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(false),
+            Err(e) => Err(format!(
+                "the list of loaded profiles is unreadable ({why}) and the request for \
+                 {TEST_PROFILE} failed: {e}"
+            )),
+        },
+    }
+}
+
+/// [`test_profile_loaded`] on this host.
+pub fn host_test_profile_loaded() -> Result<bool, String> {
+    test_profile_loaded_here(
+        std::fs::read_to_string(PROFILES),
+        &std::fs::read_to_string("/sys/module/apparmor/parameters/enabled"),
+        probe_test_profile,
+    )
+}
+
+/// [`test_profile_loaded`] from what this host shows: the list of loaded
+/// profiles (`list`) and `AppArmor`'s module parameter `enabled`
+/// (`enabled`, `Y` or `N`). Only an `AppArmor` that says it is disabled
+/// (`N`) means nothing is loaded without a probe. A missing list otherwise
+/// (securityfs not mounted in this mount namespace, review th-34arg4),
+/// with or without the parameter, or an unreadable one goes to the probe,
+/// whose `ENOENT` (no such profile, or no `/proc/self/attr/apparmor`) and
+/// `EINVAL` (`AppArmor` not active for this task) mean not loaded.
+pub fn test_profile_loaded_here(
+    list: std::io::Result<String>,
+    enabled: &std::io::Result<String>,
+    probe: impl FnOnce() -> std::io::Result<()>,
+) -> Result<bool, String> {
+    // Only AppArmor saying it is disabled is taken without a probe; a
+    // missing parameter is no such sign (review th-34arg4, round 5).
+    let disabled = matches!(enabled, Ok(v) if v.trim() == "N");
+    match list {
+        Ok(list) => test_profile_loaded(Ok(&list), probe),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && disabled => Ok(false),
+        Err(e) => test_profile_loaded(Err(e.to_string()), probe),
+    }
+}
+
+/// Asks `AppArmor` to put the process in [`TEST_PROFILE`] at its next exec
+/// (`change_onexec`). Runs between fork and exec: system calls on static
+/// data only.
+fn ask_test_profile() -> std::io::Result<()> {
+    const ATTR: &std::ffi::CStr = c"/proc/self/attr/apparmor/exec";
+    const REQUEST: &[u8] = b"exec playpen-qualify";
+    // SAFETY: ATTR is a NUL-terminated static string.
+    let fd = unsafe { libc::open(ATTR.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd is open; REQUEST is a static buffer of that length.
+    let n = unsafe { libc::write(fd, REQUEST.as_ptr().cast(), REQUEST.len()) };
+    let err = std::io::Error::last_os_error();
+    // SAFETY: fd is ours and closed once.
+    unsafe { libc::close(fd) };
+    if usize::try_from(n).ok() == Some(REQUEST.len()) {
+        Ok(())
+    } else if n < 0 {
+        Err(err)
+    } else {
+        Err(std::io::ErrorKind::WriteZero.into())
     }
 }
 
@@ -1939,6 +2210,7 @@ fn suite_outcome(
     suite: &str,
     names: &[&str],
     identity: &Identity,
+    apparmor: &TestLabel,
     advice: &mut Vec<Value>,
 ) -> Vec<(CaseStatus, String)> {
     let exe = identity.path.as_path();
@@ -1954,6 +2226,14 @@ fn suite_outcome(
             Err(refusal) => Some((refusal.kind, refusal.why.clone(), CaseStatus::Unsupported)),
             Ok(export) => missing_input(export, suite)
                 .map(|why| ("missing-fixture", why, CaseStatus::Unsupported)),
+        })
+        .or_else(|| match apparmor {
+            TestLabel::Missing(why) => Some((
+                "missing-prerequisite",
+                why.clone(),
+                CaseStatus::Unsupported,
+            )),
+            _ => None,
         })
         .or_else(|| {
             (suite == ACCEPTANCE && bones.is_none()).then(|| {
@@ -1972,15 +2252,15 @@ fn suite_outcome(
             vec![(status, why); names.len()]
         }
         (None, Ok(export)) => {
-            let mut outcome = run_suite(export, exe, bones, suite, names);
-            if suite == ACCEPTANCE {
-                for result in &mut outcome {
+            let mut outcome = run_suite(export, exe, bones, suite, names, apparmor);
+            for result in &mut outcome {
+                if suite == ACCEPTANCE {
                     confirm_acceptance(result, exe, &identity.dev_ino());
-                    if result.0 == CaseStatus::Unsupported
-                        && result.1.starts_with("missing prerequisite:")
-                    {
-                        push_advice(advice, "missing-prerequisite", &result.1);
-                    }
+                }
+                if result.0 == CaseStatus::Unsupported
+                    && result.1.starts_with("missing prerequisite:")
+                {
+                    push_advice(advice, "missing-prerequisite", &result.1);
                 }
             }
             // Latches what the watch saw while the suite ran; the check
@@ -1998,6 +2278,7 @@ fn execute(
     export: Option<&Result<Export, Refusal>>,
     bones: Option<&Path>,
     identity: &Identity,
+    apparmor: &TestLabel,
     advice: &mut Vec<Value>,
 ) -> (CaseResult, Vec<RowResult>) {
     let exe = identity.path.as_path();
@@ -2020,7 +2301,7 @@ fn execute(
             }
             names
         };
-        let outcome = suite_outcome(export, bones, suite, &names, identity, advice);
+        let outcome = suite_outcome(export, bones, suite, &names, identity, apparmor, advice);
         for (name, (status, detail)) in names.iter().zip(outcome) {
             if let Some(case) = all.iter().find(|c| c.suite == suite && c.test == *name) {
                 results.push((*case, status, detail));
@@ -2284,11 +2565,14 @@ pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format
     if let Some(Ok(export)) = &export {
         driver["export_dir"] = json!(export.dir.display().to_string());
     }
+    let apparmor = host_apparmor();
+    driver["apparmor"] = apparmor.report;
     let (selection, rows) = execute(
         profile.rows(),
         export.as_ref(),
         bones,
         &identity,
+        &apparmor.label,
         &mut advice,
     );
     drop(export);
@@ -2349,6 +2633,19 @@ fn print_workload(row: &RowResult) {
     }
 }
 
+/// The driver's `apparmor` object as one line of text.
+fn apparmor_line(apparmor: &Value, format: Format) -> String {
+    let label = apparmor["label"].as_str().unwrap_or("none");
+    let state = apparmor["test_profile_state"].as_str().unwrap_or_default();
+    if format == Format::Text {
+        format!("apparmor  {label}  {TEST_PROFILE} {state}")
+    } else {
+        format!(
+            "apparmor: playpen runs under the profile {label} and AppArmor restricts user namespaces; the test profile {TEST_PROFILE} is {state}"
+        )
+    }
+}
+
 fn print_text(
     profile: Profile,
     executable: &Executable,
@@ -2375,6 +2672,7 @@ fn print_text(
                 "unmodified"
             }
         );
+        outln!("{}", apparmor_line(&driver["apparmor"], format));
         outln!(
             "selection  {}  {}",
             status_word(selection.status),
@@ -2411,6 +2709,9 @@ fn print_text(
                 paths.join(", ")
             );
         }
+    }
+    if driver["apparmor"]["test_profile_state"] != "not needed" {
+        outln!("{}", apparmor_line(&driver["apparmor"], format));
     }
     outln!(
         "{} selection check {}: {}",
@@ -2456,8 +2757,8 @@ fn print_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        CaseResult, CaseStatus, NATIVE_ROWS, Profile, RowStatus, SELECTION_CHECK, classify,
-        confirm_selection, profile_ok, row_descriptor, row_status, safe_path,
+        CaseResult, CaseStatus, NATIVE_ROWS, Profile, RowStatus, SELECTION_CHECK, TestLabel,
+        classify, confirm_selection, profile_ok, row_descriptor, row_status, safe_path, test_label,
     };
     use proptest::prelude::*;
     use std::path::Path;
@@ -2724,5 +3025,72 @@ mod tests {
     fn a_name_that_prefixes_another_is_not_taken_for_it() {
         let out = "running 1 test\ntest one_more ... ok\n";
         assert_eq!(statuses(true, out, "")[0], NotRun);
+    }
+
+    /// The test profile is asked for only where the restriction is on and
+    /// qualify runs under `playpen` alone; there, it not being loaded is a
+    /// missing prerequisite that names it (bn-3r94).
+    #[test]
+    fn the_test_profile_is_needed_only_under_playpen_where_userns_is_restricted() {
+        let never = || -> std::io::Result<()> { panic!("probed with the list readable") };
+        let loaded = "playpen-qualify (enforce)\nplaypen//command (enforce)\nplaypen (enforce)\n";
+        let absent = "playpen//command (enforce)\nplaypen (enforce)\nplaypen-qualify-x (enforce)\n";
+        let got = test_label(Some("1\n"), Some("playpen (enforce)\n"), Ok(loaded), never);
+        assert_eq!(got.label, TestLabel::TestProfile);
+        assert_eq!(got.report["test_profile_state"], "loaded");
+        assert_eq!(got.report["label"], "playpen");
+        let got = test_label(Some("1\n"), Some("playpen (enforce)\n"), Ok(absent), never);
+        let TestLabel::Missing(why) = &got.label else {
+            panic!("{:?}", got.label)
+        };
+        assert!(
+            why.starts_with(
+                "missing prerequisite: the AppArmor test profile playpen-qualify is not loaded"
+            ),
+            "{why}"
+        );
+        assert!(why.contains("apparmor/playpen-qualify"), "{why}");
+        assert_eq!(got.report["test_profile_state"], "not loaded");
+        // Unreadable list: the request decides.
+        let unread = || Err("Permission denied (os error 13)".to_owned());
+        let got = test_label(Some("1"), Some("playpen (enforce)"), unread(), || Ok(()));
+        assert_eq!(got.label, TestLabel::TestProfile);
+        let errno = |n| move || Err(std::io::Error::from_raw_os_error(n));
+        let got = test_label(
+            Some("1"),
+            Some("playpen (enforce)"),
+            unread(),
+            errno(libc::ENOENT),
+        );
+        let TestLabel::Missing(why) = &got.label else {
+            panic!("{:?}", got.label)
+        };
+        assert!(why.contains("playpen-qualify is not loaded"), "{why}");
+        let got = test_label(
+            Some("1"),
+            Some("playpen (enforce)"),
+            unread(),
+            errno(libc::EACCES),
+        );
+        let TestLabel::Missing(why) = &got.label else {
+            panic!("{:?}", got.label)
+        };
+        assert!(
+            why.contains("AppArmor refused the request for the test profile playpen-qualify"),
+            "{why}"
+        );
+        // Not needed: restriction off, unknown, or another label (a run's
+        // command, unconfined, a stack).
+        for (restrict, label) in [
+            (Some("0\n"), Some("playpen (enforce)\n")),
+            (None, Some("playpen (enforce)\n")),
+            (Some("1\n"), Some("unconfined\n")),
+            (Some("1\n"), Some("playpen//&playpen//command (enforce)\n")),
+            (Some("1\n"), None),
+        ] {
+            let got = test_label(restrict, label, Ok(absent), never);
+            assert_eq!(got.label, TestLabel::AsIs, "{restrict:?} {label:?}");
+            assert_eq!(got.report["test_profile_state"], "not needed");
+        }
     }
 }

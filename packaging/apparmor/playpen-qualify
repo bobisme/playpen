@@ -1,0 +1,73 @@
+# Test-only AppArmor profile for `playpen qualify` (bn-3r94). Do not leave
+# it loaded. It is not needed to run Playpen, only to qualify it on a
+# system that sets kernel.apparmor_restrict_unprivileged_userns = 1
+# (Ubuntu 24.04 and later), where the profile `playpen` in
+# /etc/apparmor.d/playpen is loaded.
+#
+# Load it only while you qualify, with the script next to it, from the
+# unpacked release bundle (README "Qualify on Ubuntu"):
+#
+#   apparmor/qualify-with-test-profile.sh \
+#       playpen qualify --profile native --source CHECKOUT --bones BONES
+#
+# It starts a root keeper with sudo once, which loads this file where it
+# is (`apparmor_parser -r`) and unloads it when the script ends, however
+# it ends, or after --max-hours (6 by default), and checks that the
+# kernel no longer lists playpen-qualify.
+# Never copy this file to /etc/apparmor.d: the profiles there are loaded
+# again at every boot. A leftover, after a crash or a killed keeper, is
+# gone at the next boot; until then `playpen doctor` warns and names the
+# command that unloads it:
+#
+#   echo -n playpen-qualify | sudo tee /sys/kernel/security/apparmor/.remove
+#
+# Why: under the profile `playpen`, every program Playpen starts runs with
+# playpen//command stacked on it, which refuses to create user namespaces.
+# The `cargo test` qualify starts, and the test binaries, would get that
+# stack too, and then neither the playpen they run nor their own fixtures
+# (the fake host's `unshare`) could create one. With this profile loaded,
+# qualify asks for it on the exec of `cargo test` (the profile `playpen`
+# allows that request with `change_profile unsafe /** -> playpen-qualify`),
+# so cargo, the build and the test binaries run under it.
+#
+# What it allows while loaded: cargo, the build, the test binaries and
+# every program they start may create user namespaces with every capability in them, as an
+# unconfined process could on a system without the restriction. The test
+# binary is built from the checkout given to --source, so any user who may
+# execute /usr/local/bin/playpen can run code of their choosing under this
+# profile, by qualifying a checkout of their own. It attaches to no path,
+# and a command in a run (playpen//command) may not change profile. Only
+# Playpen's own process may ask for it while
+# kernel.apparmor_restrict_unprivileged_unconfined = 1. With that setting
+# 0, any local user, also one who may not execute playpen, can enter it
+# with `aa-exec -p playpen-qualify` (change_profile from unconfined) and
+# get user namespaces with every capability. That is one more reason to
+# load it only while qualifying.
+#
+# The installed playpen, executed from this profile, gets this profile
+# with `playpen` stacked on it: it runs as it does for a user, and its
+# command and helpers get playpen//command as they would outside qualify.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+# The path of the installed playpen, as in /etc/apparmor.d/playpen.
+@{playpen} = /usr/local/bin/playpen
+
+profile playpen-qualify flags=(attach_disconnected) {
+  all,
+  userns,
+  # The installed playpen: this profile with `playpen` stacked on it, so
+  # the run is confined as a user's run is. A stack, not a move to
+  # `playpen`, because some tests execute it under no_new_privs, which
+  # refuses a label that leaves this profile out.
+  @{playpen} cix -> &playpen,
+  # pasta as the profile `playpen` starts it: unconfined. Without this
+  # rule `all,` gives /usr/bin/pasta.avx2 the profile of Ubuntu's passt
+  # package from this one, and pasta dies with SIGSEGV (file_mmap denied),
+  # as under `playpen` itself (DESIGN.md, "AppArmor").
+  /usr/bin/pasta{,.avx2} ux,
+  # Playpen's request to stack playpen//command on the command, made
+  # under the stack above: each profile of the label must allow it.
+  change_profile unsafe /** -> &playpen//command,
+}

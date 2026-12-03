@@ -23,8 +23,10 @@
 #      tar file);
 #   2. refuses an expanded stream over 129 MiB, and lists the members:
 #      exactly playpen-<version>-<arch>-linux-musl/ with apparmor/,
-#      apparmor/playpen, playpen, REVISION and SHA256SUMS; directories
-#      0755, playpen a regular file 0755, the others regular files 0644; no
+#      apparmor/playpen, apparmor/playpen-qualify,
+#      apparmor/qualify-with-test-profile.sh, playpen, REVISION and
+#      SHA256SUMS; directories 0755, playpen and the script regular files
+#      0755, the others regular files 0644; no
 #      other names or types (links included); sizes at most 128 MiB in all;
 #   3. extracts those members and checks SHA256SUMS and REVISION;
 #   4. reads playpen's ELF headers with od (coreutils) and refuses it
@@ -65,7 +67,7 @@ stream=$( { gzip -dc < "$tarball" || true; } | head -c $((max_stream + 1)) | wc 
 
 tar -tvzf "$tarball" > "$work/list" || die "cannot list $src"
 mapfile -t lines < "$work/list"
-[ "${#lines[@]}" -eq 6 ] || die "expected 6 members, found ${#lines[@]}:
+[ "${#lines[@]}" -eq 8 ] || die "expected 8 members, found ${#lines[@]}:
 $(cat "$work/list")"
 
 name=
@@ -81,6 +83,8 @@ declare -A want_perms=(
     ["$name/"]=drwxr-xr-x
     ["$name/apparmor/"]=drwxr-xr-x
     ["$name/apparmor/playpen"]=-rw-r--r--
+    ["$name/apparmor/playpen-qualify"]=-rw-r--r--
+    ["$name/apparmor/qualify-with-test-profile.sh"]=-rwxr-xr-x
     ["$name/playpen"]=-rwxr-xr-x
     ["$name/REVISION"]=-rw-r--r--
     ["$name/SHA256SUMS"]=-rw-r--r--
@@ -107,12 +111,13 @@ mkdir "$work/x"
 tar -xzf "$tarball" -C "$work/x" --no-same-owner || die "cannot extract $src"
 cd "$work/x/$name"
 
-# SHA256SUMS: exactly the three other files, in the format sha256sum writes.
+# SHA256SUMS: exactly the five other files, in the format sha256sum writes.
+files=(REVISION apparmor/playpen apparmor/playpen-qualify apparmor/qualify-with-test-profile.sh playpen)
 listed=$(sed -E 's/^[0-9a-f]{64}  //' SHA256SUMS | LC_ALL=C sort)
-[ "$(grep -c -E '^[0-9a-f]{64}  (REVISION|apparmor/playpen|playpen)$' SHA256SUMS)" -eq 3 ] \
-    && [ "$(wc -l < SHA256SUMS)" -eq 3 ] \
-    && [ "$listed" = "$(printf '%s\n' REVISION apparmor/playpen playpen)" ] \
-    || die "SHA256SUMS does not list exactly REVISION, apparmor/playpen and playpen:
+[ "$(grep -c -E '^[0-9a-f]{64}  (REVISION|apparmor/playpen|apparmor/playpen-qualify|apparmor/qualify-with-test-profile\.sh|playpen)$' SHA256SUMS)" -eq 5 ] \
+    && [ "$(wc -l < SHA256SUMS)" -eq 5 ] \
+    && [ "$listed" = "$(printf '%s\n' "${files[@]}" | LC_ALL=C sort)" ] \
+    || die "SHA256SUMS does not list exactly ${files[*]}:
 $(cat SHA256SUMS)"
 sha256sum --check --strict SHA256SUMS || die "a file in $name does not match SHA256SUMS"
 

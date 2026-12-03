@@ -1090,16 +1090,33 @@ impl Drop for FakeHost {
     }
 }
 
-/// The `AppArmor` profile a user namespace made by this test process runs
-/// under: on Ubuntu (`kernel.apparmor_restrict_unprivileged_userns = 1`)
-/// an unconfined process that makes one moves to `unprivileged_userns`,
-/// which denies every capability and mount, so the fake host cannot set
-/// itself up (`unshare: cannot change root filesystem propagation:
-/// Permission denied`). A process under the profile `playpen` may make
-/// them, and `playpen qualify` passes that profile to the tests it runs.
-/// `Some(reason)` only when the kernel names `unprivileged_userns`
-/// (bn-1mxw); anything else runs the test.
+/// Why `AppArmor` keeps the fake host from setting itself up, if it does.
+/// On Ubuntu (`kernel.apparmor_restrict_unprivileged_userns = 1`) an
+/// unconfined process that makes a user namespace moves to
+/// `unprivileged_userns`, which denies every capability and mount
+/// (`unshare: cannot change root filesystem propagation: Permission
+/// denied`); a process under `playpen//command`, which `playpen qualify`
+/// and its tests get from the profile `playpen` unless the test-only
+/// profile `playpen-qualify` is loaded, may not make one at all. Under
+/// `playpen-qualify` it may. `Some(reason)` only when the kernel names one
+/// of those two profiles (bn-1mxw, bn-3r94); anything else runs the test.
 fn fake_host_userns_confined() -> Option<String> {
+    const REMEDY: &str = "run it through `playpen qualify --profile native` with \
+         /usr/local/bin/playpen, started by apparmor/qualify-with-test-profile.sh of the \
+         release bundle, which loads the test-only AppArmor profile playpen-qualify only \
+         while qualify runs (README \"Qualify on Ubuntu\")";
+    let own = std::fs::read_to_string("/proc/self/attr/apparmor/current").unwrap_or_default();
+    if own
+        .trim_end()
+        .split(" (")
+        .next()
+        .is_some_and(|l| l.split("//&").any(|c| c == "playpen//command"))
+    {
+        return Some(format!(
+            "AppArmor refuses the fake host a user namespace: this test runs under {}; {REMEDY}",
+            own.trim()
+        ));
+    }
     let out = Command::new("unshare")
         .args(["--user", "cat", "/proc/self/attr/apparmor/current"])
         .stdin(Stdio::null())
@@ -1111,8 +1128,7 @@ fn fake_host_userns_confined() -> Option<String> {
     }
     Some(format!(
         "AppArmor confines the fake host's user namespace (profile {}): it needs one \
-         with capabilities, which the playpen profile gives; run it through \
-         `playpen qualify --profile native` with /usr/local/bin/playpen",
+         with capabilities, which the test profile playpen-qualify gives; {REMEDY}",
         label.trim()
     ))
 }
@@ -3866,7 +3882,10 @@ fn native_runs_the_command_under_the_system_call_filter() {
             "{check}: the default profile gives the filter's answer: {default:?}"
         );
     }
-    // Normally allowed, and allowed there.
+    // Normally allowed, and allowed there. Where the AppArmor profile
+    // `playpen` stacks `playpen//command` on the command (Ubuntu, bn-23ep),
+    // AppArmor refuses it a user namespace: EACCES, not the filter's EPERM.
+    let stacked = default_command_is_stacked();
     for check in [
         "unshare_user",
         "clone_newuser",
@@ -3874,12 +3893,38 @@ fn native_runs_the_command_under_the_system_call_filter() {
         "keyctl",
         "thread",
     ] {
+        let want = if stacked && matches!(check, "unshare_user" | "clone_newuser") {
+            "EACCES"
+        } else {
+            "ok"
+        };
         assert_eq!(
             default.get(check).map(String::as_str),
-            Some("ok"),
-            "{check}: {default:?}"
+            Some(want),
+            "{check} (command stacked with playpen//command: {stacked}): {default:?}"
         );
     }
+}
+
+/// Whether a default-profile command runs with the `AppArmor` profile
+/// `playpen//command` in its label, as it does under the shipped profile.
+fn default_command_is_stacked() -> bool {
+    let out = run(
+        "default",
+        &[
+            "--no-network",
+            "--",
+            "sh",
+            "-c",
+            "cat /proc/self/attr/current || true",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout)
+        .trim()
+        .split(" (")
+        .next()
+        .is_some_and(|l| l.split("//&").any(|c| c == "playpen//command"))
 }
 
 /// A Unix listener of the test's that counts the connections it accepted.

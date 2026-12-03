@@ -1963,7 +1963,23 @@ step 3):
    (Linux 7.1), so there the check is normally `untested`.
 
 Pretty output labels each check `ok` or `FAIL`. Text output places the check name first. Unrun checks are marked
-`untested`. Exit status 0 when the selected mode is demonstrated, 1
+`untested`. Doctor also warns, without changing its status, when the
+test-only AppArmor profile `playpen-qualify` (section 4.4.1) is loaded:
+pretty `WARN AppArmor test profile: ...`, text `AppArmor test profile
+warning ...`, and an entry `{"name", "detail"}` in the JSON array
+`warnings` (empty otherwise). The detail names the command that unloads
+it. Doctor learns this from `/sys/kernel/security/apparmor/profiles`, or,
+where only root may read that list or it is missing (unless
+`/sys/module/apparmor/parameters/enabled` says `N`), by asking for the profile on the exec
+of `playpen version` as qualify does (granted: loaded; `ENOENT`, no such
+profile or no `/proc/self/attr/apparmor`, and `EINVAL`, AppArmor not
+active for the process: not loaded). When it cannot tell (the list unreadable and the request refused
+otherwise, for example after the profile `playpen` was unloaded) and
+`kernel.apparmor_restrict_unprivileged_userns` is 1, the warning says it
+cannot tell and names the root check (`sudo grep '^playpen-qualify ('
+/sys/kernel/security/apparmor/profiles`) and the unload command. Without
+AppArmor's list of loaded profiles, or with the restriction off, an
+unknown state is no warning. Exit status 0 when the selected mode is demonstrated, 1
 otherwise. Existing JSON check objects retain `name`, `ok`, and `detail`.
 
 ### 4.4.1 `playpen qualify`
@@ -2115,8 +2131,21 @@ and the rest are kept. Four at a time keeps a
 run within the 64 subordinate-ID slots when other native runs share the
 host. The executable under test is the installed file this playpen runs
 from, at its canonical path, which must be named `playpen`. The tests run
-it at that path, so a host grant for the path (the AppArmor `userns` rule
-of an Ubuntu install) applies to them. At the start qualify sets inotify
+it at that path, so a host grant for the path (the AppArmor profile
+`playpen` of an Ubuntu install) applies to them. Where
+`kernel.apparmor_restrict_unprivileged_userns` is 1 and qualify itself
+runs under the profile `playpen` alone, that profile would stack
+`playpen//command`, which refuses user namespaces, on `cargo test` and
+everything it starts, the tests' own playpen included. There qualify asks
+AppArmor to start `cargo test` under the test-only profile
+`playpen-qualify` instead (`packaging/apparmor/playpen-qualify`, which
+`packaging/apparmor/qualify-with-test-profile.sh` loads only while
+qualify runs and unloads after; DESIGN.md, section "AppArmor"), when the kernel's list of loaded profiles
+(`/sys/kernel/security/apparmor/profiles`) shows it, or cannot be read.
+When the list does not show it, no case starts: each is `unsupported`
+with "missing prerequisite: the AppArmor test profile playpen-qualify is
+not loaded", and advice of type `missing-prerequisite` says the same.
+At the start qualify sets inotify
 watches on the file (`IN_ATTRIB`, `IN_MODIFY`, `IN_CLOSE_WRITE`,
 `IN_DELETE_SELF`, `IN_MOVE_SELF`) and on each directory above it up to `/`
 (`IN_CREATE`, `IN_DELETE`, `IN_MOVED_FROM`, `IN_MOVED_TO`, `IN_ATTRIB`; an
@@ -2212,7 +2241,11 @@ rev-parse C^{tree}`), `export_dir` (null when no export was made),
 `build_cache`, `toolchain_config` (the `path` and `sha256` of each of
 `CARGO_HOME/config` and `config.toml` that exists, for information),
 `modified`, `dirty_paths`,
-`dirty_count` and `test_threads`), `selection_check`, `rows` and
+`dirty_count`, `test_threads` and `apparmor`: `restricts_userns` (the
+setting above, null when absent), `label` (qualify's own AppArmor
+profile, null when unreadable), `test_profile` ("playpen-qualify") and
+`test_profile_state`: "not needed", "loaded", "not loaded" or
+"unknown: ..."), `selection_check`, `rows` and
 `advice`. `modified`, `dirty_paths` (the first 20) and `dirty_count`
 describe the working tree, not the tests: changed, untracked and ignored
 files other than `target/` (`git status --ignored=matching

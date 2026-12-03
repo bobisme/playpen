@@ -38,6 +38,12 @@ profile playpen @{playpen} flags=(attach_disconnected) {
   # command and everything it starts. The stack takes privileges away;
   # there is nothing to protect by scrubbing.
   change_profile unsafe /** -> &playpen//command,
+  # `playpen qualify` asks for the test-only profile playpen-qualify
+  # (apparmor/playpen-qualify) on the exec of the `cargo test` it starts.
+  # Unless an administrator has loaded that profile, the request fails
+  # and this rule allows nothing. unsafe: as above, the tests see the
+  # environment a plain `cargo test` gives them.
+  change_profile unsafe /** -> playpen-qualify,
 
   # Playpen starting itself again (cleanup, doctor's and run's probes)
   # keeps this profile.

@@ -416,7 +416,17 @@ stage_ubuntu2604hwe_trial() {
 #                  the check does not read, the system tools and a build
 #                  of the workload under the native profile with their
 #                  whole output, and the alternatives test of
-#                  tests/native.rs with the installed playpen (bn-10hk). The
+#                  tests/native.rs with the installed playpen (bn-10hk). On
+#                  Ubuntu the qualify runs have the test-only AppArmor
+#                  profile playpen-qualify loaded, and a third qualify runs
+#                  after it is unloaded (bn-3r94); with PLANT (a playpen
+#                  binary that does not ask for the test profile, put on
+#                  the inputs disk by workload-inputs) a fourth runs that
+#                  binary with the test profile loaded. The test profile
+#                  is loaded only by the bundle's
+#                  apparmor/qualify-with-test-profile.sh, whose fail-closed
+#                  checks (a nonzero exit, a kill, and a copy without its
+#                  traps as the planted negative) also run there. The
 #                  stage fails unless check:NAME passes on its results.
 #                  GUEST_CPUS and GUEST_MEM (MiB) size the guest (default
 #                  16 and 32768)
@@ -431,6 +441,7 @@ BONES=${BONES:-$HOME/src/bones}
 BONES_REV=86de2f863a238399b96d3c1392a4705bd433e3aa # tests/acceptance.rs, spec 4.4.1
 TOOLCHAIN=${TOOLCHAIN:-stable-x86_64-unknown-linux-gnu}
 ORT_CACHE=${ORT_CACHE:-$HOME/.cache/ort.pyke.io}
+PLANT=${PLANT:-}
 ARCH_TOOLS="gcc binutils make pkgconf git rustup python"
 UBUNTU_TOOLS="build-essential libssl-dev pkgconf git rustup python3"
 UBUNTU_README="uidmap nftables passt"
@@ -555,6 +566,12 @@ stage_workload_inputs() {
         cp "$reg/cache/$idx/$crate-$rev.crate" "$w/cargo/registry/cache/$idx/"
     done <"$w/tmp/crates.txt"
     cp -a "$ORT_CACHE" "$w/ort.pyke.io"
+    # A planted playpen for the Ubuntu guests' plant phase (bn-3r94), if
+    # given: one that does not ask for the test profile.
+    if [ -n "$PLANT" ]; then
+        mkdir -p "$w/plant"
+        install -m 0755 "$PLANT" "$w/plant/playpen"
+    fi
     {
         echo "playpen $REV; bones $BONES_REV"
         sha256sum "$w"/bundle/*.tar.gz "$w"/git/*.bundle | sed "s,$w/,,"
@@ -562,6 +579,7 @@ stage_workload_inputs() {
         "$w/rustup/toolchains/$TOOLCHAIN/bin/cargo" -V
         echo "crates: $(wc -l <"$w/tmp/crates.txt") from both Cargo.lock files"
         echo "ONNX Runtime cache: $(du -sh "$w/ort.pyke.io" | cut -f1), $(find "$w/ort.pyke.io" -type f | wc -l) files"
+        [ -z "$PLANT" ] || echo "plant: $(sha256sum "$w/plant/playpen" | cut -d' ' -f1)"
     } | tee "$w/MANIFEST.txt"
     rm -r "$w/tmp"
     local size
@@ -594,6 +612,7 @@ workload_data() {
     mkdir -p "$d"
     install -m 0755 "$HERE/guest/workload-root.sh" "$d/trial-root.sh"
     install -m 0755 "$HERE/guest/workload-user.sh" "$d/"
+    install -m 0644 "$HERE/guest/doctor-warnings.py" "$d/"
     case $distro in
     arch)
         mkdir -p "$d/pkgs"
@@ -640,25 +659,41 @@ workload_boot() {
 #   the driver's revision and a WORKLOAD-bones-offline row;
 # - in the second run that row is unsupported, each case and an advice of
 #   type missing-prerequisite naming the ONNX Runtime download cache.
-# A nonzero qualify is a result, not a failure of the stage. No qualify
-# pass is asserted on Ubuntu: under the AppArmor profile (bn-23ep) the
-# fake-host cases cannot create the user namespaces they need (bn-1mxw).
+# - on Ubuntu (bn-3r94): the qualify phase ran under the bundle's
+#   qualify-with-test-profile.sh, which exited 0; inside it the kernel
+#   listed "playpen-qualify (enforce)", after it "not loaded"; with
+#   it, the first qualify passed OBJ-02 and reported the test profile
+#   loaded; `unshare -Ur` in a run still failed; without it, qualify
+#   passed no row, reported it not loaded and every case named it, and
+#   the plain cargo test of the fake host printed SKIPPED naming it; and
+#   the fail-closed checks of check_fail_closed_results passed.
+# A nonzero qualify is a result, not a failure of the stage.
 check_workload_results() {
-    local r=$1 bad=() name code line distro want
-    marker() { grep "^$1=" "$r/result.txt" | tail -1 | cut -d= -f2-; }
+    local r=$1 bad=() name code line distro want phases
+    marker() { grep "^$1=" "$r/result.txt" | tail -1 | cut -d= -f2- || true; }
     distro=$(grep '^distro: ' "$r/guest.txt" | cut -d' ' -f2) || true
     echo "check $r (${distro:-unknown distro}):"
-    for name in workload-setup systemd-run tools apparmor-parser apparmor; do
+    phases="qualify evidence"
+    [ "$distro" = Ubuntu ] && phases="qualify negative evidence"
+    for name in workload-setup tools apparmor-parser apparmor apparmor-test-loaded \
+        apparmor-test-wrapper apparmor-test-unloaded plant-apparmor-test-loaded plant-restored; do
         line=$(marker "$name") || true
         echo "  $name: ${line:-absent}"
     done
     [ "$(marker workload-setup)" = ok ] || bad+=("setup is not ok")
-    [ "$(marker systemd-run)" = 0 ] || bad+=("systemd-run did not exit 0")
+    for name in $phases; do
+        line=$(marker "systemd-run:$name") || true
+        echo "  systemd-run:$name: ${line:-absent}"
+        [ "$line" = 0 ] || bad+=("systemd-run of phase $name did not exit 0")
+    done
     case $(marker tools) in ok:*) ;; *) bad+=("the required tools were not all present") ;; esac
     case $distro in
     Ubuntu)
         [ "$(marker apparmor-parser)" = 0 ] || bad+=("apparmor_parser did not exit 0")
         [ "$(marker apparmor)" = "loaded playpen (enforce)" ] || bad+=("the profile playpen is not shown loaded in enforce mode")
+        [ "$(marker apparmor-test-loaded)" = "playpen-qualify (enforce)" ] || bad+=("the test profile is not shown loaded inside qualify-with-test-profile.sh")
+        [ "$(marker apparmor-test-wrapper)" = 0 ] || bad+=("qualify-with-test-profile.sh of the qualify phase did not exit 0")
+        [ "$(marker apparmor-test-unloaded)" = "not loaded" ] || bad+=("the test profile is still shown loaded after qualify-with-test-profile.sh")
         ;;
     Arch)
         [ "$(marker apparmor)" = "not applicable" ] || bad+=("apparmor is not recorded as not applicable")
@@ -700,11 +735,291 @@ check_workload_results() {
         "$r/user/qualify-without-onnx-cache.out" >/dev/null; then
         bad+=("the second run's workload row does not report the missing ONNX Runtime download cache alone")
     fi
+    [ "$distro" = Ubuntu ] && check_test_profile_results "$r"
     if [ ${#bad[@]} -gt 0 ]; then
         printf '  FAILED: %s\n' "${bad[@]}"
         return 1
     fi
     echo "  complete"
+}
+
+# The rows of `qualify --profile native` (src/qualification/profile.rs,
+# NATIVE_ROWS), each implemented.
+NATIVE_ROW_IDS="ADM-01 ADM-02 OBJ-01 OBJ-02 OBJ-03-inherited-descriptors NET-03-filter NET-03-host-unix-sockets LIFE-01 LIFE-02-memory-tasks WORKLOAD-bones-offline"
+
+# check_test_profile_results DIR: the bn-3r94 part of
+# check_workload_results on Ubuntu; adds to its bad.
+# - With the test profile loaded, qualify exited 0 with ok true, the
+#   selection check passed, every row of NATIVE_ROW_IDS is there exactly
+#   once and passed with every case passed, no other row, and it reported
+#   the test profile loaded.
+# - Without it: qualify exited nonzero with ok false and reported the
+#   test profile not loaded; every row of NATIVE_ROW_IDS is there exactly
+#   once and no other, each unsupported with a nonempty result for exactly
+#   each of its expected cases, each unsupported with "missing
+#   prerequisite: the AppArmor test profile playpen-qualify is not
+#   loaded", and a missing-prerequisite advice names it.
+# - unshare -Ur in a run: the run started (playpen reported the command's
+#   exit), the command's label holds playpen//command, and unshare printed
+#   Permission denied.
+# - The fake host's plain cargo test printed SKIPPED naming playpen-qualify.
+# - With a plant (PLANT given here, or plant=staged in the guest's result):
+#   its phase ran (systemd-run:plant=0) under qualify-with-test-profile.sh
+#   (exit 0; the kernel listed the test profile inside, not after), the
+#   bundle's binary went back, and its qualify exited
+#   nonzero with ok false, the selection check not passed and no row
+#   passed, OBJ-02 failed.
+check_test_profile_results() {
+    local r=$1 u=$1/user code want
+    exit_of() { awk -v n="$1" '$1 == n && $2 ~ /^[0-9]+$/ {print $2}' "$u/exit-codes.txt" | tail -1; }
+    rowstat() { jq -r --arg id "$2" '.rows[] | select(.id == $id) | .status' "$u/$1.out"; }
+    want=$(printf '%s\n' $NATIVE_ROW_IDS | jq -R . | jq -s -c 'sort')
+    if [ ! -s "$u/qualify.out" ]; then
+        bad+=("qualify.out absent or empty")
+    else
+        code=$(exit_of qualify)
+        echo "  qualify (test profile loaded): exit ${code:-absent}, ok=$(jq -r .ok "$u/qualify.out"), selection $(jq -r .selection_check.status "$u/qualify.out"), apparmor $(jq -c .driver.apparmor "$u/qualify.out")"
+        jq -r '.rows[] | "    \(.id) \(.status)"' "$u/qualify.out"
+        [ "$code" = 0 ] || bad+=("qualify with the test profile loaded exited ${code:-absent}, not 0")
+        jq -e --argjson want "$want" '(.ok == true)
+            and (.selection_check.status == "passed")
+            and ([.rows[].id] | sort) == $want
+            and all(.rows[]; .status == "passed" and (.results | length > 0)
+                    and all(.results[]; .status == "passed"))' \
+            "$u/qualify.out" >/dev/null ||
+            bad+=("with the test profile loaded, qualify is not ok, the selection check did not pass, or a row is missing, repeated, extra or not passed")
+        jq -e '.driver.apparmor.test_profile_state | startswith("loaded")' "$u/qualify.out" >/dev/null ||
+            bad+=("qualify did not report the test profile loaded")
+    fi
+    if [ ! -s "$u/qualify-without-test-profile.out" ]; then
+        bad+=("qualify-without-test-profile.out absent or empty")
+    else
+        echo "  qualify-without-test-profile: ok=$(jq -r .ok "$u/qualify-without-test-profile.out"), apparmor $(jq -c .driver.apparmor "$u/qualify-without-test-profile.out")"
+        jq -r '.rows[] | "    \(.id) \(.status): \(.detail | .[0:160])"' "$u/qualify-without-test-profile.out"
+        code=$(exit_of qualify-without-test-profile)
+        echo "  qualify-without-test-profile exit: ${code:-absent}"
+        case $code in '' | 0) bad+=("qualify without the test profile exited ${code:-absent}, not nonzero") ;; esac
+        # Every row of NATIVE_ROW_IDS once and no other; each unsupported,
+        # with a result for exactly each of its expected cases, each
+        # unsupported for the missing test profile (review th-237iu3).
+        jq -e --argjson want "$want" '(.ok == false)
+            and (.driver.apparmor.test_profile_state | startswith("not loaded"))
+            and ([.rows[].id] | sort) == $want
+            and all(.rows[]; .status == "unsupported"
+                and (.cases | length > 0) and (.results | length > 0)
+                and ([.results[] | {suite, test}] | sort) == ([.cases[] | {suite, test}] | sort)
+                and all(.results[]; .status == "unsupported"
+                    and (.detail | startswith("missing prerequisite: the AppArmor test profile playpen-qualify is not loaded"))))
+            and any(.advice[]; .type == "missing-prerequisite" and (.message | contains("playpen-qualify")))' \
+            "$u/qualify-without-test-profile.out" >/dev/null ||
+            bad+=("without the test profile, the report is not every native row once, each unsupported with a result for each of its cases naming the missing playpen-qualify")
+    fi
+    code=$(exit_of run-unshare)
+    echo "  run-unshare exit: ${code:-absent}: $(tr '\n' ' ' <"$u/run-unshare.err")"
+    echo "  run-label: $(tr '\n' ' ' <"$u/run-label.out")"
+    echo "  outside-unshare exit: $(exit_of outside-unshare): $(tr '\n' ' ' <"$u/outside-unshare.out") $(tr '\n' ' ' <"$u/outside-unshare.err")"
+    echo "  outside-unshare-label: $(tr '\n' ' ' <"$u/outside-unshare-label.out")"
+    case $code in '' | 0) bad+=("unshare -Ur in a run did not fail with the test profile loaded") ;; esac
+    grep -q '^playpen: command exited with status [1-9]' "$u/run-unshare.err" ||
+        bad+=("the run of unshare -Ur did not start its command (no 'command exited' line)")
+    grep -q '^unshare: unshare failed: Permission denied$' "$u/run-unshare.err" ||
+        bad+=("unshare in the run did not fail with Permission denied")
+    [ "$(exit_of run-label)" = 0 ] && grep -q 'playpen//command' "$u/run-label.out" ||
+        bad+=("the run's command label does not hold playpen//command")
+    if cat "$u/fake-host-test.out" "$u/fake-host-test.err" | grep -q 'SKIPPED: .*playpen-qualify'; then
+        echo "  fake-host-test: $(cat "$u/fake-host-test.out" "$u/fake-host-test.err" | grep -o 'SKIPPED: .*' | head -1 | cut -c1-200)"
+    else
+        bad+=("the plain cargo test of the fake host did not print SKIPPED naming playpen-qualify")
+    fi
+    if [ -n "$PLANT" ] || [ "$(marker plant)" = staged ]; then
+        echo "  plant: staged=$(marker plant), systemd-run:plant=$(marker systemd-run:plant), loaded=$(marker plant-apparmor-test-loaded), unloaded=$(marker plant-apparmor-test-unloaded), restored=$(marker plant-restored)"
+        [ "$(marker plant)" = staged ] || bad+=("PLANT was given but the guest did not stage it")
+        [ "$(marker systemd-run:plant)" = 0 ] || bad+=("systemd-run of phase plant did not exit 0")
+        [ "$(marker plant-apparmor-test-loaded)" = "playpen-qualify (enforce)" ] || bad+=("the test profile is not shown loaded for the plant")
+        [ "$(marker plant-apparmor-test-wrapper)" = 0 ] || bad+=("qualify-with-test-profile.sh of the plant phase did not exit 0")
+        [ "$(marker plant-apparmor-test-unloaded)" = "not loaded" ] || bad+=("the test profile is still shown loaded after the plant")
+        [ "$(marker plant-restored)" = ok ] || bad+=("the bundle's binary was not put back after the plant")
+        code=$(exit_of qualify-plant)
+        if [ ! -s "$u/qualify-plant.out" ]; then
+            bad+=("qualify-plant.out absent or empty")
+        else
+            echo "  qualify-plant (no request; test profile loaded): exit ${code:-absent}, ok=$(jq -r .ok "$u/qualify-plant.out"), selection $(jq -r .selection_check.status "$u/qualify-plant.out"), OBJ-02 $(rowstat qualify-plant OBJ-02)"
+            jq -r '.rows[] | "    \(.id) \(.status): \(.detail | .[0:160])"' "$u/qualify-plant.out"
+            case $code in '' | 0) bad+=("the plant's qualify exited ${code:-absent}, not nonzero") ;; esac
+            jq -e '(.ok == false)
+                and (.selection_check.status != "passed")
+                and ([.rows[] | select(.status == "passed")] | length == 0)
+                and ([.rows[] | select(.id == "OBJ-02")][0].status == "failed")' \
+                "$u/qualify-plant.out" >/dev/null ||
+                bad+=("the plant's qualify passed something: ok, the selection check or a row, or OBJ-02 did not fail")
+        fi
+    fi
+    echo "  restrict-unprivileged-unconfined: $(marker restrict-unprivileged-unconfined)"
+    check_fail_closed_results "$r"
+}
+
+# check_fail_closed_results DIR: the fail-closed checks of the bundle's
+# qualify-with-test-profile.sh (th-2xmfoo); adds to check_workload_results'
+# bad.
+# - A command that exits 7 inside the script: the kernel listed the test
+#   profile inside; the script exited 7; after it the profile is not
+#   loaded.
+# - The script killed with TERM while cargo test ran under the test
+#   profile (a process labelled playpen-qualify was seen): it stopped the
+#   command's process group (its message, no kill error, at most 60 s to
+#   exit), it exited 143,
+#   the profile is not loaded after, none of the test user's processes is
+#   left (its user manager aside), and doctor then warns of nothing.
+# - SIGKILL of the script mid-qualify (th-3ep0dg): the keeper unloaded
+#   the profile within 5 s, and doctor then warns of nothing.
+# - A same-UID process that the command detaches opens the FIFO by path
+#   and holds it (th-1052hn): when the command exits 0 the script exits 0
+#   within 20 s and the profile is not loaded; after SIGKILL of the script
+#   the keeper unloads within 5 s and doctor warns of nothing.
+# - Planted negative: a copy whose keeper has no PID check; with the
+#   holder, the profile stays loaded 15 s after SIGKILL of the script and
+#   doctor warns naming the unload command; when the holder is stopped
+#   the keeper unloads within 10 s and doctor warns of nothing.
+# - Planted negative: the keeper killed with SIGKILL: the script says the
+#   keeper did not answer and exits 3, the profile stays loaded, doctor
+#   warns naming the unload command, that command (as root) unloads it,
+#   and doctor then warns of nothing.
+# - Every run of the script made one sudo call, the keeper's start, and
+#   none at teardown (th-3ep0dg).
+# - A command that ignores TERM, and one stopped that ignores it
+#   (th-3fgwwg): unloaded within 2 s of the TERM to the script, exit 143
+#   within 20 s, nothing left.
+check_fail_closed_results() {
+    local r=$1 name
+    for name in exit7-inside exit7-wrapper exit7-after kill-running kill-wrapper kill-seconds kill-after \
+        kill-leftover kill-doctor sigkill-running sigkill-unloaded-within sigkill-wrapper sigkill-leftover \
+        sigkill-doctor reopen-exit-wrapper reopen-exit-seconds reopen-exit-after reopen-exit-holds \
+        reopen-kill-holds reopen-kill-before reopen-kill-unloaded-within reopen-kill-doctor \
+        nolive-checks nolive-holds nolive-before nolive-after nolive-doctor \
+        nolive-released-unloaded-within nolive-doctor-after keeperkill-keeper keeperkill-wrapper \
+        keeperkill-said keeperkill-after keeperkill-doctor keeperkill-remove keeperkill-removed \
+        keeperkill-doctor-after; do
+        echo "  failclosed-$name: $(marker "failclosed-$name")"
+    done
+    [ "$(marker failclosed-exit7-inside)" = "playpen-qualify (enforce)" ] || bad+=("exit 7: the test profile was not loaded inside the script")
+    [ "$(marker failclosed-exit7-wrapper)" = 7 ] || bad+=("exit 7: the script did not exit 7")
+    [ "$(marker failclosed-exit7-after)" = "not loaded" ] || bad+=("exit 7: the test profile is still loaded after the script")
+    case $(marker failclosed-kill-running) in '' | 0 | *[!0-9]*) bad+=("kill: no process ran under playpen-qualify before the kill") ;; esac
+    [ "$(marker failclosed-kill-wrapper)" = 143 ] || bad+=("kill: the script did not exit 143")
+    # It stopped the command's process group at once: it said so, its kill
+    # printed no error, and it exited within 60 s of the TERM (a qualify
+    # left to finish takes minutes).
+    grep -q '^qualify-with-test-profile: stopping the command (process group [0-9]*)$' "$r/kill-qualify.err" ||
+        bad+=("kill: the script did not say it stopped the command's process group")
+    if grep ': kill: ' "$r/kill-qualify.err"; then bad+=("kill: the script's kill of the process group failed"); fi
+    case $(marker failclosed-kill-seconds) in
+    [0-9] | [1-5][0-9] | 60) ;;
+    *) bad+=("kill: the script took $(marker failclosed-kill-seconds) s, not at most 60, to exit after TERM") ;;
+    esac
+    [ "$(marker failclosed-kill-after)" = "not loaded" ] || bad+=("kill: the test profile is still loaded after the killed script")
+    [ "$(marker failclosed-kill-leftover)" = 0 ] || {
+        bad+=("kill: processes of the killed qualify were left")
+        if [ -r "$r/failclosed-kill-leftover.txt" ]; then cut -c1-200 "$r/failclosed-kill-leftover.txt"; fi
+    }
+    [ "$(marker failclosed-kill-doctor)" = none ] || bad+=("kill: doctor warned after the script unloaded the profile")
+    local warned="AppArmor test profile (names the unload command)"
+    case $(marker failclosed-sigkill-running) in '' | 0 | *[!0-9]*) bad+=("sigkill: no process ran under playpen-qualify before the kill") ;; esac
+    case $(marker failclosed-sigkill-unloaded-within) in
+    [0-5]) ;;
+    *) bad+=("sigkill: the keeper did not unload the test profile within 5 s of SIGKILL of the script") ;;
+    esac
+    [ "$(marker failclosed-sigkill-doctor)" = none ] || bad+=("sigkill: doctor warned after the keeper unloaded")
+    local loaded="playpen-qualify (enforce)"
+    [ "$(marker failclosed-reopen-exit-holds)" = 1 ] || bad+=("reopen, exit: the holder did not hold the FIFO")
+    [ "$(marker failclosed-reopen-exit-wrapper)" = 0 ] || bad+=("reopen, exit: the script did not exit 0")
+    case $(marker failclosed-reopen-exit-seconds) in
+    [0-9] | 1[0-9] | 20) ;;
+    *) bad+=("reopen, exit: the script took $(marker failclosed-reopen-exit-seconds) s, not at most 20") ;;
+    esac
+    [ "$(marker failclosed-reopen-exit-after)" = "not loaded" ] || bad+=("reopen, exit: the test profile is still loaded after the script")
+    [ "$(marker failclosed-reopen-kill-holds)" = 1 ] || bad+=("reopen, SIGKILL: the holder did not hold the FIFO")
+    [ "$(marker failclosed-reopen-kill-before)" = "$loaded" ] || bad+=("reopen, SIGKILL: the test profile was not loaded before the kill")
+    case $(marker failclosed-reopen-kill-unloaded-within) in
+    [0-5]) ;;
+    *) bad+=("reopen, SIGKILL: the keeper did not unload within 5 s while another process held the FIFO") ;;
+    esac
+    [ "$(marker failclosed-reopen-kill-doctor)" = none ] || bad+=("reopen, SIGKILL: doctor warned after the keeper unloaded")
+    [ "$(marker failclosed-nolive-checks)" = 0 ] || bad+=("liveness plant: the copy still checks the PID")
+    [ "$(marker failclosed-nolive-holds)" = 1 ] || bad+=("liveness plant: the holder did not hold the FIFO")
+    [ "$(marker failclosed-nolive-before)" = "$loaded" ] || bad+=("liveness plant: the test profile was not loaded before the kill")
+    [ "$(marker failclosed-nolive-after)" = "$loaded" ] || bad+=("liveness plant: the profile did not stay loaded while the holder held the FIFO (the plant did not show)")
+    [ "$(marker failclosed-nolive-doctor)" = "$warned" ] || bad+=("liveness plant: doctor did not warn naming the unload command")
+    case $(marker failclosed-nolive-released-unloaded-within) in
+    [0-9] | 10) ;;
+    *) bad+=("liveness plant: the keeper did not unload within 10 s of the holder's end") ;;
+    esac
+    [ "$(marker failclosed-nolive-doctor-after)" = none ] || bad+=("liveness plant: doctor still warned after the unload")
+    [ "$(marker failclosed-keeperkill-keeper)" = gone ] || bad+=("keeper plant: the keeper was not killed")
+    [ "$(marker failclosed-keeperkill-wrapper)" = 3 ] || bad+=("keeper plant: the script did not exit 3")
+    [ "$(marker failclosed-keeperkill-said)" = "no answer" ] || bad+=("keeper plant: the script did not say the keeper did not answer")
+    [ "$(marker failclosed-keeperkill-after)" = "playpen-qualify (enforce)" ] || bad+=("keeper plant: the profile did not stay loaded (the plant did not show)")
+    [ "$(marker failclosed-keeperkill-doctor)" = "$warned" ] || bad+=("keeper plant: doctor did not warn naming the unload command")
+    [ "$(marker failclosed-keeperkill-remove)" = 0 ] && [ "$(marker failclosed-keeperkill-removed)" = "not loaded" ] ||
+        bad+=("keeper plant: the unload command doctor names did not unload the test profile")
+    [ "$(marker failclosed-keeperkill-doctor-after)" = none ] || bad+=("keeper plant: doctor still warned after the unload")
+    # th-1haite: the bundle's file replaced or deleted after the load:
+    # the command saw the profile loaded (its output, 1, is not checked:
+    # exit 0 is), the script exited 0, playpen-qualify is not loaded after,
+    # pp-other still is. A file declaring pp-other too: refused, exit 1,
+    # nothing loaded. As root the keeper ignored PLAYPEN_QUALIFY_APPARMOR
+    # (loaded by the real list, unloaded by the real .remove); the plant
+    # that honours it says unloaded while the kernel still lists it.
+    local c k
+    for c in replace delete; do
+        echo "  failclosed-file$c: exit $(marker "failclosed-file$c-wrapper"), after $(marker "failclosed-file$c-after"), pp-other $(marker "failclosed-file$c-other")"
+        [ "$(marker "failclosed-file$c-wrapper")" = 0 ] || bad+=("file $c: the script did not exit 0")
+        [ "$(marker "failclosed-file$c-after")" = "not loaded" ] || bad+=("file $c: playpen-qualify is still loaded after the script")
+        [ "$(marker "failclosed-file$c-other")" = 1 ] || bad+=("file $c: pp-other is no longer loaded")
+    done
+    echo "  failclosed-two: exit $(marker failclosed-two-wrapper), said $(marker failclosed-two-said), after $(marker failclosed-two-after)"
+    [ "$(marker failclosed-two-wrapper)" = 1 ] || bad+=("two profiles: the script did not exit 1")
+    [ "$(marker failclosed-two-said)" = refused ] || bad+=("two profiles: the keeper did not refuse the file")
+    [ "$(marker failclosed-two-after)" = "not loaded" ] || bad+=("two profiles: playpen-qualify is loaded")
+    for k in gate nogate; do
+        echo "  failclosed-$k: status $(marker "failclosed-$k-status"), during $(marker "failclosed-$k-during"), verdict $(marker "failclosed-$k-verdict"), after $(marker "failclosed-$k-after"), fake .remove '$(marker "failclosed-$k-fake-remove")'"
+    done
+    [ "$(marker failclosed-gate-status)" = loaded ] || bad+=("env gate: the keeper as root did not read the real list")
+    [ "$(marker failclosed-gate-during)" = "playpen-qualify (enforce)" ] || bad+=("env gate: the profile was not loaded")
+    [ "$(marker failclosed-gate-verdict)" = unloaded ] && [ "$(marker failclosed-gate-after)" = "not loaded" ] ||
+        bad+=("env gate: the keeper as root did not unload through the real .remove")
+    [ "$(marker failclosed-nogate-fixed)" = 0 ] || bad+=("env plant: the copy still fixes the path as root")
+    [ "$(marker failclosed-nogate-status)" = load-failed ] || bad+=("env plant: the keeper did not take the fake list (the plant did not show)")
+    [ "$(marker failclosed-nogate-after)" = "playpen-qualify (enforce)" ] || bad+=("env plant: the profile was not left loaded (the plant did not show)")
+    [ "$(marker failclosed-other-end)" = 1 ] || bad+=("pp-other was not loaded at the end")
+    # One sudo call for each run of the script, the keeper's start.
+    for name in qualify failclosed-exit7 failclosed-stubborn failclosed-stopped failclosed-kill \
+        failclosed-sigkill failclosed-reopen-exit failclosed-reopen-kill failclosed-nolive \
+        failclosed-keeperkill failclosed-filereplace failclosed-filedelete; do
+        echo "  $name: sudo calls $(marker "$name-sudo"): $(marker "$name-sudo-args")"
+        case $(marker "$name-sudo"):$(marker "$name-sudo-args") in
+        "1:sh "*".sh --keeper playpen-qualify "[0-9]*" 21600;") ;;
+        *) bad+=("$name: not exactly one sudo call, the keeper's start") ;;
+        esac
+    done
+    # A command that ignores TERM, or is stopped and ignores it
+    # (th-3fgwwg): the profile was loaded before the TERM and gone within
+    # 2 s of it, long before the KILL at 10 s; the script exited 143 within
+    # 20 s; nothing of the command was left.
+    for name in stubborn stopped; do
+        echo "  failclosed-$name: before $(marker "failclosed-$name-before"), unloaded within $(marker "failclosed-$name-unloaded-within") s, exit $(marker "failclosed-$name-wrapper") after $(marker "failclosed-$name-seconds") s, after $(marker "failclosed-$name-after"), left $(marker "failclosed-$name-left")"
+        [ "$(marker "failclosed-$name-before")" = "playpen-qualify (enforce)" ] || bad+=("$name: the test profile was not loaded before the TERM")
+        case $(marker "failclosed-$name-unloaded-within") in
+        0 | 1 | 2) ;;
+        *) bad+=("$name: the test profile was not unloaded within 2 s of the TERM") ;;
+        esac
+        [ "$(marker "failclosed-$name-wrapper")" = 143 ] || bad+=("$name: the script did not exit 143")
+        case $(marker "failclosed-$name-seconds") in
+        [0-9] | 1[0-9] | 20) ;;
+        *) bad+=("$name: the script took more than 20 s to exit") ;;
+        esac
+        [ "$(marker "failclosed-$name-after")" = "not loaded" ] || bad+=("$name: the test profile is loaded after the script")
+        [ "$(marker "failclosed-$name-left")" = 0 ] || bad+=("$name: the command was left running")
+    done
 }
 
 stage_arch_workload() {

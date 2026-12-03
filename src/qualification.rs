@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 mod profile;
 
 pub use profile::Profile;
-pub(crate) use profile::{list as list_profile, run as run_profile};
+pub(crate) use profile::{
+    TEST_PROFILE, host_test_profile_loaded, list as list_profile, run as run_profile,
+};
+#[cfg(test)]
+pub(crate) use profile::{test_profile_loaded, test_profile_loaded_here};
 use std::process::Command;
 
 use serde::Serialize;

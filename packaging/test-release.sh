@@ -84,13 +84,19 @@ forge() {
 resum() { find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum -- > ../SHA256SUMS.new && mv ../SHA256SUMS.new SHA256SUMS; }
 
 t=$(forge extra sh -c 'echo extra > NOTES')
-expect_failure "forged bundle with an extra member" "expected 6 members" \
+expect_failure "forged bundle with an extra member" "expected 8 members" \
     "$verify" "$t" "$(digest_of "$t")" "$rev"
 t=$(forge symlink sh -c 'rm REVISION && ln -s /etc/hostname REVISION')
 expect_failure "forged bundle with a symlink member" "not a regular file or a directory" \
     "$verify" "$t" "$(digest_of "$t")" "$rev"
 t=$(forge tampered sh -c 'echo "# changed" >> apparmor/playpen')
 expect_failure "changed apparmor/playpen, SHA256SUMS not regenerated" "does not match SHA256SUMS" \
+    "$verify" "$t" "$(digest_of "$t")" "$rev"
+t=$(forge tampered-script sh -c 'echo "exit 0" >> apparmor/qualify-with-test-profile.sh')
+expect_failure "changed apparmor/qualify-with-test-profile.sh, SHA256SUMS not regenerated" "does not match SHA256SUMS" \
+    "$verify" "$t" "$(digest_of "$t")" "$rev"
+t=$(forge script-mode chmod 0644 apparmor/qualify-with-test-profile.sh)
+expect_failure "apparmor/qualify-with-test-profile.sh not executable" "expected -rwxr-xr-x" \
     "$verify" "$t" "$(digest_of "$t")" "$rev"
 t=$(forge big truncate -s 130M playpen)
 expect_failure "forged bundle expanding past the size limit" "expands to more than" \

@@ -722,6 +722,222 @@ With the binary made `root:pp-users` mode 0750, the test user (not in
 the group) got `runuser: failed to execute /usr/local/bin/playpen:
 Permission denied`.
 
+## 8. `qualify` on Ubuntu with the test-only AppArmor profile (bn-3r94)
+
+Under the profile of section 7, `qualify` (Playpen itself, label
+`playpen`) starts `cargo test` with `playpen//command` stacked on it. So
+does every test binary, and so does the playpen the tests run, and none
+of them may create a user namespace. `packaging/apparmor/playpen-qualify`
+is a second profile for `qualify` alone (DESIGN.md, "AppArmor"; README
+"Qualify on Ubuntu"). On 2026-12-02 the `ubuntu2610-workload` and
+`ubuntu2604hwe-workload` stages ran with the bundle of `97ab568` (SHA-256
+`b7951f01…24e590`) and `PLANT`, a static build of `f30470c` with
+`qualify`'s request for the test profile removed (binary
+`6fad8b67…24e5624`). Guests: 26.10 (7.3.0-11-generic) and 26.04.1 LTS on
+the HWE kernel (7.3.0-10-generic), 12 CPUs, 16 GiB, no network device.
+`workload-root.sh` loaded the release profile, then the test profile for
+the qualify phase (`apparmor_parser -r`, exit 0; the kernel's list showed
+`playpen-qualify (enforce)`). It unloaded it after (`-R`, exit 0; `not
+loaded`) and ran the negative phase. Then it loaded it again for the
+plant, put the bundle's binary back (`cmp` equal) and unloaded it. Both
+guests gave the same results, and `check:NAME` passed on both:
+
+| Step | Result |
+|---|---|
+| `qualify` with the test profile loaded | exit 0 (250 s on 26.10, 215 s on 26.04 HWE), `ok: true`, every row `passed`, OBJ-02 and `WORKLOAD-bones-offline` included; `driver.apparmor`: label `playpen`, restriction on, `loaded: the request for it was granted (the list of loaded profiles is unreadable: Permission denied (os error 13))` |
+| the same without the ONNX Runtime cache | the workload row `unsupported`, naming the cache, as in section 6 |
+| `run --no-network -- unshare -Ur grep CapEff /proc/self/status`, test profile loaded | exit 1, `unshare: unshare failed: Permission denied`; the command's label `playpen//&playpen//command (enforce)` |
+| the test user's own `unshare -Ur grep CapEff /proc/self/status`, loaded | exit 1, `unshare: write failed /proc/self/uid_map: Operation not permitted`; `unshare --user` gets `unprivileged_userns (enforce)` |
+| `qualify` after the test profile was unloaded (the planted missing prerequisite) | exit 1, `ok: false`, every case of every row `unsupported` with `missing prerequisite: the AppArmor test profile playpen-qualify is not loaded (AppArmor answered the request for it with: No such file or directory (os error 2))`, the same advice; `test_profile_state` `not loaded`. The kernel logged `apparmor="DENIED" operation="change_onexec" info="label not found" error=-2 profile="playpen" name="playpen-qualify"` |
+| plain `cargo test` of the bind-alias case, unloaded | exit 0, `SKIPPED: AppArmor confines the fake host's user namespace (profile unprivileged_userns (enforce)): it needs one with capabilities, which the test profile playpen-qualify gives; …` |
+| `PLANT` (no request) with the test profile loaded | exit 1, every row `failed`, for example ADM-02 with `playpen: cannot create a user and network namespace (EACCES: Permission denied)`: what `qualify` gives under the stack without this change |
+
+The playpen that the tests started ran as `playpen//&playpen-qualify`.
+The kernel names that label as the peer of pasta's refused `SIGTERM`, the
+denial that section 7 records. Serial logs `db30cb94…` (26.10),
+`344abab4…` (26.04 HWE).
+
+A first 26.10 guest, with the bundle of `f30470c` (`75c47178…`), found
+two defects, fixed in `66c664a`. Pasta was covered only by the test
+profile's `all,`, and `native_sees_only_the_root_playpen_built` failed
+with `pasta did not come up (signal: 11 (SIGSEGV))` and `apparmor="DENIED"
+operation="file_mmap" profile="pasta" name="/usr/bin/pasta.avx2"`. The
+profile now starts pasta unconfined (`ux`), as `playpen` does. Also,
+`native_runs_the_command_under_the_system_call_filter` expected the
+default profile's command to create a user namespace (`unshare_user:
+ok`), which the profile of section 7 refuses (`EACCES`). The test now
+expects `EACCES` where the command's label holds `playpen//command`. That
+guest's other results (negative, plant, the release claim) matched those
+above. Serial log `7dd10e0d…`.
+
+### Failing closed: `qualify-with-test-profile.sh` (review th-2xmfoo)
+
+The test profile is no longer installed in `/etc/apparmor.d`. The
+bundle's `apparmor/qualify-with-test-profile.sh` loads it from the bundle
+directory and unloads it on every exit it can catch (README "Qualify on
+Ubuntu"). On 2026-12-03 the `ubuntu2610-workload` stage ran with the
+bundle of `640d89e` (SHA-256 `7c3bbb95…dd27ef`, binary `dbc48c04…96f579`)
+and the same `PLANT`. Guest: 26.10 (7.3.0-11-generic), 12 CPUs, 16 GiB,
+no network device. `check:ubuntu2610-workload` passed. All the rows of
+the table above came out as before (qualify exit 0 in 179 s, every row
+passed; the plant's qualify had every row failed). Each phase that needs
+the test profile now runs under the script, as root runs it:
+
+| Step | Result |
+|---|---|
+| the qualify phase under the script | the kernel listed `playpen-qualify (enforce)` inside; script exit 0; `not loaded` after |
+| `sh -c '…; exit 7'` under the script | listed inside; script exit 7; `not loaded` after |
+| `playpen qualify` under the script, `TERM` to the script once 16 processes ran as `playpen-qualify` (cargo, the test binaries, the playpen they ran) | the script printed `got SIGTERM`, `stopping the command (process group …)`, `playpen-qualify is not loaded`; exit 143, 2 s after the `TERM`; `not loaded` after; no process of the test user left but its user manager and session bus; `playpen doctor` then warned of nothing |
+| planted negative: the script with its `trap` lines deleted, killed the same way | exit 143 at once; `playpen-qualify (enforce)` still listed; `playpen doctor` (as the test user, who cannot read the list: by the request) warned `the test-only AppArmor profile playpen-qualify is loaded … unload it: echo -n playpen-qualify \| sudo tee /sys/kernel/security/apparmor/.remove`; after the leftover qualify's process group was stopped, that command exited 0, the kernel no longer listed it, and doctor warned of nothing |
+
+Serial log `8ec60a4a…`. Two earlier runs of this stage found two defects.
+In the first (bundle of `0029d99`), the guest counted the test user's
+`dbus-broker-launch` and `dbus-broker` (its session bus on 26.10) as
+processes left by the killed qualify; the count now leaves them out
+(`5762d06`). The second showed that the script never stopped the
+command's process group under dash, Ubuntu's `/bin/sh`: `kill -TERM --
+-PGID` printed `kill: Illegal number: -`, and the script waited for the
+qualify to end before it unloaded the profile. It now runs `kill -TERM
+-PGID` (`640d89e`). The check now requires the script's `stopping the
+command` line, no `kill:` error, and an exit within 60 s of the `TERM`;
+it fails on that run's results. Serial logs `3082767f…`, `d88c2240…`.
+
+After reviews th-3fgwwg and th-dudu6m the script unloads and checks
+before it waits for the command, and waits only 10 s before `KILL`. On
+2026-12-03 the stage ran again with the bundle of `596ceec` (SHA-256
+`b50b1739…61c8c5`, binary `b2ac9add…6d311b`), without `PLANT`, on the
+same 26.10 guest shape, and `check:ubuntu2610-workload` passed. The
+qualify rows and the checks above came out as before; the TERM
+mid-qualify ended the script 1 s after the signal. Two new rows:
+
+| Step | Result |
+|---|---|
+| `TERM` to the script while its command ignores `TERM` | listed before; not listed within 1 s of the `TERM`; the script sent `KILL` after 10 s and exited 143 after 11 s; nothing of the command left |
+| the same while its command has stopped itself (`SIGSTOP`) and ignores `TERM` | not listed within 1 s; exit 143 after 10 s; nothing left |
+
+Serial log `57203d29…`. The check fails, each with its own reason, when
+one of these is appended to a copy of those results: the profile still
+listed 11 s or 30 s after the `TERM`, the command left, exit 0, 600 s
+to exit, the profile listed after the script. On the host, the script
+of the previous round with the TERM-ignoring command and a fake `sudo`
+kept the profile loaded and was still waiting 20 s after the `TERM`.
+
+After reviews th-3ep0dg and th-34arg4 a root keeper, started by the
+script's only `sudo`, unloads the profile when the script's FIFO write
+end closes. On 2026-12-03 the stage ran with the bundle of `ce0ee36`
+(SHA-256 `c6a61b40…b69ca9`), without `PLANT`, on the same 26.10 guest
+shape, and `check:ubuntu2610-workload` passed. A shim in front of
+`sudo` logged every call. Every run of the script, the qualify phase
+included, made exactly one, `sh qualify-with-test-profile.sh --keeper
+playpen-qualify`; none came at teardown. The rows above came out as
+before (exit 7, `TERM` mid-qualify in 3 s, the stubborn and stopped
+commands unloaded within 1 s). New rows:
+
+| Step | Result |
+|---|---|
+| `SIGKILL` of the script once cargo ran under the profile | the keeper unloaded it within 1 s; the qualify ran on until the guest stopped its group; doctor then warned of nothing |
+| planted negative: a copy that leaks the write end to the command (`9>&-` deleted) | the command held the FIFO (`/proc/PID/fd`); 15 s after `SIGKILL` of the script the profile was still listed and doctor warned with the unload command; once the command was stopped the keeper unloaded it at once |
+| planted negative: the keeper killed with `SIGKILL`, then `TERM` to the script | the script said the keeper did not answer and exited 3; the profile stayed listed; doctor warned with the unload command; that command (as root) unloaded it; doctor then warned of nothing |
+
+Serial log `e2163410…`. The check fails, each with its own reason, when
+one of these is appended to a copy of those results: a second `sudo`
+call, or one at teardown; the keeper not unloading after `SIGKILL`, or
+doctor warning after it; the command not holding the FIFO in the leak
+plant, the profile not staying loaded there, or not unloaded when the
+command ends; the keeper plant's script exiting 0, the profile not
+staying loaded, doctor silent. On the host, with a fake `sudo` and
+`apparmor_parser`, under bash and `bash --posix`: one `sudo` call per
+run; the keeper unloaded 0.01 s after `TERM` and 0.1 s after `SIGKILL`
+of the script; the command's `/proc/PID/fd` named no FIFO; with the
+write end leaked to the command the profile stayed loaded for 40 s after
+`SIGKILL` and the `TERM` case exited 3 after 30 s without an answer.
+
+Review th-1052hn showed that the leak above needs no plant: any process
+of the caller's UID can open the FIFO by path and hold a write end, so
+end of file was not proof that the script had ended. The keeper now
+also watches the script's PID, accepted only when it is an ancestor of
+the keeper, and its start time, checks every second, and unloads at a
+ceiling (`--max-hours`, 6 h by default). The leak plant became the
+reopen rows below. On 2026-12-03 the stage ran with the bundle of
+`4bd7421` (SHA-256 `6a55ff98…a4cdb2`), without `PLANT`, on the same 26.10
+guest shape, and `check:ubuntu2610-workload` passed. Every run of the
+script made one `sudo` call, now `sh qualify-with-test-profile.sh
+--keeper playpen-qualify PID 21600`. The rows above came out as before
+(the killed-keeper plant now kills the keeper's whole session: its FIFO
+reader is a second process). New rows, with a process that the command
+detaches (`setsid`), which opens the FIFO by path for writing and holds
+it:
+
+| Step | Result |
+|---|---|
+| the command exits 0 | the holder held the FIFO; the script exited 0 after 4 s; the profile was not loaded after it |
+| `SIGKILL` of the script | the keeper unloaded within 1 s; doctor then warned of nothing |
+| planted negative: a copy whose keeper has no PID check, then `SIGKILL` of the script | 15 s later the profile was still listed and doctor warned with the unload command; once the holder was stopped the keeper unloaded it within 1 s; doctor then warned of nothing |
+
+Serial log `7c6676fd…`. The check fails, each with its own reason, when
+one of these is appended to a copy of those results: the reopen
+script's exit not 0, 35 s to exit, the profile listed after it, the
+holder not holding the FIFO; no unload after `SIGKILL`, or doctor
+warning after it; the plant still checking the PID, the profile not
+staying loaded there, doctor silent, no unload after the holder ended;
+the old `sudo` arguments; the keeper not killed in the keeper plant. On
+the host, with a fake `sudo` and `apparmor_parser`, under bash and
+`bash --posix`: with a holder, the command exiting 0 gave exit 0 after
+2.1 s and the profile not loaded; `SIGKILL` of the script unloaded in
+1.0 s; `--max-hours 0.001` unloaded after 3 s, the script got `TERM`
+and exited 3, saying the result does not count; `0`, `25`, `abc` and
+`-1` were refused (exit 2); the keeper refused PID 1, an unrelated live
+process and a missing PID; `--keeper-run` with a wrong start time
+unloaded at once (`gone`), with the right one it kept the profile
+loaded; an early `done` written by the command gave exit 3 ("unloaded
+before the command ended"). Plants: without the PID check the profile
+stayed loaded 15 s after `SIGKILL` with a holder, and was unloaded 2 s
+after the holder ended; without the ancestor check the keeper accepted
+PID 1 and kept the profile loaded.
+
+Review th-1haite: the keeper unloaded with `apparmor_parser -R` and the
+bundle's file, which is the caller's and which the command's untrusted
+tests may replace or delete. Now `--keeper` copies the profile and the
+script into its root-owned directory before the command runs, refuses a
+file for which `apparmor_parser -N` lists anything but
+`playpen-qualify`, runs the keeper from its copy under `env -i`, and the
+keeper unloads by name through `.remove`; as root the keeper modes fix
+`PATH` and `TMPDIR`, unset imported functions and ignore
+`PLAYPEN_QUALIFY_APPARMOR`. On 2026-12-03 the stage ran with the bundle
+of `3158ddf` (SHA-256 `90f56c7d…162841c5`), without `PLANT`, on the same
+26.10 guest shape, and `check:ubuntu2610-workload` passed, the rows
+above included (one `sudo` call per run). New rows, with a second
+profile `pp-other` loaded first:
+
+| Step | Result |
+|---|---|
+| the command replaces the bundle's `playpen-qualify` with a file declaring `pp-other`, exits 0 | exit 0; `playpen-qualify` not loaded after; `pp-other` still loaded |
+| the command deletes the bundle's `playpen-qualify`, exits 0 | exit 0; not loaded after; `pp-other` still loaded |
+| the bundle's file declares `playpen-qualify` and `pp-other` | refused before the load ("must declare the one profile playpen-qualify"), exit 1, nothing loaded |
+| the keeper started as root with `PLAYPEN_QUALIFY_APPARMOR` pointing at a fake, empty list and `.remove` | it read the real list (`loaded`), unloaded through the real `.remove` once its caller ended; the fake `.remove` was never written |
+| planted negative: a copy without both gates (the fixed path, `env -i`) | the keeper took the fake list (`load-failed`) while the kernel listed the profile, wrote the name to the fake `.remove`, said `unloaded`, and the profile stayed loaded |
+
+Serial log `f3cd5c8a…`. The check fails, each with its own reason, when
+one of these is appended to a copy of those results: the profile left
+loaded or `pp-other` gone after the replace, the profile left loaded or
+exit 3 after the delete, the two-profile file not refused or loaded,
+the gate's keeper reading the fake list or not unloading, the plant not
+showing or still fixing the path, a second `sudo` call. On the host,
+with a fake `sudo`, `apparmor_parser` (which loads the `profile NAME`
+lines of a file) and `.remove` (a FIFO), under bash and `bash --posix`:
+with a pre-loaded `other`, the file replaced by one declaring `other`
+or deleted after the load gave exit 0, `playpen-qualify` unloaded and
+`other` untouched; the round-6 keeper (`-R` with the file) left
+`playpen-qualify` loaded both times and, after the replace, removed
+`other`. A file declaring `other`, or `playpen-qualify` and `other`, was
+refused (exit 1); without the `-N` check the second loaded and replaced
+the pre-loaded `other`, which the keeper then left in place. The real
+`apparmor_parser -N` on this host lists `other playpen-qualify` for that
+file and `playpen-qualify` for the bundle's. With an exported function
+`id` that says 0, a copy without the `unset -f` line took the root
+branch as the user (tried before the root branch was limited to the
+keeper modes).
+
 ## Not tried, or not verified
 
 - The official Arch cloud image (signature not checkable against the Arch
@@ -808,6 +1024,61 @@ fails unless
 `check-apparmor:NAME` passes. Without `PRIOR` only `2-bundle` is
 loaded. `PROFILES=DIR` loads the files of DIR instead, in name order,
 with the bundle's binary.
+
+For section 8, run the same commands as for section 6. `PLANT=FILE`
+(optional) gives `workload-inputs` a static playpen whose `qualify` does
+not ask for the test profile. On Ubuntu the check then also requires:
+- the qualify phase run under the bundle's `qualify-with-test-profile.sh`
+  (exit 0; the test profile listed inside it, not after);
+- with it, qualify exit 0, `ok: true`, the selection check passed, and
+  every row of `qualify --profile native` there exactly once, passed,
+  with every case passed;
+- `unshare -Ur` in a run refused: the run started its command, the
+  command's label holds `playpen//command`, and unshare printed
+  `Permission denied`;
+- without it, qualify exiting nonzero with `ok: false`, every row of
+  `qualify --profile native` there exactly once, each `unsupported` with
+  a result for exactly each of its expected cases, each `unsupported`
+  with `missing prerequisite: the AppArmor test profile playpen-qualify
+  is not loaded` (review th-237iu3; each of these fails it on a copy of
+  the results of `ce0ee36`: only the workload row, a row with no
+  results, a case passed, exit 0, a case missing, another prerequisite,
+  a row twice); and the fake host's `SKIPPED:` line naming it;
+- with `PLANT` (or `plant=staged` in `result.txt`), the plant phase run
+  under the script, the bundle's binary put back, and the
+  plant's qualify exiting nonzero with `ok: false`, the selection check
+  not passed, no row passed and OBJ-02 failed;
+- the fail-closed checks of `qualify-with-test-profile.sh` (section 8,
+  "Failing closed"): the exit-7 command, the `TERM` mid-qualify and the
+  copy without traps, with the results in the table there. Each of these,
+  appended to a copy of the results of `640d89e`, fails the check with
+  its own reason: the script's status not 0, the profile listed after
+  the qualify phase, exit 7 not passed on, the profile listed after exit
+  7 or after the kill, no process under the test profile before the
+  kill, a leftover process, doctor warning after the script unloaded,
+  the planted copy leaving the profile unloaded, doctor silent or not
+  naming the command, the unload command failing, and doctor warning
+  after it.
+- a command that ignores `TERM`, and one stopped that ignores it: the
+  profile unloaded within 2 s of the `TERM` to the script, exit 143
+  within 20 s, nothing of the command left.
+- the keeper (th-3ep0dg): one `sudo` call per run of the script, the
+  keeper's start; `SIGKILL` of the script unloads within 5 s; the
+  killed-keeper plant as in the table above.
+- a process holding the FIFO (th-1052hn): with it, the command's exit 0
+  gives the script's exit 0 within 20 s and no profile after;
+  `SIGKILL` of the script unloads within 5 s; the plant without the PID
+  check keeps the profile loaded until the holder ends.
+
+After review cr-3ktb2m the check became the one above. Section 8's
+results still pass it. Each of these, on a copy of them, fails it: a
+failed ADM-01 row, a missing LIFE-01 row, a second OBJ-02 row, the
+selection check `unsupported`, `ok: false` with exit 0, a case `skipped`
+in a passed row, a run label without `playpen//command`, a run that
+failed in setup, the plant's results missing, the plant passing, the
+binary not put back, and `PLANT` given with no `plant=staged`. The guest
+now also records `kernel.apparmor_restrict_unprivileged_unconfined` and
+`plant=staged`.
 
 `arch-overlay` writes `results/arch-overlay/overlay.log` (one `RESULT` line
 for each case) and a directory for each binary and case.

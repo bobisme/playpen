@@ -907,8 +907,12 @@ marked `sudo` need root once. `playpen doctor` then says what is missing.
 
 A bundle is `playpen-VERSION-x86_64-linux-musl.tar.gz`. It holds the
 binary (static, built for `x86_64-unknown-linux-musl`), the AppArmor profile
-`apparmor/playpen`, `REVISION` (the commit it was built from) and
-`SHA256SUMS`. None is published yet: `packaging/build-release.sh` builds
+`apparmor/playpen`, the test-only AppArmor profile
+`apparmor/playpen-qualify` and the script
+`apparmor/qualify-with-test-profile.sh` that loads it only while a command
+runs (see [Qualify on
+Ubuntu](#qualify-on-ubuntu-the-test-only-profile)), `REVISION` (the commit
+it was built from) and `SHA256SUMS`. None is published yet: `packaging/build-release.sh` builds
 one from a clean checkout and prints its digest. Get the tarball's
 SHA-256 from a source you trust apart from the download. Then, in the
 directory that holds the download, copy the tarball into a new directory
@@ -938,7 +942,7 @@ checkout's path (here `CHECKOUT`) written out:
 ```
 
 It runs nothing from the tarball. A pass proves that the tarball has
-that digest, holds only the expected four files with the expected modes,
+that digest, holds only the expected six files with the expected modes,
 that they match `SHA256SUMS`, that `playpen` is a static x86-64 binary
 (no program interpreter, no needed libraries, not linked with glibc), and that `REVISION` names
 the commit you gave. `REVISION` is the builder's claim: to tie the bundle to a commit,
@@ -1036,6 +1040,91 @@ The binary goes to `~/.cargo/bin/playpen`. Install `nftables` and
 `passt` as above. Do not use this on Ubuntu: the profile would have to
 name a path you can write.
 
+### Qualify on Ubuntu: the test-only profile
+
+`playpen qualify --profile native --source CHECKOUT` runs the checkout's
+tests against the installed binary. Under the profile `playpen`, everything
+playpen starts, `cargo test` and the tests among it, gets
+`playpen//command`, which refuses user namespaces: then neither the
+playpen the tests run nor their own fixtures can create one, and no case
+can pass. `apparmor/playpen-qualify` is a second profile for that, and for
+nothing else. Load it only while you qualify, with the script the bundle
+ships for that. In the unpacked bundle directory you installed from:
+
+```sh
+sha256sum -c SHA256SUMS &&
+  apparmor/qualify-with-test-profile.sh \
+    playpen qualify --profile native --source CHECKOUT --bones BONES
+```
+
+The script is short; read it before you run it. It runs `sudo` once, at
+the start, to start a keeper: the same script as root, in its own
+session, ignoring `INT`, `TERM` and `HUP`. Before the command runs, the
+keeper copies `apparmor/playpen-qualify` and the script into its own
+directory, which only root may write, refuses a file that declares any
+profile but `playpen-qualify` (`apparmor_parser -N`), and loads the copy
+with `apparmor_parser -r`; after that it reads nothing that you can
+write, and takes nothing from your environment. It
+watches the script: its PID, which the keeper accepts only when it is
+an ancestor of the keeper's own process, with its start time, and a FIFO
+in a private directory under `/tmp` that the script holds open; the
+command runs in its own process group without it. Every second the
+keeper checks, and it unloads the profile when the script has gone (its
+PID ended or has another start time), when the FIFO says `done` or
+reaches end of file, or when the ceiling has passed: 6 hours after the
+load by default, set with `--max-hours H` before the command (at most
+24). Nothing that the command or another process of yours can hold open
+keeps the profile loaded after the script ends, `SIGKILL` included. The
+keeper unloads by name, as the command below does (never by a file,
+which the command could have changed), and reads the kernel's list of
+loaded profiles, up to three times. No `sudo` runs then, so an expired
+`sudo` timestamp does not matter. At the ceiling the keeper also sends
+`TERM` to the script, which then exits 3: a qualify that runs past it
+does not count, so give a longer one with `--max-hours` if you need it.
+On an exit it can catch (the command finished with any status, or the
+script got `INT`, `TERM` or `HUP`) the script writes `done` to the FIFO,
+sends `TERM` to the command's process group and waits up to 30 s for the
+keeper's verdict: if `playpen-qualify` is still listed, the keeper
+cannot read the list, the keeper does not answer, or the keeper had
+unloaded it before the command ended, it says so (with the command that
+unloads it where that applies) and exits 3. Then it waits 10 s for the
+command's group and sends `KILL`. Otherwise it exits with the command's
+status (128 + N after signal N). After a `SIGKILL` of the script the
+command runs on without the profile.
+
+Do not copy `playpen-qualify` to `/etc/apparmor.d`. The profiles there
+are loaded again at every boot, so a test profile left there after a
+failed or interrupted qualify would stay loaded for good. Loaded from the
+bundle directory, it is gone at the next boot at the latest. A crash of
+the machine, or a keeper killed by root, leaves it loaded until then:
+`playpen doctor` warns while it is loaded and prints the command that
+unloads it, which needs no file:
+
+```sh
+echo -n playpen-qualify | sudo tee /sys/kernel/security/apparmor/.remove
+```
+
+While it is loaded, `qualify` asks AppArmor to start `cargo test` under
+it, and the build, the test binaries and every program they start may
+create user namespaces with every capability in them. The playpen the
+tests run gets `playpen` stacked on it, so its runs are confined as
+yours are: `unshare -Ur` in a run still fails. What it allows, and to
+whom: the tests are built from the checkout you name, so any user who may
+execute `/usr/local/bin/playpen` can run code of their choosing with user
+namespaces while the profile is loaded, by qualifying a checkout of their
+own. The profile attaches to no path, and a command in a run may not
+change profile. The profile `playpen` has one `change_profile` rule for
+it, which allows nothing while it is not loaded. Only playpen's own
+process may ask for it while `kernel.apparmor_restrict_unprivileged_unconfined`
+is 1. With that setting at 0, any local user, also one outside a group
+that may execute playpen, can enter it with `aa-exec -p playpen-qualify`
+and get user namespaces with every capability: one more reason to load
+it only while you qualify. Unload it before you unload or replace the
+profile `playpen` (DESIGN.md, section "AppArmor"). Without it, `qualify` starts no case on such a host: each
+is `unsupported`, naming `playpen-qualify` as the missing prerequisite.
+The report's `driver.apparmor` says whether it was loaded. Arch needs
+neither profile.
+
 ### Uninstall
 
 Run `playpen cleanup` first. A killed native run can leave a copy owned
@@ -1048,6 +1137,19 @@ playpen cleanup
 sudo rm /usr/local/bin/playpen
 sudo apparmor_parser -R /etc/apparmor.d/playpen   # Ubuntu
 sudo rm /etc/apparmor.d/playpen                   # Ubuntu
+```
+
+On Ubuntu, before the `apparmor_parser -R` line, remove the test-only
+profile if a qualify left it loaded, and check that the kernel no longer
+lists it. It is never in `/etc/apparmor.d` ([Qualify on
+Ubuntu](#qualify-on-ubuntu-the-test-only-profile)). The last command
+must print `0`:
+
+```sh
+if sudo grep -q '^playpen-qualify (' /sys/kernel/security/apparmor/profiles; then
+  echo -n playpen-qualify | sudo tee /sys/kernel/security/apparmor/.remove
+fi
+sudo grep -c '^playpen-qualify (' /sys/kernel/security/apparmor/profiles
 ```
 
 For a source install, `cargo uninstall playpen` removes the binary.
@@ -1114,16 +1216,19 @@ qualify --profile native --source CHECKOUT` runs the native rows ADM-01,
 ADM-02, OBJ-01, OBJ-02, OBJ-03 (inherited descriptors), LIFE-01, LIFE-02
 (memory and tasks) and NET-03 (the system call filter and host Unix
 sockets) from the checkout's tests against the installed binary, and
-names its path and SHA-256. On Ubuntu, OBJ-02's bind-alias case and the
-other fake-host tests in `tests/native.rs` make a user namespace of their
-own with `unshare`, and AppArmor's restriction leaves it without
-capabilities unless the process carries the `playpen` profile. The tests
-that `qualify` runs from `/usr/local/bin/playpen` carry it. Ubuntu's
+names its path and SHA-256. On Ubuntu every case needs the test-only
+profile `playpen-qualify` loaded while `qualify` runs ([Qualify on
+Ubuntu](#qualify-on-ubuntu-the-test-only-profile)): OBJ-02's bind-alias
+case and the other fake-host tests in `tests/native.rs` make a user
+namespace of their own with `unshare`, which AppArmor's restriction leaves
+without capabilities, and the profile `playpen` refuses user namespaces
+to everything playpen starts. Without it, `qualify` reports every case
+`unsupported`, naming it. Ubuntu's
 `newuidmap` is setuid root, which does nothing inside that namespace, so
 the fake host needs `setcap` (libcap2-bin) to give copies of the tools
 file capabilities there. A plain
-`cargo test` there prints `SKIPPED:` for them, and `qualify` reports a
-skipped case as incomplete, not passed. The other required row is listed but has no
+`cargo test` there prints `SKIPPED:` for them, naming the test profile,
+and `qualify` reports a skipped case as incomplete, not passed. The other required row is listed but has no
 check yet: the offline Bones workload. Until it has one, the profile
 does not qualify.
 

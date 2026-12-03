@@ -978,6 +978,182 @@ An administrator who wants the restriction to hold for other users makes
 the binary executable by a group only (README "Install"): in the guests a
 user outside the group could not execute it (`runuser: failed to execute
 /usr/local/bin/playpen: Permission denied`).
+
+### The test-only profile `playpen-qualify` (bn-3r94)
+
+`playpen qualify` is Playpen itself, so under the profile it runs as
+`playpen`, and the `cargo test` it starts gets `playpen//&playpen//command`
+from `cix /** -> &playpen//command`; so do the test binaries cargo starts
+and everything they start. `playpen//command` refuses user namespaces, so
+the installed playpen the tests run cannot create one (it already gets
+`EACCES` as a run's command, section above), and neither can the fake
+host's `unshare`. On a host with the restriction no case of
+`--profile native` can pass under that stack. Giving the tests
+`userns` in the release profile would give it to any program a user
+qualifies, at any time: the hole bn-23ep closed.
+
+`packaging/apparmor/playpen-qualify` (`apparmor/playpen-qualify` in the
+bundle) is a second profile, loaded only while qualifying: the bundle's
+`apparmor/qualify-with-test-profile.sh` loads it and unloads it around
+the qualify (README "Qualify on Ubuntu", and the bullets on failing
+closed below). It is
+`profile playpen-qualify flags=(attach_disconnected) { all, userns,
+@{playpen} cix -> &playpen, /usr/bin/pasta{,.avx2} ux, change_profile
+unsafe /** -> &playpen//command, }`, with no attachment path. The profile `playpen` has one rule for it,
+`change_profile unsafe /** -> playpen-qualify,`. Before it starts `cargo
+test`, the forked process writes `exec playpen-qualify` to
+`/proc/self/attr/apparmor/exec` (change_onexec, from a `pre_exec` hook that
+only calls `open`, `write` and `close`), so `cargo` starts as
+`playpen-qualify` and not under the exec rules of `playpen`.
+
+- An attachment cannot do this. From `playpen//&playpen//command` the
+  next label is what each component's exec rule names: `cix /** ->
+  &playpen//command` in `playpen`, `ix` in `playpen//command`. Neither
+  looks up a profile by the program's path, so a profile that attached
+  to the test binary's path in the build cache would never be entered,
+  and a transition out of `playpen//command` would be the
+  `change_profile` that `playpen//command` denies. The request must come
+  from a process under `playpen` alone, that is from `qualify` itself.
+- Under `playpen-qualify`, `cargo`, the build (`rustc`, build scripts),
+  the test binaries and every program they start (the fake host's
+  `unshare`, `setcap`'d `newuidmap` copies and its copy of playpen) run
+  with `all` and `userns`: they may create user namespaces with every
+  capability in them. pasta starts unconfined (`ux`), as from `playpen`:
+  without that rule `all,` gave `/usr/bin/pasta.avx2` the profile of
+  Ubuntu's `passt` package, which refused its `file_mmap` of itself, and
+  pasta died with `SIGSEGV` (26.10 guest, `native_sees_only_the_root_playpen_built`:
+  `pasta did not come up (signal: 11 (SIGSEGV))`). Nothing scrubs their environment (`unsafe`): the
+  tests see what a plain `cargo test` sees.
+- The installed playpen, executed from `playpen-qualify`, gets
+  `playpen-qualify//&playpen`, the profile `playpen` stacked on the test
+  profile. Its runs then behave as a user's: X stacks `playpen//command`
+  on the command (both profiles allow that request), so `unshare -Ur` in
+  a run still fails while the test profile is loaded. A stack and not a
+  move to `playpen`, because some tests execute playpen under
+  `no_new_privs`, and AppArmor refuses an exec whose label leaves the
+  current profile out.
+- Who gets it: Playpen's own process may ask for it (the rule in
+  `playpen`; `playpen//command` denies `change_profile`, so a command
+  cannot), and Playpen asks only in `qualify`, for `cargo test`. But the
+  tests are built from the checkout given to `--source`, so while the
+  profile is loaded any user who may execute `/usr/local/bin/playpen` can
+  run code of their choosing with user namespaces, by qualifying a
+  checkout of their own. For those users that adds nothing to the
+  residual above (joining a run's namespace).
+- Others, while `kernel.apparmor_restrict_unprivileged_unconfined` is 0:
+  an unconfined process may then change to any loaded profile, so any
+  local user, also one outside a group that may execute playpen, can
+  enter `playpen-qualify` with `aa-exec -p playpen-qualify` and get user
+  namespaces with every capability (review cr-3ktb2m; not tried in a
+  guest). With the setting at 1 an unprivileged unconfined process may
+  not change profile. `workload-root.sh` records the setting
+  (`restrict-unprivileged-unconfined=` in `result.txt`); the guests of
+  host-trials section 8 ran before it did. Both are reasons to load the
+  profile only while qualifying.
+- Unload `playpen-qualify` first. If `playpen` is unloaded or replaced by
+  a profile without the child `playpen//command` while `playpen-qualify`
+  stays loaded, `@{playpen} cix -> &playpen` no longer finds `playpen`
+  to stack (with `c` and `i` it falls back to staying in
+  `playpen-qualify`, from the source of `x_table_lookup`, not tried), so
+  a run started from it would run under `playpen-qualify` alone: X would
+  ask for no stack, and the command could create user namespaces.
+- Unloaded, the rule in `playpen` allows nothing: AppArmor answers the
+  request with `ENOENT` (no such profile).
+- It fails closed (review th-2xmfoo). A profile file in `/etc/apparmor.d`
+  is loaded again at every boot, so a test profile left there by an
+  interrupted qualify would make the grant permanent. The script loads
+  the bundle's file where it is (`apparmor_parser -r`), so a reboot drops
+  it. The unload does not depend on the script running its traps, on
+  the command ending (review th-3fgwwg) or on a `sudo` timestamp (review
+  th-3ep0dg). The script runs `sudo` once, at the start, for a keeper:
+  itself as root (`--keeper`), which makes a private directory with
+  `mktemp -d` under `/tmp`, a FIFO there owned by the caller (mode
+  0600), and a root process in its own session (`setsid ... --keeper-run`)
+  that ignores `INT`, `TERM` and `HUP`. The bundle's files are the
+  caller's, and the command runs untrusted tests as the caller, so root
+  reads them once, before the command (review th-1haite): `--keeper`
+  copies the profile and the script into the root-owned directory,
+  refuses a profile file for which `apparmor_parser -N` lists anything
+  but `playpen-qualify` (child profiles included; loading it can then
+  replace no other profile), and starts the keeper from its copy with an
+  empty environment (`env -i`, a fixed `PATH`). As root the script takes
+  nothing from the caller's environment, whatever `sudo` keeps: a fixed
+  `PATH` and `TMPDIR`, exported shell functions unset, and the real
+  securityfs; `PLAYPEN_QUALIFY_APPARMOR`, for tests with a fake parser,
+  counts only when the keeper runs as the user. The keeper loads the
+  copy and writes its verdict (`loaded`) to a status file in that
+  root-owned directory. The script opens the FIFO read-write (so that its open
+  does not wait) and runs the command under `setsid` with that
+  descriptor closed (`9>&-`). The FIFO is not the trigger the unload
+  depends on (review th-1052hn): any process of the caller's UID can
+  open it by path and hold a write end, so end of file is not proof
+  that the script ended. The script passes its PID to `--keeper`, which
+  accepts it only when it is an ancestor of the keeper's own process
+  (the shell that ran `sudo`; PID 1 never) and records its start time,
+  field 22 of `/proc/PID/stat`. A made-up PID can only make the keeper
+  unload sooner. Every second the keeper unloads when the PID has gone
+  or has another start time, when its reader of the FIFO got `done` or
+  end of file, or when the ceiling (`--max-hours`, 6 h by default, 24 at
+  most, capped by root too) has passed; at the ceiling it also sends
+  `TERM` and `CONT` to the script, which exits 3. It unloads by name,
+  writing `playpen-qualify` to securityfs `.remove` (never
+  `apparmor_parser -R` with a file the caller could have replaced, which
+  could leave the profile loaded or remove another), and reads the list,
+  up to three times, writes
+  `unloaded`, `still-loaded` or `unreadable`, and removes its directory
+  60 s later. On an exit it can catch, the script (`INT`, `TERM` and
+  `HUP` ignored from then on) writes `done` and closes the FIFO first,
+  sends `TERM` and `CONT` to the command's process group, waits up to 30
+  s for the verdict and exits 3 unless it is `unloaded`, and exits 3 too
+  when the keeper had unloaded before the command ended (an early
+  `done` from another process, or the ceiling): such a result does not
+  count. Then it waits for the group 10 s, sends `KILL` and waits 5 s. Short-lived helpers
+  the script runs while it waits for the load (`sleep`) get the write
+  end closed too. Only a crash, or a keeper killed (by root or the OOM
+  killer), leaves the profile loaded; for those `playpen doctor` reports a warning (`WARN
+  AppArmor test profile`, JSON `warnings`) whenever the profile is
+  loaded, with `echo -n playpen-qualify | sudo tee
+  /sys/kernel/security/apparmor/.remove`, which needs no profile file.
+  Doctor reads the list of loaded profiles, and where only root may read
+  it (Ubuntu), or it is missing while AppArmor's module parameter
+  `enabled` does not say `N` (securityfs not mounted in this mount
+  namespace, review th-34arg4), makes the same request `qualify` makes, for `playpen
+  version`: granted means loaded, `ENOENT` (no such profile, or no
+  `/proc/self/attr/apparmor`) and `EINVAL` (AppArmor not active for the
+  task, the answer on this Arch host, where AppArmor is built in and
+  `enabled` is `N`) not loaded. Any other error
+  is unknown, for example when `playpen` was unloaded first and doctor
+  runs unconfined; where the userns restriction is on, doctor then warns
+  that it cannot tell, with the root check and the unload command
+  (review th-dudu6m). Doctor cannot tell a qualify running now from a
+  leftover; the warning says so.
+- After `SIGKILL` of the script the command keeps running, without the
+  profile: nothing is left to stop it. The keeper never stops it.
+- A process of the command that leaves the stopped process group (a
+  sandbox playpen in its own session) and outlives the unload keeps
+  running under a label AppArmor gives it for the removed profile (not
+  tried), with user namespaces it already made. In the 26.10 guest none
+  outlived the script: 2 s after the `TERM` no process of the test user
+  was left but its user manager and session bus (host-trials section 8,
+  "Failing closed").
+
+`qualify` decides before it starts any case. Where
+`kernel.apparmor_restrict_unprivileged_userns` is 1 and its own label is
+`playpen` alone, it reads the kernel's list of loaded profiles
+(`/sys/kernel/security/apparmor/profiles`); on Ubuntu only root may read
+it, so for a user it instead makes the request for a short program
+(`/proc/self/exe version`, output discarded). Loaded (listed, or the
+request granted), it asks for the profile on each `cargo test`. Not
+loaded (not listed, or `ENOENT`), every case is `unsupported` with
+"missing prerequisite: the AppArmor test profile playpen-qualify is not
+loaded", and advice of type `missing-prerequisite` says the same;
+another error from the request names that error and both profiles.
+`driver.apparmor` in the report records the setting, the label and the
+outcome. Elsewhere (Arch, the restriction off, or `qualify` not under
+`playpen`), nothing is asked. A fake-host test run outside `qualify`
+prints `SKIPPED:` naming the test profile, both where its fresh namespace
+gets `unprivileged_userns` and where the test itself runs under
+`playpen//command`; `qualify` never counts a skipped case as passed.
 Qualify an installation with an ordinary account running
 `/usr/local/bin/playpen run --no-network -- /usr/bin/true` on a system with
 Landlock ABI 9 or later.

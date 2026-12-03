@@ -40,6 +40,14 @@ impl Mode {
     }
 }
 
+/// Something doctor reports that does not change whether a mode is
+/// available.
+#[derive(Debug, Serialize)]
+struct Warning {
+    name: &'static str,
+    detail: String,
+}
+
 #[derive(Debug, Serialize)]
 struct ProbeResult {
     name: &'static str,
@@ -73,6 +81,79 @@ fn apparmor_userns_check(value: &str) -> Check {
             )
         },
     }
+}
+
+/// The command that unloads the test-only profile without its file.
+const UNLOAD_TEST_PROFILE: &str =
+    "echo -n playpen-qualify | sudo tee /sys/kernel/security/apparmor/.remove";
+
+/// How root checks whether the test-only profile is loaded.
+const CHECK_TEST_PROFILE: &str =
+    "sudo grep '^playpen-qualify (' /sys/kernel/security/apparmor/profiles";
+
+/// The warning about the test-only `AppArmor` profile `playpen-qualify`
+/// (bn-3r94), from whether it is loaded (`loaded`, from
+/// [`crate::qualification::host_test_profile_loaded`]: `Ok(false)` also
+/// where `AppArmor` has no list of loaded profiles) and
+/// `kernel.apparmor_restrict_unprivileged_userns` (`restrict`). It is
+/// meant to be loaded only while `playpen qualify` runs, and while it is
+/// loaded anyone it is granted to may make user namespaces with full
+/// capabilities in them. Loaded: a warning with the unload command. Not
+/// known (the list is unreadable and the request for the profile failed
+/// with something other than `ENOENT`, for example because the profile
+/// `playpen` was unloaded first): a warning with the root check and the
+/// unload command, where the restriction is on, the only place the
+/// profile grants anything.
+fn test_profile_warning(loaded: &Result<bool, String>, restrict: Option<&str>) -> Option<String> {
+    let name = crate::qualification::TEST_PROFILE;
+    match loaded {
+        Ok(true) => Some(format!(
+            "the test-only AppArmor profile {name} is loaded. It allows user namespaces and is \
+             meant to be loaded only while `playpen qualify` runs; unless a qualify is \
+             running now, unload it: {UNLOAD_TEST_PROFILE}"
+        )),
+        Err(why) if restrict.map(str::trim) == Some("1") => Some(format!(
+            "cannot tell whether the test-only AppArmor profile {name} is loaded: {why}. It \
+             allows user namespaces and is meant to be loaded only while `playpen qualify` \
+             runs. Check as root ({CHECK_TEST_PROFILE} prints its line when it is loaded); \
+             if it is loaded and no qualify is running, unload it: {UNLOAD_TEST_PROFILE}"
+        )),
+        Ok(false) | Err(_) => None,
+    }
+}
+
+/// The warnings from the facts [`test_profile_warning`] takes.
+fn warnings(loaded: &Result<bool, String>, restrict: Option<&str>) -> Vec<Warning> {
+    test_profile_warning(loaded, restrict)
+        .map(|detail| Warning {
+            name: "AppArmor test profile",
+            detail,
+        })
+        .into_iter()
+        .collect()
+}
+
+/// The warnings for this host.
+fn host_warnings() -> Vec<Warning> {
+    warnings(
+        &crate::qualification::host_test_profile_loaded(),
+        read_sysctl("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").as_deref(),
+    )
+}
+
+/// The lines `print_result` prints for `warnings` in a text or pretty
+/// report.
+fn warning_lines(warnings: &[Warning], format: Format) -> Vec<String> {
+    warnings
+        .iter()
+        .map(|w| {
+            if format == Format::Text {
+                format!("{}  warning  {}", w.name, w.detail)
+            } else {
+                format!("WARN {}: {}", w.name, w.detail)
+            }
+        })
+        .collect()
 }
 
 fn userns_checks(out: &mut Vec<Check>) {
@@ -957,7 +1038,17 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
     let ok = checks.iter().all(|c| c.ok);
     let capability = capability(mode, prereqs_ok, prereq_detail, &probes);
     let native = native_checks();
-    print_result(mode, ok, &capability, &checks, &probes, &native, format);
+    let warnings = host_warnings();
+    print_result(
+        mode,
+        ok,
+        &capability,
+        &checks,
+        &probes,
+        &native,
+        &warnings,
+        format,
+    );
     i32::from(!ok)
 }
 
@@ -1000,6 +1091,10 @@ fn capability(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per part of the report"
+)]
 fn print_result(
     mode: Mode,
     ok: bool,
@@ -1007,6 +1102,7 @@ fn print_result(
     checks: &[Check],
     probes: &[ProbeResult],
     native: &[Check],
+    warnings: &[Warning],
     format: Format,
 ) {
     if format == Format::Json {
@@ -1017,7 +1113,7 @@ fn print_result(
                 "mode": mode,
                 "capability": capability,
                 "probes": probes,
-                "checks": checks, "native": native, "advice": [],
+                "checks": checks, "native": native, "warnings": warnings, "advice": [],
             })
         );
     } else if format == Format::Text {
@@ -1041,6 +1137,9 @@ fn print_result(
                 c.detail
             );
         }
+        for line in warning_lines(warnings, format) {
+            outln!("{line}");
+        }
     } else {
         for c in checks {
             outln!(
@@ -1062,6 +1161,9 @@ fn print_result(
                 c.name,
                 c.detail
             );
+        }
+        for line in warning_lines(warnings, format) {
+            outln!("{line}");
         }
         outln!(
             "{}",
@@ -1104,7 +1206,8 @@ mod tests {
     }
 
     use super::{
-        Check, apparmor_userns_check, filter_probe_args, native_filter_blocker, prerequisites_ok,
+        CHECK_TEST_PROFILE, Check, UNLOAD_TEST_PROFILE, apparmor_userns_check, filter_probe_args,
+        native_filter_blocker, prerequisites_ok, test_profile_warning, warning_lines, warnings,
     };
 
     /// A binary the private root shows already (under `/usr`, as an
@@ -1169,5 +1272,126 @@ mod tests {
         ];
         assert!(checks[3].detail.contains("live namespace probe"));
         assert!(prerequisites_ok(&checks));
+    }
+
+    #[test]
+    fn a_loaded_test_profile_is_a_warning_that_names_the_unload_command() {
+        use crate::qualification::test_profile_loaded;
+        let never = || -> std::io::Result<()> { panic!("probed with the list readable") };
+        let loaded = "playpen-qualify (enforce)\nplaypen//command (enforce)\nplaypen (enforce)\n";
+        let warning = test_profile_warning(&test_profile_loaded(Ok(loaded), never), Some("1"))
+            .expect("a warning while playpen-qualify is listed");
+        assert!(warning.contains("playpen-qualify is loaded"), "{warning}");
+        assert!(warning.contains(UNLOAD_TEST_PROFILE), "{warning}");
+        // Not listed, or only a profile whose name starts the same.
+        for list in [
+            "playpen//command (enforce)\nplaypen (enforce)\n",
+            "playpen-qualify-x (enforce)\n",
+            "",
+        ] {
+            let got = test_profile_loaded(Ok(list), never);
+            assert_eq!(got, Ok(false), "{list:?}");
+            assert_eq!(test_profile_warning(&got, Some("1")), None, "{list:?}");
+        }
+        // An unreadable list (Ubuntu, not root): the request decides.
+        let unread = || Err("Permission denied (os error 13)".to_owned());
+        let errno = |n| move || Err(std::io::Error::from_raw_os_error(n));
+        assert_eq!(test_profile_loaded(unread(), || Ok(())), Ok(true));
+        assert_eq!(
+            test_profile_loaded(unread(), errno(libc::ENOENT)),
+            Ok(false)
+        );
+        let unknown = test_profile_loaded(unread(), errno(libc::EACCES));
+        assert!(unknown.is_err(), "{unknown:?}");
+    }
+
+    /// th-dudu6m: where the list is unreadable and the request is refused
+    /// (the profile `playpen` unloaded or replaced first), doctor cannot
+    /// tell, and says so where the restriction is on.
+    #[test]
+    fn doctor_warns_when_it_cannot_tell_whether_the_test_profile_is_loaded() {
+        use crate::cli::discovery::Format;
+        use crate::qualification::test_profile_loaded;
+        let unread = || Err("Permission denied (os error 13)".to_owned());
+        let denied = || Err(std::io::Error::from_raw_os_error(libc::EACCES));
+        let unknown = test_profile_loaded(unread(), denied);
+        let got = warnings(&unknown, Some("1\n"));
+        assert_eq!(got.len(), 1, "{got:?}");
+        let json = serde_json::to_value(&got).expect("warnings serialize");
+        assert_eq!(json[0]["name"], "AppArmor test profile");
+        let detail = json[0]["detail"].as_str().expect("a detail string");
+        assert!(
+            detail.starts_with("cannot tell whether the test-only AppArmor profile playpen-qualify is loaded: the list of loaded profiles is unreadable (Permission denied (os error 13))"),
+            "{detail}"
+        );
+        assert!(detail.contains(CHECK_TEST_PROFILE), "{detail}");
+        assert!(detail.contains(UNLOAD_TEST_PROFILE), "{detail}");
+        let pretty = warning_lines(&got, Format::Pretty);
+        assert_eq!(pretty, [format!("WARN AppArmor test profile: {detail}")]);
+        let text = warning_lines(&got, Format::Text);
+        assert_eq!(text, [format!("AppArmor test profile  warning  {detail}")]);
+        // Where it does not matter: no restriction, or no sysctl (no
+        // AppArmor; there the list is absent and loaded is Ok(false)).
+        for restrict in [Some("0\n"), None] {
+            assert!(warnings(&unknown, restrict).is_empty(), "{restrict:?}");
+        }
+        assert!(warnings(&Ok(false), Some("1")).is_empty());
+        assert!(warnings(&Ok(false), None).is_empty());
+        // Loaded is a warning whatever the restriction.
+        assert_eq!(warnings(&Ok(true), Some("0")).len(), 1);
+    }
+
+    /// th-34arg4: a missing list of loaded profiles is not "no `AppArmor`"
+    /// unless `AppArmor` says it is disabled or is not in the kernel;
+    /// otherwise (securityfs not mounted here) the request decides, and
+    /// doctor's warning follows it.
+    #[test]
+    fn a_missing_profile_list_goes_to_the_probe_unless_apparmor_is_disabled() {
+        use crate::cli::discovery::Format;
+        use crate::qualification::test_profile_loaded_here;
+        use std::io::{Error, ErrorKind};
+        let missing = || Err(Error::from(ErrorKind::NotFound));
+        let never = || -> std::io::Result<()> { panic!("probed where AppArmor is disabled") };
+        let errno = |n| move || Err(Error::from_raw_os_error(n));
+        let lines = |loaded: &Result<bool, String>| {
+            warning_lines(&warnings(loaded, Some("1")), Format::Pretty)
+        };
+        // Enabled, the parameter unreadable, or the parameter missing too
+        // (round 5): the request decides.
+        for enabled in [
+            Ok("Y\n".to_owned()),
+            Err(Error::from(ErrorKind::PermissionDenied)),
+            Err(Error::from(ErrorKind::NotFound)),
+        ] {
+            let granted = test_profile_loaded_here(missing(), &enabled, || Ok(()));
+            assert_eq!(granted, Ok(true));
+            let got = lines(&granted);
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].starts_with("WARN AppArmor test profile: the test-only AppArmor profile playpen-qualify is loaded"), "{got:?}");
+            let absent = test_profile_loaded_here(missing(), &enabled, errno(libc::ENOENT));
+            assert_eq!(absent, Ok(false));
+            assert_eq!(lines(&absent), Vec::<String>::new());
+            // AppArmor not active for this task.
+            let inactive = test_profile_loaded_here(missing(), &enabled, errno(libc::EINVAL));
+            assert_eq!(inactive, Ok(false));
+            assert_eq!(lines(&inactive), Vec::<String>::new());
+            let denied = test_profile_loaded_here(missing(), &enabled, errno(libc::EACCES));
+            let got = lines(&denied);
+            assert_eq!(got.len(), 1, "{got:?}");
+            assert!(got[0].starts_with("WARN AppArmor test profile: cannot tell whether the test-only AppArmor profile playpen-qualify is loaded"), "{got:?}");
+            // Unknown is a warning only where the restriction is on.
+            assert_eq!(
+                warning_lines(&warnings(&denied, Some("0")), Format::Pretty),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                warning_lines(&warnings(&denied, None), Format::Pretty),
+                Vec::<String>::new()
+            );
+        }
+        // Disabled: nothing loaded, no probe.
+        let got = test_profile_loaded_here(missing(), &Ok("N\n".to_owned()), never);
+        assert_eq!(got, Ok(false));
+        assert_eq!(lines(&got), Vec::<String>::new());
     }
 }

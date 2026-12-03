@@ -12,8 +12,15 @@
 #   playpen-<version>-x86_64-linux-musl.tar.gz, holding that directory with
 #     playpen            the binary (0755), static (x86_64-unknown-linux-musl)
 #     apparmor/playpen   packaging/apparmor/playpen of that revision (0644)
+#     apparmor/playpen-qualify
+#                        packaging/apparmor/playpen-qualify, the test-only
+#                        profile for `playpen qualify` (0644)
+#     apparmor/qualify-with-test-profile.sh
+#                        packaging/apparmor/qualify-with-test-profile.sh,
+#                        which loads that profile only while a command runs
+#                        (0755)
 #     REVISION           the full commit id that was built
-#     SHA256SUMS         sha256sum of the three files above
+#     SHA256SUMS         sha256sum of the five files above
 #   playpen-<version>-x86_64-linux-musl.tar.gz.sha256 (a convenience copy of
 #     the digest; it is not authentication, as it travels with the tarball)
 #
@@ -92,6 +99,8 @@ stage=$tmp/stage/$name
 mkdir -p "$stage/apparmor"
 install -m 0755 "$tmp/target/$target/release/playpen" "$stage/playpen"
 install -m 0644 "$tmp/src/packaging/apparmor/playpen" "$stage/apparmor/playpen"
+install -m 0644 "$tmp/src/packaging/apparmor/playpen-qualify" "$stage/apparmor/playpen-qualify"
+install -m 0755 "$tmp/src/packaging/apparmor/qualify-with-test-profile.sh" "$stage/apparmor/qualify-with-test-profile.sh"
 printf '%s\n' "$rev" > "$stage/REVISION"
 chmod 0644 "$stage/REVISION"
 (cd "$stage" && find . -type f -printf '%P\n' | LC_ALL=C sort | xargs -d '\n' sha256sum --) > "$tmp/SHA256SUMS"
