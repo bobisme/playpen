@@ -1157,7 +1157,17 @@ PLAYPEN_BIN=$PWD/target/release/playpen \
     cargo test --release --test launch_bench -- --ignored --nocapture
 ```
 
-Each round launches `run --no-network -- /usr/bin/true` once under the default profile, once under native and once under native with `--without-limits`, one after the other, so load that changes during the run falls on all three alike. Five rounds are thrown away, then 50 are timed from spawn to exit. Any launch that fails invalidates the run. The test prints the binary's path and SHA-256, the source revision (from `PLAYPEN_REVISION`, else the source tree's HEAD), `uname -r`, the load average before and after, and each profile's median and p95; it fails when native's p95 is more than 100 ms above the default's. Without limits is only reported. Without `PLAYPEN_BIN` it warns that it measures cargo's own build. The number for the release candidate is not recorded yet: it needs an idle host.
+Each round launches `run --no-network -- /usr/bin/true` once under the default profile, once under native and once under native with `--without-limits`, one after the other, so load that changes during the run falls on all three alike. Five rounds are thrown away, then 50 are timed from spawn to exit. Any launch that fails invalidates the run. The test prints the binary's path and SHA-256, the source revision (from `PLAYPEN_REVISION`, else the source tree's HEAD), `uname -r`, the load average before and after, and each profile's median and p95; it fails when native's p95 is more than 100 ms above the default's. Without limits is only reported. Without `PLAYPEN_BIN` it warns that it measures cargo's own build.
+
+**The release candidate (2026-12-03).** The static musl release of bn-23ep was at first 120 ms slower than a glibc build of the same revision: its single-lock allocator made the eight `/proc` readers wait on each other (17,094 futex calls on `__malloc_lock` in one launch; bn-39dw made the reading allocate nothing per thread). A launch then still read `/proc` whole three times; it now reads it once, in the take (bn-33em: the launch sweep reads it only for a killed run's slot, and the release trusts the end of I on its pidfd; DESIGN.md, "IDs of native runs"). The bundle of `91044e3` (binary SHA-256 `975db5048d6d191497031e84f14777eac6d3dc541e8b28ef3ee0014231df825d`), reference host, Linux 7.3.6-arch1-2, about 6,000 tasks:
+
+| 50 timed launches of `/usr/bin/true` | load at start | default median / p95 | native median / p95 | native p95 minus default p95 |
+|---|---|---|---|---|
+| the candidate | 4.4 | 22.6 / 28.4 ms | 61.4 / 69.8 ms | 41.4 ms, passed |
+| a 120 ms sleep before each native launch (a wrapper around the same binary) | 5.2 | 24.5 / 30.0 ms | 186.9 / 217.7 ms | 187.6 ms, failed as it must |
+| the candidate again | 14.1 | 24.5 / 35.2 ms | 72.3 / 93.5 ms | 58.3 ms, passed |
+
+The ceiling is met with 59 ms to spare on the idle host. Repeat the run for the build that is released if it differs from `91044e3` in the launch path.
 
 Each workload ran with `--workspace-copy TREE --no-network`, beside the same command unconfined on a copy of the tree.
 
@@ -1180,7 +1190,7 @@ The bones test compares a manifest of the host tree's contents before and after 
 
 **What this changes.**
 
-- **The launch ceiling was not met.** The user chose to make the launch faster rather than move the ceiling; bn-1ho brought the added p95 to 78.3 ms (above).
+- **The launch ceiling was not met.** The user chose to make the launch faster rather than move the ceiling; bn-1ho brought the added p95 to 78.3 ms, and the release candidate of `91044e3` adds 41.4 ms on an idle host (above).
 - **TLS needs the trust store.** `curl`, which reads the host's trust store under `/etc`, failed until the distribution's certificate directories were granted, and nothing said so. Clients that bring their own certificates were not tried. The README must say it; a named grant could be offered.
 - **A copy takes build outputs.** `--workspace-copy` of a Rust tree copies its `target/`. A way to leave paths out of the copy would make language servers and builds start in a fraction of the time.
 - **The memory default is close.** The bones build used 88% of the 8 GB default. A larger build needs `--memory-max`.
