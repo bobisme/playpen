@@ -143,6 +143,8 @@ const NATIVE_ROWS: &[Row] = &[
         prerequisites: &[
             "unshare, ip, setpriv and pasta",
             "a subordinate range of at least 3000 IDs",
+            "user namespaces with capabilities for the tests' own unshare: under AppArmor's userns restriction (Ubuntu), the playpen profile, which the tests run by this command carry",
+            "setcap, where newuidmap and newgidmap are setuid (Ubuntu)",
         ],
     },
     Row {

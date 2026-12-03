@@ -911,11 +911,38 @@ fn native_cannot_signal_or_read_the_sandbox_init_and_default_can() {
 const FAKE_HOST: &str = r#"#!/bin/sh
 set -e
 DIR="$1"; BIN="$2"; PORT="$3"; GROUPS_OPT="$4"; shift 4
+# The directories FakeHost::new looked for its tools in: setcap is in
+# /usr/sbin on Ubuntu, which a user's PATH may lack (bn-1mxw).
+PATH="$PATH:/usr/bin:/usr/sbin:/bin:/sbin"
 mount --make-rprivate /
 printf '1000:2000:1000\n' > "$DIR/subuid"
 cp "$DIR/subuid" "$DIR/subgid"
-mount --bind -o ro "$DIR/subuid" /etc/subuid
-mount --bind -o ro "$DIR/subgid" /etc/subgid
+# Bind, then remount read-only as a step of its own (bn-1mxw). The
+# scratch directory's mount has nosuid and nodev, which this user
+# namespace may not clear. `mount --bind -o ro` through mount(2) (Ubuntu's
+# util-linux) remounts without them and gets EPERM; an explicit remount
+# keeps the flags the mount has.
+mount --bind "$DIR/subuid" /etc/subuid
+mount -o remount,bind,ro /etc/subuid
+mount --bind "$DIR/subgid" /etc/subgid
+mount -o remount,bind,ro /etc/subgid
+for f in /etc/subuid /etc/subgid; do
+    if [ -w "$f" ]; then echo "fake host: $f is not read-only" >&2; exit 4; fi
+done
+# A setuid newuidmap (Ubuntu's) has no power here: the kernel ignores the
+# setuid bit of a file whose owner, the host's root, this namespace does
+# not map. Where the host's is setuid, the fake host gives playpen copies
+# with file capabilities of this namespace (setcap as its root), as Arch
+# ships them, on a tmpfs of its own: /tmp's nosuid would void them
+# (bn-1mxw).
+if [ -u /usr/bin/newuidmap ] || [ -u /usr/bin/newgidmap ]; then
+    mkdir -p "$DIR/idmap"
+    mount -t tmpfs -o size=1m,mode=755 tmpfs "$DIR/idmap"
+    cp /usr/bin/newuidmap /usr/bin/newgidmap "$DIR/idmap/"
+    setcap cap_setuid=ep "$DIR/idmap/newuidmap"
+    setcap cap_setgid=ep "$DIR/idmap/newgidmap"
+    export PLAYPEN_NEWUIDMAP="$DIR/idmap/newuidmap" PLAYPEN_NEWGIDMAP="$DIR/idmap/newgidmap"
+fi
 ip link set lo up
 ip link add dummy0 type dummy
 ip addr add 192.0.2.10/24 dev dummy0
@@ -993,9 +1020,23 @@ impl FakeHost {
             eprintln!("SKIPPED: {tool} is not installed");
             return None;
         }
+        // FAKE_HOST copies a setuid newuidmap and newgidmap with setcap.
+        let setuid = |p: &str| std::fs::metadata(p).is_ok_and(|m| m.mode() & 0o4000 != 0);
+        if (setuid("/usr/bin/newuidmap") || setuid("/usr/bin/newgidmap"))
+            && missing_tool(&["setcap"]).is_some()
+        {
+            eprintln!(
+                "SKIPPED: setcap is not installed, and the fake host needs it for this host's setuid newuidmap"
+            );
+            return None;
+        }
         let ((_, u_count), (_, g_count)) = ranges()?;
         if u_count < 3000 || g_count < 3000 {
             eprintln!("SKIPPED: the subordinate range is smaller than the fake host needs");
+            return None;
+        }
+        if let Some(why) = fake_host_userns_confined() {
+            eprintln!("SKIPPED: {why}");
             return None;
         }
         let dir = Scratch::new(name, 0o755);
@@ -1047,6 +1088,33 @@ impl Drop for FakeHost {
             eprintln!("cannot remove {}: {why}", self.dir.0.display());
         }
     }
+}
+
+/// The `AppArmor` profile a user namespace made by this test process runs
+/// under: on Ubuntu (`kernel.apparmor_restrict_unprivileged_userns = 1`)
+/// an unconfined process that makes one moves to `unprivileged_userns`,
+/// which denies every capability and mount, so the fake host cannot set
+/// itself up (`unshare: cannot change root filesystem propagation:
+/// Permission denied`). A process under the profile `playpen` may make
+/// them, and `playpen qualify` passes that profile to the tests it runs.
+/// `Some(reason)` only when the kernel names `unprivileged_userns`
+/// (bn-1mxw); anything else runs the test.
+fn fake_host_userns_confined() -> Option<String> {
+    let out = Command::new("unshare")
+        .args(["--user", "cat", "/proc/self/attr/apparmor/current"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let label = text(&out.stdout);
+    if !label.starts_with("unprivileged_userns") {
+        return None;
+    }
+    Some(format!(
+        "AppArmor confines the fake host's user namespace (profile {}): it needs one \
+         with capabilities, which the playpen profile gives; run it through \
+         `playpen qualify --profile native` with /usr/local/bin/playpen",
+        label.trim()
+    ))
 }
 
 /// `unshare --user` with the fake host's ID maps: the caller is root, and
@@ -1224,13 +1292,19 @@ fn native_egress_through_pasta_reaches_the_approved_address_only() {
         return;
     };
     let approved = format!("198.51.100.7:{FAKE_PORT}/tcp");
+    // nft where the host keeps it: /usr/bin on Arch, /usr/sbin on Ubuntu
+    // (bn-1mxw); FakeHost::new skipped without it.
+    let nft = ["/usr/bin/nft", "/usr/sbin/nft", "/bin/nft", "/sbin/nft"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("/usr/bin/nft");
     // Playpen's probe is not in the private root (bn-2hv): bash's /dev/tcp
     // tries each address, and prints what the probe would.
     let inner = format!(
         "try() {{ if timeout 2 bash -c \"exec 3<>/dev/tcp/$1/{FAKE_PORT}\"; then r=true; else r=false; fi; \
          printf '{{\"target\":\"%s:{FAKE_PORT}/tcp\",\"reached\":%s}}\\n' \"$1\" \"$r\"; }}; \
          try 198.51.100.7; try 198.51.100.8; \
-         /usr/bin/nft flush ruleset; echo flush=$?; try 198.51.100.8"
+         {nft} flush ruleset; echo flush=$?; try 198.51.100.8"
     );
     let report_path = host.path("out/report.json");
     let out = host.run(

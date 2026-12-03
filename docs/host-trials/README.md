@@ -461,7 +461,7 @@ s on 26.04) exited 1:
 |---|---|
 | `WORKLOAD-bones-offline` | failed: the control (unconfined `cargo test --offline`) passed; the confined run exited 101, because cargo could not compile the build scripts of proc-macro2, quote, libc, serde_core and others. Recorded: `/home/tester/src/bones at 86de2f863a238399b96d3c1392a4705bd433e3aa (the named revision), tree fa29cd8c9b23c553da45f68be406841840b7e85c, 398 files exported from the commit; copy digest sha256:c61a21939a97aad98f771edb47edc88e544dfde499ac5395fced97330fa78dd5; working tree as committed`. The other two cases `unverified` |
 | `OBJ-01` | `native_landlock_refuses_what_no_rule_grants` failed: inside the run, `sh: 11: awk: not found` (defect 9) |
-| `OBJ-02` | `native_refuses_a_bind_alias_in_a_grant_and_leaves_one_out_of_a_copy` failed: its fixture's `mount: /etc/subuid: filesystem was mounted, but any subsequent operation failed: Operation not permitted.` (not investigated) |
+| `OBJ-02` | `native_refuses_a_bind_alias_in_a_grant_and_leaves_one_out_of_a_copy` failed: its fixture's `mount: /etc/subuid: filesystem was mounted, but any subsequent operation failed: Operation not permitted.` (causes and fix under bn-1mxw below) |
 | `NET-03-filter`, `NET-03-host-unix-sockets` | failed as on Arch (defect 6) |
 | every other row, and the selection check | `cargo exited 101 after reporting ok` |
 
@@ -558,6 +558,60 @@ A planted binary of `9ba4970` without the links, installed as
 `/usr/local/bin/playpen` in an overlay of the second guest's disk (where
 else the AppArmor profile refuses it its user namespaces), failed the
 alternatives test: `sh: 1: awk: not found`. Serial log `9918f17c…`.
+
+### The fake host of `tests/native.rs` on Ubuntu (bn-1mxw)
+
+On 2026-12-02 more 26.10 guests and a 26.04 HWE guest (12 CPUs, 24 GiB)
+ran the fake-host tests (OBJ-02's bind-alias case and five others) one by
+one as the test user, unconfined and under the AppArmor label `playpen`.
+Three causes, none in playpen:
+
+1. **AppArmor, outside `qualify`.** A plain `cargo test` is unconfined, so
+   the `unshare` that makes the fake host moves to the profile
+   `unprivileged_userns`, which denies every capability. The test fails
+   with `unshare: cannot change root filesystem propagation: Permission
+   denied`, and the kernel logs `apparmor="DENIED" operation="mount"
+   class="mount" info="failed mntpnt match" error=-13
+   profile="unprivileged_userns" name="/" comm="unshare" flags="rw,
+   rprivate"`. Under `qualify` the tests are children of
+   `/usr/local/bin/playpen` and carry its profile (`playpen
+   (unconfined)`, with `userns`): the namespace has every capability.
+2. **Locked mount flags, inside `qualify`.** The fixture's `mount --bind
+   -o ro "$DIR/subuid" /etc/subuid`: Ubuntu's util-linux 2.42.2 has no
+   fd-based mount, so it calls `mount(…, MS_RDONLY|MS_BIND)` (0) and then
+   `mount("none", "/etc/subuid", NULL, MS_RDONLY|MS_REMOUNT|MS_BIND,
+   NULL) = -1 EPERM` (strace). The source is on `/tmp` (`nosuid,nodev`),
+   flags a user namespace may not clear, and that remount does not keep
+   them. No AppArmor line. Arch's util-linux 2.42.4 uses `open_tree` and
+   `mount_setattr(MOUNT_ATTR_RDONLY)`, which keep them.
+3. **A setuid `newuidmap`.** With the mount fixed, playpen in the fake
+   host stopped at `newuidmap: write to uid_map failed: Operation not
+   permitted`. Ubuntu's `newuidmap` and `newgidmap` are setuid root
+   (`-rwsr-xr-x`); the kernel ignores a setuid bit whose owner the
+   namespace does not map. Arch's have file capabilities
+   (`cap_setuid=ep`), which the kernel honours there.
+
+The fixture now remounts read-only in a step of its own and checks that
+both files are read-only; where `newuidmap` is setuid it copies both
+tools to a tmpfs of its own, gives them file capabilities of its
+namespace with `setcap`, and names them to playpen with
+`PLAYPEN_NEWUIDMAP` and `PLAYPEN_NEWGIDMAP`. A fake-host test whose fresh
+user namespace gets `unprivileged_userns` prints `SKIPPED:` naming
+AppArmor, which `qualify` reports as incomplete. The egress test now runs
+`nft` from `/usr/sbin` where the host keeps it there.
+
+With the bundle of `6135ef9` (SHA-256 `ed37cb13…`), `qualify --profile
+native --source --bones` exited 0 with every row `passed` on both
+26.10 and 26.04 HWE; the second run's workload row was `unsupported` as
+before, and the result check passed. As the test user, unconfined, the six
+fake-host tests printed `SKIPPED:` (exit 0); under the label `playpen`
+all six passed. Planted negatives, each on the bind-alias case, in both
+guests: the AppArmor check matching no profile (unconfined) failed with
+the `unshare` line of cause 1; the old `mount --bind -o ro` (label
+`playpen`) with `mount: /etc/subuid: filesystem was mounted, but any
+subsequent operation failed: Operation not permitted.`; no tool copies
+(label `playpen`) with the `newuidmap` line of cause 3. Serial logs
+`5e9e2892…` (26.10), `935a4c61…` (26.04 HWE).
 
 ## Not tried, or not verified
 

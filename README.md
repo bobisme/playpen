@@ -1074,7 +1074,16 @@ qualify --profile native --source CHECKOUT` runs the native rows ADM-01,
 ADM-02, OBJ-01, OBJ-02, OBJ-03 (inherited descriptors), LIFE-01, LIFE-02
 (memory and tasks) and NET-03 (the system call filter and host Unix
 sockets) from the checkout's tests against the installed binary, and
-names its path and SHA-256. The other required row is listed but has no
+names its path and SHA-256. On Ubuntu, OBJ-02's bind-alias case and the
+other fake-host tests in `tests/native.rs` make a user namespace of their
+own with `unshare`, and AppArmor's restriction leaves it without
+capabilities unless the process carries the `playpen` profile. The tests
+that `qualify` runs from `/usr/local/bin/playpen` carry it. Ubuntu's
+`newuidmap` is setuid root, which does nothing inside that namespace, so
+the fake host needs `setcap` (libcap2-bin) to give copies of the tools
+file capabilities there. A plain
+`cargo test` there prints `SKIPPED:` for them, and `qualify` reports a
+skipped case as incomplete, not passed. The other required row is listed but has no
 check yet: the offline Bones workload. Until it has one, the profile
 does not qualify.
 
