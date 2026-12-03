@@ -222,9 +222,19 @@ pub fn count((_, uc): Range, (_, gc): Range) -> u32 {
 /// The IDs each thread on the host runs as: real, effective, saved and
 /// filesystem user IDs; and real, effective, saved, filesystem and
 /// supplementary group IDs.
+///
+/// They are kept in two flat lists rather than a pair of lists per thread:
+/// a reading allocates per thread otherwise, and with several readers in
+/// a static (musl) binary, whose allocator has one lock, those allocations
+/// made most of a native launch's time (bn-39dw).
 #[derive(Debug, Default)]
 pub struct Processes {
-    ids: Vec<Ids>,
+    /// Every thread's IDs, one thread after another: its user IDs, then
+    /// its group IDs.
+    ids: Vec<u32>,
+    /// Per thread, where its user IDs end and where its group IDs end in
+    /// `ids`.
+    ends: Vec<(usize, usize)>,
 }
 
 impl Processes {
@@ -242,7 +252,24 @@ impl Processes {
 
     /// Reads the `/proc` at `proc`: every thread of every process.
     fn read_in(proc: &Path) -> Result<Self, String> {
-        let pids = numbered(proc)?.unwrap_or_default();
+        let dir = match open(
+            proc,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(dir) => dir,
+            Err(e) if gone(&e.into()) => return Ok(Self::default()),
+            Err(e) => {
+                return Err(format!(
+                    "cannot list {}: {}",
+                    proc.display(),
+                    std::io::Error::from(e)
+                ));
+            }
+        };
+        let mut pids = Vec::new();
+        numbered(&dir, &mut vec![0; LISTING], &mut pids)
+            .map_err(|e| format!("cannot list {}: {e}", proc.display()))?;
         // The kernel writes each status as it is read, which is most of a
         // reading's time (bn-1ho), so a few threads share the processes;
         // every one of them is still read.
@@ -258,26 +285,26 @@ impl Processes {
             // Every reader starts before any is joined.
             let mut readers = Vec::new();
             for part in pids.chunks(share) {
-                let tids = &tids;
+                let (tids, dir) = (&tids, &dir);
                 readers.push(scope.spawn(move || {
                     // SAFETY: gettid has no preconditions.
                     let tid = unsafe { libc::gettid() };
                     tids.lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(tid);
-                    read_part(proc, part)
+                    read_part(proc, dir, part)
                 }));
             }
-            let mut ids = Vec::new();
+            let mut all = Self::default();
             let mut failed = None;
             for reader in readers {
                 match reader.join() {
-                    Ok(Ok(part)) => ids.extend(part),
+                    Ok(Ok(part)) => all.append(&part),
                     Ok(Err(e)) => drop(failed.get_or_insert(e)),
                     Err(_) => drop(failed.get_or_insert_with(|| "a /proc reader failed".into())),
                 }
             }
-            failed.map_or(Ok(Self { ids }), Err)
+            failed.map_or(Ok(all), Err)
         });
         settle(
             &tids
@@ -287,11 +314,70 @@ impl Processes {
         read
     }
 
+    /// Each thread's user IDs and group IDs.
+    fn threads(&self) -> impl Iterator<Item = (&[u32], &[u32])> {
+        let mut start = 0;
+        self.ends.iter().map(move |&(u, g)| {
+            let ids = (&self.ids[start..u], &self.ids[u..g]);
+            start = g;
+            ids
+        })
+    }
+
+    /// Adds the threads of `other`.
+    fn append(&mut self, other: &Self) {
+        let base = self.ids.len();
+        self.ids.extend_from_slice(&other.ids);
+        self.ends
+            .extend(other.ends.iter().map(|&(u, g)| (base + u, base + g)));
+    }
+
+    /// Adds a thread with the IDs of a `/proc/PID/status`, `text`: false,
+    /// and nothing added, unless `Uid:` and `Gid:` hold four numbers each
+    /// and `Groups:` is present with numbers only. Nothing is allocated
+    /// but room in the lists.
+    fn add_status(&mut self, text: &str) -> bool {
+        let mark = self.ids.len();
+        let field = |key: &str| text.lines().find_map(|l| l.strip_prefix(key));
+        let add = |key: &str, ids: &mut Vec<u32>, want: Option<usize>| -> bool {
+            let Some(v) = field(key) else {
+                return false;
+            };
+            let at = ids.len();
+            for n in v.split_whitespace() {
+                let Ok(n) = n.parse() else {
+                    return false;
+                };
+                ids.push(n);
+            }
+            want.is_none_or(|w| ids.len() - at == w)
+        };
+        let ok = add("Uid:", &mut self.ids, Some(4)) && {
+            let u = self.ids.len();
+            add("Gid:", &mut self.ids, Some(4)) && add("Groups:", &mut self.ids, None) && {
+                self.ends.push((u, self.ids.len()));
+                true
+            }
+        };
+        if !ok {
+            self.ids.truncate(mark);
+        }
+        ok
+    }
+
+    /// Adds a thread running as `uids` and `gids`.
+    #[cfg(test)]
+    fn add(&mut self, uids: &[u32], gids: &[u32]) {
+        self.ids.extend_from_slice(uids);
+        let u = self.ids.len();
+        self.ids.extend_from_slice(gids);
+        self.ends.push((u, self.ids.len()));
+    }
+
     /// Whether a process runs as user ID `uid` or group ID `gid`.
     #[must_use]
     pub fn runs_as(&self, uid: u32, gid: u32) -> bool {
-        self.ids
-            .iter()
+        self.threads()
             .any(|(u, g)| u.contains(&uid) || g.contains(&gid))
     }
 
@@ -301,8 +387,7 @@ impl Processes {
         let within = |id: u32, start: u32, count: u32, top_skip: u32| {
             id >= start && id - start < count && id - start < count - top_skip
         };
-        self.ids
-            .iter()
+        self.threads()
             .filter(|(u, g)| {
                 u.iter().any(|&id| within(id, us, uc, skip.min(uc)))
                     || g.iter().any(|&id| within(id, gs, gc, skip.min(gc)))
@@ -313,6 +398,9 @@ impl Processes {
 
 /// The most threads [`Processes::read`] reads `/proc` with.
 const READERS: usize = 8;
+
+/// The bytes a reader lists a `/proc` directory with at a time.
+const LISTING: usize = 32 * 1024;
 
 /// Waits until the reader threads `tids` are gone from this process: a
 /// joined thread is still a task of the process until the kernel has
@@ -346,40 +434,70 @@ fn settle(tids: &[libc::pid_t]) -> Result<(), String> {
     }
 }
 
-/// A thread's user IDs and group IDs.
-type Ids = (Vec<u32>, Vec<u32>);
-
-/// Every thread's IDs of the processes `pids` under `proc`.
-fn read_part(proc: &Path, pids: &[std::ffi::OsString]) -> Result<Vec<Ids>, String> {
-    let mut ids = Vec::new();
+/// Every thread's IDs of the processes `pids` under `proc`, open at `dir`.
+/// The buffers are the reader's own and reused, and the paths are made on
+/// the stack, so a thread read allocates nothing (bn-39dw).
+fn read_part(proc: &Path, dir: &OwnedFd, pids: &[u32]) -> Result<Processes, String> {
+    let mut ids = Processes::default();
     let mut buf = Vec::with_capacity(4096);
-    for pid in pids {
+    let mut listing = vec![0; LISTING];
+    let mut tids = Vec::new();
+    let mut path = [0; PATH_ROOM];
+    for &pid in pids {
         // Credentials are per thread (review cr-8nrpc0): every thread's
         // are read, not the leader's only.
-        let tasks = proc.join(pid).join("task");
-        for tid in threads(proc, pid)? {
-            let path = tasks.join(tid).join("status");
-            match read_proc(&path, &mut buf) {
+        threads(proc, dir, pid, &mut listing, &mut tids)?;
+        for &tid in &tids {
+            let status = |proc: &Path| {
+                proc.join(pid.to_string())
+                    .join("task")
+                    .join(tid.to_string())
+                    .join("status")
+            };
+            let at = relative(&mut path, format_args!("{pid}/task/{tid}/status"));
+            match read_at(dir, at, &mut buf) {
                 Ok(()) => {}
                 // Ended meanwhile: gone, which is what is asked.
                 Err(e) if gone(&e) => continue,
-                Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+                Err(e) => return Err(format!("cannot read {}: {e}", status(proc).display())),
             }
-            let text =
-                std::str::from_utf8(&buf).map_err(|_| format!("{} is not text", path.display()))?;
-            ids.push(status_ids(text).ok_or_else(|| {
-                format!("{} gives no complete user and group IDs", path.display())
-            })?);
+            let text = std::str::from_utf8(&buf)
+                .map_err(|_| format!("{} is not text", status(proc).display()))?;
+            if !ids.add_status(text) {
+                return Err(format!(
+                    "{} gives no complete user and group IDs",
+                    status(proc).display()
+                ));
+            }
         }
     }
     Ok(ids)
 }
 
+/// The room for a path under `/proc`: two numbers of at most ten digits,
+/// `/task/` and `/status`.
+const PATH_ROOM: usize = 48;
+
+/// `args` written into `room`: a path relative to the `/proc` directory,
+/// made without the heap.
+fn relative<'a>(room: &'a mut [u8; PATH_ROOM], args: std::fmt::Arguments) -> &'a [u8] {
+    let mut rest = &mut room[..];
+    // Two u32s and the fixed parts fit, so this cannot fail.
+    let _ = rest.write_fmt(args);
+    let len = PATH_ROOM - rest.len();
+    &room[..len]
+}
+
+/// Reads the file at `at` beneath `dir` whole into `buf`.
+fn read_at(dir: &OwnedFd, at: &[u8], buf: &mut Vec<u8>) -> std::io::Result<()> {
+    let fd = openat(dir, at, OFlag::O_RDONLY | OFlag::O_CLOEXEC, Mode::empty())?;
+    read_proc(&mut File::from(fd), buf)
+}
+
 /// Reads a `/proc` file whole into `buf`. `/proc` gives no size, so this
 /// reads until the end rather than asking for one first, as
 /// `read_to_string` does (bn-1ho).
-fn read_proc(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
-    let mut file = File::open(path)?;
+fn read_proc(file: &mut File, buf: &mut Vec<u8>) -> std::io::Result<()> {
     buf.clear();
     loop {
         if buf.capacity() - buf.len() < 1024 {
@@ -402,23 +520,55 @@ fn read_proc(path: &Path, buf: &mut Vec<u8>) -> std::io::Result<()> {
     }
 }
 
-/// The thread IDs of process `pid` under `proc`. An empty list only when
+/// The thread IDs of process `pid` under `proc`, open at `dir`, into
+/// `tids` (cleared first), listed with `listing`. An empty list only when
 /// the process is gone: a task list that cannot be read while the process
 /// is still there, as some kernels do once its main thread has ended, is an
 /// error, since its other threads could hold an ID (review cr-8nrpc0).
-fn threads(proc: &Path, pid: &std::ffi::OsStr) -> Result<Vec<std::ffi::OsString>, String> {
-    let dir = proc.join(pid);
-    if let Some(tids) = numbered(&dir.join("task"))? {
-        return Ok(tids);
+fn threads(
+    proc: &Path,
+    dir: &OwnedFd,
+    pid: u32,
+    listing: &mut [u8],
+    tids: &mut Vec<u32>,
+) -> Result<(), String> {
+    tids.clear();
+    let mut room = [0; PATH_ROOM];
+    let task = relative(&mut room, format_args!("{pid}/task"));
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
+    let failed = match openat(dir, task, flags, Mode::empty()) {
+        Ok(fd) => match numbered(&fd, listing, tids) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        },
+        Err(e) => std::io::Error::from(e),
+    };
+    let pid_dir = proc.join(pid.to_string());
+    if !gone(&failed) {
+        return Err(format!(
+            "cannot list {}: {failed}",
+            pid_dir.join("task").display()
+        ));
     }
-    match std::fs::symlink_metadata(&dir) {
-        Err(e) if gone(&e) => Ok(Vec::new()),
+    let at = relative(&mut room, format_args!("{pid}"));
+    match nix::sys::stat::fstatat(dir, at, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Err(e) if gone(&e.into()) => Ok(()),
         _ => Err(format!(
-            "cannot list the threads of process {}: {} is there but its task list is not",
-            pid.to_string_lossy(),
-            dir.display()
+            "cannot list the threads of process {pid}: {} is there but its task list is not",
+            pid_dir.display()
         )),
     }
+}
+
+/// The user IDs and the group IDs, supplementary ones included, of a
+/// `/proc/PID/status`; `None` unless `Uid:` and `Gid:` hold four numbers
+/// each and `Groups:` is present with numbers only.
+fn status_ids(text: &str) -> Option<(Vec<u32>, Vec<u32>)> {
+    let mut one = Processes::default();
+    if !one.add_status(text) {
+        return None;
+    }
+    one.threads().next().map(|(u, g)| (u.to_vec(), g.to_vec()))
 }
 
 /// Whether a `/proc` read failed because the process or thread ended.
@@ -426,38 +576,64 @@ fn gone(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH))
 }
 
-/// The numbered entries of a `/proc` directory (processes or threads);
-/// `None` when it went away, as a process that ended does. Any other
-/// failure is an error: a missed entry could hold an ID.
-fn numbered(dir: &Path) -> Result<Option<Vec<std::ffi::OsString>>, String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if gone(&e) => return Ok(None),
-        Err(e) => return Err(format!("cannot list {}: {e}", dir.display())),
-    };
-    let mut out = Vec::new();
-    for e in entries {
-        let e = e.map_err(|e| format!("cannot list {}: {e}", dir.display()))?;
-        let name = e.file_name();
-        if !name.is_empty() && name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
-            out.push(name);
+/// Adds the numbered entries of the `/proc` directory open at `dir`
+/// (processes or threads) to `out`, listing them with `listing` and
+/// without allocating per entry. Any failure is an error, a numbered name
+/// too long for an ID among them: a missed entry could hold an ID.
+fn numbered(dir: &OwnedFd, listing: &mut [u8], out: &mut Vec<u32>) -> std::io::Result<()> {
+    // Offsets in a `struct linux_dirent64`: d_ino (8 bytes), d_off (8),
+    // d_reclen (2), d_type (1), then the name, ended by a NUL.
+    const RECLEN: usize = 16;
+    const NAME: usize = 19;
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "a malformed entry");
+    loop {
+        // SAFETY: `listing` is writable for its whole length, and `dir` is
+        // an open descriptor.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir.as_raw_fd(),
+                listing.as_mut_ptr(),
+                listing.len(),
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        let n = usize::try_from(n).map_err(|_| bad())?;
+        if n == 0 {
+            return Ok(());
+        }
+        let mut at = 0;
+        while at < n {
+            let reclen = listing
+                .get(at + RECLEN..at + RECLEN + 2)
+                .map(|b| usize::from(u16::from_ne_bytes([b[0], b[1]])))
+                .ok_or_else(bad)?;
+            let name = listing
+                .get(at + NAME..at + reclen)
+                .filter(|_| reclen > NAME)
+                .ok_or_else(bad)?;
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            if !name.is_empty() && name.iter().all(u8::is_ascii_digit) {
+                let id = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("{} is not an ID", String::from_utf8_lossy(name)),
+                        )
+                    })?;
+                out.push(id);
+            }
+            at += reclen;
         }
     }
-    Ok(Some(out))
-}
-
-/// The user IDs and the group IDs, supplementary ones included, of a
-/// `/proc/PID/status`; `None` unless `Uid:` and `Gid:` hold four numbers
-/// each and `Groups:` is present with numbers only.
-fn status_ids(text: &str) -> Option<(Vec<u32>, Vec<u32>)> {
-    let field = |key: &str| -> Option<Vec<u32>> {
-        let v = text.lines().find_map(|l| l.strip_prefix(key))?;
-        v.split_whitespace().map(|n| n.parse().ok()).collect()
-    };
-    let uids = field("Uid:").filter(|u| u.len() == 4)?;
-    let mut gids = field("Gid:").filter(|g| g.len() == 4)?;
-    gids.extend(field("Groups:")?);
-    Some((uids, gids))
 }
 
 /// Refuses when `/proc` hides the processes of other IDs.
@@ -1009,7 +1185,7 @@ mod tests {
         let mut procs = Processes::read().unwrap_or_else(|e| panic!("{e}"));
         for k in 0..2 {
             let (uid, gid) = ids(range, range, k);
-            procs.ids.push((vec![uid], vec![gid]));
+            procs.add(&[uid], &[gid]);
         }
         let brief = busy_and_locked(&dir, &slots, &runs, dead, gone);
         let releaser = std::thread::spawn(move || {
@@ -1072,7 +1248,7 @@ mod tests {
         let stuck_holder = busy_and_locked(&dir, &slots, &theirs, stuck.0, gone);
         let mut procs = Processes::read().unwrap_or_else(|e| panic!("{e}"));
         for (uid, gid) in [owning, live] {
-            procs.ids.push((vec![uid], vec![gid]));
+            procs.add(&[uid], &[gid]);
         }
         let mut swept = Swept::default();
         sweep_in(&procs, &dir, &slots, (range, range), &runs, &mut swept)
@@ -1149,14 +1325,83 @@ mod tests {
         let _ = std::fs::remove_dir_all(&proc);
         std::fs::create_dir_all(proc.join("7/task/7")).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir_all(proc.join("7/task/9")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir_all(proc.join("7/task/x")).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir_all(proc.join("8")).unwrap_or_else(|e| panic!("{e}"));
-        let mut seven = threads(&proc, "7".as_ref()).unwrap_or_default();
-        seven.sort();
-        assert_eq!(seven, ["7", "9"]);
-        let e = threads(&proc, "8".as_ref()).err().unwrap_or_default();
+        let dir = open(&proc, OFlag::O_RDONLY | OFlag::O_DIRECTORY, Mode::empty())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut listing = vec![0; LISTING];
+        // Left over from another process: cleared first.
+        let mut seven = vec![1];
+        threads(&proc, &dir, 7, &mut listing, &mut seven).unwrap_or_else(|e| panic!("{e}"));
+        seven.sort_unstable();
+        assert_eq!(seven, [7, 9]);
+        let mut tids = Vec::new();
+        let e = threads(&proc, &dir, 8, &mut listing, &mut tids)
+            .err()
+            .unwrap_or_default();
         assert!(e.contains("its task list is not"), "{e}");
-        assert_eq!(threads(&proc, "6".as_ref()), Ok(Vec::new()));
+        assert!(e.contains(&format!("{}/8 is there", proc.display())), "{e}");
+        let mut tids = vec![1];
+        assert_eq!(threads(&proc, &dir, 6, &mut listing, &mut tids), Ok(()));
+        assert_eq!(tids, Vec::<u32>::new());
         let _ = std::fs::remove_dir_all(&proc);
+    }
+
+    /// A directory with more entries than one listing buffer holds is
+    /// listed whole; a numbered name too long for an ID is an error, not
+    /// skipped.
+    #[test]
+    fn a_listing_longer_than_its_buffer_is_read_whole() {
+        let base = std::env::temp_dir().join(format!("slots-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for n in 1..=300 {
+            std::fs::create_dir_all(base.join(n.to_string())).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::create_dir_all(base.join(format!("n{n}"))).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let dir = open(&base, OFlag::O_RDONLY | OFlag::O_DIRECTORY, Mode::empty())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut out = Vec::new();
+        // Room for a few entries at a time.
+        numbered(&dir, &mut [0; 128], &mut out).unwrap_or_else(|e| panic!("{e}"));
+        out.sort_unstable();
+        assert_eq!(out, (1..=300).collect::<Vec<u32>>());
+        std::fs::create_dir_all(base.join("99999999999")).unwrap_or_else(|e| panic!("{e}"));
+        let dir = open(&base, OFlag::O_RDONLY | OFlag::O_DIRECTORY, Mode::empty())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let e = numbered(&dir, &mut [0; 128], &mut Vec::new())
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        assert!(e.contains("99999999999 is not an ID"), "{e}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A thread's status that cannot be read for another reason than its
+    /// end fails the reading and names the file; one that is missing (the
+    /// thread ended) is skipped.
+    #[test]
+    fn an_unreadable_status_fails_the_reading_unless_gone() {
+        let proc = std::env::temp_dir().join(format!("slots-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc);
+        let ok = proc.join("5/task/5");
+        std::fs::create_dir_all(&ok).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(
+            ok.join("status"),
+            "Uid:\t3\t3\t3\t3\nGid:\t4\t4\t4\t4\nGroups:\t\n",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // A thread that ended: its directory is listed, its status gone.
+        std::fs::create_dir_all(proc.join("5/task/6")).unwrap_or_else(|e| panic!("{e}"));
+        let procs = Processes::read_in(&proc).unwrap_or_else(|e| panic!("{e}"));
+        assert!(procs.runs_as(3, 4), "{procs:?}");
+        assert_eq!(procs.ends.len(), 1, "{procs:?}");
+        // A status that is a directory: reading it fails with EISDIR.
+        std::fs::create_dir_all(proc.join("5/task/6/status")).unwrap_or_else(|e| panic!("{e}"));
+        let e = Processes::read_in(&proc).err().unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&proc);
+        assert!(
+            e.starts_with(&format!("cannot read {}/5/task/6/status: ", proc.display())),
+            "{e}"
+        );
     }
 
     /// An entry of the runs directory that cannot be read fails the check
@@ -1270,7 +1515,7 @@ mod tests {
         let read = Processes::read_in(&proc);
         let _ = std::fs::remove_dir_all(&proc);
         let procs = read.unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(procs.ids.len(), usize::try_from(n * 2).unwrap_or(0));
+        assert_eq!(procs.ends.len(), usize::try_from(n * 2).unwrap_or(0));
         for pid in 1..=n {
             for t in 0..2 {
                 let uid = 10_000 + pid * 2 + t;
@@ -1324,9 +1569,8 @@ mod tests {
     #[test]
     fn process_ids_are_read_from_status() {
         let text = "Name:\tsleep\nUid:\t1000\t1001\t1002\t1003\nGid:\t50\t51\t52\t53\nGroups:\t7 165530 \n";
-        let p = Processes {
-            ids: vec![status_ids(text).unwrap_or_default()],
-        };
+        let mut p = Processes::default();
+        assert!(p.add_status(text));
         assert!(p.runs_as(1002, 9));
         assert!(p.runs_as(9, 53));
         // A supplementary group counts (review cr-8nrpc0).
@@ -1348,19 +1592,21 @@ mod tests {
             "Uid:\t1\t1\t1\t1\nGid:\t2\t2\t2\t2\nGroups:\t5 y\n",
         ] {
             assert_eq!(status_ids(text), None, "{text:?}");
+            // A refused status leaves nothing behind of what it had read.
+            let mut p = Processes::default();
+            p.add(&[1; 4], &[2; 4]);
+            assert!(!p.add_status(text), "{text:?}");
+            assert_eq!((p.ids.len(), p.ends.len()), (8, 1), "{text:?}");
         }
     }
 
     #[test]
     fn processes_of_the_ranges_outside_the_slots_are_counted() {
-        let p = Processes {
-            ids: vec![
-                (vec![100_000; 4], vec![1; 4]), // the range's start: a container
-                (vec![100_009; 4], vec![1; 4]), // a slot (top 2 of 10)
-                (vec![5; 4], vec![200_000; 4]), // a group of the range
-                (vec![5; 4], vec![1; 4]),       // not of the ranges
-            ],
-        };
+        let mut p = Processes::default();
+        p.add(&[100_000; 4], &[1; 4]); // the range's start: a container
+        p.add(&[100_009; 4], &[1; 4]); // a slot (top 2 of 10)
+        p.add(&[5; 4], &[200_000; 4]); // a group of the range
+        p.add(&[5; 4], &[1; 4]); // not of the ranges
         assert_eq!(p.in_ranges((100_000, 10), (200_000, 10), 2), 2);
     }
 
