@@ -214,8 +214,11 @@ written as JSON to `--report FILE` (section 4.5).
 - Linux with user namespaces: `user.max_user_namespaces` greater than 0,
   and, where that setting exists, `kernel.unprivileged_userns_clone = 1`.
   With `kernel.apparmor_restrict_unprivileged_userns = 1`, the installed
-  Playpen binary needs an AppArmor profile granting `userns,` (see the
-  AppArmor section of DESIGN.md).
+  Playpen binary needs the AppArmor profile `packaging/apparmor/playpen`,
+  which lets Playpen's own processes create user namespaces and stacks a
+  profile that refuses it on the programs Playpen starts, the command
+  among them; `pasta` starts unconfined (see the AppArmor section of
+  DESIGN.md).
 - Kernel support for network, PID, mount and IPC namespaces, nftables
   with the `inet` family, dynamic sets with counters, `reject`, and, for a
   run with an end time, the `meta time` match (Linux 5.4 and nftables
@@ -2964,8 +2967,8 @@ counter alone, with every run; P uses it only with `--on-drop`.
 If any step before the command starts fails and
 `kernel.apparmor_restrict_unprivileged_userns` is 1, the message adds that
 AppArmor's restriction is the likely cause and what an administrator can do
-(a profile granting `userns,` to playpen, shown in DESIGN.md, or the
-sysctl set to 0).
+(the profile Playpen ships, `packaging/apparmor/playpen`, or the sysctl
+set to 0).
 
 **Teardown.** When the command exits, I reports its status and exits; the
 kernel kills every process left in the PID namespace. The moment P reads

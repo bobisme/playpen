@@ -613,6 +613,115 @@ subsequent operation failed: Operation not permitted.`; no tool copies
 (label `playpen`) with the `newuidmap` line of cause 3. Serial logs
 `5e9e2892…` (26.10), `935a4c61…` (26.04 HWE).
 
+## 7. The AppArmor profile no longer passes `userns` to the command (bn-23ep)
+
+Review bn-1gw (F1) found that the profile Playpen shipped,
+`profile playpen /usr/local/bin/playpen flags=(unconfined) { userns, }`,
+kept its label on every program Playpen started, so under the default
+profile the command could create a user namespace with every capability
+on a host that restricts them. On 2026-12-02 two new guests, the 26.10
+image (Linux 7.3.0-11-generic, AppArmor 6.0.0~alpha1-0ubuntu4) and the
+26.04 image on the HWE kernel (7.3.0-10-generic, AppArmor
+5.0.2-0ubuntu1~26.04.1), ran `guest/apparmor-root.sh` with the bundle of
+`8e91483` (SHA-256 `064d0166…aea104`). `uidmap`, `nftables` and `passt`
+came from the local mirror of section 6. Both had
+`kernel.apparmor_restrict_unprivileged_userns = 1`, no network device, and
+a dummy interface `pp0` (192.0.2.10/24, default route via 192.0.2.1) for
+pasta to copy. QEMU, KVM, 12 CPUs, 24 GiB. The script loaded each profile
+in turn and ran `guest/apparmor-user.sh` as `tester` under its user
+manager. Both guests gave the same results:
+
+| Step | `1-before-bn-23ep` (the old profile, the planted negative) | `2-bundle` (the bundle's `apparmor/playpen`) |
+|---|---|---|
+| loaded | `playpen (unconfined)` | `playpen (enforce)`, `playpen//command (enforce)` |
+| `unshare -Ur grep CapEff /proc/self/status`, outside Playpen | exit 1: `write failed /proc/self/uid_map: Operation not permitted` | the same |
+| `run --no-network -- unshare -Ur grep CapEff /proc/self/status` | exit 0: `CapEff: 000001ffffffffff` | exit 1: `unshare: unshare failed: Permission denied` |
+| the same with `--profile native` | exit 1: `Operation not permitted` (the filter) | the same |
+| `run --no-network -- cat /proc/self/attr/current`, and through `sh -c` | `playpen (unconfined)` | `playpen//&playpen//command (enforce)` |
+| `run --no-network -- /usr/bin/id`, with `--profile native`, and both with `--allow 192.0.2.1:80/tcp` (pasta) | exit 0, all four | exit 0, all four |
+| `ps -eo label` during a run with pasta | pasta `pasta (enforce)`, the command `playpen (unconfined)` | Playpen's processes `playpen (enforce)`, pasta `pasta (enforce)`, the command `playpen//&playpen//command (enforce)` |
+| `doctor --mode offline` | exit 0 | exit 0 |
+
+`check-apparmor:NAME` passed on both (serial logs `7c211009…` for 26.10,
+`b16c6870…` for 26.04 HWE). Nothing left the guest: the run with pasta
+started and the command ran, but no traffic was sent, and egress to a
+real destination was not tested.
+
+Profiles that did not work, from earlier boots of the 26.10 guest
+(`PROFILES` set to a directory of them):
+
+- `flags=(unconfined)` with `/** pux`: the command was still `playpen
+  (unconfined)` and got `CapEff: 000001ffffffffff`; the exec rules of a
+  profile in unconfined mode are not used.
+- `flags=(default_allow)` with the same rules: loaded as `playpen
+  (unconfined)`, with the same result.
+- Enforce mode with `all,` (or a list of every rule class) and `/** pux`:
+  every command was refused, `info="no new privs"` with
+  `target="unconfined"`; the command starts with `no_new_privs`. Those
+  boots also showed `Failed name lookup - disconnected IPC path` for a
+  `getattr` on the mqueue file system, which `attach_disconnected` removed.
+- `/** px -> &playpen//command`, `/** cx -> &command`, or a stack of a
+  sibling profile: `nft` and `busctl` were refused with `profile
+  transition not found`; without `i` there is no fallback when the program
+  has no profile of its own.
+- `/usr/bin/pasta{,.avx2}` with `pux`, `px -> pasta`, or under `pix /**
+  -> &playpen//command`: pasta died with `SIGSEGV` after `apparmor="DENIED"
+  operation="file_mmap" profile="pasta" name="/usr/bin/pasta"`. With `ux`
+  it runs and ends up in its own profile through `pasta.avx2`.
+
+With either profile the kernel logged `apparmor="DENIED"
+operation="signal" profile="pasta" ... signal=term peer="playpen"`:
+pasta's profile does not let Playpen send it SIGTERM. Not new with this
+change, and not looked into here.
+
+Later on 2026-12-02 the same two guests ran the stage again with the
+static bundle of `19472ae` (SHA-256 `449a54be…fe5066`, `REVISION`
+`19472ae`; harness of `8f025a1`), `PRIOR` the static bundle of `561c1aa`
+(`44bb5073…c6ddf2`) and `DYNAMIC` the glibc build of `19472ae`. The
+images load no `zgrep` or `busybox` profile (both installed), and load
+`podman`, `buildah`, `crun`, `flatpak`, `rpm`, `opam`, `tup` and
+`stress-ng` profiles for programs not installed, so `apparmor-root.sh`
+installs `grep` as `/usr/local/bin/pp-profiled` under a profile of the
+same unconfined-mode shape. Both guests gave the same results, and
+`check-apparmor:NAME` passed (serial logs `4652a842…` for 26.10,
+`1b477837…` for 26.04 HWE):
+
+| Step | `0-old-profile` (old profile, new binary) | `1-before-bn-23ep` (old profile and binary) | `1b-prior` (`561c1aa`) | `1c-pix` (new, `pix` planted) | `2-bundle` |
+|---|---|---|---|---|---|
+| `unshare -Ur` in the command | refused to run: `cannot stack the AppArmor profile playpen//command on the command: No such file or directory` | exit 0, `CapEff: 000001ffffffffff` | exit 1, `Permission denied` | exit 1 | exit 1, `Permission denied` |
+| `pp-profiled` run by X, default and native | refused to run | exit 0, `pp-profiled (unconfined)` | exit 1: `info="no new privs"` on `/usr/local/bin/pp-profiled` | exit 0, `playpen//&playpen//command` | exit 0, `playpen//&playpen//command` |
+| `pp-profiled` from the command's `sh -c` | refused to run | exit 0 | exit 126, `Operation not permitted` | exit 126 | exit 0, `playpen//&playpen//command` |
+| `grep` (no profile), default and native | refused to run | exit 0 | exit 0 | exit 0 | exit 0 |
+| `--fixture` helper's label, read by the command, default and native | refused to run | `playpen (unconfined)` | `playpen (enforce)` | `playpen//&playpen//command` | `playpen//&playpen//command` |
+| `run -- /usr/local/bin/playpen probe syscalls`, `unshare_user` | refused to run | `errno: null` | `errno: null` (succeeded) | `errno: EACCES` | `errno: EACCES` |
+| `/usr/bin/id` offline and with pasta, default and native; `doctor` | all refused | exit 0 | exit 0 | exit 0 | exit 0 |
+| `LD_PRELOAD`, `LD_AUDIT` on `playpen version` (under `2-bundle`) | | | | | static: exit 0, the library did not run; dynamic plant: it ran as `playpen (enforce)`, `unshare=0`, `uid_map` written |
+
+The first try of `19472ae`'s parent (`5f7ffd2`) failed in the 26.10
+guest: AppArmor refused X's request (`operation="stack_onexec"`)
+because `all,` does not cover it. Of `change_profile -> playpen//command,`,
+`change_profile -> &playpen//command,` and `change_profile,`, the first
+was still refused and the other two worked; the profile has the second.
+
+A second re-review followed, and the stage ran again on both guests with
+the bundle of `0832295` (SHA-256 `bf548c22…40c27c`). The profile's rule
+is now `change_profile unsafe /** -> &playpen//command,`. A new plant,
+`1d-safe`, is that profile with the rule before (no `unsafe`). Both
+parsers loaded every profile, and `check-apparmor:NAME` passed on both
+(serial logs `4c0ea98d…` for 26.10, `1325a874…` for 26.04 HWE). The
+earlier rows held. New rows, the same in both guests:
+
+| Step | `1d-safe` (plant) | `2-bundle` |
+|---|---|---|
+| `run --env TMPDIR=/tmp/pp-x -- sh -c` printing `$TMPDIR` and the shell's `AT_SECURE` (`/proc/$$/auxv`, type 23) | `TMPDIR=unset`, `AT_SECURE=1` (native: `AT_SECURE=1`) | `TMPDIR=/tmp/pp-x`, `AT_SECURE=0` (native: `AT_SECURE=0`) |
+| `run -- /usr/bin/pasta --version` | | exit 0, `Can't run AVX2 build, using non-AVX2 version: Operation not permitted` |
+| `run -- sh -c '/usr/bin/pasta --version'` | | exit 126, `Operation not permitted` |
+| the user's own shell joins the user namespace of a run's command (`guest/borrow.c`: `setns` on `/proc/PID/ns/user`) | | `CapEff: 000001ffffffffff`, a mount namespace made: the profile does not stop this |
+
+With the binary made `root:pp-users` mode 0750, the test user (not in
+the group) got `runuser: failed to execute /usr/local/bin/playpen:
+Permission denied`.
+
 ## Not tried, or not verified
 
 - The official Arch cloud image (signature not checkable against the Arch
@@ -666,7 +775,7 @@ A setup failure in the guest (a package, the install, the AppArmor
 profile, a required tool, the subordinate range, the user manager, an
 input) stops the guest script and writes `workload-setup=failed: WHY` to
 `result.txt`. Before that point the script records there
-`apparmor-parser=STATUS` and `apparmor=loaded playpen (unconfined)` (the
+`apparmor-parser=STATUS` and `apparmor=loaded playpen (enforce)` (the
 kernel's `/sys/kernel/security/apparmor/profiles`) on Ubuntu, or
 `apparmor=not applicable` on Arch, and `tools=ok: …`; then
 `workload-setup=ok` and `systemd-run=STATUS`. `workload-user.sh` checks
@@ -681,6 +790,24 @@ nonzero qualify is a result, not a failure of the stage. `run.sh DIR
 check:NAME` runs the same check on `results/NAME`.
 After the package installation the serial console of these guests stops
 showing the script's output; `trial.log` has all of it.
+
+For section 7, after `fetch verify workload-fetch` (the mirror is all it
+uses of `workload-fetch`), with a bundle as above:
+
+```
+BUNDLE=/some/bundle/dir/playpen-0.2.0-x86_64-linux-musl.tar.gz BUNDLE_SHA256=DIGEST \
+DYNAMIC=target/release/playpen PRIOR=/561c1aa/bundle/playpen-0.2.0-x86_64-linux-musl.tar.gz \
+  docs/host-trials/run.sh /some/empty/dir ubuntu2610-apparmor ubuntu2604hwe-apparmor
+```
+
+`DYNAMIC` is `cargo build --release --locked` of the bundle's revision,
+`PRIOR` the bundle of `561c1aa`. Each stage loads the profiles and
+binaries that `run.sh` lists above the stage (`0-old-profile`,
+`1-before-bn-23ep`, `1b-prior`, `1c-pix`, `1d-safe`, `2-bundle`) and
+fails unless
+`check-apparmor:NAME` passes. Without `PRIOR` only `2-bundle` is
+loaded. `PROFILES=DIR` loads the files of DIR instead, in name order,
+with the bundle's binary.
 
 `arch-overlay` writes `results/arch-overlay/overlay.log` (one `RESULT` line
 for each case) and a directory for each binary and case.

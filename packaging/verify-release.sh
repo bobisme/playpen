@@ -22,11 +22,16 @@
 #      refuses the copy unless its sha256 is SHA256 (before reading it as a
 #      tar file);
 #   2. refuses an expanded stream over 129 MiB, and lists the members:
-#      exactly playpen-<version>-<arch>-linux-gnu/ with apparmor/,
+#      exactly playpen-<version>-<arch>-linux-musl/ with apparmor/,
 #      apparmor/playpen, playpen, REVISION and SHA256SUMS; directories
 #      0755, playpen a regular file 0755, the others regular files 0644; no
 #      other names or types (links included); sizes at most 128 MiB in all;
-#   3. extracts those members and checks SHA256SUMS and REVISION.
+#   3. extracts those members and checks SHA256SUMS and REVISION;
+#   4. reads playpen's ELF headers with od (coreutils) and refuses it
+#      unless it is a static x86-64 executable: no PT_INTERP program header
+#      (no dynamic loader, so LD_PRELOAD, LD_AUDIT and LD_LIBRARY_PATH run
+#      nothing in it) and no DT_NEEDED entry. A static-pie binary keeps a
+#      PT_DYNAMIC section for its own relocation; that is allowed.
 # Exits non-zero with a reason on the first failure.
 set -euo pipefail
 
@@ -66,11 +71,11 @@ $(cat "$work/list")"
 name=
 for line in "${lines[@]}"; do
     read -r perms _ _ _ _ member <<< "$line"
-    if [[ $perms == d* && $member =~ ^(playpen-[0-9][0-9A-Za-z.+-]*-[a-z0-9_]+-linux-gnu)/$ ]]; then
+    if [[ $perms == d* && $member =~ ^(playpen-[0-9][0-9A-Za-z.+-]*-[a-z0-9_]+-linux-musl)/$ ]]; then
         name=${BASH_REMATCH[1]}
     fi
 done
-[ -n "$name" ] || die "no top-level playpen-<version>-<arch>-linux-gnu/ directory:
+[ -n "$name" ] || die "no top-level playpen-<version>-<arch>-linux-musl/ directory:
 $(cat "$work/list")"
 declare -A want_perms=(
     ["$name/"]=drwxr-xr-x
@@ -118,4 +123,58 @@ if [ -n "$expected_rev" ] && [ "$rev" != "$expected_rev" ]; then
     die "REVISION is $rev, expected $expected_rev"
 fi
 
-echo "verify-release: OK $name sha256 $got (REVISION claims $rev)"
+# The binary must be static: under the AppArmor profile, a dynamic loader
+# would run LD_PRELOAD or LD_AUDIT code with the profile's grants before
+# playpen's main. Little-endian fields, read with od (coreutils).
+num() { od -An -v -t "u$2" -j "$1" -N "$2" -- playpen | tr -d ' \n'; }
+size=$(stat -c %s playpen)
+[ "$(od -An -v -t x1 -N 4 -- playpen | tr -d ' \n')" = 7f454c46 ] \
+    && [ "$(num 4 1)" = 2 ] && [ "$(num 5 1)" = 1 ] && [ "$(num 18 2)" = 62 ] \
+    || die "playpen is not a 64-bit little-endian x86-64 ELF file"
+phoff=$(num 32 8)
+phentsize=$(num 54 2)
+phnum=$(num 56 2)
+[ "$phentsize" = 56 ] && [ "$phnum" -ge 1 ] && [ "$phnum" -le 64 ] \
+    && [ $((phoff + phnum * phentsize)) -le "$size" ] \
+    || die "playpen has unreadable program headers"
+for ((i = 0; i < phnum; i++)); do
+    ph=$((phoff + i * phentsize))
+    case $(num "$ph" 4) in
+    3) die "playpen has a program interpreter (PT_INTERP): it is dynamically linked, and the loader would run LD_PRELOAD or LD_AUDIT code under the AppArmor profile; the release binary must be static" ;;
+    2)
+        off=$(num $((ph + 8)) 8)
+        len=$(num $((ph + 32)) 8)
+        [ $((off + len)) -le "$size" ] && [ "$len" -le 65536 ] || die "playpen has an unreadable dynamic section"
+        for ((d = off; d + 16 <= off + len; d += 16)); do
+            tag=$(num "$d" 8)
+            [ "$tag" = 0 ] && break
+            [ "$tag" = 1 ] && die "playpen needs shared libraries (DT_NEEDED): the release binary must be static"
+        done
+        ;;
+    4)
+        # A static glibc binary has no interpreter either, but glibc's
+        # name service switch loads libraries with dlopen, which honours
+        # LD_LIBRARY_PATH. glibc's crt1.o puts an NT_GNU_ABI_TAG note
+        # (owner GNU, type 1) in every executable it links, static or
+        # not; musl's start files put none.
+        off=$(num $((ph + 8)) 8)
+        len=$(num $((ph + 32)) 8)
+        align=$(num $((ph + 48)) 8)
+        [ "$align" = 8 ] || align=4
+        [ $((off + len)) -le "$size" ] && [ "$len" -le 65536 ] || die "playpen has an unreadable note segment"
+        n=$off
+        while [ $((n + 12)) -le $((off + len)) ]; do
+            namesz=$(num "$n" 4)
+            descsz=$(num $((n + 4)) 4)
+            type=$(num $((n + 8)) 4)
+            if [ "$namesz" = 4 ] && [ "$type" = 1 ] &&
+                [ "$(od -An -v -t x1 -j $((n + 12)) -N 4 -- playpen | tr -d ' \n')" = 474e5500 ]; then
+                die "playpen carries glibc's ABI note (NT_GNU_ABI_TAG): it is linked with glibc, whose name service switch would load libraries named by LD_LIBRARY_PATH under the AppArmor profile; the release binary must be static musl"
+            fi
+            n=$((n + 12 + (namesz + align - 1) / align * align + (descsz + align - 1) / align * align))
+        done
+        ;;
+    esac
+done
+
+echo "verify-release: OK $name sha256 $got (REVISION claims $rev; playpen is static musl)"

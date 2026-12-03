@@ -570,6 +570,22 @@ stage_workload_inputs() {
     sha256sum "$DIR/work/workload-inputs.img" | tee "$DIR/work/workload-inputs.img.sha256"
 }
 
+# ubuntu_mirror DEST ubuntu2604|ubuntu2610: copies the local mirror that
+# workload-fetch made to DEST. apt reads it as the archive: the signed
+# InRelease, the indexes also under by-hash, and the packages at their
+# pool paths.
+ubuntu_mirror() {
+    local d=$1 f h
+    mkdir -p "$d"
+    cp -a "$DIR/dl-$2-mirror/." "$d/"
+    for f in "$d"/dists/*/*/binary-amd64/Packages.xz; do
+        for h in SHA256 SHA512; do
+            mkdir -p "${f%/*}/by-hash/$h"
+            cp "$f" "${f%/*}/by-hash/$h/$("${h,,}sum" "$f" | cut -d' ' -f1)"
+        done
+    done
+}
+
 # workload_data DIR DISTRO: the small per-guest disk with the scripts, the
 # guest's facts and its packages.
 workload_data() {
@@ -586,16 +602,7 @@ workload_data() {
             >"$d/pacman-local.conf"
         ;;
     ubuntu*)
-        # apt reads the mirror as the archive: the signed InRelease, the
-        # indexes also under by-hash, and the packages at their pool paths.
-        local m=$DIR/dl-$distro-mirror f h
-        cp -a "$m" "$d/mirror"
-        for f in "$d"/mirror/dists/*/*/binary-amd64/Packages.xz; do
-            for h in SHA256 SHA512; do
-                mkdir -p "${f%/*}/by-hash/$h"
-                cp "$f" "${f%/*}/by-hash/$h/$("${h,,}sum" "$f" | cut -d' ' -f1)"
-            done
-        done
+        ubuntu_mirror "$d/mirror" "$distro"
         echo "$UBUNTU_TOOLS" >"$d/tools.txt"
         echo "$UBUNTU_README" >"$d/readme-packages.txt"
         ;;
@@ -625,7 +632,7 @@ workload_boot() {
 # unless:
 # - setup was ok and the user manager's run exited 0;
 # - the required tools were present, and on Ubuntu apparmor_parser exited
-#   0 and the kernel lists the profile "playpen (unconfined)" (on Arch,
+#   0 and the kernel lists the profile "playpen (enforce)" (on Arch,
 #   "apparmor=not applicable");
 # - the ONNX Runtime cache was present before the first qualify and absent
 #   before the second;
@@ -633,7 +640,9 @@ workload_boot() {
 #   the driver's revision and a WORKLOAD-bones-offline row;
 # - in the second run that row is unsupported, each case and an advice of
 #   type missing-prerequisite naming the ONNX Runtime download cache.
-# A nonzero qualify is a result, not a failure of the stage.
+# A nonzero qualify is a result, not a failure of the stage. No qualify
+# pass is asserted on Ubuntu: under the AppArmor profile (bn-23ep) the
+# fake-host cases cannot create the user namespaces they need (bn-1mxw).
 check_workload_results() {
     local r=$1 bad=() name code line distro want
     marker() { grep "^$1=" "$r/result.txt" | tail -1 | cut -d= -f2-; }
@@ -649,7 +658,7 @@ check_workload_results() {
     case $distro in
     Ubuntu)
         [ "$(marker apparmor-parser)" = 0 ] || bad+=("apparmor_parser did not exit 0")
-        [ "$(marker apparmor)" = "loaded playpen (unconfined)" ] || bad+=("the profile playpen is not shown loaded unconfined")
+        [ "$(marker apparmor)" = "loaded playpen (enforce)" ] || bad+=("the profile playpen is not shown loaded in enforce mode")
         ;;
     Arch)
         [ "$(marker apparmor)" = "not applicable" ] || bad+=("apparmor is not recorded as not applicable")
@@ -711,34 +720,292 @@ stage_arch_workload() {
         -append "root=LABEL=pproot rw console=ttyS0 systemd.firstboot=off"
 }
 
+# hwe_install WORKDIR RESULT_NAME INSTANCE_ID: boots WORKDIR/root.qcow2
+# (the 26.04 image) once to install the verified HWE edge kernel, then
+# powers off; the next boot of that disk is on the new kernel.
+hwe_install() {
+    local w=$1
+    mkdir -p "$w/install/hwe"
+    cp "$DIR"/dl-ubuntu2604-hwe/debs/*.deb "$w/install/hwe/"
+    mkdisk "$w/install.img" 512M PPDATA "$w/install"
+    mkdisk "$w/install-out.img" 64M PPOUT
+    mkseed "$w/seed-install.iso" "$HERE/guest/ubuntu-hwe-install.user-data" "$3"
+    timeout 3600 "${QEMU[@]}" -serial "file:$w/serial-install.log" \
+        -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+        -drive "file=$w/install.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/install-out.img,format=raw,if=virtio" \
+        -drive "file=$w/seed-install.iso,format=raw,if=virtio,readonly=on"
+    collect "$2" "$w/install-out.img" "$w/serial-install.log"
+    grep -q '^hwe-install-exit=0' "$DIR/results/$2/install.log" ||
+        { echo "the HWE kernel did not install"; return 1; }
+}
+
 stage_ubuntu_workload() { # 2604hwe|2610
     local rel=$1 w=$DIR/work/ubuntu$1-workload img
     img=$DIR/dl-ubuntu${rel:0:4}/$(ubuntu_img "${rel:0:4}")
     mkdir -p "$w"
     rm -f "$w/root.qcow2"
     qemu-img create -q -f qcow2 -b "$img" -F qcow2 "$w/root.qcow2" 80G
+    # As in stage_ubuntu2604hwe_trial: a first boot installs the HWE
+    # kernel and powers off; the workload boot is a new instance.
     if [ "$rel" = 2604hwe ]; then
-        # As in stage_ubuntu2604hwe_trial: a first boot installs the HWE
-        # kernel and powers off; the workload boot is a new instance.
-        mkdir -p "$w/install/hwe"
-        cp "$DIR"/dl-ubuntu2604-hwe/debs/*.deb "$w/install/hwe/"
-        mkdisk "$w/install.img" 512M PPDATA "$w/install"
-        mkdisk "$w/install-out.img" 64M PPOUT
-        mkseed "$w/seed-install.iso" "$HERE/guest/ubuntu-hwe-install.user-data" pptrial-ubuntu2604hwe-wl-install
-        timeout 3600 "${QEMU[@]}" -serial "file:$w/serial-install.log" \
-            -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
-            -drive "file=$w/install.img,format=raw,if=virtio,readonly=on" \
-            -drive "file=$w/install-out.img,format=raw,if=virtio" \
-            -drive "file=$w/seed-install.iso,format=raw,if=virtio,readonly=on"
-        collect ubuntu2604hwe-workload-install "$w/install-out.img" "$w/serial-install.log"
-        grep -q '^hwe-install-exit=0' "$DIR/results/ubuntu2604hwe-workload-install/install.log" ||
-            { echo "the HWE kernel did not install"; return 1; }
+        hwe_install "$w" ubuntu2604hwe-workload-install pptrial-ubuntu2604hwe-wl-install || return 1
     fi
     workload_data "$w/data" "ubuntu${rel:0:4}"
     mkseed "$w/seed.iso" "$HERE/guest/ubuntu.user-data" "pptrial-ubuntu$rel-workload"
     workload_boot "ubuntu$rel-workload" "$w/data" "$w/root.qcow2" \
         "ubuntu $rel: ${img##*/} $(sha256sum "$img" | cut -d' ' -f1)" \
         -drive "file=$w/seed.iso,format=raw,if=virtio,readonly=on"
+}
+
+# ---- The AppArmor profile's user namespace grant (bn-23ep) ----
+#
+# ubuntu2604hwe-apparmor, ubuntu2610-apparmor
+#                  a new guest (the 26.04 image on the HWE kernel, or the
+#                  26.10 image) with the restriction on: guest/apparmor-root.sh
+#                  installs the bundle BUNDLE (digest BUNDLE_SHA256) and the
+#                  README's packages from the workload-fetch mirror, then
+#                  loads each profile in turn and runs guest/apparmor-user.sh
+#                  as a user under its user manager, with
+#                  /usr/local/bin/playpen the binary given for that profile
+#                  or else the bundle's. The profiles are:
+#                  0-old-profile, the profile Playpen shipped before
+#                  bn-23ep, with the bundle's binary (it must refuse to
+#                  run: it cannot stack playpen//command);
+#                  1-before-bn-23ep, that profile with PRIOR's binary (the
+#                  planted negative: the command could create a user
+#                  namespace with every capability);
+#                  1b-prior, PRIOR's own profile and binary (the planted
+#                  negatives of the re-review of f2a3403: a program with
+#                  its own profile fails, the --fixture helper and a
+#                  command that is playpen hold the label playpen);
+#                  1c-pix, the bundle's profile with pix in place of cix
+#                  (the rule before; a profiled program the command starts
+#                  fails); 1d-safe, the bundle's profile with the
+#                  change_profile rule without unsafe (the command's exec
+#                  is a secure one);
+#                  and 2-bundle, the bundle's own apparmor/playpen. PRIOR
+#                  is the release bundle of revision 561c1aa (the profile
+#                  with pix and X without the stack request); without it
+#                  only 2-bundle is loaded. The files of the directory
+#                  PROFILES replace them all. The stage fails unless
+#                  check-apparmor:NAME passes. Then, under the last
+#                  profile loaded, LD_PRELOAD and LD_AUDIT of
+#                  guest/preload.c (built here with cc) on `playpen
+#                  version`: the bundle's static binary, then DYNAMIC (a
+#                  dynamically linked playpen of the same revision, the
+#                  planted negative: cargo build --release) at the same
+#                  path
+# check-apparmor:NAME
+#                  check results/NAME of an apparmor stage (see
+#                  check_apparmor_results)
+PROFILES=${PROFILES:-}
+DYNAMIC=${DYNAMIC:-}
+PRIOR=${PRIOR:-}
+APPARMOR_QEMU=(qemu-system-x86_64 -nodefaults -machine q35,accel=kvm -cpu host -m 24576 -smp 12
+    -display none -no-reboot)
+
+# check_apparmor_results DIR: prints what each profile's runs gave, and
+# fails (1) unless setup was ok and, for each profile, apparmor_parser and
+# the user manager's run exited 0 and:
+# - 0-old-profile: the bundle's binary refused to run the command, saying
+#   it cannot stack playpen//command;
+# - 1-before-bn-23ep: the command under the default profile created a user
+#   namespace holding capabilities (CapEff not zero);
+# - 1b-prior: pp-profiled (grep under a profile of its own) run by X
+#   failed, the fixture helper's label was "playpen (enforce)" and playpen
+#   as the command created a user namespace (each a planted negative);
+# - 1c-pix: pp-profiled started by the command's shell failed while
+#   pp-profiled run by X succeeded;
+# - 1d-safe: the command's exec was a secure one (AT_SECURE 1, TMPDIR
+#   dropped);
+# - a user outside the group could not execute a group-only playpen;
+# - 2-bundle: the user namespace failed, as it does outside Playpen, the
+#   command ran labelled playpen//&playpen//command, runs of the default
+#   and native profiles, offline and with pasta, exited 0, pp-profiled
+#   ran from X and from the command's shell labelled
+#   playpen//&playpen//command, grep ran, the fixture helper's label
+#   was playpen//&playpen//command under both profiles, playpen as the
+#   command could not create a user namespace, the command's exec was not
+#   a secure one (TMPDIR kept, AT_SECURE 0), pasta as the command was
+#   refused its re-exec of pasta.avx2 and a program the command started
+#   could not execute pasta, and (the recorded hole) the user's shell, joining the
+#   command's user namespace, got capabilities.
+check_apparmor_results() {
+    local r=$1 bad=() p name code
+    echo "check $r:"
+    grep -q '^setup=ok' "$r/result.txt" || bad+=("setup is not ok")
+    code_of() { awk -v n="$2" '$1 == n {print $2}' "$r/$1/exit-codes.txt" | tail -1; }
+    caps() { grep -q '^CapEff:[[:space:]]*0*[1-9a-f]' "$r/$1/default-unshare.out"; }
+    self_unshare() { grep '"check":"unshare_user"' "$r/$1/default-self.out" | tr -d ' '; }
+    echo "  programs with a profile:"
+    sed 's/^/    /' "$r/profiled-programs.txt" | grep -v '^    /etc/apparmor.d'
+    for p in "$r"/*/exit-codes.txt; do
+        p=${p%/exit-codes.txt}
+        p=${p##*/}
+        echo "  $p: loaded $(tr '\n' ' ' <"$r/$p.loaded")"
+        grep -q "^$p apparmor-parser=0" "$r/result.txt" || bad+=("$p: apparmor_parser did not exit 0")
+        grep -q "^$p systemd-run=0" "$r/result.txt" || bad+=("$p: systemd-run did not exit 0")
+        for name in outside-unshare default-unshare native-unshare default-label default-label-child \
+            default-offline default-network native-offline native-network default-profiled \
+            default-profiled-child native-profiled default-unprofiled native-unprofiled \
+            default-fixture-label native-fixture-label; do
+            echo "    $name: exit $(code_of "$p" $name): $(head -c 160 "$r/$p/$name.out" | tr '\n' ' ')"
+        done
+    done
+    if [ -d "$r/1-before-bn-23ep" ]; then
+        [ "$(code_of 1-before-bn-23ep default-unshare)" = 0 ] && caps 1-before-bn-23ep ||
+            bad+=("1-before-bn-23ep: the command did not get a user namespace with capabilities (the plant did not show)")
+    fi
+    if [ -d "$r/2-bundle" ]; then
+        code=$(code_of 2-bundle default-unshare)
+        [ -n "$code" ] && [ "$code" != 0 ] && ! caps 2-bundle ||
+            bad+=("2-bundle: the command created a user namespace with capabilities")
+        grep -q '^playpen//&playpen//command ' "$r/2-bundle/default-label.out" ||
+            bad+=("2-bundle: the command's label is not playpen//&playpen//command")
+        [ "$(code_of 2-bundle outside-unshare)" != 0 ] ||
+            bad+=("2-bundle: unshare -Ur succeeded outside Playpen; the restriction is not on")
+        for name in default-offline default-network native-offline native-network \
+            default-profiled default-profiled-child native-profiled default-unprofiled native-unprofiled \
+            default-fixture-label native-fixture-label default-self; do
+            [ "$(code_of 2-bundle $name)" = 0 ] || bad+=("2-bundle: $name did not exit 0")
+        done
+        for name in default-profiled default-profiled-child native-profiled; do
+            grep -q '^playpen//&playpen//command ' "$r/2-bundle/$name.out" ||
+                bad+=("2-bundle: $name: pp-profiled is not labelled playpen//&playpen//command")
+        done
+        for name in default-fixture-label native-fixture-label; do
+            grep -q '^[0-9]* playpen//&playpen//command (enforce)$' "$r/2-bundle/$name.out" ||
+                bad+=("2-bundle: $name: the fixture helper is not labelled playpen//&playpen//command")
+        done
+        self_unshare 2-bundle | grep -q '"errno":"EACCES"' ||
+            bad+=("2-bundle: playpen as the command was not refused a user namespace (EACCES)")
+        grep -qx 'TMPDIR=/tmp/pp-x' "$r/2-bundle/default-secure.out" &&
+            grep -qx 'AT_SECURE=0' "$r/2-bundle/default-secure.out" &&
+            grep -qx 'AT_SECURE=0' "$r/2-bundle/native-secure.out" ||
+            bad+=("2-bundle: the command's exec was a secure one (TMPDIR dropped or AT_SECURE not 0)")
+        grep -q "Can't run AVX2 build, using non-AVX2 version: Operation not permitted" \
+            "$r/2-bundle/default-pasta.err" ||
+            bad+=("2-bundle: pasta as the command was not refused its re-exec of pasta.avx2")
+        [ "$(code_of 2-bundle default-pasta-child)" != 0 ] ||
+            bad+=("2-bundle: a program the command started could execute pasta")
+        # Recorded, not a fix: the hole of N2 is there.
+        grep -q '^CapEff:[[:space:]]*0*[1-9a-f]' "$r/2-bundle/borrow-userns.out" ||
+            bad+=("2-bundle: joining the command's user namespace did not give capabilities (the documented hole did not show)")
+    fi
+    if [ -d "$r/0-old-profile" ]; then
+        [ "$(code_of 0-old-profile default-unshare)" = 1 ] &&
+            grep -q 'cannot stack the AppArmor profile playpen//command' "$r/0-old-profile/default-unshare.err" ||
+            bad+=("0-old-profile: the bundle's binary did not refuse to run under the old profile")
+    fi
+    if [ -d "$r/1b-prior" ]; then
+        [ "$(code_of 1b-prior default-profiled)" != 0 ] ||
+            bad+=("1b-prior: pp-profiled ran (the plant of NEW-1 did not show)")
+        grep -q '^[0-9]* playpen (enforce)$' "$r/1b-prior/default-fixture-label.out" ||
+            bad+=("1b-prior: the fixture helper is not labelled playpen (the plant of NEW-2 did not show)")
+        self_unshare 1b-prior | grep -q '"errno":null' ||
+            bad+=("1b-prior: playpen as the command did not get a user namespace (the plant of NEW-3 did not show)")
+    fi
+    if [ -d "$r/1d-safe" ]; then
+        grep -qx 'AT_SECURE=1' "$r/1d-safe/default-secure.out" &&
+            grep -qx 'TMPDIR=unset' "$r/1d-safe/default-secure.out" ||
+            bad+=("1d-safe: the command's exec was not a secure one (the plant of N1 did not show)")
+    fi
+    grep -q '^group-only exit=[1-9]' "$r/result.txt" ||
+        bad+=("a user outside the group could execute the group-only playpen")
+    if [ -d "$r/1c-pix" ]; then
+        [ "$(code_of 1c-pix default-profiled)" = 0 ] ||
+            bad+=("1c-pix: pp-profiled run by X failed")
+        [ "$(code_of 1c-pix default-profiled-child)" != 0 ] ||
+            bad+=("1c-pix: pp-profiled from the command's shell ran (the plant of the cix rule did not show)")
+    fi
+    # Loader variables: the static binary runs neither library; the
+    # dynamic one (the plant) runs both, and gets a user namespace with
+    # capabilities (unshare=0 uid_map_write positive) under playpen.
+    local var
+    if [ -s "$r/loader.txt" ]; then
+        sed 's/^/  loader: /' "$r/loader.txt"
+        for var in LD_PRELOAD LD_AUDIT; do
+            grep -q "^static $var exit=0\$" "$r/loader.txt" || bad+=("static $var: playpen version did not exit 0")
+            grep -q "^static $var probe absent\$" "$r/loader.txt" || bad+=("static $var: the probe library ran")
+            grep -q "^dynamic $var probe ran: label=playpen .*unshare=0 uid_map_write=[1-9]" "$r/loader.txt" ||
+                bad+=("dynamic $var: the plant did not show the probe getting a user namespace under playpen")
+        done
+    else
+        bad+=("no loader.txt")
+    fi
+    if [ ${#bad[@]} -gt 0 ]; then
+        printf '  FAILED: %s\n' "${bad[@]}"
+        return 1
+    fi
+    echo "  complete"
+}
+
+stage_ubuntu_apparmor() { # 2604hwe|2610
+    local rel=$1 w=$DIR/work/ubuntu$1-apparmor img d
+    [ -n "$BUNDLE" ] && [ -n "$BUNDLE_SHA256" ] && [ -n "$DYNAMIC" ] ||
+        { echo "BUNDLE, BUNDLE_SHA256 and DYNAMIC are needed"; return 1; }
+    echo "$BUNDLE_SHA256  $BUNDLE" | sha256sum -c || return 1
+    img=$DIR/dl-ubuntu${rel:0:4}/$(ubuntu_img "${rel:0:4}")
+    mkdir -p "$w"
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$img" -F qcow2 "$w/root.qcow2" 20G
+    if [ "$rel" = 2604hwe ]; then
+        hwe_install "$w" ubuntu2604hwe-apparmor-install pptrial-ubuntu2604hwe-aa-install || return 1
+    fi
+    d=$w/data
+    [ -e "$d" ] && rm -r "$d"
+    mkdir -p "$d/bundle" "$d/profiles"
+    install -m 0755 "$HERE/guest/apparmor-root.sh" "$d/trial-root.sh"
+    install -m 0755 "$HERE/guest/apparmor-user.sh" "$d/"
+    cp "$BUNDLE" "$d/bundle/"
+    cc -shared -fPIC -nostdlib -O2 -o "$d/preload.so" "$HERE/guest/preload.c" || return 1
+    cc -static -O2 -o "$d/borrow" "$HERE/guest/borrow.c" || return 1
+    install -m 0755 "$DYNAMIC" "$d/playpen-dynamic"
+    echo "$BUNDLE_SHA256" >"$d/bundle/SHA256"
+    ubuntu_mirror "$d/mirror" "ubuntu${rel:0:4}"
+    if [ -n "$PROFILES" ]; then
+        cp "$PROFILES"/* "$d/profiles/"
+    else
+        if [ -n "$PRIOR" ]; then
+            mkdir -p "$d/binaries"
+            cat >"$d/profiles/0-old-profile" <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile playpen /usr/local/bin/playpen flags=(unconfined) {
+  userns,
+  include if exists <local/playpen>
+}
+PROFILE
+            cp "$d/profiles/0-old-profile" "$d/profiles/1-before-bn-23ep"
+            tar -xzOf "$PRIOR" --wildcards --no-wildcards-match-slash '*/playpen' >"$d/binaries/1-before-bn-23ep"
+            tar -xzOf "$PRIOR" --wildcards '*/apparmor/playpen' >"$d/profiles/1b-prior"
+            cp "$d/binaries/1-before-bn-23ep" "$d/binaries/1b-prior"
+        fi
+        tar -xzOf "$BUNDLE" --wildcards '*/apparmor/playpen' >"$d/profiles/2-bundle"
+        if [ -n "$PRIOR" ]; then
+            sed 's|^  cix /\*\* -> &playpen//command,$|  pix /** -> \&playpen//command,|' \
+                "$d/profiles/2-bundle" >"$d/profiles/1c-pix"
+            grep -q '^  pix /\*\* -> &playpen//command,$' "$d/profiles/1c-pix" ||
+                { echo "1c-pix: the bundle's profile has no cix rule to plant"; return 1; }
+            sed 's|^  change_profile unsafe /\*\* -> &playpen//command,$|  change_profile -> \&playpen//command,|' \
+                "$d/profiles/2-bundle" >"$d/profiles/1d-safe"
+            grep -q '^  change_profile -> &playpen//command,$' "$d/profiles/1d-safe" ||
+                { echo "1d-safe: the bundle's profile has no unsafe change_profile rule to plant"; return 1; }
+        fi
+    fi
+    echo "ubuntu $rel: ${img##*/} $(sha256sum "$img" | cut -d' ' -f1); bundle $BUNDLE_SHA256${PRIOR:+; prior $(sha256sum "$PRIOR" | cut -d' ' -f1)}" >"$d/guest.txt"
+    mkdisk "$w/data.img" "$(($(du -sm "$d" | cut -f1) + 64))M" PPDATA "$d"
+    mkdisk "$w/out.img" 256M PPOUT
+    mkseed "$w/seed.iso" "$HERE/guest/ubuntu.user-data" "pptrial-ubuntu$rel-apparmor"
+    timeout 3600 "${APPARMOR_QEMU[@]}" -serial "file:$w/serial.log" \
+        -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+        -drive "file=$w/data.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/out.img,format=raw,if=virtio" \
+        -drive "file=$w/seed.iso,format=raw,if=virtio,readonly=on"
+    collect "ubuntu$rel-apparmor" "$w/out.img" "$w/serial.log"
+    check_apparmor_results "$DIR/results/ubuntu$rel-apparmor"
 }
 
 for s in "$@"; do
@@ -757,6 +1024,9 @@ for s in "$@"; do
     arch-workload) stage_arch_workload ;;
     ubuntu2604hwe-workload) stage_ubuntu_workload 2604hwe ;;
     ubuntu2610-workload) stage_ubuntu_workload 2610 ;;
+    check-apparmor:*) check_apparmor_results "$DIR/results/${s#check-apparmor:}" ;;
+    ubuntu2604hwe-apparmor) stage_ubuntu_apparmor 2604hwe ;;
+    ubuntu2610-apparmor) stage_ubuntu_apparmor 2610 ;;
     *)
         echo "unknown stage $s" >&2
         exit 2

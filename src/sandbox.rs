@@ -979,7 +979,7 @@ impl PrivateTerminal {
         if unsafe {
             libc::ioctl(
                 host_tty.as_raw_fd(),
-                libc::TIOCGWINSZ as libc::c_ulong,
+                libc::TIOCGWINSZ as libc::Ioctl,
                 winsize.as_mut_ptr(),
             )
         } < 0
@@ -1085,7 +1085,7 @@ pub fn with_apparmor_hint(message: String, restricted: bool) -> String {
         return message;
     }
     format!(
-        "{message}. This system restricts unprivileged user namespaces with AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1), which is the likely cause. An administrator can allow playpen with an AppArmor profile for its binary that grants `userns,` (an example is in docs/DESIGN.md, section \"AppArmor\"), or set kernel.apparmor_restrict_unprivileged_userns to 0 for the whole machine; `playpen doctor` shows the setting"
+        "{message}. This system restricts unprivileged user namespaces with AppArmor (kernel.apparmor_restrict_unprivileged_userns = 1), which is the likely cause. An administrator can allow playpen with the AppArmor profile it ships (apparmor/playpen in the release bundle, packaging/apparmor/playpen in the source; README \"Install\"), which lets /usr/local/bin/playpen itself create user namespaces and not the programs it starts, or set kernel.apparmor_restrict_unprivileged_userns to 0 for the whole machine; `playpen doctor` shows the setting"
     )
 }
 
@@ -4467,6 +4467,9 @@ fn exec_command(
     tty_streams: [bool; 3],
     status: &OwnedFd,
 ) -> Result<std::convert::Infallible, String> {
+    // Before Landlock, which may hide /proc/self/attr, and before the
+    // fixture helper starts, which inherits it (bn-23ep).
+    stack_command_profile()?;
     if let Some(installed) = apply_landlock(plan)? {
         // What X installed, for the report (bn-1ze, review cr-d15j48): I
         // passes it to P. The pipe closes at exec.
@@ -4482,7 +4485,7 @@ fn exec_command(
             let fds = private_fds.ok_or("private terminal descriptors were lost")?;
             nix::unistd::setsid()
                 .map_err(|e| format!("cannot create private terminal session: {e}"))?;
-            if unsafe { libc::ioctl(fds.slave, libc::TIOCSCTTY as libc::c_ulong, 0) } < 0 {
+            if unsafe { libc::ioctl(fds.slave, libc::TIOCSCTTY as libc::Ioctl, 0) } < 0 {
                 return Err(format!(
                     "cannot make the private terminal controlling: {}",
                     Errno::last()
@@ -4570,6 +4573,123 @@ fn exec_command(
     ))
 }
 
+/// The `AppArmor` profile that the shipped profile `playpen` (packaging/
+/// apparmor/playpen) stacks on what it runs: it denies creating a user
+/// namespace.
+const COMMAND_STACK: &str = "stack playpen//command";
+
+/// What X does about the `AppArmor` stack for its next exec.
+#[derive(Debug, PartialEq, Eq)]
+enum StackRequest {
+    /// Ask for [`COMMAND_STACK`]: a component of the label is `playpen`
+    /// (or one of its children other than `playpen//command`), which may
+    /// create user namespaces. Refused, X runs nothing.
+    Ask,
+    /// A component is `playpen//command` already: nothing to ask, and
+    /// nothing of the label may create user namespaces through Playpen's
+    /// profile.
+    Stacked,
+    /// No component is Playpen's profile.
+    Nothing,
+}
+
+/// What X does, given its label as `/proc/self/attr/apparmor/current`
+/// reads (`NAME (MODE)`, a stack `A//&B (MODE)`). Each component of a
+/// stack counts, so an outer profile stacked on `playpen` does not hide
+/// it; bytes that are not UTF-8 are compared as they are.
+fn command_stack_request(current: &[u8]) -> StackRequest {
+    let mut label = current;
+    while let [rest @ .., b'\n' | b'\0'] = label {
+        label = rest;
+    }
+    if label.ends_with(b")")
+        && let Some(i) = label.windows(2).rposition(|w| w == b" (")
+    {
+        label = &label[..i];
+    }
+    let mut components = Vec::new();
+    let mut rest = label;
+    while let Some(i) = rest.windows(3).position(|w| w == b"//&") {
+        components.push(&rest[..i]);
+        rest = &rest[i + 3..];
+    }
+    components.push(rest);
+    if components.iter().any(|c| *c == b"playpen//command") {
+        StackRequest::Stacked
+    } else if components
+        .iter()
+        .any(|c| *c == b"playpen" || c.starts_with(b"playpen//"))
+    {
+        StackRequest::Ask
+    } else {
+        StackRequest::Nothing
+    }
+}
+
+/// Whether X may go on when its `AppArmor` label cannot be read: only
+/// when `AppArmor` is not the active security module for the task, which
+/// the kernel answers with `EINVAL` (an `AppArmor` built in but not
+/// enabled, as on Arch by default) or a missing file (no `AppArmor` in
+/// the kernel). Any other error could hide the label `playpen`.
+fn label_unread_is_no_apparmor(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::EINVAL)
+}
+
+/// Under the `AppArmor` profile `playpen`, which may create user
+/// namespaces, X asks that the next exec stack `playpen//command` on its
+/// label, whatever it executes (bn-23ep). The command, the fixture
+/// helper X starts and a command that is playpen itself then hold no
+/// userns grant; the profile's exec rules alone would give
+/// `/usr/local/bin/playpen` the label `playpen`. Without `AppArmor`, or
+/// under a label without Playpen's profile, nothing is asked.
+///
+/// # Errors
+/// When the label cannot be read although `AppArmor` is active, or holds
+/// `playpen` and `AppArmor` refuses the request: the command would
+/// otherwise be able to create user namespaces.
+fn stack_command_profile() -> Result<(), String> {
+    // The `AppArmor` file first: with another major security module,
+    // /proc/self/attr/current is that module's.
+    let current = match fs::read("/proc/self/attr/apparmor/current") {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read("/proc/self/attr/current"),
+        r => r,
+    };
+    let current = match current {
+        Ok(c) => c,
+        Err(e) if label_unread_is_no_apparmor(&e) => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read this process's AppArmor label, so cannot tell whether the \
+                 command needs the profile playpen//command: {e}"
+            ));
+        }
+    };
+    if command_stack_request(&current) != StackRequest::Ask {
+        return Ok(());
+    }
+    let write = |path: &str| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|mut f| std::io::Write::write_all(&mut f, COMMAND_STACK.as_bytes()))
+    };
+    write("/proc/self/attr/apparmor/exec")
+        .or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                write("/proc/self/attr/exec")
+            } else {
+                Err(e)
+            }
+        })
+        .map_err(|e| {
+            format!(
+                "cannot stack the AppArmor profile playpen//command on the command: {e}. \
+                 Load the profile this release ships (apparmor/playpen in the release \
+                 bundle, packaging/apparmor/playpen in the source; README \"Install\")"
+            )
+        })
+}
+
 /// The host id that id 0 of the outer namespace maps to, from a map that
 /// reads `0 <host> 1`.
 /// The ID on the parent namespace's side of `id` in a `uid_map` or
@@ -4616,6 +4736,74 @@ pub fn private_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// X stacks playpen//command under the profile playpen, in either
+    /// mode, and when playpen is one component of a stack; asks nothing
+    /// when playpen//command is there already or no component is
+    /// Playpen's (bn-23ep, re-review N4).
+    #[test]
+    fn x_stacks_the_command_profile_only_under_playpen() {
+        for label in [
+            &b"playpen (enforce)\n"[..],
+            b"playpen (complain)\n",
+            b"playpen (unconfined)\n",
+            b"playpen",
+            b"playpen\0",
+            b"foo//&playpen (enforce)\n",
+            b"playpen//&foo (mixed)\n",
+            b"foo\xff//&playpen (enforce)\n",
+            b"playpen//null-x (enforce)\n",
+        ] {
+            let shown = String::from_utf8_lossy(label);
+            assert_eq!(command_stack_request(label), StackRequest::Ask, "{shown}");
+        }
+        for label in [
+            &b"playpen//&playpen//command (enforce)\n"[..],
+            b"foo//&playpen//&playpen//command (enforce)\n",
+            b"playpen//command (enforce)\n",
+        ] {
+            let shown = String::from_utf8_lossy(label);
+            assert_eq!(
+                command_stack_request(label),
+                StackRequest::Stacked,
+                "{shown}"
+            );
+        }
+        for label in [
+            &b"unconfined\n"[..],
+            b"playpenx (enforce)\n",
+            b"xplaypen (enforce)\n",
+            b"unprivileged_userns (enforce)\n",
+            b"foo//&bar (enforce)\n",
+            b"",
+        ] {
+            let shown = String::from_utf8_lossy(label);
+            assert_eq!(
+                command_stack_request(label),
+                StackRequest::Nothing,
+                "{shown}"
+            );
+        }
+        assert_eq!(COMMAND_STACK, "stack playpen//command");
+    }
+
+    /// X goes on without its label only when `AppArmor` is not active
+    /// (EINVAL, or no such file); any other error stops it (N4).
+    #[test]
+    fn an_unread_label_stops_x_unless_apparmor_is_off() {
+        assert!(label_unread_is_no_apparmor(
+            &std::io::Error::from_raw_os_error(libc::EINVAL)
+        ));
+        assert!(label_unread_is_no_apparmor(
+            &std::io::Error::from_raw_os_error(libc::ENOENT)
+        ));
+        for errno in [libc::EACCES, libc::EPERM, libc::EIO, libc::ENOMEM] {
+            assert!(
+                !label_unread_is_no_apparmor(&std::io::Error::from_raw_os_error(errno)),
+                "{errno}"
+            );
+        }
+    }
 
     /// A failed or refused run's message keeps the cgroup's notes: the
     /// group not closed, and for a run that started, a kill for memory.
@@ -4794,9 +4982,10 @@ mod tests {
         );
         let m = with_apparmor_hint("cannot mount".into(), true);
         assert!(m.starts_with("cannot mount. "), "{m}");
-        assert!(m.contains("userns,"), "{m}");
+        assert!(m.contains("apparmor/playpen in the release bundle"), "{m}");
+        assert!(m.contains("packaging/apparmor/playpen"), "{m}");
+        assert!(m.contains("not the programs it starts"), "{m}");
         assert!(m.contains("apparmor_restrict_unprivileged_userns"), "{m}");
-        assert!(m.contains("docs/DESIGN.md"), "{m}");
     }
 
     /// The hint follows only a setup failure where C said a restricted step
@@ -4809,7 +4998,10 @@ mod tests {
         st.receive(b"usernsdenied /proc/self/setgroups\nfail cannot write /proc/self/setgroups: Permission denied (os error 13)\n");
         assert_eq!(st.userns_denied.as_deref(), Some("/proc/self/setgroups"));
         let why = st.failure.clone().unwrap_or_default();
-        assert!(setup_refusal(why, st.userns_denied.as_deref(), true).contains("userns,"));
+        assert!(
+            setup_refusal(why, st.userns_denied.as_deref(), true)
+                .contains("packaging/apparmor/playpen")
+        );
         let mut st = ParentState::default();
         st.receive(b"fail cannot mount /tmp/EPERM-dir: Permission denied (os error 13)\n");
         assert_eq!(st.userns_denied, None);

@@ -1204,7 +1204,7 @@ The bones test compares a manifest of the host tree's contents before and after 
 | a systemd user manager delegating `memory pids` | with a session or linger | the same | the user (`loginctl enable-linger` may need root) |
 | `nft` | `nftables` | in the image | root |
 | `pasta`, for egress only | `passt` | `passt`, not in the image | root |
-| user namespaces for this binary | not restricted | an AppArmor profile for the binary's path granting `userns,` | root |
+| user namespaces for this binary | not restricted | the AppArmor profile `packaging/apparmor/playpen` for the binary's path (user namespaces for Playpen's own processes only; bn-23ep) | root |
 
 **Which form to ship.** Every form needs root once on Ubuntu, for `uidmap` and the profile; on Arch `shadow` is in the base system and `nftables` and `passt` are one install.
 

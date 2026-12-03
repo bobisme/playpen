@@ -32,6 +32,7 @@ use std::fs;
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt as _;
 
+use nix::errno::Errno;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sys::statvfs::{FsFlags, statvfs};
 
@@ -140,19 +141,32 @@ fn tmpfs(target: &str, options: &str) -> Result<(), String> {
 /// The flags a bind remount must keep: in a user namespace the kernel
 /// refuses to clear the ones the original mount was locked with.
 fn kept_flags(path: &str) -> Result<MsFlags, String> {
-    let f = statvfs(path)
-        .map_err(|e| err(&format!("statvfs {path}"), e))?
-        .flags();
+    // The kernel's ST_* bits from statfs(2). nix leaves ST_RELATIME out
+    // for musl and drops bits it does not name, so read them raw.
+    const ST_NOSUID: libc::c_ulong = 0x2;
+    const ST_NODEV: libc::c_ulong = 0x4;
+    const ST_NOEXEC: libc::c_ulong = 0x8;
+    const ST_NOATIME: libc::c_ulong = 0x400;
+    const ST_NODIRATIME: libc::c_ulong = 0x800;
+    const ST_RELATIME: libc::c_ulong = 0x1000;
+    let c = std::ffi::CString::new(path).map_err(|e| err(&format!("statvfs {path}"), e))?;
+    let mut buf = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c` is a valid C string and `buf` has room for one statvfs.
+    if unsafe { libc::statvfs(c.as_ptr(), buf.as_mut_ptr()) } != 0 {
+        return Err(err(&format!("statvfs {path}"), Errno::last()));
+    }
+    // SAFETY: statvfs succeeded and filled the whole value.
+    let f = unsafe { buf.assume_init() }.f_flag;
     let mut out = MsFlags::empty();
     for (st, ms) in [
-        (FsFlags::ST_NOSUID, MsFlags::MS_NOSUID),
-        (FsFlags::ST_NODEV, MsFlags::MS_NODEV),
-        (FsFlags::ST_NOEXEC, MsFlags::MS_NOEXEC),
-        (FsFlags::ST_NOATIME, MsFlags::MS_NOATIME),
-        (FsFlags::ST_NODIRATIME, MsFlags::MS_NODIRATIME),
-        (FsFlags::ST_RELATIME, MsFlags::MS_RELATIME),
+        (ST_NOSUID, MsFlags::MS_NOSUID),
+        (ST_NODEV, MsFlags::MS_NODEV),
+        (ST_NOEXEC, MsFlags::MS_NOEXEC),
+        (ST_NOATIME, MsFlags::MS_NOATIME),
+        (ST_NODIRATIME, MsFlags::MS_NODIRATIME),
+        (ST_RELATIME, MsFlags::MS_RELATIME),
     ] {
-        if f.contains(st) {
+        if f & st != 0 {
             out |= ms;
         }
     }

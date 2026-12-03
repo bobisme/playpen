@@ -8,7 +8,8 @@
 #      its own temporary directory), lists both tarballs, prints the hashes
 #      of both tarballs and both binaries, fails if the listings differ and
 #      says whether the tarballs are byte-identical.
-#   2. Planted negatives, each of which must fail with its reason. A forged
+#   2. Planted negatives, each of which must fail with its reason (a
+#      dynamically linked playpen among them). A forged
 #      tarball is passed with its own digest, so the digest check passes and
 #      the later check is what refuses it.
 #   3. Verify does not run the payload: a forged bundle whose playpen
@@ -93,6 +94,29 @@ expect_failure "changed apparmor/playpen, SHA256SUMS not regenerated" "does not 
     "$verify" "$t" "$(digest_of "$t")" "$rev"
 t=$(forge big truncate -s 130M playpen)
 expect_failure "forged bundle expanding past the size limit" "expands to more than" \
+    "$verify" "$t" "$(digest_of "$t")" "$rev"
+# A dynamically linked playpen (the host's /usr/bin/true) with SHA256SUMS
+# regenerated: refused for its program interpreter (bn-23ep, cr-ejh1ks).
+dynamic() {
+    cp /usr/bin/true playpen
+    chmod 0755 playpen
+    resum
+}
+t=$(forge dynamic dynamic)
+expect_failure "forged bundle with a dynamically linked playpen" "program interpreter (PT_INTERP)" \
+    "$verify" "$t" "$(digest_of "$t")" "$rev"
+# A static glibc binary has no interpreter and no needed libraries, but
+# glibc's name service switch would still dlopen libraries. Needs cc and
+# glibc's static libraries on the host.
+printf '#include <stdio.h>\nint main(void) { puts("glibc"); return 0; }\n' > "$tmp/glibc.c"
+cc -static -O2 -o "$tmp/glibc-static" "$tmp/glibc.c" || fail "cannot build a static glibc program (cc -static)"
+static_glibc() {
+    cp "$tmp/glibc-static" playpen
+    chmod 0755 playpen
+    resum
+}
+t=$(forge static-glibc static_glibc)
+expect_failure "forged bundle with a static glibc playpen" "glibc's ABI note (NT_GNU_ABI_TAG)" \
     "$verify" "$t" "$(digest_of "$t")" "$rev"
 head -c $((65 * 1024 * 1024)) /dev/urandom > "$tmp/huge.tar.gz"
 expect_failure "tarball over 64 MiB" "is larger than" \

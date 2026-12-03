@@ -5,15 +5,16 @@
 #
 # Run it in a clean checkout (no changes, no untracked files). It exports
 # HEAD with `git archive` into a new temporary directory, builds there with
-# `cargo build --release --locked --offline`, and writes to DIR (default
+# `cargo build --release --locked --offline --target x86_64-unknown-linux-musl`
+# (static, `-C target-feature=+crt-static`), and writes to DIR (default
 # target/release-bundle, which git ignores):
 #
-#   playpen-<version>-<arch>-linux-gnu.tar.gz, holding that directory with
-#     playpen            the binary (0755)
+#   playpen-<version>-x86_64-linux-musl.tar.gz, holding that directory with
+#     playpen            the binary (0755), static (x86_64-unknown-linux-musl)
 #     apparmor/playpen   packaging/apparmor/playpen of that revision (0644)
 #     REVISION           the full commit id that was built
 #     SHA256SUMS         sha256sum of the three files above
-#   playpen-<version>-<arch>-linux-gnu.tar.gz.sha256 (a convenience copy of
+#   playpen-<version>-x86_64-linux-musl.tar.gz.sha256 (a convenience copy of
 #     the digest; it is not authentication, as it travels with the tarball)
 #
 # The tarball is deterministic for given file contents (sorted names, the
@@ -69,7 +70,12 @@ cd "$tmp/src"
 pkgid=$(cargo pkgid --offline --locked)
 version=${pkgid##*[#@]}
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || die "cannot read the version from '$pkgid'"
-name=playpen-$version-$(uname -m)-linux-gnu
+# The binary is static (musl, crt-static): no dynamic loader runs before
+# main, so LD_PRELOAD and LD_AUDIT cannot run code under the AppArmor
+# profile's grants. verify-release.sh refuses a dynamic one.
+target=x86_64-unknown-linux-musl
+[ "$(uname -m)" = x86_64 ] || die "this script builds for $target only"
+name=playpen-$version-x86_64-linux-musl
 
 # rustup's std sources (rust-src) sit under the toolchain's sysroot, in the
 # builder's home; their paths reach the binary through inlined std code.
@@ -79,12 +85,12 @@ echo "build-release: building $name from $rev with $(rustc --version)"
 # cargo unpacked there; only its path in the binary is remapped.
 SOURCE_DATE_EPOCH=$commit_time \
 CARGO_TARGET_DIR="$tmp/target" \
-RUSTFLAGS="--remap-path-prefix=$tmp/src=/build/playpen --remap-path-prefix=$tmp/target=/build/target --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust" \
-    cargo build --release --locked --offline
+RUSTFLAGS="-C target-feature=+crt-static --remap-path-prefix=$tmp/src=/build/playpen --remap-path-prefix=$tmp/target=/build/target --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$sysroot=/rust" \
+    cargo build --release --locked --offline --target "$target"
 
 stage=$tmp/stage/$name
 mkdir -p "$stage/apparmor"
-install -m 0755 "$tmp/target/release/playpen" "$stage/playpen"
+install -m 0755 "$tmp/target/$target/release/playpen" "$stage/playpen"
 install -m 0644 "$tmp/src/packaging/apparmor/playpen" "$stage/apparmor/playpen"
 printf '%s\n' "$rev" > "$stage/REVISION"
 chmod 0644 "$stage/REVISION"

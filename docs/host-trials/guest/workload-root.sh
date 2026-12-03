@@ -126,11 +126,12 @@ ubuntu)
     echo "apparmor-parser=$rc" >>/out/result.txt
     [ $rc = 0 ] || fail "apparmor_parser -r exited $rc"
     # The kernel's own list of loaded profiles: the profile the package
-    # ships is "playpen", in mode unconfined (with its userns rule).
+    # ships is "playpen", in enforce mode (with its userns rule and the
+    # child profile playpen//command, bn-23ep).
     loaded=$(grep '^playpen ' /sys/kernel/security/apparmor/profiles)
     echo "loaded profile: ${loaded:-none}"
     aa-status 2>&1 | grep -n playpen
-    [ "$loaded" = "playpen (unconfined)" ] || fail "the profile playpen is not loaded unconfined (${loaded:-not loaded})"
+    [ "$loaded" = "playpen (enforce)" ] || fail "the profile playpen is not loaded in enforce mode (${loaded:-not loaded})"
     echo "apparmor=loaded $loaded" >>/out/result.txt
     ;;
 arch)

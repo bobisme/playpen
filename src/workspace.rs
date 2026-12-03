@@ -405,10 +405,31 @@ fn readlinkat(dir: &OwnedFd, name: &OsStr, path: &Path) -> Result<OsString, Stri
         .map_err(|e| err(&format!("read the link {}", path.display()), e))
 }
 
+/// Renames `from` to `to`, refusing (`EEXIST`) when `to` exists:
+/// `renameat2(RENAME_NOREPLACE)` as a system call, which nix offers only
+/// with glibc and the release binary is built with musl.
+fn rename_noreplace(from: &Path, to: &Path) -> Result<(), Errno> {
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| Errno::EINVAL)?;
+    // SAFETY: both are valid C strings that outlive the call.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 { Ok(()) } else { Err(Errno::last()) }
+}
+
 /// A reflink of `from` into `to` where the filesystem has them.
 fn clone_file(from: &fs::File, to: &fs::File) -> Result<(), Errno> {
-    // FICLONE, _IOW(0x94, 9, int).
-    const FICLONE: libc::c_ulong = 0x4004_9409;
+    // FICLONE, _IOW(0x94, 9, int); it fits the ioctl request type of both
+    // glibc (c_ulong) and musl (c_int).
+    const FICLONE: libc::Ioctl = 0x4004_9409;
     // SAFETY: both descriptors are open for the call; FICLONE takes the
     // source descriptor as its argument and writes no memory.
     if unsafe { libc::ioctl(to.as_raw_fd(), FICLONE, from.as_raw_fd()) } == 0 {
@@ -577,20 +598,14 @@ fn fresh_dir(runs: &Path) -> Result<(PathBuf, fs::File), String> {
     let locked = private(&forming)
         .and_then(|()| lock_file(&forming))
         .and_then(|lock| {
-            nix::fcntl::renameat2(
-                nix::fcntl::AT_FDCWD,
-                &forming,
-                nix::fcntl::AT_FDCWD,
-                &path,
-                nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-            )
-            .map(|()| lock)
-            .map_err(|e| {
-                err(
-                    &format!("rename {} to {}", forming.display(), path.display()),
-                    e,
-                )
-            })
+            rename_noreplace(&forming, &path)
+                .map(|()| lock)
+                .map_err(|e| {
+                    err(
+                        &format!("rename {} to {}", forming.display(), path.display()),
+                        e,
+                    )
+                })
         });
     match locked {
         Ok(lock) => Ok((path, lock)),

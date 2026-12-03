@@ -1,7 +1,68 @@
+# AppArmor profile for Playpen installed at /usr/local/bin/playpen, for
+# systems that set kernel.apparmor_restrict_unprivileged_userns = 1
+# (Ubuntu 24.04 and later). Install it as /etc/apparmor.d/playpen and load
+# it with apparmor_parser -r /etc/apparmor.d/playpen. For another path,
+# change @{playpen} below: it is both the path the profile attaches to and
+# the path whose exec keeps this profile.
+#
+# Only Playpen's own processes may create user namespaces. Every other
+# program Playpen starts (nft, newuidmap, newgidmap, busctl and the
+# command, with everything the command starts, also a program with a
+# profile of its own and Playpen itself) runs with the child profile
+# playpen//command stacked on this profile, which denies creating a user
+# namespace and changing profile, and nothing else. The process that
+# executes the command asks for that stack itself (change_onexec), so the
+# --fixture helper it starts and a command that is Playpen get it too.
+# pasta starts unconfined.
+#
+# The profile is in enforce mode with an allow-all rule, not in unconfined
+# mode, because AppArmor ignores the exec rules of a profile in unconfined
+# mode: its programs would keep the label playpen and its userns grant.
+# The stack is needed because the command starts with no_new_privs, and
+# AppArmor then refuses an exec whose label leaves out this profile (to
+# unconfined, or to the program's own profile) but allows one that adds a
+# profile to it.
+
 abi <abi/4.0>,
 include <tunables/global>
 
-profile playpen /usr/local/bin/playpen flags=(unconfined) {
+@{playpen} = /usr/local/bin/playpen
+
+profile playpen @{playpen} flags=(attach_disconnected) {
+  all,
   userns,
+  # The process that executes the command asks for playpen//command to
+  # be stacked on its next exec; all, does not cover that request. unsafe:
+  # without it the exec is a secure one (AT_SECURE), and the C library
+  # drops TMPDIR, LD_LIBRARY_PATH, LOCPATH and other variables for the
+  # command and everything it starts. The stack takes privileges away;
+  # there is nothing to protect by scrubbing.
+  change_profile unsafe /** -> &playpen//command,
+
+  # Playpen starting itself again (cleanup, doctor's and run's probes)
+  # keeps this profile.
+  @{playpen} ix,
+  # pasta starts unconfined, where the global restriction applies to it.
+  # (Playpen's own processes start it. A program the command starts
+  # cannot: its exec of pasta would leave this profile under
+  # no_new_privs, which AppArmor refuses with EPERM.)
+  # On a CPU with AVX2 it executes /usr/bin/pasta.avx2, which then gets
+  # the profile of Ubuntu's passt package. Entered from this profile
+  # directly (px, or stacked with playpen//command), that profile refuses
+  # pasta's mapping of /usr/bin/pasta (file_mmap) and pasta dies with
+  # SIGSEGV.
+  /usr/bin/pasta{,.avx2} ux,
+  # Any other program: this profile with playpen//command stacked on it,
+  # also when the program has a profile of its own. That profile is not
+  # applied: a label with it in place of this profile would be refused
+  # under no_new_privs.
+  cix /** -> &playpen//command,
+
+  profile command flags=(attach_disconnected) {
+    all,
+    deny userns,
+    deny change_profile,
+  }
+
   include if exists <local/playpen>
 }

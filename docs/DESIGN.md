@@ -786,13 +786,198 @@ fail with a permission error. `doctor` reports the global setting, including
 when a matching profile is loaded. When `run` fails during setup and the
 setting is 1, the error includes the AppArmor profile remedy.
 An administrator can allow playpen with the profile in
-`packaging/apparmor/playpen`, which grants `userns,` to the binary at
-`/usr/local/bin/playpen`. The release bundle ships the same file as
+`packaging/apparmor/playpen`. The release bundle ships the same file as
 `apparmor/playpen`; save it as `/etc/apparmor.d/playpen` and load it with
-`apparmor_parser -r /etc/apparmor.d/playpen` (edit the path in the profile
-if the binary is installed elsewhere).
+`apparmor_parser -r /etc/apparmor.d/playpen`. If the binary is installed
+elsewhere, change the variable `@{playpen}` at the top of the profile: it
+is both the path the profile attaches to and the path whose exec keeps
+the profile.
 
-The per-binary profile lets the administrator keep the global restriction.
+What the profile grants, and to whom (bn-23ep):
+
+- The profile `playpen` attaches to `@{playpen}`
+  (`/usr/local/bin/playpen`). It allows everything (`all,`), creating
+  user namespaces among it, but in enforce mode, so its exec rules apply.
+  Only Playpen's own processes run under it: the launcher and every
+  process it forks before an exec, and Playpen started again by itself
+  outside the command (`@{playpen} ix`, for `cleanup` at launch, the
+  probes of `run` and `doctor`).
+- Every other program Playpen starts runs as `playpen//&playpen//command`:
+  the child profile `playpen//command` stacked on `playpen`. `nft`,
+  `newuidmap`, `newgidmap` and `busctl` get it from the rule `cix /** ->
+  &playpen//command`. `playpen//command` allows everything but creating a
+  user namespace and changing profile, so the stack refuses
+  `unshare(CLONE_NEWUSER)` with `EACCES`. Under the default profile,
+  `unshare -Ur` in the command fails with `unshare failed: Permission
+  denied`; outside Playpen the same account gets a namespace without
+  capabilities. The native profile's filter refused it already.
+- The command gets the stack from X, the process that executes it,
+  whatever the command is. Before Landlock, X reads its label from
+  `/proc/self/attr/current`; under the profile `playpen` it writes
+  `stack playpen//command` to `/proc/self/attr/apparmor/exec`
+  (change_onexec), and the next exec gets `playpen//&playpen//command`
+  without the profile's exec rules. The profile allows that one request
+  with `change_profile unsafe /** -> &playpen//command,`; `all,` does not
+  cover it (in the 26.10 guest AppArmor refused it,
+  `operation="stack_onexec"`, until the rule was added;
+  `change_profile -> playpen//command,` without `&` was refused too).
+  Without `unsafe` the rule is in safe mode, and the kernel makes the
+  command's exec a secure one (`AT_SECURE`, re-review N1): the C library
+  then drops `TMPDIR`, `LD_LIBRARY_PATH`, `LOCPATH`, `TZDIR`,
+  `GCONV_PATH`, `NLSPATH`, `RES_OPTIONS`, `LOCALDOMAIN`, `HOSTALIASES`
+  and others for the command and everything it starts, and
+  `secure_getenv` returns nothing (OpenSSL's `SSL_CERT_FILE`, for
+  example). The stack only takes privileges away, so there is nothing
+  for that scrubbing to protect. X refuses to run the command when
+  AppArmor refuses that request, as it does under the profile Playpen
+  shipped before bn-23ep, which has no `playpen//command` (`No such file
+  or directory`). X asks when any component of its label is `playpen`
+  or a child of it other than `playpen//command` (a profile stacked
+  outside Playpen's, `foo//&playpen`, included), and asks nothing when
+  `playpen//command` is there already. It reads its label from
+  `/proc/self/attr/apparmor/current` (`/proc/self/attr/current` on a
+  kernel without that file; with another major security module the
+  latter is that module's). When the label cannot be read, X goes on
+  only for `EINVAL` (AppArmor built in but not active, as on Arch) or a
+  missing file (no AppArmor); any other error stops the run. The
+  host's `apparmor_parser -Q` refuses the rule on a kernel whose
+  AppArmor does not stack (`does not support stacking of named
+  transitions`); the guests' load it. The request covers what the exec
+  rules alone did not (re-review of f2a3403):
+  - a command that is `/usr/local/bin/playpen` itself, which `@{playpen}
+    ix` gave the label `playpen` and its user namespaces;
+  - the `--fixture` helper, which X starts (from `/proc/self/exe`) after
+    Landlock and before the command, and which lives beside the command,
+    in its PID namespace, with its user; the forked helper inherits the
+    request. X starts it through a launcher that exits at once, so I,
+    PID 1 of the namespace, adopts it: it is not the command's
+    descendant. It runs as the same user and is dumpable, so under Yama
+    `ptrace_scope` 0 the command could ptrace it (scope 1, Ubuntu's
+    default, allows tracing only descendants) and, under the plain label
+    `playpen`, make it create a user namespace. Playpen's other processes alive during the run (C, D, S,
+    W) are outside the command's PID namespace; its parent I is in it but
+    is not dumpable (C clears the flag before it forks S, and I never
+    executes), and the command holds no capability over I's memory's
+    namespace, the initial one.
+- A program with a profile of its own runs under the stack, not under
+  its own profile. Ubuntu's `apparmor` package loads such profiles, in
+  unconfined mode with `userns`, for programs like `podman`, `buildah`,
+  `crun`, `flatpak`, `rpm`, `opam`, `tup` and `stress-ng` (all loaded in
+  the 26.10 guest, none of them installed; `zgrep` and `busybox` were
+  installed with no profile). X's own exec ignores the exec rules (above).
+  For a program the command starts (and for `nft`, `newuidmap` and the
+  others), `playpen//command` executes everything with `ix`, and
+  `playpen` with `cix /** -> &playpen//command`. The parser compiles
+  that rule to an exec table entry (no child bit) whose string is the
+  whole stack `playpen//&playpen//command`. The kernel's
+  `x_table_lookup` parses that string as the new label and uses it
+  directly: there is no child lookup and no `i` fallback, so the `c` and
+  the `i` of `cix` are unused. This is read from the compiled policy
+  (`apparmor_parser` 4.1.8) and the kernel source (`x_to_label` in
+  `security/apparmor/domain.c`), not traced; the guest parsers may encode
+  the entry differently, with the same label in the guests' results. The rule
+  before was `pix`, whose lookup covers every profile, and gave such a
+  program `PROFILE//&playpen//command`. That label leaves out
+  `playpen`, and the command runs with `no_new_privs`, so AppArmor
+  refused the exec (`info="no new privs"`, `EPERM`). The guests test this
+  with `grep` installed as `/usr/local/bin/pp-profiled` under a profile of
+  that unconfined-mode shape.
+- `pasta` (`/usr/bin/pasta`, `/usr/bin/pasta.avx2`) starts unconfined
+  (`ux`), where the global restriction applies to it as to any program.
+  Only Playpen's own processes start it that way (re-review N6). From
+  `playpen//&playpen//command` that rule gives a label with an unconfined
+  component, which `no_new_privs` refuses (`EPERM`): a program the
+  command starts cannot execute pasta (a nested rootless container, for
+  example). pasta as the command itself starts, since X's exec stacks
+  whatever it executes, but its re-exec of `pasta.avx2` is refused and it
+  says `Can't run AVX2 build, using non-AVX2 version: Operation not
+  permitted`; it runs under the stack, without user namespaces.
+  On a CPU with AVX2, pasta executes `/usr/bin/pasta.avx2`, which gets
+  the profile Ubuntu's `passt` package gives it by its path; in the
+  26.10 and 26.04 HWE guests `ps` showed the running pasta as
+  `pasta (enforce)`. Playpen
+  cannot hand pasta that profile itself: entered from `playpen` in
+  enforce mode (`pux`, `px -> pasta`, or stacked with
+  `playpen//command`), the profile refused pasta's mapping of
+  `/usr/bin/pasta` (`operation="file_mmap"`) and pasta died with
+  `SIGSEGV`. Why it allows the same pasta entered from unconfined was
+  not investigated.
+
+The profile cannot use unconfined mode, as Ubuntu's profiles for
+browsers do (`flags=(unconfined) { userns, }`, the profile Playpen
+shipped before bn-23ep): AppArmor ignores the exec rules of a profile in
+that mode, so every program Playpen started kept the label `playpen` and
+its `userns` grant, and the command could create a user namespace with
+every capability (`CapEff: 000001ffffffffff`). `flags=(default_allow)`
+loads as unconfined mode too. A plain transition to `unconfined` (`ux`)
+does not work either: the command starts with `no_new_privs`, and
+AppArmor then refuses an exec that leaves the profile (`info="no new
+privs"`) but allows one that stacks a profile on it. In enforce mode,
+paths outside the run's mount namespace are "disconnected": without
+`attach_disconnected` AppArmor refused Playpen a `getattr` on the mqueue
+file system (`Failed name lookup - disconnected IPC path`), most likely
+the check of `/dev/mqueue` that decides whether the run gets a private
+one (not verified further).
+
+The profile attaches at exec, before any of playpen's code runs. A
+dynamically linked playpen would hand that label to the dynamic loader,
+which runs `LD_PRELOAD` and `LD_AUDIT` libraries (and loads from
+`LD_LIBRARY_PATH`) before `main`: any user could run code under
+`playpen`, user namespaces included, and clearing the environment in
+`main` would come too late (review cr-ejh1ks; the profile before bn-23ep
+had the same hole). The release binary is therefore static:
+`packaging/build-release.sh` builds `x86_64-unknown-linux-musl` with
+`-C target-feature=+crt-static`, a static-pie executable with no program
+interpreter, and `verify-release.sh`, which the build runs last, refuses
+a binary with a `PT_INTERP` header or a `DT_NEEDED` entry, and one that
+carries glibc's `NT_GNU_ABI_TAG` note (re-review N5): a static glibc
+binary has neither header nor entry, but glibc's name service switch
+loads libraries with `dlopen`, which honours `LD_LIBRARY_PATH`. glibc's
+`crt1.o` puts that note in every executable it links, static or not;
+musl's start files put none, and the release binary has none (a
+`cc -static` glibc program has it; `packaging/test-release.sh` builds
+one and checks that the bundle is refused). A playpen
+built some other way (`cargo build`, `cargo install`: dynamic, against
+glibc) must not be installed at the profile's path; nothing refuses it
+there. Static musl also changes two lookups of Playpen's own: the account
+database (`getpwuid`, for the caller's name and home) is `/etc/passwd`
+and nscd only, with no NSS modules, so an account known only to sssd,
+LDAP or systemd-userdb has no name or home for Playpen; and `playpen
+resolve` uses musl's resolver, which reads `/etc/hosts` and the
+nameservers of `/etc/resolv.conf` and nothing of `nsswitch.conf` (no
+mDNS, no `myhostname`). Playpen loads no library at run time: the
+binary has no `dlopen` (`nm` lists `getpwuid_r`, `getaddrinfo` and
+`__nscd_query`, and no `dlopen`).
+
+The per-binary profile lets the administrator keep the global restriction
+for every program Playpen does not start. It limits which program
+creates user namespaces, not which user gets one: installing it lets
+every user who may execute `/usr/local/bin/playpen` obtain a user
+namespace with every capability in it (re-reviews of f2a3403; recorded,
+not fixed). Two ways, neither of which the profile can stop:
+
+- Joining one a run made. The user's own shell, unconfined, opens
+  `/proc/PID/ns/user` of a run's command (a `PTRACE_MODE_READ` check,
+  which Yama does not limit) and joins it with `setns`. The user owns
+  that namespace, so the join grants every capability in it, and
+  AppArmor does not mediate joining. In both Ubuntu guests the test
+  user's shell joined the namespace of a default-profile command
+  (`docs/host-trials/guest/borrow.c`), got `CapEff: 000001ffffffffff`
+  and made a mount namespace there.
+- Tracing Playpen. A process that may trace a Playpen process outside
+  the command can make it call `unshare(CLONE_NEWUSER)` under the label
+  `playpen`: any ancestor under Yama `ptrace_scope` 1, any of the user's
+  processes under 0, and a tracer that starts playpen traced (`strace`;
+  AppArmor lets an unconfined tracer follow the exec into `playpen`).
+  `PR_SET_DUMPABLE` 0 at the start of `main` was considered and not
+  done: it does not detach a tracer that followed the exec, it does not
+  stop the join above, and C must stay dumpable until pasta, which runs
+  unconfined as the same user, has opened C's `/proc/PID/ns` entries.
+
+An administrator who wants the restriction to hold for other users makes
+the binary executable by a group only (README "Install"): in the guests a
+user outside the group could not execute it (`runuser: failed to execute
+/usr/local/bin/playpen: Permission denied`).
 Qualify an installation with an ordinary account running
 `/usr/local/bin/playpen run --no-network -- /usr/bin/true` on a system with
 Landlock ABI 9 or later.
@@ -808,7 +993,8 @@ In that guest `kernel.apparmor_restrict_unprivileged_userns` and
 returned 1 before exec after AppArmor denied access to
 `/proc/self/setgroups` with `EACCES`. The kernel audit identified a
 capability denial under `unprivileged_userns`, and Playpen printed the
-profile remedy. After loading the profile above, AppArmor listed
+profile remedy. After loading the profile of that time (unconfined mode
+with `userns,`, replaced by bn-23ep), AppArmor listed
 `playpen (unconfined)`, and
 `run --no-network --without-landlock -- /usr/bin/true` returned 0 with
 `exec_and_exit` evidence. Both the original verifier (source `63b7925`)

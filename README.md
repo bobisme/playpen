@@ -905,8 +905,8 @@ marked `sudo` need root once. `playpen doctor` then says what is missing.
 
 ### From a release bundle
 
-A bundle is `playpen-VERSION-x86_64-linux-gnu.tar.gz`. It holds the
-binary (glibc, needs GLIBC_2.39), the AppArmor profile
+A bundle is `playpen-VERSION-x86_64-linux-musl.tar.gz`. It holds the
+binary (static, built for `x86_64-unknown-linux-musl`), the AppArmor profile
 `apparmor/playpen`, `REVISION` (the commit it was built from) and
 `SHA256SUMS`. None is published yet: `packaging/build-release.sh` builds
 one from a clean checkout and prints its digest. Get the tarball's
@@ -918,11 +918,11 @@ extracted or installed:
 
 ```sh
 d=$(mktemp -d) &&
-  cp playpen-0.2.0-x86_64-linux-gnu.tar.gz "$d/" &&
+  cp playpen-0.2.0-x86_64-linux-musl.tar.gz "$d/" &&
   cd "$d" &&
-  echo 'SHA256  playpen-0.2.0-x86_64-linux-gnu.tar.gz' | sha256sum -c &&
-  tar -xzf playpen-0.2.0-x86_64-linux-gnu.tar.gz &&
-  cd playpen-0.2.0-x86_64-linux-gnu &&
+  echo 'SHA256  playpen-0.2.0-x86_64-linux-musl.tar.gz' | sha256sum -c &&
+  tar -xzf playpen-0.2.0-x86_64-linux-musl.tar.gz &&
+  cd playpen-0.2.0-x86_64-linux-musl &&
   sha256sum -c SHA256SUMS &&
   sudo install -m 0755 playpen /usr/local/bin/playpen
 ```
@@ -934,13 +934,14 @@ it in place of the `sha256sum -c` line that names the tarball, with the
 checkout's path (here `CHECKOUT`) written out:
 
 ```sh
-  CHECKOUT/packaging/verify-release.sh "$d/playpen-0.2.0-x86_64-linux-gnu.tar.gz" SHA256 REVISION &&
+  CHECKOUT/packaging/verify-release.sh "$d/playpen-0.2.0-x86_64-linux-musl.tar.gz" SHA256 REVISION &&
 ```
 
 It runs nothing from the tarball. A pass proves that the tarball has
 that digest, holds only the expected four files with the expected modes,
-that they match `SHA256SUMS`, and that `REVISION` names the commit you
-gave. `REVISION` is the builder's claim: to tie the bundle to a commit,
+that they match `SHA256SUMS`, that `playpen` is a static x86-64 binary
+(no program interpreter, no needed libraries, not linked with glibc), and that `REVISION` names
+the commit you gave. `REVISION` is the builder's claim: to tie the bundle to a commit,
 rebuild that commit with `packaging/build-release.sh` and compare the
 digests.
 
@@ -948,17 +949,56 @@ The `.sha256` file published next to a tarball proves only that the
 download is whole: whoever can replace the tarball can replace it too.
 
 On Ubuntu, install the packages and load the profile, from the bundle's
-directory. `passt` is needed only for runs with network access. The
-profile grants `userns` to `/usr/local/bin/playpen` only: a binary
-elsewhere is refused, naming the AppArmor setting. Do not point the
-profile at a path you can write; it would let anything you put there
-create user namespaces.
+directory. `apparmor/playpen` is `packaging/apparmor/playpen` of the
+bundle's revision. `passt` is needed only for runs with network access.
+The profile lets `/usr/local/bin/playpen` itself create user namespaces,
+and nothing it starts: the command, everything the command starts (a
+program with a profile of its own, or playpen itself, included), the
+`--fixture` helper, and the helpers (`nft`, `newuidmap`, `newgidmap`,
+`busctl`) run with the child profile `playpen//command` stacked on
+`playpen`, which refuses it; `pasta` starts unconfined. So `unshare -Ur`
+inside a run fails, as the restriction intends. With this release's
+binary, a run refuses to start under the profile Playpen shipped before
+(`flags=(unconfined) { userns, }`): load this one. For another install
+path, change `@{playpen}` at the top of the profile. A user who may run
+playpen can still get a user namespace with every capability in it, by
+joining the one a run's command is in (`setns` on its
+`/proc/PID/ns/user`) or by tracing playpen: the profile limits which
+program creates user namespaces, not which user gets one (DESIGN.md,
+section "AppArmor"). If the restriction must hold for other users, let
+only a group execute playpen. A program the command starts cannot
+execute `pasta` under the profile, so a rootless container inside a run
+cannot use it. DESIGN.md, section
+"AppArmor", says what each rule grants. The bundle's binary is static: a
+dynamically linked playpen at that path would let anyone run code under
+the profile, user namespaces included, with `LD_PRELOAD` or `LD_AUDIT`,
+since the loader runs it before `main`. Do not install a playpen you
+built yourself (`cargo build` makes a dynamic one) at
+`/usr/local/bin/playpen` while the profile is loaded; the build script's
+check (`verify-release.sh`) refuses a dynamic binary, the install
+command does not. A binary elsewhere is refused,
+naming the AppArmor setting. Do not point the profile at a path you can
+write; it would let anything you put there create user namespaces.
 
 ```sh
 sudo apt install uidmap nftables passt
 sudo install -m 0644 apparmor/playpen /etc/apparmor.d/playpen
 sudo apparmor_parser -r /etc/apparmor.d/playpen
 ```
+
+To let only the members of a group run playpen (and so get its user
+namespaces):
+
+```sh
+sudo groupadd playpen-users
+sudo usermod -aG playpen-users USER
+sudo chgrp playpen-users /usr/local/bin/playpen
+sudo chmod 0750 /usr/local/bin/playpen
+```
+
+The install command above sets the mode to 0755 and the group to root
+again. After each install or upgrade, run the `chgrp` and `chmod` lines
+again, or the binary (and so its user namespaces) is open to every user.
 
 On Arch, `newuidmap` is in the base system and no profile is needed:
 
