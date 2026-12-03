@@ -1222,6 +1222,57 @@ Recommendation: a release binary with a short install section (the profile, the 
 
 So native rows in `qualify` need either a native `doctor` probe for each row or a way to aim the native tests at an installed binary, and two rows (ADM-02, OBJ-02) have no test yet, while six more (ADM-03, ADM-04, OBJ-03, NET-03, LIFE-02, LIFE-03) have only part of what they ask for. bn-7sg then decided which rows a first release requires; §19.2 records the list. It keeps ADM-02 and OBJ-02, OBJ-03 for inherited descriptors only, NET-03 with host Unix sockets, and LIFE-02 for memory and tasks only, and drops ADM-03's thread exit, ADM-04 end to end, OBJ-03's descriptor passing and mapped memory, LIFE-02's other pressures and LIFE-03, which the README lists as not claimed. Of the gaps found above, those inside the required rows include ADM-02, OBJ-02, NET-03's host Unix sockets under native, and a way to run the native rows against an installed binary.
 
+### 14.11 Independent launch-path review (bn-1gw)
+
+*Added 2026-12-02 (bn-1gw).* A reviewer with no part in the implementation read the native launch path and tested it with the release binary. This is the review §19.2 asks for.
+
+**Candidate.** Source revision `e99164218436e1da57cbfd6bf3f2046dc1ef77a1`. `packaging/build-release.sh` built `playpen-0.2.0-x86_64-linux-gnu.tar.gz` from a clean checkout, sha256 `f13133f1a9638c19e4967a3d7f9d01a9b3880fba07865d54eb054615eed91883`. Its binary has sha256 `becccdf14a72be1445b13f288b64392982249a92c97b6c393ac44f18b6a5a9f4`. Its `apparmor/playpen` has sha256 `30e6e9d078f275ccde24b050edff4a2f0dcf95deb7c38c406dbfda6b03f40879` and is the same as `packaging/apparmor/playpen`.
+
+**Scope.** `run --profile native` from the CLI to cleanup: the subordinate ID and its slot locks (`src/slots.rs`, `src/identity.rs`), `newuidmap` and `newgidmap` and the map check in C, the user manager's scope and the ceilings, the privilege drop in X, Landlock, the seccomp filter, the private root, the environment, refused admissions, a killed launcher, `playpen cleanup` and the launch-time reap, the reviewed plan (`--expect-plan`, `src/cli/preview.rs`), the report's `native` object, `qualify --profile native` (`src/qualification/profile.rs`), and the shipped AppArmor profile with its README install steps. The threat model is DESIGN.md's.
+
+**Method.** Code read end to end along that path. Experiments ran the bundle's binary on the Arch host (Linux 7.3.6, Landlock ABI 11) while other agents ran native tests on it: a probe inside a native run (namespaces, tracing, keys, socket families, `/proc/1`, writes outside the rules), a launcher killed with SIGKILL, a killed run under another `XDG_CACHE_HOME` followed by `cleanup`, and `--expect-plan` against changed options and environment.
+
+**Limitations.** This host has no AppArmor, so F1 is from reading only; a Ubuntu guest check belongs to bn-7t0. Not tried: kernels without the autokill pidfd, the overlay workspace (no btrfs or xfs here), egress under native, and `qualify --profile native` end to end against the bundle, to keep load off a shared host.
+
+**Findings.** None is critical. F1 contradicts DESIGN.md ("The per-binary profile lets the administrator keep the global restriction."). F2 contradicts spec 4.4.2 ("Exit 0 means nothing that killed runs left remains.") and the README's uninstall advice.
+
+| ID | Severity | Finding | Status |
+|---|---|---|---|
+| F1 | medium | The profile is `flags=(unconfined)`, so every program playpen runs keeps its label and its `userns` permission. Under the default profile the command can then make user namespaces with capabilities on Ubuntu, which the global restriction would deny it. Read, not reproduced. | fixed in bn-23ep (2355911): enforce mode; X stacks `playpen//command` (deny `userns`) on the command and its helpers; static musl release. Guest-verified on Ubuntu 26.10 and 26.04 HWE. |
+| F2 | low | `playpen cleanup` exits 0 with `complete: true` while a killed run under another `XDG_CACHE_HOME` leaves a quarantined ID and a copy `rm` cannot remove. Reproduced. | fixed in bn-20mt (2bd7059): cleanup reports such runs under `elsewhere`, `complete: false`, exit 1, with the command to clean the other cache. Reproduced by the re-review. |
+| F3 | low | `PLAYPEN_TEST_OPEN_DIR=on` in a release binary adds a world-writable `/open` to the private root and does not change the reviewed plan's digest. Landlock still refuses writes there. Reproduced. | fixed in bn-24q6 (6c2fdd1): the plan binds the hook (`native.test_open_dir`). Reproduced by the re-review. |
+| F4 | low | A launch-time reap can lock a starting run's `lock` file between its creation and its `flock`, remove the directory and so refuse that run. Read. | fixed in bn-24q6 (6c2fdd1): run directories are made as `forming-*`, locked, then renamed. Read by the re-review; tests pass. |
+| F5 | low | A failed slot release goes only to the report and stderr; the exit status does not change. Read. | decided in bn-24q6 (6c2fdd1): the exit status stays the command's; the spec says so and where the failure is reported. |
+| F6 | low | The start line says the command writes only in its home, `/tmp`, `/var/tmp` and its workspace; Landlock also lets it write in the private `/dev/shm` and to the `/dev` devices. The report's rules are accurate. Reproduced. | fixed in bn-24q6 (6c2fdd1): the start line names every place the rules let the command write. Reproduced by the re-review. |
+
+The fixes were reviewed again by two fresh reviewers, from the code and by
+experiment on this host; the AppArmor reasoning used the compiled policy and
+the kernel source, and the guests ran the behavior. They found more. bn-23ep fixed
+all but two before it merged; N2 and N6 are limits it documents, not fixes.
+N2 means that installing the profile lets every user who may execute
+playpen obtain a user namespace with capabilities; the profile does not keep
+the global restriction for those users.
+
+| ID | Severity | Finding | Status |
+|---|---|---|---|
+| NEW-1 | medium | Programs with a profile of their own could not run inside a run under `no_new_privs`. | fixed |
+| NEW-2 | low | The `--fixture` helper ran as `playpen` (with `userns`) beside the command. | fixed |
+| NEW-3 | low | A command that is playpen itself ran as `playpen`. | fixed |
+| NEW-4 | low | The profile named the install path twice; the docs said to edit one. | fixed (`@{playpen}`) |
+| (security review) | high | Loader variables (`LD_PRELOAD`, `LD_AUDIT`) ran caller code before `main` under `playpen`. | fixed: static musl release; `verify-release.sh` refuses a dynamic or glibc binary |
+| N1 | medium | The command's first exec was a secure exec, which scrubbed `TMPDIR`, `LD_LIBRARY_PATH` and others. | fixed (`change_profile unsafe`) |
+| N2 | medium | Any user who may execute playpen can join a run's user namespace and hold capabilities there. | documented: README and DESIGN state it; README shows a group-only install |
+| N3 | low | DESIGN stated three mechanisms wrongly. | fixed |
+| N4 | low | The stack request failed open when the label could not be read. | fixed (fails closed) |
+| N5 | low | `verify-release.sh` would accept a static glibc binary. | fixed (refuses glibc's ABI note) |
+| N6 | low | The command cannot start pasta through a program it runs. | documented |
+
+What stays unverified: the AppArmor labels on Arch (no AppArmor there), real
+egress (the guests have no network), and how the guests' parsers encode the
+`cix` entry (the guests' results show the expected label).
+
+Found sound, among others: the map check after `newuidmap`, the order of the `/proc` snapshot and the slot locks, the lock held by the sandbox's own processes after a launcher dies, the privilege drop and its check, the seccomp decisions probed from inside, Landlock and the private root as probed, the reaper's removal of a subordinate-owned copy, the plan pin for every native option tried, and the row and skip rules of `qualify`.
+
 ## 15. Required on-machine research before committing the architecture
 
 Schedule feasibility by the claim it decides. The common request and refusal contract comes first. For `native`, resolve S02/S03 and the workspace, network, host-helper and cleanup paths in S04/S11/S13/S15 for the shipped configuration. §14 holds the results so far. A shell prototype (§14.5) has settled the minimal root, the delegated scope, Landlock and seccomp under the identity arrangement of §7.4, `newuidmap` around an in-process `unshare`, and the ID-mapped overlay under that arrangement, and has carried a second Rust workspace, a Python suite, and a bun suite. Playpen's own launcher now runs the command under a separate subordinate ID with the network gate unchanged (§14.7). Its private root is in place too, and so is the rest of that sequence (goal bn-3b8, closed 2026-12-01): Landlock file rules (bn-cwk), the seccomp baseline (bn-7vr), the toolchain grants (bn-m3v), the copy and overlay workspaces (bn-cno, bn-16s, bn-2z7), the broker (bn-y5f), and a working terminal (bn-h8l); the acceptance run of §19.1 passes (bn-284). A full Linux 7.3 system, an account without a systemd user manager, and a distribution that restricts unprivileged user namespaces have each been tried in a guest (§14.8): the first runs, the other two refuse with messages that name the cause, and the defects found have their own bones. Still open of those: a distribution with another init, as opposed to an account without a user manager on a systemd host (the stable Alpine release ships Linux 6.18, below Landlock ABI 9); an Ubuntu LTS kernel with Landlock ABI 9, on which the LTS restriction itself is reached (26.10 reached it); and a 7.3 machine rather than a guest: since 2026-12-01 the reference host runs Linux 7.3.6 and `playpen probe overlay-idmap` answers `ok` there, but an overlay run on it still needs a btrfs or xfs tree, which it does not have. The release spikes of WP10 took these up: S20 for native in §14.9 (bn-14q), installed-binary qualification and the remaining hosts in §14.10 (bn-2y9); what they leave open goes to the breakdown, bn-7sg. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S20 contributes the performance cases each released slice needs. S01, S18, S21 and S22 wait with the parked work they serve. S17 is a bounded comparison. Record each result, and the decision it led to, in §14.
