@@ -1614,6 +1614,75 @@ matter for safety:
    (`killing_playpen_kills_the_sandbox`). What a killed playpen leaves
    behind is the small directory of pasta's PID file.
 
+## IDs of native runs
+
+Each native run takes a slot: one user ID and one group ID of the
+caller's subordinate ranges (`src/slots.rs`; the spec, "IDs under
+`--profile native`"). The guarantee: a slot's IDs are not given to a run
+while any thread of any process holds them, as a real, effective, saved or
+filesystem ID or as a supplementary group; and a killed run's IDs stay out
+of use until nothing of them is left.
+
+A whole read of `/proc` reads the status of every thread of every process:
+about 7,700 threads on the reference host, and most of a native launch's
+own time. Until bn-33em a launch made three. It now makes one.
+
+| Where | Before | Now |
+|---|---|---|
+| the take, in the launcher, before the run's copy | a whole read | a whole read |
+| the sweep of the launch (`playpen cleanup --quiet`, a child of the launcher) | a whole read | none, unless it finds a killed run's slot |
+| the release, after the run | a whole read, again every 20 ms until no process held the IDs | none when the launcher saw I end on its pidfd; else as before |
+
+**The take.** It is the one read that sees processes not of playpen, so it
+stays whole. It judges every slot it may give with it: a free slot, and a
+killed run's slot. A slot whose IDs a thread holds is not given, whatever
+its file says.
+
+**The sweep.** It frees only a killed run's slot: its lock is free and its
+file still says busy. Only for such a slot does it ask whether a process
+holds the IDs. It leaves a free slot and a held slot as they are, without
+that question. So it reads `/proc` at the first killed run's slot it finds,
+and judges every such slot with that reading, as before. A sweep that finds
+none reads nothing. It still refuses a `/proc` mounted with `hidepid` first.
+Test: `the_sweep_reads_proc_only_for_a_killed_runs_slot`.
+
+**The release.** It asked whether the run's own processes were gone. The
+launcher now knows that without reading `/proc`:
+
+- Only X switches to the run's IDs (the ID that C's user namespace maps to
+  them). X is a child of I, in the run's PID namespace. Everything the
+  command starts is in that namespace or in one below it: a process cannot
+  leave its PID namespace, and the seccomp filter refuses `setns`,
+  `unshare` and namespace flags to `clone`. C, D, S and I are in C's user
+  namespace too, but run as its root, the caller, and never switch.
+- I is PID 1 of that namespace. When I ends, the kernel kills every other
+  process of the namespace and of the namespaces below it, and waits until
+  each is released (`zap_pid_ns_processes` waits until no PID of the
+  namespace is left but I's). Only then does I end, and only then does its
+  pidfd say so. A released process is gone from `/proc` and runs as
+  nothing.
+- After C ends, the launcher kills I by the pidfd it holds (as closing that
+  pidfd would) and waits for the pidfd to say I ended, for at most 5 s.
+  Then no process of the run is left, and the release checks only that no
+  copy owned by the IDs is left in the runs directory.
+- A process not of the run that holds the IDs, such as one of a rootless
+  container on the same range, is not the release's to find. Every take
+  reads `/proc` whole and skips such a slot, free or not, as before. The
+  release only ever said "not yet" for the run's own processes.
+- Without that pidfd (a kernel without autokill pidfds, where the chain of
+  parent-death signals ends the run), when the signal is refused, or when
+  I has not ended within 5 s, the release reads `/proc` as before.
+- A killed run is not released: its launcher is gone. Its slot stays out of
+  use until a sweep or a take finds, with a whole read, no process and no
+  copy of its IDs.
+
+Test: `a_runs_ids_are_freed_only_once_its_processes_are_gone`. C is killed
+while the command's `tail` holds 1 GiB, which takes tens of milliseconds
+to die. The test reads `/proc` at once after the launcher exits: no thread
+may hold the run's IDs, and the slot must be free. With the launcher's wait
+for I removed (the signal sent, the end claimed), it fails: the `tail`
+still ran as the run's IDs.
+
 ## A route for every packet
 
 The kernel routes a packet before the output hook sees it. A connect or

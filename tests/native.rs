@@ -3530,6 +3530,91 @@ fn native_run_ends_when_its_setup_process_is_killed() {
     assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
 }
 
+/// A run's IDs are freed only once no process runs as them, also when C is
+/// killed and the run's PID namespace is still being emptied (bn-33em).
+/// The launcher frees the slot without reading `/proc` once it has seen I
+/// end on its pidfd. The command leaves a process holding 1 GiB, which
+/// takes tens of milliseconds to die after SIGKILL: a launcher that freed
+/// the slot without waiting for I would exit while that process still runs
+/// as the run's IDs.
+#[test]
+fn a_runs_ids_are_freed_only_once_its_processes_are_gone() {
+    require_native!();
+    let cache = grant_dir("slot-dying");
+    let mut child = Command::new(bin())
+        .args([
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--without-limits",
+            "--",
+        ])
+        .args([
+            "sh",
+            "-c",
+            "exec 2>/dev/null; { head -c 1024M /dev/zero; sleep 300; } | tail -n 1",
+        ])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    let p = i32::try_from(child.id()).unwrap_or_else(|e| panic!("{e}"));
+    // Until `tail` holds the whole GiB.
+    let rss = |pid: i32| -> u64 {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:"))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (tree, tail) = loop {
+        let tree = run_tree(p);
+        let tail = tree
+            .iter()
+            .find(|r| comm(r.pid) == "tail" && rss(r.pid) >= 1024 * 1024)
+            .map(|r| r.pid);
+        if let Some(tail) = tail {
+            break (tree, tail);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tail never held 1 GiB: {tree:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let ids = real_ids(&tail.to_string());
+    assert!(slot_of(ids.0, ids.1).is_some(), "{ids:?}");
+    let c = tree
+        .iter()
+        .find(|r| r.depth == 1 && run_tree(r.pid).len() > 1)
+        .unwrap_or_else(|| panic!("no C in {tree:?}"));
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(c.pid), nix::sys::signal::SIGKILL)
+        .unwrap_or_else(|e| panic!("cannot kill C: {e}"));
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    // At once, before anything else: the slot is free by now.
+    let procs = playpen::slots::Processes::read().unwrap_or_else(|e| panic!("{e}"));
+    let said = text(&out.stderr);
+    let held = procs.runs_as(ids.0, ids.1);
+    if held {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(tail), nix::sys::signal::SIGKILL);
+    }
+    assert!(
+        !held,
+        "a process still ran as {ids:?} after the launcher ended: {said}"
+    );
+    assert!(!said.contains("stays out of use"), "{said}");
+    released(&run_user(), ids.0, p.unsigned_abs(), &runs_of(&cache))
+        .unwrap_or_else(|e| panic!("{e}\n{said}"));
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 #[test]
 fn native_run_ends_when_its_setup_process_is_killed_even_with_sigchld_ignored() {
     require_native!();

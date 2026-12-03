@@ -25,7 +25,10 @@
 //!
 //! Processes are read from `/proc`: with `hidepid` there the processes of
 //! other IDs are hidden, so no slot could be verified free, and the profile
-//! is refused.
+//! is refused. A launch reads them whole once, in [`take`]; a sweep reads
+//! them only to judge a killed run's slot, and a release not at all once
+//! the launcher saw the run's PID namespace end ([`Slot::release_ended`];
+//! docs/DESIGN.md, "IDs of native runs", bn-33em).
 
 use std::fs::File;
 use std::io::{Read as _, Seek as _, Write as _};
@@ -984,6 +987,30 @@ impl Slot {
             }
         }
     }
+
+    /// Releases the slot of a run whose processes are known to be gone,
+    /// once no copy of its IDs is in `runs`. `/proc` is not read: the
+    /// caller saw I, PID 1 of the run's PID namespace, end on its pidfd,
+    /// which the kernel allows only once every other process of that
+    /// namespace is gone, and every process of a run that runs as its IDs
+    /// is in that namespace. A process not of the run that holds the IDs is
+    /// not this release's to find: every [`take`] reads `/proc` whole and
+    /// gives no slot whose IDs a thread holds, whatever its file says
+    /// (bn-33em; docs/DESIGN.md, "IDs of native runs").
+    ///
+    /// # Errors
+    /// As [`Slot::release`], for the copy.
+    pub fn release_ended(mut self, runs: &Path) -> Result<(), String> {
+        if owns_a_copy(runs, self.uid)? {
+            return Err(format!(
+                "user ID {} stays out of use until playpen cleanup finds it free: a workspace copy owned by user ID {} is still in {}",
+                self.uid,
+                self.uid,
+                runs.display()
+            ));
+        }
+        set(&mut self.file, &State::Free)
+    }
 }
 
 /// What [`sweep`] did.
@@ -1021,22 +1048,63 @@ pub fn sweep(uids: Range, gids: Range, runs: &Path, slots: &Path) -> Result<Swep
     if !slots.exists() {
         return Ok(out);
     }
-    let procs = Processes::read()?;
+    // Refused as before whether or not a slot is judged.
+    hidepid()?;
     let dir = open_dir(slots)?;
-    sweep_in(&procs, &dir, slots, (uids, gids), runs, &mut out)?;
+    let mut procs = OnDemand::new(&Processes::read);
+    sweep_in(&mut procs, &dir, slots, (uids, gids), runs, &mut out)?;
     Ok(out)
 }
 
-/// [`sweep`] over the slots in `dir` (`slots`), with `procs` read.
+/// A reading of `/proc` made the first time it is asked for, and then
+/// kept. A sweep needs one only to judge a killed run's slot, so the sweep
+/// each native launch makes reads none while no killed run's slot is left
+/// (bn-33em).
+struct OnDemand<'a> {
+    read: &'a dyn Fn() -> Result<Processes, String>,
+    got: Option<Processes>,
+}
+
+impl<'a> OnDemand<'a> {
+    fn new(read: &'a dyn Fn() -> Result<Processes, String>) -> Self {
+        Self { read, got: None }
+    }
+
+    /// The reading, made now if it has not been.
+    fn get(&mut self) -> Result<&Processes, String> {
+        if self.got.is_none() {
+            self.got = Some((self.read)()?);
+        }
+        self.got
+            .as_ref()
+            .ok_or_else(|| "the reading of /proc was lost".to_owned())
+    }
+}
+
+/// [`sweep`] over the slots in `dir` (`slots`), reading `/proc` from
+/// `procs` only when a slot is judged.
 fn sweep_in(
-    procs: &Processes,
+    procs: &mut OnDemand,
     dir: &OwnedFd,
     slots: &Path,
     (uids, gids): (Range, Range),
     runs: &Path,
     out: &mut Swept,
 ) -> Result<(), String> {
-    let judge = |file: &mut File, uid: u32, gid: u32, out: &mut Swept| -> Result<(), String> {
+    // A reading takes long enough that another sweep could find a lock
+    // held through all its retries, so it is made before any lock is
+    // taken when a slot's file, read without its lock, names a launcher
+    // that has ended: a killed run's slot, to be judged (bn-33em). A
+    // launcher that dies after this look is read for under its slot's lock.
+    let killed = (0..count(uids, gids)).any(|k| {
+        let bytes = std::fs::read(slots.join(ids(uids, gids, k).0.to_string())).unwrap_or_default();
+        matches!(parse_state(&bytes), State::Busy(_))
+            && !parse_launcher(&bytes).is_some_and(Launcher::alive)
+    });
+    if killed {
+        procs.get()?;
+    }
+    let mut judge = |file: &mut File, uid: u32, gid: u32, out: &mut Swept| -> Result<(), String> {
         // Only the slots of runs whose copies go in `runs` are freed:
         // another runs directory's are its own cleanup's, and every take
         // respects them. A dead run's slot of another runs directory whose
@@ -1046,6 +1114,7 @@ fn sweep_in(
             State::Free => return Ok(()),
             State::Busy(theirs) => theirs,
         };
+        let procs = procs.get()?;
         if theirs != runs {
             match left(procs, &theirs, uid, gid) {
                 Ok(None) => {}
@@ -1132,6 +1201,14 @@ fn sweep_in(
 mod tests {
     use super::*;
 
+    /// A reading of `/proc` already made: `procs`.
+    fn read(procs: Processes) -> OnDemand<'static> {
+        OnDemand {
+            read: &|| Err("read again".to_owned()),
+            got: Some(procs),
+        }
+    }
+
     /// Marks slot `uid` busy for `runs` by launcher `by`, then takes its
     /// lock as another process would, and returns that lock.
     fn busy_and_locked(dir: &OwnedFd, slots: &Path, runs: &Path, uid: u32, by: Launcher) -> File {
@@ -1194,8 +1271,15 @@ mod tests {
         });
         let start = Instant::now();
         let mut swept = Swept::default();
-        sweep_in(&procs, &dir, &slots, (range, range), &runs, &mut swept)
-            .unwrap_or_else(|e| panic!("{e}"));
+        sweep_in(
+            &mut read(procs),
+            &dir,
+            &slots,
+            (range, range),
+            &runs,
+            &mut swept,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         let took = start.elapsed();
         releaser
             .join()
@@ -1215,6 +1299,83 @@ mod tests {
         // One BRIEF of retries for all three held slots, not one each.
         assert!(took < BRIEF * 2, "the sweep took {took:?}");
         drop(holders);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A sweep reads `/proc` only to judge a killed run's slot (bn-33em):
+    /// over a free slot, a slot a live run holds and a slot with no file it
+    /// reads nothing; with a killed run's slot added, it reads once, before
+    /// it takes that slot's lock, and frees the slot when no process runs
+    /// as its IDs.
+    #[test]
+    fn the_sweep_reads_proc_only_for_a_killed_runs_slot() {
+        let range: Range = (4_000_000_200, 4);
+        let tmp = std::env::temp_dir().join(format!("playpen-ondemand-{}", std::process::id()));
+        let slots = tmp.join("slots");
+        let runs = tmp.join("runs");
+        std::fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
+        let dir = open_dir(&slots).unwrap_or_else(|e| panic!("{e}"));
+        let me = Launcher::me().unwrap_or_else(|e| panic!("{e}"));
+        let gone = Launcher {
+            start: me.start + 1,
+            ..me
+        };
+        let (free, _) = ids(range, range, 0);
+        let mut file = lock(&dir, free)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("the slot is locked"));
+        set(&mut file, &State::Free).unwrap_or_else(|e| panic!("{e}"));
+        drop(file);
+        let (live, _) = ids(range, range, 1);
+        let holder = busy_and_locked(&dir, &slots, &runs, live, me);
+        let (dead, _) = ids(range, range, 3);
+        let calls = std::cell::Cell::new(0);
+        // Whether the dead slot's lock was free when `/proc` was read: no
+        // other sweep finds it held throughout a reading.
+        let unlocked = std::cell::Cell::new(None);
+        let reader = || {
+            calls.set(calls.get() + 1);
+            let lock = File::open(slots.join(dead.to_string())).ok();
+            // SAFETY: flock on a descriptor this test owns; closing it
+            // releases.
+            unlocked.set(lock.map(|f| unsafe {
+                libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+            }));
+            Processes::read()
+        };
+        let mut swept = Swept::default();
+        sweep_in(
+            &mut OnDemand::new(&reader),
+            &dir,
+            &slots,
+            (range, range),
+            &runs,
+            &mut swept,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            calls.get(),
+            0,
+            "read /proc with nothing to judge: {swept:?}"
+        );
+        assert_eq!(swept.held, [live], "{swept:?}");
+        assert!(swept.freed.is_empty(), "{swept:?}");
+        // Twin: a killed run's slot, its lock free and its file busy.
+        drop(busy_and_locked(&dir, &slots, &runs, dead, gone));
+        let mut swept = Swept::default();
+        sweep_in(
+            &mut OnDemand::new(&reader),
+            &dir,
+            &slots,
+            (range, range),
+            &runs,
+            &mut swept,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(calls.get(), 1, "{swept:?}");
+        assert_eq!(unlocked.get(), Some(true), "read under the slot's lock");
+        assert_eq!(swept.freed, [dead], "{swept:?}");
+        drop(holder);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1251,8 +1412,15 @@ mod tests {
             procs.add(&[uid], &[gid]);
         }
         let mut swept = Swept::default();
-        sweep_in(&procs, &dir, &slots, (range, range), &runs, &mut swept)
-            .unwrap_or_else(|e| panic!("{e}"));
+        sweep_in(
+            &mut read(procs),
+            &dir,
+            &slots,
+            (range, range),
+            &runs,
+            &mut swept,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(swept.elsewhere.len(), 2, "{swept:?}");
         let (dir_named, uid, why) = &swept.elsewhere[0];
         assert_eq!((dir_named, *uid), (&theirs, owning.0), "{swept:?}");

@@ -269,22 +269,16 @@ pub fn watch(child: Pid) -> Result<Option<OwnedFd>, String> {
 /// How long [`kill_and_wait`] waits for a killed process to end.
 pub const KILL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Kills the process `pidfd` refers to and waits, up to `wait`, until it
-/// has ended; for an auto-reaped child, whose PID may be reused as soon as
-/// it ends.
+/// Sends SIGKILL to the process `pidfd` refers to. A process already gone
+/// is not an error: a pidfd names one process, never a later one given its
+/// PID.
 ///
 /// With `refused`, the signal is not sent and taken as refused (a test's
 /// stand-in for a seccomp filter that denies it).
 ///
 /// # Errors
-/// The signal was refused (other than for a process already gone), the
-/// pidfd could not be polled, or the process had not ended in time: the
-/// caller cannot count on it having ended (review cr-3dz31h).
-pub fn kill_and_wait(
-    pidfd: &OwnedFd,
-    wait: std::time::Duration,
-    refused: bool,
-) -> Result<(), String> {
+/// The signal was refused.
+pub fn kill(pidfd: &OwnedFd, refused: bool) -> Result<(), String> {
     let sent = if refused {
         Err(Errno::EPERM)
     } else {
@@ -301,9 +295,28 @@ pub fn kill_and_wait(
         if r < 0 { Err(Errno::last()) } else { Ok(()) }
     };
     match sent {
-        Ok(()) | Err(Errno::ESRCH) => {}
-        Err(e) => return Err(format!("cannot signal it: {e}")),
+        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Err(e) => Err(format!("cannot signal it: {e}")),
     }
+}
+
+/// Kills the process `pidfd` refers to and waits, up to `wait`, until it
+/// has ended; for an auto-reaped child, whose PID may be reused as soon as
+/// it ends.
+///
+/// With `refused`, the signal is not sent and taken as refused (a test's
+/// stand-in for a seccomp filter that denies it).
+///
+/// # Errors
+/// The signal was refused (other than for a process already gone), the
+/// pidfd could not be polled, or the process had not ended in time: the
+/// caller cannot count on it having ended (review cr-3dz31h).
+pub fn kill_and_wait(
+    pidfd: &OwnedFd,
+    wait: std::time::Duration,
+    refused: bool,
+) -> Result<(), String> {
+    kill(pidfd, refused)?;
     let deadline = Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());

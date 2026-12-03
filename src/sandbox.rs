@@ -532,6 +532,13 @@ pub trait Events {
     /// Native: what ends the run if playpen itself dies, said before the
     /// command starts.
     fn launcher_death(&mut self, _how: crate::hold::LauncherDeath) {}
+    /// Native, with the kernel's hold ([`crate::hold`]): P saw I, PID 1 of
+    /// the run's PID namespace, end on its pidfd after C ended. The kernel
+    /// ends that process only once every other process of the namespace is
+    /// gone, so no process of the run is left
+    /// ([`crate::slots::Slot::release_ended`], bn-33em). Said on every
+    /// outcome that got that far, a failed run's included.
+    fn namespace_ended(&mut self) {}
     /// A re-read of the pass found an edit that changes nothing in use.
     fn pass_edited(&mut self, message: &str);
     /// A re-read of the pass withdrew the approval; egress is closed as
@@ -1806,6 +1813,8 @@ fn parent(
     // then S holds it, and a pidfd still in the socket when P dies is
     // closed with it, which ends I as well.
     let mut held_init = None;
+    // I's pidfd once P has killed I by it, after C ended early.
+    let mut killed_init: Option<OwnedFd> = None;
     if let Some(sock) = hold {
         match crate::hold::receive(&sock, Instant::now() + Duration::from_secs(30)) {
             Ok(fd) => {
@@ -1981,7 +1990,14 @@ fn parent(
                         // of the pidfd; ending it (by its own pidfd, and
                         // waiting) leaves P's the last (review cr-3dz31h).
                         witness = None;
-                        held_init = None;
+                        // Killed by the pidfd, which P keeps to see I end
+                        // (bn-33em); where the signal is refused, closing
+                        // it ends I as before.
+                        if let Some(fd) = held_init.take()
+                            && crate::hold::kill(&fd, false).is_ok()
+                        {
+                            killed_init = Some(fd);
+                        }
                     }
                 }
                 Signal::SIGTTIN | Signal::SIGTTOU => {}
@@ -2067,8 +2083,18 @@ fn parent(
     events.ended(st.ended_at.unwrap_or_else(time::OffsetDateTime::now_utc));
     let _ = waitpid(child, None);
     // C has ended, normally after S and I, or killed: either way nothing of
-    // the run may outlive it.
-    drop(held_init);
+    // the run may outlive it. P kills I by its pidfd, as closing it would,
+    // and waits until I has ended: I is PID 1 of the run's PID namespace,
+    // and the kernel lets it end only once every other process of that
+    // namespace is gone, so then no process of the run runs as its IDs
+    // (bn-33em). Closing the pidfd after it ends I too, if it is not over.
+    if held_init
+        .take()
+        .or_else(|| killed_init.take())
+        .is_some_and(|fd| crate::hold::kill_and_wait(&fd, crate::hold::KILL_WAIT, false).is_ok())
+    {
+        events.namespace_ended();
+    }
     if let Some(tty) = private_tty.take()
         && let Err(e) = tty.stop()
     {

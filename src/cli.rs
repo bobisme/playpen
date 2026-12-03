@@ -2235,6 +2235,8 @@ struct StderrEvents<'a> {
     vsock: Option<crate::vsock::Mode>,
     /// Native: what ends the run if playpen dies, once S has said.
     launcher_death: Option<crate::hold::LauncherDeath>,
+    /// Native: P saw the run's PID namespace end (bn-33em).
+    namespace_ended: bool,
 }
 
 impl Events for StderrEvents<'_> {
@@ -2259,6 +2261,9 @@ impl Events for StderrEvents<'_> {
     }
     fn launcher_death(&mut self, how: crate::hold::LauncherDeath) {
         self.launcher_death = Some(how);
+    }
+    fn namespace_ended(&mut self) {
+        self.namespace_ended = true;
     }
     fn released(&mut self, at: OffsetDateTime) {
         self.started_at = Some(at);
@@ -3378,6 +3383,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         live_new_addresses: 0,
         vsock: None,
         launcher_death: None,
+        namespace_ended: false,
     };
     let grant_labels = if args.report_grant_use {
         checked
@@ -3500,9 +3506,17 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         }
         report.workspace = Some(seen);
     }
-    // Free for another run only once nothing of its IDs is left.
+    // Free for another run only once nothing of its IDs is left: with
+    // I's end seen on its pidfd, no process of the run is (bn-33em).
+    let ended = events.namespace_ended;
     if let Some(s) = slot.take() {
-        let released = crate::workspace::runs_dir().and_then(|runs| s.release(&runs));
+        let released = crate::workspace::runs_dir().and_then(|runs| {
+            if ended {
+                s.release_ended(&runs)
+            } else {
+                s.release(&runs)
+            }
+        });
         if let Err(e) = released {
             sayln!("playpen: {e}");
             if let Some(t) = report.workload_ids.as_mut() {
