@@ -1167,7 +1167,19 @@ Each round launches `run --no-network -- /usr/bin/true` once under the default p
 | a 120 ms sleep before each native launch (a wrapper around the same binary) | 5.2 | 24.5 / 30.0 ms | 186.9 / 217.7 ms | 187.6 ms, failed as it must |
 | the candidate again | 14.1 | 24.5 / 35.2 ms | 72.3 / 93.5 ms | 58.3 ms, passed |
 
-The ceiling is met with 59 ms to spare on the idle host. Repeat the run for the build that is released if it differs from `91044e3` in the launch path.
+The ceiling is met with 59 ms to spare on the idle host.
+
+**The released bundle (2026-12-04).** bn-2y72 changed the launch path after `91044e3`: in a group-only install a native run gets its own 0555 copy of playpen. The run was repeated on the bundle of `e62d660` (binary SHA-256 `064eb7994c85a2db3e9ebbc1661c305a5f19b659a69cdcca97070493b9c6070e`), the binary that the lifecycle guests installed on the three release hosts. Same host and kernel. The timed binary was the bundle's extracted `playpen`, mode 0755 and owned by the caller: the world-executable install. Its native launches did not take the group-only path, where stage I copies playpen for the subordinate ID. Other projects loaded the host, so this is not an idle-host run:
+
+| 50 timed launches of `/usr/bin/true` | load at start | default median / p95 | native median / p95 | native p95 minus default p95 |
+|---|---|---|---|---|
+| the candidate | 21.5 | 24.8 / 29.5 ms | 77.5 / 86.0 ms | 56.6 ms, passed |
+| a 120 ms sleep before each native launch (a wrapper around the same binary) | 38.9 | 25.3 / 31.4 ms | 192.1 / 206.4 ms | 175.0 ms, failed as it must |
+| the candidate again | 38.5 | 23.1 / 29.1 ms | 67.8 / 74.0 ms | 44.9 ms, passed |
+
+The ceiling is met with 43 ms to spare under that load, for the world-executable install.
+
+**Not measured: the group-only install.** There, every native launch with a subordinate ID also reads the 7.1 MB binary and copies it to a tmpfs of its own (bn-2y72). Measuring that needs playpen installed `root:playpen-users` 0750 under `/usr/local/bin`, so root, so a guest. A binary under the caller's home is not in the private root, and an `--ro` grant of its directory takes the unreadable-file substitution path instead. bn-njc9 measures it in a guest.
 
 Each workload ran with `--workspace-copy TREE --no-network`, beside the same command unconfined on a copy of the tree.
 
