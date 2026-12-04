@@ -3712,42 +3712,35 @@ struct Proc {
 }
 
 impl Proc {
-    /// `pid` as it is now, with its ancestors when `with_ancestors`; `None`
-    /// once it has ended.
-    fn of(pid: i32, with_ancestors: bool) -> Option<Self> {
-        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-        let parent = status
-            .lines()
-            .find_map(|l| l.strip_prefix("PPid:"))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0);
+    /// `pid` as it is now, with its ancestors when `with_ancestors`:
+    /// `None` once it has ended (its files gone, `ENOENT` or `ESRCH`); an
+    /// error when a file of it or of an ancestor cannot be read or parsed
+    /// (review th-k5emud).
+    fn of(pid: i32, with_ancestors: bool) -> Result<Option<Self>, String> {
+        let Some(status) = proc_file(pid, "status")? else {
+            return Ok(None);
+        };
+        let parent = parse_ppid(&status).map_err(|e| format!("/proc/{pid}/status: {e}"))?;
+        let Some(line) = proc_file(pid, "stat")? else {
+            return Ok(None);
+        };
+        let (began, _) = parse_stat(&line).map_err(|e| format!("/proc/{pid}/stat: {e}"))?;
         let mut ancestors = Vec::new();
         let mut up = parent;
         while with_ancestors && up > 1 && ancestors.len() < 64 {
-            let Some(a) = Self::of(up, false) else { break };
+            let Some(a) = Self::of(up, false)? else { break };
             up = a.ppid;
             ancestors.push(a);
         }
-        Some(Self {
+        Ok(Some(Self {
             pid,
             comm: comm(pid),
             ppid: parent,
-            start: started(pid)?,
+            start: began,
             pid_ns: pid_ns(pid),
             ancestors,
-        })
+        }))
     }
-}
-
-/// When `pid` started (clock ticks after boot), a zombie too, which
-/// [`start_time`] leaves out.
-fn started(pid: i32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.get(stat.rfind(')')? + 2..)?
-        .split(' ')
-        .nth(19)?
-        .parse()
-        .ok()
 }
 
 /// The inode of `pid`'s PID namespace.
@@ -3757,39 +3750,174 @@ fn pid_ns(pid: i32) -> Option<u64> {
         .map(|m| m.ino())
 }
 
-/// The processes with a thread that runs as user ID `uid` or group ID
-/// `gid` (real, effective, saved, filesystem or supplementary), as
-/// [`playpen::slots::Processes::runs_as`] reads them.
-fn holders_of((uid, gid): (u32, u32)) -> Vec<Proc> {
-    let ids = |status: &str, key: &str| -> Vec<u32> {
-        status
+/// The file at `path` in `/proc`: `None` when its process or thread is
+/// gone (`ENOENT`, `ESRCH`); any other failure is an error naming the file,
+/// as a process whose files cannot be read may be alive (review
+/// th-pt1me9).
+fn read_proc(path: &str) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(None),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
+}
+
+/// `/proc/PID/FILE` of `pid`, as [`read_proc`].
+fn proc_file(pid: i32, file: &str) -> Result<Option<String>, String> {
+    read_proc(&format!("/proc/{pid}/{file}"))
+}
+
+/// The start of `text`, for an error: at most 120 bytes, on a character
+/// boundary.
+fn excerpt(text: &str) -> String {
+    let end = (0..=text.len().min(120))
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    format!("{:?}", &text[..end])
+}
+
+/// The start time (clock ticks after boot, field 22) and state (field 3)
+/// of a `/proc/PID/stat` line; an error, with the text, when either is
+/// missing or not what it should be.
+fn parse_stat(text: &str) -> Result<(u64, char), String> {
+    let bad = || format!("no state and start time in {}", excerpt(text));
+    // The command name may hold spaces and parentheses: fields start after
+    // the last ')'.
+    let rest = text
+        .rfind(')')
+        .and_then(|i| text.get(i + 2..))
+        .ok_or_else(bad)?;
+    let mut fields = rest.split(' ');
+    let state = fields.next().ok_or_else(bad)?;
+    let mut chars = state.chars();
+    let (Some(state), None) = (chars.next(), chars.next()) else {
+        return Err(bad());
+    };
+    if !state.is_ascii_alphabetic() {
+        return Err(bad());
+    }
+    let start = fields
+        .nth(18)
+        .and_then(|f| f.parse().ok())
+        .ok_or_else(bad)?;
+    Ok((start, state))
+}
+
+/// The `PPid:` of a `/proc/PID/status`.
+fn parse_ppid(status: &str) -> Result<i32, String> {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("PPid:"))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| format!("no PPid in {}", excerpt(status)))
+}
+
+/// A status's user IDs, group IDs and supplementary groups.
+type StatusIds = ([u32; 4], [u32; 4], Vec<u32>);
+
+/// The IDs of a `/proc/PID/status` as playpen's own scanner takes them
+/// (src/slots.rs, `add_status`): `Uid:` and `Gid:` with four numbers each,
+/// and `Groups:` present with numbers only (it may be empty). Anything
+/// else is an error with the text.
+fn parse_status_ids(status: &str) -> Result<StatusIds, String> {
+    let bad = |what: &str| format!("{what} in {}", excerpt(status));
+    let numbers = |key: &str| -> Result<Vec<u32>, String> {
+        let line = status
             .lines()
             .find_map(|l| l.strip_prefix(key))
-            .map_or_else(Vec::new, |v| {
-                v.split_whitespace()
-                    .filter_map(|n| n.parse().ok())
-                    .collect()
+            .ok_or_else(|| bad(&format!("no {key}")))?;
+        line.split_whitespace()
+            .map(|n| {
+                n.parse()
+                    .map_err(|_| bad(&format!("{key} {n:?} is not an ID")))
             })
+            .collect()
     };
+    let four = |key: &str| -> Result<[u32; 4], String> {
+        <[u32; 4]>::try_from(numbers(key)?)
+            .map_err(|v| bad(&format!("{key} has {} IDs, not 4", v.len())))
+    };
+    Ok((four("Uid:")?, four("Gid:")?, numbers("Groups:")?))
+}
+
+/// Whether a process has ended holding none of `(uid, gid)`, from its
+/// `stat` (`None`: gone) and, only when that says it has ended (`Z` or
+/// `X`), its `status` (`None`: gone by then). A text that cannot be parsed
+/// is an error, never an end (review th-k5emud).
+fn ended_holding_none(
+    stat: Option<&str>,
+    status: impl FnOnce() -> Result<Option<String>, String>,
+    (uid, gid): (u32, u32),
+) -> Result<bool, String> {
+    let Some(stat) = stat else {
+        return Ok(true);
+    };
+    let (_, state) = parse_stat(stat)?;
+    if state != 'Z' && state != 'X' {
+        return Ok(false);
+    }
+    let Some(status) = status()? else {
+        return Ok(true);
+    };
+    let (uids, gids, groups) = parse_status_ids(&status)?;
+    Ok(!uids.contains(&uid) && !gids.contains(&gid) && !groups.contains(&gid))
+}
+
+/// [`ended_holding_none`] for `pid` as `/proc` shows it now.
+fn ended_holding_none_of(pid: i32, ids: (u32, u32)) -> Result<bool, String> {
+    let stat = proc_file(pid, "stat")?;
+    ended_holding_none(stat.as_deref(), || proc_file(pid, "status"), ids)
+        .map_err(|e| format!("/proc/{pid}: {e}"))
+}
+
+/// The processes with a thread that runs as user ID `uid` or group ID
+/// `gid` (real, effective, saved, filesystem or supplementary), as
+/// [`playpen::slots::Processes::runs_as`] reads them; and what could not be
+/// read or parsed, or a holder that could not be named for another reason
+/// than its end (review th-k5emud).
+fn holders_of((uid, gid): (u32, u32)) -> (Vec<Proc>, Vec<String>) {
+    let (mut holders, mut errors) = (Vec::new(), Vec::new());
     let pids = std::fs::read_dir("/proc")
-        .into_iter()
-        .flatten()
+        .unwrap_or_else(|e| panic!("/proc: {e}"))
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
-    pids.filter(|pid| {
-        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
-            .into_iter()
-            .flatten()
-            .flatten();
-        tasks.into_iter().any(|t| {
-            let st = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
-            ids(&st, "Uid:").contains(&uid)
-                || ids(&st, "Gid:").contains(&gid)
-                || ids(&st, "Groups:").contains(&gid)
-        })
-    })
-    .filter_map(|pid| Proc::of(pid, true))
-    .collect()
+    for pid in pids {
+        let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+            Ok(tasks) => tasks,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => continue,
+            Err(e) => {
+                errors.push(format!("/proc/{pid}/task: {e}"));
+                continue;
+            }
+        };
+        let mut holds = false;
+        for t in tasks.flatten() {
+            let path = format!(
+                "/proc/{pid}/task/{}/status",
+                t.file_name().to_string_lossy()
+            );
+            match read_proc(&path) {
+                Ok(None) => {}
+                Ok(Some(status)) => match parse_status_ids(&status) {
+                    Ok((u, g, groups)) => {
+                        holds |= u.contains(&uid) || g.contains(&gid) || groups.contains(&gid);
+                    }
+                    Err(e) => errors.push(format!("{path}: {e}")),
+                },
+                Err(e) => errors.push(e),
+            }
+        }
+        if holds {
+            match Proc::of(pid, true) {
+                Ok(Some(p)) => holders.push(p),
+                // Ended since: gone, which is no holder.
+                Ok(None) => {}
+                Err(e) => errors.push(format!("holder {pid} cannot be named: {e}")),
+            }
+        }
+    }
+    (holders, errors)
 }
 
 /// A run's processes as seen before it was killed: its tree (PID and
@@ -3808,17 +3936,115 @@ impl RunOf {
     }
 
     /// The run's processes alive now: of its tree, or in its PID namespace
-    /// or below a process that is.
-    fn alive(&self) -> Vec<Proc> {
-        std::fs::read_dir("/proc")
-            .into_iter()
+    /// or below a process that is. A process that cannot be read or parsed
+    /// is in `errors` (reviews th-pt1me9, th-k5emud).
+    fn alive(&self, errors: &mut Vec<String>) -> Vec<Proc> {
+        let pids = std::fs::read_dir("/proc")
+            .unwrap_or_else(|e| panic!("/proc: {e}"))
             .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
-            .filter_map(|pid| Proc::of(pid, true))
-            .filter(|p| self.owns(p))
-            .collect()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+        let mut out = Vec::new();
+        for pid in pids {
+            match Proc::of(pid, true) {
+                Ok(Some(p)) if self.owns(&p) => out.push(p),
+                Ok(_) => {}
+                Err(e) => errors.push(e),
+            }
+        }
+        out
     }
+}
+
+/// A process of a run's tree: PID, start time and command name.
+type TreeProc = (i32, u64, String);
+
+/// The run's tree as it is now: those of its processes that are left, and
+/// those that have ended holding none of `ids`, not yet reaped. A process
+/// whose `stat` cannot be read or parsed is left, and the error is in
+/// `errors`; only a start time read and different from the one recorded
+/// is another process given the PID since (review th-k5emud).
+fn tree_now(
+    run: &RunOf,
+    ids: (u32, u32),
+    errors: &mut Vec<String>,
+) -> (Vec<TreeProc>, Vec<TreeProc>) {
+    let (mut left, mut unreaped) = (Vec::new(), Vec::new());
+    for &(pid, start) in &run.tree {
+        let parsed = match proc_file(pid, "stat") {
+            Ok(Some(stat)) => parse_stat(&stat).map_err(|e| format!("/proc/{pid}/stat: {e}")),
+            Ok(None) => continue,
+            Err(e) => Err(e),
+        };
+        match parsed {
+            Ok((now, _)) if now != start => continue,
+            Ok(_) => {}
+            Err(e) => {
+                errors.push(e);
+                left.push((pid, start, comm(pid)));
+                continue;
+            }
+        }
+        match ended_holding_none_of(pid, ids) {
+            Ok(true) => unreaped.push((pid, start, comm(pid))),
+            Ok(false) => left.push((pid, start, comm(pid))),
+            Err(e) => {
+                errors.push(e);
+                left.push((pid, start, comm(pid)));
+            }
+        }
+    }
+    (left, unreaped)
+}
+
+/// The parsers that judge what is left of a run reject what they cannot
+/// read whole: a stat or status that is short, empty or garbled is an
+/// error, never an end nor another process (review th-k5emud).
+#[test]
+fn malformed_proc_files_are_errors_not_ends() {
+    let ids = (165_530, 165_530);
+    let zombie_stat =
+        "4242 (playpen) Z 1226 4242 4242 0 -1 4195660 55 0 0 0 0 0 0 0 20 0 1 0 21227968 0 0";
+    assert_eq!(parse_stat(zombie_stat), Ok((21_227_968, 'Z')));
+    let spaced = "7 (a) b) c) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99 0 0";
+    assert_eq!(parse_stat(spaced), Ok((99, 'S')));
+    for stat in [
+        "",
+        "4242 (playpen) Z 1226 4242 4242 0 -1 4195660 55 0 0 0 0 0 0 0 20 0 1 0",
+        "4242 (playpen) Z 1226 4242 4242 0 -1 4195660 55 0 0 0 0 0 0 0 20 0 1 0 x",
+        "garbage",
+        "4242 (playpen)",
+        "4242 (playpen) ZZ 1226 4242 4242 0 -1 4195660 55 0 0 0 0 0 0 0 20 0 1 0 5",
+    ] {
+        assert!(parse_stat(stat).is_err(), "{stat:?}");
+        let ended = ended_holding_none(Some(stat), || Ok(None), ids);
+        assert!(ended.is_err(), "{stat:?}: {ended:?}");
+    }
+    let none = "Name:\tplaypen\nState:\tZ (zombie)\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t987 1000 \n";
+    let run_group =
+        "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t987 165530\n";
+    let no_groups_line = "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\n";
+    let empty_groups = "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n";
+    let three_uids = "Uid:\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t\n";
+    let bad_gid = "Uid:\t1000\t1000\t1000\t1000\nGid:\t1000\tx\t1000\t1000\nGroups:\t\n";
+    let ended =
+        |status: &str| ended_holding_none(Some(zombie_stat), || Ok(Some(status.to_owned())), ids);
+    assert_eq!(ended(none), Ok(true));
+    assert_eq!(ended(empty_groups), Ok(true));
+    assert_eq!(ended(run_group), Ok(false));
+    for status in [no_groups_line, three_uids, bad_gid, "", "garbage"] {
+        assert!(parse_status_ids(status).is_err(), "{status:?}");
+        assert!(ended(status).is_err(), "{status:?}");
+    }
+    // Live, or gone: no status is needed, and none is read.
+    let live = "4242 (tail) S 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77 0 0";
+    let unread = || -> Result<Option<String>, String> { Err("read".to_owned()) };
+    assert_eq!(ended_holding_none(Some(live), unread, ids), Ok(false));
+    assert_eq!(ended_holding_none(None, unread, ids), Ok(true));
+    // Ended, then gone before its status was read.
+    assert_eq!(
+        ended_holding_none(Some(zombie_stat), || Ok(None), ids),
+        Ok(true)
+    );
 }
 
 /// After `run`'s launcher ended: no process of the run is left, and a
@@ -3843,20 +4069,43 @@ fn assert_nothing_of_the_run_left(
     // the launcher may be about to end: the run's tree as seen before the
     // kill, and playpen's own reading of who runs as the IDs. Then the
     // holders, named, and every process in or below the run's namespace.
-    let of_tree: Vec<(i32, u64, String)> = run
-        .tree
-        .iter()
-        .filter(|&&(pid, start)| started(pid) == Some(start))
-        .map(|&(pid, start)| (pid, start, comm(pid)))
-        .collect();
+    // One that has ended and holds none of the run's IDs, not yet reaped,
+    // is not left over (bn-2a0n): I, ended, waits for the user manager,
+    // which adopted it when C was killed, to reap it.
+    let mut unreadable = Vec::new();
+    let (of_tree, unreaped) = tree_now(run, ids, &mut unreadable);
     let procs = playpen::slots::Processes::read().unwrap_or_else(|e| panic!("{e}"));
     let held = procs.runs_as(ids.0, ids.1);
-    let holders = if held { holders_of(ids) } else { Vec::new() };
-    let survivors = run.alive();
+    // A holder confirmed gone is no holder; one that could not be read or
+    // named is an error (review th-k5emud).
+    let holders = if held {
+        let (holders, errors) = holders_of(ids);
+        unreadable.extend(errors);
+        holders
+    } else {
+        Vec::new()
+    };
+    let mut survivors = Vec::new();
+    for p in run.alive(&mut unreadable) {
+        match ended_holding_none_of(p.pid, ids) {
+            Ok(true) => {}
+            Ok(false) => survivors.push(p),
+            Err(e) => {
+                unreadable.push(e);
+                survivors.push(p);
+            }
+        }
+    }
+    if !unreaped.is_empty() {
+        eprintln!(
+            "ended, holding none of {ids:?}, not yet reaped after the launcher ended: {unreaped:?}"
+        );
+    }
     if held && holders.is_empty() {
         // Not a leak by itself: the verdict on the run rests on its tree
         // and its namespace, read above; a holder of another run can end
-        // between the two readings of /proc (review th-283aeq).
+        // between the two readings of /proc (review th-283aeq). A holder
+        // that could not be read or named is in `unreadable`, which fails.
         eprintln!(
             "user ID {} held at the first scan, gone before it could be named",
             ids.0
@@ -3870,6 +4119,10 @@ fn assert_nothing_of_the_run_left(
     if !of_tree.is_empty() || !survivors.is_empty() || holders.iter().any(|h| run.owns(h)) {
         let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(tail), nix::sys::signal::SIGKILL);
     }
+    assert!(
+        unreadable.is_empty(),
+        "whether processes of the run are left cannot be read: {unreadable:?} (tree left {of_tree:?}, tail was {tail}): {said}"
+    );
     assert!(
         of_tree.is_empty(),
         "processes of the run's tree (PID, start, command) outlived its launcher: {of_tree:?} (tail was {tail}): {said}"
