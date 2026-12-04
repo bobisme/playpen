@@ -1373,11 +1373,13 @@ At teardown the stub sends the record to C, which sends it to P (section
 
 `run --events-fd N` accepts an inherited pipe writer above stderr. It refuses
 a regular file (`3>events.jsonl`), a terminal and a socket, exits 2, and
-says so with the workaround `3> >(cat > events.jsonl)`. A pipe makes each
-record one write of at most `PIPE_BUF` bytes, which is atomic, and playpen
-never waits for a slow reader: the pipe is non-blocking, and a record that
-does not fit closes the stream. A file would give no such limit on its size
-and no way for playpen to know that a reader keeps up. Close the
+says so with the workaround `3> >(cat > events.jsonl)`. On a pipe, each
+write is of whole records and at most `PIPE_BUF` bytes, which is atomic, so
+a record is never split. playpen never waits for a slow reader while the
+command runs: the pipe is non-blocking, and records the pipe cannot take
+yet wait in playpen until the reader makes room (below). A file would give
+no such limit on its size and no way for playpen to know that a reader
+keeps up. Close the
 caller's copy after spawning. Read newline-delimited JSON until EOF. For
 example, with Bash process substitution:
 
@@ -1408,12 +1410,29 @@ with or without `--live-drops` or `--on-drop`. `--on-drop cut` adds no
 record: its trip is the first `denied` record. `terminal` carries the outcome, startup
 evidence, child exit/signal, wrapper exit and drop assertion. A policy
 refusal can emit just the terminal record. Pre-parse errors and an invalid
-descriptor have no stream. The supervisor sets the supplied pipe writer
-nonblocking and closes it on a write failure, including a full pipe. A
-burst of `denied` records (about 100 bytes each) can fill a pipe whose
-reader does not keep up, and the stream then ends there. A missing terminal record, a sequence
-gap or a partial final line means the stream is incomplete. An event reader
-can disappear without delaying supervision.
+descriptor have no stream.
+
+The supervisor sets the supplied pipe writer nonblocking. A record that
+finds the pipe full waits in a queue of at most 1 MiB in the supervisor,
+with the records after it, and they go out in order as the reader makes
+room; the supervisor's event loop watches the pipe for room while records
+wait. A run makes at most 4096 `denied` records (about 140 bytes each, under
+256) and a few lifecycle records, so the queue holds all of them: a reader
+that is slow, or stops for a while, loses nothing while the command runs. A
+port sweep's burst (1024 records, about 140 KB) is more than a default
+64 KiB pipe, and much more than the 8 KiB pipe of a user over
+`/proc/sys/fs/pipe-user-pages-soft`. After the terminal record playpen waits
+at most 5 seconds for the reader to take what is still queued, then closes
+the stream and exits; a reader that takes nothing for that long gets EOF
+without the rest. So a stuck reader delays playpen's exit by at most 5
+seconds, and only when records are still queued. The stream is also closed
+at once, with the queued records lost, when the queue would pass 1 MiB (not
+expected: the records of a run fit) or a record would pass `PIPE_BUF`, and
+when a write fails other than for a full pipe (the reader has gone). In
+every case the reader gets whole records without a gap, then EOF. A missing
+terminal record, a sequence gap or a partial final line means the stream is
+incomplete. The report's `dropped` stays the complete record of drops. An
+event reader can disappear without delaying supervision.
 
 ### The pass broker (`--pass-broker`)
 

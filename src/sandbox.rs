@@ -563,6 +563,14 @@ pub trait Events {
     /// running. Said once, and not when the command is being stopped
     /// already or has ended.
     fn tripped(&mut self, _tripped_by: &[ruleset::DroppedDest], _stopping: Option<&Cut>) {}
+    /// A pipe that holds back records for a slow reader (`--events-fd`),
+    /// while some wait: P's loop polls it for room and then calls
+    /// [`Events::flush`]. P never blocks on the pipe.
+    fn backlog(&self) -> Option<std::cell::Ref<'_, std::fs::File>> {
+        None
+    }
+    /// Writes what the pipe of [`Events::backlog`] takes now; never waits.
+    fn flush(&mut self) {}
 }
 
 /// Number of threads in this process, from `/proc/self/status`.
@@ -1922,12 +1930,18 @@ fn parent(
         )
         .unwrap_or(10_000);
         let up_ready = {
+            let backlog = events.backlog();
             let mut fds = vec![
                 PollFd::new(up_r.as_fd(), PollFlags::POLLIN),
                 PollFd::new(sigfd.as_fd(), PollFlags::POLLIN),
             ];
             if let Some(w) = &witness {
                 fds.push(PollFd::new(w.answers.as_fd(), PollFlags::POLLIN));
+            }
+            // Records wait for the `--events-fd` reader: wake when the pipe
+            // has room for them.
+            if let Some(pipe) = &backlog {
+                fds.push(PollFd::new(pipe.as_fd(), PollFlags::POLLOUT));
             }
             match poll(&mut fds, PollTimeout::from(ms)) {
                 Ok(_) | Err(Errno::EINTR) => {}
@@ -1940,6 +1954,7 @@ fn parent(
         if up_ready {
             st.pump(up_r);
         }
+        events.flush();
         if !st.own.is_empty() {
             events.own_addresses(&std::mem::take(&mut st.own));
         }

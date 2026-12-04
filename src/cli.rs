@@ -2290,6 +2290,12 @@ impl Events for StderrEvents<'_> {
     fn in_setup_child(&mut self) {
         self.pipe.close();
     }
+    fn backlog(&self) -> Option<std::cell::Ref<'_, std::fs::File>> {
+        self.pipe.backlog()
+    }
+    fn flush(&mut self) {
+        self.pipe.flush();
+    }
     fn before_start(&mut self) -> Result<(), String> {
         if self.args.expect_plan.is_some() || self.args.require_enforced {
             let current = check(self.args)?;

@@ -173,7 +173,7 @@ Observed source behavior worth retaining:
 - Workload Landlock currently handles host Unix socket access and related rename/link behavior. It **deliberately leaves ordinary files, directories, and devices unrestricted**. There is no general workload seccomp installation or cgroup resource-control subsystem in the inspected path. [P2] [P1]
 - `--pass-broker` (`src/broker.rs`) already provides a host-side Hallpass spend broker over a private Unix socket (`0700` directory, `0600` socket). It accepts a peer only when `SO_PEERCRED` reports the caller's own UID, so a workload under any other host UID is refused until the broker authenticates the run by other means (§7.4). [P11]
 - Reports already distinguish refusal, startup uncertainty, child exit, and unknown drop assertions. Preserve these distinctions. [P3]
-- `--events-fd` is a nonblocking, best-effort UI stream that closes on a failed write or an oversized record. It must not become the authoritative escape journal without a new delivery contract. [P4]
+- `--events-fd` is a nonblocking, best-effort UI stream that queues up to 1 MiB of records for a slow reader and closes on a failed write, an oversized record, a full queue, or 5 s after the terminal record with records still unread (bn-2lta). It must not become the authoritative escape journal without a new delivery contract. [P4]
 - `playpen.plan.v1` binds specified launch/network fields, not the full environment or executable contents. The current environment is inherited. Richer sandbox identity needs a new version, not a silent reinterpretation of old digests. [P5] [P7]
 
 ### 3.3 Extract Ward selectively

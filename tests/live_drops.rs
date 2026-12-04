@@ -94,13 +94,23 @@ fn report_ns(v: &Value) -> u64 {
 /// Lines of a stream, each with the wall-clock time the test read it.
 type Lines = Arc<Mutex<Vec<(u64, String)>>>;
 
-fn read_lines(stream: impl std::io::Read + Send + 'static) -> (Lines, std::thread::JoinHandle<()>) {
+/// With `stall`, the reader stops reading for that long after the first
+/// `denied` record, as a reader that is not scheduled for a moment does.
+fn read_lines(
+    stream: impl std::io::Read + Send + 'static,
+    stall: Option<Duration>,
+) -> (Lines, std::thread::JoinHandle<()>) {
     let lines: Lines = Arc::default();
     let into = Arc::clone(&lines);
     let reader = std::thread::spawn(move || {
+        let mut stall = stall;
         for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            let denied = line.contains("\"event\":\"denied\"");
             if let Ok(mut l) = into.lock() {
                 l.push((wall_ns(), line));
+            }
+            if denied && let Some(pause) = stall.take() {
+                std::thread::sleep(pause);
             }
         }
     });
@@ -111,6 +121,8 @@ fn read_lines(stream: impl std::io::Read + Send + 'static) -> (Lines, std::threa
 /// they come.
 struct Run {
     child: Guard,
+    /// The capacity of the events pipe, in bytes.
+    pipe_size: usize,
     stderr: (Lines, std::thread::JoinHandle<()>),
     events: (Lines, std::thread::JoinHandle<()>),
 }
@@ -119,6 +131,8 @@ struct Run {
 /// (each with the time it was read), and the report.
 struct Finished {
     code: Option<i32>,
+    /// The capacity of the events pipe, in bytes.
+    pipe_size: usize,
     stderr: Vec<(u64, String)>,
     events: Vec<(u64, Value)>,
     report: Value,
@@ -149,33 +163,27 @@ impl Finished {
     }
 }
 
-/// The capacity of the events pipe the tests give playpen: room for the
-/// worst burst of `denied` records, all four drop record sets full (4,096
-/// records of about 150 bytes), and the lifecycle records.
-const EVENTS_PIPE_SIZE: libc::c_int = 1 << 20;
-
 /// Starts `playpen run --events-fd 42 ARGS --report DIR/report.json`.
-///
-/// The supervisor writes the events pipe nonblocking and closes it at the
-/// first write that finds it full (spec, "Supervisor lifecycle events": "A
-/// burst of `denied` records ... can fill a pipe whose reader does not keep
-/// up, and the stream then ends there"). A port sweep's burst is about
-/// 140 KB, more than a default 64 KiB pipe, so on a loaded host a reader
-/// thread that is not scheduled for a moment lost the stream (bn-1l2g). The
-/// pipe is made big enough for any burst instead; a host that refuses that
-/// fails the test here, rather than running it on a small pipe.
 fn start(dir: &Path, args: &[&str]) -> Run {
+    start_reader(dir, args, None)
+}
+
+/// [`start`], with a reader of the events that stalls as [`read_lines`]
+/// says.
+///
+/// The events pipe is a default one: 64 KiB, or 8 KiB for a user over
+/// /proc/sys/fs/pipe-user-pages-soft. A port sweep's burst of `denied`
+/// records is about 140 KB, more than either. The supervisor keeps the
+/// records the pipe cannot take yet and writes them as the reader makes
+/// room (spec, "Supervisor lifecycle events"); before bn-2lta it closed
+/// the stream at the first full write, and these tests gave it a 1 MiB
+/// pipe (bn-1l2g).
+fn start_reader(dir: &Path, args: &[&str], stall: Option<Duration>) -> Run {
     let (r, w) = pipe2(OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("pipe: {e}"));
     let raw = w.as_raw_fd();
-    // SAFETY: F_SETPIPE_SZ takes an integer and touches no memory of ours.
-    let size = unsafe { libc::fcntl(raw, libc::F_SETPIPE_SZ, EVENTS_PIPE_SIZE) };
-    assert!(
-        size >= EVENTS_PIPE_SIZE,
-        "cannot make the events pipe {EVENTS_PIPE_SIZE} bytes ({}): over \
-         /proc/sys/fs/pipe-user-pages-soft or pipe-max-size, a smaller pipe can \
-         lose a burst of denied records (bn-1l2g)",
-        std::io::Error::last_os_error()
-    );
+    // SAFETY: F_GETPIPE_SZ takes an integer and touches no memory of ours.
+    let pipe_size = usize::try_from(unsafe { libc::fcntl(raw, libc::F_GETPIPE_SZ) })
+        .unwrap_or_else(|e| panic!("F_GETPIPE_SZ: {e}"));
     let _ = std::fs::remove_file(dir.join("report.json"));
     let mut cmd = Command::new(BIN);
     cmd.args(["run", "--events-fd", "42", "--report"])
@@ -196,10 +204,14 @@ fn start(dir: &Path, args: &[&str]) -> Run {
     }
     let mut child = Guard::spawn(&mut cmd).unwrap_or_else(|e| panic!("{e}"));
     drop(w);
-    let stderr = read_lines(child.stderr.take().unwrap_or_else(|| panic!("stderr")));
-    let events = read_lines(std::fs::File::from(r));
+    let stderr = read_lines(
+        child.stderr.take().unwrap_or_else(|| panic!("stderr")),
+        None,
+    );
+    let events = read_lines(std::fs::File::from(r), stall);
     Run {
         child,
+        pipe_size,
         stderr,
         events,
     }
@@ -210,8 +222,8 @@ impl Run {
     /// `limit` has passed; true when they have.
     ///
     /// Fails at once when the stream has ended without a `terminal`
-    /// record: the supervisor closed it (it does at a full pipe, see
-    /// [`start`]), so no more records can come (bn-1l2g).
+    /// record: the supervisor closed it, so no more records can come
+    /// (bn-1l2g).
     fn wait_for_denied(&self, n: usize, limit: Duration) -> bool {
         let deadline = std::time::Instant::now() + limit;
         loop {
@@ -235,9 +247,9 @@ impl Run {
             }
             assert!(
                 !ended || terminal,
-                "the supervisor closed the events stream without a terminal record (it closes it \
-                 at a full pipe; spec, \"Supervisor lifecycle events\"): {events} events seen, {seen} \
-                 denied records of {n}, last seq {last_seq:?}"
+                "the supervisor closed the events stream without a terminal record (spec, \
+                 \"Supervisor lifecycle events\"): {events} events seen, {seen} denied records of \
+                 {n}, last seq {last_seq:?}"
             );
             if ended {
                 return false;
@@ -269,6 +281,7 @@ impl Run {
         .unwrap_or_default();
         Finished {
             code: status.code(),
+            pipe_size: self.pipe_size,
             stderr: take(&self.stderr.0),
             events,
             report,
@@ -578,7 +591,8 @@ fn a_burst_is_bounded_on_stderr_and_complete_in_the_report() {
 /// Runs the decoy flood of [`a_port_sweep_does_not_hide_the_real_target`]
 /// and keeps the command alive until the test has read `n` `denied`
 /// records or 30 s have passed; says whether they came in time.
-fn decoy_flood(dir: &Path, n: usize) -> (Finished, bool) {
+/// With `stall`, the reader of the events stalls as [`read_lines`] says.
+fn decoy_flood(dir: &Path, n: usize, stall: Option<Duration>) -> (Finished, bool) {
     let mut script = String::from("\"$0\" probe reach");
     for port in 1..=1024 {
         script.push_str(" --try 203.0.113.5:");
@@ -596,7 +610,7 @@ fn decoy_flood(dir: &Path, n: usize) -> (Finished, bool) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
         _ => {}
     }
-    let run = start(
+    let run = start_reader(
         dir,
         &[
             "--no-network",
@@ -612,6 +626,7 @@ fn decoy_flood(dir: &Path, n: usize) -> (Finished, bool) {
             BIN,
             go.to_str().unwrap_or_else(|| panic!("{}", go.display())),
         ],
+        stall,
     );
     let seen = run.wait_for_denied(n, Duration::from_secs(30));
     std::fs::write(&go, "").unwrap_or_else(|e| panic!("{e}"));
@@ -631,7 +646,7 @@ fn decoy_flood(dir: &Path, n: usize) -> (Finished, bool) {
 fn a_port_sweep_does_not_hide_the_real_target() {
     require_sandbox!(false);
     let dir = tmpdir("decoys");
-    let (f, seen) = decoy_flood(&dir, 1025);
+    let (f, seen) = decoy_flood(&dir, 1025, None);
     let err = f.err();
     let context = format!("stderr {err}; report {}", f.report);
     assert_eq!(f.code, Some(0), "{context}");
@@ -712,6 +727,63 @@ fn a_port_sweep_does_not_hide_the_real_target() {
         live[9],
         "playpen: dropped: 198.51.100.66 tcp, port not recorded (not approved; a new address)",
         "{context}"
+    );
+}
+
+/// A reader of the events that stops for a second during the decoy flood
+/// still gets every record, in order, and the `terminal` record, on a
+/// default pipe: the burst of `denied` records (about 140 KB) is more than
+/// the pipe holds, and the supervisor keeps the rest until the reader makes
+/// room (spec, "Supervisor lifecycle events"; bn-2lta). Before, it closed
+/// the stream at the first write that found the pipe full.
+#[test]
+fn a_slow_reader_gets_every_record_of_a_port_sweep() {
+    require_sandbox!(false);
+    let dir = tmpdir("slow-reader");
+    let stall = Duration::from_secs(1);
+    let (f, seen) = decoy_flood(&dir, 1025, Some(stall));
+    let context = format!("stderr {}; report {}", f.err(), f.report);
+    assert_eq!(f.code, Some(0), "{context}");
+    // A default pipe, not one made larger: 64 KiB, or 8 KiB over the
+    // user's soft limit.
+    assert!(f.pipe_size <= 64 * 1024, "pipe of {} bytes", f.pipe_size);
+    // `finish` has checked that the stream is complete: seq 1, 2, 3 and so
+    // on without a gap, and one `terminal` record, the last.
+    let denied = f.denied();
+    assert_eq!(denied.len(), 1025, "seen in time: {seen}; {context}");
+    // They came while the command ran, not only at its end: the supervisor
+    // writes them as the reader makes room.
+    assert!(
+        seen,
+        "the records came only after the command ended; {context}"
+    );
+    assert_eq!(
+        f.events.last().map(|(_, e)| &e["event"]),
+        Some(&"terminal".into())
+    );
+    // The reader did stall after the first `denied` record ...
+    let first = f
+        .events
+        .iter()
+        .position(|(_, e)| e["event"] == "denied")
+        .unwrap_or_else(|| panic!("no denied record"));
+    let resumed = f.events[first + 1].0;
+    let stall_ns = u64::try_from(stall.as_nanos()).unwrap_or(u64::MAX);
+    assert!(
+        resumed >= f.events[first].0 + stall_ns,
+        "the reader did not stall: {} ns",
+        resumed - f.events[first].0
+    );
+    // ... and after it read more than the pipe and the reader's 8 KiB
+    // buffer held: those records waited in the supervisor.
+    let after: usize = f.events[first + 1..]
+        .iter()
+        .map(|(_, e)| e.to_string().len() + 1)
+        .sum();
+    assert!(
+        after > f.pipe_size + 8192,
+        "{after} bytes after the stall, pipe of {}",
+        f.pipe_size
     );
 }
 

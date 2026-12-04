@@ -2335,13 +2335,30 @@ directory from `mktemp -d`.
 
 ## Drops while the command runs
 
-`--events-fd` takes only the write end of a pipe. The reasons are one
-write of at most `PIPE_BUF` bytes per record, which is atomic, and a
+`--events-fd` takes only the write end of a pipe. The reasons are writes
+of whole records of at most `PIPE_BUF` bytes, which are atomic, and a
 non-blocking pipe, so a slow reader never blocks the supervisor. A regular
 file never blocks, but it has no size limit, a full disk would end the
 stream without notice, and `>` without append shares an offset with other
 writers. We decided to keep the refusal and show the workaround in the
 message: `3> >(cat > events.jsonl)`. `cat` is the reader that keeps up.
+
+At first the supervisor closed the stream at the first write that found
+the pipe full. A port sweep sends about 1,025 `denied` records, about
+140 KB, into a 64 KiB pipe (8 KiB for a user over
+`pipe-user-pages-soft`), so a reader that was not scheduled for a moment
+lost the rest and the terminal record (bn-1l2g). Now records that do not
+fit wait in a queue of at most 1 MiB, which holds every record a run can
+make, and P's event loop writes them as the pipe drains; no thread is
+added, and P still never blocks on the pipe (bn-2lta). We decided against
+closing the stream when the reader makes no progress for some seconds
+while the command runs: the queue is bounded, so such a timer would only
+cut records that a reader that resumes could still get. The wait that
+matters is at the end: the terminal record waits at most 5 seconds for
+the reader, so a stuck reader cannot hold playpen's exit for longer. We
+also decided against a final record that says the stream was cut: when it
+is cut the pipe is full, so the record could not be written either. EOF
+without a terminal record is the signal, as before.
 
 Before this, a refused destination was known only from the summary at
 the end. A long command (a build, a test suite, an agent) that hangs on a
