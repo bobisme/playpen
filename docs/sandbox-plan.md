@@ -1179,7 +1179,24 @@ The ceiling is met with 59 ms to spare on the idle host.
 
 The ceiling is met with 43 ms to spare under that load, for the world-executable install.
 
-**Not measured: the group-only install.** There, every native launch with a subordinate ID also reads the 7.1 MB binary and copies it to a tmpfs of its own (bn-2y72). Measuring that needs playpen installed `root:playpen-users` 0750 under `/usr/local/bin`, so root, so a guest. A binary under the caller's home is not in the private root, and an `--ro` grant of its directory takes the unreadable-file substitution path instead. bn-njc9 measures it in a guest.
+The same run on a quieter host (bn-14h, 2026-12-04 12:51): the binary of the v0.2.0 GitHub release, the same SHA-256, mode 0755, `tests/launch_bench.rs` of `2d257fe`. The load average fell from 12 to between 6.1 and 6.9 during it.
+
+| 50 timed launches of `/usr/bin/true` | load at start | default median / p95 | native median / p95 | native p95 minus default p95 |
+|---|---|---|---|---|
+| the candidate | about 6 | 22.3 / 29.0 ms | 59.9 / 69.1 ms | 40.1 ms, passed |
+| a 120 ms sleep before each native launch (a wrapper around the same binary) | about 6 | 24.0 / 30.4 ms | 183.1 / 190.8 ms | 160.4 ms, failed as it must |
+| the candidate again | about 6 | 23.2 / 29.5 ms | 61.2 / 70.5 ms | 41.0 ms, passed |
+
+**The group-only install (bn-njc9, 2026-12-04).** There, every native launch with a subordinate ID also reads the 7.1 MB binary and copies it to a tmpfs of its own (bn-2y72). That needs playpen installed `root:playpen-users` 0750 under `/usr/local/bin`, so root, so a guest. A binary under the caller's home is not in the private root, and an `--ro` grant of its directory takes the unreadable-file substitution path instead. The guest: Arch Linux on 7.3.6-arch1-2, 4 CPUs and 3.9 GiB under KVM on the reference host, no network device, fewer than 170 tasks (`docs/host-trials/run.sh` stage `arch-launchbench`). The binary was the same `064eb799…`. It was installed with `install -o root -g playpen-users -m 0750`, and the bench ran as a user in `playpen-users`, under its user manager, with `PLAYPEN_BIN=/usr/local/bin/playpen`. The plant was a shell wrapper at that path, also 0750 `root:playpen-users`, that slept 0.12 s before a native launch and then ran the same binary, also installed group-only. Each of the 50 timed native launches of the three group-only runs, with and without limits, printed the start line `/usr/local/bin/playpen is not executable by your subordinate ID: the command sees a copy of it there, the same bytes, which that ID can run` (in the plant, the path of its binary); the bench now saves the timed launches' stderr when `LAUNCH_BENCH_STDERR` names a directory. A fourth run, with playpen installed 0755 `root:root`, is the control: none of its launches printed that line. The guest's load average stayed below 1.1; the host's was 7.4 at the start and 5.9 at the end.
+
+| 50 timed launches of `/usr/bin/true`, in the guest | install | default median / p95 | native median / p95 | native p95 minus default p95 |
+|---|---|---|---|---|
+| the candidate | group-only, own copy | 15.2 / 20.8 ms | 33.6 / 41.2 ms | 20.4 ms, passed |
+| a 120 ms sleep before each native launch (a wrapper around the same binary) | group-only, own copy | 17.0 / 22.8 ms | 156.4 / 164.9 ms | 142.1 ms, failed as it must |
+| the candidate again | group-only, own copy | 14.8 / 22.4 ms | 33.4 / 44.5 ms | 22.1 ms, passed |
+| the control | 0755, no copy | 15.1 / 21.0 ms | 34.8 / 41.9 ms | 20.9 ms, passed |
+
+The ceiling is met in the group-only install. The copy's cost does not show: the group-only native median is 33.4 to 33.6 ms, the control's 34.8 ms, and the control's native p95, 41.9 ms, lies between the group-only runs' 41.2 and 44.5 ms. Without limits the native p95 was 4.0 to 4.4 ms above the default's in all three runs that were not the plant. The guest's times are not comparable with the host's rows: it has fewer than 170 tasks against about 6,000, so a reading of `/proc` costs far less there. The copy cost was not measured on the host itself.
 
 Each workload ran with `--workspace-copy TREE --no-network`, beside the same command unconfined on a copy of the tree.
 

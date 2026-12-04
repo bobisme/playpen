@@ -47,7 +47,7 @@ STAGES='fetch verify arch-install arch-trial ubuntu2604-trial ubuntu2610-trial
     ubuntu2604hwe-trial arch-overlay workload-fetch workload-inputs
     arch-workload ubuntu2604hwe-workload ubuntu2610-workload
     ubuntu2604hwe-apparmor ubuntu2610-apparmor lifecycle-inputs
-    arch-lifecycle ubuntu2604hwe-lifecycle ubuntu2610-lifecycle'
+    arch-lifecycle ubuntu2604hwe-lifecycle ubuntu2610-lifecycle arch-launchbench'
 usage() {
     echo "run.sh: $1" >&2
     echo "usage: docs/host-trials/run.sh DIR STAGE... (DIR first, then at least one stage)" >&2
@@ -61,7 +61,7 @@ done
 [ $# -ge 2 ] || usage "no stage follows DIR '$1'"
 for s in "${@:2}"; do
     case $s in
-    check:* | check-apparmor:* | check-lifecycle:*)
+    check:* | check-apparmor:* | check-lifecycle:* | check-launchbench:*)
         [ -d "$1" ] || usage "DIR '$1' is not an existing directory, which $s needs"
         ;;
     esac
@@ -1765,6 +1765,149 @@ check_lifecycle_results() {
     echo "  complete"
 }
 
+# arch-launchbench (bn-njc9)
+#                  boot the installed Arch system (arch-install) and run
+#                  tests/launch_bench.rs as a user in playpen-users against
+#                  /usr/local/bin/playpen installed group-only
+#                  (root:playpen-users 0750, README "Install"), where each
+#                  native launch copies playpen for its subordinate ID
+#                  (bn-2y72): PLAYPEN, then guest/launchbench-plant.sh (0.12
+#                  s before each native launch, then PLAYPEN, also
+#                  group-only), then PLAYPEN again; then PLAYPEN installed
+#                  0755 root:root, where no copy is made. LAUNCH_BENCH names
+#                  the prebuilt test binary (cargo test --release --test
+#                  launch_bench --no-run prints it) and PLAYPEN_REVISION the
+#                  revision the bench prints. The host's load before and
+#                  after goes to the results. The stage fails unless
+#                  check-launchbench:arch-launchbench passes on them.
+# check-launchbench:NAME
+#                  check results/NAME (see check_launchbench_results)
+LAUNCH_BENCH=${LAUNCH_BENCH:-}
+OWN_COPY='is not executable by your subordinate ID'
+LAUNCHBENCH_RUNS='candidate-1 plant candidate-2 control-0755'
+
+stage_arch_launchbench() {
+    [ -n "$LAUNCH_BENCH" ] && [ -x "$LAUNCH_BENCH" ] || {
+        echo "set LAUNCH_BENCH to the launch_bench test binary (cargo test --release --test launch_bench --no-run)"
+        return 1
+    }
+    local w=$DIR/work/arch-launchbench r=$DIR/results/arch-launchbench
+    local d=$w/data
+    [ -e "$d" ] && rm -r "${d:?}"
+    mkdir -p "$d"
+    install -m 0755 "$PLAYPEN" "$d/playpen"
+    sha256sum "$PLAYPEN" | cut -d' ' -f1 >"$d/playpen.sha256"
+    echo "${PLAYPEN_REVISION:-not given}" >"$d/REVISION"
+    install -m 0755 "$LAUNCH_BENCH" "$d/launch_bench"
+    install -m 0755 "$HERE/guest/launchbench-root.sh" "$d/trial-root.sh"
+    install -m 0755 "$HERE/guest/launchbench-user.sh" "$HERE/guest/launchbench-plant.sh" "$d/"
+    echo "arch: installed from $ISO and $(wc -l <"$DIR/work/urls.txt") signed packages; base disk $(sha256sum "$DIR/work/arch-target.qcow2" | cut -d' ' -f1)" >"$d/guest.txt"
+    sha256sum "$d/playpen" "$d/launch_bench"
+    mkdisk "$w/data.img" "$(($(du -sm "$d" | cut -f1) + 64))M" PPDATA "$d"
+    mkdisk "$w/out.img" 256M PPOUT
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$DIR/work/arch-target.qcow2" -F qcow2 "$w/root.qcow2"
+    { date -u; uptime; } >"$w/host-load-before.txt"
+    timeout 3600 "${QEMU[@]}" -serial "file:$w/serial.log" \
+        -kernel "$DIR/results/arch-install/boot/vmlinuz" \
+        -initrd "$DIR/results/arch-install/boot/initramfs.img" \
+        -append "root=LABEL=pproot rw console=ttyS0 systemd.firstboot=off" \
+        -drive "file=$w/root.qcow2,format=qcow2,if=virtio" \
+        -drive "file=$w/data.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/out.img,format=raw,if=virtio"
+    { date -u; uptime; } >"$w/host-load-after.txt"
+    collect arch-launchbench "$w/out.img" "$w/serial.log"
+    cp "$w/host-load-before.txt" "$w/host-load-after.txt" "$r/"
+    check_launchbench_results "$r"
+}
+
+# check_launchbench_results DIR: prints each run's numbers and fails (1),
+# the measurement invalid, unless all of these hold:
+# - setup ok, the guest script reached its end, each run's systemd-run
+#   exited 0;
+# - /usr/local/bin/playpen was 750 root:playpen-users in candidate-1,
+#   plant and candidate-2 and 755 root:root in control-0755; the plant's
+#   binary 750 root:playpen-users;
+# - the timed binary (the bench's sha256 line) is the one given to the
+#   guest in every run but the plant, and the plant's binary is too;
+# - each bench either passed or failed only on the ceiling, and printed
+#   its native p95 minus default p95; the plant failed the ceiling;
+# - the own-copy start line (OWN_COPY): in candidate-1, plant and
+#   candidate-2 in each of the 50 timed native and native
+#   --without-limits launches and in the untimed one; in control-0755 in
+#   none of them.
+# A candidate past the ceiling is a finding, not an invalid run: it is
+# printed as failed.
+check_launchbench_results() {
+    local r=$1 bad=() run d want mode code n c prof added verdict
+    m() { grep "^$1=" "$r/result.txt" | tail -1 | cut -d= -f2- || true; }
+    # COUNT FILE: the timed launches in FILE and how many printed OWN_COPY.
+    count() {
+        awk -v p="$OWN_COPY" '/^### timed launch [0-9]+$/ {n++; next}
+            n && index($0, p) {seen[n] = 1}
+            END {c = 0; for (i in seen) c++; print n + 0, c}' "$1"
+    }
+    echo "check $r:"
+    sed 's/^/  /' "$r/guest.txt"
+    sed 's/^/  host load: /' "$r/host-load-before.txt" "$r/host-load-after.txt" 2>&1
+    [ "$(m launchbench-setup)" = ok ] || bad+=("setup is not ok: $(m launchbench-setup)")
+    [ "$(m launchbench-end)" = ok ] || bad+=("the guest script did not reach its end")
+    want=$(m playpen-sha256)
+    [[ $want =~ ^[0-9a-f]{64}$ ]] || bad+=("the guest did not record playpen's SHA-256")
+    [ "$(m plant-binary-mode)" = "750 root:playpen-users" ] || bad+=("the plant's binary was $(m plant-binary-mode), not 750 root:playpen-users")
+    [ "$(m plant-binary)" = "$want" ] || bad+=("the plant's binary is not playpen")
+    for run in $LAUNCHBENCH_RUNS; do
+        d=$r/user/$run
+        echo "  $run: /usr/local/bin/playpen $(m "mode-$run"), guest load before $(m "load-before-$run")"
+        [ "$(m "systemd-run:$run")" = 0 ] || bad+=("$run: systemd-run exited $(m "systemd-run:$run")")
+        mode="750 root:playpen-users"
+        [ "$run" != control-0755 ] || mode="755 root:root"
+        [ "$(m "mode-$run")" = "$mode" ] || bad+=("$run: the binary was $(m "mode-$run"), not $mode")
+        if [ ! -s "$d/bench.out" ]; then
+            bad+=("$run: bench.out absent or empty")
+            continue
+        fi
+        grep -E '^(sha256|revision|kernel|load average|default |native |test result)' "$d/bench.out" | sed 's/^/    /'
+        if [ "$run" != plant ]; then
+            grep -qx "sha256:   $want" "$d/bench.out" || bad+=("$run: the timed binary is not playpen")
+        fi
+        code=$(awk '$1 == "bench" {print $2}' "$d/exit-codes.txt" | tail -1)
+        added=$(sed -n 's/^native p95 - default p95: \([0-9.]*\) ms (ceiling 100.0 ms)$/\1/p' "$d/bench.out")
+        [ -n "$added" ] || bad+=("$run: no native p95 minus default p95 line")
+        if [ "$code" = 0 ] && grep -q '^test result: ok. 1 passed' "$d/bench.out"; then
+            verdict=passed
+        elif [ "$code" = 101 ] && grep -q 'past the §19.3 ceiling of 100.0 ms' "$d/bench.out"; then
+            verdict=failed
+        else
+            verdict=invalid
+            bad+=("$run: the bench exited ${code:-absent} and neither passed nor failed on the ceiling")
+        fi
+        echo "    => native p95 - default p95 ${added:-?} ms: $verdict"
+        [ "$run" != plant ] || [ "$verdict" = failed ] || bad+=("the plant did not fail the ceiling ($verdict)")
+        for prof in native native-without-limits default; do
+            read -r n c < <(count "$d/$prof.stderr" 2>/dev/null || echo "0 0")
+            echo "    $prof: $c of $n timed launches printed the own-copy line"
+            [ "$prof" != default ] || continue
+            [ "$n" = 50 ] || bad+=("$run: $prof.stderr holds $n timed launches, not 50")
+            if [ "$run" = control-0755 ]; then
+                [ "$c" = 0 ] || bad+=("$run: $c $prof launches printed the own-copy line")
+            else
+                [ "$c" = 50 ] || bad+=("$run: only $c of the $prof launches printed the own-copy line")
+            fi
+        done
+        if [ "$run" = control-0755 ]; then
+            ! grep -q "$OWN_COPY" "$d/single.err" || bad+=("$run: the untimed launch printed the own-copy line")
+        else
+            grep -q "$OWN_COPY" "$d/single.err" || bad+=("$run: the untimed launch did not print the own-copy line")
+        fi
+    done
+    if [ ${#bad[@]} -gt 0 ]; then
+        printf '  INVALID: %s\n' "${bad[@]}"
+        return 1
+    fi
+    echo "  valid"
+}
+
 for s in "$@"; do
     case $s in
     fetch) stage_fetch ;;
@@ -1789,6 +1932,8 @@ for s in "$@"; do
     arch-lifecycle) stage_arch_lifecycle ;;
     ubuntu2604hwe-lifecycle) stage_ubuntu_lifecycle 2604hwe ;;
     ubuntu2610-lifecycle) stage_ubuntu_lifecycle 2610 ;;
+    arch-launchbench) stage_arch_launchbench ;;
+    check-launchbench:*) check_launchbench_results "$DIR/results/${s#check-launchbench:}" ;;
     *)
         echo "unknown stage $s" >&2
         exit 2

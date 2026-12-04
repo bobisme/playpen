@@ -9,6 +9,11 @@
 //! PLAYPEN_BIN=$PWD/target/release/playpen \
 //!     cargo test --release --test launch_bench -- --ignored --nocapture
 //! ```
+//!
+//! With `LAUNCH_BENCH_STDERR=DIR` (an existing directory) it also writes
+//! what each timed launch printed on stderr to `DIR/PROFILE.stderr`, after
+//! all the timing, so that the start lines of the timed launches can be
+//! read (bn-njc9: did the group-only install's own-copy path run?).
 
 #![allow(
     clippy::disallowed_macros,
@@ -63,10 +68,14 @@ const PROFILES: [(&str, &[&str]); 3] = [
     ),
 ];
 
+/// The variable naming a directory for the timed launches' stderr.
+const STDERR_VAR: &str = "LAUNCH_BENCH_STDERR";
+
 /// Time one launch, of round `round` (counting the warm-up from 0), from
-/// spawn to exit. A launch that cannot start or that
+/// spawn to exit; also returns what it printed on stderr, which `output`
+/// collects anyway. A launch that cannot start or that
 /// does not exit 0 invalidates the run, so it fails the test.
-fn launch(name: &str, args: &[&str], round: usize) -> Duration {
+fn launch(name: &str, args: &[&str], round: usize) -> (Duration, Vec<u8>) {
     let start = Instant::now();
     let out = Command::new(bin())
         .args(args)
@@ -85,7 +94,7 @@ fn launch(name: &str, args: &[&str], round: usize) -> Duration {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    took
+    (took, out.stderr)
 }
 
 /// The median and the nearest-rank p95 of `samples`, which it sorts.
@@ -187,15 +196,26 @@ fn native_launch_within_ceiling() {
     }
     let load_before = loadavg();
     let mut samples: Vec<Vec<Duration>> = vec![Vec::with_capacity(SAMPLES); PROFILES.len()];
+    let mut stderr: Vec<Vec<u8>> = vec![Vec::new(); PROFILES.len()];
     for round in 0..WARM_UP + SAMPLES {
         for (i, (name, args)) in PROFILES.iter().enumerate() {
-            let took = launch(name, args, round);
+            let (took, err) = launch(name, args, round);
             if round >= WARM_UP {
                 samples[i].push(took);
+                stderr[i].extend_from_slice(format!("### timed launch {round}\n").as_bytes());
+                stderr[i].extend_from_slice(&err);
             }
         }
     }
     let load_after = loadavg();
+    if let Some(dir) = std::env::var_os(STDERR_VAR) {
+        let dir = std::path::PathBuf::from(dir);
+        for ((name, _), err) in PROFILES.iter().zip(&stderr) {
+            let file = dir.join(format!("{}.stderr", name.replace(" --", "-")));
+            std::fs::write(&file, err)
+                .unwrap_or_else(|e| panic!("cannot write {}: {e}", file.display()));
+        }
+    }
 
     println!("launch benchmark (§19.3)");
     println!("binary:   {path}");

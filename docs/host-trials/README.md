@@ -1487,6 +1487,51 @@ report is empty, and the check accepts a stopped qualify with its dump.
 On copies of a GNU `install` trace, `install-strace-check.py` also fails
 a chmod before the first chown, no chmod, and a failed chmod.
 
+## 10. Launch cost of the group-only install (bn-njc9)
+
+On 2026-12-04 the stage `arch-launchbench` measured the native launch
+cost with playpen installed group-only, where every native launch copies
+the binary for its subordinate ID (bn-2y72). `fetch verify arch-install`
+ran first, into a new directory: 148 package signatures good, the
+medium's signature and checksum good, and a new Arch disk, `2b2adea8…`,
+from the medium and 142 signed packages, on 7.3.6-arch1-2.
+
+The guest (4 CPUs, 3.9 GiB, no network device) installs the binary of
+the v0.2.0 release, `064eb799…`, with `install -o root -g playpen-users
+-m 0750` to `/usr/local/bin/playpen`. A user in `playpen-users` runs the
+prebuilt `tests/launch_bench.rs` under its user manager with
+`PLAYPEN_BIN=/usr/local/bin/playpen` and `LAUNCH_BENCH_STDERR`, which
+saves the timed launches' stderr. It runs four times
+(`guest/launchbench-root.sh`, `guest/launchbench-user.sh`): the
+candidate; the plant, `guest/launchbench-plant.sh` (`fe7bdd42…`) at that
+path, group-only, which sleeps 0.12 s before a native launch and then
+runs the same binary, also group-only; the candidate again; and a
+control with the binary 0755 `root:root`.
+
+| Run | default p95 | native p95 | native p95 minus default p95 | timed native launches with the own-copy line |
+|---|---|---|---|---|
+| candidate | 20.8 ms | 41.2 ms | 20.4 ms, passed | 50 of 50 (and 50 of 50 without limits) |
+| plant | 22.8 ms | 164.9 ms | 142.1 ms, failed as it must | 50 of 50 (50 of 50) |
+| candidate again | 22.4 ms | 44.5 ms | 22.1 ms, passed | 50 of 50 (50 of 50) |
+| control, 0755 | 21.0 ms | 41.9 ms | 20.9 ms, passed | 0 of 50 (0 of 50) |
+
+The own-copy line is `PATH is not executable by your subordinate ID: the
+command sees a copy of it there, the same bytes, which that ID can run`
+(`src/cli.rs`). No default-profile launch printed it. The guest's load
+average stayed below 1.1; the host's fell from 7.4 to 5.9 during the
+stage. The copy's cost does not show against the control.
+`docs/sandbox-plan.md` §14.9 has the medians.
+
+`check_launchbench_results` failed (exit 1) on three planted copies of
+the results: one timed native launch of the second candidate without
+the line, the control's untimed launch with it, and the plant's bench
+reporting a pass. The unchanged results pass.
+
+Serial logs (SHA-256): `arch-install`
+`a15de3bdf47c19aa8ba4b1ea7f1ef7b825e7ef724807a0a9bd655aff91efcb69`,
+`arch-launchbench`
+`dbac09948618260cd5deeecf2407977eba6c9520ea12e3c9a0d128bdf32896ff`.
+
 ## Not tried, or not verified
 
 - What is between the calls of `install` (section 9): the trace shows
@@ -1595,6 +1640,22 @@ fails unless
 `check-apparmor:NAME` passes. Without `PRIOR` only `2-bundle` is
 loaded. `PROFILES=DIR` loads the files of DIR instead, in name order,
 with the bundle's binary.
+
+For section 10, after `fetch verify arch-install`, with the test
+binary that `cargo test --release --test launch_bench --no-run` prints:
+
+```
+PLAYPEN=/dir/playpen PLAYPEN_REVISION=COMMIT LAUNCH_BENCH=/path/of/launch_bench-HASH \
+  docs/host-trials/run.sh /some/empty/dir arch-launchbench
+```
+
+It writes `results/arch-launchbench/result.txt`, `guest.txt`, the
+host's `uptime` before and after, and `user/RUN/` for each run
+(`bench.out`, `context.txt`, `single.err`, the timed launches'
+`PROFILE.stderr`, `exit-codes.txt`), and fails unless
+`check-launchbench:arch-launchbench` passes (`check_launchbench_results`
+lists what it requires). A candidate past the ceiling is a result,
+printed as failed, not an invalid run.
 
 For section 9, after `fetch verify workload-fetch` (and `arch-install`
 for Arch), with two bundles from `packaging/build-release.sh` in clean
