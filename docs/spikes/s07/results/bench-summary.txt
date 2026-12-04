@@ -1,0 +1,48 @@
+bench-build-all.txt: 20 runs, 0 with nonzero status, programs attached when on: ['78']
+  off n=10 median=902.9 ms mean=898.7 min=820.0 max=1008.6 events/run=0
+  on  n=10 median=888.4 ms mean=888.3 min=829.1 max=970.8 events/run=0
+  paired on/off ratio: median=0.996 min=0.887 max=1.064 (n=10)
+bench-build-enrolled-all.txt: 20 runs, 0 with nonzero status, programs attached when on: ['78']
+  off n=10 median=921.0 ms mean=915.1 min=827.3 max=983.6 events/run=0
+  on  n=10 median=945.6 ms mean=954.2 min=902.0 max=1019.8 events/run=128265
+  paired on/off ratio: median=1.041 min=0.966 max=1.131 (n=10)
+bench-build-enrolled-nosysexit.txt: 20 runs, 0 with nonzero status, programs attached when on: ['77']
+  off n=10 median=933.5 ms mean=910.0 min=826.3 max=982.1 events/run=0
+  on  n=10 median=922.2 ms mean=927.8 min=858.9 max=1004.5 events/run=34966
+  paired on/off ratio: median=1.022 min=0.942 max=1.065 (n=10)
+bench-build-enrolled-recommended.txt: 20 runs, 0 with nonzero status, programs attached when on: ['61']
+  off n=10 median=894.1 ms mean=895.4 min=810.9 max=997.4 events/run=0
+  on  n=10 median=913.6 ms mean=924.7 min=861.8 max=1006.3 events/run=31572
+  paired on/off ratio: median=1.036 min=0.954 max=1.092 (n=10)
+bench-build-nosysexit.txt: 20 runs, 0 with nonzero status, programs attached when on: ['77']
+  off n=10 median=900.2 ms mean=907.2 min=822.7 max=971.1 events/run=0
+  on  n=10 median=874.7 ms mean=889.0 min=821.8 max=987.5 events/run=0
+  paired on/off ratio: median=0.985 min=0.893 max=1.047 (n=10)
+bench-build-recommended.txt: 20 runs, 0 with nonzero status, programs attached when on: ['61']
+  off n=10 median=880.5 ms mean=883.5 min=820.9 max=970.4 events/run=0
+  on  n=10 median=869.3 ms mean=877.1 min=818.2 max=947.2 events/run=0
+  paired on/off ratio: median=0.994 min=0.923 max=1.037 (n=10)
+bench-sysloop-all.txt: 30 runs, 0 with nonzero status, programs attached when on: ['78']
+  off n=15 median=163.7 ms mean=164.7 min=161.7 max=171.7 events/run=0
+  on  n=15 median=211.3 ms mean=211.3 min=207.5 max=216.1 events/run=0
+  paired on/off ratio: median=1.288 min=1.218 max=1.314 (n=15)
+bench-sysloop-enrolled-all.txt: 20 runs, 0 with nonzero status, programs attached when on: ['78']
+  off n=10 median=42.5 ms mean=42.0 min=35.9 max=44.1 events/run=0
+  on  n=10 median=571.7 ms mean=564.1 min=504.9 max=624.3 events/run=600037
+  paired on/off ratio: median=13.568 min=12.148 max=14.405 (n=10)
+bench-sysloop-enrolled-nosysexit.txt: 20 runs, 0 with nonzero status, programs attached when on: ['77']
+  off n=10 median=42.6 ms mean=41.8 min=34.4 max=43.7 events/run=0
+  on  n=10 median=397.4 ms mean=391.6 min=358.3 max=413.6 events/run=300017
+  paired on/off ratio: median=9.450 min=8.683 max=10.407 (n=10)
+bench-sysloop-enrolled-recommended.txt: 20 runs, 0 with nonzero status, programs attached when on: ['61']
+  off n=10 median=42.7 ms mean=42.4 min=41.3 max=43.2 events/run=0
+  on  n=10 median=346.5 ms mean=339.7 min=300.9 max=370.0 events/run=250013
+  paired on/off ratio: median=8.089 min=7.178 max=8.969 (n=10)
+bench-sysloop-nosysexit.txt: 30 runs, 0 with nonzero status, programs attached when on: ['77']
+  off n=15 median=165.8 ms mean=165.8 min=162.2 max=169.7 events/run=0
+  on  n=15 median=186.1 ms mean=187.1 min=184.6 max=193.5 events/run=0
+  paired on/off ratio: median=1.129 min=1.096 max=1.157 (n=15)
+bench-sysloop-recommended.txt: 30 runs, 0 with nonzero status, programs attached when on: ['61']
+  off n=15 median=164.9 ms mean=165.0 min=163.1 max=168.1 events/run=0
+  on  n=15 median=182.7 ms mean=182.3 min=174.8 max=187.5 events/run=0
+  paired on/off ratio: median=1.108 min=1.048 max=1.148 (n=15)

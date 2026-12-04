@@ -1,0 +1,228 @@
+ATTACHED lsm/file_open file_open
+ATTACHED lsm/file_permission file_permission
+ATTACHED lsm/file_truncate file_truncate
+ATTACHED lsm/path_truncate path_truncate
+ATTACHED lsm/mmap_file mmap_file
+ATTACHED lsm/file_mprotect file_mprotect
+ATTACHED lsm/path_unlink path_unlink
+ATTACHED lsm/path_rename path_rename
+ATTACHED lsm/path_chmod path_chmod
+ATTACHED lsm/inode_setxattr inode_setxattr
+ATTACHED lsm/bprm_check_security bprm_check
+ATTACHED lsm/bprm_committed_creds bprm_committed
+ATTACHED lsm/socket_connect socket_connect
+ATTACHED lsm/socket_sendmsg socket_sendmsg
+ATTACHED fexit/vfs_write x_vfs_write
+ATTACHED fexit/vfs_writev x_vfs_writev
+ATTACHED fexit/vfs_read x_vfs_read
+ATTACHED fexit/vfs_readv x_vfs_readv
+ATTACHED fexit/vfs_copy_file_range x_cfr
+ATTACHED fexit/do_splice x_do_splice
+ATTACHED fexit/do_splice_direct x_splice_direct
+ATTACHED fexit/do_sendfile x_do_sendfile
+ATTACHED fexit/do_truncate x_do_truncate
+ATTACHED fexit/vfs_fallocate x_fallocate
+ATTACHED fexit/vfs_unlink x_vfs_unlink
+ATTACHED fexit/vfs_rename x_vfs_rename
+ATTACHED fexit/notify_change x_notify_change
+ATTACHED fexit/vfs_setxattr x_vfs_setxattr
+ATTACHED fexit/io_write x_io_write
+ATTACHED fentry/aio_complete_rw x_aio_complete_rw
+ATTACHED fexit/tcp_sendmsg x_tcp_sendmsg
+ATTACHED fexit/udp_sendmsg x_udp_sendmsg
+ATTACHED fexit/__sys_connect x_sys_connect
+ATTACHED fexit/generic_perform_write x_gpw
+ATTACHED fexit/ext4_page_mkwrite x_page_mkwrite
+ATTACHED fexit/vfs_fsync_range x_fsync_range
+ATTACHED fexit/bprm_execve x_bprm_execve
+ATTACHED fexit/filemap_fault x_filemap_fault
+ATTACHED tp_btf/sched_process_exec t_exec
+ATTACHED tp_btf/io_uring_complete t_iou_complete
+ATTACHED tp_btf/io_uring_submit_req t_iou_submit
+ATTACHED tp_btf/writeback_dirty_folio t_dirty_folio
+ATTACHED tp_btf/sys_exit t_sys_exit
+ATTACHED tp_btf/inet_sock_set_state t_sock_state
+ATTACHED tp_btf/sched_process_fork t_fork
+ATTACHED lsm/ptrace_access_check ptrace_access_check
+ATTACHED lsm/path_link path_link
+ATTACHED lsm/path_symlink path_symlink
+ATTACHED lsm/path_mknod path_mknod
+ATTACHED lsm/path_mkdir path_mkdir
+ATTACHED lsm/path_chown path_chown
+ATTACHED lsm/inode_setattr inode_setattr
+ATTACHED lsm/inode_removexattr inode_removexattr
+ATTACHED lsm/unix_stream_connect unix_stream_connect
+ATTACHED lsm/unix_may_send unix_may_send
+ATTACHED fexit/process_vm_rw x_process_vm_rw
+ATTACHED fexit/mem_rw x_mem_rw
+ATTACHED fexit/ptrace_access_vm x_ptrace_access_vm
+ATTACHED fexit/generic_ptrace_pokedata x_pokedata
+ATTACHED fexit/vfs_link x_vfs_link
+ATTACHED fexit/vfs_symlink x_vfs_symlink
+ATTACHED fexit/vfs_mknod x_vfs_mknod
+ATTACHED fexit/vfs_mkdir x_vfs_mkdir
+ATTACHED fexit/vfs_removexattr x_vfs_removexattr
+ATTACHED fexit/unix_stream_sendmsg x_unix_stream_sendmsg
+ATTACHED fexit/unix_dgram_sendmsg x_unix_dgram_sendmsg
+ATTACHED fexit/__x64_sys_vmsplice x_vmsplice
+ATTACHED fexit/arch_ptrace x_arch_ptrace
+ATTACHED fexit/ptrace_request x_ptrace_request
+ATTACHED fexit/__x64_sys_fsync x_sys_fsync
+ATTACHED fentry/__x64_sys_fsync n_sys_fsync
+ATTACHED fentry/__x64_sys_fdatasync n_sys_fdatasync
+ATTACHED fexit/__x64_sys_fdatasync x_sys_fdatasync
+ATTACHED fexit/vfs_fsync x_vfs_fsync
+ATTACHED fexit/shmem_fault x_shmem_fault
+ATTACHED fentry/fault_dirty_shared_page x_fault_dirty_shared
+ATTACHED fexit/do_page_mkwrite x_do_page_mkwrite
+ATTACHED fexit/iomap_dio_complete x_iomap_dio_complete
+ATTACH 78 of 78 programs
+EV overlay hook=tp:sys_exit comm=loader pid=320 tgid=320 cg=32 ret=0 a1=3 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_permission comm=loader pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=2286 dev=0:18 fs=pipefs
+EV overlay hook=fexit:vfs_read comm=loader pid=320 tgid=320 cg=32 ret=1 a1=1 a2=0 ino=2286 dev=0:18 fs=pipefs
+EV overlay hook=tp:sys_exit comm=loader pid=320 tgid=320 cg=32 ret=1 a1=0 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_open comm=loader pid=320 tgid=320 cg=32 ret=0 a1=67141633 a2=32800 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:file_permission comm=loader pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:bprm_check_security comm=loader pid=320 tgid=320 cg=32 ret=0 a1=0 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:file_permission comm=loader pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:file_permission comm=loader pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:file_open comm=loader pid=320 tgid=320 cg=32 ret=0 a1=67141633 a2=32800 ino=572 dev=254:0 fs=ext4
+EV overlay hook=lsm:file_permission comm=loader pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=572 dev=254:0 fs=ext4
+EV overlay hook=lsm:file_permission comm=loader pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=572 dev=254:0 fs=ext4
+EV overlay hook=lsm:bprm_committed_creds comm=driver pid=320 tgid=320 cg=32 ret=0 a1=0 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=1048578 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=5 a2=18 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=18 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=3 a2=18 ino=108 dev=254:0 fs=ext4
+EV overlay hook=fexit:filemap_fault comm=driver pid=320 tgid=320 cg=32 ret=1028 a1=20 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=fexit:filemap_fault comm=driver pid=320 tgid=320 cg=32 ret=512 a1=20 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=2 ino=572 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=5 a2=18 ino=572 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=18 ino=572 dev=254:0 fs=ext4
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=3 a2=18 ino=572 dev=254:0 fs=ext4
+EV overlay hook=fexit:filemap_fault comm=driver pid=320 tgid=320 cg=32 ret=512 a1=63 a2=0 ino=572 dev=254:0 fs=ext4
+EV overlay hook=tp:sched_process_exec comm=driver pid=320 tgid=320 cg=32 ret=0 a1=320 a2=0 ino=108 dev=254:0 fs=ext4
+EV overlay hook=fexit:bprm_execve comm=driver pid=320 tgid=320 cg=32 ret=0 a1=0 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=59 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=fexit:filemap_fault comm=driver pid=320 tgid=320 cg=32 ret=512 a1=62 a2=0 ino=572 dev=254:0 fs=ext4
+EV overlay hook=fexit:filemap_fault comm=driver pid=320 tgid=320 cg=32 ret=512 a1=61 a2=0 ino=572 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=262 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=94415548211200 a1=12 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920372948992 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=21 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=262 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=262 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=262 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=262 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_open comm=driver pid=320 tgid=320 cg=32 ret=0 a1=67141633 a2=32768 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=3 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_permission comm=driver pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=611 dev=254:0 fs=ext4
+EV overlay hook=fexit:vfs_read comm=driver pid=320 tgid=320 cg=32 ret=1024 a1=1024 a2=0 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=1024 a1=0 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=5 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=2050 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920372920320 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=5 a2=2066 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920372928512 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=2066 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920372940800 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=3 a2=2066 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920372944896 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=3 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=-2 a1=262 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_open comm=driver pid=320 tgid=320 cg=32 ret=0 a1=67141633 a2=32768 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=3 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_permission comm=driver pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=583 dev=254:0 fs=ext4
+EV overlay hook=fexit:vfs_read comm=driver pid=320 tgid=320 cg=32 ret=1024 a1=1024 a2=0 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=1024 a1=0 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=5 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=2050 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920368730112 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=5 a2=2066 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920368877568 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=2066 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920370429952 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:mmap_file comm=driver pid=320 tgid=320 cg=32 ret=0 a1=3 a2=2066 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920370913280 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=fexit:filemap_fault comm=driver pid=320 tgid=320 cg=32 ret=512 a1=537 a2=0 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920370937856 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=3 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=139920372908032 a1=9 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=158 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=320 a1=218 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=273 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=334 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=16 a1=318 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_mprotect comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=135266419 ino=583 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=10 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_mprotect comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=135266419 ino=611 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=10 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_mprotect comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=135266419 ino=108 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=10 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_mprotect comm=driver pid=320 tgid=320 cg=32 ret=0 a1=1 a2=135266419 ino=572 dev=254:0 fs=ext4
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=10 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=0 a1=302 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=driver pid=320 tgid=320 cg=32 ret=8 a1=318 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=op pid=320 tgid=320 cg=32 ret=0 a1=157 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_open comm=op pid=320 tgid=320 cg=32 ret=0 a1=67207170 a2=33793 ino=9223372036854808590 dev=0:36 fs=overlay
+EV overlay hook=lsm:inode_setxattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=1 a2=0 ino=32 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:vfs_setxattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=1 a2=0 ino=32 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:file_open comm=op pid=320 tgid=320 cg=32 ret=0 a1=604078082 a2=32769 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:file_open comm=op pid=320 tgid=320 cg=32 ret=0 a1=67141633 a2=294912 ino=32782 dev=254:16 fs=ext4
+EV overlay hook=lsm:file_permission comm=op pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=32782 dev=254:16 fs=ext4
+EV overlay hook=lsm:file_permission comm=op pid=320 tgid=320 cg=32 ret=0 a1=2 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:generic_perform_write comm=op pid=320 tgid=320 cg=32 ret=13 a1=0 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:do_splice_direct comm=op pid=320 tgid=320 cg=32 ret=13 a1=13 a2=32782 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:vfs_fsync comm=op pid=320 tgid=320 cg=32 ret=0 a1=0 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:inode_setxattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=29 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:vfs_setxattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=29 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:inode_setattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=8 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:notify_change comm=op pid=320 tgid=320 cg=32 ret=0 a1=8 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:inode_setattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=1 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:notify_change comm=op pid=320 tgid=320 cg=32 ret=0 a1=1 a2=33188 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:inode_setattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=6 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:notify_change comm=op pid=320 tgid=320 cg=32 ret=0 a1=6 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:inode_setattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=496 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:notify_change comm=op pid=320 tgid=320 cg=32 ret=0 a1=496 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:vfs_link comm=op pid=320 tgid=320 cg=32 ret=0 a1=0 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:inode_setattr comm=op pid=320 tgid=320 cg=32 ret=0 a1=496 a2=0 ino=32 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:notify_change comm=op pid=320 tgid=320 cg=32 ret=0 a1=496 a2=0 ino=32 dev=0:27 fs=tmpfs
+EV overlay hook=lsm:file_open comm=op pid=320 tgid=320 cg=32 ret=0 a1=620855298 a2=295937 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=tp:sys_exit comm=op pid=320 tgid=320 cg=32 ret=3 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_permission comm=op pid=320 tgid=320 cg=32 ret=0 a1=2 a2=0 ino=9223372036854808590 dev=0:36 fs=overlay
+EV overlay hook=lsm:file_permission comm=op pid=320 tgid=320 cg=32 ret=0 a1=2 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:generic_perform_write comm=op pid=320 tgid=320 cg=32 ret=6 a1=0 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:vfs_write comm=op pid=320 tgid=320 cg=32 ret=6 a1=6 a2=0 ino=9223372036854808590 dev=0:36 fs=overlay
+EV overlay hook=tp:sys_exit comm=op pid=320 tgid=320 cg=32 ret=6 a1=1 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=157 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=3 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=302 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=162 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_open comm=post pid=320 tgid=320 cg=32 ret=0 a1=67207170 a2=32769 ino=863 dev=0:25 fs=proc
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=3 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_permission comm=post pid=320 tgid=320 cg=32 ret=0 a1=2 a2=0 ino=863 dev=0:25 fs=proc
+EV overlay hook=fexit:vfs_write comm=post pid=320 tgid=320 cg=32 ret=1 a1=1 a2=0 ino=863 dev=0:25 fs=proc
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=1 a1=1 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=3 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_open comm=post pid=320 tgid=320 cg=32 ret=0 a1=67141633 a2=32768 ino=9223372036854808590 dev=0:36 fs=overlay
+EV overlay hook=lsm:file_open comm=post pid=320 tgid=320 cg=32 ret=0 a1=620789761 a2=294912 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=3 a1=257 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=lsm:file_permission comm=post pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=9223372036854808590 dev=0:36 fs=overlay
+EV overlay hook=lsm:file_permission comm=post pid=320 tgid=320 cg=32 ret=0 a1=4 a2=0 ino=39 dev=0:27 fs=tmpfs
+EV overlay hook=fexit:vfs_read comm=post pid=320 tgid=320 cg=32 ret=19 a1=16383 a2=0 ino=9223372036854808590 dev=0:36 fs=overlay
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=19 a1=0 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=3 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=302 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=0 a1=5 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=94415548211200 a1=12 a2=0 ino=0 dev=0:0 fs=
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=94415548346368 a1=12 a2=0 ino=0 dev=0:0 fs=
+RESULT ovl ret=6 errno=0 truth=ok file_len=19 want_len=19 head=LOWER-CONTENT+UPPER
+EV overlay hook=lsm:file_permission comm=post pid=320 tgid=320 cg=32 ret=0 a1=2 a2=0 ino=17 dev=254:32 fs=ext4
+EV overlay hook=fexit:generic_perform_write comm=post pid=320 tgid=320 cg=32 ret=83 a1=0 a2=0 ino=17 dev=254:32 fs=ext4
+EV overlay hook=fexit:vfs_write comm=post pid=320 tgid=320 cg=32 ret=83 a1=83 a2=0 ino=17 dev=254:32 fs=ext4
+EV overlay hook=tp:sys_exit comm=post pid=320 tgid=320 cg=32 ret=83 a1=1 a2=0 ino=0 dev=0:0 fs=
+EXIT overlay status=0
+STATS emitted=146 reserve_fail=0

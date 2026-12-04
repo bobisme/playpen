@@ -1,0 +1,13 @@
+ok    udp_two_dest udp_sendmsg (addr, port, result): [(2130706433, 7002, 16), (2130706433, 7003, 16)]
+ok    udp_two_dest socket_sendmsg (addr, port): [(2130706433, 7002), (2130706433, 7003)]
+ok    unix_two_dest unix_may_send peer inode (a2, ino): [(3084, 3084), (1131, 1131)]
+ok    unix_two_dest unix_dgram_sendmsg (peer inode, result): [(3084, 16), (1131, 16)]
+ok    fsync_two_files (inode, result): [(14, 0), (13, -5)]
+ok    fsync_two_files same fd number in both events: True
+ok    mprotect_shm_outside file_mprotect (inode, PROT_WRITE, VM_SHARED, result): [(2, True, True, 0)]
+ok    mprotect_file_shared file_mprotect (inode, PROT_WRITE, VM_SHARED, result): [(69, True, True, 0)]
+ok    mprotect_refused file_mprotect (inode, PROT_WRITE, VM_SHARED, result): [(70, True, True, -1)]
+ok    mprotect_private file_mprotect (inode, PROT_WRITE, VM_SHARED, result): [(72, True, False, 0)]
+ok    mprotect_run_shm file_mprotect (inode, PROT_WRITE, VM_SHARED, result): [(4, True, True, 0)]
+ok    mprotect_rdonly_fd file_mprotect events: 0
+bindcheck: 0 failed

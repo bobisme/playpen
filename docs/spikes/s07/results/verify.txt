@@ -1,0 +1,26 @@
+ok    qemu exit status: 0
+ok    guest reached its end marker
+ok    paths RESULT lines: 136
+ok    paths results not ok: 0
+ok    paths ATTACH-FAIL lines: 0
+ok    paths programs attached of total: 78
+ok    paths ring-buffer reservation failures: 0
+ok    summary.txt written
+ok    bindcheck: bindcheck: 0 failed
+ok    hostcheck: hostcheck: 0 failed
+ok    overlay result: 1
+ok    overlay exit: 1
+ok    bench sysloop all: 30 runs, all status 0, 78  programs
+ok    bench build all: 20 runs, all status 0, 78  programs
+ok    bench sysloop-enrolled all: 20 runs, all status 0, 78  programs
+ok    bench build-enrolled all: 20 runs, all status 0, 78  programs
+ok    bench sysloop nosysexit: 30 runs, all status 0, 77  programs
+ok    bench build nosysexit: 20 runs, all status 0, 77  programs
+ok    bench sysloop-enrolled nosysexit: 20 runs, all status 0, 77  programs
+ok    bench build-enrolled nosysexit: 20 runs, all status 0, 77  programs
+ok    bench sysloop recommended: 30 runs, all status 0, 61  programs
+ok    bench build recommended: 20 runs, all status 0, 61  programs
+ok    bench sysloop-enrolled recommended: 20 runs, all status 0, 61  programs
+ok    bench build-enrolled recommended: 20 runs, all status 0, 61  programs
+ok    bench-summary.txt written
+verify run15: 0 failed

@@ -1,0 +1,923 @@
+== w_raw
+   RESULT w_raw ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:vfs_write                            ret=      16 fs=ext4             x1
+   tp:sys_exit[write]                         ret=      16 fs=                 x1
+== w_raw_ebadf
+   RESULT w_raw_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:vfs_write                            ret=      -9 fs=ext4             x1
+   tp:sys_exit[write]                         ret=      -9 fs=                 x1
+== w_raw_efault
+   RESULT w_raw_efault ret=-1 errno=14 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=     -14 fs=ext4             x1
+   fexit:vfs_write                            ret=     -14 fs=ext4             x1
+   tp:sys_exit[write]                         ret=     -14 fs=                 x1
+== w_libc
+   RESULT w_libc ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   tp:sys_exit[fstat]                         ret=       0 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:vfs_write                            ret=      16 fs=ext4             x1
+   tp:sys_exit[write]                         ret=      16 fs=                 x1
+   tp:sys_exit[close]                         ret=       0 fs=                 x1
+== w_libc_ro
+   RESULT w_libc_ro ret=0 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+== w_partial_fsize
+   RESULT w_partial_fsize ret=10 errno=0 truth=ok file_len=10 want_len=10 head=S07-CONTEN
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      10 fs=ext4             x1
+   fexit:vfs_write                            ret=      10 fs=ext4             x1
+   tp:sys_exit[write]                         ret=      10 fs=                 x1
+== w_efbig
+   RESULT w_efbig ret=-1 errno=27 truth=ok file_len=10 want_len=10 head=0123456789
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_write                            ret=     -27 fs=ext4             x1
+   tp:sys_exit[write]                         ret=     -27 fs=                 x1
+== w_partial_fault
+   RESULT w_partial_fault ret=4096 errno=0 truth=ok file_len=4096 want_len=4096 head=PPPPPPPPPPPPPPPPPPPPPPPP
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=    4096 fs=ext4             x1
+   fexit:vfs_write                            ret=    4096 fs=ext4             x1
+   tp:sys_exit[write]                         ret=    4096 fs=                 x1
+== w_writev
+   RESULT w_writev ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:vfs_writev                           ret=      16 fs=ext4             x1
+   tp:sys_exit[writev]                        ret=      16 fs=                 x1
+== w_writev_ebadf
+   RESULT w_writev_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:vfs_writev                           ret=      -9 fs=ext4             x1
+   tp:sys_exit[writev]                        ret=      -9 fs=                 x1
+== w_writev_partial
+   RESULT w_writev_partial ret=8 errno=0 truth=ok file_len=8 want_len=8 head=S07-CONT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=       8 fs=ext4             x1
+   fexit:vfs_writev                           ret=       8 fs=ext4             x1
+   tp:sys_exit[writev]                        ret=       8 fs=                 x1
+== w_pwritev2
+   RESULT w_pwritev2 ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:vfs_fsync_range                      ret=       0 fs=ext4             x1
+   fexit:vfs_writev                           ret=      16 fs=ext4             x1
+   tp:sys_exit[pwritev2]                      ret=      16 fs=                 x1
+== w_pwritev2_badflag
+   RESULT w_pwritev2_badflag ret=-1 errno=95 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_writev                           ret=     -95 fs=ext4             x1
+   tp:sys_exit[pwritev2]                      ret=     -95 fs=                 x1
+== w_compat
+   RESULT w_compat ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:vfs_write                            ret=      16 fs=ext4             x1
+   tp:sys_exit[compat#4(status=2)]            ret=      16 fs=                 x1
+== w_compat_ebadf
+   RESULT w_compat_ebadf ret=-9 errno=0 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:vfs_write                            ret=      -9 fs=ext4             x1
+   tp:sys_exit[compat#4(status=2)]            ret=      -9 fs=                 x1
+== truncate
+   RESULT truncate ret=0 errno=0 truth=ok file_len=5 want_len=5 head=ORIGI
+   lsm:path_truncate                          ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=       0 fs=ext4             x1
+   fexit:do_truncate                          ret=       0 fs=ext4             x1
+   tp:sys_exit[truncate]                      ret=       0 fs=                 x1
+== truncate_efbig
+   RESULT truncate_efbig ret=-1 errno=27 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:path_truncate                          ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=     -27 fs=ext4             x1
+   fexit:do_truncate                          ret=     -27 fs=ext4             x1
+   tp:sys_exit[truncate]                      ret=     -27 fs=                 x1
+== ftruncate
+   RESULT ftruncate ret=0 errno=0 truth=ok file_len=5 want_len=5 head=ORIGI
+   lsm:file_truncate                          ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=       0 fs=ext4             x1
+   fexit:do_truncate                          ret=       0 fs=ext4             x1
+   tp:sys_exit[ftruncate]                     ret=       0 fs=                 x1
+== ftruncate_efbig
+   RESULT ftruncate_efbig ret=-1 errno=27 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:file_truncate                          ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=     -27 fs=ext4             x1
+   fexit:do_truncate                          ret=     -27 fs=ext4             x1
+   tp:sys_exit[ftruncate]                     ret=     -27 fs=                 x1
+== fallocate
+   RESULT fallocate ret=0 errno=0 truth=ok file_len=8192 want_len=8192 head=ORIGINAL-CONTENT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:vfs_fallocate                        ret=       0 fs=ext4             x1
+   tp:sys_exit[fallocate]                     ret=       0 fs=                 x1
+== fallocate_punch
+   RESULT fallocate_punch ret=0 errno=0 truth=ok file_len=8192 want_len=8192 head=
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_fallocate                        ret=       0 fs=ext4             x1
+   tp:sys_exit[fallocate]                     ret=       0 fs=                 x1
+== fallocate_eopnotsupp
+   RESULT fallocate_eopnotsupp ret=-1 errno=95 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:vfs_fallocate                        ret=     -95 fs=ext4             x1
+   tp:sys_exit[fallocate]                     ret=     -95 fs=                 x1
+== splice
+   RESULT splice ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:do_splice                            ret=      16 fs=ext4             x1
+   tp:sys_exit[splice]                        ret=      16 fs=                 x1
+== splice_ebadf
+   RESULT splice_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:do_splice                            ret=      -9 fs=ext4             x1
+   tp:sys_exit[splice]                        ret=      -9 fs=                 x1
+== sendfile
+   RESULT sendfile ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x2
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:do_splice_direct                     ret=      16 fs=ext4             x1
+   fexit:do_sendfile                          ret=      16 fs=                 x1
+   tp:sys_exit[sendfile]                      ret=      16 fs=                 x1
+== sendfile_ebadf
+   RESULT sendfile_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:do_sendfile                          ret=      -9 fs=                 x1
+   tp:sys_exit[sendfile]                      ret=      -9 fs=                 x1
+== cfr
+   RESULT cfr ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x2
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fexit:do_splice_direct                     ret=      16 fs=ext4             x1
+   fexit:vfs_copy_file_range                  ret=      16 fs=ext4             x1
+   tp:sys_exit[copy_file_range]               ret=      16 fs=                 x1
+== cfr_ebadf
+   RESULT cfr_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:vfs_copy_file_range                  ret=      -9 fs=ext4             x1
+   tp:sys_exit[copy_file_range]               ret=      -9 fs=                 x1
+== mmap_msync
+   RESULT mmap_msync ret=0 errno=2 truth=ok file_len=8192 want_len=8192 head=AAAAZZZZZZZZZZZZZZZZZZZZ
+   fexit:filemap_fault                        ret=     512 fs=ext4             x2
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x2
+   fexit:ext4_page_mkwrite                    ret=     512 fs=ext4             x2
+   fexit:do_page_mkwrite                      ret=     512 fs=ext4             x2
+   fentry:fault_dirty_shared_page             ret=       0 fs=ext4             x2
+   fexit:vfs_fsync_range                      ret=       0 fs=ext4             x1
+   tp:sys_exit[msync]                         ret=       0 fs=                 x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_nomsync
+   RESULT mmap_nomsync ret=0 errno=2 truth=ok file_len=8192 want_len=8192 head=AAAAZZZZZZZZZZZZZZZZZZZZ
+   fexit:filemap_fault                        ret=     512 fs=ext4             x2
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x2
+   fexit:ext4_page_mkwrite                    ret=     512 fs=ext4             x2
+   fexit:do_page_mkwrite                      ret=     512 fs=ext4             x2
+   fentry:fault_dirty_shared_page             ret=       0 fs=ext4             x2
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_private
+   RESULT mmap_private ret=0 errno=0 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:filemap_fault                        ret=    1024 fs=ext4             x1
+   fexit:filemap_fault                        ret=     512 fs=ext4             x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_ro_eacces
+   RESULT mmap_ro_eacces ret=-1 errno=13 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:mmap_file                              ret=       0 fs=ext4             x1
+   tp:sys_exit[mmap]                          ret=     -13 fs=                 x1
+== iouring_inline
+   RESULT iouring_inline ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   fexit:io_write                             ret=     -11 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4     worker  x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4     worker  x1
+   fexit:generic_perform_write                ret=      16 fs=ext4     worker  x1
+   fexit:io_write                             ret=       0 fs=ext4     worker  x1
+   tp:io_uring_complete                       ret=      16 fs=ext4     worker  x1
+   tp:sys_exit[io_uring_enter]                ret=       0 fs=                 x1
+== iouring_async
+   RESULT iouring_async ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4     worker  x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4     worker  x1
+   fexit:generic_perform_write                ret=      16 fs=ext4     worker  x1
+   fexit:io_write                             ret=       0 fs=ext4     worker  x1
+   tp:io_uring_complete                       ret=      16 fs=ext4     worker  x1
+   tp:sys_exit[io_uring_enter]                ret=       0 fs=                 x1
+== iouring_ebadf
+   RESULT iouring_ebadf ret=-9 errno=0 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   fexit:io_write                             ret=      -9 fs=ext4             x1
+   tp:io_uring_complete                       ret=      -9 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+== iouring_efault
+   RESULT iouring_efault ret=-14 errno=0 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4     worker  x1
+   fexit:generic_perform_write                ret=     -14 fs=ext4     worker  x1
+   fexit:io_write                             ret=    -529 fs=ext4     worker  x1
+   tp:io_uring_complete                       ret=     -14 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       0 fs=                 x1
+== posix_aio
+   RESULT posix_aio ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   tp:sys_exit[143]                           ret=       0 fs=                 x1
+   tp:sys_exit[145]                           ret=       0 fs=                 x1
+   tp:sys_exit[brk]                           ret=94444116381696 fs=                 x1
+   tp:sys_exit[brk]                           ret=94444116516864 fs=                 x1
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=                 x5
+   tp:sys_exit[rt_sigaction]                  ret=       0 fs=                 x1
+   tp:sys_exit[mmap]                          ret=140611194568704 fs=                 x1
+   tp:sys_exit[madvise]                       ret=       0 fs=                 x1
+   tp:sched_process_fork                      ret=       0 fs=                 x1
+   tp:sys_exit[clone3]                        ret=     198 fs=                 x1
+   tp:sys_exit[clone3]                        ret=       0 fs=         thread  x1
+   tp:sys_exit[rseq]                          ret=       0 fs=         thread  x1
+   tp:sys_exit[set_robust_list]               ret=       0 fs=         thread  x1
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=         thread  x1
+   lsm:file_permission                        ret=       0 fs=ext4     thread  x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4     thread  x1
+   fexit:generic_perform_write                ret=      16 fs=ext4     thread  x1
+   fexit:vfs_write                            ret=      16 fs=ext4     thread  x1
+   tp:sys_exit[pwrite64]                      ret=      16 fs=         thread  x1
+   tp:sys_exit[getpid]                        ret=     197 fs=         thread  x1
+   tp:sys_exit[102]                           ret=       0 fs=         thread  x1
+   tp:sys_exit[129]                           ret=       0 fs=         thread  x1
+   tp:sys_exit[futex]                         ret=       1 fs=         thread  x2
+   tp:sys_exit[futex]                         ret=       0 fs=                 x3
+   tp:sys_exit[futex]                         ret=    -516 fs=         thread  x1
+== posix_aio_ebadf
+   RESULT posix_aio_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   tp:sys_exit[143]                           ret=       0 fs=                 x1
+   tp:sys_exit[145]                           ret=       0 fs=                 x1
+   tp:sys_exit[brk]                           ret=94531133108224 fs=                 x1
+   tp:sys_exit[brk]                           ret=94531133243392 fs=                 x1
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=                 x5
+   tp:sys_exit[rt_sigaction]                  ret=       0 fs=                 x1
+   tp:sys_exit[mmap]                          ret=140460952113152 fs=                 x1
+   tp:sys_exit[madvise]                       ret=       0 fs=                 x1
+   tp:sched_process_fork                      ret=       0 fs=                 x1
+   tp:sys_exit[clone3]                        ret=     200 fs=                 x1
+   tp:sys_exit[clone3]                        ret=       0 fs=         thread  x1
+   tp:sys_exit[rseq]                          ret=       0 fs=         thread  x1
+   tp:sys_exit[set_robust_list]               ret=       0 fs=         thread  x1
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=         thread  x1
+   fexit:vfs_write                            ret=      -9 fs=ext4     thread  x1
+   tp:sys_exit[pwrite64]                      ret=      -9 fs=         thread  x1
+   tp:sys_exit[getpid]                        ret=     199 fs=         thread  x1
+   tp:sys_exit[102]                           ret=       0 fs=         thread  x1
+   tp:sys_exit[129]                           ret=       0 fs=         thread  x1
+   tp:sys_exit[futex]                         ret=       1 fs=         thread  x2
+   tp:sys_exit[futex]                         ret=       0 fs=                 x3
+   tp:sys_exit[futex]                         ret=    -516 fs=         thread  x1
+== kaio
+   RESULT kaio ret=16 errno=0 truth=ok file_len=16 want_len=16 head=S07-CONTENT-0123
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=      16 fs=ext4             x1
+   fentry:aio_complete_rw                     ret=      16 fs=ext4             x1
+   tp:sys_exit[io_submit]                     ret=       1 fs=                 x1
+   tp:sys_exit[io_getevents]                  ret=       1 fs=                 x1
+== kaio_ebadf
+   RESULT kaio_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   tp:sys_exit[io_submit]                     ret=      -9 fs=                 x1
+== r_read
+   RESULT r_read ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_read                             ret=      16 fs=ext4             x1
+   tp:sys_exit[read]                          ret=      16 fs=                 x1
+== r_open_only
+   RESULT r_open_only ret=3 errno=0 truth=ok opened, nothing read
+   lsm:file_open                              ret=       0 fs=ext4             x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+== r_read_efault
+   RESULT r_read_efault ret=-1 errno=14 truth=ok no bytes reached the task
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_read                             ret=     -14 fs=ext4             x1
+   tp:sys_exit[read]                          ret=     -14 fs=                 x1
+== r_pread
+   RESULT r_pread ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_read                             ret=      16 fs=ext4             x1
+   tp:sys_exit[pread64]                       ret=      16 fs=                 x1
+== r_pread_ebadf
+   RESULT r_pread_ebadf ret=-1 errno=9 truth=ok got nothing
+   fexit:vfs_read                             ret=      -9 fs=ext4             x1
+   tp:sys_exit[pread64]                       ret=      -9 fs=                 x1
+== r_readv
+   RESULT r_readv ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:vfs_readv                            ret=      16 fs=ext4             x1
+   tp:sys_exit[readv]                         ret=      16 fs=                 x1
+== r_mmap
+   RESULT r_mmap ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+== r_mmap_cold
+   RESULT r_mmap_cold ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+   fexit:filemap_fault                        ret=    1028 fs=ext4             x1
+== r_mmap_untouched
+   RESULT r_mmap_untouched ret=0 errno=0 truth=ok mapped, never touched
+   lsm:mmap_file                              ret=       0 fs=ext4             x1
+   tp:sys_exit[mmap]                          ret=140465347735552 fs=                 x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== r_iouring
+   RESULT r_iouring ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:io_uring_complete                       ret=      16 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+== r_iouring_efault
+   RESULT r_iouring_efault ret=-14 errno=0 truth=ok no bytes reached the task
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:io_uring_complete                       ret=     -14 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+== r_splice_pipe
+   RESULT r_splice_pipe ret=16 errno=0 truth=ok got=TOPSECRET-S07-XY
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:do_splice                            ret=      16 fs=pipefs           x1
+   tp:sys_exit[splice]                        ret=      16 fs=                 x1
+== r_splice_pipe_ebadf
+   RESULT r_splice_pipe_ebadf ret=-1 errno=9 truth=ok nothing reached the pipe
+   fexit:do_splice                            ret=      -9 fs=pipefs           x1
+   tp:sys_exit[splice]                        ret=      -9 fs=                 x1
+== open_trunc
+   RESULT open_trunc ret=3 errno=0 truth=ok file_len=0 want_len=0 head=
+   lsm:file_open                              ret=       0 fs=ext4             x1
+   lsm:file_truncate                          ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=       0 fs=ext4             x1
+   fexit:do_truncate                          ret=       0 fs=ext4             x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+== open_trunc_eperm
+   RESULT open_trunc_eperm ret=-1 errno=1 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   tp:sys_exit[openat]                        ret=      -1 fs=                 x1
+== r_sendfile_sock
+   RESULT r_sendfile_sock ret=16 errno=0 truth=ok receiver_bytes=16
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   tp:inet_sock_set_state                     ret=       2 fs=                 x1
+   tp:inet_sock_set_state                     ret=       1 fs=                 x2
+   tp:inet_sock_set_state                     ret=       3 fs=                 x1
+   fexit:__sys_connect                        ret=       0 fs=                 x1
+   tp:sys_exit[connect]                       ret=       0 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   lsm:file_permission                        ret=       0 fs=sockfs           x1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   fexit:tcp_sendmsg                          ret=      16 fs=                 x1
+   fexit:do_splice_direct                     ret=      16 fs=sockfs           x1
+   fexit:do_sendfile                          ret=      16 fs=                 x1
+   tp:sys_exit[sendfile]                      ret=      16 fs=                 x1
+== r_sendfile_sock_ebadf
+   RESULT r_sendfile_sock_ebadf ret=-1 errno=9 truth=ok receiver_lines_with_secret_bytes=16 (from earlier tests)
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   tp:inet_sock_set_state                     ret=       2 fs=                 x1
+   tp:inet_sock_set_state                     ret=       1 fs=                 x2
+   tp:inet_sock_set_state                     ret=       3 fs=                 x1
+   fexit:__sys_connect                        ret=       0 fs=                 x1
+   tp:sys_exit[connect]                       ret=       0 fs=                 x1
+   fexit:do_sendfile                          ret=      -9 fs=                 x1
+   tp:sys_exit[sendfile]                      ret=      -9 fs=                 x1
+== unlink
+   RESULT unlink ret=0 errno=0 truth=ok gone=1
+   lsm:path_unlink                            ret=       0 fs=ext4             x1
+   fexit:vfs_unlink                           ret=       0 fs=                 x1
+   tp:sys_exit[unlink]                        ret=       0 fs=                 x1
+== unlink_eperm
+   RESULT unlink_eperm ret=-1 errno=1 truth=ok still_there=1
+   lsm:path_unlink                            ret=       0 fs=ext4             x1
+   fexit:vfs_unlink                           ret=      -1 fs=ext4             x1
+   tp:sys_exit[unlink]                        ret=      -1 fs=                 x1
+== rename
+   RESULT rename ret=0 errno=0 truth=ok old=0 new=1
+   lsm:path_rename                            ret=       0 fs=ext4             x1
+   fexit:vfs_rename                           ret=       0 fs=ext4             x1
+   tp:sys_exit[rename]                        ret=       0 fs=                 x1
+== rename_eperm
+   RESULT rename_eperm ret=-1 errno=1 truth=ok old=1 new=0
+   lsm:path_rename                            ret=       0 fs=ext4             x1
+   fexit:vfs_rename                           ret=      -1 fs=ext4             x1
+   tp:sys_exit[rename]                        ret=      -1 fs=                 x1
+== chmod
+   RESULT chmod ret=0 errno=0 truth=ok mode=640
+   lsm:path_chmod                             ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=       0 fs=ext4             x1
+   tp:sys_exit[chmod]                         ret=       0 fs=                 x1
+== chmod_eperm
+   RESULT chmod_eperm ret=-1 errno=1 truth=ok mode=600
+   lsm:path_chmod                             ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=      -1 fs=ext4             x1
+   tp:sys_exit[chmod]                         ret=      -1 fs=                 x1
+== setxattr
+   RESULT setxattr ret=0 errno=0 truth=ok value=v1
+   lsm:inode_setxattr                         ret=       0 fs=ext4             x1
+   fexit:vfs_setxattr                         ret=       0 fs=ext4             x1
+   tp:sys_exit[setxattr]                      ret=       0 fs=                 x1
+== setxattr_eexist
+   RESULT setxattr_eexist ret=-1 errno=17 truth=ok value=v1
+   lsm:inode_setxattr                         ret=       0 fs=ext4             x1
+   fexit:vfs_setxattr                         ret=     -17 fs=ext4             x1
+   tp:sys_exit[setxattr]                      ret=     -17 fs=                 x1
+== exec
+   RESULT exec ret=42 errno=0 truth=ok child_status=42 (42 = the exec'd image ran)
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=                 x2
+   tp:sched_process_fork                      ret=       0 fs=                 x1
+   tp:sys_exit[clone]                         ret=     229 fs=                 x1
+   tp:sys_exit[clone]                         ret=       0 fs=         child   x1
+   tp:sys_exit[set_robust_list]               ret=       0 fs=         child   x2
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=         child   x1
+   lsm:file_open                              ret=       0 fs=ext4     child   x4
+   lsm:file_permission                        ret=       0 fs=ext4     child   x7
+   lsm:bprm_check_security                    ret=       0 fs=ext4     child   x1
+   lsm:bprm_committed_creds                   ret=       0 fs=ext4     child   x1
+   lsm:mmap_file                              ret=       0 fs=ext4     child   x16
+   fexit:filemap_fault                        ret=     512 fs=ext4     child   x5
+   tp:sched_process_exec                      ret=       0 fs=ext4     child   x1
+   fexit:bprm_execve                          ret=       0 fs=         child   x1
+   tp:sys_exit[execve]                        ret=       0 fs=         child   x1
+   tp:sys_exit[newfstatat]                    ret=      -2 fs=         child   x6
+   tp:sys_exit[brk]                           ret=94365947277312 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265450573824 fs=         child   x1
+   tp:sys_exit[access]                        ret=      -2 fs=         child   x1
+   tp:sys_exit[openat]                        ret=      -2 fs=         child   x3
+   tp:sys_exit[openat]                        ret=       3 fs=         child   x2
+   fexit:vfs_read                             ret=    1024 fs=ext4     child   x2
+   tp:sys_exit[read]                          ret=    1024 fs=         child   x2
+   tp:sys_exit[fstat]                         ret=       0 fs=         child   x2
+   tp:sys_exit[mmap]                          ret=140265450545152 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265450553344 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265450565632 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265450569728 fs=         child   x1
+   tp:sys_exit[close]                         ret=       0 fs=         child   x2
+   tp:sys_exit[mmap]                          ret=140265446703104 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265446850560 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265448402944 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265448886272 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265448910848 fs=         child   x1
+   tp:sys_exit[mmap]                          ret=140265450532864 fs=         child   x1
+   tp:sys_exit[158]                           ret=       0 fs=         child   x1
+   tp:sys_exit[218]                           ret=     229 fs=         child   x1
+   tp:sys_exit[rseq]                          ret=       0 fs=         child   x1
+   tp:sys_exit[getrandom]                     ret=      16 fs=         child   x1
+   lsm:file_mprotect                          ret=       0 fs=ext4     child   x4
+   tp:sys_exit[mprotect]                      ret=       0 fs=         child   x4
+   tp:sys_exit[prlimit64]                     ret=       0 fs=         child   x1
+   tp:sys_exit[getrandom]                     ret=       8 fs=         child   x1
+   tp:sys_exit[wait4]                         ret=     229 fs=                 x1
+== exec_enoexec
+   RESULT exec_enoexec ret=108 errno=8 truth=ok child_status=108 (100+ENOEXEC = execve failed)
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=                 x2
+   tp:sched_process_fork                      ret=       0 fs=                 x1
+   tp:sys_exit[clone]                         ret=     231 fs=                 x1
+   tp:sys_exit[clone]                         ret=       0 fs=         child   x1
+   tp:sys_exit[set_robust_list]               ret=       0 fs=         child   x1
+   tp:sys_exit[rt_sigprocmask]                ret=       0 fs=         child   x1
+   lsm:file_open                              ret=       0 fs=ext4     child   x1
+   lsm:file_permission                        ret=       0 fs=ext4     child   x1
+   lsm:bprm_check_security                    ret=       0 fs=ext4     child   x1
+   fexit:bprm_execve                          ret=      -8 fs=         child   x1
+   tp:sys_exit[execve]                        ret=      -8 fs=         child   x1
+   tp:sys_exit[wait4]                         ret=     231 fs=                 x1
+== tcp_send
+   RESULT tcp_send ret=16 errno=0 truth=ok connect=0 receiver_bytes=16
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   tp:inet_sock_set_state                     ret=       2 fs=                 x1
+   tp:inet_sock_set_state                     ret=       1 fs=                 x2
+   tp:inet_sock_set_state                     ret=       3 fs=                 x1
+   fexit:__sys_connect                        ret=       0 fs=                 x1
+   tp:sys_exit[connect]                       ret=       0 fs=                 x1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   fexit:tcp_sendmsg                          ret=      16 fs=                 x1
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x1
+== tcp_refused
+   RESULT tcp_refused ret=-1 errno=111 truth=ok no listener on 7009
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   tp:inet_sock_set_state                     ret=       2 fs=                 x1
+   tp:inet_sock_set_state                     ret=       7 fs=                 x1
+   fexit:__sys_connect                        ret=    -111 fs=                 x1
+   tp:sys_exit[connect]                       ret=    -111 fs=                 x1
+== tcp_send_efault
+   RESULT tcp_send_efault ret=-1 errno=14 truth=ok receiver_saw_none=1
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   tp:inet_sock_set_state                     ret=       2 fs=                 x1
+   tp:inet_sock_set_state                     ret=       1 fs=                 x2
+   tp:inet_sock_set_state                     ret=       3 fs=                 x1
+   fexit:__sys_connect                        ret=       0 fs=                 x1
+   tp:sys_exit[connect]                       ret=       0 fs=                 x1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   fexit:tcp_sendmsg                          ret=     -14 fs=                 x1
+   tp:sys_exit[sendto]                        ret=     -14 fs=                 x1
+== udp_sendto
+   RESULT udp_sendto ret=16 errno=0 truth=ok receiver_bytes=16
+   lsm:socket_sendmsg(dest)                   ret=       0 fs=                 x1
+   fexit:udp_sendmsg                          ret=      16 fs=                 x1
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x1
+== udp_sendto_nolistener
+   RESULT udp_sendto_nolistener ret=16 errno=0 truth=ok send_returned=16 delivered=0 (send is not delivery)
+   lsm:socket_sendmsg(dest)                   ret=       0 fs=                 x1
+   fexit:udp_sendmsg                          ret=      16 fs=                 x1
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x1
+== udp_connect_send
+   RESULT udp_connect_send ret=16 errno=0 truth=ok receiver_bytes=16
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   fexit:__sys_connect                        ret=       0 fs=                 x1
+   tp:sys_exit[connect]                       ret=       0 fs=                 x1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   fexit:udp_sendmsg                          ret=      16 fs=                 x1
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x1
+== udp_send_efault
+   RESULT udp_send_efault ret=-1 errno=14 truth=ok nothing sent
+   lsm:socket_sendmsg(dest)                   ret=       0 fs=                 x1
+   fexit:udp_sendmsg                          ret=     -14 fs=                 x1
+   tp:sys_exit[sendto]                        ret=     -14 fs=                 x1
+== xp_pvw
+   RESULT xp_pvw ret=16 errno=0 truth=ok target_saw=1
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   fexit:process_vm_rw                        ret=      16 fs=                 x1
+   tp:sys_exit[process_vm_writev]             ret=      16 fs=                 x1
+== xp_pvw_yama
+   RESULT xp_pvw_yama ret=-1 errno=1 truth=ok target_saw=0 (target without PR_SET_PTRACER)
+   fexit:process_vm_rw                        ret=      -1 fs=                 x1
+   tp:sys_exit[process_vm_writev]             ret=      -1 fs=                 x1
+== xp_pvw_efault
+   RESULT xp_pvw_efault ret=-1 errno=14 truth=ok target_saw=0
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   fexit:process_vm_rw                        ret=     -14 fs=                 x1
+   tp:sys_exit[process_vm_writev]             ret=     -14 fs=                 x1
+== xp_procmem
+   RESULT xp_procmem ret=16 errno=0 truth=ok target_saw=1
+   lsm:file_open                              ret=       0 fs=proc             x1
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=proc             x1
+   fexit:mem_rw                               ret=      16 fs=                 x1
+   fexit:vfs_write                            ret=      16 fs=proc             x1
+   tp:sys_exit[pwrite64]                      ret=      16 fs=                 x1
+== xp_procmem_yama
+   RESULT xp_procmem_yama ret=-1 errno=13 truth=ok open_failed=1 target_saw=0
+   lsm:file_open                              ret=       0 fs=proc             x1
+   tp:sys_exit[openat]                        ret=     -13 fs=                 x1
+== xp_procmem_eio
+   RESULT xp_procmem_eio ret=-1 errno=5 truth=ok target_saw=0
+   lsm:file_open                              ret=       0 fs=proc             x1
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=proc             x1
+   fexit:mem_rw                               ret=      -5 fs=                 x1
+   fexit:vfs_write                            ret=      -5 fs=proc             x1
+   tp:sys_exit[pwrite64]                      ret=      -5 fs=                 x1
+== xp_ptrace
+   RESULT xp_ptrace ret=0 errno=0 truth=ok target_saw=1
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   tp:sys_exit[ptrace]                        ret=       0 fs=                 x4
+   fexit:ptrace_request                       ret=       0 fs=                 x3
+   fexit:arch_ptrace                          ret=       0 fs=                 x3
+   tp:sys_exit[wait4]                         ret=     141 fs=                 x1
+== xp_ptrace_yama
+   RESULT xp_ptrace_yama ret=-1 errno=1 truth=ok target_saw=0
+   tp:sys_exit[ptrace]                        ret=      -1 fs=                 x1
+== xp_ptrace_eio
+   RESULT xp_ptrace_eio ret=-1 errno=5 truth=ok target_log_grew=0
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   tp:sys_exit[ptrace]                        ret=       0 fs=                 x3
+   fexit:ptrace_request                       ret=       0 fs=                 x2
+   fexit:arch_ptrace                          ret=       0 fs=                 x2
+   tp:sys_exit[wait4]                         ret=     141 fs=                 x1
+   fexit:ptrace_request                       ret=      -5 fs=                 x1
+   fexit:arch_ptrace                          ret=      -5 fs=                 x1
+   tp:sys_exit[ptrace]                        ret=      -5 fs=                 x1
+== xp_shm
+   RESULT xp_shm ret=16 errno=0 truth=ok target_saw=1
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x1
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== xp_shm_ro
+   RESULT xp_shm_ro ret=-1 errno=13 truth=ok refused
+   lsm:mmap_file                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[mmap]                          ret=     -13 fs=                 x1
+== xp_memfd
+   RESULT xp_memfd ret=0 errno=0 truth=ok target_saw=1
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   lsm:file_open                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+   lsm:mmap_file                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[mmap]                          ret=140304398708736 fs=                 x1
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x1
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== xp_memfd_closed_target
+   RESULT xp_memfd_closed_target ret=0 errno=0 truth=ok open_ok=1 target_saw=1 (target without PR_SET_PTRACER)
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   lsm:file_open                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+   lsm:mmap_file                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[mmap]                          ret=139705371123712 fs=                 x1
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x1
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== xp_memfd_ro
+   RESULT xp_memfd_ro ret=-1 errno=13 truth=ok refused
+   lsm:ptrace_access_check                    ret=       0 fs=                 x1
+   lsm:file_open                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[openat]                        ret=       3 fs=                 x1
+   lsm:mmap_file                              ret=       0 fs=tmpfs            x1
+   tp:sys_exit[mmap]                          ret=     -13 fs=                 x1
+== xp_fifo
+   RESULT xp_fifo ret=16 errno=0 truth=ok target_saw=1
+   lsm:file_permission                        ret=       0 fs=tmpfs            x1
+   fexit:vfs_write                            ret=      16 fs=tmpfs            x1
+   tp:sys_exit[write]                         ret=      16 fs=                 x1
+== xp_fifo_ebadf
+   RESULT xp_fifo_ebadf ret=-1 errno=9 truth=ok target_saw=0
+   fexit:vfs_write                            ret=      -9 fs=tmpfs            x1
+   tp:sys_exit[write]                         ret=      -9 fs=                 x1
+== xp_vmsplice
+   RESULT xp_vmsplice ret=16 errno=0 truth=ok target_saw=1
+   fexit:__x64_sys_vmsplice                   ret=      16 fs=                 x1
+   tp:sys_exit[vmsplice]                      ret=      16 fs=                 x1
+== xp_vmsplice_ebadf
+   RESULT xp_vmsplice_ebadf ret=-1 errno=9 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:__x64_sys_vmsplice                   ret=      -9 fs=                 x1
+   tp:sys_exit[vmsplice]                      ret=      -9 fs=                 x1
+== xp_unix_stream
+   RESULT xp_unix_stream ret=16 errno=0 truth=ok target_saw=1
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   lsm:unix_stream_connect                    ret=       0 fs=                 x1
+   fexit:__sys_connect                        ret=       0 fs=                 x1
+   tp:sys_exit[connect]                       ret=       0 fs=                 x1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   fexit:unix_stream_sendmsg                  ret=      16 fs=                 x1
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x1
+== xp_unix_refused
+   RESULT xp_unix_refused ret=-1 errno=111 truth=ok bound socket not listening
+   lsm:socket_connect                         ret=       0 fs=                 x1
+   fexit:__sys_connect                        ret=    -111 fs=                 x1
+   tp:sys_exit[connect]                       ret=    -111 fs=                 x1
+== xp_unix_dgram
+   RESULT xp_unix_dgram ret=16 errno=0 truth=ok target_saw=1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   lsm:unix_may_send                          ret=       0 fs=sockfs           x1
+   fexit:unix_dgram_sendmsg                   ret=      16 fs=                 x1
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x1
+== xp_unix_dgram_efault
+   RESULT xp_unix_dgram_efault ret=-1 errno=14 truth=ok nothing sent
+   lsm:socket_sendmsg                         ret=       0 fs=                 x1
+   fexit:unix_dgram_sendmsg                   ret=     -14 fs=                 x1
+   tp:sys_exit[sendto]                        ret=     -14 fs=                 x1
+== udp_two_dest
+   RESULT udp_two_dest ret=16 errno=0 truth=ok order=7002,7003 got7002=16 got7003=16 crossed=-1,-1
+   lsm:socket_sendmsg(dest)                   ret=       0 fs=                 x2
+   fexit:udp_sendmsg                          ret=      16 fs=                 x2
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x2
+== unix_two_dest
+   RESULT unix_two_dest ret=16 errno=0 truth=ok order=t1,t2 peer_ino_t1=3084 peer_ino_t2=1131 t1_saw=1 t2_saw=1
+   lsm:socket_sendmsg                         ret=       0 fs=                 x2
+   lsm:unix_may_send                          ret=       0 fs=sockfs           x2
+   fexit:unix_dgram_sendmsg                   ret=      16 fs=                 x2
+   tp:sys_exit[sendto]                        ret=      16 fs=                 x2
+== fsync_two_files
+   RESULT fsync_two_files ret=-1 errno=5 truth=ok fd_a=3 fd_b=3 ino_a=14 ino_b=13 fsync_a=0 fsync_b=-1
+   fexit:__x64_sys_fsync/fdatasync            ret=       0 fs=ext4             x1
+   tp:sys_exit[fsync]                         ret=       0 fs=                 x1
+   fexit:__x64_sys_fsync/fdatasync            ret=      -5 fs=ext4             x1
+   tp:sys_exit[fsync]                         ret=      -5 fs=                 x1
+== mprotect_shm_outside
+   RESULT mprotect_shm_outside ret=0 errno=0 truth=ok ino=2 target_saw=1
+   lsm:file_mprotect                          ret=       0 fs=tmpfs            x1
+   tp:sys_exit[mprotect]                      ret=       0 fs=                 x1
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x1
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x1
+== mprotect_file_shared
+   RESULT mprotect_file_shared ret=0 errno=0 truth=ok ino=69 file_changed=1
+   lsm:file_mprotect                          ret=       0 fs=ext4             x1
+   tp:sys_exit[mprotect]                      ret=       0 fs=                 x1
+   fexit:filemap_fault                        ret=     512 fs=ext4             x1
+   fexit:ext4_page_mkwrite                    ret=     512 fs=ext4             x1
+   fexit:do_page_mkwrite                      ret=     512 fs=ext4             x1
+   fentry:fault_dirty_shared_page             ret=       0 fs=ext4             x1
+== mprotect_refused
+   RESULT mprotect_refused ret=-1 errno=1 truth=ok ino=70 refused by the spike's file_mprotect, file_unchanged=1
+   lsm:file_mprotect                          ret=      -1 fs=ext4             x1
+   tp:sys_exit[mprotect]                      ret=      -1 fs=                 x1
+== mprotect_rdonly_fd
+   RESULT mprotect_rdonly_fd ret=-1 errno=13 truth=ok ino=71 file_unchanged=1
+   tp:sys_exit[mprotect]                      ret=     -13 fs=                 x1
+== mprotect_private
+   RESULT mprotect_private ret=0 errno=0 truth=ok ino=72 allowed, file_unchanged=1
+   lsm:file_mprotect                          ret=       0 fs=ext4             x1
+   tp:sys_exit[mprotect]                      ret=       0 fs=                 x1
+   fexit:filemap_fault                        ret=     512 fs=ext4             x1
+== mprotect_run_shm
+   RESULT mprotect_run_shm ret=0 errno=0 truth=ok ino=4 allowed, content=1
+   lsm:file_mprotect                          ret=       0 fs=tmpfs            x1
+   tp:sys_exit[mprotect]                      ret=       0 fs=                 x1
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x1
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x1
+== dio_write
+   RESULT dio_write ret=4096 errno=0 truth=ok file_len=4096 want_len=4096 head=DDDDDDDDDDDDDDDDDDDDDDDD
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:iomap_dio_complete                   ret=    4096 fs=ext4             x1
+   fexit:vfs_write                            ret=    4096 fs=ext4             x1
+   tp:sys_exit[pwrite64]                      ret=    4096 fs=                 x1
+== dio_write_einval
+   RESULT dio_write_einval ret=-1 errno=22 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:iomap_dio_complete                   ret=     -22 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:vfs_write                            ret=     -22 fs=ext4             x1
+   tp:sys_exit[pwrite64]                      ret=     -22 fs=                 x1
+== dio_kaio
+   RESULT dio_kaio ret=4096 errno=0 truth=ok file_len=4096 want_len=4096 head=KKKKKKKKKKKKKKKKKKKKKKKK
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:iomap_dio_complete                   ret=    4096 fs=ext4             x1
+   fentry:aio_complete_rw                     ret=    4096 fs=ext4             x1
+   tp:sys_exit[io_submit]                     ret=       1 fs=                 x1
+   tp:sys_exit[io_getevents]                  ret=       1 fs=                 x1
+== dio_kaio_einval
+   RESULT dio_kaio_einval ret=-22 errno=22 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:iomap_dio_complete                   ret=     -22 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fentry:aio_complete_rw                     ret=     -22 fs=ext4             x1
+   tp:sys_exit[io_submit]                     ret=       1 fs=                 x1
+   tp:sys_exit[io_getevents]                  ret=       1 fs=                 x1
+== dio_iouring
+   RESULT dio_iouring ret=4096 errno=0 truth=ok file_len=4096 want_len=4096 head=UUUUUUUUUUUUUUUUUUUUUUUU
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:io_write                             ret=     -11 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4     worker  x1
+   fexit:iomap_dio_complete                   ret=    4096 fs=ext4     worker  x1
+   fexit:io_write                             ret=       0 fs=ext4     worker  x1
+   tp:io_uring_complete                       ret=    4096 fs=ext4     worker  x1
+   tp:sys_exit[io_uring_enter]                ret=       0 fs=                 x1
+== dio_iouring_einval
+   RESULT dio_iouring_einval ret=-22 errno=0 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   tp:io_uring_submit_req                     ret=       0 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:io_write                             ret=     -11 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       1 fs=                 x1
+   lsm:file_permission                        ret=       0 fs=ext4     worker  x1
+   fexit:iomap_dio_complete                   ret=     -22 fs=ext4     worker  x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4     worker  x1
+   fexit:io_write                             ret=    -529 fs=ext4     worker  x1
+   tp:io_uring_complete                       ret=     -22 fs=ext4             x1
+   tp:sys_exit[io_uring_enter]                ret=       0 fs=                 x1
+== link
+   RESULT link ret=0 errno=0 truth=ok nlink=2
+   lsm:path_link                              ret=       0 fs=ext4             x1
+   fexit:vfs_link                             ret=       0 fs=ext4             x1
+   tp:sys_exit[link]                          ret=       0 fs=                 x1
+== link_eperm
+   RESULT link_eperm ret=-1 errno=1 truth=ok nlink=1
+   lsm:path_link                              ret=       0 fs=ext4             x1
+   fexit:vfs_link                             ret=      -1 fs=ext4             x1
+   tp:sys_exit[link]                          ret=      -1 fs=                 x1
+== symlink
+   RESULT symlink ret=0 errno=0 truth=ok target=/work/secret
+   lsm:path_symlink                           ret=       0 fs=ext4             x1
+   fexit:vfs_symlink                          ret=       0 fs=ext4             x1
+   tp:sys_exit[symlink]                       ret=       0 fs=                 x1
+== symlink_eperm
+   RESULT symlink_eperm ret=-1 errno=1 truth=ok absent=1
+   lsm:path_symlink                           ret=       0 fs=ext4             x1
+   fexit:vfs_symlink                          ret=      -1 fs=ext4             x1
+   tp:sys_exit[symlink]                       ret=      -1 fs=                 x1
+== mknod
+   RESULT mknod ret=0 errno=0 truth=ok fifo=1
+   lsm:path_mknod                             ret=       0 fs=ext4             x1
+   fexit:vfs_mknod                            ret=       0 fs=ext4             x1
+   tp:sys_exit[259]                           ret=       0 fs=                 x1
+== mknod_eperm
+   RESULT mknod_eperm ret=-1 errno=1 truth=ok absent=1
+   lsm:path_mknod                             ret=       0 fs=ext4             x1
+   fexit:vfs_mknod                            ret=      -1 fs=ext4             x1
+   tp:sys_exit[259]                           ret=      -1 fs=                 x1
+== mkdir
+   RESULT mkdir ret=0 errno=0 truth=ok dir=1
+   lsm:path_mkdir                             ret=       0 fs=ext4             x1
+   fexit:vfs_mkdir                            ret=       0 fs=ext4             x1
+   tp:sys_exit[mkdir]                         ret=       0 fs=                 x1
+== mkdir_eperm
+   RESULT mkdir_eperm ret=-1 errno=1 truth=ok absent=1
+   lsm:path_mkdir                             ret=       0 fs=ext4             x1
+   fexit:vfs_mkdir                            ret=      -1 fs=ext4             x1
+   tp:sys_exit[mkdir]                         ret=      -1 fs=                 x1
+== chown
+   RESULT chown ret=0 errno=0 truth=ok owner=1000:1000
+   lsm:path_chown                             ret=       0 fs=ext4             x1
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=       0 fs=ext4             x1
+   tp:sys_exit[chown]                         ret=       0 fs=                 x1
+== chown_eperm
+   RESULT chown_eperm ret=-1 errno=1 truth=ok owner=0:0
+   lsm:path_chown                             ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=      -1 fs=ext4             x1
+   tp:sys_exit[chown]                         ret=      -1 fs=                 x1
+== utimes
+   RESULT utimes ret=0 errno=0 truth=ok mtime=1000000000
+   lsm:inode_setattr                          ret=       0 fs=ext4             x1
+   fexit:notify_change                        ret=       0 fs=ext4             x1
+   tp:sys_exit[utimensat]                     ret=       0 fs=                 x1
+== utimes_eperm
+   RESULT utimes_eperm ret=-1 errno=1 truth=ok mtime=1796413336
+   fexit:notify_change                        ret=      -1 fs=ext4             x1
+   tp:sys_exit[utimensat]                     ret=      -1 fs=                 x1
+== removexattr
+   RESULT removexattr ret=0 errno=0 truth=ok gone=1
+   lsm:inode_removexattr                      ret=       0 fs=ext4             x1
+   fexit:vfs_removexattr                      ret=       0 fs=ext4             x1
+   tp:sys_exit[removexattr]                   ret=       0 fs=                 x1
+== removexattr_enodata
+   RESULT removexattr_enodata ret=-1 errno=61 truth=ok other_attr_kept=1
+   lsm:inode_removexattr                      ret=       0 fs=ext4             x1
+   fexit:vfs_removexattr                      ret=     -61 fs=ext4             x1
+   tp:sys_exit[removexattr]                   ret=     -61 fs=                 x1
+== enospc_partial
+   RESULT enospc_partial ret=2097152 errno=0 truth=ok size=2097152 of 8388608
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x2
+   fexit:generic_perform_write                ret= 2097152 fs=ext4             x1
+   fexit:vfs_write                            ret= 2097152 fs=ext4             x1
+   tp:sys_exit[write]                         ret= 2097152 fs=                 x1
+== enospc_full
+   RESULT enospc_full ret=-1 errno=28 truth=ok size=0
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=     -28 fs=ext4             x1
+   fexit:vfs_write                            ret=     -28 fs=ext4             x1
+   tp:sys_exit[write]                         ret=     -28 fs=                 x1
+== enospc_fallocate
+   RESULT enospc_fallocate ret=-1 errno=28 truth=ok size_after_failed_call=3809280
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=bdev             x1
+   fexit:vfs_fallocate                        ret=     -28 fs=ext4             x1
+   tp:sys_exit[fallocate]                     ret=     -28 fs=                 x1
+== eio_ok
+   RESULT eio_ok ret=0 errno=0 truth=ok file_len=4096 want_len=4096 head=OOOOOOOOOOOOOOOOOOOOOOOO
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=    4096 fs=ext4             x1
+   fexit:vfs_write                            ret=    4096 fs=ext4             x1
+   tp:sys_exit[pwrite64]                      ret=    4096 fs=                 x1
+   fexit:__x64_sys_fsync/fdatasync            ret=       0 fs=ext4             x1
+   tp:sys_exit[fsync]                         ret=       0 fs=                 x1
+== eio_direct
+   RESULT eio_direct ret=-1 errno=5 truth=ok file_len=8192 want_len=8192 head=VVVVVVVVVVVVVVVVVVVVVVVV
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   fexit:iomap_dio_complete                   ret=      -5 fs=ext4             x1
+   fexit:vfs_write                            ret=      -5 fs=ext4             x1
+   tp:sys_exit[pwrite64]                      ret=      -5 fs=                 x1
+== eio_buffered
+   RESULT eio_buffered ret=-1 errno=5 truth=ok write=4096 fsync=-1 errno=5 readback_after_drop=VVVV (n=15)
+   lsm:file_permission                        ret=       0 fs=ext4             x1
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x1
+   fexit:generic_perform_write                ret=    4096 fs=ext4             x1
+   fexit:vfs_write                            ret=    4096 fs=ext4             x1
+   tp:sys_exit[pwrite64]                      ret=    4096 fs=                 x1
+   fexit:__x64_sys_fsync/fdatasync            ret=      -5 fs=ext4             x1
+   tp:sys_exit[fsync]                         ret=      -5 fs=                 x1
+== mmap_tmpfs
+   RESULT mmap_tmpfs ret=0 errno=2 truth=ok file_len=8192 want_len=8192 head=AAAAZZZZZZZZZZZZZZZZZZZZ
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x2
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x2
+   fexit:vfs_fsync_range                      ret=       0 fs=tmpfs            x1
+   tp:sys_exit[msync]                         ret=       0 fs=                 x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_tmpfs_nomsync
+   RESULT mmap_tmpfs_nomsync ret=0 errno=2 truth=ok file_len=8192 want_len=8192 head=AAAAZZZZZZZZZZZZZZZZZZZZ
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x2
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x2
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_tmpfs_private
+   RESULT mmap_tmpfs_private ret=0 errno=0 truth=ok file_len=16 want_len=16 head=ORIGINAL-CONTENT
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_ovl_tmpfs
+   RESULT mmap_ovl_tmpfs ret=0 errno=2 truth=ok file_len=8192 want_len=8192 head=AAAAZZZZZZZZZZZZZZZZZZZZ
+   fexit:shmem_fault                          ret=     512 fs=tmpfs            x2
+   fentry:fault_dirty_shared_page             ret=       0 fs=tmpfs            x2
+   fexit:vfs_fsync_range                      ret=       0 fs=tmpfs            x1
+   tp:sys_exit[msync]                         ret=       0 fs=                 x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1
+== mmap_ovl_ext4
+   RESULT mmap_ovl_ext4 ret=0 errno=2 truth=ok file_len=8192 want_len=8192 head=AAAAZZZZZZZZZZZZZZZZZZZZ
+   fexit:filemap_fault                        ret=     512 fs=ext4             x2
+   tp:writeback_dirty_folio                   ret=       0 fs=ext4             x2
+   fexit:ext4_page_mkwrite                    ret=     512 fs=ext4             x2
+   fexit:do_page_mkwrite                      ret=     512 fs=ext4             x2
+   fentry:fault_dirty_shared_page             ret=       0 fs=ext4             x2
+   fexit:vfs_fsync_range                      ret=       0 fs=ext4             x1
+   tp:sys_exit[msync]                         ret=       0 fs=                 x1
+   tp:sys_exit[munmap]                        ret=       0 fs=                 x1

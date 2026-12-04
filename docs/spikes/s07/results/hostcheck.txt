@@ -1,0 +1,82 @@
+ok    w_raw                  2766aa7e5cdcc412
+ok    w_libc                 2766aa7e5cdcc412
+ok    w_writev               2766aa7e5cdcc412
+ok    w_pwritev2             2766aa7e5cdcc412
+ok    w_compat               2766aa7e5cdcc412
+ok    splice                 2766aa7e5cdcc412
+ok    sendfile               2766aa7e5cdcc412
+ok    cfr                    2766aa7e5cdcc412
+ok    iouring_inline         2766aa7e5cdcc412
+ok    iouring_async          2766aa7e5cdcc412
+ok    posix_aio              2766aa7e5cdcc412
+ok    kaio                   2766aa7e5cdcc412
+ok    w_raw_ebadf            7f06b7e00bdaf86e
+ok    w_raw_efault           7f06b7e00bdaf86e
+ok    cfr_ebadf              7f06b7e00bdaf86e
+ok    iouring_ebadf          7f06b7e00bdaf86e
+ok    iouring_efault         7f06b7e00bdaf86e
+ok    posix_aio_ebadf        7f06b7e00bdaf86e
+ok    kaio_ebadf             7f06b7e00bdaf86e
+ok    mmap_private           7f06b7e00bdaf86e
+ok    xp_vmsplice_ebadf      7f06b7e00bdaf86e
+ok    dio_write_einval       7f06b7e00bdaf86e
+ok    dio_kaio_einval        7f06b7e00bdaf86e
+ok    dio_iouring_einval     7f06b7e00bdaf86e
+ok    link                   7f06b7e00bdaf86e
+ok    link_eperm             7f06b7e00bdaf86e
+ok    chown                  7f06b7e00bdaf86e
+ok    chown_eperm            7f06b7e00bdaf86e
+ok    utimes                 7f06b7e00bdaf86e
+ok    utimes_eperm           7f06b7e00bdaf86e
+ok    removexattr            7f06b7e00bdaf86e
+ok    removexattr_enodata    7f06b7e00bdaf86e
+ok    setxattr               7f06b7e00bdaf86e
+ok    setxattr_eexist        7f06b7e00bdaf86e
+ok    chmod                  7f06b7e00bdaf86e
+ok    chmod_eperm            7f06b7e00bdaf86e
+ok    rename.new             7f06b7e00bdaf86e
+ok    rename_eperm           7f06b7e00bdaf86e
+ok    unlink_eperm           7f06b7e00bdaf86e
+ok    w_partial_fsize        00a7ed64b142e5ae
+ok    w_writev_partial       f04a88a05c59932c
+ok    w_efbig                84d89877f0d4041e
+ok    w_partial_fault        26b7e40be0bcf3e6
+ok    truncate               2e51a40ea4b84fdd
+ok    ftruncate              2e51a40ea4b84fdd
+ok    open_trunc             e3b0c44298fc1c14
+ok    mmap_msync             c5e08192dc00aa52
+ok    mmap_nomsync           c5e08192dc00aa52
+ok    fallocate              3c31842da62e557c
+ok    fallocate_punch        c6034f87f467b982
+ok    dio_write              267e5d2bb42138bd
+ok    dio_kaio               4d7a05ee9d65536c
+ok    dio_iouring            0561079e4fe3390b
+ok    mprot_shared           7745fe96f3de3d6d
+ok    mprot_deny             4da53ac1d3bf717d
+ok    mprot_rdonly           7f06b7e00bdaf86e
+ok    mprot_private          3c31842da62e557c
+ok    unlink-gone            
+ok    rename-moved           
+ok    chmod-mode             100640
+ok    chmod_eperm-mode       100600
+ok    link-same-inode        79
+ok    link_eperm-absent      
+ok    symlink-mode           120777
+ok    symlink-dest           /work/secret
+ok    mknod-fifo             10644
+ok    mkdir-dir              40755
+ok    chown-owner            1000 1000
+ok    chown_eperm-owner      0 0
+ok    imm-dir-empty          . ..
+ok    utimes-mtime           0x3b9aca00:00000000
+ok    utimes_eperm-mtime-changed kept
+ok    setxattr-attr          user.s07 (2) = "v1"
+ok    setxattr_eexist-attr   user.s07 (2) = "v1"
+ok    removexattr-attr       
+ok    removexattr_enodata-attr user.keep (1) = "k"
+ok    overlay-lower          LOWER-CONTENT
+ok    eio-victim-unchanged   4e6ef541194dd9b0
+ok    eio-okfile             957269f144778a45
+ok    eio-fsA                1797ecdc67b266d5
+ok    tiny-disk-empty        . .. lost+found 
+hostcheck: 0 failed
