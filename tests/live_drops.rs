@@ -149,10 +149,33 @@ impl Finished {
     }
 }
 
+/// The capacity of the events pipe the tests give playpen: room for the
+/// worst burst of `denied` records, all four drop record sets full (4,096
+/// records of about 150 bytes), and the lifecycle records.
+const EVENTS_PIPE_SIZE: libc::c_int = 1 << 20;
+
 /// Starts `playpen run --events-fd 42 ARGS --report DIR/report.json`.
+///
+/// The supervisor writes the events pipe nonblocking and closes it at the
+/// first write that finds it full (spec, "Supervisor lifecycle events": "A
+/// burst of `denied` records ... can fill a pipe whose reader does not keep
+/// up, and the stream then ends there"). A port sweep's burst is about
+/// 140 KB, more than a default 64 KiB pipe, so on a loaded host a reader
+/// thread that is not scheduled for a moment lost the stream (bn-1l2g). The
+/// pipe is made big enough for any burst instead; a host that refuses that
+/// fails the test here, rather than running it on a small pipe.
 fn start(dir: &Path, args: &[&str]) -> Run {
     let (r, w) = pipe2(OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("pipe: {e}"));
     let raw = w.as_raw_fd();
+    // SAFETY: F_SETPIPE_SZ takes an integer and touches no memory of ours.
+    let size = unsafe { libc::fcntl(raw, libc::F_SETPIPE_SZ, EVENTS_PIPE_SIZE) };
+    assert!(
+        size >= EVENTS_PIPE_SIZE,
+        "cannot make the events pipe {EVENTS_PIPE_SIZE} bytes ({}): over \
+         /proc/sys/fs/pipe-user-pages-soft or pipe-max-size, a smaller pipe can \
+         lose a burst of denied records (bn-1l2g)",
+        std::io::Error::last_os_error()
+    );
     let _ = std::fs::remove_file(dir.join("report.json"));
     let mut cmd = Command::new(BIN);
     cmd.args(["run", "--events-fd", "42", "--report"])
@@ -185,18 +208,39 @@ fn start(dir: &Path, args: &[&str]) -> Run {
 impl Run {
     /// Waits until at least `n` `denied` records have been read, or
     /// `limit` has passed; true when they have.
+    ///
+    /// Fails at once when the stream has ended without a `terminal`
+    /// record: the supervisor closed it (it does at a full pipe, see
+    /// [`start`]), so no more records can come (bn-1l2g).
     fn wait_for_denied(&self, n: usize, limit: Duration) -> bool {
         let deadline = std::time::Instant::now() + limit;
         loop {
-            let seen = self.events.0.lock().map_or(0, |l| {
-                l.iter()
-                    .filter(|(_, l)| {
-                        serde_json::from_str::<Value>(l).is_ok_and(|e| e["event"] == "denied")
-                    })
-                    .count()
-            });
+            // Whether the reader had reached the end before the count.
+            let ended = self.events.1.is_finished();
+            let (events, seen, terminal, last_seq) =
+                self.events.0.lock().map_or((0, 0, false, None), |l| {
+                    let records: Vec<Value> = l
+                        .iter()
+                        .filter_map(|(_, l)| serde_json::from_str::<Value>(l).ok())
+                        .collect();
+                    (
+                        records.len(),
+                        records.iter().filter(|e| e["event"] == "denied").count(),
+                        records.iter().any(|e| e["event"] == "terminal"),
+                        records.last().map(|e| e["seq"].clone()),
+                    )
+                });
             if seen >= n {
                 return true;
+            }
+            assert!(
+                !ended || terminal,
+                "the supervisor closed the events stream without a terminal record (it closes it \
+                 at a full pipe; spec, \"Supervisor lifecycle events\"): {events} events seen, {seen} \
+                 denied records of {n}, last seq {last_seq:?}"
+            );
+            if ended {
+                return false;
             }
             if std::time::Instant::now() >= deadline {
                 return false;
@@ -210,13 +254,15 @@ impl Run {
         let _ = self.stderr.1.join();
         let _ = self.events.1.join();
         let take = |lines: &Lines| lines.lock().map_or_else(|_| Vec::new(), |l| l.clone());
-        let events = take(&self.events.0)
+        // The reader has joined: the stream is at EOF.
+        let events: Vec<(u64, Value)> = take(&self.events.0)
             .into_iter()
             .map(|(at, l)| {
                 let v = serde_json::from_str(&l).unwrap_or_else(|e| panic!("{e}: {l:?}"));
                 (at, v)
             })
             .collect();
+        assert_stream_complete(&events);
         let report = serde_json::from_str(
             &std::fs::read_to_string(dir.join("report.json")).unwrap_or_default(),
         )
@@ -228,6 +274,41 @@ impl Run {
             report,
         }
     }
+}
+
+/// Fails unless `events`, a whole stream read to EOF, is complete (spec,
+/// "Supervisor lifecycle events": "A missing terminal record, a sequence gap
+/// or a partial final line means the stream is incomplete"): `seq` is 1, 2,
+/// 3 and so on without a gap, and the one `terminal` record is the last. A
+/// stream cut after the last `denied` record would otherwise pass a count
+/// of them (bn-1l2g). A partial final line fails the parse in
+/// [`Run::finish`].
+fn assert_stream_complete(events: &[(u64, Value)]) {
+    let seqs: Vec<Option<u64>> = events.iter().map(|(_, e)| e["seq"].as_u64()).collect();
+    for (i, seq) in seqs.iter().enumerate() {
+        assert_eq!(
+            *seq,
+            u64::try_from(i + 1).ok(),
+            "the events stream is incomplete: record {} has seq {seq:?}, so a record is \
+             missing before it, of {} records",
+            i + 1,
+            seqs.len()
+        );
+    }
+    let terminals: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, e))| e["event"] == "terminal")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        terminals,
+        [events.len().saturating_sub(1)],
+        "the events stream is incomplete: the terminal record must be the last of {} and come \
+         once; last record {:?}",
+        events.len(),
+        events.last().map(|(_, e)| e)
+    );
 }
 
 /// One attempt of `probe send`: when, and whether it left.
