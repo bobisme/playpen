@@ -1315,6 +1315,44 @@ fn leftover_pid(name: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
+/// A fake host's native run takes the top slot of fake user 1000's range
+/// (2000-2999) that no process runs as: 2999 when the test is alone. Every
+/// fake host maps the same host IDs and sees the host's processes, so
+/// another test's fake host run as 2999 makes this one skip it and take
+/// 2998 (bn-1dhv). Its slots directory is its own, so nothing is busy or
+/// quarantined: the slots above the one taken are exactly those in use
+/// elsewhere, in order, and the start line names the slot taken.
+fn assert_runs_as_the_fake_hosts_top_free_slot(stderr: &str, report: &serde_json::Value) {
+    let ids = &report["workload_ids"];
+    let id = |key: &str| {
+        ids[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or_else(|| panic!("no {key} in the report's workload_ids: {report}"))
+    };
+    let (uid, gid) = (id("uid"), id("gid"));
+    eprintln!("fake host run as user ID {uid}, group ID {gid}: {ids}");
+    assert_eq!(uid, gid, "{report}");
+    assert!(
+        (3000 - playpen::slots::SLOTS..3000).contains(&uid),
+        "user ID {uid} is not a slot of the fake host's range: {report}"
+    );
+    assert_eq!(ids["busy"], 0, "{report}");
+    assert_eq!(ids["quarantined"], serde_json::json!([]), "{report}");
+    let above: Vec<u32> = (uid + 1..3000).rev().collect();
+    assert_eq!(
+        ids["in_use_elsewhere"],
+        serde_json::json!(above),
+        "the slots above the one taken are not those in use elsewhere: {report}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "the command runs as user ID {uid} and group ID {gid} from your subordinate range"
+        )),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn native_egress_through_pasta_reaches_the_approved_address_only() {
     let Some(host) = FakeHost::new("egress") else {
@@ -1355,10 +1393,6 @@ fn native_egress_through_pasta_reaches_the_approved_address_only() {
     let stdout = text(&out.stdout);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "{stderr}\n{stdout}");
-    assert!(
-        stderr.contains("the command runs as user ID 2999"),
-        "{stderr}"
-    );
     let reach: Vec<serde_json::Value> = stdout
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
@@ -1380,6 +1414,7 @@ fn native_egress_through_pasta_reaches_the_approved_address_only() {
         &std::fs::read_to_string(host.path("report.json")).unwrap_or_default(),
     )
     .unwrap_or_default();
+    assert_runs_as_the_fake_hosts_top_free_slot(&stderr, &report);
     assert_eq!(report["network"], "pasta", "{report}");
     let dests = &report["dropped"]["destinations"];
     assert_eq!(dests.as_array().map_or(0, Vec::len), 1, "{report}");
@@ -3663,6 +3698,200 @@ fn native_run_ends_when_its_setup_process_is_killed() {
     assert_ne!(out.status.code(), Some(0), "{}", text(&out.stderr));
 }
 
+/// A process as [`holders_of`] names it: its PID, command name, parent,
+/// start time (clock ticks after boot) and PID namespace, and its
+/// ancestors, nearest first.
+#[derive(Debug)]
+struct Proc {
+    pid: i32,
+    comm: String,
+    ppid: i32,
+    start: u64,
+    pid_ns: Option<u64>,
+    ancestors: Vec<Self>,
+}
+
+impl Proc {
+    /// `pid` as it is now, with its ancestors when `with_ancestors`; `None`
+    /// once it has ended.
+    fn of(pid: i32, with_ancestors: bool) -> Option<Self> {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let parent = status
+            .lines()
+            .find_map(|l| l.strip_prefix("PPid:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let mut ancestors = Vec::new();
+        let mut up = parent;
+        while with_ancestors && up > 1 && ancestors.len() < 64 {
+            let Some(a) = Self::of(up, false) else { break };
+            up = a.ppid;
+            ancestors.push(a);
+        }
+        Some(Self {
+            pid,
+            comm: comm(pid),
+            ppid: parent,
+            start: started(pid)?,
+            pid_ns: pid_ns(pid),
+            ancestors,
+        })
+    }
+}
+
+/// When `pid` started (clock ticks after boot), a zombie too, which
+/// [`start_time`] leaves out.
+fn started(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.get(stat.rfind(')')? + 2..)?
+        .split(' ')
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// The inode of `pid`'s PID namespace.
+fn pid_ns(pid: i32) -> Option<u64> {
+    std::fs::metadata(format!("/proc/{pid}/ns/pid"))
+        .ok()
+        .map(|m| m.ino())
+}
+
+/// The processes with a thread that runs as user ID `uid` or group ID
+/// `gid` (real, effective, saved, filesystem or supplementary), as
+/// [`playpen::slots::Processes::runs_as`] reads them.
+fn holders_of((uid, gid): (u32, u32)) -> Vec<Proc> {
+    let ids = |status: &str, key: &str| -> Vec<u32> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map_or_else(Vec::new, |v| {
+                v.split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect()
+            })
+    };
+    let pids = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+    pids.filter(|pid| {
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten();
+        tasks.into_iter().any(|t| {
+            let st = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+            ids(&st, "Uid:").contains(&uid)
+                || ids(&st, "Gid:").contains(&gid)
+                || ids(&st, "Groups:").contains(&gid)
+        })
+    })
+    .filter_map(|pid| Proc::of(pid, true))
+    .collect()
+}
+
+/// A run's processes as seen before it was killed: its tree (PID and
+/// start time) and the inode of its PID namespace.
+struct RunOf {
+    tree: Vec<(i32, u64)>,
+    ns: u64,
+}
+
+impl RunOf {
+    /// Whether `p` is of the run: one of its tree, in its PID namespace,
+    /// or below a process that is.
+    fn owns(&self, p: &Proc) -> bool {
+        let mine = |q: &Proc| self.tree.contains(&(q.pid, q.start)) || q.pid_ns == Some(self.ns);
+        mine(p) || p.ancestors.iter().any(mine)
+    }
+
+    /// The run's processes alive now: of its tree, or in its PID namespace
+    /// or below a process that is.
+    fn alive(&self) -> Vec<Proc> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+            .filter_map(|pid| Proc::of(pid, true))
+            .filter(|p| self.owns(p))
+            .collect()
+    }
+}
+
+/// After `run`'s launcher ended: no process of the run is left, and a
+/// process running as its IDs (`ids`) is not of the run but below another
+/// playpen launcher or a test process. Other test suites run at once
+/// (bn-1dhv): another's run may take the freed slot and run as its IDs
+/// before this reads `/proc`, and a test's fixture runs as slot 5's IDs
+/// with no slot taken (`an_id_a_process_already_runs_as_is_not_given` and
+/// its siblings), so it may start while this run has that slot and
+/// outlive it. Each holder is named; one that ended before it could be
+/// is reported and not failed on, as what is left of the run is judged by
+/// its tree and PID namespace alone. `launcher` is this run's (PID, start
+/// time, command name); `tail` is killed if anything of the run is left.
+fn assert_nothing_of_the_run_left(
+    run: &RunOf,
+    ids: (u32, u32),
+    launcher: &(i32, u64, String),
+    tail: i32,
+    said: &str,
+) {
+    // First what is quick to read, as a process of the run that outlived
+    // the launcher may be about to end: the run's tree as seen before the
+    // kill, and playpen's own reading of who runs as the IDs. Then the
+    // holders, named, and every process in or below the run's namespace.
+    let of_tree: Vec<(i32, u64, String)> = run
+        .tree
+        .iter()
+        .filter(|&&(pid, start)| started(pid) == Some(start))
+        .map(|&(pid, start)| (pid, start, comm(pid)))
+        .collect();
+    let procs = playpen::slots::Processes::read().unwrap_or_else(|e| panic!("{e}"));
+    let held = procs.runs_as(ids.0, ids.1);
+    let holders = if held { holders_of(ids) } else { Vec::new() };
+    let survivors = run.alive();
+    if held && holders.is_empty() {
+        // Not a leak by itself: the verdict on the run rests on its tree
+        // and its namespace, read above; a holder of another run can end
+        // between the two readings of /proc (review th-283aeq).
+        eprintln!(
+            "user ID {} held at the first scan, gone before it could be named",
+            ids.0
+        );
+    } else if held {
+        eprintln!(
+            "user ID {} held after the launcher ended by {holders:?}",
+            ids.0
+        );
+    }
+    if !of_tree.is_empty() || !survivors.is_empty() || holders.iter().any(|h| run.owns(h)) {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(tail), nix::sys::signal::SIGKILL);
+    }
+    assert!(
+        of_tree.is_empty(),
+        "processes of the run's tree (PID, start, command) outlived its launcher: {of_tree:?} (tail was {tail}): {said}"
+    );
+    assert!(
+        survivors.is_empty(),
+        "processes of the run outlived its launcher: {survivors:?} (tail was {tail}): {said}"
+    );
+    let test = comm(i32::try_from(std::process::id()).unwrap_or(0));
+    for h in &holders {
+        assert!(
+            !run.owns(h),
+            "a process of the run still ran as {ids:?} after the launcher ended: {h:?} (tail was {tail}): {said}"
+        );
+        assert!(
+            h.ancestors.iter().any(|a| a.comm == test
+                || a.comm == launcher.2 && (a.pid, a.start) != (launcher.0, launcher.1)),
+            "a process below no other playpen launcher and no test ran as {ids:?} after the launcher ended: {h:?}: {said}"
+        );
+    }
+}
+
 /// A run's IDs are freed only once no process runs as them, also when C is
 /// killed and the run's PID namespace is still being emptied (bn-33em).
 /// The launcher frees the slot without reading `/proc` once it has seen I
@@ -3724,6 +3953,17 @@ fn a_runs_ids_are_freed_only_once_its_processes_are_gone() {
     };
     let ids = real_ids(&tail.to_string());
     assert!(slot_of(ids.0, ids.1).is_some(), "{ids:?}");
+    // The run's PID namespace, held open so that its number is not given
+    // to another namespace while this test looks for its processes.
+    let run_ns = std::fs::File::open(format!("/proc/{tail}/ns/pid"))
+        .unwrap_or_else(|e| panic!("the run's PID namespace: {e}"));
+    let run = RunOf {
+        tree: tree.iter().map(|r| (r.pid, r.start)).collect(),
+        ns: run_ns
+            .metadata()
+            .map_or_else(|e| panic!("{e}"), |m| m.ino()),
+    };
+    let launcher = (p, tree[0].start, comm(p));
     let c = tree
         .iter()
         .find(|r| r.depth == 1 && run_tree(r.pid).len() > 1)
@@ -3731,17 +3971,11 @@ fn a_runs_ids_are_freed_only_once_its_processes_are_gone() {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(c.pid), nix::sys::signal::SIGKILL)
         .unwrap_or_else(|e| panic!("cannot kill C: {e}"));
     let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
-    // At once, before anything else: the slot is free by now.
-    let procs = playpen::slots::Processes::read().unwrap_or_else(|e| panic!("{e}"));
+    // At once, before anything else: the slot is free by now, and nothing
+    // of the run is left.
     let said = text(&out.stderr);
-    let held = procs.runs_as(ids.0, ids.1);
-    if held {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(tail), nix::sys::signal::SIGKILL);
-    }
-    assert!(
-        !held,
-        "a process still ran as {ids:?} after the launcher ended: {said}"
-    );
+    assert_nothing_of_the_run_left(&run, ids, &launcher, tail, &said);
+    drop(run_ns);
     assert!(!said.contains("stays out of use"), "{said}");
     released(&run_user(), ids.0, p.unsigned_abs(), &runs_of(&cache))
         .unwrap_or_else(|e| panic!("{e}\n{said}"));
@@ -5587,7 +5821,9 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| panic!("{e}"));
     let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
-    assert!(seen.quarantined.contains(&top), "{seen:?}");
+    eprintln!("took user ID {}: {seen:?}", slot.uid);
+    assert_eq!(seen.busy, 7, "{seen:?}");
+    assert_eq!(seen.quarantined, vec![top], "{seen:?}");
     assert_ne!(slot.uid, top);
     // The slot taken names its launcher, this process (bn-6ey).
     let text =
@@ -5602,7 +5838,30 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
         0
     );
-    assert!(seen.in_use_elsewhere.is_empty(), "{seen:?}");
+    // Other runs on the host, other test suites' among them, may run as the
+    // slots below the quarantined one, which are then skipped (bn-1dhv):
+    // the slots skipped are exactly those after it up to the one taken, in
+    // order. Whether a process ran as each is take's own reading of /proc,
+    // which no reading here brackets: a short run can be in it alone
+    // (review th-2u4zv3). So this does not catch a phantom skip, a free
+    // slot called in use elsewhere; the unit tests
+    // `a_slot_no_process_runs_as_is_taken` and
+    // `a_slot_a_process_runs_as_is_skipped` in src/slots.rs do, over a fake
+    // /proc (review th-vjpvl1). Alone, none is skipped and the next slot is
+    // taken.
+    let next = (8..playpen::slots::count(u, g)).map(|k| playpen::slots::ids(u, g, k));
+    let skipped: Vec<(u32, u32)> = next.take_while(|&(uid, _)| uid != slot.uid).collect();
+    let after_skipped = 8 + u32::try_from(skipped.len()).unwrap_or(u32::MAX);
+    assert_eq!(
+        (slot.uid, slot.gid),
+        playpen::slots::ids(u, g, after_skipped),
+        "{seen:?}"
+    );
+    assert_eq!(
+        seen.in_use_elsewhere,
+        skipped.iter().map(|&(uid, _)| uid).collect::<Vec<_>>(),
+        "{seen:?}"
+    );
     slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
     drop(held);
     let _ = std::fs::remove_dir_all(&rt);
@@ -5990,6 +6249,41 @@ fn assert_installed(rep: &serde_json::Value, granted: &Path) {
     assert_eq!(rep["workspace"]["removed"], true);
 }
 
+/// [`run_shmem`] up to date, for a run whose command waits and so charges
+/// nothing more: the readings, each 20 ms after the last, until two equal
+/// ones in a row of at least `want`, or for 5 s (bn-1dhv). The kernel
+/// brings `memory.stat` up to date on a read only past a count of pending
+/// updates. After another reader's flush in the middle of the fill, which
+/// a loaded host makes likely, the rest of the fill can be below that
+/// count, and a reading then lacks it (7,782,400 of 8,384,512 bytes); one
+/// a little later has it. The kernel's own flush, every 2 s, brings every
+/// group up to date, so a charge still short after 5 s is short.
+fn run_shmem_settled(pid: u32, want: u64) -> Vec<u64> {
+    let mut seen = vec![run_shmem(pid)];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && (seen.len() < 2
+            || seen[seen.len() - 1] != seen[seen.len() - 2]
+            || seen[seen.len() - 1] < want)
+    {
+        std::thread::sleep(Duration::from_millis(20));
+        seen.push(run_shmem(pid));
+    }
+    seen
+}
+
+/// The readings of the run's shmem once the command said, in `seen`, how
+/// much it wrote: up to date, they have that much more than `held` had.
+fn shmem_when_filled(pid: u32, seen: &str, held: Option<&[u64]>) -> Vec<u64> {
+    let filled = line_of(seen, "FILLED ")
+        .split(' ')
+        .next()
+        .and_then(|w| w.parse::<u64>().ok())
+        .unwrap_or(0);
+    let before = held.and_then(|h| h.last().copied()).unwrap_or(0);
+    run_shmem_settled(pid, before + filled)
+}
+
 /// Bytes of tmpfs and shared memory charged to the run's group: `shmem` in
 /// `memory.stat` of `run`, the sibling of the group `sup` that playpen
 /// (`pid`) is in.
@@ -6012,8 +6306,12 @@ fn run_shmem(pid: u32) -> u64 {
 
 /// The fill of `native_bounds_what_the_command_writes_in_a_copy_workspace`:
 /// refused at the 8M bound, on a filesystem of that size, and charged as
-/// tmpfs to the run's group (`held` before the fill, `full` at the bound).
-fn assert_filled_to_the_bound_in_memory(seen: &str, held: u64, full: u64) {
+/// tmpfs to the run's group (`held` before the fill, `full` at the bound:
+/// the readings of [`run_shmem_settled`], the last of which counts).
+fn assert_filled_to_the_bound_in_memory(seen: &str, held: &[u64], full: &[u64]) {
+    let (Some(&held_now), Some(&full_now)) = (held.last(), full.last()) else {
+        panic!("no reading of the run's shmem\n{seen}");
+    };
     let filled_line = line_of(seen, "FILLED ");
     let mut filled_words = filled_line
         .split(' ')
@@ -6026,9 +6324,18 @@ fn assert_filled_to_the_bound_in_memory(seen: &str, held: u64, full: u64) {
     // run's group, at least what it wrote and not past the bound by more
     // than a few pages. Written to host storage they would be page cache,
     // not shmem, and this delta would be about zero.
-    let charged = full.saturating_sub(held);
+    let charged = full_now.saturating_sub(held_now);
+    // The readings in order, a run of equal ones as `value x count`.
+    let readings = |r: &[u64]| {
+        r.chunk_by(|a, b| a == b)
+            .map(|run| format!("{} x{}", run[0], run.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     eprintln!(
-        "run's shmem: {held} before the fill, {full} at the bound, {charged} charged; the command wrote {filled}"
+        "run's shmem: [{}] before the fill, [{}] at the bound, {charged} charged; the command wrote {filled}",
+        readings(held),
+        readings(full)
     );
     assert!(
         charged >= filled && charged <= (8 << 20) + (256 << 10),
@@ -6125,10 +6432,14 @@ fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
         }
         false
     };
-    // The command waits before it fills the workspace and while it is full.
-    let held = until("SIZE ", &mut seen).then(|| run_shmem(pid));
+    // The command waits before it fills the workspace and while it is full;
+    // at the bound, the reading waits for what it says it wrote. Before the
+    // fill nothing says what to wait for: that reading, a few pages, can
+    // stay that many pages low under load (0 or 20480 of 24576 seen), which
+    // overstates the charge by as much, far less than the fill.
+    let held = until("SIZE ", &mut seen).then(|| run_shmem_settled(pid, 0));
     let _ = stdin.write_all(b"fill\n");
-    let full = until("FILLED ", &mut seen).then(|| run_shmem(pid));
+    let full = until("FILLED ", &mut seen).then(|| shmem_when_filled(pid, &seen, held.as_deref()));
     let _ = stdin.write_all(b"go on\n");
     drop(stdin);
     let _ = stderr.read_to_string(&mut seen);
@@ -6142,7 +6453,7 @@ fn native_bounds_what_the_command_writes_in_a_copy_workspace() {
         held.unwrap_or_else(|| panic!("never started: {seen}")),
         full.unwrap_or_else(|| panic!("never full: {seen}")),
     );
-    assert_filled_to_the_bound_in_memory(&seen, held, full);
+    assert_filled_to_the_bound_in_memory(&seen, &held, &full);
     assert_eq!(status.code(), Some(0), "{seen}");
     assert_eq!(line_of(&seen, "SMALL "), "small", "{seen}");
     let created: u64 = line_of(&seen, "CREATED ").parse().unwrap_or(u64::MAX);

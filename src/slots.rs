@@ -911,8 +911,20 @@ pub fn take(
     slots: &Path,
     usable: &dyn Fn(u32, u32) -> Result<(), String>,
 ) -> Result<(Slot, Taken), String> {
+    take_with(&Processes::read()?, uids, gids, runs, slots, usable)
+}
+
+/// [`take`] with the host's processes read already: `procs`, one reading
+/// of `/proc` for the whole take.
+fn take_with(
+    procs: &Processes,
+    uids: Range,
+    gids: Range,
+    runs: &Path,
+    slots: &Path,
+    usable: &dyn Fn(u32, u32) -> Result<(), String>,
+) -> Result<(Slot, Taken), String> {
     let n = count(uids, gids);
-    let procs = Processes::read()?;
     let dir = open_dir(slots)?;
     let mut seen = Taken {
         others_in_range: procs.in_ranges(uids, gids, n),
@@ -935,7 +947,7 @@ pub fn take(
             // A slot that cannot be judged (its runs directory unreadable)
             // stays out of use too, and the next is tried.
             State::Busy(theirs) => {
-                if !matches!(left(&procs, &theirs, uid, gid), Ok(None)) {
+                if !matches!(left(procs, &theirs, uid, gid), Ok(None)) {
                     seen.quarantined.push(uid);
                     continue;
                 }
@@ -1776,6 +1788,112 @@ mod tests {
         p.add(&[5; 4], &[200_000; 4]); // a group of the range
         p.add(&[5; 4], &[1; 4]); // not of the ranges
         assert_eq!(p.in_ranges((100_000, 10), (200_000, 10), 2), 2);
+    }
+
+    /// A fake thread's user IDs, group IDs and supplementary groups.
+    type Thread<'a> = ([u32; 4], [u32; 4], &'a [u32]);
+
+    /// A fake `/proc` at `proc` for [`take_with`]: process `pid`, its
+    /// threads' status files `threads` (user IDs, group IDs, supplementary
+    /// groups).
+    fn fake_process(proc: &Path, pid: u32, threads: &[Thread]) {
+        for (n, (u, g, groups)) in threads.iter().enumerate() {
+            let task = proc.join(format!("{pid}/task/{}", pid as usize + n));
+            std::fs::create_dir_all(&task).unwrap_or_else(|e| panic!("{e}"));
+            let list = |ids: &[u32]| {
+                ids.iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            };
+            let groups: Vec<String> = groups.iter().map(u32::to_string).collect();
+            std::fs::write(
+                task.join("status"),
+                format!(
+                    "Name:\tfake\nUid:\t{}\nGid:\t{}\nGroups:\t{}\n",
+                    list(u),
+                    list(g),
+                    groups.join(" ")
+                ),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+
+    /// [`take_with`] over a fake `/proc` built by `setup` and fresh slots
+    /// and runs directories, with the first `held` slots locked by another
+    /// open file, as a live run holds them: the slot taken and what was
+    /// seen.
+    fn take_over(name: &str, held: u32, setup: &dyn Fn(&Path)) -> (u32, Taken) {
+        let tmp = std::env::temp_dir().join(format!("playpen-take-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proc = tmp.join("proc");
+        std::fs::create_dir_all(&proc).unwrap_or_else(|e| panic!("{e}"));
+        // This process, as a reading of the real /proc has one.
+        fake_process(&proc, 1, &[([1000; 4], [1000; 4], &[])]);
+        setup(&proc);
+        let procs = Processes::read_in(&proc).unwrap_or_else(|e| panic!("{e}"));
+        let (slots, runs) = (tmp.join("slots"), tmp.join("runs"));
+        let dir = open_dir(&slots).unwrap_or_else(|e| panic!("{e}"));
+        let holds: Vec<File> = (0..held)
+            .map(|k| {
+                lock(&dir, ids(TAKE_RANGE, TAKE_RANGE, k).0)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .unwrap_or_else(|| panic!("slot {k} is locked"))
+            })
+            .collect();
+        let taken = take_with(
+            &procs,
+            TAKE_RANGE,
+            TAKE_RANGE,
+            &runs,
+            &slots,
+            &|_, _| Ok(()),
+        );
+        drop(holds);
+        let _ = std::fs::remove_dir_all(&tmp);
+        let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+        (slot.uid, seen)
+    }
+
+    /// IDs no process of the fake `/proc` runs as unless a test says so:
+    /// 16 slots, from 4,000,000,015 down.
+    const TAKE_RANGE: Range = (4_000_000_000, 16);
+
+    /// With no process running as a slot's IDs, the first slot not held
+    /// is taken and none is called in use elsewhere: slot 0, and slot 8
+    /// after 8 held ones (bn-1dhv, review th-vjpvl1). A phantom skip, a
+    /// free slot taken for in use, fails here; the native suite cannot
+    /// tell one from another run's process.
+    #[test]
+    fn a_slot_no_process_runs_as_is_taken() {
+        for held in [0, 8] {
+            let (uid, seen) = take_over(&format!("free{held}"), held, &|_| ());
+            let (want, _) = ids(TAKE_RANGE, TAKE_RANGE, held);
+            assert_eq!(uid, want, "{seen:?}");
+            assert_eq!(seen.in_use_elsewhere, Vec::<u32>::new(), "{seen:?}");
+            assert_eq!(seen.busy, held, "{seen:?}");
+            assert_eq!(seen.quarantined, Vec::<u32>::new(), "{seen:?}");
+        }
+    }
+
+    /// A slot whose IDs a process runs as is skipped and called in use
+    /// elsewhere, and the next is taken: a process running as both of
+    /// slot 0's IDs, a thread of another process whose user ID alone is
+    /// slot 0's, and one holding slot 0's group as a supplementary group
+    /// only, as `runs_as` counts them.
+    #[test]
+    fn a_slot_a_process_runs_as_is_skipped() {
+        let (u0, g0) = ids(TAKE_RANGE, TAKE_RANGE, 0);
+        let both: &[Thread] = &[([u0; 4], [g0; 4], &[])];
+        let thread_uid: &[Thread] = &[([7; 4], [7; 4], &[]), ([7, u0, 7, 7], [7; 4], &[])];
+        let group: &[Thread] = &[([7; 4], [7; 4], &[3, g0])];
+        for (name, threads) in [("both", both), ("thread-uid", thread_uid), ("group", group)] {
+            let (uid, seen) = take_over(name, 0, &|p| fake_process(p, 40, threads));
+            assert_eq!(seen.in_use_elsewhere, vec![u0], "{name}: {seen:?}");
+            assert_eq!(uid, ids(TAKE_RANGE, TAKE_RANGE, 1).0, "{name}: {seen:?}");
+            assert_eq!(seen.busy, 0, "{name}: {seen:?}");
+        }
     }
 
     #[test]
