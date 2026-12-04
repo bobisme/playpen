@@ -257,6 +257,55 @@ pub fn substitutes(found: Unreadable) -> Result<Vec<Object>, String> {
     Ok(files)
 }
 
+/// This playpen's own executable, when the private root of a command with
+/// a subordinate ID shows it and that ID could not run it (bn-2y72).
+///
+/// The README's group-only install (`/usr/local/bin/playpen`, mode 0750,
+/// group `playpen-users`) leaves the command's ID, which is in no group of
+/// the caller's, without execute permission. Whatever runs playpen inside
+/// the run (`playpen doctor`'s filter probe, the `--fixture` helper, a test
+/// that runs `playpen probe`) would then get `EACCES`. Stage I shows a copy
+/// of it at its path instead, mode 0555 on a tmpfs of the run's own mount
+/// namespace ([`crate::root`]); the security argument is in docs/DESIGN.md
+/// "The run's copy of playpen".
+///
+/// `None` when the binary runs for others already, the root does not show
+/// it (not under `/usr` or a shown directory, and in no grant), a grant
+/// substitutes it already, or `/proc/self/exe` is not the file at its path
+/// any more (replaced since this process started).
+#[must_use]
+pub fn own_copy(grants: &[Object], substitutes: &[Object]) -> Option<Object> {
+    let path = std::fs::canonicalize("/proc/self/exe").ok()?;
+    let running = std::fs::metadata("/proc/self/exe").ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if (meta.dev(), meta.ino()) != (running.dev(), running.ino()) {
+        return None;
+    }
+    own_copy_of(path, &meta, grants, substitutes)
+}
+
+/// [`own_copy`]'s choice for the executable at canonical `path`.
+fn own_copy_of(
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+    grants: &[Object],
+    substitutes: &[Object],
+) -> Option<Object> {
+    let shown = SHOWN.iter().any(|s| path.starts_with(s))
+        || grants.iter().any(|g| path.starts_with(&g.path));
+    (meta.is_file()
+        && !runnable_by_others(meta.permissions().mode())
+        && shown
+        && !substitutes.iter().any(|s| s.path == path))
+    .then(|| Object::at(path, meta))
+}
+
+/// Whether others can run a file with `mode`.
+#[must_use]
+pub const fn runnable_by_others(mode: u32) -> bool {
+    mode & 0o001 != 0
+}
+
 /// Scans every grant and returns the files to substitute.
 ///
 /// # Errors
@@ -311,6 +360,53 @@ mod tests {
             e.contains("12 granted directories") && e.contains("and 2 more"),
             "{e}"
         );
+    }
+
+    /// The run's copy of playpen (bn-2y72) is made only where the root shows
+    /// a binary that others cannot run and no grant substitutes already.
+    #[test]
+    fn the_own_copy_is_made_only_for_a_shown_binary_others_cannot_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("playpen-own-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let file = dir.join("playpen");
+        std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{e}"));
+        let meta = |mode: u32| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode))
+                .unwrap_or_else(|e| panic!("{e}"));
+            std::fs::metadata(&file).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let grant = Object::at(
+            dir.clone(),
+            &std::fs::metadata(&dir).unwrap_or_else(|e| panic!("{e}")),
+        );
+        let grants = std::slice::from_ref(&grant);
+        // Shown through a grant, group-only: copied.
+        let got = own_copy_of(file.clone(), &meta(0o750), grants, &[]);
+        assert_eq!(got.map(|o| o.path), Some(file.clone()));
+        // Others may run it, or may run it without reading it: no copy.
+        assert_eq!(own_copy_of(file.clone(), &meta(0o755), grants, &[]), None);
+        assert_eq!(own_copy_of(file.clone(), &meta(0o711), grants, &[]), None);
+        // Readable but not runnable by others: copied.
+        assert!(own_copy_of(file.clone(), &meta(0o754), grants, &[]).is_some());
+        // Not in the root: nothing to show.
+        assert_eq!(own_copy_of(file.clone(), &meta(0o750), &[], &[]), None);
+        // A grant's substitute shows it already.
+        let sub = Object::at(file.clone(), &meta(0o750));
+        assert_eq!(
+            own_copy_of(
+                file.clone(),
+                &meta(0o750),
+                grants,
+                std::slice::from_ref(&sub)
+            ),
+            None
+        );
+        // Under a directory the root shows, without a grant: copied.
+        let usr = PathBuf::from("/usr/local/bin/playpen");
+        assert!(own_copy_of(usr, &meta(0o750), &[], &[]).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

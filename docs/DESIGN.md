@@ -979,6 +979,85 @@ the binary executable by a group only (README "Install"): in the guests a
 user outside the group could not execute it (`runuser: failed to execute
 /usr/local/bin/playpen: Permission denied`).
 
+### The run's copy of playpen in a group-only install (bn-2y72)
+
+In the group-only install the command's subordinate ID is in no group of
+the caller's, so it cannot execute `/usr/local/bin/playpen` either. Some
+things run playpen itself inside a native run, as that ID:
+
+| What | Runs as | Needs execute? |
+| --- | --- | --- |
+| `doctor`'s "native system call filter" (`playpen probe syscalls` in a native run) | the subordinate ID | yes: it failed, `cannot run /usr/local/bin/playpen: Permission denied` |
+| the `--fixture` helper, which X starts after Landlock | the subordinate ID under `--profile native` | yes: `cannot start HTTP fixture: Permission denied` |
+| qualify's NET-03 cases (`tests/native.rs`), where `sh` runs the playpen under test | the subordinate ID | yes: `sh: exec: /usr/local/bin/playpen: Permission denied`, exit 126 |
+| `doctor`'s other probes, run's `cleanup` at launch, `overlay.rs`'s ID-mapping check, `qualify`'s `doctor` and routed-peer runs, the request for `playpen-qualify` | the caller (default-profile commands run as the caller, with the caller's groups) | no |
+| the fake-host tests (OBJ-02) | fake user 1000, started by `setpriv`, which still holds its capabilities at that exec | no |
+
+The other qualify rows failed only because cargo's run of the suite
+failed as a whole ("cargo exited 101 after reporting ok").
+
+When a native run's command has a subordinate ID, the private root shows
+this playpen's executable, and that ID could not run it (its mode has no
+execute bit for others), stage I shows a copy at the same path
+([`crate::grants::own_copy`], `root::mount_own_copy`). P picks the file:
+the canonical path of `/proc/self/exe`, only while that path is still the
+running file. I opens it by that path following no link, checks it is
+the device and inode P saw, and reads it: I still has the caller's
+groups. The copy is mode 0555 on a tmpfs of its own, bound read-only over
+the path, and the tmpfs is detached. `--fixture`'s helper runs that path
+instead of `/proc/self/exe`. The run's start lines say so: "PATH is not
+executable by your subordinate ID: the command sees a copy of it there,
+the same bytes, which that ID can run".
+
+Why this is safe:
+
+- Non-members get nothing. The copy lives in the run's mount namespace.
+  Only the run's own processes see it; another user cannot join that
+  namespace or reach it through `/proc/PID/root` (both need access to the
+  run's processes, which belong to the caller and the caller's
+  subordinate IDs). The host's file keeps its mode and group.
+- The copy adds no authority. `AppArmor` attaches `playpen` by path, so
+  the copy is at the path a 0755 install has, and the same rules apply:
+  the command, and what it runs, are `playpen//&playpen//command`, which
+  denies user namespaces, as for a 0755 install (qualify passed every row
+  that way on Ubuntu 26.04 HWE in bn-7t0). The command could already run
+  any bytes it can read: in a native run on this host a Python command
+  copied `/usr/bin/true` into a memfd and executed it (status 0). Playpen's
+  bytes are not secret; its authority is the path, and that stays inside
+  the run.
+- The probe checks the filter the command gets. Nothing about the exec
+  changes: X installs Landlock, asks for the stack and installs the filter,
+  then executes the command by its path. Only the file at the path differs,
+  and it is the same bytes. The doctor's verdict
+  (`doctor::syscall_filter_verdict`) is unchanged; run on a probe without
+  the filter it fails (`tests/native.rs`,
+  `the_filter_verdict_fails_a_probe_that_ran_without_the_filter`).
+- Landlock: the native rules give `/usr` read and execute. A path walk
+  from the copy crosses its mount to the `/usr` bind, so the rule covers
+  it; a grant's rules cover a copy in a grant the same way.
+
+Options weighed and not taken:
+
+- Probing in-process, in X after the filter and Landlock, with no exec.
+  The `AppArmor` stack is an exec-time request (change_onexec), so the
+  probe would run as `playpen`, with its userns grant: a weaker
+  confinement than the command's. It would also need a special run mode
+  per probe, and covers neither the fixture helper, which must be its own
+  process and before the filter, nor a command that runs playpen in turn.
+- A memfd copy executed by descriptor. It has no path, so a command that
+  runs playpen in turn (`sh -c 'exec playpen …'`) cannot reach it, and
+  `AppArmor` must name a deleted file at exec; without `mediate_deleted`
+  in the profile that may be refused ("Failed name lookup - deleted
+  entry"). That could not be checked here (no `AppArmor` on this host).
+
+Cost, measured on this host under load: copying the 3.9 MB release binary
+to a tmpfs took 0.5 to 1 ms; for the 94 MB debug binary 44 to 53 ms,
+and a fake-host native launch of `playpen version` took 222 to 230 ms
+median with the copy against 205 to 220 ms without (15 launches each,
+two rounds). The copy is made only where it is needed: a 0755 install
+runs the host's file as before. Its pages are charged to the run's memory
+group.
+
 ### The test-only profile `playpen-qualify` (bn-3r94)
 
 `playpen qualify` is Playpen itself, so under the profile it runs as

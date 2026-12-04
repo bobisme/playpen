@@ -350,6 +350,7 @@ mod tests {
             native,
             grants: i.ro.iter().map(|p| object(p)).collect(),
             substitutes: i.copies.iter().map(|p| object(p)).collect(),
+            own_copy: None,
             workspace: i.workspace.as_ref().map(|(_, p, _)| object(p)),
             workspace_kind: match i.workspace {
                 Some((true, ..)) => crate::workspace::Kind::Overlay,

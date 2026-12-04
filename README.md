@@ -1004,6 +1004,15 @@ The install command above sets the mode to 0755 and the group to root
 again. After each install or upgrade, run the `chgrp` and `chmod` lines
 again, or the binary (and so its user namespaces) is open to every user.
 
+`playpen doctor` and `playpen qualify` work in this mode; do not open
+the binary to other users for them. The command of a native run has a
+subordinate ID, which is not in the group and cannot execute the
+binary. Where the command would run playpen itself (`doctor`'s system
+call filter probe, the `--fixture` helper, `qualify`'s NET-03 cases), the
+run shows it a copy of the binary at the same path, the same bytes, which
+that ID can run. The copy exists only inside that run (DESIGN.md, "The
+run's copy of playpen in a group-only install").
+
 On Arch, `newuidmap` is in the base system and no profile is needed:
 
 ```sh

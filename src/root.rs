@@ -18,7 +18,10 @@
 //! - a new `/proc` of the run's PID namespace;
 //! - `/tmp`, `/var/tmp` and the command's home, each its own tmpfs,
 //!   so what the command writes there stays off the root tmpfs. tmpfs pages
-//!   are charged to the writer's memory cgroup.
+//!   are charged to the writer's memory cgroup;
+//! - where the command's subordinate ID could not run this playpen's
+//!   executable and the root shows it, a copy of it at its path, mode
+//!   0555 ([`crate::grants::own_copy`]; bn-2y72).
 //!
 //! The home is at the caller's own home path ([`home_for`]; bn-vsa), so
 //! toolchains granted later at their host paths beneath it are found the
@@ -283,6 +286,9 @@ pub struct Grants<'a> {
     /// With `--pass-broker`: the host directory of the run's broker
     /// socket, bound read-only at [`crate::broker::NATIVE_DIR`] (bn-y5f).
     pub broker: Option<&'a std::path::Path>,
+    /// This playpen's executable, which the command's ID could not run:
+    /// shown as a copy it can run ([`crate::grants::own_copy`]; bn-2y72).
+    pub own: Option<&'a crate::grants::Object>,
 }
 
 /// Where readable copies are made before they are bound into place: a
@@ -332,6 +338,7 @@ fn at_build(path: &std::path::Path) -> String {
 struct Held {
     grants: Vec<(std::os::fd::OwnedFd, bool)>,
     substitutes: Vec<fs::File>,
+    own: Option<fs::File>,
 }
 
 impl Held {
@@ -343,6 +350,7 @@ impl Held {
         let mut held = Self {
             grants: Vec::new(),
             substitutes: Vec::new(),
+            own: None,
         };
         let root = fs::File::open("/").map_err(|e| err("open /", e))?;
         for g in grants.paths {
@@ -412,8 +420,75 @@ impl Held {
             )?;
             held.substitutes.push(file);
         }
+        if let Some(own) = grants.own {
+            held.own = Some(open_own(&root, own)?);
+        }
         Ok(held)
     }
+}
+
+/// Opens this playpen's executable for its copy (bn-2y72): from `/`
+/// following no link (P gave its canonical path), the object P checked, a
+/// regular file, then read through that descriptor. Stage I still has the
+/// caller's groups here, so a group-only install is readable.
+fn open_own(root: &fs::File, own: &crate::grants::Object) -> Result<fs::File, String> {
+    use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+    let shown = own.path.display();
+    let fd = openat2(
+        root,
+        own.path.as_path(),
+        OpenHow::new()
+            .flags(OFlag::O_PATH | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW)
+            .resolve(ResolveFlag::RESOLVE_NO_SYMLINKS | ResolveFlag::RESOLVE_NO_MAGICLINKS),
+    )
+    .map_err(|e| err(&format!("open {shown} without following a link"), e))?;
+    let st = same_object(&fd, own)?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(err(&format!("{shown}"), "not a regular file"));
+    }
+    let file =
+        fs::File::open(fd_path(&fd)).map_err(|e| err(&format!("open {shown} for reading"), e))?;
+    same_object(
+        &std::os::fd::OwnedFd::from(file.try_clone().map_err(|e| err("dup", e))?),
+        own,
+    )?;
+    Ok(file)
+}
+
+/// Where the copy of this playpen is made before it is bound into place:
+/// a tmpfs of its own, detached once it is.
+const OWN_COPY: &str = "/.playpen-self";
+
+/// Shows a copy of this playpen's executable at its path, mode 0555, read
+/// only, on a tmpfs of the run's mount namespace (bn-2y72). The command's
+/// ID can run it where it could not run the host's file. It is the same
+/// bytes: the size P saw is read in full and nothing more.
+fn mount_own_copy(own: &crate::grants::Object, mut source: &fs::File) -> Result<(), String> {
+    let shown = own.path.display();
+    let size = source
+        .metadata()
+        .map_err(|e| err(&format!("stat {shown}"), e))?
+        .len();
+    let staging = format!("{BUILD}{OWN_COPY}");
+    mkdir(&staging, 0o755)?;
+    tmpfs(&staging, &format!("size={},mode=0755", size + 1024 * 1024))?;
+    let copy = format!("{staging}/playpen");
+    let mut out = fs::File::create(&copy).map_err(|e| err(&format!("create {copy}"), e))?;
+    let read = std::io::copy(&mut std::io::Read::take(&mut source, size + 1), &mut out)
+        .map_err(|e| err(&format!("copy {shown}"), e))?;
+    if read != size {
+        return Err(err(
+            &format!("copy {shown}"),
+            format!("{read} bytes read, {size} expected; it changed while it was copied"),
+        ));
+    }
+    drop(out);
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o555))
+        .map_err(|e| err(&format!("chmod the copy of {shown}"), e))?;
+    bind_ro(&copy, &at_build(&own.path))?;
+    umount2(staging.as_str(), MntFlags::MNT_DETACH)
+        .map_err(|e| err("detach the copy's tmpfs", e))?;
+    fs::remove_dir(&staging).map_err(|e| err(&format!("remove {staging}"), e))
 }
 
 /// Refuses an object that is not the one P checked.
@@ -743,6 +818,10 @@ pub fn enter(
     )
     .map_err(|e| err("chown the home", e))?;
     mount_grants(grants, &held, owner, home)?;
+    // After the grants: one of them may hold it.
+    if let (Some(own), Some(source)) = (grants.own, &held.own) {
+        mount_own_copy(own, source)?;
+    }
     if let Some((dir, f)) = &broker {
         mkdir(&at("/run"), 0o755)?;
         mkdir(&at(crate::broker::NATIVE_DIR), 0o755)?;
@@ -904,6 +983,7 @@ mod tests {
             paths: &grants,
             substitutes: &subs,
             broker: None,
+            own: None,
         })
         .map(|_| ())
     }

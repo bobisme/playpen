@@ -943,6 +943,19 @@ if [ -u /usr/bin/newuidmap ] || [ -u /usr/bin/newgidmap ]; then
     setcap cap_setgid=ep "$DIR/idmap/newgidmap"
     export PLAYPEN_NEWUIDMAP="$DIR/idmap/newuidmap" PLAYPEN_NEWGIDMAP="$DIR/idmap/newgidmap"
 fi
+# The README's group-only install (bn-2y72): playpen at
+# /usr/local/bin/playpen, owned by root and the group $FAKE_INSTALL_GROUP,
+# mode 0750. An overlay on /usr itself (not below it, which the private
+# root refuses) adds it; its upper layer is made first, as this root
+# cannot write in the host's directories.
+if [ -n "$FAKE_INSTALL_GROUP" ]; then
+    mkdir -p "$DIR/usr-upper/local/bin" "$DIR/usr-work"
+    cp "$BIN" "$DIR/usr-upper/local/bin/playpen"
+    chown "0:$FAKE_INSTALL_GROUP" "$DIR/usr-upper/local/bin/playpen"
+    chmod 0750 "$DIR/usr-upper/local/bin/playpen"
+    mount -t overlay overlay -o "lowerdir=/usr,upperdir=$DIR/usr-upper,workdir=$DIR/usr-work" /usr
+    BIN=/usr/local/bin/playpen
+fi
 ip link set lo up
 ip link add dummy0 type dummy
 ip addr add 192.0.2.10/24 dev dummy0
@@ -1419,6 +1432,110 @@ fn a_workload_group_the_caller_also_holds_is_refused() {
         "{}",
         text(&out.stdout)
     );
+}
+
+/// The README's group-only install (bn-2y72): playpen at
+/// `/usr/local/bin/playpen`, root's and group 1500's, mode 0750, run by a
+/// member of the group. The command's subordinate ID is in no group of the
+/// caller's and could not run that file (`EACCES`, exit 126 from `sh`).
+/// Each way playpen runs itself inside a native run then works, from the
+/// run's copy of it:
+/// - the run `playpen doctor`'s filter probe makes for an installed
+///   playpen (no grant, the root shows it), whose answers pass the
+///   doctor's own verdict;
+/// - a command that runs it in turn, as the NET-03 tests do;
+/// - the `--fixture` helper, which starts and reports its address.
+///
+/// The fake host stands in for root: the binary, the group and the
+/// subordinate IDs are the fake host's.
+#[test]
+fn group_only_install_runs_the_filter_probe_and_the_fixture_from_a_copy() {
+    let Some(host) = FakeHost::new("group-only") else {
+        return;
+    };
+    let installed = "/usr/local/bin/playpen";
+    let fake_group = [("FAKE_INSTALL_GROUP", "1500")];
+    let member = "--groups=1500";
+    let copy_line = format!("{installed} is not executable by your subordinate ID");
+    // The probe as `playpen doctor` runs it for an installed playpen.
+    let direct = [
+        "run",
+        "--profile",
+        "native",
+        "--no-network",
+        "--",
+        installed,
+        "probe",
+        "syscalls",
+    ];
+    // The probe as a command runs it in turn.
+    let nested = [
+        "run",
+        "--profile",
+        "native",
+        "--no-network",
+        "--",
+        "sh",
+        "-c",
+        "exec /usr/local/bin/playpen probe syscalls",
+    ];
+    for (what, args) in [("direct", &direct), ("nested", &nested)] {
+        let out = host.run_env(member, &fake_group, args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{what}: {stdout}{stderr}");
+        assert!(stderr.contains(&copy_line), "{what}: {stderr}");
+        let verdict = playpen::doctor::syscall_filter_verdict(&stdout);
+        assert!(verdict.is_ok(), "{what}: {verdict:?}\n{stdout}{stderr}");
+    }
+    // The fixture helper, which X starts as the command's ID.
+    let fixture = host.path("fixture.json");
+    std::fs::write(
+        &fixture,
+        r#"{"method":"GET","path":"/x","status":200,"body":"ok"}"#,
+    )
+    .unwrap_or_else(|e| panic!("cannot write the fixture: {e}"));
+    let fixture = fixture.display().to_string();
+    let out = host.run_env(
+        member,
+        &fake_group,
+        &[
+            "run",
+            "--profile",
+            "native",
+            "--no-network",
+            "--fixture",
+            &fixture,
+            "--",
+            "sh",
+            "-c",
+            "echo \"url=$PLAYPEN_FIXTURE_URL\"",
+        ],
+    );
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "fixture: {stdout}{stderr}");
+    assert!(
+        line_of(&stdout, "url=").starts_with("http://127.0.0.1:"),
+        "fixture: {stdout}{stderr}"
+    );
+}
+
+/// The doctor's filter verdict is a real check (bn-2y72): the same probe
+/// run without the filter, under the default profile, fails it, naming the
+/// calls the filter would have refused.
+#[test]
+fn the_filter_verdict_fails_a_probe_that_ran_without_the_filter() {
+    require_native!();
+    let out = run(
+        "default",
+        &["--no-network", "--", bin(), "probe", "syscalls"],
+    );
+    let stdout = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let verdict = playpen::doctor::syscall_filter_verdict(&stdout);
+    let wrong = verdict.expect_err("a probe without the filter passed the verdict");
+    for call in ["status", "keyctl", "clone3", "socket_packet"] {
+        assert!(wrong.contains(&format!("{call}: ")), "{call}: {wrong}");
+    }
 }
 
 /// Which of `bin`, `lib`, `lib64` and `sbin` the host has, as links or
@@ -3753,6 +3870,22 @@ fn file_id(path: &str) -> String {
     format!("{}:{}", m.dev(), m.ino())
 }
 
+/// The SHA-256 of the file at `path`, in hex, as `sha256sum` prints it.
+/// The tests that run playpen inside a native run compare the bytes the
+/// command runs with the playpen under test: in a group-only install the
+/// command runs the run's copy of it, another file (bn-2y72).
+fn file_digest(path: &str) -> String {
+    use sha2::Digest as _;
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    sha2::Sha256::digest(&bytes)
+        .iter()
+        .fold(String::new(), |mut hex, b| {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+            hex
+        })
+}
+
 /// A playpen the private root shows is run at its own path, with no grant;
 /// one in the build directory is granted read-only (bn-23ce). A file under
 /// `/usr` stands in for an installed playpen: no root, no copy under `/usr`
@@ -3791,8 +3924,8 @@ fn syscall_answers(profile: &str) -> std::collections::BTreeMap<String, String> 
     };
     let mut args = vec!["--no-network"];
     args.extend(grant.iter().map(String::as_str));
-    // The command says which file it runs, then runs it.
-    let script = "echo \"probe=$(stat -L -c %d:%i \"$1\")\" >&2; exec \"$@\"";
+    // The command says what file it runs, by its bytes, then runs it.
+    let script = "echo \"probe=$(sha256sum < \"$1\" | cut -d' ' -f1)\" >&2; exec \"$@\"";
     args.extend(["--", "sh", "-c", script, "sh", &probe, "probe", "syscalls"]);
     let out = run(profile, &args);
     assert_eq!(
@@ -3803,7 +3936,7 @@ fn syscall_answers(profile: &str) -> std::collections::BTreeMap<String, String> 
     );
     assert_eq!(
         line_of(&text(&out.stderr), "probe="),
-        file_id(bin()),
+        file_digest(bin()),
         "{profile}: the probe is not the playpen under test"
     );
     text(&out.stdout)
@@ -4208,7 +4341,7 @@ fn native_cannot_connect_to_host_unix_sockets_and_connects_to_its_own() {
     let script = "i=0; while [ ! -e \"$1/ready\" ]; do i=$((i+1)); [ $i -gt 1200 ] && exit 3; sleep 0.05; done\n\
         if [ -S \"$2\" ]; then echo in_grant=socket >&2; else echo in_grant=absent >&2; fi\n\
         if [ -e \"$3\" ]; then echo outside=present >&2; else echo outside=absent >&2; fi\n\
-        echo \"probe=$(stat -L -c %d:%i \"$4\")\" >&2\n\
+        echo \"probe=$(sha256sum < \"$4\" | cut -d' ' -f1)\" >&2\n\
         shift 3; exec \"$@\"";
     let (reach, probe) = reach_playpen(bin());
     let mut cmd = Command::new(bin());
@@ -4250,7 +4383,7 @@ fn native_cannot_connect_to_host_unix_sockets_and_connects_to_its_own() {
     assert_eq!(line_of(&stderr, "in_grant="), "socket", "{stderr}");
     assert_eq!(line_of(&stderr, "outside="), "absent", "{stderr}");
     // The probe the command ran is the playpen under test.
-    assert_eq!(line_of(&stderr, "probe="), file_id(bin()), "{stderr}");
+    assert_eq!(line_of(&stderr, "probe="), file_digest(bin()), "{stderr}");
     for (t, errno, why) in [
         // Visible, refused by Landlock's RESOLVE_UNIX.
         (&in_grant, "EACCES", "in a --ro grant"),

@@ -826,6 +826,9 @@ struct Checked {
     grants: Vec<crate::grants::Object>,
     /// Files in the grants shown as readable copies.
     substitutes: Vec<crate::grants::Object>,
+    /// This playpen's executable, shown as a copy the command's ID can
+    /// run ([`crate::grants::own_copy`]; bn-2y72).
+    own_copy: Option<crate::grants::Object>,
     /// `--workspace-copy` or `--workspace-overlay`, canonical.
     workspace: Option<crate::grants::Object>,
     /// Which of the two.
@@ -1359,6 +1362,7 @@ struct NativeInputs {
     env: Vec<crate::environ::EnvArg>,
     grants: Vec<crate::grants::Object>,
     substitutes: Vec<crate::grants::Object>,
+    own_copy: Option<crate::grants::Object>,
     workspace: Option<crate::grants::Object>,
     workspace_kind: crate::workspace::Kind,
     write_max: Option<crate::overlay::Bound>,
@@ -1368,6 +1372,11 @@ struct NativeInputs {
 fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, String> {
     let env = parse_env(&args.env)?;
     let (grants, substitutes) = check_grants(args, subordinate)?;
+    // Under the native profile only: the default profile has no private
+    // root, and with --identity caller the command runs with your groups.
+    let own_copy = (args.profile == Profile::Native && subordinate)
+        .then(|| crate::grants::own_copy(&grants, &substitutes))
+        .flatten();
     let (workspace, workspace_kind) = check_workspace(args, &grants)?;
     let limits = check_limits(args)?;
     let write_max = check_write_max(args, workspace.is_some(), limits.as_ref())?;
@@ -1375,6 +1384,7 @@ fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, Stri
         env,
         grants,
         substitutes,
+        own_copy,
         workspace,
         workspace_kind,
         write_max,
@@ -2092,6 +2102,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         native: args.profile == Profile::Native,
         grants: inputs.grants,
         substitutes: inputs.substitutes,
+        own_copy: inputs.own_copy,
         workspace: inputs.workspace,
         workspace_kind: inputs.workspace_kind,
         write_max: inputs.write_max,
@@ -2449,6 +2460,12 @@ fn native_root_clauses(c: &Checked, args: &RunArgs) -> Vec<String> {
             );
         }
         out.push(line);
+    }
+    if let Some(own) = &c.own_copy {
+        out.push(format!(
+            "{} is not executable by your subordinate ID: the command sees a copy of it there, the same bytes, which that ID can run",
+            own.path.display()
+        ));
     }
     if let Some(w) = &c.workspace {
         out.push(match c.workspace_kind {
@@ -3480,6 +3497,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         native: checked.native,
         grants: checked.grants.clone(),
         substitutes: checked.substitutes.clone(),
+        own_copy: checked.own_copy.clone(),
         workspace: workspace.as_ref().map(|(run, _)| sandbox::WorkspacePlan {
             host: run_host(checked.workspace.as_ref()),
             copy: run.tree.clone(),

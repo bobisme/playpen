@@ -818,11 +818,30 @@ fn syscall_filter_check() -> Check {
         Ok(out) => out,
         Err(e) => return fail(e),
     };
+    match syscall_filter_verdict(&out) {
+        Ok(detail) => Check {
+            name,
+            ok: true,
+            detail,
+        },
+        Err(e) => fail(e),
+    }
+}
+
+/// The filter check's verdict on what `playpen probe syscalls` printed.
+///
+/// `Ok` with the check's detail only when every answer is the one
+/// [`crate::probe::NATIVE_FILTER_ANSWERS`] has, `Err` naming each one that
+/// is not. A probe that ran without the filter fails it (bn-2y72).
+///
+/// # Errors
+/// An unreadable line, or a wrong or missing answer.
+pub fn syscall_filter_verdict(out: &str) -> Result<String, String> {
     let mut got = Vec::new();
     for line in out.lines() {
         match serde_json::from_str::<serde_json::Value>(line) {
             Ok(v) => got.push(crate::probe::syscall_answer(&v)),
-            Err(e) => return fail(format!("unreadable probe line {line:?}: {e}")),
+            Err(e) => return Err(format!("unreadable probe line {line:?}: {e}")),
         }
     }
     let wrong = crate::probe::NATIVE_FILTER_ANSWERS
@@ -837,16 +856,12 @@ fn syscall_filter_check() -> Check {
         })
         .collect::<Vec<_>>();
     if wrong.is_empty() {
-        Check {
-            name,
-            ok: true,
-            detail: format!(
-                "{} calls and socket families answered as the filter decides",
-                crate::probe::NATIVE_FILTER_ANSWERS.len()
-            ),
-        }
+        Ok(format!(
+            "{} calls and socket families answered as the filter decides",
+            crate::probe::NATIVE_FILTER_ANSWERS.len()
+        ))
     } else {
-        fail(wrong.join("; "))
+        Err(wrong.join("; "))
     }
 }
 

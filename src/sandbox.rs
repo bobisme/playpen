@@ -213,6 +213,10 @@ pub struct Plan {
     /// Files in the grants shown as readable copies (empty with
     /// `--identity caller`, which reads them as the caller).
     pub substitutes: Vec<crate::grants::Object>,
+    /// With a subordinate ID: this playpen's executable when the command's
+    /// ID could not run it, shown at its path as a copy it can
+    /// ([`crate::grants::own_copy`]; bn-2y72).
+    pub own_copy: Option<crate::grants::Object>,
     /// `--workspace-copy` or `--workspace-overlay`: where the workspace goes
     /// inside and what P made for it.
     pub workspace: Option<WorkspacePlan>,
@@ -3437,6 +3441,7 @@ fn enter_native_root(
             paths: &plan.grants,
             substitutes: &plan.substitutes,
             broker: plan.broker.as_ref().and_then(|b| b.run_dir()),
+            own: plan.own_copy.as_ref(),
         },
         workspace.as_ref(),
         terminal,
@@ -4470,9 +4475,9 @@ fn apply_landlock(plan: &Plan) -> Result<Option<Vec<(PathBuf, u64)>>, String> {
         );
         if plan.fixture.is_some() {
             // The fixture helper is this binary, started after Landlock
-            // from /proc/self/exe so that it is as confined as the command:
-            // that one file, read and run.
-            rules.push(("/proc/self/exe".into(), crate::landlock::READ_EXEC));
+            // so that it is as confined as the command: that one file,
+            // read and run.
+            rules.push((own_executable(plan), crate::landlock::READ_EXEC));
         }
         return crate::landlock::restrict_native(&rules, &plan.exposed)
             .map(Some)
@@ -4482,6 +4487,16 @@ fn apply_landlock(plan: &Plan) -> Result<Option<Vec<(PathBuf, u64)>>, String> {
             .map_err(|e| format!("cannot restrict Unix socket connections with Landlock: {e}"))?;
     }
     Ok(None)
+}
+
+/// The file X runs to start this playpen again as the command's ID (the
+/// `--fixture` helper): the run's copy where the command's ID could not
+/// run the host's file (bn-2y72), otherwise `/proc/self/exe`, this
+/// process's own.
+fn own_executable(plan: &Plan) -> PathBuf {
+    plan.own_copy
+        .as_ref()
+        .map_or_else(|| PathBuf::from("/proc/self/exe"), |o| o.path.clone())
 }
 
 /// X's last steps, whichever identity it took: Landlock, job control, the
@@ -4572,7 +4587,7 @@ fn exec_command(
         }
     }
     if let Some(fixture) = &plan.fixture {
-        cmd.env("PLAYPEN_FIXTURE_URL", fixture.start()?);
+        cmd.env("PLAYPEN_FIXTURE_URL", fixture.start(&own_executable(plan))?);
     }
     if let Some(b) = &plan.broker {
         // Under the native profile the run's own socket, in the private

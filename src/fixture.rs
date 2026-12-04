@@ -58,13 +58,14 @@ impl Fixture {
 
     /// Start the helper after X has acquired the workload's full restrictions.
     /// The only descriptor the helper returns data on is its private ready pipe.
-    pub(crate) fn start(&self) -> Result<String, String> {
+    /// `exe` is this playpen as the command's ID can run it.
+    pub(crate) fn start(&self, exe: &std::path::Path) -> Result<String, String> {
         let (io, peer) = UnixStream::pair().map_err(|e| e.to_string())?;
         let timeout = Some(Duration::from_secs(5));
         io.set_read_timeout(timeout).map_err(|e| e.to_string())?;
         io.set_write_timeout(timeout).map_err(|e| e.to_string())?;
         let input = peer.try_clone().map_err(|e| e.to_string())?;
-        let mut cmd = Command::new("/proc/self/exe");
+        let mut cmd = Command::new(exe);
         // The helper reads no variable, and it runs as the command's ID: the
         // command can read its /proc/<pid>/environ, so under --profile native
         // an inherited environment would undo the allowlist (bn-vsa).
