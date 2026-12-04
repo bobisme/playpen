@@ -938,8 +938,579 @@ file and `playpen-qualify` for the bundle's. With an exported function
 branch as the user (tried before the root branch was limited to the
 keeper modes).
 
+## 9. Install, upgrade, crash recovery and removal (bn-7t0)
+
+On 2026-12-03 the `arch-lifecycle`, `ubuntu2610-lifecycle` and
+`ubuntu2604hwe-lifecycle` stages installed build A, then upgraded to
+build B, as README "Install" and "Upgrade" say, and ran each build's
+qualify. They ran in three rounds:
+- The first round had an earlier build B ("Found on the way").
+- The second round removed Playpen with the README "Uninstall" commands
+  of that day, which removed the ID locks and had no check for live
+  runs.
+- The third round ran after review th-36gktl, with the same inputs, the
+  same A and B and the same guest images. It removed Playpen with README
+  "Uninstall" as it now reads: its three stages, taken from README.md
+  (step 6). Then it stopped the user's manager (step 7).
+
+What follows is the third round, unless it says otherwise. On Ubuntu
+only the group `playpen-users` may run playpen, throughout. Each guest:
+QEMU, KVM, 12 CPUs, 16 GiB, no network device, no host share, one guest
+at a time, with at least 40 GiB available on the host before each.
+
+What qualified:
+- B qualified on all three hosts.
+- A qualified on Arch only. On both Ubuntu hosts A's qualify was
+  attempted and stopped after 30 min. That is the known hang of A's own
+  tests (the OBJ-02 fake host's `unshare`, below), which B's tests do
+  not have.
+
+`check-lifecycle:NAME` passed on all three. For A it requires a report
+of the installed A with A's source, or a stopped qualify with its dump;
+it does not require A to pass. The first round did not pass on Ubuntu
+("Found on the way"); the second and third passed on all three.
+
+| Build | What | Tarball SHA-256 | `playpen` | `apparmor/playpen` |
+|---|---|---|---|---|
+| A | trial baseline, not a release: `packaging/build-release.sh` in a clean clone at `678b527378c21883bc899552441cf5d9c21f96f9` | `e1cfc72dda1b28b6a646ae03493a1b62b6079d2e7c57a7d87dd5095b10dac509` | `518282282860816daa676059ffce6201e34a1c8e13ffa1f3024deb14cee48e79` | `981fbb952b47bab01a2c94831736f71d11bad008e2d94dc2acd5d2b50250707c` |
+| B | the prospective release: the same at `326739839efdea252ee609ac90eb47beec3bf59e` (main with bn-2y72) | `4240858858cc91d600090e05bf140213134ea375940e683a24278eef4d535b0e` | `064eb7994c85a2db3e9ebbc1661c305a5f19b659a69cdcca97070493b9c6070e` | `c7ea1a2dd5b88c27e909b3aea2669fcab5021fe5118162625dfd21fd7c9cac1a` |
+
+B's `apparmor/playpen-qualify` is `bb59d599125c15186e44f201e440f478fc7bf4134b7651274ffb515c32b859d4`,
+its `apparmor/qualify-with-test-profile.sh`
+`f45e80b0c1d2d725bf2a0e1d5e668fee984a569fc0440a2c9c79a3748c28b324`. Both
+builds are static musl (rustc 1.100.0). `verify-release.sh` passed for
+each on the host and, from root's own clone of each revision, in every
+guest. On every host the installed binaries had exactly the `playpen`
+digests above. On Ubuntu `/etc/apparmor.d/playpen` had the profile
+digests above.
+
+Inputs, fetched and checked again with `run.sh fetch verify
+workload-fetch`:
+- the Arch install medium `01bcdcf0…` and its signature;
+- 148 Arch package signatures;
+- both Ubuntu keys from two sources;
+- the signed `SHA256SUMS` of both cloud images, and the images'
+  manifests against them;
+- every signed `InRelease` of the local mirrors, each `Packages.xz`
+  against it, and each mirrored package against its index (26.04 43,
+  26.10 40);
+- the HWE kernel packages.
+
+The 26.10 image had changed since the first round: `6a412b88…`, was
+`3b7000fa…`. Eight package versions differ in its manifest, and its
+`install` is still rust-coreutils 0.12.0. 26.04 is `7b90593f…`, as
+before. `arch-install` made a new Arch disk, `cbe856c5…`, from the
+install medium and 142 signed packages. The inputs disk
+(`lifecycle-inputs.img`, `5a5083be…`) held:
+- both tarballs;
+- one git bundle with both revisions (`6166b180…`);
+- the Bones bundle of `86de2f86` (`f712859a…`);
+- the toolchain, the 483 crates of the three `Cargo.lock` files and the
+  ONNX Runtime cache.
+
+What `guest/lifecycle-root.sh` did, as root where the README says `sudo`,
+the rest as the test user under its user manager:
+
+1. Made unrelated files (`/usr/local/bin/pp-unrelated-tool`,
+   `/etc/pp-unrelated.conf`, a directory under `/usr/local/share`, and
+   the user's `~/.cache/pp-unrelated`, `~/.cache/playpen-unrelated` and
+   `/run/user/UID/pp-unrelated`). Started a root process and a user
+   process (`sleep`, under the user manager).
+2. Installed A: the tarball's digest, `verify-release.sh`, `tar -x`,
+   `sha256sum -c SHA256SUMS`, then the install. On Arch that was
+   `install -m 0755` (the binary was `755 root:root` right after). On
+   Ubuntu, with the group `playpen-users` made first and the test user in
+   it, it was the one command `install -o root -g playpen-users -m 0750`
+   (`750 root:playpen-users` right after it), then the profile with
+   `apparmor_parser -r`.
+3. Refusals: on Ubuntu, before `apt install uidmap nftables passt`, a
+   native run of `true` exited 2: `playpen: refused: --profile native
+   needs newuidmap (shadow's uidmap tools), which was not found; …` and
+   `nothing was run`. On all three, with the user's lines taken out of
+   `/etc/subuid` and `/etc/subgid`, it exited 2: `--profile native needs
+   a subordinate range for you (tester, uid …) in /etc/subuid, and there
+   is none; an administrator adds one with usermod --add-subuids …`. With
+   the README's packages and the ranges back (65536 IDs), it exited 0.
+4. Ran A's qualify with A's source (results below: passed on Arch,
+   stopped after 30 min on Ubuntu). Then started
+   `run --profile native --workspace-copy ~/work-tree --no-network -- sh
+   -c '…; exec sleep 600'`, waited until `sleep` ran as the subordinate
+   ID, and sent the launcher `SIGKILL` (exit 137). Ten seconds later no
+   process of the run was left. Its directory under
+   `~/.cache/playpen/runs` was, with 4 entries owned by the subordinate
+   ID (`tree`, its files), and so was its ID lock in
+   `/run/user/UID/playpen/slots`.
+5. Upgraded to B as README "Upgrade" says: the tarball checks and the
+   same install command again. On Ubuntu the binary was `750
+   root:playpen-users` right after it, and the new profile was loaded
+   with `apparmor_parser -r`.
+   - B's first command after `playpen version` was `playpen cleanup
+     --format json`. It exited 0. `removed` held exactly the killed run's
+     directory (`run-43333-1796354352122613360` on Arch,
+     `run-7979-1796356607879498085` on 26.10,
+     `run-7832-1796359015560974773` on 26.04 HWE), `freed` its ID, and
+     `complete` was true. No run directory and no process of a
+     subordinate ID was left.
+   - Then B qualified with B's source. On Ubuntu it ran under B's
+     `apparmor/qualify-with-test-profile.sh` (exit 0; the kernel listed
+     `playpen-qualify (enforce)` inside it and not after). The binary
+     was `750 root:playpen-users` before it, in each of the 84 (26.10)
+     and 111 (26.04 HWE) samples taken every 2 s during it, and after it
+     (84 and 91 in the second round).
+   - On Ubuntu, after it: `run --no-network -- unshare -Ur …` exited 1
+     with `unshare: unshare failed: Permission denied`, and the command's
+     label was `playpen//&playpen//command (enforce)`. `playpen doctor
+     --mode offline --format json` warned of nothing and reported `ok:
+     true`, every check and probe ok. Its `native system call filter`
+     probe, which failed in group-only mode in the first round, said `23
+     calls and socket families answered as the filter decides`.
+6. Removed Playpen with README "Uninstall" as README.md has it. `run.sh`
+   took its blocks with `uninstall-blocks.py` (README.md `39d25ae8…`)
+   onto the guest's data disk, unchanged; the guest ran them with `bash`:
+   - Stage 1, as the test user: exit 0, `playpen: stage 1 done`;
+     `cleanup` said `nothing left by killed runs`. There was no
+     `~/.cargo/bin/playpen`, so its `cargo uninstall` line did not run.
+   - Stage 2, as root: on Arch README's first root block, on Ubuntu its
+     Ubuntu block. Exit 0, with no output. The Arch guest has no `sudo`
+     (pacstrap `base`), so there a shim on `PATH` ran each `sudo` line's
+     command as root; Ubuntu used its `/usr/bin/sudo`. On Ubuntu
+     `getent group playpen-users` then found nothing.
+   - Stage 3, as the test user: exit 0, with no output.
+
+   The second round removed Playpen with the commands of that day:
+   `playpen cleanup`, `rm -r ~/.cache/playpen "/run/user/$(id -u)/playpen"`
+   (the ID locks too), `rm /usr/local/bin/playpen`, and on Ubuntu the
+   test profile check, `apparmor_parser -R`, `rm` of the profile and
+   `groupdel`. All exited 0.
+7. Stopped the user's manager: `loginctl terminate-user tester`, with
+   lingering on (`Linger=yes`), exit 0. On every host `/run/user/UID` was
+   gone 2 s later, with the ID locks in it, and `user@UID.service` was
+   `inactive`. So systemd removed the directory that Uninstall leaves, as
+   README says. Lingering was not turned off, and no reboot was tried.
+
+Before the removal the user's cache held `playpen/qualify` (the build;
+on Ubuntu also the `git-…` directory of A's stopped qualify) and
+`playpen/runs`, and the runtime directory held `playpen/slots`, all owned
+by the user. After stage 3, on every host:
+- no `/usr/local/bin/playpen` and no `playpen` on the user's `PATH`;
+- no `/etc/apparmor.d/playpen`, and no profile whose name starts with
+  `playpen` in the kernel's list;
+- the other profiles the same, by name, as once the README's packages
+  were in (Arch 0, 26.10 182, 26.04 HWE 181);
+- no file under `/home`, `/run/user`, `/tmp` or `/var/tmp` and no process
+  owned by a subordinate ID, and no `playpen` process;
+- no `~/.cache/playpen`;
+- in `/run/user/UID/playpen` only the user's `slots` directory and its
+  four lock files (`slots/165532` to `slots/165535` on Arch,
+  `slots/231068` to `slots/231071` on Ubuntu), each owned by the user;
+- the unrelated files with the same SHA-256, and the unrelated root and
+  user processes alive with the same PID and start time;
+- `uidmap`, `nftables`, `passt` (Ubuntu) and `shadow`, `nftables`,
+  `passt` (Arch) installed, and `newuidmap`, `newgidmap`, `nft` and
+  `pasta` on `PATH`.
+
+`check-lifecycle` requires each stage to exit 0 (stage 1 to say `stage
+1 done`), README's Ubuntu block on Ubuntu, each item above, and
+`/run/user/UID` gone after step 7. It requires `/run/user/UID/playpen`
+to be recorded present, and its listing to hold the line `UID d slots`
+and at least one `UID f slots/NUMBER`, since the trial's runs took IDs.
+It allows no other line (review cr-3olfri th-3oqvij: an absent or empty
+directory passed before).
+
+| Host | Kernel | Qualify A (baseline, A's source) | Qualify B (B's source) |
+|---|---|---|---|
+| Arch Linux | 7.3.6-arch1-2 | exit 0, every row passed (223 s; 234 s in the second round) | exit 0, `ok: true`, selection check passed, every row passed (158 s; 215 s) |
+| Ubuntu 26.10 | 7.3.0-11-generic | hung; stopped by the guest after 30 min (below), both rounds | exit 0, the same, group-only throughout (164 s; 163 s) |
+| Ubuntu 26.04.1 LTS, HWE | 7.3.0-10-generic | hung; stopped after 30 min, both rounds | exit 0, the same, group-only throughout (217 s; 179 s) |
+
+Every case of B's qualify passed on each host: ADM-01 (5 cases), ADM-02
+(1), OBJ-01 (5), OBJ-02 (4), OBJ-03-inherited-descriptors (3),
+NET-03-filter (1), NET-03-host-unix-sockets (1), LIFE-01 (3),
+LIFE-02-memory-tasks (3) and WORKLOAD-bones-offline (3). On Ubuntu the
+report's `driver.apparmor.test_profile_state` was `loaded: the request
+for it was granted …`. NET-03 runs `/usr/local/bin/playpen` inside a
+native run, as a subordinate ID outside the group. It passed in
+group-only mode, through the run's own copy of the binary (bn-2y72).
+
+**Ubuntu's `install` under `strace`.** On Ubuntu, `install` is uutils
+(`/usr/lib/cargo/bin/coreutils/install`): `install (uutils coreutils)
+0.12.0` on 26.10 and `0.10.0` on 26.04 HWE, with umask 0022. At each
+install the guest ran the same command, `install -o root -g
+playpen-users -m 0750 playpen DEST`, on a scratch copy under `strace -f
+-y`: for A to a new file, for B over a `755 root:root` file.
+`install-strace-check.py` lists the successful calls on the file. They
+were the same on both hosts:
+- A: `openat(AT_FDCWD, DEST, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600)`,
+  `lchown(DEST, 0, GID)`, `chmod(DEST, 0750)`.
+- B: `unlink(DEST)`, then the same three.
+
+Each made `750 root:playpen-users`. So the file is created owner-only,
+and its group is set before its mode; no call gives others execute.
+
+What `install-strace-check.py` requires (security review cr-3olfri,
+th-3j4tqa):
+- Every open of the file for writing is `O_CREAT|O_EXCL` with no group
+  or other bits, so it makes a new inode.
+- Over an existing file, a successful `unlink` or `unlinkat` comes first.
+  Or, if the old inode is written in place, a chmod has already taken
+  execute from others: a file written in place keeps its old mode, here
+  0755, while it is written.
+- At least one chown and one chmod, the first chown before the chmod
+  that follows the write, and no chmod with execute for others.
+
+Both Ubuntu traces and the GNU traces pass. These planted traces fail:
+- the reviewer's: no `unlink`, then `openat(O_CREAT|O_TRUNC, 0600)` over
+  the 0755 file, then `lchown` and `chmod 0750`;
+- the same opened `O_WRONLY|O_TRUNC`;
+- a new path created `O_CREAT` without `O_EXCL`, and the same after the
+  `unlink`;
+- a creation mode 0640;
+- a narrowing chmod to 0751 before an in-place write.
+
+A narrowing chmod to 0700 before an in-place write passes.
+
+### Uninstall with a live run (host check, not in the guests)
+
+Security review cr-3olfri (th-28z0x0) found that README "Uninstall" ran
+the removal straight after `playpen cleanup`. `cleanup` leaves a run
+that is still alive alone and exits 0. So the commands could remove a
+live run's directory and ID lock and unload the profile that confines
+it. README now stops the runs first and checks that none is left; the
+steps are chained, so a failed check stops the rest. The guests did not
+exercise uninstall with a live run: no run was alive at their removal.
+
+Review th-1tvu3p then found two gaps in that check. `! pgrep ... &&`
+went on when `pgrep` itself failed (exit 2 or 3), as if no run were
+alive. And nothing kept a new run from starting between the check and
+the removal. README's blocks now go on only when `pgrep` exits exactly 1
+(no match); exit 0 lists the runs and stops, any other exit says the
+scan failed and stops. The binary's block (and the Ubuntu block) first
+makes the binary `chmod 0700` (root only), then checks, then removes.
+README says to run the users' blocks first, because they use the binary
+for `playpen cleanup`.
+
+A later round of th-1tvu3p found that the user's block still removed
+`/run/user/UID/playpen` while launches were possible: a run that started
+between that block's `pgrep` and its `rm` would hold its slot lock on a
+file whose path `rm` had removed, so a later run could take the same
+slot. README "Uninstall" was put in three stages, with that `rm` last,
+after root had removed the binary. Review th-36gktl then found that a
+source install (`~/.cargo/bin/playpen`), which README supports, could
+still launch between stages 2 and 3.
+
+So Uninstall no longer removes `/run/user/UID/playpen` at all. It holds
+only the ID locks: on this host 64 files of 5 bytes (`free`), 256 KiB
+on the tmpfs. systemd removes the runtime directory itself.
+- pam_systemd(8), systemd 262 here: `$XDG_RUNTIME_DIR` "is
+  automatically created the first time a user logs in and removed on the
+  user's final logout".
+- user@.service(5): user-runtime-dir@UID.service "creates the user's
+  runtime directory /run/user/UID when started, and removes it when it
+  is stopped".
+- On this host `loginctl show-user 1000 -p RuntimePath -p Linger` gave
+  `RuntimePath=/run/user/1000` and `Linger=yes`, and `findmnt` showed it
+  as a tmpfs. With lingering the user manager stays after logout, so the
+  directory stays until it stops, at the latest at reboot. Neither
+  removal was tried on this host. In the third round's guests,
+  `loginctl terminate-user` with lingering on removed it within 2 s
+  (step 7).
+
+README "Uninstall" now reads:
+1. Each user: the `pgrep` check (go on only on exit 1), `playpen cleanup`
+   (exit 0, `live` 0), the removal of a source install (`cargo uninstall
+   playpen` if `~/.cargo/bin/playpen` is there; after `cleanup`, which
+   needs a binary), then the `pgrep` check again. Nothing a run uses is
+   removed.
+2. Root: `chmod 0700` of the binary, the `pgrep` check of all users, then
+   the removal of the binary (on Ubuntu also the test profile, the
+   profile and the group).
+3. Each user, after stage 2: a check that `/usr/local/bin/playpen` is
+   gone, the `pgrep` check, then `rm -r ~/.cache/playpen` only. If a run
+   was killed between stages 1 and 2, its subordinate-owned copy makes
+   `rm` fail; README says to install again and run `playpen cleanup`, or
+   remove it as root.
+
+The `pgrep` checks use `-x playpen`, so they match a process named
+`playpen` from any path: the installed binary, a source install or a
+copy. A run from a copy renamed to something else is not matched. If one
+is alive at stage 3, removing `~/.cache/playpen` can harm only that
+user's own run, its directory under `~/.cache/playpen/runs`. It cannot
+let two runs share an ID, because no stage removes the ID locks.
+
+The check ran on the Arch development host (7.3.6-arch1-2, no root),
+with B's binary (`064eb799…`) first on `PATH`:
+`docs/host-trials/uninstall-live-check.sh WORKDIR PLAYPEN`. It runs the
+README's stage 1, stage 2 (not the Ubuntu one) and stage 3 blocks as
+written, taken from README.md, with each `rm`, `sudo` and `cargo` turned
+into `echo WOULD-RUN:`, so nothing was removed. Stage 3's
+`/usr/local/bin/playpen` was turned into a path that does not exist (as
+after stage 2), except in the last case. The results below are from the
+rerun after th-36gktl, with the same binary. The Ubuntu block was not
+run (no AppArmor here). It starts with the same `chmod 0700` and `pgrep`
+check as the other stage 2 block.
+- **No block removes the ID locks:** the script fails if a line with
+  `rm` in a README "Uninstall" block names `/run/user` or
+  `XDG_RUNTIME_DIR`. README passed (0 such lines). Planted: README with
+  stage 3's earlier line (`rm -r ~/.cache/playpen
+  "/run/user/$(id -u)/playpen"`) failed, exit 1.
+- **A run without a workspace copy alive:** `playpen run --profile native
+  --no-network -- sleep 300`, its `sleep` running as subordinate ID
+  165535.
+  - `cleanup --format json` gave `"live":0`. Its `live` counts only runs
+    with a run directory, that is, with a workspace copy.
+  - The `pgrep` check of each stage listed the run's five `playpen`
+    processes and printed `playpen: the runs above are still alive; stop
+    them, then run this again`. Each exited 1; stage 1 before `cleanup`,
+    stage 2 after printing only its `WOULD-RUN: sudo chmod 0700
+    /usr/local/bin/playpen`, stage 3 before its `rm`.
+- **The same run with `--workspace-copy` alive:** `"live":1`, and every
+  stage stopped the same way.
+- **Planted:** stage 1 without its first `pgrep` check, with a
+  workspace-copy run alive. The `live` test stopped it with `playpen: a
+  run is still alive; stop it, then run this again`, exit 1.
+- **`pgrep` fails:** no run alive, and a planted `pgrep` first on `PATH`
+  that prints `planted pgrep: exit 2` and exits 2.
+  - Each stage printed `playpen: pgrep failed (exit 2), so runs were not
+    checked` and exited 1. The script counts the three messages and
+    checks that nothing past the check came out: stage 1 did not reach
+    `cleanup`, stage 2 printed only its `chmod 0700` line, and stage 3
+    no `rm`.
+  - The blocks as README had them before (`! pgrep ... &&`), with the
+    same planted `pgrep`, printed their removal lines and exited 0.
+- **No run alive** (after `TERM` to the launcher, exit 143, the run's
+  command gone):
+  - Stage 1 ran `cleanup` (`nothing left by killed runs`), printed
+    `playpen: stage 1 done` and exited 0. There is no source install on
+    this host, so its `cargo uninstall` line did not run.
+  - Stage 2 printed `WOULD-RUN: sudo chmod 0700 /usr/local/bin/playpen`,
+    then `WOULD-RUN: sudo rm /usr/local/bin/playpen`, and exited 0.
+  - Stage 3 printed `WOULD-RUN: rm -r /home/bob/.cache/playpen` and
+    exited 0. No removal line named the runtime directory, and
+    `/run/user/1000/playpen/slots` was still there.
+- **A launch with the binary not executable.** Root's `chmod 0700`
+  cannot be run here. The script models it with the copy of B first on
+  `PATH` made 0600: it has no execute bit for this user, as a 0700
+  `root:root` file has none for any user but root. Stage 3's
+  `/usr/local/bin/playpen` was turned into that path.
+  - `playpen run --profile native --no-network -- sleep 300` through
+    `PATH` and by path: bash said `Permission denied`, exit 126.
+  - `os.execv` of the file: `errno 13 (EACCES)`.
+  - No `sleep 300` was running after the launches.
+  - Stage 3 with the file still there: `playpen: … is still there; do
+    stage 2 first`, exit 1.
+  - After the script removed the file (as stage 2 removes the binary):
+    `WOULD-RUN: rm -r /home/bob/.cache/playpen`, exit 0.
+
+The script ended with `every block as wanted`. Root's own `chmod 0700`
+was not run, and a launch that races it was not tried; the execute
+check is the kernel's at `execve`, so a launch after the `chmod` fails
+as above.
+
+So `cleanup`'s `live` alone would not have stopped the first case. An
+earlier draft of the user's block had only that test, and in a first
+try of this check it went on to its removal line with such a run alive.
+The block now starts with the `pgrep` line.
+
+The `pgrep` lines stop on any process named `playpen`. In one try, the
+no-run case stopped too: another project's tests on the host were
+running stub scripts named `playpen` (`/tmp/tp-…/playpen run --pass …`).
+The blocks listed them and exited 1. Once those had ended, a rerun of
+the whole check passed as above. A stop that may be false is safer than
+a removal under a live run, and the listed processes let the user
+judge.
+
+Serial logs of the third round: Arch
+`4beaf3dc61fef26d0c6b54f7b4169f068f4952cdf910ac82c3ec107080e4738f`,
+26.10 `387399217e44d467fef5cfd248e44b82ea1d1065be30f8103002cab619ce76bf`,
+26.04 HWE `2b91ca2001c8d742ee220aab65d3f477bd1d4422f4e3a2a67aa6b165721467a9`
+(its kernel install boot `047fa87492aa900152a917347ab8b6896c3c83cbee8c806e5c01c812e2f9396e`).
+Of the second round: Arch `d6016231c87458cc803d14d8c9cffcc7621bd4f3555246d43d619abb963a64ae`,
+26.10 `e5fb5f790ba70b436fc86c7427fa9468043cd3d27e6b2a35cea8b73347605922`,
+26.04 HWE `a978b194b680966352c85c57a0bcbca77c74f18193373c1f5a97409084407b9c`
+(its kernel install boot `5cde0da48f28d4d35a52d7f8f384ed2a4a618aa279caf504c50fcfeee7437e04`).
+
+### Found on the way
+
+- **The first round did not pass on Ubuntu.** B was then
+  `91044e3` (tarball `749b9a48…`, binary `975db504…`). Arch passed
+  (serial `d9ac1aed…`). On 26.10 (image `3b7000fa…`, serial `b026d030…`)
+  and 26.04 HWE (serial `fd41d285…`) the following went wrong; all of it
+  is fixed for this round:
+  - **The group-only mode failed `qualify`.** With the binary 0750
+    root:playpen-users, B's qualify on 26.10 exited 1. NET-03's cases
+    failed with `sh: 1: exec: /usr/local/bin/playpen: Permission denied`
+    (exit 126), because they run the installed playpen inside a native
+    run as the run's subordinate ID, which is not in the group. Every
+    other case of that `cargo test` became `cargo exited 101 after
+    reporting ok` (serial `79efd394…`). That was bn-2y72, fixed on main
+    in `3267398`, the B of this round.
+  - **So the guest widened the binary for the qualify.** To have B
+    qualify at all, the guest made the binary 0755 for the qualify and
+    0750 after it. README said to do the same. Security review cr-3olfri
+    rejected that advice: it opens playpen's user namespaces to every
+    local user, and for good if the qualify is stopped before the mode is
+    set back. The README advice was removed first, and the guest's step
+    was then trapped and checked. With bn-2y72 merged, the widening, its trap and
+    its marker are gone from the guest. The check now requires
+    `750 root:playpen-users` before, during and after B's qualify.
+  - **Doctor in group-only mode failed.** After the qualify, `playpen
+    doctor --mode offline` reported `ok: false`: the probe `native system
+    call filter` said `playpen: cannot run /usr/local/bin/playpen:
+    Permission denied (os error 13); nothing was run` (bn-2y72 too). The
+    first `check-lifecycle` looked only at doctor's warnings and passed
+    those results. The report on them said "doctor warned of nothing",
+    which hid the failure; review found it. The check now requires `ok:
+    true` with every check and probe ok, and names each one that is not.
+    The first round's Ubuntu results fail it.
+  - **The install opened the binary between two commands** (cr-3olfri,
+    th-34glvl). README's group-only setup, and so that round, installed
+    with `install -m 0755`, then ran `chgrp` and `chmod 0750`. Between
+    the two, every local user could run playpen, at every install and
+    upgrade. README now installs group-only in one command and checks it
+    with `stat`. To make an existing 0755 install group-only it runs
+    `chmod 0750` first (root only for a moment), then `chgrp`. The guest
+    installs that way, and the check requires `750 root:playpen-users`
+    right after each install, plus the `strace` above. `strace` of GNU
+    `install` (coreutils 9.12, on the host, as a user, `-g` the user's
+    group, `-m 0750`) shows the same order: over a 0755 file
+    `unlinkat`, `openat(O_WRONLY|O_CREAT|O_EXCL, 0600)`,
+    `copy_file_range`, `fchownat(-1, GID)`, `fchmodat(0750)`.
+  - **A reading of uutils' source named the wrong path.** Before the
+    guests traced it, the text here came from uutils' `install` source.
+    It said that 0.10.0 creates the file with `O_CREAT|O_TRUNC` and 0666
+    less the umask (`copy_file_safe`). The trace above shows 0.10.0
+    taking the path-based `copy_file` instead (`O_EXCL`, 0600). Section 9
+    and README now state only what the trace shows.
+  - **The check missed the group.** It did not read `groupdel`'s exit or
+    whether the group was gone (cr-3olfri). The guest now records
+    `getent group playpen-users` after the removal, and the check
+    requires `groupdel` 0 and the group absent.
+- **Build A's qualify hangs on Ubuntu,** in both rounds. `678b527` has no
+  test profile, so its `cargo test` runs with `playpen//command` stacked
+  on it. On both Ubuntu hosts the OBJ-02 fake host's `unshare --user
+  --map-users=… --map-groups=… --net --mount` waited for good in `read`
+  on an eventfd (kernel stack `eventfd_read`). Its child, which writes
+  the maps, had already exited (a zombie). The test binary waited on the
+  `unshare`. The guest's dump (`hang-qualify-a.txt`) shows it.
+  `lifecycle-root.sh` stops a phase after 30 min (qualify) or 15 min and
+  records what the user's and the subordinate IDs' processes wait on. B
+  does not reach that `unshare` without the test profile (the fake host
+  prints `SKIPPED:`, section 8), and passes with it.
+- **README discrepancies, fixed.** There was no upgrade path. README
+  "Upgrade" now says:
+  - install the new bundle the same way;
+  - load its profile (B's `qualify` needs B's rule for
+    `playpen-qualify`);
+  - when only a group may run the binary, install it group-only in one
+    command;
+  - run `playpen cleanup`.
+
+  "Uninstall" left `~/.cache/playpen` (the qualify build) and
+  `/run/user/UID/playpen` (the ID locks). It then removed them, and the
+  group; since th-36gktl it removes `~/.cache/playpen` and the group
+  but leaves the ID locks to systemd (see "Uninstall with a live run"). "Where the native profile was tested" said that playpen does not
+  build for musl, and "What the native profile does not claim" that the
+  Bones workload row has no check; both were out of date.
+- The first Arch run (serial `14513cfb…`) recorded no PID for the
+  unrelated user process (the `pgrep` pattern missed `/usr/bin/sleep`),
+  and the check passed it because it accepted a blank PID. The check now
+  requires a PID and a start time, and fails on those results. A first
+  26.10 run counted the profiles that `passt` brings as changed by the
+  removal. The guest now takes the list after the README's packages and
+  compares names.
+- Between the rounds the scratch copies of the planted negatives filled
+  the host's temporary-directory quota. The plant script now deletes its
+  copies after each run.
+- In the third round's first check of the Arch results, `check-lifecycle`
+  stopped without a verdict after qualify B: under `set -o pipefail`,
+  the `grep -v` that lists what is not a lock file exits 1 when there is
+  nothing, and that ended the script. The guest's results were not the
+  cause. The check now allows that exit, and passed on the same results.
+
+The check fails, each with its own reason, on a copy of these results
+with one of these planted.
+
+General:
+- setup not ok, the end not reached, a phase not 0;
+- an install not 0, the installed binary not the bundle's;
+- right after `install`, not `755 root:root` on Arch or not `750
+  root:playpen-users` on Ubuntu (planted: `755 root:root` for A and for
+  B, `755 root:playpen-users`, `750 root:root`);
+- A and B the same binary or revision;
+- a native run allowed, or the message not naming the range or
+  `newuidmap`; the range not removed; the setup run failing;
+- A's report of another binary; a qualify timeout without its dump; a
+  qualify phase failing;
+- the killed run not started, not killed by `SIGKILL`, leaving nothing
+  or nothing foreign;
+- B's cleanup not 0, not complete, or removing other directories; a run
+  directory or process left after it;
+- B's qualify not 0, a row failed or missing, a case skipped, another
+  revision;
+- README's blocks not recorded; stage 1, 2 or 3 not 0, stage 1 not
+  saying it is done, stage 2 another block than README's for the
+  distribution;
+- the binary, the command, the profile file or a `playpen` profile
+  left; the other profiles changed;
+- files or processes of a subordinate ID, a playpen process, or
+  `~/.cache/playpen` left;
+- in `/run/user/UID/playpen` a file that is not a lock (`slots/notes.txt`),
+  a run directory (`runs`), or a lock owned by a subordinate ID; its
+  listing missing or empty; the listing without the `slots` line, or
+  with it but no lock file; the marker absent, or not `present`;
+- `/run/user/UID` present after the user's manager stopped;
+- the unrelated files changed; either unrelated process gone or blank;
+- a package or tool missing.
+
+On Ubuntu also:
+- a profile not in enforce mode, another profile file, the group-only
+  mode not applied;
+- `newuidmap` present before the packages;
+- the test profile not listed inside the script or listed after it, not
+  reported loaded, the script's exit not 0;
+- the binary `755 root:playpen-users` before qualify B, after it, or in
+  one sample during it; no sample taken;
+- `unshare` allowed; a label without `playpen//command`;
+- doctor warning; doctor's report not `ok`, a check or probe not ok
+  (named in the failure), or the report empty;
+- the install under `strace` not 0 or making `755 root:root`; its trace
+  missing; B's not over a 0755 file;
+- the trace changed to a `chmod 0755`, a creation mode 0777, or no
+  `chown`;
+- the group present after the removal.
+
+Against the third round's results, 58 plants on Arch and 92 on each
+Ubuntu host failed.
+The unchanged results pass on all three hosts. So does one plant on
+Ubuntu, A's report of another binary: there A's qualify was stopped, its
+report is empty, and the check accepts a stopped qualify with its dump.
+On copies of a GNU `install` trace, `install-strace-check.py` also fails
+a chmod before the first chown, no chmod, and a failed chmod.
+
 ## Not tried, or not verified
 
+- What is between the calls of `install` (section 9): the trace shows
+  each call's mode, not that no other process opened the file between
+  them. The creation is owner-only, so no other user could run it then.
+- README "Uninstall" with a live run in a guest. The third round's
+  guests ran its three stages (the Ubuntu block on Ubuntu) with no run
+  alive. The check for live runs ran on the Arch development host with
+  the removal lines turned into `echo`.
+- `chmod 0700` closing new launches before the check: a root line, run
+  as `echo` here, modelled with a 0600 copy of B. A launch racing that
+  line was not tried.
+- Stage 1's `cargo uninstall playpen`: no source install on the host
+  or in the guests.
+- That systemd removes `/run/user/UID` at a user's final logout from a
+  login session, or at reboot. The guests had no login session; they
+  stopped the user's manager with `loginctl terminate-user` (lingering
+  on), and the directory went.
+- README's `sudo` lines under a real `sudo` on Arch: the Arch guest has
+  none, and a shim ran them as root.
+- A second user's live run at uninstall. The user's block checks only
+  that user's processes and runs directory. The binary's block (`pgrep
+  -x playpen`, every user) was run as an ordinary user on the host; it
+  sees other users' `playpen` processes, but that was not tried.
 - The official Arch cloud image (signature not checkable against the Arch
   keyring, above). The Arch guest is an installed system booted with
   `-kernel`/`-initrd` taken from its own `/boot`, not through a boot
@@ -1024,6 +1595,29 @@ fails unless
 `check-apparmor:NAME` passes. Without `PRIOR` only `2-bundle` is
 loaded. `PROFILES=DIR` loads the files of DIR instead, in name order,
 with the bundle's binary.
+
+For section 9, after `fetch verify workload-fetch` (and `arch-install`
+for Arch), with two bundles from `packaging/build-release.sh` in clean
+clones:
+
+```
+BUNDLE_A=/a/playpen-0.2.0-x86_64-linux-musl.tar.gz BUNDLE_A_SHA256=DIGEST_A REV_A=678b527 \
+BUNDLE=/b/playpen-0.2.0-x86_64-linux-musl.tar.gz BUNDLE_SHA256=DIGEST_B REV=COMMIT_B \
+GUEST_CPUS=12 GUEST_MEM=16384 \
+  docs/host-trials/run.sh /some/empty/dir lifecycle-inputs arch-lifecycle
+```
+
+then `ubuntu2610-lifecycle` and `ubuntu2604hwe-lifecycle`, one guest at
+a time. Each writes `results/<stage>/result.txt` (`NAME=VALUE` lines),
+`user/` (each step's `.out`, `.err` and `exit-codes.txt`, and
+`markers.txt`), the listings and `hang-PHASE.txt` for a phase stopped at
+its time limit, and on Ubuntu `install-strace-a.txt` and
+`install-strace-b.txt`. `run.sh DIR check-lifecycle:NAME` checks them
+(`check_lifecycle_results` lists what it requires). `fetch` keeps every
+file it already has. In a directory used before, move a cloud image's
+old `SHA256SUMS`, `SHA256SUMS.gpg` and manifest aside first, so a newer
+image and its sums come together. For the second round the 26.10 image
+had changed.
 
 For section 8, run the same commands as for section 6. `PLANT=FILE`
 (optional) gives `workload-inputs` a static playpen whose `qualify` does

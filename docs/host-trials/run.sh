@@ -41,6 +41,31 @@
 # need python3 and jq.
 set -euo pipefail
 
+# A DIR that is missing or looks like a stage would otherwise run no stage
+# and exit 0, which reads as a pass: refuse it (exit 2).
+STAGES='fetch verify arch-install arch-trial ubuntu2604-trial ubuntu2610-trial
+    ubuntu2604hwe-trial arch-overlay workload-fetch workload-inputs
+    arch-workload ubuntu2604hwe-workload ubuntu2610-workload
+    ubuntu2604hwe-apparmor ubuntu2610-apparmor lifecycle-inputs
+    arch-lifecycle ubuntu2604hwe-lifecycle ubuntu2610-lifecycle'
+usage() {
+    echo "run.sh: $1" >&2
+    echo "usage: docs/host-trials/run.sh DIR STAGE... (DIR first, then at least one stage)" >&2
+    exit 2
+}
+[ $# -ge 1 ] || usage "no DIR and no stage given"
+case $1 in *:*) usage "DIR '$1' looks like a stage (it holds ':')" ;; esac
+for s in $STAGES; do
+    [ "$1" != "$s" ] || usage "DIR '$1' is a stage name"
+done
+[ $# -ge 2 ] || usage "no stage follows DIR '$1'"
+for s in "${@:2}"; do
+    case $s in
+    check:* | check-apparmor:* | check-lifecycle:*)
+        [ -d "$1" ] || usage "DIR '$1' is not an existing directory, which $s needs"
+        ;;
+    esac
+done
 DIR=$(realpath "$1")
 shift
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -517,6 +542,39 @@ stage_workload_fetch() {
     done
 }
 
+# toolchain_inputs W REV...: into W, the rustup toolchain TOOLCHAIN and a
+# settings file naming it, the registry entries that the Cargo.lock of each
+# REV of SOURCE and of the pinned Bones commit name, and the ONNX Runtime
+# cache. W/tmp must exist.
+toolchain_inputs() {
+    local w=$1 r
+    shift
+    # The toolchain the host builds with, and a settings file naming it.
+    cp -a "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$TOOLCHAIN" "$w/rustup/toolchains/"
+    printf 'default_toolchain = "%s"\nprofile = "default"\nversion = "12"\n' "$TOOLCHAIN" \
+        >"$w/rustup/settings.toml"
+    # The registry entries the lock files name (no git sources in any):
+    # each crate file and its index cache entry, nothing else of the host's.
+    local reg=${CARGO_HOME:-$HOME/.cargo}/registry idx crate rev lc path
+    idx=$(cd "$reg/index" && ls -d index.crates.io-*)
+    mkdir -p "$w/cargo/registry/index/$idx/.cache" "$w/cargo/registry/cache/$idx"
+    cp "$reg/index/$idx/config.json" "$w/cargo/registry/index/$idx/"
+    { for r in "$@"; do git -C "$SOURCE" show "$r:Cargo.lock"; done; git -C "$BONES" show "$BONES_REV:Cargo.lock"; } |
+        awk '/^\[\[package\]\]/ {n = v = s = ""} /^name = / {n = $3} /^version = / {v = $3}
+             /^source = "registry\+/ {gsub(/"/, "", n); gsub(/"/, "", v); print n, v}' | sort -u >"$w/tmp/crates.txt"
+    while read -r crate rev; do
+        lc=${crate,,}
+        case ${#lc} in
+        1) path=1/$lc ;; 2) path=2/$lc ;; 3) path=3/${lc:0:1}/$lc ;;
+        *) path=${lc:0:2}/${lc:2:2}/$lc ;;
+        esac
+        mkdir -p "$w/cargo/registry/index/$idx/.cache/${path%/*}"
+        cp "$reg/index/$idx/.cache/$path" "$w/cargo/registry/index/$idx/.cache/$path"
+        cp "$reg/cache/$idx/$crate-$rev.crate" "$w/cargo/registry/cache/$idx/"
+    done <"$w/tmp/crates.txt"
+    cp -a "$ORT_CACHE" "$w/ort.pyke.io"
+}
+
 stage_workload_inputs() {
     [ -n "$BUNDLE" ] && [ -n "$BUNDLE_SHA256" ] || {
         echo "set BUNDLE to a tarball from packaging/build-release.sh and BUNDLE_SHA256 to the digest it printed"
@@ -542,30 +600,7 @@ stage_workload_inputs() {
         echo "$rev" >"$w/git/$name.rev"
         rm -r "$t"
     done
-    # The toolchain the host builds with, and a settings file naming it.
-    cp -a "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$TOOLCHAIN" "$w/rustup/toolchains/"
-    printf 'default_toolchain = "%s"\nprofile = "default"\nversion = "12"\n' "$TOOLCHAIN" \
-        >"$w/rustup/settings.toml"
-    # The registry entries both lock files name (no git sources in either):
-    # each crate file and its index cache entry, nothing else of the host's.
-    local reg=${CARGO_HOME:-$HOME/.cargo}/registry idx crate lc path
-    idx=$(cd "$reg/index" && ls -d index.crates.io-*)
-    mkdir -p "$w/cargo/registry/index/$idx/.cache" "$w/cargo/registry/cache/$idx"
-    cp "$reg/index/$idx/config.json" "$w/cargo/registry/index/$idx/"
-    { git -C "$SOURCE" show "$REV:Cargo.lock"; git -C "$BONES" show "$BONES_REV:Cargo.lock"; } |
-        awk '/^\[\[package\]\]/ {n = v = s = ""} /^name = / {n = $3} /^version = / {v = $3}
-             /^source = "registry\+/ {gsub(/"/, "", n); gsub(/"/, "", v); print n, v}' | sort -u >"$w/tmp/crates.txt"
-    while read -r crate rev; do
-        lc=${crate,,}
-        case ${#lc} in
-        1) path=1/$lc ;; 2) path=2/$lc ;; 3) path=3/${lc:0:1}/$lc ;;
-        *) path=${lc:0:2}/${lc:2:2}/$lc ;;
-        esac
-        mkdir -p "$w/cargo/registry/index/$idx/.cache/${path%/*}"
-        cp "$reg/index/$idx/.cache/$path" "$w/cargo/registry/index/$idx/.cache/$path"
-        cp "$reg/cache/$idx/$crate-$rev.crate" "$w/cargo/registry/cache/$idx/"
-    done <"$w/tmp/crates.txt"
-    cp -a "$ORT_CACHE" "$w/ort.pyke.io"
+    toolchain_inputs "$w" "$REV"
     # A planted playpen for the Ubuntu guests' plant phase (bn-3r94), if
     # given: one that does not ask for the test profile.
     if [ -n "$PLANT" ]; then
@@ -1323,6 +1358,413 @@ PROFILE
     check_apparmor_results "$DIR/results/ubuntu$rel-apparmor"
 }
 
+# ---- Install, upgrade, crash recovery and removal (bn-7t0) ----
+#
+# lifecycle-inputs one read-only disk: build A, the trial baseline
+#                  (BUNDLE_A, the digest BUNDLE_A_SHA256 its build printed,
+#                  revision REV_A), and build B, the prospective release
+#                  (BUNDLE, BUNDLE_SHA256, REV), each a tarball of
+#                  packaging/build-release.sh; one git bundle of SOURCE with
+#                  both revisions (branches trial-a and trial-b), the Bones
+#                  bundle, and toolchain_inputs for both revisions
+# arch-lifecycle, ubuntu2610-lifecycle, ubuntu2604hwe-lifecycle
+#                  a new guest, as for the workload stages:
+#                  guest/lifecycle-root.sh installs build A as README
+#                  "Install" says, shows the prerequisite refusals and the
+#                  setup that works, qualifies A, kills a native run's
+#                  launcher, upgrades to B as README "Upgrade" says, has B's
+#                  `playpen cleanup` remove the killed run, qualifies B (on
+#                  Ubuntu under B's qualify-with-test-profile.sh), and
+#                  removes Playpen as README "Uninstall" says. The stage
+#                  fails unless check-lifecycle:NAME passes. GUEST_CPUS and
+#                  GUEST_MEM size the guest, as for the workload stages
+# check-lifecycle:NAME
+#                  check results/NAME of a lifecycle stage (see
+#                  check_lifecycle_results)
+BUNDLE_A=${BUNDLE_A:-}
+BUNDLE_A_SHA256=${BUNDLE_A_SHA256:-}
+REV_A=${REV_A:-}
+
+stage_lifecycle_inputs() {
+    [ -n "$BUNDLE_A" ] && [ -n "$BUNDLE_A_SHA256" ] && [ -n "$REV_A" ] && [ -n "$BUNDLE" ] && [ -n "$BUNDLE_SHA256" ] || {
+        echo "set BUNDLE_A, BUNDLE_A_SHA256 and REV_A (build A) and BUNDLE and BUNDLE_SHA256 (build B, of REV)"
+        return 1
+    }
+    local w=$DIR/work/lifecycle-inputs t b sum rev lc
+    [ -e "$w" ] && rm -r "${w:?}"
+    mkdir -p "$w/bundle-a" "$w/bundle-b" "$w/git" "$w/rustup/toolchains" "$w/cargo/git" "$w/tmp"
+    REV_A=$(git -C "$SOURCE" rev-parse --verify "$REV_A^{commit}")
+    for lc in a b; do
+        b=$BUNDLE sum=$BUNDLE_SHA256 rev=$REV
+        [ $lc = a ] && b=$BUNDLE_A sum=$BUNDLE_A_SHA256 rev=$REV_A
+        echo "$sum  ${b##*/}" | (cd "${b%/*}" && sha256sum -c) || return 1
+        cp "$b" "$w/bundle-$lc/"
+        echo "$sum" >"$w/bundle-$lc/SHA256"
+        echo "$rev" >"$w/bundle-$lc/REV"
+    done
+    # One git bundle with both revisions' history, made in a throwaway bare
+    # clone so that no ref is added to the repository; and Bones' bundle.
+    t=$w/tmp/playpen.git
+    git clone -q --bare --no-hardlinks "$SOURCE" "$t"
+    git -C "$t" update-ref refs/heads/trial-a "$REV_A"
+    git -C "$t" update-ref refs/heads/trial-b "$REV"
+    git -C "$t" symbolic-ref HEAD refs/heads/trial-b
+    git -C "$t" bundle create -q "$w/git/playpen.bundle" HEAD refs/heads/trial-a refs/heads/trial-b
+    echo "$REV_A" >"$w/git/playpen-a.rev"
+    echo "$REV" >"$w/git/playpen-b.rev"
+    rm -r "${t:?}"
+    t=$w/tmp/bones.git
+    git clone -q --bare --no-hardlinks "$BONES" "$t"
+    git -C "$t" update-ref refs/heads/trial "$BONES_REV"
+    git -C "$t" symbolic-ref HEAD refs/heads/trial
+    git -C "$t" bundle create -q "$w/git/bones.bundle" HEAD refs/heads/trial
+    echo "$BONES_REV" >"$w/git/bones.rev"
+    rm -r "${t:?}"
+    toolchain_inputs "$w" "$REV_A" "$REV"
+    {
+        echo "build A (trial baseline) $REV_A; build B (prospective release) $REV; bones $BONES_REV"
+        sha256sum "$w"/bundle-?/*.tar.gz "$w"/git/*.bundle | sed "s,$w/,,"
+        "$w/rustup/toolchains/$TOOLCHAIN/bin/rustc" -vV
+        "$w/rustup/toolchains/$TOOLCHAIN/bin/cargo" -V
+        echo "crates: $(wc -l <"$w/tmp/crates.txt") from the three Cargo.lock files"
+        echo "ONNX Runtime cache: $(du -sh "$w/ort.pyke.io" | cut -f1), $(find "$w/ort.pyke.io" -type f | wc -l) files"
+    } | tee "$w/MANIFEST.txt"
+    rm -r "${w:?}/tmp"
+    local size
+    size=$(du -sm "$w" | cut -f1)
+    mkdisk "$DIR/work/lifecycle-inputs.img" "$((size * 5 / 4 + 512))M" PPWORK "$w"
+    sha256sum "$DIR/work/lifecycle-inputs.img" | tee "$DIR/work/lifecycle-inputs.img.sha256"
+}
+
+# lifecycle_boot NAME ROOT_QCOW2 GUEST_FACTS DISTRO [QEMU ARGS...]: the
+# per-guest disk (workload_data with the lifecycle scripts), the inputs
+# disk and a result disk; then the check.
+lifecycle_boot() {
+    local name=$1 root=$2 facts=$3 distro=$4 w=$DIR/work/$1 d=$DIR/work/$1/data
+    shift 4
+    mkdir -p "$w"
+    workload_data "$d" "$distro"
+    rm "$d/workload-user.sh"
+    install -m 0755 "$HERE/guest/lifecycle-root.sh" "$d/trial-root.sh"
+    install -m 0755 "$HERE/guest/lifecycle-user.sh" "$d/"
+    # README "Uninstall" as written, for the guest's removal (stages 1-3).
+    mkdir -p "$d/uninstall"
+    python3 -I "$HERE/uninstall-blocks.py" "$HERE/../../README.md" "$d/uninstall" >"$d/uninstall/SOURCE.txt" || return 1
+    cat "$d/uninstall/SOURCE.txt"
+    echo "$facts" >"$d/guest.txt"
+    mkdisk "$w/data.img" "$(($(du -sm "$d" | cut -f1) + 64))M" PPDATA "$d"
+    mkdisk "$w/out.img" 1G PPOUT
+    timeout 14400 "${WORKLOAD_QEMU[@]}" -serial "file:$w/serial.log" \
+        -drive "file=$root,format=qcow2,if=virtio" \
+        -drive "file=$w/data.img,format=raw,if=virtio,readonly=on" \
+        -drive "file=$w/out.img,format=raw,if=virtio" \
+        -drive "file=$DIR/work/lifecycle-inputs.img,format=raw,if=virtio,readonly=on" "$@"
+    collect "$name" "$w/out.img" "$w/serial.log"
+    check_lifecycle_results "$DIR/results/$name"
+}
+
+stage_arch_lifecycle() {
+    local w=$DIR/work/arch-lifecycle base=$DIR/work/arch-target.qcow2
+    mkdir -p "$w"
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$base" -F qcow2 "$w/root.qcow2" 80G
+    lifecycle_boot arch-lifecycle "$w/root.qcow2" \
+        "arch: installed from $ISO and $(wc -l <"$DIR/work/urls.txt") signed packages; base disk $(sha256sum "$base" | cut -d' ' -f1)" arch \
+        -kernel "$DIR/results/arch-install/boot/vmlinuz" \
+        -initrd "$DIR/results/arch-install/boot/initramfs.img" \
+        -append "root=LABEL=pproot rw console=ttyS0 systemd.firstboot=off"
+}
+
+stage_ubuntu_lifecycle() { # 2604hwe|2610
+    local rel=$1 w=$DIR/work/ubuntu$1-lifecycle img
+    img=$DIR/dl-ubuntu${rel:0:4}/$(ubuntu_img "${rel:0:4}")
+    mkdir -p "$w"
+    rm -f "$w/root.qcow2"
+    qemu-img create -q -f qcow2 -b "$img" -F qcow2 "$w/root.qcow2" 80G
+    if [ "$rel" = 2604hwe ]; then
+        hwe_install "$w" ubuntu2604hwe-lifecycle-install pptrial-ubuntu2604hwe-lc-install || return 1
+    fi
+    mkseed "$w/seed.iso" "$HERE/guest/ubuntu.user-data" "pptrial-ubuntu$rel-lifecycle"
+    lifecycle_boot "ubuntu$rel-lifecycle" "$w/root.qcow2" \
+        "ubuntu $rel: ${img##*/} $(sha256sum "$img" | cut -d' ' -f1)" "ubuntu${rel:0:4}" \
+        -drive "file=$w/seed.iso,format=raw,if=virtio,readonly=on"
+}
+
+# check_lifecycle_results DIR: prints what the guest left and fails (1)
+# unless all of these hold:
+# - setup ok and the script reached its end; every user phase's
+#   systemd-run exited 0;
+# - each build installed (exit 0), right after the install 0755 root:root
+#   on Arch and 0750 root:playpen-users on Ubuntu (one install command),
+#   and the installed binary is the bundle's (SHA256SUMS); A and B differ
+#   in binary and revision;
+# - on Ubuntu: each build's profile loaded in enforce mode and the file is
+#   the bundle's; the binary still 0750 root:playpen-users after it; the
+#   same install command on a scratch copy under strace (A to a new file,
+#   B over a 0755 one) exited 0, made 0750 root:playpen-users, and its
+#   calls on the file pass install-strace-check.py: each open for
+#   writing creates a new file (O_CREAT|O_EXCL, owner bits only), over an
+#   existing file only after an unlink (or after a chmod that took
+#   execute from others); a chown and a chmod, the first chown before the
+#   first chmod; no chmod with execute for others;
+# - refusals: on Ubuntu, newuidmap absent before the README's packages and
+#   the native run refused naming it; with no subordinate range, refused
+#   naming it; then a native run exited 0;
+# - qualify A: a report of the installed A with A's source (a baseline:
+#   its result is recorded, not required), or, when the guest stopped it
+#   at its time limit (systemd-run:qualify-a=timeout), the dump of what it
+#   waited on;
+# - the killed run: its command ran as a subordinate ID, the launcher
+#   died of SIGKILL, it left a run directory with entries not the user's;
+# - after the upgrade, B's `playpen cleanup` exited 0, complete, and
+#   removed exactly the directories the killed run left; no run directory
+#   and no process of a subordinate ID was left;
+# - qualify B: exit 0, ok, selection check passed, every row of
+#   NATIVE_ROW_IDS once, passed, every case passed, of the installed B
+#   with B's source; on Ubuntu under qualify-with-test-profile.sh (exit 0;
+#   the test profile listed inside, not after; the report says loaded;
+#   the binary 0750 root:playpen-users before, in every sample taken
+#   every 2 s during it, and after);
+# - on Ubuntu: unshare -Ur in a run of B refused (Permission denied, the
+#   command's label holds playpen//command); doctor then warned of nothing,
+#   and its report was ok with every check and probe ok (it names any that
+#   is not);
+# - the removal: README "Uninstall" stages 1, 2 (on Ubuntu its Ubuntu
+#   block) and 3, the blocks of README.md, each exited 0 (stage 1 said
+#   "stage 1 done"); no binary, no command, no profile file, no profile
+#   named playpen* loaded, the other profiles the same as once the
+#   README's packages were in; on Ubuntu no group; no file or process of
+#   a subordinate ID, no playpen process; no ~/.cache/playpen; in
+#   /run/user/UID/playpen, which Uninstall leaves, only the user's
+#   `slots` directory and its lock files (named by number, the user's);
+#   the unrelated files unchanged, the unrelated root and user processes
+#   alive with the same start time, the shared packages installed and
+#   their tools present;
+# - the user's manager stopped (terminate-user): /run/user/UID gone.
+check_lifecycle_results() {
+    local r=$1 u=$1/user bad=() distro name v a b want
+    m() { grep "^$1=" "$r/result.txt" | tail -1 | cut -d= -f2- || true; }
+    um() { grep "^$1=" "$u/markers.txt" | tail -1 | cut -d= -f2- || true; }
+    ex() { awk -v n="$1" '$1 == n && $2 ~ /^[0-9]+$/ {print $2}' "$u/exit-codes.txt" | tail -1; }
+    distro=$(grep '^distro: ' "$r/guest.txt" | cut -d' ' -f2) || true
+    echo "check $r (${distro:-unknown distro}):"
+    grep -E '^[a-z0-9:-]+=' "$r/result.txt" | sed 's/^/  /'
+    if [ -s "$u/markers.txt" ]; then sed 's/^/  user: /' "$u/markers.txt"; fi
+    [ "$(m lifecycle-setup)" = ok ] || bad+=("setup is not ok")
+    [ "$(m lifecycle-end)" = ok ] || bad+=("the guest script did not reach its end")
+    local phases="setup-ok refusal-range killed-run after-upgrade qualify-b uninstall-stage1 uninstall-stage3"
+    [ "$distro" = Ubuntu ] && phases="$phases refusal-newuidmap claims"
+    for name in $phases; do
+        [ "$(m "systemd-run:$name")" = 0 ] || bad+=("phase $name did not exit 0")
+    done
+    # The two installs.
+    for v in a b; do
+        [ "$(m "install-$v")" = 0 ] || bad+=("build $v did not install")
+        [ -n "$(m "bundle-$v-playpen")" ] && [ "$(m "installed-$v")" = "$(m "bundle-$v-playpen")" ] ||
+            bad+=("build $v: the installed binary is not the bundle's")
+        # On Ubuntu the group-only install is one command (README; review
+        # cr-3olfri th-34glvl): the mode right after it is already 0750
+        # root:playpen-users, with no 0755 step before.
+        want="755 root:root"
+        [ "$distro" != Ubuntu ] || want="750 root:playpen-users"
+        a=$(m "installed-$v-mode")
+        [ "$a" = "$want" ] || bad+=("build $v: right after install the mode is ${a:-not recorded}, not $want")
+    done
+    [ "$(m installed-a)" != "$(m installed-b)" ] || bad+=("builds A and B are the same binary")
+    [ "$(m bundle-a-revision)" != "$(m bundle-b-revision)" ] || bad+=("builds A and B have the same revision")
+    if [ "$distro" = Ubuntu ]; then
+        for v in a b; do
+            [ "$(m "apparmor-parser-$v")" = 0 ] || bad+=("build $v: apparmor_parser did not exit 0")
+            [ "$(m "apparmor-$v")" = "playpen (enforce)" ] || bad+=("build $v: the profile playpen is not loaded in enforce mode")
+            [ -n "$(m "profile-$v")" ] && [ "$(m "profile-$v")" = "$(m "bundle-$v-profile")" ] ||
+                bad+=("build $v: /etc/apparmor.d/playpen is not the bundle's profile")
+            [ "$(m "group-only-$v")" = "750 root:playpen-users" ] || bad+=("build $v: the group-only mode was not applied")
+            # The install command's system calls on a scratch copy: no
+            # step gives others execute, chown before chmod.
+            a=$(m "install-strace-$v")
+            [ "$a" = 0 ] || bad+=("build $v: the install under strace did not exit 0 (${a:-not recorded})")
+            a=$(m "install-strace-$v-mode")
+            [ "$a" = "750 root:playpen-users" ] || bad+=("build $v: the install under strace made ${a:-nothing recorded}, not 750 root:playpen-users")
+            if [ -s "$r/install-strace-$v.txt" ]; then
+                echo "  install of build $v under strace ($(m install-implementation); before: $(m "install-strace-$v-before")):"
+                b=existing
+                [ "$(m "install-strace-$v-before")" != absent ] || b=new
+                python3 -I "$HERE/install-strace-check.py" "$r/install-strace-$v.txt" "/root/install-strace-$v/playpen" "$b" ||
+                    bad+=("build $v: the install's system calls fail the check (above)")
+            else
+                bad+=("build $v: install-strace-$v.txt absent or empty")
+            fi
+        done
+        a=$(m install-strace-b-before)
+        [ "$a" = "755 root:root" ] || bad+=("the strace of B's install was not over a 0755 file (${a:-not recorded})")
+        [ "$(m newuidmap-before)" = absent ] || bad+=("newuidmap was present before the README's packages")
+        a=$(ex refusal-newuidmap-run)
+        case $a in '' | 0) bad+=("without uidmap the native run was not refused (exit ${a:-absent})") ;; esac
+        grep -q 'newuidmap' "$u/refusal-newuidmap-run.err" || bad+=("the refusal without uidmap does not name newuidmap")
+        [ "$(m apt-readme-packages)" = 0 ] || bad+=("apt-get install of the README's packages did not exit 0")
+    fi
+    [ "$(m range-removed)" = "/etc/subuid:0 /etc/subgid:0 " ] || bad+=("the user's ranges were not removed for the refusal")
+    a=$(ex refusal-range-run)
+    case $a in '' | 0) bad+=("without a subordinate range the native run was not refused (exit ${a:-absent})") ;; esac
+    grep -q 'needs a subordinate range' "$u/refusal-range-run.err" || bad+=("the refusal without a range does not name the subordinate range")
+    [ "$(ex setup-ok-run)" = 0 ] || bad+=("with every prerequisite, the native run did not exit 0")
+    # Build A's qualify: a report, attributable; its result is the baseline.
+    # A qualify that the guest stopped after its time limit is a result too,
+    # with what its processes waited on (hang-qualify-a.txt).
+    if [ "$(m systemd-run:qualify-a)" = timeout ]; then
+        echo "  qualify A (baseline): stopped after the guest's time limit; what it waited on:"
+        if [ -s "$r/hang-qualify-a.txt" ]; then
+            grep -E '^## |^state: ' "$r/hang-qualify-a.txt" | head -40 | cut -c1-200 | sed 's/^/    /'
+        else
+            bad+=("qualify A timed out and left no hang-qualify-a.txt")
+        fi
+    elif [ "$(m systemd-run:qualify-a)" != 0 ]; then
+        bad+=("phase qualify-a did not exit 0")
+    elif [ ! -s "$u/qualify-a.out" ]; then
+        bad+=("qualify-a.out absent or empty")
+    else
+        echo "  qualify A (baseline): exit $(ex qualify-a), ok=$(jq -r .ok "$u/qualify-a.out")"
+        jq -r '.rows[] | "    \(.id) \(.status)"' "$u/qualify-a.out"
+        jq -e --arg sha "$(m installed-a)" --arg rev "$(m bundle-a-revision)" \
+            '.executable.sha256 == $sha and .driver.revision == $rev' "$u/qualify-a.out" >/dev/null ||
+            bad+=("qualify A is not a report of the installed build A with A's source")
+    fi
+    # The killed run.
+    [ "$(um killed-run-started)" = yes ] || bad+=("the killed run's command did not run as a subordinate ID")
+    [ "$(ex killed-run)" = 137 ] || bad+=("the killed run's launcher did not end by SIGKILL")
+    case $(um killed-run-left) in '' | 0) bad+=("the killed run left no run directory") ;; esac
+    case $(um killed-run-foreign-entries) in '' | 0) bad+=("the killed run left nothing that rm could not remove") ;; esac
+    # Crash recovery by build B.
+    [ "$(ex cleanup-b)" = 0 ] || bad+=("build B's cleanup did not exit 0")
+    if [ -s "$u/cleanup-b.out" ]; then
+        a=$(jq -r '.removed[] | sub(".*/"; "")' "$u/cleanup-b.out" | sort | tr '\n' ' ')
+        b=$(sort "$u/killed-run-left.txt" | tr '\n' ' ')
+        echo "  cleanup B removed: ${a:-nothing} (the killed run left: ${b:-nothing})"
+        [ -n "$b" ] && [ "$a" = "$b" ] || bad+=("build B's cleanup did not remove exactly what the killed run left")
+        jq -e '.complete == true' "$u/cleanup-b.out" >/dev/null || bad+=("build B's cleanup is not complete")
+    else
+        bad+=("cleanup-b.out absent or empty")
+    fi
+    [ "$(um after-upgrade-runs)" = 0 ] || bad+=("a run directory is left after build B's cleanup")
+    [ "$(um after-upgrade-processes)" = 0 ] || bad+=("a process of a subordinate ID is left after build B's cleanup")
+    # Build B's qualify: every required row and case passed.
+    want=$(printf '%s\n' $NATIVE_ROW_IDS | jq -R . | jq -s -c 'sort')
+    if [ ! -s "$u/qualify-b.out" ]; then
+        bad+=("qualify-b.out absent or empty")
+    else
+        echo "  qualify B: exit $(ex qualify-b), ok=$(jq -r .ok "$u/qualify-b.out"), selection $(jq -r .selection_check.status "$u/qualify-b.out")"
+        jq -r '.rows[] | "    \(.id) \(.status) (\([.results[] | .status] | group_by(.) | map("\(length) \(.[0])") | join(", ")))"' "$u/qualify-b.out"
+        [ "$(ex qualify-b)" = 0 ] || bad+=("qualify B exited $(ex qualify-b), not 0")
+        jq -e --argjson want "$want" --arg sha "$(m installed-b)" --arg rev "$(m bundle-b-revision)" \
+            '(.ok == true) and (.selection_check.status == "passed")
+            and .executable.sha256 == $sha and .driver.revision == $rev
+            and ([.rows[].id] | sort) == $want
+            and all(.rows[]; .status == "passed" and (.results | length > 0)
+                and all(.results[]; .status == "passed"))' "$u/qualify-b.out" >/dev/null ||
+            bad+=("qualify B is not ok with every row and case passed, of the installed build B with B's source")
+    fi
+    if [ "$distro" = Ubuntu ]; then
+        # B qualifies in the group-only mode (bn-2y72): 0750
+        # root:playpen-users before, in every sample during, and after.
+        v=$(m qualify-b-mode)
+        [ "$v" = "750 root:playpen-users" ] || bad+=("before qualify B the binary is ${v:-not recorded}, not 750 root:playpen-users")
+        v=$(m qualify-b-mode-samples)
+        [[ $v =~ ^[1-9][0-9]*$ ]] || bad+=("no sample of the binary's mode during qualify B (${v:-not recorded})")
+        v=$(m qualify-b-modes-seen)
+        [ "$v" = "750 root:playpen-users" ] || bad+=("during qualify B the binary was ${v:-not recorded}, not only 750 root:playpen-users")
+        v=$(m group-only-b-after-qualify)
+        [ "$v" = "750 root:playpen-users" ] || bad+=("after qualify B the binary is ${v:-not recorded}, not 750 root:playpen-users")
+        [ "$(m qualify-b-wrapper)" = 0 ] || bad+=("qualify-with-test-profile.sh of qualify B did not exit 0")
+        [ "$(m qualify-b-test-profile-inside)" = "playpen-qualify (enforce)" ] || bad+=("the test profile was not loaded inside the script")
+        [ "$(m qualify-b-test-profile-after)" = "not loaded" ] || bad+=("the test profile is loaded after the script")
+        [ -s "$u/qualify-b.out" ] && jq -e '.driver.apparmor.test_profile_state | startswith("loaded")' "$u/qualify-b.out" >/dev/null ||
+            bad+=("qualify B did not report the test profile loaded")
+        a=$(ex run-unshare)
+        case $a in '' | 0) bad+=("unshare -Ur in a run of build B was not refused") ;; esac
+        grep -q '^unshare: unshare failed: Permission denied$' "$u/run-unshare.err" ||
+            bad+=("unshare in the run did not fail with Permission denied")
+        [ "$(ex run-label)" = 0 ] && grep -q 'playpen//command' "$u/run-label.out" ||
+            bad+=("the run's command label does not hold playpen//command")
+        [ "$(m doctor-after-qualify)" = none ] || bad+=("doctor warned after qualify: $(m doctor-after-qualify)")
+        # Doctor after qualify (group-only mode back on) must also pass:
+        # ok true and no check or probe that is not ok (review of bn-7t0;
+        # bn-2y72: the filter probe execs playpen as the subordinate ID).
+        if [ ! -s "$u/doctor-after-qualify.out" ]; then
+            bad+=("doctor-after-qualify.out absent or empty")
+        else
+            a=$(jq -r '[(.checks // [])[], (.probes // [])[] | select(.ok != true)
+                | "\(.name): \(.detail | split(" | ") | map(select(test("os error|denied|refused"; "i"))) | last // .[0:120])"]
+                | unique | join("; ")' "$u/doctor-after-qualify.out")
+            echo "  doctor after qualify: ok=$(jq -r .ok "$u/doctor-after-qualify.out")${a:+, not ok: $a}"
+            jq -e '.ok == true' "$u/doctor-after-qualify.out" >/dev/null && [ -z "$a" ] ||
+                bad+=("doctor after qualify is not ok: ${a:-ok is not true}")
+        fi
+        v=$(m after-group)
+        [ "$v" = absent ] || bad+=("the group playpen-users is not absent after the removal (${v:-not recorded})")
+    fi
+    # The removal.
+    # README "Uninstall", its three stages as README.md has them.
+    [[ $(m uninstall-blocks) =~ ^README\.md\ [0-9a-f]{64}: ]] || bad+=("the guest did not record README's Uninstall blocks")
+    v=$(ex uninstall-stage1)
+    [ "$v" = 0 ] || bad+=("stage 1 (the user's check and cleanup) exited ${v:-absent}, not 0")
+    [ -s "$u/uninstall-stage1.out" ] && grep -qx 'playpen: stage 1 done' "$u/uninstall-stage1.out" ||
+        bad+=("stage 1 did not say it was done")
+    want=stage2.sh
+    [ "$distro" != Ubuntu ] || want=stage2-ubuntu.sh
+    [ "$(m uninstall-stage2-block)" = "$want" ] || bad+=("stage 2 ran $(m uninstall-stage2-block), not README's $want")
+    v=$(m uninstall-stage2)
+    [ "$v" = 0 ] || bad+=("stage 2 (root's chmod, check and removal) exited ${v:-absent}, not 0")
+    v=$(ex uninstall-stage3)
+    [ "$v" = 0 ] || bad+=("stage 3 (the user's removal of the cache) exited ${v:-absent}, not 0")
+    [ "$(m after-binary)" = absent ] || bad+=("the binary is still there")
+    [ "$(m after-command)" = none ] || bad+=("the user still finds a playpen command: $(m after-command)")
+    [ "$(m after-profile-file)" = absent ] || bad+=("/etc/apparmor.d/playpen is still there")
+    [ "$(m after-profiles-playpen)" = 0 ] || bad+=("a profile named playpen* is still loaded")
+    [ -n "$(m profiles-other-before)" ] && [ "$(m profiles-other)" = same ] ||
+        bad+=("the other loaded profiles changed: $(m profiles-other-before) before, $(m profiles-other-after) after")
+    [ "$(m after-subordinate-files)" = 0 ] || bad+=("files of a subordinate ID are left")
+    [ "$(m after-subordinate-processes)" = 0 ] || bad+=("processes of a subordinate ID are left")
+    [ "$(m after-playpen-processes)" = 0 ] || bad+=("a playpen process is left")
+    [ "$(m after-cache-playpen)" = absent ] || bad+=("~/.cache/playpen is still there")
+    # What Uninstall leaves in /run/user/UID/playpen: the user's slots
+    # directory with at least one lock file (the trial's runs took IDs),
+    # and nothing else (review cr-3olfri th-3oqvij).
+    a=$(m tester-uid)
+    v=$(m after-slot-dir)
+    [ "$v" = present ] || bad+=("/run/user/UID/playpen was not recorded present after the removal (${v:-no marker})")
+    if [[ ! $a =~ ^[0-9]+$ ]]; then
+        bad+=("the test user's UID was not recorded")
+    elif [ ! -e "$r/after-slot-dir.txt" ]; then
+        bad+=("after-slot-dir.txt absent")
+    else
+        # grep exits 1 when it finds nothing; that is a result here.
+        b=$(grep -v -x -E "$a d slots|$a f slots/[0-9]+" "$r/after-slot-dir.txt" | head -5 | paste -sd';' - || true)
+        [ -z "$b" ] || bad+=("/run/user/UID/playpen holds more than the user's lock files: $b")
+        grep -q -x "$a d slots" "$r/after-slot-dir.txt" ||
+            bad+=("/run/user/UID/playpen has no slots directory of the user's")
+        n=$(grep -c -x -E "$a f slots/[0-9]+" "$r/after-slot-dir.txt" || true)
+        [ "$n" -ge 1 ] || bad+=("/run/user/UID/playpen/slots holds no lock file of the user's")
+        echo "  /run/user/UID/playpen after the removal: ${v:-no marker}, $(grep -c . "$r/after-slot-dir.txt" || true) entries, $n lock files"
+    fi
+    [ "$(m unrelated-files)" = same ] || bad+=("the unrelated files changed")
+    for name in root user; do
+        a=$(m "unrelated-$name-process")
+        [[ $a =~ ^[0-9]+\ [0-9]+$ ]] && [ "$(m "unrelated-$name-process-after")" = "$a" ] ||
+            bad+=("the unrelated $name process did not survive")
+    done
+    [ "$(m after-packages)" = 3 ] || bad+=("the shared packages are not all installed")
+    [ -z "$(m after-tool-missing)" ] || bad+=("a shared tool is missing: $(m after-tool-missing)")
+    # systemd removes /run/user/UID, with the ID locks, when the user's
+    # manager stops (README "Uninstall").
+    echo "  runtime directory: terminate-user exit $(m terminate-user), $(m after-terminate-runtime-dir) (lingering $(m linger-before-terminate)); with lingering off: $(m after-unlinger-runtime-dir || true)"
+    [ "$(m after-runtime-dir)" = gone ] || bad+=("/run/user/UID is still there after the user's manager stopped ($(m after-runtime-dir))")
+    if [ ${#bad[@]} -gt 0 ]; then
+        printf '  FAILED: %s\n' "${bad[@]}"
+        return 1
+    fi
+    echo "  complete"
+}
+
 for s in "$@"; do
     case $s in
     fetch) stage_fetch ;;
@@ -1342,6 +1784,11 @@ for s in "$@"; do
     check-apparmor:*) check_apparmor_results "$DIR/results/${s#check-apparmor:}" ;;
     ubuntu2604hwe-apparmor) stage_ubuntu_apparmor 2604hwe ;;
     ubuntu2610-apparmor) stage_ubuntu_apparmor 2610 ;;
+    lifecycle-inputs) stage_lifecycle_inputs ;;
+    check-lifecycle:*) check_lifecycle_results "$DIR/results/${s#check-lifecycle:}" ;;
+    arch-lifecycle) stage_arch_lifecycle ;;
+    ubuntu2604hwe-lifecycle) stage_ubuntu_lifecycle 2604hwe ;;
+    ubuntu2610-lifecycle) stage_ubuntu_lifecycle 2610 ;;
     *)
         echo "unknown stage $s" >&2
         exit 2

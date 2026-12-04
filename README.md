@@ -932,7 +932,11 @@ d=$(mktemp -d) &&
 ```
 
 This installs the binary at `/usr/local/bin/playpen`, the path the
-profile names, and leaves you in the bundle's directory. If you have a
+profile names, and leaves you in the bundle's directory. If only the
+members of a group may run playpen (below), make the group first and put
+its install line in place of the last line here. If you install with
+`-m 0755` and narrow the mode after, every user may run playpen in
+between. If you have a
 playpen checkout, `verify-release.sh` checks more than the digest; put
 it in place of the `sha256sum -c` line that names the tarball, with the
 checkout's path (here `CHECKOUT`) written out:
@@ -991,18 +995,38 @@ sudo apparmor_parser -r /etc/apparmor.d/playpen
 ```
 
 To let only the members of a group run playpen (and so get its user
-namespaces):
+namespaces), make the group, then install with this line, in the
+bundle's directory, in place of `sudo install -m 0755 …`. Use the same
+line at each upgrade. Then check the mode:
 
 ```sh
 sudo groupadd playpen-users
 sudo usermod -aG playpen-users USER
-sudo chgrp playpen-users /usr/local/bin/playpen
-sudo chmod 0750 /usr/local/bin/playpen
+sudo install -o root -g playpen-users -m 0750 playpen /usr/local/bin/playpen
+stat -c '%a %U:%G' /usr/local/bin/playpen     # must print: 750 root:playpen-users
 ```
 
-The install command above sets the mode to 0755 and the group to root
-again. After each install or upgrade, run the `chgrp` and `chmod` lines
-again, or the binary (and so its user namespaces) is open to every user.
+`install` removes the old file and makes the new one readable and
+writable by root only (0600). Then it sets the owner and group, and last
+the mode. So the binary is never wider than 0750 root:playpen-users.
+`strace` showed this order for GNU `install` (coreutils 9.12) and for
+Ubuntu's `install` from rust-coreutils 0.10 (26.04) and 0.12 (26.10)
+([docs/host-trials/](docs/host-trials/README.md), section 9).
+A plain `sudo install -m 0755 …` sets the mode to 0755 and the group to
+root again, and so opens the binary (and its user namespaces) to every
+user.
+
+To make an existing 0755 install group-only, narrow the mode first,
+then change the group. Between the two commands only root may run it:
+
+```sh
+sudo chmod 0750 /usr/local/bin/playpen
+sudo chgrp playpen-users /usr/local/bin/playpen
+stat -c '%a %U:%G' /usr/local/bin/playpen     # must print: 750 root:playpen-users
+```
+
+(`chgrp` first would leave the binary 0755, so every user could still
+run it, until the `chmod`.)
 
 `playpen doctor` and `playpen qualify` work in this mode; do not open
 the binary to other users for them. The command of a native run has a
@@ -1134,34 +1158,178 @@ is `unsupported`, naming `playpen-qualify` as the missing prerequisite.
 The report's `driver.apparmor` says whether it was loaded. Arch needs
 neither profile.
 
+### Upgrade
+
+Install the new bundle as [From a release bundle](#from-a-release-bundle)
+says, in a new directory: check its digest, then `sudo install` puts the
+new binary over the old one. On Ubuntu, install and load the new
+bundle's profile with the same two commands; a binary may need the
+profile of its own revision (this release's `qualify` needs the rule for
+`playpen-qualify` that the earlier profile lacks). If only a group may run
+playpen, install the binary with the group's line, `sudo install -o root
+-g playpen-users -m 0750 playpen /usr/local/bin/playpen`, not with
+`-m 0755`, and check that `stat -c '%a %U:%G' /usr/local/bin/playpen`
+prints `750 root:playpen-users`. Then run
+`playpen cleanup` as each user of playpen: it removes what killed native
+runs of the earlier binary left, as the first native run of the new one
+also does as it starts.
+
+```sh
+sudo install -m 0644 apparmor/playpen /etc/apparmor.d/playpen   # Ubuntu
+sudo apparmor_parser -r /etc/apparmor.d/playpen                 # Ubuntu
+playpen cleanup
+```
+
 ### Uninstall
 
-Run `playpen cleanup` first. A killed native run can leave a copy owned
-by a subordinate ID under `~/.cache/playpen/runs`, which `rm` cannot
-remove and `playpen cleanup` can. Then remove the binary and, on Ubuntu,
-unload and remove the profile:
+First stop every playpen run: end its command, or stop `playpen run`
+with Ctrl-C in its terminal. Do not remove anything while a run is
+alive. Its directory and the profile that confines it would go while it
+still runs.
+
+Then do the three stages below, in this order:
+1. Each user runs `playpen cleanup`, removes a source install of their
+   own, and checks that no run of theirs is left. This stage removes
+   nothing that a run uses.
+2. Root makes the installed binary non-executable, so that no run can
+   start from it, checks that no run is alive, and removes the binary
+   (and on Ubuntu the profiles and the group).
+3. Each user checks again that no run of theirs is alive, and removes
+   `~/.cache/playpen`.
+
+Uninstall does not remove `/run/user/UID/playpen`. That directory holds
+the lock of each ID a run takes (on the Arch development host, 64 files
+of 5 bytes). A run that starts while it is removed would hold its lock
+on a file that is no longer at that path, and a later run could take the
+same ID. It is on
+the user's runtime directory, a tmpfs that systemd removes. pam_systemd(8)
+says of `$XDG_RUNTIME_DIR`: "It is automatically created the first time
+a user logs in and removed on the user's final logout." user@.service(5)
+says that user-runtime-dir@UID.service "creates the user's runtime
+directory /run/user/UID when started, and removes it when it is
+stopped". With lingering on (`loginctl show-user UID -p Linger` says
+`yes`), the user manager stays after logout, so the directory stays
+until the user manager stops, at the latest at reboot.
+
+Each block checks for runs with `pgrep -x playpen`, which matches a
+process named `playpen` from any path: the installed binary, a source
+install in `~/.cargo/bin`, or a copy elsewhere. It goes on only when
+`pgrep` exits 1 (no process found).
+- Exit 0: it found `playpen` processes. It lists them, and the block
+  stops with a message.
+- Any other exit: `pgrep` failed, so there was no check. The block stops
+  with a message that says so.
+
+**Stage 1**, as each user of playpen:
+- `playpen cleanup` removes what killed native runs left. A killed run
+  can leave a copy owned by a subordinate ID under
+  `~/.cache/playpen/runs`, which `rm` cannot remove. `cleanup` leaves
+  alone a run with a workspace copy that is still alive, and counts it in
+  `live`. It does not see a run without a workspace copy, which is why
+  the `pgrep` checks are there.
+- The lines stop with a message while `live` is not 0, and stop if
+  `cleanup` did not finish (exit not 0).
+- Then they remove your source install (`cargo uninstall playpen`), if
+  `~/.cargo/bin/playpen` is there, so that no copy of yours can start a
+  run. `cleanup` needs a binary, so this comes after it. The check
+  after it sees a run that a copy started before it went.
 
 ```sh
-playpen cleanup
-sudo rm /usr/local/bin/playpen
-sudo apparmor_parser -R /etc/apparmor.d/playpen   # Ubuntu
-sudo rm /etc/apparmor.d/playpen                   # Ubuntu
+{ pgrep -a -u "$(id -u)" -x playpen; s=$?
+  case $s in
+  1) ;;
+  0) echo "playpen: the runs above are still alive; stop them, then run this again" >&2; false ;;
+  *) echo "playpen: pgrep failed (exit $s), so runs were not checked" >&2; false ;;
+  esac; } &&
+  c=$(playpen cleanup --format json) &&
+  case $c in
+  *'"live":0,'*) ;;
+  *) echo "playpen: a run is still alive; stop it, then run this again" >&2; false ;;
+  esac &&
+  { [ ! -e ~/.cargo/bin/playpen ] || cargo uninstall playpen; } &&
+  { pgrep -a -u "$(id -u)" -x playpen; s=$?
+    case $s in
+    1) echo "playpen: stage 1 done" ;;
+    0) echo "playpen: the runs above are still alive; stop them, then run this again" >&2; false ;;
+    *) echo "playpen: pgrep failed (exit $s), so runs were not checked" >&2; false ;;
+    esac; }
 ```
 
-On Ubuntu, before the `apparmor_parser -R` line, remove the test-only
-profile if a qualify left it loaded, and check that the kernel no longer
-lists it. It is never in `/etc/apparmor.d` ([Qualify on
-Ubuntu](#qualify-on-ubuntu-the-test-only-profile)). The last command
-must print `0`:
+**Stage 2**, as root, once every user has done stage 1:
+- The first line makes the binary mode 0700, so that only root can run
+  it. No new run can start from it after that, and a run that started
+  before it is seen by the check that follows.
+- The check looks for every user's `playpen` processes.
+- If the check stops the block, the binary stays at 0700. Stop the runs
+  it lists and run the block again. To keep playpen instead, put back
+  the mode from [Install](#install) (`0755`, or `0750` for the group on
+  Ubuntu).
 
 ```sh
-if sudo grep -q '^playpen-qualify (' /sys/kernel/security/apparmor/profiles; then
-  echo -n playpen-qualify | sudo tee /sys/kernel/security/apparmor/.remove
-fi
-sudo grep -c '^playpen-qualify (' /sys/kernel/security/apparmor/profiles
+sudo chmod 0700 /usr/local/bin/playpen &&
+  { pgrep -a -x playpen; s=$?
+    case $s in
+    1) ;;
+    0) echo "playpen: the runs above are still alive; stop them, then run this again" >&2; false ;;
+    *) echo "playpen: pgrep failed (exit $s), so runs were not checked; nothing was removed" >&2; false ;;
+    esac; } &&
+  sudo rm /usr/local/bin/playpen
 ```
 
-For a source install, `cargo uninstall playpen` removes the binary.
+On Ubuntu, use these lines in place of the last block. They make the
+binary 0700 and check for runs in the same way. They also remove the
+test-only profile if a qualify left it loaded, and check that the kernel
+no longer lists it (it is never in `/etc/apparmor.d`; see
+[Qualify on Ubuntu](#qualify-on-ubuntu-the-test-only-profile)). Then they
+unload and remove the profile, and remove the group. If you did not make
+the group, the last line says that it does not exist. That line runs
+last, so everything before it is done by then:
+
+```sh
+sudo chmod 0700 /usr/local/bin/playpen &&
+  { pgrep -a -x playpen; s=$?
+    case $s in
+    1) ;;
+    0) echo "playpen: the runs above are still alive; stop them, then run this again" >&2; false ;;
+    *) echo "playpen: pgrep failed (exit $s), so runs were not checked; nothing was removed" >&2; false ;;
+    esac; } &&
+  if sudo grep -q '^playpen-qualify (' /sys/kernel/security/apparmor/profiles; then
+    echo -n playpen-qualify | sudo tee /sys/kernel/security/apparmor/.remove
+  fi &&
+  [ "$(sudo grep -c '^playpen-qualify (' /sys/kernel/security/apparmor/profiles)" = 0 ] &&
+  sudo rm /usr/local/bin/playpen &&
+  sudo apparmor_parser -R /etc/apparmor.d/playpen &&
+  sudo rm /etc/apparmor.d/playpen &&
+  sudo groupdel playpen-users
+```
+
+**Stage 3**, as each user, after stage 2 has succeeded. The lines stop
+while `/usr/local/bin/playpen` is still there or a `playpen` process of
+yours is alive, and then remove `~/.cache/playpen` (with `qualify`'s
+build). If someone still starts a run from a copy of playpen they kept
+or renamed, this removal can harm only that user's own run (its
+directory under `~/.cache/playpen/runs`). It cannot let two runs take the
+same ID, because the ID locks are not removed.
+
+```sh
+{ [ ! -e /usr/local/bin/playpen ] ||
+  { echo "playpen: /usr/local/bin/playpen is still there; do stage 2 first" >&2; false; }; } &&
+  { pgrep -a -u "$(id -u)" -x playpen; s=$?
+    case $s in
+    1) ;;
+    0) echo "playpen: the runs above are still alive; stop them, then run this again" >&2; false ;;
+    *) echo "playpen: pgrep failed (exit $s), so runs were not checked; nothing was removed" >&2; false ;;
+    esac; } &&
+  rm -r ~/.cache/playpen
+```
+
+If `rm` says that it cannot remove a file under `~/.cache/playpen/runs`,
+that is a copy owned by a subordinate ID. A run killed between stages 1
+and 2 leaves one. Install playpen again, run `playpen cleanup`, and do
+the stages again, or remove that directory as root.
+
+Each block stops at the first command that fails, and the commands
+after it do not run.
 
 ### Where the native profile was tested
 
@@ -1172,7 +1340,29 @@ For a source install, `cargo uninstall playpen` removes the binary.
 | Ubuntu 26.04 LTS, HWE edge kernel | 7.3.0-10.10~26.04.1 | runs, once `uidmap` is installed and the profile loaded; on 2026-12-01 this kernel was only in `resolute-proposed` |
 | Ubuntu 26.04 LTS, its own kernel | 7.0.0-43-generic | refused: Landlock ABI 8 is too old for either profile; nothing is run |
 
-These are disposable guests without a network device
+On 2026-12-03, on Arch Linux, Ubuntu 26.10 and Ubuntu 26.04 LTS on the
+HWE edge kernel, the release bundle of `3267398` was installed as an
+upgrade of a trial baseline bundle (`678b527`), as [Install](#install)
+and [Upgrade](#upgrade) say ([docs/host-trials/](docs/host-trials/README.md),
+section 9). On Ubuntu only the group `playpen-users` could run it,
+throughout.
+- The release's `playpen cleanup` removed a run that the baseline left
+  when its launcher was killed.
+- The release's `qualify --profile native --source --bones` passed every
+  row on all three hosts. On Ubuntu it ran under the test-only profile,
+  and after it `playpen doctor` reported every check ok.
+- The baseline's own qualify passed on Arch only. On Ubuntu it was
+  stopped after 30 min by a hang in its tests that the release's tests
+  do not have.
+- [Uninstall](#uninstall)'s three stages, as written here (the Ubuntu
+  block on Ubuntu), each exited 0 with no run alive. They left no binary,
+  profile or `~/.cache/playpen`, and on Ubuntu no group. They left only
+  the ID locks in `/run/user/UID/playpen`, and systemd removed
+  `/run/user/UID` within 2 s once the user's manager was stopped
+  (`loginctl terminate-user`). The check for live runs was tried on the
+  Arch development host only.
+
+The rest of this section is older. These are disposable guests without a network device
 ([docs/host-trials/](docs/host-trials/README.md)), on 2026-11-30 and
 2026-12-01, each with a release build of `c184c79` or `d2ff0e5` copied
 to `/usr/local/bin/playpen` by hand, not from a bundle. On the three
@@ -1212,9 +1402,7 @@ against the same command unconfined. The first four ran with
 Not tested: a distribution without systemd, architectures other than
 x86_64, SELinux, Ubuntu on real hardware rather than in a guest,
 the workloads above on Ubuntu, and keeping what a build produced: the
-copy is always discarded. playpen does not build for musl:
-`nix` lacks `ST_RELATIME` there, and three `ioctl` calls pass the
-request as `u64` where musl takes `i32`.
+copy is always discarded.
 
 ### What the native profile does not claim
 
@@ -1237,9 +1425,10 @@ to everything playpen starts. Without it, `qualify` reports every case
 the fake host needs `setcap` (libcap2-bin) to give copies of the tools
 file capabilities there. A plain
 `cargo test` there prints `SKIPPED:` for them, naming the test profile,
-and `qualify` reports a skipped case as incomplete, not passed. The other required row is listed but has no
-check yet: the offline Bones workload. Until it has one, the profile
-does not qualify.
+and `qualify` reports a skipped case as incomplete, not passed. The
+other required row, `WORKLOAD-bones-offline`, runs `tests/acceptance.rs`
+on the Bones checkout that `--bones` names; without `--bones` it is
+`unsupported`.
 
 These cases are not tested and not claimed:
 
