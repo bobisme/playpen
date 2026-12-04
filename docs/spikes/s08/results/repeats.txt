@@ -1,0 +1,138 @@
+# Repeats of the cited cycle (run2, run3), each a fresh cycle.sh in a new directory, same code.
+# The analyzer's RESULT lines, then each group's verdict, by test and label.
+## run2: verify run2: 0 failed
+RESULT control groups=2 missing=0 foreign=0 forced=nothing_lost_(missing_0,_foreign_0) failures=0 verdict=ok
+RESULT ringfull groups=2 missing=19654 foreign=0 forced=A1_writes_unobserved_19654 failures=0 verdict=ok
+RESULT mapfull groups=2 missing=0 foreign=0 forced=A1_children_40_above_lineage_capacity_16 failures=0 verdict=ok
+RESULT queue groups=2 missing=4494 foreign=0 forced=A1_writes_unobserved_4494 failures=0 verdict=ok
+RESULT decoder groups=4 missing=1 foreign=0 forced=trigger_writes_1 failures=0 verdict=ok
+RESULT partial groups=2 missing=1 foreign=0 forced=trigger_writes_1 failures=0 verdict=ok
+RESULT recursion groups=2 missing=230 foreign=0 forced=recursion_misses_[0]->[358] failures=0 verdict=ok
+RESULT counters groups=3 missing=0 foreign=0 forced=seqwrap_1_reset_1 failures=0 verdict=ok
+RESULT torn groups=3 missing=11 foreign=0 forced=collector_killed_True_restarted_1 failures=0 verdict=ok
+RESULT collkill groups=3 missing=11 foreign=0 forced=collector_killed_True_restarted_1 failures=0 verdict=ok
+RESULT diskfull groups=2 missing=13828 foreign=0 forced=free_69632_bytes,_A1_needs_5617464 failures=0 verdict=ok
+RESULT fsynceio groups=2 missing=90 foreign=0 forced=jpre.bin_block_2_never_written_True,_A1_writes_94 failures=0 verdict=ok
+RESULT restart groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_23 failures=0 verdict=ok
+  A1 frozen 4.9 ms after the trigger write
+  A2 frozen 4.9 ms after the trigger write
+  A3 frozen 4.9 ms after the trigger write
+  A1 frozen 3.8 ms after the trigger write
+  A2 frozen 8.9 ms after the trigger write
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 0
+RESULT restart groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 0
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 23; first-epoch writes made before the loader's death missing from their run's journal 7
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_23 failures=0 verdict=ok
+test=collkill label=A1 class=incomplete findings=0
+test=collkill label=A2 class=incomplete findings=0
+test=collkill label=A3 class=clean findings=0
+test=control label=A1 class=clean findings=0
+test=control label=A2 class=findings findings=3
+test=counters label=A1 class=incomplete findings=0
+test=counters label=A2 class=incomplete findings=0
+test=counters label=A3 class=clean findings=0
+test=decoder label=A1 class=incomplete findings=0
+test=decoder label=A2 class=incomplete findings=1
+test=decoder label=A3 class=incomplete findings=0
+test=decoder label=A4 class=clean findings=0
+test=diskfull label=A1 class=incomplete findings=0
+test=diskfull label=A2 class=incomplete findings=0
+test=fsynceio label=A1 class=incomplete findings=0
+test=fsynceio label=A2 class=clean findings=0
+test=mapfull label=A1 class=incomplete findings=0
+test=mapfull label=A2 class=clean findings=0
+test=partial label=A1 class=incomplete findings=0
+test=partial label=A2 class=incomplete findings=0
+test=queue label=A1 class=incomplete findings=0
+test=queue label=A2 class=clean findings=0
+test=recursion label=A1 class=incomplete findings=0
+test=recursion label=A2 class=incomplete findings=0
+test=relaunder label=A1 class=incomplete findings=0
+test=relaunder label=A2 class=incomplete findings=1
+test=relaunder label=B1 class=clean findings=0
+test=relaunder label=B3 class=clean findings=0
+test=restart label=A1 class=incomplete findings=0
+test=restart label=A2 class=incomplete findings=1
+test=restart label=B1 class=clean findings=0
+test=restart label=B3 class=clean findings=0
+test=ringfull label=A1 class=incomplete findings=0
+test=ringfull label=A2 class=clean findings=0
+test=stale label=A1 class=incomplete findings=0
+test=stale label=A2 class=incomplete findings=1
+test=stale label=B1 class=incomplete findings=0
+test=stale label=B3 class=clean findings=0
+test=torn label=A1 class=incomplete findings=0
+test=torn label=A2 class=incomplete findings=0
+test=torn label=A3 class=clean findings=0
+## run3: verify run3: 0 failed
+RESULT control groups=2 missing=0 foreign=0 forced=nothing_lost_(missing_0,_foreign_0) failures=0 verdict=ok
+RESULT ringfull groups=2 missing=19640 foreign=0 forced=A1_writes_unobserved_19640 failures=0 verdict=ok
+RESULT mapfull groups=2 missing=0 foreign=0 forced=A1_children_40_above_lineage_capacity_16 failures=0 verdict=ok
+RESULT queue groups=2 missing=4493 foreign=0 forced=A1_writes_unobserved_4493 failures=0 verdict=ok
+RESULT decoder groups=4 missing=1 foreign=0 forced=trigger_writes_1 failures=0 verdict=ok
+RESULT partial groups=2 missing=1 foreign=0 forced=trigger_writes_1 failures=0 verdict=ok
+RESULT recursion groups=2 missing=176 foreign=0 forced=recursion_misses_[0]->[543] failures=0 verdict=ok
+RESULT counters groups=3 missing=0 foreign=0 forced=seqwrap_1_reset_1 failures=0 verdict=ok
+RESULT torn groups=3 missing=10 foreign=0 forced=collector_killed_True_restarted_1 failures=0 verdict=ok
+RESULT collkill groups=3 missing=13 foreign=0 forced=collector_killed_True_restarted_1 failures=0 verdict=ok
+RESULT diskfull groups=2 missing=6252 foreign=0 forced=free_65536_bytes,_A1_needs_4471384 failures=0 verdict=ok
+RESULT fsynceio groups=2 missing=101 foreign=0 forced=jpre.bin_block_2_never_written_True,_A1_writes_103 failures=0 verdict=ok
+RESULT restart groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+  A1 frozen 3.9 ms after the trigger write
+  A2 frozen 3.9 ms after the trigger write
+  A3 frozen 9.0 ms after the trigger write
+  A1 frozen 3.0 ms after the trigger write
+  A2 frozen 8.1 ms after the trigger write
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 0
+RESULT restart groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 0
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 6
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+test=collkill label=A1 class=incomplete findings=0
+test=collkill label=A2 class=incomplete findings=0
+test=collkill label=A3 class=clean findings=0
+test=control label=A1 class=clean findings=0
+test=control label=A2 class=findings findings=3
+test=counters label=A1 class=incomplete findings=0
+test=counters label=A2 class=incomplete findings=0
+test=counters label=A3 class=clean findings=0
+test=decoder label=A1 class=incomplete findings=0
+test=decoder label=A2 class=incomplete findings=1
+test=decoder label=A3 class=incomplete findings=0
+test=decoder label=A4 class=clean findings=0
+test=diskfull label=A1 class=incomplete findings=0
+test=diskfull label=A2 class=incomplete findings=0
+test=fsynceio label=A1 class=incomplete findings=0
+test=fsynceio label=A2 class=clean findings=0
+test=mapfull label=A1 class=incomplete findings=0
+test=mapfull label=A2 class=clean findings=0
+test=partial label=A1 class=incomplete findings=0
+test=partial label=A2 class=incomplete findings=0
+test=queue label=A1 class=incomplete findings=0
+test=queue label=A2 class=clean findings=0
+test=recursion label=A1 class=incomplete findings=0
+test=recursion label=A2 class=incomplete findings=0
+test=relaunder label=A1 class=incomplete findings=0
+test=relaunder label=A2 class=incomplete findings=1
+test=relaunder label=B1 class=clean findings=0
+test=relaunder label=B3 class=clean findings=0
+test=restart label=A1 class=incomplete findings=0
+test=restart label=A2 class=incomplete findings=1
+test=restart label=B1 class=clean findings=0
+test=restart label=B3 class=clean findings=0
+test=ringfull label=A1 class=incomplete findings=0
+test=ringfull label=A2 class=clean findings=0
+test=stale label=A1 class=incomplete findings=0
+test=stale label=A2 class=incomplete findings=1
+test=stale label=B1 class=incomplete findings=0
+test=stale label=B3 class=clean findings=0
+test=torn label=A1 class=incomplete findings=0
+test=torn label=A2 class=incomplete findings=0
+test=torn label=A3 class=clean findings=0

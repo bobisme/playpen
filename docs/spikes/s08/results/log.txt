@@ -1,0 +1,221 @@
+=== S08 guest 2026-12-04T21:25:47Z
+KERNEL 7.3.6-arch1-2 #1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000
+CMDLINE console=ttyS0 root=/dev/vda ro rootfstype=ext4 init=/init lsm=capability,landlock,lockdown,yama,bpf panic=-1
+LSM capability,landlock,lockdown,yama,bpf
+CPUS 4 MEM MemTotal:        8121192 kB
+SHA sensor 9644043770f000c8 loader 8e84701e596e1a57 collector d6afe54a2f81517b harness f713d7cd8a0054a7 work e5a05da58bb7b703
+DISKS Filesystem 1K-blocks Used Available Use% Mounted on;/dev/vdb 498900 156 462048 1% /out;/dev/vdc 3824 24 3516 1% /tiny;/dev/vdd 11244 1176 8928 12% /eio;
+MARK ok ino=2
+MARK bad ino=3
+MARK corrupt ino=4
+MARK short ino=5
+=== test control env=[] 21:25:47
+harness exit=0 lines=31
+ATTACH 4 of 4 programs
+H EXIT test=control label=U0 status=0 signal=0 t=15435909 mono=284791421
+H EXIT test=control label=A2 status=0 signal=0 t=71398319 mono=340753831
+H EXIT test=control label=A1 status=0 signal=0 t=122482025 mono=391837537
+H CGSTATE test=control label=A1 frozen=0 t=822627393 mono=1091982905
+H CGSTATE test=control label=A2 frozen=0 t=822696958 mono=1092052470
+H CGSTATE test=control label=U0 frozen=0 t=822701485 mono=1092056997
+H COLLECTOR-EXIT test=control pid=145 status=0 signal=0 t=823517169 mono=1092872681
+H LOADER-EXIT test=control pid=144 status=0 signal=0 t=826022179 mono=1095377691
+H END test=control t=826056270 mono=1095411782
+=== test ringfull env=[S08_RB=4096] 21:25:48
+harness exit=0 lines=33
+ATTACH 4 of 4 programs
+H FROZEN test=ringfull label=A1 t=97126847 mono=1266811583
+H EXIT test=ringfull label=A1 status=-1 signal=9 t=306104042 mono=1475788778
+H EXIT test=ringfull label=A2 status=0 signal=0 t=3111676616 mono=4281361352
+H CGSTATE test=ringfull label=A1 frozen=1 t=3811838569 mono=4981523305
+H CGSTATE test=ringfull label=A2 frozen=0 t=3811894342 mono=4981579078
+H COLLECTOR-EXIT test=ringfull pid=164 status=0 signal=0 t=3812600042 mono=4982284778
+H LOADER-EXIT test=ringfull pid=163 status=0 signal=0 t=3815213955 mono=4984898691
+H END test=ringfull t=3815250991 mono=4984935727
+=== test mapfull env=[S08_LINEAGE=16] 21:25:52
+harness exit=0 lines=72
+ATTACH 4 of 4 programs
+H FROZEN test=mapfull label=A1 t=96872325 mono=5154362316
+H EXIT test=mapfull label=A1 status=-1 signal=9 t=305404492 mono=5362894483
+H EXIT test=mapfull label=A2 status=0 signal=0 t=407308349 mono=5464798340
+H CGSTATE test=mapfull label=A1 frozen=1 t=1107452656 mono=6164942647
+H CGSTATE test=mapfull label=A2 frozen=0 t=1107505375 mono=6164995366
+H COLLECTOR-EXIT test=mapfull pid=175 status=0 signal=0 t=1108372537 mono=6165862528
+H LOADER-EXIT test=mapfull pid=173 status=0 signal=0 t=1111068703 mono=6168558694
+H END test=mapfull t=1111095233 mono=6168585224
+=== test queue env=[S08_QMAX=256 S08_SLOW_US=300] 21:25:53
+harness exit=0 lines=33
+ATTACH 4 of 4 programs
+H FROZEN test=queue label=A1 t=121970228 mono=6332911238
+H EXIT test=queue label=A1 status=-1 signal=9 t=330292629 mono=6541233639
+H EXIT test=queue label=A2 status=0 signal=0 t=4110619139 mono=10321560149
+H CGSTATE test=queue label=A1 frozen=1 t=4810770726 mono=11021711736
+H CGSTATE test=queue label=A2 frozen=0 t=4810824917 mono=11021765927
+H COLLECTOR-EXIT test=queue pid=224 status=0 signal=0 t=4811931488 mono=11022872498
+H LOADER-EXIT test=queue pid=223 status=0 signal=0 t=4814576709 mono=11025517719
+H END test=queue t=4814616929 mono=11025557939
+=== test decoder env=[] 21:25:58
+harness exit=0 lines=51
+ATTACH 4 of 4 programs
+H FROZEN test=decoder label=A1 t=210676486 mono=11300100638
+H FROZEN test=decoder label=A2 t=215775790 mono=11305199942
+H FROZEN test=decoder label=A3 t=215787187 mono=11305211339
+H EXIT test=decoder label=A1 status=-1 signal=9 t=416162941 mono=11505587093
+H EXIT test=decoder label=A2 status=-1 signal=9 t=421291990 mono=11510716142
+H EXIT test=decoder label=A3 status=-1 signal=9 t=421303827 mono=11510727979
+H EXIT test=decoder label=A4 status=0 signal=0 t=5116401648 mono=16205825800
+H CGSTATE test=decoder label=A1 frozen=1 t=5816524022 mono=16905948174
+H CGSTATE test=decoder label=A2 frozen=1 t=5816592034 mono=16906016186
+H CGSTATE test=decoder label=A3 frozen=1 t=5816596440 mono=16906020592
+H CGSTATE test=decoder label=A4 frozen=0 t=5816600116 mono=16906024268
+H COLLECTOR-EXIT test=decoder pid=234 status=0 signal=0 t=5817505395 mono=16906929547
+H LOADER-EXIT test=decoder pid=233 status=0 signal=0 t=5820764166 mono=16910188318
+H END test=decoder t=5820797125 mono=16910221277
+=== test partial env=[] 21:26:04
+harness exit=0 lines=37
+ATTACH 4 of 4 programs
+H FROZEN test=partial label=A1 t=213921085 mono=17172270623
+H FROZEN test=partial label=A2 t=219029383 mono=17177378921
+H EXIT test=partial label=A1 status=-1 signal=9 t=422292220 mono=17380641758
+H EXIT test=partial label=A2 status=-1 signal=9 t=427394860 mono=17385744398
+H CGSTATE test=partial label=A1 frozen=1 t=1127505986 mono=18085855524
+H CGSTATE test=partial label=A2 frozen=1 t=1127551224 mono=18085900762
+H COLLECTOR-EXIT test=partial pid=246 status=0 signal=0 t=1128510113 mono=18086859651
+H LOADER-EXIT test=partial pid=245 status=0 signal=0 t=1131826231 mono=18090175769
+H END test=partial t=1131866471 mono=18090216009
+=== test recursion env=[S08_SLOWTRACE=20000] 21:26:05
+harness exit=0 lines=525
+ATTACH 4 of 4 programs
+H FROZEN test=recursion label=A1 t=148938817 mono=18292337403
+H FROZEN test=recursion label=A2 t=148954201 mono=18292352787
+H EXIT test=recursion label=U0 status=0 signal=0 t=154026304 mono=18297424890
+H EXIT test=recursion label=A1 status=-1 signal=9 t=358830004 mono=18502228590
+H EXIT test=recursion label=A2 status=-1 signal=9 t=358849764 mono=18502248350
+H CGSTATE test=recursion label=A1 frozen=1 t=1060025428 mono=19203424014
+H CGSTATE test=recursion label=A2 frozen=1 t=1060082854 mono=19203481440
+H CGSTATE test=recursion label=U0 frozen=0 t=1060087521 mono=19203486107
+H COLLECTOR-EXIT test=recursion pid=255 status=0 signal=0 t=1061153051 mono=19204551637
+H LOADER-EXIT test=recursion pid=254 status=0 signal=0 t=1063763549 mono=19207162135
+H END test=recursion t=1063804601 mono=19207203187
+=== test counters env=[] 21:26:06
+harness exit=0 lines=46
+ATTACH 4 of 4 programs
+H FROZEN test=counters label=A1 t=92809056 mono=19357761254
+H EXIT test=counters label=A1 status=-1 signal=9 t=301973212 mono=19566925410
+H EXIT test=counters label=A3 status=0 signal=0 t=409064826 mono=19674017024
+H FROZEN test=counters label=A2 t=414193985 mono=19679146183
+H EXIT test=counters label=A2 status=-1 signal=9 t=622722937 mono=19887675135
+H CGSTATE test=counters label=A1 frozen=1 t=1322857329 mono=20587809527
+H CGSTATE test=counters label=A2 frozen=1 t=1322919692 mono=20587871890
+H CGSTATE test=counters label=A3 frozen=0 t=1322924549 mono=20587876747
+H COLLECTOR-EXIT test=counters pid=1954 status=0 signal=0 t=1324614827 mono=20589567025
+H LOADER-EXIT test=counters pid=1953 status=0 signal=0 t=1327429291 mono=20592381489
+H END test=counters t=1327482841 mono=20592435039
+=== test torn env=[S08_TEAR=A1:150] 21:26:07
+harness exit=0 lines=48
+ATTACH 4 of 4 programs
+H COLLECTOR-EXIT test=torn pid=1965 status=-1 signal=9 t=765203440 mono=21415227270
+H FROZEN test=torn label=A1 t=979062703 mono=21629086533
+H FROZEN test=torn label=A2 t=979067250 mono=21629091080
+H EXIT test=torn label=A1 status=-1 signal=9 t=1187371605 mono=21837395435
+H EXIT test=torn label=A2 status=-1 signal=9 t=1187385756 mono=21837409586
+H EXIT test=torn label=A3 status=0 signal=0 t=3611029465 mono=24261053295
+H CGSTATE test=torn label=A1 frozen=1 t=4311140281 mono=24961164111
+H CGSTATE test=torn label=A2 frozen=1 t=4311190686 mono=24961214516
+H CGSTATE test=torn label=A3 frozen=0 t=4311194993 mono=24961218823
+H COLLECTOR-EXIT test=torn pid=1968 status=0 signal=0 t=4311927653 mono=24961951483
+H LOADER-EXIT test=torn pid=1964 status=0 signal=0 t=4314398361 mono=24964422191
+H END test=torn t=4314427655 mono=24964451485
+=== test collkill env=[] 21:26:12
+harness exit=0 lines=48
+ATTACH 4 of 4 programs
+H COLLECTOR-EXIT test=collkill pid=1976 status=-1 signal=9 t=1007540148 mono=26016053590
+H FROZEN test=collkill label=A1 t=1220912660 mono=26229426102
+H FROZEN test=collkill label=A2 t=1220915654 mono=26229429096
+H EXIT test=collkill label=A1 status=-1 signal=9 t=1429390555 mono=26437903997
+H EXIT test=collkill label=A2 status=-1 signal=9 t=1429403925 mono=26437917367
+H EXIT test=collkill label=A3 status=0 signal=0 t=3612335495 mono=28620848937
+H CGSTATE test=collkill label=A1 frozen=1 t=4312448534 mono=29320961976
+H CGSTATE test=collkill label=A2 frozen=1 t=4312526381 mono=29321039823
+H CGSTATE test=collkill label=A3 frozen=0 t=4312531889 mono=29321045331
+H COLLECTOR-EXIT test=collkill pid=1979 status=0 signal=0 t=4313392281 mono=29321905723
+H LOADER-EXIT test=collkill pid=1975 status=0 signal=0 t=4315840516 mono=29324353958
+H END test=collkill t=4315903640 mono=29324417082
+=== test diskfull env=[S08_JDIR=/tiny] 21:26:16
+harness exit=0 lines=39
+ATTACH 4 of 4 programs
+H FROZEN test=diskfull label=A1 t=40728143 mono=29410374665
+H FROZEN test=diskfull label=A2 t=45807587 mono=29415454109
+H EXIT test=diskfull label=A1 status=-1 signal=9 t=248859668 mono=29618506190
+H EXIT test=diskfull label=A2 status=-1 signal=9 t=253937139 mono=29623583661
+H CGSTATE test=diskfull label=A1 frozen=1 t=954020114 mono=30323666636
+H CGSTATE test=diskfull label=A2 frozen=1 t=954069318 mono=30323715840
+H COLLECTOR-EXIT test=diskfull pid=1987 status=0 signal=0 t=955043069 mono=30324689591
+H LOADER-EXIT test=diskfull pid=1986 status=0 signal=0 t=957378134 mono=30327024656
+H END test=diskfull t=957412115 mono=30327058637
+=== test fsynceio env=[S08_JDIR=/eio S08_JPREALLOC=/eio/jpre.bin] 21:26:17
+harness exit=0 lines=32
+ATTACH 4 of 4 programs
+H FROZEN test=fsynceio label=A1 t=61064197 mono=30429720873
+H EXIT test=fsynceio label=A1 status=-1 signal=9 t=269853660 mono=30638510336
+H EXIT test=fsynceio label=A2 status=0 signal=0 t=2019166849 mono=32387823525
+H CGSTATE test=fsynceio label=A1 frozen=1 t=2719275982 mono=33087932658
+H CGSTATE test=fsynceio label=A2 frozen=0 t=2719329693 mono=33087986369
+H COLLECTOR-EXIT test=fsynceio pid=1996 status=0 signal=0 t=2720244987 mono=33088901663
+H LOADER-EXIT test=fsynceio pid=1995 status=0 signal=0 t=2722571509 mono=33091228185
+H END test=fsynceio t=2722607032 mono=33091263708
+=== test restart env=[] 21:26:20
+harness exit=0 lines=56
+ATTACH 4 of 4 programs
+H EXIT test=restart label=A1 status=0 signal=0 t=107005485 mono=33239200391
+H LOADER-EXIT test=restart pid=2004 status=-1 signal=9 t=1305827917 mono=34438022823
+ATTACH 4 of 4 programs
+H EXIT test=restart label=B1 status=0 signal=0 t=1612249797 mono=34744444703
+H EXIT test=restart label=B3 status=0 signal=0 t=1612264919 mono=34744459825
+H FROZEN test=restart label=A2 t=1708903193 mono=34841098099
+H EXIT test=restart label=A2 status=-1 signal=9 t=1918517695 mono=35050712601
+H END-SKIPPED test=restart label=A2 reason=epoch-gone t=1918538245 mono=35050733151
+H CGSTATE test=restart label=A1 frozen=1 t=5720466970 mono=38852661876
+H CGSTATE test=restart label=A2 frozen=1 t=5720522934 mono=38852717840
+H CGSTATE test=restart label=B1 frozen=0 t=5720527721 mono=38852722627
+H CGSTATE test=restart label=B3 frozen=0 t=5720531466 mono=38852726372
+H COLLECTOR-EXIT test=restart pid=2005 status=0 signal=0 t=5721980712 mono=38854175618
+H LOADER-EXIT test=restart pid=2009 status=0 signal=0 t=5724658281 mono=38856853187
+H END test=restart t=5724701846 mono=38856896752
+=== test relaunder env=[S08_NAIVE=1] 21:26:26
+harness exit=0 lines=54
+ATTACH 4 of 4 programs
+H EXIT test=relaunder label=A1 status=0 signal=0 t=107594410 mono=39022019622
+H LOADER-EXIT test=relaunder pid=2020 status=-1 signal=9 t=1305803651 mono=40220228863
+ATTACH 4 of 4 programs
+H EXIT test=relaunder label=B1 status=0 signal=0 t=1610847993 mono=40525273205
+H EXIT test=relaunder label=B3 status=0 signal=0 t=1610860932 mono=40525286144
+H FROZEN test=relaunder label=A2 t=1707630754 mono=40622055966
+H EXIT test=relaunder label=A2 status=-1 signal=9 t=1917037794 mono=40831463006
+H END-SKIPPED test=relaunder label=A2 reason=epoch-gone t=1917048279 mono=40831473491
+H CGSTATE test=relaunder label=A1 frozen=0 t=5720004386 mono=44634429598
+H CGSTATE test=relaunder label=A2 frozen=1 t=5720064736 mono=44634489948
+H CGSTATE test=relaunder label=B1 frozen=0 t=5720070325 mono=44634495537
+H CGSTATE test=relaunder label=B3 frozen=0 t=5720074751 mono=44634499963
+H COLLECTOR-EXIT test=relaunder pid=2021 status=0 signal=0 t=5721285138 mono=44635710350
+H LOADER-EXIT test=relaunder pid=2025 status=0 signal=0 t=5724113593 mono=44638538805
+H END test=relaunder t=5724147905 mono=44638573117
+=== test stale env=[S08_NOEPOCH=1] 21:26:32
+harness exit=0 lines=58
+ATTACH 4 of 4 programs
+H EXIT test=stale label=A1 status=0 signal=0 t=107045756 mono=44795786915
+H LOADER-EXIT test=stale pid=2036 status=-1 signal=9 t=1307238565 mono=45995979724
+ATTACH 4 of 4 programs
+H EXIT test=stale label=B1 status=0 signal=0 t=1613860004 mono=46302601163
+H EXIT test=stale label=B3 status=0 signal=0 t=1613875807 mono=46302616966
+H FROZEN test=stale label=A2 t=1706271353 mono=46395012512
+H EXIT test=stale label=A2 status=-1 signal=9 t=1915302859 mono=46604044018
+H END-SKIPPED test=stale label=A2 reason=epoch-gone t=1915313625 mono=46604054784
+H CGSTATE test=stale label=A1 frozen=1 t=5719815762 mono=50408556921
+H CGSTATE test=stale label=A2 frozen=1 t=5719868061 mono=50408609220
+H CGSTATE test=stale label=B1 frozen=1 t=5719885126 mono=50408626285
+H CGSTATE test=stale label=B3 frozen=0 t=5719888852 mono=50408630011
+H COLLECTOR-EXIT test=stale pid=2037 status=0 signal=0 t=5721335594 mono=50410076753
+H LOADER-EXIT test=stale pid=2041 status=0 signal=0 t=5723709637 mono=50412450796
+H END test=stale t=5723737799 mono=50412478958
+=== done 2026-12-04T21:26:37Z

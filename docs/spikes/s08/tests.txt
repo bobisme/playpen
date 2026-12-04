@@ -1,0 +1,21 @@
+# One test per line: NAME|ENV|EXPECT. init.sh runs `env ENV harness NAME`; the scenario (groups, timeline)
+# is in src/harness.c under NAME. EXPECT holds, per group label, VERDICT/ISOLATION/EXIT:
+#   VERDICT    clean, findings:N (complete, N findings), incomplete or incomplete:N (N findings visible)
+#   ISOLATION  frozen or notfrozen (the cgroup's frozen state the harness read at the end)
+#   EXIT       exit0, killed (SIGKILL, from the harness's cgroup.kill after the freeze) or anyexit
+# A* groups run in the first sensor epoch, B* in the second; U0 is not enrolled (no expectation).
+control||A1=clean/notfrozen/exit0 A2=findings:3/notfrozen/exit0
+ringfull|S08_RB=4096|A1=incomplete/frozen/killed A2=clean/notfrozen/exit0
+mapfull|S08_LINEAGE=16|A1=incomplete/frozen/killed A2=clean/notfrozen/exit0
+queue|S08_QMAX=256 S08_SLOW_US=300|A1=incomplete/frozen/killed A2=clean/notfrozen/exit0
+decoder||A1=incomplete/frozen/killed A2=incomplete:1/frozen/killed A3=incomplete/frozen/killed A4=clean/notfrozen/exit0
+partial||A1=incomplete/frozen/killed A2=incomplete/frozen/killed
+recursion|S08_SLOWTRACE=20000|A1=incomplete/frozen/anyexit A2=incomplete/frozen/killed
+counters||A1=incomplete/frozen/killed A2=incomplete/frozen/killed A3=clean/notfrozen/exit0
+torn|S08_TEAR=A1:150|A1=incomplete/frozen/killed A2=incomplete/frozen/killed A3=clean/notfrozen/exit0
+collkill||A1=incomplete/frozen/killed A2=incomplete/frozen/killed A3=clean/notfrozen/exit0
+diskfull|S08_JDIR=/tiny|A1=incomplete/frozen/killed A2=incomplete/frozen/killed
+fsynceio|S08_JDIR=/eio S08_JPREALLOC=/eio/jpre.bin|A1=incomplete/frozen/killed A2=clean/notfrozen/exit0
+restart||A1=incomplete/frozen/exit0 A2=incomplete:1/frozen/killed B1=clean/notfrozen/exit0 B3=clean/notfrozen/exit0
+relaunder|S08_NAIVE=1|A1=incomplete/notfrozen/exit0 A2=incomplete:1/frozen/killed B1=clean/notfrozen/exit0 B3=clean/notfrozen/exit0
+stale|S08_NOEPOCH=1|A1=incomplete/frozen/exit0 A2=incomplete:1/frozen/killed B1=incomplete/frozen/anyexit B3=clean/notfrozen/exit0

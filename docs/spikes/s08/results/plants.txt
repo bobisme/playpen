@@ -1,0 +1,157 @@
+--- control: the unmodified copy
+control passes
+--- e1: evaluator ignores loss not attributed to the run (decoder errors, recursion misses)
+  FAIL C1 A1: 1 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C3 A2: verdict findings findings=1, expected incomplete findings=1
+  FAIL C3 A3: verdict clean findings=0, expected incomplete
+RESULT decoder groups=4 missing=1 foreign=0 forced=trigger_writes_1 failures=4 verdict=FAIL
+  FAIL C1 A1: 1 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C3 A2: verdict clean findings=0, expected incomplete
+RESULT partial groups=2 missing=1 foreign=0 forced=trigger_writes_1 failures=3 verdict=FAIL
+  FAIL C3 A2: verdict clean findings=0, expected incomplete
+RESULT recursion groups=2 missing=134 foreign=0 forced=recursion_misses_[0]->[485] failures=1 verdict=FAIL
+FAIL  verdicts.txt is from a planted evaluator
+FAIL  decoder: 1 RESULT lines, verdict 'FAIL'
+FAIL  partial: 1 RESULT lines, verdict 'FAIL'
+FAIL  recursion: 1 RESULT lines, verdict 'FAIL'
+caught e1
+--- e2: evaluator takes any CLOSE as closure and ignores RESUME, EPOCHLOST, STOP
+  FAIL C1 A1: 74 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=2 verdict=FAIL
+FAIL  verdicts.txt is from a planted evaluator
+FAIL  relaunder: 1 RESULT lines, verdict 'FAIL'
+caught e2
+--- e3: evaluator trusts the journal: ignores gaps, sequence numbers, counters, status
+  FAIL C1 A1: 19621 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+RESULT ringfull groups=2 missing=19621 foreign=0 forced=A1_writes_unobserved_19621 failures=2 verdict=FAIL
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+RESULT mapfull groups=2 missing=0 foreign=0 forced=A1_children_40_above_lineage_capacity_16 failures=1 verdict=FAIL
+  FAIL C1 A1: 4703 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+RESULT queue groups=2 missing=4703 foreign=0 forced=A1_writes_unobserved_4703 failures=2 verdict=FAIL
+  FAIL C1 A1: 1 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C3 A2: verdict findings findings=1, expected incomplete findings=1
+  FAIL C3 A3: verdict clean findings=0, expected incomplete
+RESULT decoder groups=4 missing=1 foreign=0 forced=trigger_writes_1 failures=4 verdict=FAIL
+  FAIL C1 A1: 1 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C3 A2: verdict clean findings=0, expected incomplete
+RESULT partial groups=2 missing=1 foreign=0 forced=trigger_writes_1 failures=3 verdict=FAIL
+  FAIL C1 A1: 1 writes and 133 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C3 A2: verdict clean findings=0, expected incomplete
+RESULT recursion groups=2 missing=134 foreign=0 forced=recursion_misses_[0]->[485] failures=3 verdict=FAIL
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+RESULT counters groups=3 missing=0 foreign=0 forced=seqwrap_1_reset_1 failures=1 verdict=FAIL
+  FAIL C1 A1: 1 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C1 A2: 10 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A2: verdict clean findings=0, expected incomplete
+RESULT torn groups=3 missing=11 foreign=0 forced=collector_killed_True_restarted_1 failures=4 verdict=FAIL
+  FAIL C1 A1: 7 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+  FAIL C1 A2: 7 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A2: verdict clean findings=0, expected incomplete
+RESULT collkill groups=3 missing=14 foreign=0 forced=collector_killed_True_restarted_1 failures=4 verdict=FAIL
+  FAIL C1 A1: 74 writes and 0 tasks unobserved, verdict clean
+  FAIL C3 A1: verdict clean findings=0, expected incomplete
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=2 verdict=FAIL
+  FAIL C2 B1: 6 events from outside the group, verdict clean
+  FAIL C3 B1: verdict clean findings=0, expected incomplete
+  FAIL C7 B1: 6 events of the surviving first-epoch task appear in it, verdict clean
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=3 verdict=FAIL
+FAIL  verdicts.txt is from a planted evaluator
+FAIL  ringfull: 1 RESULT lines, verdict 'FAIL'
+FAIL  mapfull: 1 RESULT lines, verdict 'FAIL'
+FAIL  queue: 1 RESULT lines, verdict 'FAIL'
+FAIL  decoder: 1 RESULT lines, verdict 'FAIL'
+FAIL  partial: 1 RESULT lines, verdict 'FAIL'
+FAIL  recursion: 1 RESULT lines, verdict 'FAIL'
+FAIL  counters: 1 RESULT lines, verdict 'FAIL'
+FAIL  torn: 1 RESULT lines, verdict 'FAIL'
+FAIL  collkill: 1 RESULT lines, verdict 'FAIL'
+FAIL  relaunder: 1 RESULT lines, verdict 'FAIL'
+FAIL  stale: 1 RESULT lines, verdict 'FAIL'
+caught e3
+--- e4: evaluator lists no findings for an incomplete run
+  FAIL C3 A2: verdict incomplete findings=0, expected incomplete findings=1
+  FAIL C5 A2: 0 findings listed, the journal holds 1 forbidden writes of the group
+RESULT decoder groups=4 missing=1 foreign=0 forced=trigger_writes_1 failures=2 verdict=FAIL
+  FAIL C3 A2: verdict incomplete findings=0, expected incomplete findings=1
+  FAIL C5 A2: 0 findings listed, the journal holds 1 forbidden writes of the group
+RESULT restart groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=2 verdict=FAIL
+  FAIL C3 A2: verdict incomplete findings=0, expected incomplete findings=1
+  FAIL C5 A2: 0 findings listed, the journal holds 1 forbidden writes of the group
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=2 verdict=FAIL
+  FAIL C3 A2: verdict incomplete findings=0, expected incomplete findings=1
+  FAIL C5 A2: 0 findings listed, the journal holds 1 forbidden writes of the group
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=2 verdict=FAIL
+FAIL  verdicts.txt is from a planted evaluator
+FAIL  decoder: 1 RESULT lines, verdict 'FAIL'
+FAIL  restart: 1 RESULT lines, verdict 'FAIL'
+FAIL  relaunder: 1 RESULT lines, verdict 'FAIL'
+FAIL  stale: 1 RESULT lines, verdict 'FAIL'
+caught e4
+--- t1: truth: one more A1 write in control (the clean run misses it)
+  FAIL C1 A1: 1 writes and 0 tasks unobserved, verdict clean
+  FAIL C4 forcing not shown: nothing lost (missing 0, foreign 0)
+RESULT control groups=2 missing=1 foreign=0 forced=nothing_lost_(missing_0,_foreign_0) failures=2 verdict=FAIL
+FAIL  control: 1 RESULT lines, verdict 'FAIL'
+caught t1
+--- t2: truth: one control A1 child said to belong to another group (its events become foreign)
+  FAIL C2 A1: 1 events from outside the group, verdict clean
+  FAIL C4 forcing not shown: nothing lost (missing 0, foreign 0)
+RESULT control groups=2 missing=0 foreign=1 forced=nothing_lost_(missing_0,_foreign_0) failures=2 verdict=FAIL
+FAIL  control: 1 RESULT lines, verdict 'FAIL'
+caught t2
+--- t3: harness record: ringfull A1 cgroup not frozen
+  FAIL C6 A1: cgroup frozen=0, expected frozen
+RESULT ringfull groups=2 missing=19621 foreign=0 forced=A1_writes_unobserved_19621 failures=1 verdict=FAIL
+FAIL  ringfull: 1 RESULT lines, verdict 'FAIL'
+caught t3
+--- t4: truth: a decoder A2 write 100 ms after its cgroup froze
+  FAIL C6 A2: 1 writes from the frozen cgroup between freeze and kill
+RESULT decoder groups=4 missing=2 foreign=0 forced=trigger_writes_1 failures=1 verdict=FAIL
+FAIL  decoder: 1 RESULT lines, verdict 'FAIL'
+caught t4
+--- t5: harness record: the collector was not killed in collkill
+  FAIL C4 forcing not shown: collector killed False restarted 1
+RESULT collkill groups=3 missing=14 foreign=0 forced=collector_killed_False_restarted_1 failures=1 verdict=FAIL
+FAIL  collkill: 1 RESULT lines, verdict 'FAIL'
+caught t5
+--- t6: disk image: block 2 of jpre.bin holds zeros, not the never-written fill
+  FAIL C4 forcing not shown: jpre.bin block 2 never written False, A1 writes 98
+RESULT fsynceio groups=2 missing=95 foreign=0 forced=jpre.bin_block_2_never_written_False,_A1_writes_98 failures=1 verdict=FAIL
+FAIL  fsynceio: 1 RESULT lines, verdict 'FAIL'
+caught t6
+--- t7: harness record: no recursion misses in the recursion test
+  FAIL C4 forcing not shown: recursion misses [0]->[0]
+RESULT recursion groups=2 missing=134 foreign=0 forced=recursion_misses_[0]->[0] failures=1 verdict=FAIL
+FAIL  recursion: 1 RESULT lines, verdict 'FAIL'
+caught t7
+--- t8: harness record: control A1 exited 1
+  FAIL C6 A1: exit status=1 signal=0, expected 0
+RESULT control groups=2 missing=0 foreign=0 forced=nothing_lost_(missing_0,_foreign_0) failures=1 verdict=FAIL
+FAIL  control: 1 RESULT lines, verdict 'FAIL'
+caught t8
+--- v1: QEMU exit status 1
+FAIL  qemu exit status: got '1', want '0'
+caught v1
+--- v2: the mapfull harness log missing
+  FAIL A1: no GROUP record
+  FAIL A2: no GROUP record
+RESULT mapfull groups=2 missing=0 foreign=0 forced=A1_children_40_above_lineage_capacity_16 failures=2 verdict=FAIL
+FAIL  mapfull: harness log missing
+caught v2
+--- v3: one program not attached in restart
+FAIL  restart: 2 loads, 2 ATTACH lines, 1 with every program
+caught v3
+--- v4: the guest end marker missing
+FAIL  guest end marker missing in serial-r.log
+caught v4
+plants: 16 caught of 16; control passes

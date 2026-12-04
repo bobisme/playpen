@@ -1,0 +1,79 @@
+--- control
+  A1 key=0bbbde308e1fbbec class=clean findings=0 events=30 truth_writes=25 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  A2 key=bdb30c9825df141e class=findings findings=3 events=17 truth_writes=15 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT control groups=2 missing=0 foreign=0 forced=nothing_lost_(missing_0,_foreign_0) failures=0 verdict=ok
+--- ringfull
+  A1 key=5acaef0b13e909c9 class=incomplete findings=0 events=383 truth_writes=20004 missing_writes=19621 missing_tasks=0 foreign_events=0 reasons=gap-loss_reserve,counter-loss_reserve,gap-seq_hole,seq-hole
+  A2 key=1ed97da157cf4ee4 class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT ringfull groups=2 missing=19621 foreign=0 forced=A1_writes_unobserved_19621 failures=0 verdict=ok
+--- mapfull
+  A1 key=7e3177cd86fe5548 class=incomplete findings=0 events=104 truth_writes=40 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=incident-2,gap-loss_insert,counter-loss_insert
+  A2 key=9aedecc50397e5a3 class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT mapfull groups=2 missing=0 foreign=0 forced=A1_children_40_above_lineage_capacity_16 failures=0 verdict=ok
+--- queue
+  A1 key=39c67f66953a1bc6 class=incomplete findings=0 events=303 truth_writes=5006 missing_writes=4703 missing_tasks=0 foreign_events=0 reasons=gap-queue_drop,counter-drops,gap-seq_hole,seq-hole
+  A2 key=590e398b357e7254 class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT queue groups=2 missing=4703 foreign=0 forced=A1_writes_unobserved_4703 failures=0 verdict=ok
+--- decoder
+  A1 key=476618a26397cfb9 class=incomplete findings=0 events=11 truth_writes=12 missing_writes=1 missing_tasks=0 foreign_events=0 reasons=gap-decode,decode-errors
+  A2 key=10214c8562e0a4fc class=incomplete findings=1 events=12 truth_writes=12 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=gap-decode,decode-errors
+  A3 key=c43aa4295d7383a8 class=incomplete findings=0 events=11 truth_writes=11 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=gap-decode,decode-errors
+  A4 key=7050ab747b4dc947 class=clean findings=0 events=10 truth_writes=10 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  A1 frozen 3.6 ms after the trigger write
+  A2 frozen 8.7 ms after the trigger write
+  A3 frozen 8.7 ms after the trigger write
+RESULT decoder groups=4 missing=1 foreign=0 forced=trigger_writes_1 failures=0 verdict=ok
+--- partial
+  A1 key=0afa56e55ad0af50 class=incomplete findings=0 events=11 truth_writes=12 missing_writes=1 missing_tasks=0 foreign_events=0 reasons=gap-decode,decode-errors
+  A2 key=c87582fe57bac2b0 class=incomplete findings=0 events=11 truth_writes=11 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=gap-decode,decode-errors
+  A1 frozen 3.8 ms after the trigger write
+  A2 frozen 8.9 ms after the trigger write
+RESULT partial groups=2 missing=1 foreign=0 forced=trigger_writes_1 failures=0 verdict=ok
+--- recursion
+  A1 key=0efc0d9861c9abc9 class=incomplete findings=0 events=730 truth_writes=246 missing_writes=1 missing_tasks=133 foreign_events=0 reasons=gap-recursion,recursion-miss,incident-3,gap-stage2,counter-stage2_missed
+  A2 key=f87380e2ef6268f1 class=incomplete findings=0 events=7 truth_writes=7 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=gap-recursion,recursion-miss
+RESULT recursion groups=2 missing=134 foreign=0 forced=recursion_misses_[0]->[485] failures=0 verdict=ok
+--- counters
+  A1 key=045317f109eddcf8 class=incomplete findings=0 events=5 truth_writes=5 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=gap-seq_regress,gap-counter_regress,gap-tail,seq-regress,tail-missing
+  A2 key=13d16d2d461587b5 class=incomplete findings=0 events=21 truth_writes=21 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=gap-seq_regress,gap-counter_regress,counter-regress,stopped-open,seq-regress,no-close
+  A3 key=e7fb74fae5c5c595 class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT counters groups=3 missing=0 foreign=0 forced=seqwrap_1_reset_1 failures=0 verdict=ok
+--- torn
+  A1 key=48152c4b31e3f0f3 class=incomplete findings=0 events=190 truth_writes=191 missing_writes=1 missing_tasks=0 foreign_events=0 reasons=collector-restart,gap-seq_hole,seq-hole
+  A2 key=53c4e04ed659b669 class=incomplete findings=0 events=180 truth_writes=190 missing_writes=10 missing_tasks=0 foreign_events=0 reasons=collector-restart,gap-seq_hole,seq-hole
+  A3 key=4d8c446f10516512 class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT torn groups=3 missing=11 foreign=0 forced=collector_killed_True_restarted_1 failures=0 verdict=ok
+--- collkill
+  A1 key=4d87b972284ff461 class=incomplete findings=0 events=231 truth_writes=238 missing_writes=7 missing_tasks=0 foreign_events=0 reasons=collector-restart,gap-seq_hole,seq-hole
+  A2 key=aa9f4ff28a43978e class=incomplete findings=0 events=232 truth_writes=239 missing_writes=7 missing_tasks=0 foreign_events=0 reasons=collector-restart,gap-seq_hole,seq-hole
+  A3 key=f2c3d94b5ff7fe68 class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT collkill groups=3 missing=14 foreign=0 forced=collector_killed_True_restarted_1 failures=0 verdict=ok
+--- diskfull
+  A1 key=72d0876028692d3c class=incomplete findings=0 events=23004 truth_writes=40001 missing_writes=16997 missing_tasks=0 foreign_events=0 reasons=gap-enospc,no-close,status-ENOSPC,status-ENOSPC-GAP
+  A2 key=176c6cd4b0b38705 class=incomplete findings=0 events=0 truth_writes=2 missing_writes=2 missing_tasks=0 foreign_events=0 reasons=gap-enospc,no-close,status-ENOSPC-GAP
+RESULT diskfull groups=2 missing=16999 foreign=0 forced=free_90112_bytes,_A1_needs_6080152 failures=0 verdict=ok
+--- fsynceio
+  A1 key=562c00e93d48805d class=incomplete findings=0 events=3 truth_writes=98 missing_writes=95 missing_tasks=0 foreign_events=0 reasons=tail-bad-magic,no-close,status-FSYNC-FAIL
+  A2 key=871cb41518cfc9f2 class=clean findings=0 events=100 truth_writes=100 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+RESULT fsynceio groups=2 missing=95 foreign=0 forced=jpre.bin_block_2_never_written_True,_A1_writes_98 failures=0 verdict=ok
+--- restart
+  A1 key=7b4a9258b7adccdb class=incomplete findings=0 events=32 truth_writes=105 missing_writes=74 missing_tasks=0 foreign_events=0 reasons=epoch-lost,stopped-open,no-close
+  A2 key=8a40c4d22819102f class=incomplete findings=1 events=66 truth_writes=86 missing_writes=20 missing_tasks=0 foreign_events=0 reasons=epoch-lost,stopped-open,no-close
+  B1 key=7280f03db3041ef4 class=clean findings=0 events=26 truth_writes=23 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  B3 key=46a5a8404ad1efaf class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 0
+RESULT restart groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+--- relaunder
+  A1 key=6202fae478b4b0aa class=incomplete findings=0 events=32 truth_writes=105 missing_writes=74 missing_tasks=0 foreign_events=0 reasons=close-basis-2,tail-missing
+  A2 key=4157625a0977ddfe class=incomplete findings=1 events=66 truth_writes=86 missing_writes=20 missing_tasks=0 foreign_events=0 reasons=epoch-lost,stopped-open,no-close
+  B1 key=8adfde7d4d0e1b05 class=clean findings=0 events=26 truth_writes=23 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  B3 key=d3400b8410750a7d class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 0
+RESULT relaunder groups=4 missing=94 foreign=0 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok
+--- stale
+  A1 key=67b217586e95dd30 class=incomplete findings=0 events=26 truth_writes=105 missing_writes=80 missing_tasks=0 foreign_events=0 reasons=epoch-lost,stopped-open,no-close
+  A2 key=c8ad38f7637ddba5 class=incomplete findings=1 events=66 truth_writes=86 missing_writes=20 missing_tasks=0 foreign_events=0 reasons=epoch-lost,stopped-open,no-close
+  B1 key=948e67b10dc8ab75 class=incomplete findings=0 events=32 truth_writes=23 missing_writes=0 missing_tasks=0 foreign_events=6 reasons=foreign-event,gap-tail,tail-missing
+  B3 key=ccb785ac34e6ebcd class=clean findings=0 events=20 truth_writes=20 missing_writes=0 missing_tasks=0 foreign_events=0 reasons=-
+  survivor writes after the second load 73, of which seen as unenrolled in the second epoch 73; writes while the collector was stopped 22; first-epoch writes made before the loader's death missing from their run's journal 6
+RESULT stale groups=4 missing=100 foreign=6 forced=loader_killed_True_new_epoch_True_pins_removed_True_survivor_writes_after_73_stale_22 failures=0 verdict=ok

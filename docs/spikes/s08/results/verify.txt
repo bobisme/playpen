@@ -1,0 +1,64 @@
+ok    qemu exit status: 0
+ok    guest reached its end marker
+ok    analyzer RESULT lines: 15
+ok    control: truth present (55 lines)
+ok    control: harness reached its end
+ok    control: 1 sensor loads, every program attached in each
+ok    control: analysis ok
+ok    ringfull: truth present (20026 lines)
+ok    ringfull: harness reached its end
+ok    ringfull: 1 sensor loads, every program attached in each
+ok    ringfull: analysis ok
+ok    mapfull: truth present (102 lines)
+ok    mapfull: harness reached its end
+ok    mapfull: 1 sensor loads, every program attached in each
+ok    mapfull: analysis ok
+ok    queue: truth present (5028 lines)
+ok    queue: harness reached its end
+ok    queue: 1 sensor loads, every program attached in each
+ok    queue: analysis ok
+ok    decoder: truth present (49 lines)
+ok    decoder: harness reached its end
+ok    decoder: 1 sensor loads, every program attached in each
+ok    decoder: analysis ok
+ok    partial: truth present (25 lines)
+ok    partial: harness reached its end
+ok    partial: 1 sensor loads, every program attached in each
+ok    partial: analysis ok
+ok    recursion: truth present (2808 lines)
+ok    recursion: harness reached its end
+ok    recursion: 1 sensor loads, every program attached in each
+ok    recursion: analysis ok
+ok    counters: truth present (49 lines)
+ok    counters: harness reached its end
+ok    counters: 1 sensor loads, every program attached in each
+ok    counters: analysis ok
+ok    torn: truth present (404 lines)
+ok    torn: harness reached its end
+ok    torn: 1 sensor loads, every program attached in each
+ok    torn: analysis ok
+ok    collkill: truth present (500 lines)
+ok    collkill: harness reached its end
+ok    collkill: 1 sensor loads, every program attached in each
+ok    collkill: analysis ok
+ok    diskfull: truth present (40005 lines)
+ok    diskfull: harness reached its end
+ok    diskfull: 1 sensor loads, every program attached in each
+ok    diskfull: analysis ok
+ok    fsynceio: truth present (200 lines)
+ok    fsynceio: harness reached its end
+ok    fsynceio: 1 sensor loads, every program attached in each
+ok    fsynceio: analysis ok
+ok    restart: truth present (243 lines)
+ok    restart: harness reached its end
+ok    restart: 2 sensor loads, every program attached in each
+ok    restart: analysis ok
+ok    relaunder: truth present (243 lines)
+ok    relaunder: harness reached its end
+ok    relaunder: 2 sensor loads, every program attached in each
+ok    relaunder: analysis ok
+ok    stale: truth present (243 lines)
+ok    stale: harness reached its end
+ok    stale: 2 sensor loads, every program attached in each
+ok    stale: analysis ok
+verify run1: 0 failed
