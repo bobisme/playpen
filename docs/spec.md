@@ -2294,11 +2294,24 @@ held its lock throughout the sweep's retries though the run that had it
 has ended, is reported and not swept:
 that cache's cleanup removes it, from the command cleanup names
 (`XDG_CACHE_HOME=CACHE playpen cleanup`). A run alive under another
-cache is not reported.
+cache is only counted: in `live_elsewhere`, and in the line said when
+nothing was left.
+
+Cleanup counts the live runs from the locks it looks at. A run of its own
+runs directory is live when the lock of its directory there is held, or
+its directory is being made, or it holds the lock of an ID whose file
+names that runs directory, as a native run without a workspace copy
+does. A run with both is counted once: the launcher's process ID names
+both. A native run holds the lock of an ID from before its copy is made
+until after its processes are gone, so every live native run of the
+caller under the default identity is counted, here or in
+`live_elsewhere`. A native run with `--identity caller` and no workspace
+copy holds no lock, and is not counted.
 
 In every format the messages go to stderr: what was removed, what could
 not be removed and why, the IDs freed or kept, and, without `--quiet`, a
-line when nothing was left, one for each ID not judged and one for each
+line when nothing was left (with the live runs counted, here and under
+other caches, when there are any), one for each ID not judged and one for each
 other cache's runs directory with killed runs left. `--quiet` drops those
 three kinds of line only. Text and pretty print nothing on stdout.
 
@@ -2309,7 +2322,8 @@ JSON prints one object on stdout, with or without `--quiet`:
 | `runs_dir` | string or null | the runs directory looked at; null when it could not be found (no absolute `XDG_CACHE_HOME` and no home in the account database); `error` says so |
 | `removed` | array of strings | the directories of dead runs, removed |
 | `not_removed` | array of objects | each dead run's directory, or other entry, that could not be removed: `path` and `error` |
-| `live` | number | the runs still alive, or being made, left alone |
+| `live` | number | the runs of this runs directory still alive, or being made, left alone: with a directory there, or holding an ID whose lock names it, each counted once |
+| `live_elsewhere` | number | the native runs alive under other caches: those holding an ID whose lock names another runs directory. 0 when the IDs were not looked at |
 | `error` | string or null | why the runs directory could not be read; nothing was removed then. An absent runs directory is not an error |
 | `ids` | object or null | the IDs of killed runs (below); null when they were not looked at: the caller's subordinate ranges could not be read, `/run/user/UID` is absent or not the caller's alone, or the runs directory could not be found |
 | `elsewhere` | array of objects | the runs directories of other caches where killed runs left something, from their IDs' locks (below); empty when none or when the IDs were not looked at |

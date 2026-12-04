@@ -1591,13 +1591,21 @@ fn cleanup(quiet: bool, format: Format) -> i32 {
         }
     };
     let reaped = crate::reap::reap(&runs);
+    // The IDs after the copies, which they may own; said after them too.
+    let ids = sweep_slots(&runs);
+    let (live, live_elsewhere) = live_runs(&runs, &reaped, ids.as_ref());
     let lines = reaped.lines();
     if lines.is_empty() && !quiet {
         sayln!(
-            "playpen: nothing left by killed runs in {}{}",
+            "playpen: nothing left by killed runs in {}{}{}",
             runs.display(),
-            if reaped.live > 0 {
-                format!("; {} run(s) still alive, left alone", reaped.live)
+            if live > 0 {
+                format!("; {live} run(s) still alive, left alone")
+            } else {
+                String::new()
+            },
+            if live_elsewhere > 0 {
+                format!("; {live_elsewhere} run(s) alive under other caches")
             } else {
                 String::new()
             }
@@ -1606,7 +1614,6 @@ fn cleanup(quiet: bool, format: Format) -> i32 {
     for line in &lines {
         sayln!("{line}");
     }
-    let ids = sweep_slots(&runs);
     let ids_unfinished = match &ids {
         Some(Ok(s)) => {
             let (lines, unfinished) = swept_outcome(s, quiet);
@@ -1629,6 +1636,32 @@ fn cleanup(quiet: bool, format: Format) -> i32 {
         );
     }
     if complete { 0 } else { EXIT_ERROR }
+}
+
+/// The live runs a cleanup of `runs` left alone (bn-6f33): those of `runs`,
+/// and those of other runs directories (other caches'). A run of `runs` is
+/// alive when its directory's lock is held or its directory is being made
+/// (`reaped`), or when it holds a slot naming `runs` (`ids`), as a native
+/// run without a workspace copy does; a run with both is counted once, by
+/// its launcher's process ID, which names both. The runs of other runs
+/// directories are those holding slots. A run with neither a directory nor
+/// a slot (`--identity caller` without a copy) holds no lock and is not
+/// counted.
+fn live_runs(
+    runs: &Path,
+    reaped: &crate::reap::Reaped,
+    ids: Option<&Result<crate::slots::Swept, String>>,
+) -> (usize, usize) {
+    let alive = match ids {
+        Some(Ok(s)) => s.alive.as_slice(),
+        _ => &[],
+    };
+    let here = alive
+        .iter()
+        .filter(|(dir, pid)| dir == runs && !reaped.live_launchers.contains(pid))
+        .count();
+    let elsewhere = alive.iter().filter(|(dir, _)| dir != runs).count();
+    (reaped.live + here, elsewhere)
 }
 
 /// The JSON result of `playpen cleanup` (spec 4.4.2): what it removed, what
@@ -1658,6 +1691,8 @@ fn cleanup_json(
         Some(Ok(s)) => elsewhere_by_dir(s),
         _ => Vec::new(),
     };
+    let (live, live_elsewhere) =
+        runs.map_or((reaped.live, 0), |runs| live_runs(runs, reaped, ids_in));
     let here = reaped.left_something()
         || match ids_in {
             Some(Ok(s)) => !s.kept.is_empty() || !s.unjudged.is_empty(),
@@ -1695,7 +1730,8 @@ fn cleanup_json(
         "runs_dir": runs.map(|r| r.display().to_string()),
         "removed": reaped.removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "not_removed": reaped.failed.iter().map(|(p, why)| json!({"path": p.display().to_string(), "error": why})).collect::<Vec<_>>(),
-        "live": reaped.live,
+        "live": live,
+        "live_elsewhere": live_elsewhere,
         "error": reaped.error,
         "ids": ids,
         "elsewhere": elsewhere.iter().map(|(dir, ids)| json!({
@@ -3923,6 +3959,43 @@ mod tests {
         assert!(swept_outcome(&kept, true).1);
     }
 
+    /// A cleanup counts each live run once (bn-6f33): one with a directory
+    /// and a slot by its launcher's process ID, one with a slot alone, one
+    /// with a directory alone; and the runs of other caches apart.
+    #[test]
+    fn live_runs_counts_each_run_once() {
+        use crate::reap::Reaped;
+        use crate::slots::Swept;
+        let runs = Path::new("/c/playpen/runs");
+        let other = PathBuf::from("/d/playpen/runs");
+        let reaped = Reaped {
+            // PID 10 has a copy and a slot; the third directory is one being
+            // made, or not named by a PID.
+            live: 3,
+            live_launchers: vec![10, 11],
+            ..Reaped::default()
+        };
+        let swept = Ok(Swept {
+            alive: vec![
+                (runs.to_path_buf(), 10),
+                (runs.to_path_buf(), 12),
+                (other.clone(), 11),
+                (other, 13),
+            ],
+            ..Swept::default()
+        });
+        assert_eq!(live_runs(runs, &reaped, Some(&swept)), (4, 2));
+        assert_eq!(live_runs(runs, &reaped, None), (3, 0));
+        let unread = Err("cannot read the slots".to_owned());
+        assert_eq!(live_runs(runs, &reaped, Some(&unread)), (3, 0));
+        let v = cleanup_json(Some(runs), &reaped, Some(&swept), true);
+        assert_eq!(
+            (&v["live"], &v["live_elsewhere"]),
+            (&serde_json::json!(4), &serde_json::json!(2)),
+            "{v}"
+        );
+    }
+
     /// The IDs a cleanup kept, could not judge or could not read appear in
     /// its JSON, and an unfinished one carries advice.
     #[test]
@@ -3935,6 +4008,7 @@ mod tests {
             held: vec![7],
             unjudged: vec![9],
             elsewhere: Vec::new(),
+            alive: vec![(PathBuf::from("/c/playpen/runs"), 70)],
         });
         let v = cleanup_json(
             Some(Path::new("/c/playpen/runs")),
@@ -3950,6 +4024,12 @@ mod tests {
         );
         assert_eq!(v["ids"]["held"], serde_json::json!([7]), "{v}");
         assert_eq!(v["ids"]["unjudged"], serde_json::json!([9]), "{v}");
+        // The run holding slot 7 has no directory: it is live all the same.
+        assert_eq!(
+            (&v["live"], &v["live_elsewhere"]),
+            (&serde_json::json!(1), &serde_json::json!(0)),
+            "{v}"
+        );
         assert_eq!(v["complete"], false, "{v}");
         assert_eq!(v["advice"][0]["type"], "unfinished", "{v}");
         let unread = Err("cannot read the slots".to_owned());

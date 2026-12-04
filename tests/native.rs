@@ -3247,6 +3247,66 @@ fn cleanup_json_names_what_it_could_not_remove_and_exits_1() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A live native run without a workspace copy holds only its slot, and
+/// cleanup counts it in `live` from that slot; another cache's cleanup
+/// counts it in `live_elsewhere`, not in `live` (bn-6f33).
+#[test]
+fn native_cleanup_counts_a_live_run_without_a_copy() {
+    require_native!();
+    let base = grant_dir("cleanup-live-no-copy");
+    let cache = base.join("cache");
+    let other = base.join("other");
+    let mut run = Command::new(bin())
+        .args(["run", "--profile", "native", "--no-network", "--json"])
+        .args(["--", "sleep", "30"])
+        .env("XDG_CACHE_HOME", &cache)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    // The run is alive once its launcher has named itself in a slot.
+    let slots = format!("/run/user/{}/playpen/slots", nix::unistd::getuid());
+    let mine = format!("busy {} ", run.id());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_dir(&slots)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| text(&std::fs::read(e.path()).unwrap_or_default()).starts_with(&mine))
+    {
+        if Instant::now() >= deadline {
+            let _ = run.kill();
+            let out = run.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+            panic!("the run never took a slot: {}", text(&out.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(runs_left(&cache), Vec::<PathBuf>::new(), "a copy was made");
+    let (out, v) = cleanup_in(&cache, &["--json"]);
+    let said = text(&out.stderr);
+    assert_eq!(v["live"], 1, "{v} {said}");
+    assert!(said.contains("1 run(s) still alive, left alone"), "{said}");
+    let (out, v) = cleanup_in(&other, &["--json"]);
+    let said = text(&out.stderr);
+    assert_eq!(v["live"], 0, "{v} {said}");
+    assert!(
+        v["live_elsewhere"].as_u64().is_some_and(|n| n >= 1),
+        "{v} {said}"
+    );
+    assert!(said.contains("run(s) alive under other caches"), "{said}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(run.id()).unwrap_or(0)),
+        nix::sys::signal::SIGTERM,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let out = run.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let (done, v) = cleanup_in(&cache, &["--json"]);
+    assert_eq!(v["live"], 0, "{v} (run: {})", text(&out.stderr));
+    common::cleanup_done_here(&done, &cache).unwrap_or_else(|e| panic!("{e}"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn native_cleanup_json_names_the_killed_run_it_removed_and_leaves_a_live_run() {
     require_native!();

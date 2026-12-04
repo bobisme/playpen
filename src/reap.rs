@@ -49,6 +49,10 @@ pub struct Reaped {
     pub failed: Vec<(PathBuf, String)>,
     /// Directories of runs still alive, or being made, left alone.
     pub live: usize,
+    /// The launchers' process IDs of those, from their directories' names
+    /// (`run-PID-STAMP`, `forming-PID-STAMP`), so a run whose slot is also
+    /// seen is counted once (bn-6f33).
+    pub live_launchers: Vec<u32>,
     /// Why the runs directory itself could not be read; nothing was
     /// removed then. An absent runs directory is not an error.
     pub error: Option<String>,
@@ -158,11 +162,26 @@ pub fn reap(runs: &Path) -> Reaped {
                     Err(e) => out.failed.push((path, e)),
                 }
             }
-            Ok(None) => out.live += 1,
+            Ok(None) => {
+                out.live += 1;
+                out.live_launchers.extend(launcher(&name));
+            }
             Err(e) => out.failed.push((path, e)),
         }
     }
     out
+}
+
+/// The launcher's process ID in a run directory's name, `run-PID-STAMP` or
+/// `forming-PID-STAMP` ([`crate::workspace`]); `None` for another name.
+fn launcher(name: &OsStr) -> Option<u32> {
+    let name = name.to_str()?;
+    let rest = name
+        .strip_prefix("run-")
+        .or_else(|| name.strip_prefix(crate::workspace::FORMING_PREFIX))?;
+    let (pid, stamp) = rest.split_once('-')?;
+    (!stamp.is_empty() && stamp.bytes().all(|b| b.is_ascii_digit())).then_some(())?;
+    pid.parse().ok()
 }
 
 /// A dead run: its directory, its lock, taken (none when it has none), and
@@ -414,6 +433,7 @@ mod tests {
         let r = reap_within(&runs, 10);
         assert_eq!(r.removed, vec![dead.clone()]);
         assert_eq!((r.live, r.failed.len(), r.error.is_some()), (1, 0, false));
+        assert_eq!(r.live_launchers, [2], "{r:?}");
         assert!(!dead.exists());
         assert!(live.join("tree/sub/f").exists());
         drop(held);
@@ -489,8 +509,26 @@ mod tests {
         let got = reap_within(&runs, 10);
         assert_eq!(got.removed, vec![old.clone()], "{got:?}");
         assert_eq!(got.live, 1, "{got:?}");
+        assert_eq!(got.live_launchers, [1], "{got:?}");
         assert!(young.join("lock").exists() && !old.exists());
         let _ = fs::remove_dir_all(&b);
+    }
+
+    /// A run directory's name gives its launcher's process ID; a name
+    /// playpen does not make gives none (bn-6f33).
+    #[test]
+    fn a_run_directory_names_its_launcher() {
+        let prefix = crate::workspace::FORMING_PREFIX;
+        for (name, want) in [
+            ("run-4242-1764800000123456789".to_owned(), Some(4242)),
+            (format!("{prefix}17-5"), Some(17)),
+            ("run-forming".to_owned(), None),
+            ("run-12".to_owned(), None),
+            ("run-12-x".to_owned(), None),
+            ("other-12-5".to_owned(), None),
+        ] {
+            assert_eq!(launcher(OsStr::new(&name)), want, "{name}");
+        }
     }
 
     #[test]

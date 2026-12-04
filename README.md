@@ -1224,11 +1224,14 @@ install in `~/.cargo/bin`, or a copy elsewhere. It goes on only when
 - `playpen cleanup` removes what killed native runs left. A killed run
   can leave a copy owned by a subordinate ID under
   `~/.cache/playpen/runs`, which `rm` cannot remove. `cleanup` leaves
-  alone a run with a workspace copy that is still alive, and counts it in
-  `live`. It does not see a run without a workspace copy, which is why
-  the `pgrep` checks are there.
-- The lines stop with a message while `live` is not 0, and stop if
-  `cleanup` did not finish (exit not 0).
+  alone a run that is still alive, and counts it from the locks it holds:
+  in `live` a run of `~/.cache/playpen`, with a workspace copy or not, and
+  in `live_elsewhere` a native run under another `XDG_CACHE_HOME`. It
+  does not see a run that holds no lock: one of the default profile, or
+  of `--profile native --identity caller`, without a workspace copy. The
+  `pgrep` checks see those too.
+- The lines stop with a message while `live` or `live_elsewhere` is not
+  0, and stop if `cleanup` did not finish (exit not 0).
 - Then they remove your source install (`cargo uninstall playpen`), if
   `~/.cargo/bin/playpen` is there, so that no copy of yours can start a
   run. `cleanup` needs a binary, so this comes after it. The check
@@ -1243,7 +1246,7 @@ install in `~/.cargo/bin`, or a copy elsewhere. It goes on only when
   esac; } &&
   c=$(playpen cleanup --format json) &&
   case $c in
-  *'"live":0,'*) ;;
+  *'"live":0,"live_elsewhere":0,'*) ;;
   *) echo "playpen: a run is still alive; stop it, then run this again" >&2; false ;;
   esac &&
   { [ ! -e ~/.cargo/bin/playpen ] || cargo uninstall playpen; } &&

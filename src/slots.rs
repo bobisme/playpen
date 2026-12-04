@@ -1048,6 +1048,11 @@ pub struct Swept {
     /// something there or a process: the runs directory, the user ID and
     /// why. Not freed; that directory's cleanup does it (bn-20mt).
     pub elsewhere: Vec<(PathBuf, u32, String)>,
+    /// Every run alive now that holds a slot, whatever runs directory its
+    /// file names: that runs directory and the launcher's process ID, which
+    /// also names the run's directory there, if it has one (bn-6f33). The
+    /// runs of the swept runs directory are the ones in `held`.
+    pub alive: Vec<(PathBuf, u32)>,
 }
 
 /// Releases the quarantined slots whose IDs own nothing any more
@@ -1189,8 +1194,13 @@ fn sweep_in(
     // run that took the slot meanwhile has named itself.
     for (uid, _) in contended {
         let bytes = std::fs::read(slots.join(uid.to_string())).unwrap_or_default();
-        let alive = parse_launcher(&bytes).is_some_and(Launcher::alive);
-        match parse_state(&bytes) {
+        let launcher = parse_launcher(&bytes).filter(|l| l.alive());
+        let alive = launcher.is_some();
+        let state = parse_state(&bytes);
+        if let (Some(l), State::Busy(theirs)) = (launcher, &state) {
+            out.alive.push((theirs.clone(), l.pid));
+        }
+        match state {
             State::Busy(theirs) if theirs != runs => {
                 if !alive {
                     out.elsewhere.push((
@@ -1302,6 +1312,9 @@ mod tests {
             "the dead slot locked for a moment: {swept:?}"
         );
         assert_eq!(swept.held, [locked[0]], "{swept:?}");
+        // The live run is the only one alive: the launcher of slots 1 and
+        // 2 has ended (bn-6f33).
+        assert_eq!(swept.alive, [(runs.clone(), me.pid)], "{swept:?}");
         let mut unjudged = swept.unjudged.clone();
         unjudged.sort_unstable();
         let mut want = locked[1..].to_vec();
@@ -1392,8 +1405,9 @@ mod tests {
     }
 
     /// A dead run's slot naming another runs directory is reported while
-    /// its IDs own something, and left as it is; one whose IDs own nothing,
-    /// or one a live run holds, is not reported (bn-20mt). One whose lock
+    /// its IDs own something, and left as it is; one whose IDs own nothing
+    /// is not reported, and one a live run holds is named only as alive
+    /// (bn-20mt, bn-6f33). One whose lock
     /// another process holds throughout, its launcher ended, is reported as
     /// not judged (review cr-16fk4w).
     #[test]
@@ -1445,6 +1459,9 @@ mod tests {
             swept.held.is_empty() && swept.unjudged.is_empty(),
             "{swept:?}"
         );
+        // The live run of the other runs directory is named alive, with
+        // that directory, and no other is (bn-6f33).
+        assert_eq!(swept.alive, [(theirs.clone(), me.pid)], "{swept:?}");
         // Not swept from here: both dead slots still name their directory.
         for (uid, _) in [owning, empty] {
             let bytes = std::fs::read(slots.join(uid.to_string())).unwrap_or_default();

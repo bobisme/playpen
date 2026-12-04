@@ -20,7 +20,8 @@
 #   1. with a native run alive without a workspace copy;
 #   2. with one alive with a workspace copy;
 #   then, as a planted negative, stage 1 without its first pgrep check
-#   with a workspace-copy run alive: the live count must stop it;
+#   with a workspace-copy run alive, and again with a run alive without
+#   a workspace copy: the live count must stop both (bn-6f33);
 #   3. with no run alive and a planted `pgrep` first on PATH that exits 2:
 #      each stage must stop with "pgrep failed (exit 2)" and print no line
 #      past the check. The form README had before th-1tvu3p
@@ -32,7 +33,7 @@
 #      a launch through PATH, by path and by execv must fail with EACCES
 #      and start no run. Stage 3 must stop while that file exists, and
 #      go on once it is removed (as stage 2 removes the binary).
-# The blocks must exit 1 in 1, 2, 3 and in the plant, and 0 in 4.
+# The blocks must exit 1 in 1, 2, 3 and in the plants, and 0 in 4.
 # Needs --profile native to work here (subordinate IDs, a user manager).
 set -u
 W=$(realpath "$1")
@@ -144,7 +145,7 @@ alive() {
     done
     echo "launcher $launcher alive: $(kill -0 "$launcher" && echo yes || echo no)"
     echo "the run's command: $(runs)"
-    echo "cleanup's count: $(playpen cleanup --format json | grep -o '"live":[0-9]*')"
+    echo "cleanup's count: $(playpen cleanup --format json | grep -o '"live[a-z_]*":[0-9]*' | tr '\n' ' ')"
     blocks "$want" "${files[@]}"
     kill -TERM "$launcher"
     wait "$launcher"
@@ -159,6 +160,7 @@ all=("$W/stage1-safe.sh" "$W/stage2-safe.sh" "$W/stage3-after2-safe.sh")
 alive "1. a native run without a workspace copy" 1 "${all[@]}" --
 alive "2. a native run with a workspace copy" 1 "${all[@]}" -- --workspace-copy "$W/ws"
 alive "plant: stage 1 without its first pgrep check, workspace-copy run alive" 1 "$W/stage1-nopgrep.sh" -- --workspace-copy "$W/ws"
+alive "plant: stage 1 without its first pgrep check, run alive without a workspace copy" 1 "$W/stage1-nopgrep.sh" --
 
 echo "== 3. no run alive, a planted pgrep that exits 2 first on PATH"
 echo "the run's command: $(runs)"
