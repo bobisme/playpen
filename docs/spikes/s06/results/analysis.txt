@@ -1,0 +1,185 @@
+== storm: ATTACH 7 of 7 programs; events 11387; wall 294 ms; stats {'emitted': 11387, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 2408, 'newtask_enrolled': 2359, 'newtask_missing': 0, 'lineage_del': 2408, 'births': 2408, 'stage2_missed': 49, 'fexit_mark_writes': 3243, 'received': 11387}
+  tasks checked 3612 by role {'worker': 12, 'leaf': 3240, 'quick': 360}; marks checked 3243
+  second stage skipped: enrolled tasks 49 (each reported by task_free), controls 19; recursion misses by program {'task_newtask': 68, 'fork_tp': 30, 'exec_tp': 9}; incidents for a missed second stage 49
+  lineage (birth, parent_birth) against the truth's creator: verified 2408 (from newtask 2359, from a task_free incident 49, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 3243 by the truth, counted 3243, not counted 0, program recursion misses 0
+  tasks by (run, role): 0/leaf=1080, 0/quick=120, 0/worker=4, 1/leaf=1080, 1/quick=120, 1/worker=4, 2/leaf=1080, 2/quick=120, 2/worker=4
+RESULT storm tasks=3612 marks=3243 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2408 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== threads: ATTACH 7 of 7 programs; events 130; wall 27 ms; stats {'emitted': 130, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 25, 'newtask_enrolled': 25, 'newtask_missing': 0, 'lineage_del': 25, 'births': 25, 'stage2_missed': 0, 'fexit_mark_writes': 52, 'received': 130}
+  tasks checked 50 by role {'thread1': 16, 'thread2': 32, 'thread-child': 2}; marks checked 52
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 2; recursion misses by program {'task_newtask': 2}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 25 (from newtask 25, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 52 by the truth, counted 52, not counted 0, program recursion misses 0
+  thread records (incl. thread-child) 50
+RESULT threads tasks=50 marks=52 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=25 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== iouring: ATTACH 7 of 7 programs; events 38; wall 27 ms; stats {'emitted': 38, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 2, 'newtask_enrolled': 2, 'newtask_missing': 0, 'lineage_del': 2, 'births': 2, 'stage2_missed': 0, 'fexit_mark_writes': 0, 'received': 38}
+  tasks checked 0 by role {}; marks checked 32
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 0 (from newtask 0, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 0 by the truth, counted 0, not counted 0, program recursion misses 0
+  workers listed in /proc: 3; run 0 bad=0 listed=1; run 1 bad=0 listed=2
+RESULT iouring tasks=0 marks=32 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=0 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== intocg: ATTACH 7 of 7 programs; events 203; wall 30 ms; stats {'emitted': 203, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 40, 'newtask_enrolled': 40, 'newtask_missing': 0, 'lineage_del': 40, 'births': 40, 'stage2_missed': 0, 'fexit_mark_writes': 80, 'received': 203}
+  tasks checked 80 by role {'intocg': 40, 'plainfork': 40}; marks checked 80
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 40 (from newtask 40, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 80 by the truth, counted 80, not counted 0, program recursion misses 0
+    0 intocg alloc=none newtask=child parent=other forktp=- truth=ok: 20
+    0 plainfork alloc=none newtask=child parent=same forktp=- truth=ok: 20
+    1 intocg alloc=root newtask=child parent=other forktp=child truth=ok: 20
+    1 plainfork alloc=root newtask=child parent=same forktp=child truth=ok: 20
+  target cgroup {'0': 112, '1': 112}, groups' own {'0': 92, '1': 52}
+RESULT intocg tasks=80 marks=80 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=40 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== inject: ATTACH 7 of 7 programs; events 135; wall 32 ms; stats {'emitted': 135, 'reserve_fail': 0, 'refuse_storage': 10, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 31, 'newtask_enrolled': 21, 'newtask_missing': 0, 'lineage_del': 21, 'births': 21, 'stage2_missed': 0, 'fexit_mark_writes': 39, 'received': 135}
+  tasks checked 42 by role {'worker': 2, 'leaf': 36, 'quick': 4}; marks checked 39
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 21 (from newtask 21, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 39 by the truth, counted 39, not counted 0, program recursion misses 0
+  attempts by (what, ret, errno): ('clone3', '-1', '12')=2, ('fork', '-1', '12')=5, ('thread', '-1', '11')=3
+  newtask events created by the injected root: 0; refuse events: 10; stats refuse_storage=10; children after: {'test': 'inject', 'run': '1', 'what': 'children-after', 'ret': '-1', 'errno': '10', '_k': 'I'}
+RESULT inject tasks=42 marks=39 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=21 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== nonleader: ATTACH 7 of 7 programs; events 18; wall 27 ms; stats {'emitted': 18, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 2, 'newtask_enrolled': 2, 'newtask_missing': 0, 'lineage_del': 2, 'births': 2, 'stage2_missed': 0, 'fexit_mark_writes': 8, 'received': 18}
+  tasks checked 4 by role {'nl-thread': 2, 'nl-child': 2}; marks checked 8
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 2 (from newtask 2, from a task_free incident 0, of which by event order 2), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 8 by the truth, counted 8, not counted 0, program recursion misses 0
+  run 1: after the exec the thread has pid 4024 (was tid 4027), pidfs = the leader
+  run 0: after the exec the thread has pid 4025 (was tid 4026), pidfs = the leader
+  exec events with old_pid != pid (enrolled only): 1
+  lineage by event order: nl-thread pidfs=8976: creator 555 carried births [1, 9223372041149743104]; the last before the child's newtask was its parent_birth 9223372041149743104
+  lineage by event order: nl-child pidfs=557: creator 555 carried births [1, 9223372041149743104]; the last before the child's newtask was its parent_birth 1
+RESULT nonleader tasks=4 marks=8 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== reparent: ATTACH 7 of 7 programs; events 29; wall 1155 ms; stats {'emitted': 29, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 6, 'newtask_enrolled': 6, 'newtask_missing': 0, 'lineage_del': 6, 'births': 6, 'stage2_missed': 0, 'fexit_mark_writes': 8, 'received': 29}
+  tasks checked 12 by role {'middle': 4, 'orphan-subreaper': 2, 'orphan-child-subreaper': 2, 'orphan-init': 2, 'orphan-child-init': 2}; marks checked 8
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 6 (from newtask 6, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 8 by the truth, counted 8, not counted 0, program recursion misses 0
+  run 0 subreaper: new parent 4047 (wanted 4047)
+  run 0 init: new parent 1 (wanted 1)
+  run 1 subreaper: new parent 4046 (wanted 4046)
+  run 1 init: new parent 1 (wanted 1)
+RESULT reparent tasks=12 marks=8 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=6 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== creds: ATTACH 7 of 7 programs; events 18; wall 27 ms; stats {'emitted': 18, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 2, 'newtask_enrolled': 2, 'newtask_missing': 0, 'lineage_del': 2, 'births': 2, 'stage2_missed': 0, 'fexit_mark_writes': 8, 'received': 18}
+  tasks checked 4 by role {'uid1000': 2, 'cred-thread': 2}; marks checked 8
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 2 (from newtask 2, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 8 by the truth, counted 8, not counted 0, program recursion misses 0
+  run 1 after set-user-ID exec: uid 1000 euid 0
+  run 0 after set-user-ID exec: uid 1000 euid 0
+RESULT creds tasks=4 marks=8 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== pidns: ATTACH 7 of 7 programs; events 25; wall 31 ms; stats {'emitted': 25, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 4, 'newtask_enrolled': 4, 'newtask_missing': 0, 'lineage_del': 4, 'births': 4, 'stage2_missed': 0, 'fexit_mark_writes': 10, 'received': 25}
+  tasks checked 8 by role {'pidns1': 2, 'pidns2': 2, 'pidns3': 2, 'pidns3-child': 2}; marks checked 10
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 4 (from newtask 4, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 10 by the truth, counted 10, not counted 0, program recursion misses 0
+  ns PIDs by (run, role, tid): ('0', 'pidns1', '1'), ('0', 'pidns2', '1'), ('0', 'pidns3', '1'), ('0', 'pidns3-child', '2'), ('1', 'pidns1', '1'), ('1', 'pidns2', '1'), ('1', 'pidns3', '1'), ('1', 'pidns3-child', '2')
+RESULT pidns tasks=8 marks=10 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=4 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== cgmove: ATTACH 7 of 7 programs; events 112; wall 241 ms; stats {'emitted': 112, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 1, 'newtask_enrolled': 1, 'newtask_missing': 0, 'lineage_del': 1, 'births': 1, 'stage2_missed': 0, 'fexit_mark_writes': 107, 'received': 112}
+  tasks checked 1 by role {'child-in-ctl': 1}; marks checked 107
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 1 (from newtask 1, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 107 by the truth, counted 107, not counted 0, program recursion misses 0
+  run marks written from the control's cgroup: 2 of 2; control marks: 100; tmpcg ids [132, 152, 172]
+RESULT cgmove tasks=1 marks=107 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=1 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== nstrans: ATTACH 7 of 7 programs; events 18; wall 33 ms; stats {'emitted': 18, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 1, 'newtask_enrolled': 1, 'newtask_missing': 0, 'lineage_del': 1, 'births': 1, 'stage2_missed': 0, 'fexit_mark_writes': 10, 'received': 18}
+  tasks checked 2 by role {'child-in-new-ns': 2}; marks checked 10
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 1 (from newtask 1, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 10 by the truth, counted 10, not counted 0, program recursion misses 0
+RESULT nstrans tasks=2 marks=10 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=1 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== short: ATTACH 7 of 7 programs; events 1203; wall 44 ms; stats {'emitted': 1203, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 400, 'newtask_enrolled': 400, 'newtask_missing': 0, 'lineage_del': 400, 'births': 400, 'stage2_missed': 0, 'fexit_mark_writes': 0, 'received': 1203}
+  tasks checked 800 by role {'short': 600, 'short-vfork': 200}; marks checked 0
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 400 (from newtask 400, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 0 by the truth, counted 0, not counted 0, program recursion misses 0
+  children by (run, role): ('0', 'short')=300, ('0', 'short-vfork')=100, ('1', 'short')=300, ('1', 'short-vfork')=100
+RESULT short tasks=800 marks=0 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=400 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== idreuse: ATTACH 7 of 7 programs; events 1203; wall 160 ms; stats {'emitted': 1203, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 600, 'newtask_enrolled': 600, 'newtask_missing': 0, 'lineage_del': 600, 'births': 600, 'stage2_missed': 0, 'fexit_mark_writes': 0, 'received': 1203}
+  tasks checked 600 by role {'ns-child': 300, 'pidns-child': 300}; marks checked 0
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 600 (from newtask 600, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 0 by the truth, counted 0, not counted 0, program recursion misses 0
+  cgroup: 300 made; IDs repeated 0
+  uts: 300 made; IDs repeated 0; nsfs inodes repeated 41 (259 distinct)
+  ipc: 300 made; IDs repeated 0; nsfs inodes repeated 34 (266 distinct)
+  net: 300 made; IDs repeated 0; nsfs inodes repeated 11 (289 distinct)
+  pid: 300 made; IDs repeated 0; nsfs inodes repeated 60 (240 distinct)
+RESULT idreuse tasks=600 marks=0 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=600 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== live: ATTACH 7 of 7 programs; events 12002; wall 3302 ms; stats {'emitted': 12002, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 6000, 'newtask_enrolled': 6000, 'newtask_missing': 0, 'lineage_del': 6000, 'births': 6000, 'stage2_missed': 0, 'fexit_mark_writes': 0, 'received': 12002}
+  tasks checked 6000 by role {'live': 6000}; marks checked 0
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 6000 (from newtask 6000, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 0 by the truth, counted 0, not counted 0, program recursion misses 0
+  children alive at once: [6000]; live-lineage entries, most sampled: 6000; at end: 0
+RESULT live tasks=6000 marks=0 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=6000 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+  MAPINFO lineage value_size:	24
+  MAPINFO lineage max_entries:	65536
+  MAPINFO lineage memlock:	6292704
+  MAPINFO origin value_size:	40
+  MAPINFO origin max_entries:	0
+  MAPINFO origin memlock:	360
+  BTF sizes {'bpf_local_storage_elem': 128, 'bpf_local_storage': 184, 'htab_elem': 48}; CONFIG obj=/bpf/sensor.bpf.o lineage=65536 rb=16777216 refuse=1 inject=0 quiet=0 SIZEOF origin=40 lin=24 ev=136
+== pidreuse: ATTACH 7 of 7 programs; events 7503; wall 192 ms; stats {'emitted': 7503, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 1500, 'newtask_enrolled': 1500, 'newtask_missing': 0, 'lineage_del': 1500, 'births': 1500, 'stage2_missed': 0, 'fexit_mark_writes': 3000, 'received': 7503}
+  tasks checked 3000 by role {'churn': 3000}; marks checked 3000
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 1500 (from newtask 1500, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 3000 by the truth, counted 3000, not counted 0, program recursion misses 0
+  children by run {'0': 1500, '1': 1500}; distinct PIDs 697; PIDs used by both run 1 and the control: 634
+  control markers whose PID a run-1 task also held (what a PID-keyed origin would misattribute): 1364
+RESULT pidreuse tasks=3000 marks=3000 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=1500 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== capacity: ATTACH 7 of 7 programs; events 230; wall 1021 ms; stats {'emitted': 230, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 36, 'incident': 0, 'alloc_enrolled': 100, 'newtask_enrolled': 64, 'newtask_missing': 0, 'lineage_del': 64, 'births': 100, 'stage2_missed': 0, 'fexit_mark_writes': 64, 'received': 230}
+  tasks checked 64 by role {'cap': 64}; marks checked 64
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 64 (from newtask 64, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 64 by the truth, counted 64, not counted 0, program recursion misses 0
+  forks: 64 succeeded, failed by errno {'12': 36}; children recorded 64; children marked incomplete 0; stats refuse_capacity=36 incident=0; lineage max_entries ['64']
+  marker writes: clean 64, incomplete 0
+RESULT capacity tasks=64 marks=64 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=64 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== capincident: ATTACH 7 of 7 programs; events 338; wall 1015 ms; stats {'emitted': 338, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 36, 'alloc_enrolled': 100, 'newtask_enrolled': 100, 'newtask_missing': 0, 'lineage_del': 64, 'births': 100, 'stage2_missed': 0, 'fexit_mark_writes': 100, 'received': 338}
+  tasks checked 100 by role {'cap': 100}; marks checked 100
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 100 (from newtask 100, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 100 by the truth, counted 100, not counted 0, program recursion misses 0
+  forks: 100 succeeded, failed by errno {}; children recorded 100; children marked incomplete 36; stats refuse_capacity=0 incident=36; lineage max_entries ['64']
+  marker writes: clean 64, incomplete 36
+RESULT capincident tasks=100 marks=100 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=100 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== rate: ATTACH 7 of 7 programs; events 10; wall 1480 ms; stats {'emitted': 8350010, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 4, 'newtask_enrolled': 4, 'newtask_missing': 0, 'lineage_del': 4, 'births': 4, 'stage2_missed': 0, 'fexit_mark_writes': 8350000, 'received': 8350010}
+  tasks checked 4 by role {'rate': 4}; marks checked 0
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 4 (from newtask 4, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 8350000 by the truth, counted 8350000, not counted 0, program recursion misses 0
+  writers 4; writes 8350000 in 1.45 s = 5,744,950 marker events/s offered; received 8350000; ring reservation failures 0; wrongly attributed 0
+RESULT rate tasks=4 marks=0 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=4 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+  MAPINFO lineage value_size:	24
+  MAPINFO lineage max_entries:	65536
+  MAPINFO lineage memlock:	6292704
+  MAPINFO origin value_size:	40
+  MAPINFO origin max_entries:	0
+  MAPINFO origin memlock:	360
+  BTF sizes {'bpf_local_storage_elem': 128, 'bpf_local_storage': 184, 'htab_elem': 48}; CONFIG obj=/bpf/sensor.bpf.o lineage=65536 rb=16777216 refuse=1 inject=0 quiet=1 SIZEOF origin=40 lin=24 ev=136
+== ratesmall: ATTACH 7 of 7 programs; events 10; wall 1687 ms; stats {'emitted': 2454019, 'reserve_fail': 13218991, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 4, 'newtask_enrolled': 4, 'newtask_missing': 0, 'lineage_del': 4, 'births': 4, 'stage2_missed': 0, 'fexit_mark_writes': 15673000, 'received': 2454019}
+  tasks checked 4 by role {'rate': 4}; marks checked 0
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 4 (from newtask 4, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 0, wrong 0
+  fexit/vfs_write: marker writes 15673000 by the truth, counted 15673000, not counted 0, program recursion misses 0
+  writers 4; writes 15673000 in 1.66 s = 9,440,941 marker events/s offered; received 2454009; ring reservation failures 13218991; wrongly attributed 0
+  coverage for this load: incomplete (ring loss counted)
+RESULT ratesmall tasks=4 marks=0 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=4 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+== plant: ATTACH 7 of 7 programs; events 105; wall 27 ms; stats {'emitted': 105, 'reserve_fail': 0, 'refuse_storage': 0, 'refuse_capacity': 0, 'incident': 0, 'alloc_enrolled': 0, 'newtask_enrolled': 0, 'newtask_missing': 8, 'lineage_del': 0, 'births': 0, 'stage2_missed': 0, 'fexit_mark_writes': 52, 'received': 105}
+  tasks checked 50 by role {'thread1': 16, 'thread2': 32, 'thread-child': 2}; marks checked 52
+  second stage skipped: enrolled tasks 0 (each reported by task_free), controls 0; recursion misses by program {}; incidents for a missed second stage 0
+  lineage (birth, parent_birth) against the truth's creator: verified 0 (from newtask 0, from a task_free incident 0, of which by event order 0), ambiguous 0, unverified 25, wrong 0
+  fexit/vfs_write: marker writes 52 by the truth, counted 52, not counted 0, program recursion misses 0
+  thread records (incl. thread-child) 50
+  missing_origin: thread1 pidfs=20206 want run 1, newtask run 0
+  missing_origin: thread1 pidfs=20204 want run 1, newtask run 0
+  missing_origin: thread1 pidfs=20207 want run 1, newtask run 0
+  missing_origin: thread1 pidfs=20209 want run 1, newtask run 0
+  missing_origin: thread1 pidfs=20208 want run 1, newtask run 0
+  lineage_unverified: thread1 pidfs=20206: no newtask and no linked incident
+  lineage_unverified: thread1 pidfs=20204: no newtask and no linked incident
+  lineage_unverified: thread1 pidfs=20207: no newtask and no linked incident
+  lineage_unverified: thread1 pidfs=20209: no newtask and no linked incident
+  lineage_unverified: thread1 pidfs=20208: no newtask and no linked incident
+RESULT plant tasks=50 marks=52 false_attribution=0 missing_origin=50 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=0 parent_birth_wrong=0 other=0 unmet=0 verdict=planted-detected
+CORPUS (all tests but plant, one boot) {'tests': 19, 'tasks': 14387, 'marks': 6761, 'false_attribution': 0, 'missing_origin': 0, 'missing_newtask': 0, 'stage2_missed_reported': 49, 'lineage_verified': 11182, 'lineage_verified_incident': 49, 'lineage_verified_by_order': 2, 'lineage_ambiguous': 0, 'lineage_unverified': 0, 'parent_birth_wrong': 0, 'control_newtask_skipped': 21, 'incomplete_tasks': 36, 'incomplete_marks': 36, 'truth_writes': 24029729, 'fexit_seen': 24029729, 'fexit_misses': 0, 'newtask_recursion_misses': 70, 'forktp_recursion_misses': 30, 'exec_recursion_misses': 9, 'lsm_recursion_misses': 0}; newtask events of every test 14411, distinct pidfs 14411, pidfs on more than one newtask 0

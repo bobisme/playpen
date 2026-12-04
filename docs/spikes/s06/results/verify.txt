@@ -1,0 +1,65 @@
+ok    qemu exit status: 0
+ok    guest reached its end marker
+ok    truth.log present (23113 lines)
+ok    analyzer RESULT lines: 20
+ok    storm: 7 7 programs attached
+ok    storm: 3 groups, all exit 0
+ok    storm: verdict ok
+ok    threads: 7 7 programs attached
+ok    threads: 2 groups, all exit 0
+ok    threads: verdict ok
+ok    iouring: 7 7 programs attached
+ok    iouring: 2 groups, all exit 0
+ok    iouring: verdict ok
+ok    intocg: 7 7 programs attached
+ok    intocg: 2 groups, all exit 0
+ok    intocg: verdict ok
+ok    inject: 7 7 programs attached
+ok    inject: 3 groups, all exit 0
+ok    inject: verdict ok
+ok    nonleader: 7 7 programs attached
+ok    nonleader: 2 groups, all exit 0
+ok    nonleader: verdict ok
+ok    reparent: 7 7 programs attached
+ok    reparent: 2 groups, all exit 0
+ok    reparent: verdict ok
+ok    creds: 7 7 programs attached
+ok    creds: 2 groups, all exit 0
+ok    creds: verdict ok
+ok    pidns: 7 7 programs attached
+ok    pidns: 2 groups, all exit 0
+ok    pidns: verdict ok
+ok    cgmove: 7 7 programs attached
+ok    cgmove: 2 groups, all exit 0
+ok    cgmove: verdict ok
+ok    nstrans: 7 7 programs attached
+ok    nstrans: 2 groups, all exit 0
+ok    nstrans: verdict ok
+ok    short: 7 7 programs attached
+ok    short: 2 groups, all exit 0
+ok    short: verdict ok
+ok    idreuse: 7 7 programs attached
+ok    idreuse: 1 groups, all exit 0
+ok    idreuse: verdict ok
+ok    live: 7 7 programs attached
+ok    live: 1 groups, all exit 0
+ok    live: verdict ok
+ok    pidreuse: 7 7 programs attached
+ok    pidreuse: 2 groups, all exit 0
+ok    pidreuse: verdict ok
+ok    capacity: 7 7 programs attached
+ok    capacity: 1 groups, all exit 0
+ok    capacity: verdict ok
+ok    capincident: 7 7 programs attached
+ok    capincident: 1 groups, all exit 0
+ok    capincident: verdict ok
+ok    rate: 7 7 programs attached
+ok    rate: 1 groups, all exit 0
+ok    rate: verdict ok
+ok    ratesmall: 7 7 programs attached
+ok    ratesmall: 1 groups, all exit 0
+ok    ratesmall: verdict ok
+ok    plant: 7 7 programs attached
+ok    plant: 2 groups, all exit 0
+ok    plant: verdict planted-detected
+verify run4: 0 failed

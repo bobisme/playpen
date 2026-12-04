@@ -1,0 +1,31 @@
+--- control: unmodified copy
+RESULT storm tasks=3612 marks=3243 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2408 parent_birth_wrong=0 other=0 unmet=0 verdict=ok
+--- P1: truth says a run-1 leaf belongs to the control (run 0)
+RESULT storm tasks=3612 marks=3243 false_attribution=1 missing_origin=0 missing_newtask=0 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2407 parent_birth_wrong=0 other=0 unmet=1 verdict=FAIL
+--- P2: the recursion-miss count of task_newtask removed
+RESULT storm tasks=3612 marks=3243 false_attribution=0 missing_origin=0 missing_newtask=1 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2408 parent_birth_wrong=0 other=0 unmet=0 verdict=FAIL
+--- P3: one marker event removed
+RESULT storm tasks=3612 marks=3242 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2408 parent_birth_wrong=0 other={'missing_mark_event': 1} unmet=0 verdict=FAIL
+--- P4: a newtask event's run changed from 1 to 2
+RESULT threads tasks=50 marks=52 false_attribution=2 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=25 parent_birth_wrong=0 other=0 unmet=0 verdict=FAIL
+--- P5: capacity refusals not recorded (refuse_capacity=0)
+RESULT capacity tasks=64 marks=64 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=0 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=64 parent_birth_wrong=0 other=0 unmet=1 verdict=FAIL
+--- P9: a run task's parent_birth changed in its newtask event (to its own birth)
+RESULT storm tasks=3612 marks=3243 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2407 parent_birth_wrong=1 other=0 unmet=0 verdict=FAIL
+--- P10: parent_birth changed in a task_free incident of a task whose second stage was skipped
+RESULT storm tasks=3612 marks=3243 false_attribution=0 missing_origin=0 missing_newtask=0 stage2_missed_reported=49 lineage_wrong=0 writer_wrong=0 unexplained_task=0 lineage_verified=2407 parent_birth_wrong=1 other=0 unmet=0 verdict=FAIL
+--- P6: verify with QEMU status 1
+FAIL  qemu exit status: got '1', want '0'
+verify r: 1 failed
+verify exit 1
+--- P7: verify with capacity.txt missing
+FAIL  capacity: output missing
+verify r: 1 failed
+verify exit 1
+--- P8: verify with one program not attached
+FAIL  live: attach '6 7'
+verify r: 1 failed
+verify exit 1
+--- control: verify on the unmodified copy
+verify r: 0 failed
+verify exit 0

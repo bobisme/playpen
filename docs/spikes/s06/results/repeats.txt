@@ -1,0 +1,15 @@
+# Repeats of the cited run (run4) with the same code, each in a new scratch directory and a new guest boot.
+# Per run: verify's last line, the analyzer's CORPUS line, and the recursion misses each test's programs counted.
+== run5
+verify run5: 0 failed
+CORPUS (all tests but plant, one boot) {'tests': 19, 'tasks': 14387, 'marks': 6761, 'false_attribution': 0, 'missing_origin': 0, 'missing_newtask': 0, 'stage2_missed_reported': 58, 'lineage_verified': 11182, 'lineage_verified_incident': 58, 'lineage_verified_by_order': 2, 'lineage_ambiguous': 0, 'lineage_unverified': 0, 'parent_birth_wrong': 0, 'control_newtask_skipped': 23, 'incomplete_tasks': 36, 'incomplete_marks': 36, 'truth_writes': 35261729, 'fexit_seen': 35261729, 'fexit_misses': 3, 'newtask_recursion_misses': 81, 'forktp_recursion_misses': 34, 'exec_recursion_misses': 11, 'lsm_recursion_misses': 0}; newtask events of every test 14401, distinct pidfs 14401, pidfs on more than one newtask 0
+PROGSTAT storm exec_tp recursion_misses=11
+PROGSTAT storm fork_tp recursion_misses=34
+PROGSTAT storm task_newtask recursion_misses=81
+PROGSTAT storm x_vfs_write recursion_misses=3
+== run6
+verify run6: 0 failed
+CORPUS (all tests but plant, one boot) {'tests': 19, 'tasks': 14387, 'marks': 6761, 'false_attribution': 0, 'missing_origin': 0, 'missing_newtask': 0, 'stage2_missed_reported': 96, 'lineage_verified': 11182, 'lineage_verified_incident': 96, 'lineage_verified_by_order': 2, 'lineage_ambiguous': 0, 'lineage_unverified': 0, 'parent_birth_wrong': 0, 'control_newtask_skipped': 41, 'incomplete_tasks': 36, 'incomplete_marks': 36, 'truth_writes': 29478729, 'fexit_seen': 29478729, 'fexit_misses': 0, 'newtask_recursion_misses': 137, 'forktp_recursion_misses': 54, 'exec_recursion_misses': 20, 'lsm_recursion_misses': 0}; newtask events of every test 14342, distinct pidfs 14342, pidfs on more than one newtask 0
+PROGSTAT storm exec_tp recursion_misses=20
+PROGSTAT storm fork_tp recursion_misses=54
+PROGSTAT storm task_newtask recursion_misses=137

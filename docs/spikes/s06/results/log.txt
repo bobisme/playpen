@@ -1,0 +1,150 @@
+=== S06 guest 2026-12-04T20:36:25Z
+KERNEL 7.3.6-arch1-2 #1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000
+CMDLINE console=ttyS0 root=/dev/vda ro rootfstype=ext4 init=/init lsm=capability,landlock,lockdown,yama,bpf panic=-1
+LSM capability,landlock,lockdown,yama,bpf
+CPUS 4 MEM MemTotal:        8121216 kB
+PIDMAX 32768 THREADSMAX 63392
+SHA sensor b67aa56ce295dd43 plant 19716466703ccd7f driver 2ba3fdab1b172e02 loader ff41beb99aca8970
+CGROUP run1 id=52
+CGROUP run2 id=72
+CGROUP ctl id=92
+CGROUP into id=112
+CGROUP root id=1
+=== test storm env=[ ] pid_max=32768 20:36:25
+loader exit=0 lines=11415
+ATTACH 7 of 7 programs
+EXIT storm g=0 status=0 signal=0
+EXIT storm g=1 status=0 signal=0
+EXIT storm g=2 status=0 signal=0
+STATS storm emitted=11387 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=2408 newtask_enrolled=2359 newtask_missing=0 lineage_del=2408 births=2408 stage2_missed=49 fexit_mark_writes=3243 received=11387
+LINEAGE storm live_at_end=0 max_sampled=0
+=== test threads env=[ ] pid_max=32768 20:36:26
+loader exit=0 lines=156
+ATTACH 7 of 7 programs
+EXIT threads g=0 status=0 signal=0
+EXIT threads g=1 status=0 signal=0
+STATS threads emitted=130 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=25 newtask_enrolled=25 newtask_missing=0 lineage_del=25 births=25 stage2_missed=0 fexit_mark_writes=52 received=130
+LINEAGE threads live_at_end=0 max_sampled=0
+=== test iouring env=[ ] pid_max=32768 20:36:26
+loader exit=0 lines=64
+ATTACH 7 of 7 programs
+EXIT iouring g=0 status=0 signal=0
+EXIT iouring g=1 status=0 signal=0
+STATS iouring emitted=38 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=2 newtask_enrolled=2 newtask_missing=0 lineage_del=2 births=2 stage2_missed=0 fexit_mark_writes=0 received=38
+LINEAGE iouring live_at_end=0 max_sampled=0
+=== test intocg env=[ ] pid_max=32768 20:36:27
+loader exit=0 lines=229
+ATTACH 7 of 7 programs
+EXIT intocg g=0 status=0 signal=0
+EXIT intocg g=1 status=0 signal=0
+STATS intocg emitted=203 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=40 newtask_enrolled=40 newtask_missing=0 lineage_del=40 births=40 stage2_missed=0 fexit_mark_writes=80 received=203
+LINEAGE intocg live_at_end=0 max_sampled=0
+=== test inject env=[S06_INJECT=1 ] pid_max=32768 20:36:27
+loader exit=0 lines=163
+ATTACH 7 of 7 programs
+EXIT inject g=0 status=0 signal=0
+EXIT inject g=1 status=0 signal=0
+EXIT inject g=2 status=0 signal=0
+STATS inject emitted=135 reserve_fail=0 refuse_storage=10 refuse_capacity=0 incident=0 alloc_enrolled=31 newtask_enrolled=21 newtask_missing=0 lineage_del=21 births=21 stage2_missed=0 fexit_mark_writes=39 received=135
+LINEAGE inject live_at_end=0 max_sampled=0
+=== test nonleader env=[ ] pid_max=32768 20:36:27
+loader exit=0 lines=44
+ATTACH 7 of 7 programs
+EXIT nonleader g=0 status=0 signal=0
+EXIT nonleader g=1 status=0 signal=0
+STATS nonleader emitted=18 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=2 newtask_enrolled=2 newtask_missing=0 lineage_del=2 births=2 stage2_missed=0 fexit_mark_writes=8 received=18
+LINEAGE nonleader live_at_end=0 max_sampled=0
+=== test reparent env=[ ] pid_max=32768 20:36:28
+loader exit=0 lines=55
+ATTACH 7 of 7 programs
+EXIT reparent g=0 status=0 signal=0
+EXIT reparent g=1 status=0 signal=0
+STATS reparent emitted=29 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=6 newtask_enrolled=6 newtask_missing=0 lineage_del=6 births=6 stage2_missed=0 fexit_mark_writes=8 received=29
+LINEAGE reparent live_at_end=0 max_sampled=0
+=== test creds env=[ ] pid_max=32768 20:36:29
+loader exit=0 lines=44
+ATTACH 7 of 7 programs
+EXIT creds g=0 status=0 signal=0
+EXIT creds g=1 status=0 signal=0
+STATS creds emitted=18 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=2 newtask_enrolled=2 newtask_missing=0 lineage_del=2 births=2 stage2_missed=0 fexit_mark_writes=8 received=18
+LINEAGE creds live_at_end=0 max_sampled=0
+=== test pidns env=[ ] pid_max=32768 20:36:29
+loader exit=0 lines=51
+ATTACH 7 of 7 programs
+EXIT pidns g=0 status=0 signal=0
+EXIT pidns g=1 status=0 signal=0
+STATS pidns emitted=25 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=4 newtask_enrolled=4 newtask_missing=0 lineage_del=4 births=4 stage2_missed=0 fexit_mark_writes=10 received=25
+LINEAGE pidns live_at_end=0 max_sampled=0
+=== test cgmove env=[ ] pid_max=32768 20:36:30
+loader exit=0 lines=138
+ATTACH 7 of 7 programs
+EXIT cgmove g=0 status=0 signal=0
+EXIT cgmove g=1 status=0 signal=0
+STATS cgmove emitted=112 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=1 newtask_enrolled=1 newtask_missing=0 lineage_del=1 births=1 stage2_missed=0 fexit_mark_writes=107 received=112
+LINEAGE cgmove live_at_end=0 max_sampled=0
+=== test nstrans env=[ ] pid_max=32768 20:36:30
+loader exit=0 lines=44
+ATTACH 7 of 7 programs
+EXIT nstrans g=0 status=0 signal=0
+EXIT nstrans g=1 status=0 signal=0
+STATS nstrans emitted=18 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=1 newtask_enrolled=1 newtask_missing=0 lineage_del=1 births=1 stage2_missed=0 fexit_mark_writes=10 received=18
+LINEAGE nstrans live_at_end=0 max_sampled=0
+=== test short env=[ ] pid_max=32768 20:36:31
+loader exit=0 lines=1229
+ATTACH 7 of 7 programs
+EXIT short g=0 status=0 signal=0
+EXIT short g=1 status=0 signal=0
+STATS short emitted=1203 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=400 newtask_enrolled=400 newtask_missing=0 lineage_del=400 births=400 stage2_missed=0 fexit_mark_writes=0 received=1203
+LINEAGE short live_at_end=0 max_sampled=0
+=== test idreuse env=[ ] pid_max=32768 20:36:31
+loader exit=0 lines=1227
+ATTACH 7 of 7 programs
+EXIT idreuse g=0 status=0 signal=0
+STATS idreuse emitted=1203 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=600 newtask_enrolled=600 newtask_missing=0 lineage_del=600 births=600 stage2_missed=0 fexit_mark_writes=0 received=1203
+LINEAGE idreuse live_at_end=0 max_sampled=0
+=== test live env=[S06_SAMPLE=1 ] pid_max=32768 20:36:32
+loader exit=0 lines=12026
+ATTACH 7 of 7 programs
+EXIT live g=0 status=0 signal=0
+STATS live emitted=12002 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=6000 newtask_enrolled=6000 newtask_missing=0 lineage_del=6000 births=6000 stage2_missed=0 fexit_mark_writes=0 received=12002
+LINEAGE live live_at_end=0 max_sampled=6000
+=== test pidreuse env=[] pid_max=1000 20:36:35
+loader exit=0 lines=7529
+ATTACH 7 of 7 programs
+EXIT pidreuse g=0 status=0 signal=0
+EXIT pidreuse g=1 status=0 signal=0
+STATS pidreuse emitted=7503 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=1500 newtask_enrolled=1500 newtask_missing=0 lineage_del=1500 births=1500 stage2_missed=0 fexit_mark_writes=3000 received=7503
+LINEAGE pidreuse live_at_end=0 max_sampled=0
+=== test capacity env=[S06_LINEAGE=64 ] pid_max=32768 20:36:36
+loader exit=0 lines=254
+ATTACH 7 of 7 programs
+EXIT capacity g=0 status=0 signal=0
+STATS capacity emitted=230 reserve_fail=0 refuse_storage=0 refuse_capacity=36 incident=0 alloc_enrolled=100 newtask_enrolled=64 newtask_missing=0 lineage_del=64 births=100 stage2_missed=0 fexit_mark_writes=64 received=230
+LINEAGE capacity live_at_end=0 max_sampled=0
+=== test capincident env=[S06_LINEAGE=64 S06_REFUSE=0 ] pid_max=32768 20:36:37
+loader exit=0 lines=362
+ATTACH 7 of 7 programs
+EXIT capincident g=0 status=0 signal=0
+STATS capincident emitted=338 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=36 alloc_enrolled=100 newtask_enrolled=100 newtask_missing=0 lineage_del=64 births=100 stage2_missed=0 fexit_mark_writes=100 received=338
+LINEAGE capincident live_at_end=0 max_sampled=0
+=== test rate env=[S06_QUIET=1 ] pid_max=32768 20:36:38
+loader exit=0 lines=38
+ATTACH 7 of 7 programs
+EXIT rate g=0 status=0 signal=0
+STATS rate emitted=8350010 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=4 newtask_enrolled=4 newtask_missing=0 lineage_del=4 births=4 stage2_missed=0 fexit_mark_writes=8350000 received=8350010
+LINEAGE rate live_at_end=0 max_sampled=0
+=== test ratesmall env=[S06_QUIET=1 S06_RB=65536 ] pid_max=32768 20:36:40
+loader exit=0 lines=38
+ATTACH 7 of 7 programs
+EXIT ratesmall g=0 status=0 signal=0
+STATS ratesmall emitted=2454019 reserve_fail=13218991 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=4 newtask_enrolled=4 newtask_missing=0 lineage_del=4 births=4 stage2_missed=0 fexit_mark_writes=15673000 received=2454019
+LINEAGE ratesmall live_at_end=0 max_sampled=0
+=== test plant env=[S06_OBJ=/bpf/sensor-plant.bpf.o ] pid_max=32768 20:36:42
+loader exit=0 lines=131
+ATTACH 7 of 7 programs
+EXIT plant g=0 status=0 signal=0
+EXIT plant g=1 status=0 signal=0
+STATS plant emitted=105 reserve_fail=0 refuse_storage=0 refuse_capacity=0 incident=0 alloc_enrolled=0 newtask_enrolled=0 newtask_missing=8 lineage_del=0 births=0 stage2_missed=0 fexit_mark_writes=52 received=105
+LINEAGE plant live_at_end=0 max_sampled=0
+TRUTH lines=23113 errors=0
+=== done 2026-12-04T20:36:42Z

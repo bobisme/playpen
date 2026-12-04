@@ -1,0 +1,23 @@
+# One test per line: NAME|ENV|LOADER GROUPS. init.sh runs `env ENV loader NAME GROUPS > /out/NAME.txt`;
+# verify.sh expects one analyzer RESULT per line. A group is `-- RUN CGROUP COMMAND ARGS`; RUN 0 is an
+# unenrolled control. PIDMAX=N in ENV makes init.sh set kernel.pid_max to N for that test only.
+storm||-- 1 run1 /usr/bin/driver storm 4 300 -- 2 run2 /usr/bin/driver storm 4 300 -- 0 ctl /usr/bin/driver storm 4 300
+threads||-- 1 run1 /usr/bin/driver threads -- 0 ctl /usr/bin/driver threads
+iouring||-- 1 run1 /usr/bin/driver iouring -- 0 ctl /usr/bin/driver iouring
+intocg||-- 1 run1 /usr/bin/driver intocg into -- 0 ctl /usr/bin/driver intocg into
+inject|S06_INJECT=1|-- 1 run1 /usr/bin/driver inject -- 2 run2 /usr/bin/driver storm 1 20 -- 0 ctl /usr/bin/driver storm 1 20
+nonleader||-- 1 run1 /usr/bin/driver nonleader -- 0 ctl /usr/bin/driver nonleader
+reparent||-- 1 run1 /usr/bin/driver reparent -- 0 ctl /usr/bin/driver reparent
+creds||-- 1 run1 /usr/bin/driver creds -- 0 ctl /usr/bin/driver creds
+pidns||-- 1 run1 /usr/bin/driver pidns -- 0 ctl /usr/bin/driver pidns
+cgmove||-- 1 run1 /usr/bin/driver cgmove run1 -- 0 ctl /usr/bin/driver cgctl
+nstrans||-- 1 run1 /usr/bin/driver nstrans -- 0 ctl /usr/bin/driver nstrans
+short||-- 1 run1 /usr/bin/driver short 400 -- 0 ctl /usr/bin/driver short 400
+idreuse||-- 1 run1 /usr/bin/driver idreuse 300
+live|S06_SAMPLE=1|-- 1 run1 /usr/bin/driver live 6000
+pidreuse|PIDMAX=1000|-- 1 run1 /usr/bin/driver churn 1500 -- 0 ctl /usr/bin/driver churn 1500
+capacity|S06_LINEAGE=64|-- 1 run1 /usr/bin/driver capfill 100
+capincident|S06_LINEAGE=64 S06_REFUSE=0|-- 1 run1 /usr/bin/driver capfill 100
+rate|S06_QUIET=1|-- 1 run1 /usr/bin/driver rate 4 2
+ratesmall|S06_QUIET=1 S06_RB=65536|-- 1 run1 /usr/bin/driver rate 4 2
+plant|S06_OBJ=/bpf/sensor-plant.bpf.o|-- 1 run1 /usr/bin/driver threads -- 0 ctl /usr/bin/driver threads
