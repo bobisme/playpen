@@ -1,0 +1,8 @@
+POST vmm_uid_processes 0
+POST scope inactive
+POST scope_cgroup_dir absent
+POST pasta gone
+POST netns_holders 0 (net:[4026533902])
+POST listener_scope inactive
+POST vsock_dir absent
+POST host_mounts_naming_scratch 0

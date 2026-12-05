@@ -1,0 +1,3 @@
+vmmjail: Landlock ABI 11 applied, 10 rules
+PROBE tunpersist attached=yes TUNSETPERSIST rc=-1 errno=1 Operation not permitted
+HOST tap0 present after the probe

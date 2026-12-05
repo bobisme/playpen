@@ -1,0 +1,1 @@
+bootcheck: no qemu, no firecracker, available 81 GiB

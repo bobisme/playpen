@@ -1,0 +1,11 @@
+READBACK dropped=0 destinations=[]
+READBACK refused_after_end=5
+READBACK counter dropped packets=0
+READBACK counter late packets=5
+READBACK counter cut packets=0
+READBACK counter grant0 packets=0
+READBACK counter grant1 packets=1
+ORDER forward policy drop
+GRANTS 2 as approved: [("172.16.0.1", "tcp", "45323"), ("172.16.0.1", "tcp", "51755")]
+ORDER ok: end rules precede the established accept in both directions
+rc 0

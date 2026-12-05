@@ -1,0 +1,67 @@
+76b6ced1a99ea3e1d1792b0ebda52e6c66ca7c02a77be96a7d377d81c63cbb7b  /var/tmp/playpen-s16/cycle-c3/nested/root.img
+bootcheck: no qemu, no firecracker, available 80 GiB
+S16N guest 7.3.6-arch1-2 lsm capability,landlock,lockdown,yama,bpf
+S16N nested svm: 4 cpus; /dev/kvm before: 600 root:root
+S16N /dev/kvm now: 660 root:kvm
+S16N T0 PROBE kvm open /dev/kvm errno=13 Permission denied
+S16N T1 PROBE kvm path api=12
+S16N sub operator: uid=1000(op) gid=1000(op) groups=1000(op),992(kvm)
+S16N sub launcher in namespace: uid=0(root) gid=0(root) groups=0(root),65534 uid_map:  0 1000 1 1 100000 65536 
+S16N sub vmmjail: Landlock ABI 11 applied, 6 rules
+S16N sub PROBE id uid=65000,65000,65000 gid=65000,65000,65000 groups=0 eff=0000000000000000 prm=0000000000000000 nnp=1
+S16N sub vmmjail: Landlock ABI 11 applied, 6 rules
+S16N sub PROBE kvm open /dev/kvm errno=13 Permission denied
+S16N sub VMM as the namespace sees it (UID PID COMM): 
+S16N sub boot: FAILED, VMM exit 1; last lines: configured on the /dev/kvm file's ACL. Error: RunWithoutApiError(BuildMicroVMFromJson(StartMicroVM(Kvm(Kvm(Error(13)))))) 2026-12-05T04:59:54.635007116 [anonymous-instance:main] Firecracker exiting with error. exit_code=1 
+S16N sub unshare exit 0
+S16N caller operator: uid=1000(op) gid=1000(op) groups=1000(op),992(kvm)
+S16N caller launcher in namespace: uid=0(root) gid=0(root) groups=0(root),65534 uid_map:  0 1000 1 
+S16N caller vmmjail: Landlock ABI 11 applied, 6 rules
+S16N caller PROBE id uid=0,0,0 gid=0,0,0 groups=1 eff=0000000000000000 prm=0000000000000000 nnp=1
+S16N caller vmmjail: Landlock ABI 11 applied, 6 rules
+S16N caller PROBE kvm path api=12
+S16N caller VMM as the namespace sees it (UID PID COMM):  0 15 firecracker 
+S16N caller boot: reached guest init (S16 INIT uptime=0.02 mode=boot), VMM exit 0, 622 ms
+S16N caller unshare exit 0
+S16N fd operator: uid=1000(op) gid=1000(op) groups=1000(op),992(kvm)
+S16N fd launcher in namespace: uid=0(root) gid=0(root) groups=0(root),65534 uid_map:  0 1000 1 1 100000 65536 
+S16N fd launcher opened /dev/kvm as fd 3
+S16N fd vmmjail: Landlock ABI 11 applied, 6 rules
+S16N fd PROBE id uid=65000,65000,65000 gid=65000,65000,65000 groups=0 eff=0000000000000000 prm=0000000000000000 nnp=1
+S16N fd vmmjail: Landlock ABI 11 applied, 6 rules
+S16N fd PROBE kvm inherited api=12
+S16N fd PROBE kvm open /dev/kvm errno=13 Permission denied
+S16N fd VMM as the namespace sees it (UID PID COMM): 
+S16N fd boot: FAILED, VMM exit 1; last lines: configured on the /dev/kvm file's ACL. Error: RunWithoutApiError(BuildMicroVMFromJson(StartMicroVM(Kvm(Kvm(Error(13)))))) 2026-12-05T04:59:55.598206278 [anonymous-instance:main] Firecracker exiting with error. exit_code=1 
+S16N fd unshare exit 0
+S16N acl: getfacl: Removing leading '/' from absolute path names user::rw- user:164999:rw- group::rw- mask::rw- other::---  
+S16N sub-acl operator: uid=1000(op) gid=1000(op) groups=1000(op),992(kvm)
+S16N sub-acl launcher in namespace: uid=0(root) gid=0(root) groups=0(root),65534 uid_map:  0 1000 1 1 100000 65536 
+S16N sub-acl vmmjail: Landlock ABI 11 applied, 6 rules
+S16N sub-acl PROBE id uid=65000,65000,65000 gid=65000,65000,65000 groups=0 eff=0000000000000000 prm=0000000000000000 nnp=1
+S16N sub-acl vmmjail: Landlock ABI 11 applied, 6 rules
+S16N sub-acl PROBE kvm path api=12
+S16N sub-acl VMM as the namespace sees it (UID PID COMM): 65000 15 firecracker 
+S16N sub-acl boot: reached guest init (S16 INIT uptime=0.02 mode=boot), VMM exit 0, 626 ms
+S16N sub-acl unshare exit 0
+S16N /dev/kvm now: 666 root:kvm
+S16N sub-0666 operator: uid=1000(op) gid=1000(op) groups=1000(op),992(kvm)
+S16N sub-0666 launcher in namespace: uid=0(root) gid=0(root) groups=0(root),65534 uid_map:  0 1000 1 1 100000 65536 
+S16N sub-0666 vmmjail: Landlock ABI 11 applied, 6 rules
+S16N sub-0666 PROBE id uid=65000,65000,65000 gid=65000,65000,65000 groups=0 eff=0000000000000000 prm=0000000000000000 nnp=1
+S16N sub-0666 vmmjail: Landlock ABI 11 applied, 6 rules
+S16N sub-0666 PROBE kvm path api=12
+S16N sub-0666 VMM as the namespace sees it (UID PID COMM): 65000 15 firecracker 
+S16N sub-0666 boot: reached guest init (S16 INIT uptime=0.02 mode=boot), VMM exit 0, 627 ms
+S16N sub-0666 unshare exit 0
+S16N END
+PASS N0 the guest's /dev/kvm is 0660 root:kvm before the trials
+PASS T0 operator without the kvm group: open refused
+PASS T1 operator in the kvm group: open works
+PASS K1 subordinate-ID VMM (groups cleared): open refused, no boot
+PASS K2 caller-mapped VMM (op's UID, groups kept) in the empty mount view: boots
+PASS K3 subordinate-ID VMM with an inherited /dev/kvm descriptor: the descriptor works, Firecracker opens by path and fails
+PASS K4 subordinate-ID VMM after root adds an ACL entry for its UID: boots
+PASS K5 subordinate-ID VMM with /dev/kvm 0666: boots
+PASS END the guest finished
+nested: 9 expectations, 0 differ

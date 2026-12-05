@@ -1,0 +1,13 @@
+# S16 (bn-3ccv) gate. build.sh copies this directory to scratch, points the playpen path at the repository
+# and copies its Cargo.lock, so the build is offline and uses the locked versions. Not a workspace member.
+[package]
+name = "s16-gate"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+playpen = { path = "PLAYPEN_ROOT" }
+serde_json = "1.0.154"
+
+[workspace]

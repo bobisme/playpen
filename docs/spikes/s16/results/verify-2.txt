@@ -1,0 +1,45 @@
+MEASURE cold_start_s=0.588 readiness_s=0.657 launch_to_exec_s=0.241 vmm_exit_to_teardown_done_s=0.906 launch_to_done_s=6.188
+MEASURE vmm_memory_peak_mib=201 vmm_pids_peak=5
+MEASURE receiver_vmhwm_kib=18608 serial_vmhwm_kib=13860 listener_vmhwm_kib=15428 rcv_leaf_memory_peak_mib=84 rcv_leaf_pids_peak=10
+MEASURE guest_block_read_mib_per_s=7356 (guest-claimed, guest cache dropped) host_read_mib_per_s=25746 (host page cache)
+MEASURE toolchain_zipapp_s=0.036 run_and_tests_s=0.056 (guest-claimed)
+MEASURE export_1_bytes=700 seconds=0.0003 mib_per_s=2.6 (host-measured)
+MEASURE export_2_bytes=67108864 seconds=0.0972 mib_per_s=658.5 (host-measured)
+MEASUREe cold_start_s=0.596 readiness_s=0.657 launch_to_exec_s=0.216 vmm_exit_to_teardown_done_s=1.245 launch_to_done_s=10.192
+MEASUREe vmm_memory_peak_mib=86 vmm_pids_peak=5
+MEASUREe receiver_vmhwm_kib=18312 serial_vmhwm_kib=13808 listener_vmhwm_kib=15456 rcv_leaf_memory_peak_mib=24 rcv_leaf_pids_peak=10
+PASS C01 boot: guest init seen on serial at 1796446391.514781, READY and DONE over vsock, VMM exit 0
+PASS C01e boot: guest init seen on serial at 1796446399.301642, READY and DONE over vsock, VMM exit 0
+PASS C02 toolchain command and its artifact: host, the received archive: members ['__main__.py', 'app.py', 'test_app.py'] equal the pinned inputs and zipapp's entry point; host sha256 634b336debadb449 size 700 vs claimed 634b336debadb449 size 700; guest-attested: GUEST TOOL zipapp_rc=0 zipapp_s=0.036 run_rc=0 run_out='s16-app 9d5ac819b49048ea' tests_rc=0 tests=['OK'] run_
+PASS C03 read-only images unchanged: 5 image hashes before and after equal
+PASS C03e read-only images unchanged: 5 image hashes before and after equal
+PASS C04 approved destination reached and counted: host listener received 'approved ad1ff9a71118e8e5': True; grant0 counter 1
+PASS C05 refused destination not reached, counted: host listener saw on the refused port: nothing; dropped 2; drop set [('tcp', '42777'), ('udp', '42777')]
+PASS C06 cut ahead of the established accept: 30 stream lines before the cut, 0 more than 0.2 s after it (last at -0.047 s); cut counter 5; guest GUEST STREAMEND sent=80 err=none; readback ORDER ok
+PASS C07 expiry ahead of the established accept: end 2026-12-05T04:53:23Z; 73 stream lines before it, 0 more than 0.2 s after it (last at -0.023 s); late counter 5; readback ORDER ok
+PASS C08 export over vsock, bounded, matches its claim: export 1: claimed 700 B, host 700 B, refused None, 2.6 MiB/s; export 2: claimed 67108864 B, host 67108864 B, refused None, 658.5 MiB/s
+PASS C09 TUNSETPERSIST refused, TAP kept: the probe attached to tap0 as the VMM's ID in the VMM's jail; TUNSETPERSIST returned EPERM; tap0 was still there
+PASS C09e TUNSETPERSIST refused, TAP kept: the probe attached to tap0 as the VMM's ID in the VMM's jail; TUNSETPERSIST returned EPERM; tap0 was still there
+PASS C10 no host mount of guest output: drives read-only ['true', 'true']; mount tables naming the exports: none; host mounts naming the scratch directory: 0
+PASS C10e no host mount of guest output: drives read-only ['true', 'true']; mount tables naming the exports: none; host mounts naming the scratch directory: 0
+PASS C11 VMM identity and jail: 4 threads: IDs 65000 (host 164999 164999), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup ...ce/app.slice/s16-main-2-969753.scope/vmm
+PASS C11e VMM identity and jail: 4 threads: IDs 65000 (host 164999 164999), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup .../app.slice/s16-expiry-2-975310.scope/vmm
+PASS C12 Landlock in the jail: a regular file in the VMM's own vsock directory (DAC allows it) was refused with EACCES
+PASS C12e Landlock in the jail: a regular file in the VMM's own vsock directory (DAC allows it) was refused with EACCES
+PASS C13 PID namespace: firecracker NSpid ['65', '1']: PID 1 of its own namespace
+PASS C13e PID namespace: firecracker NSpid ['67', '1']: PID 1 of its own namespace
+PASS C14 teardown: after the run: no process under the VMM's host UID (the same query found the VMM while it ran), no process holding the run's network namespace, scope inactive and its cgroup gone, pasta gone, vsock directory removed, VMM and receiver leaves emptied and removed
+PASS C14e teardown: after the run: no process under the VMM's host UID (the same query found the VMM while it ran), no process holding the run's network namespace, scope inactive and its cgroup gone, pasta gone, vsock directory removed, VMM and receiver leaves emptied and removed
+PASS C15 vsock receiver saw no abuse: receiver counts {'refused_over_active': 0, 'refused_over_total': 0, 'timeouts': 0, 'bad_headers': 0, 'refused_exports': 0, 'control_overflow': 0}
+PASS C15e vsock receiver saw no abuse: receiver counts {'refused_over_active': 0, 'refused_over_total': 0, 'timeouts': 0, 'bad_headers': 0, 'refused_exports': 0, 'control_overflow': 0}
+PASS C16 vsock receiver bounded: at most 2 connections open at once (cap 4), 3 accepted; receiver peak RSS 18608 KiB (bound 65536); rcv leaf peak memory 84 MiB, peak tasks 10, removed
+PASS C16e vsock receiver bounded: at most 1 connections open at once (cap 4), 1 accepted; receiver peak RSS 18312 KiB (bound 65536); rcv leaf peak memory 24 MiB, peak tasks 10, removed
+PASS C17 serial output within its cap: 2484 bytes received (cap 262144), over the cap: False; 0 bytes of long lines discarded
+PASS C17e serial output within its cap: 1940 bytes received (cap 262144), over the cap: False; 0 bytes of long lines discarded
+PASS C18 serial reader bounded: serial reader (chunks) peak RSS 13860 KiB (bound 24576) after 2484 bytes; rcv leaf OOM kills 0
+PASS C18e serial reader bounded: serial reader (chunks) peak RSS 13808 KiB (bound 24576) after 1940 bytes; rcv leaf OOM kills 0
+PASS C19 host listener saw no abuse: listener counts {'refused_over_active': 0, 'refused_over_total': 0, 'over_byte_cap': 0, 'udp_not_logged': 0}; idle connections closed (not abuse: the cut leaves the stream half-open) 0
+PASS C19e host listener saw no abuse: listener counts {'refused_over_active': 0, 'refused_over_total': 0, 'over_byte_cap': 0, 'udp_not_logged': 0}; idle connections closed (not abuse: the cut leaves the stream half-open) 0
+PASS C20 host listener bounded: at most 1 connections open at once (cap 8), 2 accepted; peak RSS 15428 KiB (bound 49152); open files limit ['64', '64']; its scope's peak memory 6 MiB, peak tasks 1; scope after the run inactive
+PASS C20e host listener bounded: at most 1 connections open at once (cap 8), 1 accepted; peak RSS 15456 KiB (bound 49152); open files limit ['64', '64']; its scope's peak memory 6 MiB, peak tasks 1; scope after the run inactive
+verify: 34 checks, 0 failed

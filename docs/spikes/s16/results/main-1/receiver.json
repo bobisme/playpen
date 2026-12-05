@@ -1,0 +1,1 @@
+{"accepted": 3, "refused_over_active": 0, "refused_over_total": 0, "timeouts": 0, "bad_headers": 0, "refused_exports": 0, "control_overflow": 0, "max_active": 2, "open_at_end": 0, "vmhwm_kib": 18568, "limits": {"active": 4, "total": 32, "header_s": 5.0, "idle_s": 5.0, "ctl_idle_s": 20.0}}

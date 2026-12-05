@@ -1,0 +1,31 @@
+1796446371.139985 vmmjail: Landlock ABI 11 applied, 9 rules
+1796446371.140026 2026-12-05T04:52:51.134636194 [anonymous-instance:fc_vcpu 0] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+1796446371.140040 2026-12-05T04:52:51.134655063 [anonymous-instance:fc_vcpu 1] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+1796446371.140050 2026-12-05T04:52:51.136751150 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0xcf8:0x4 failed: Failed to find address range.
+1796446371.140057 2026-12-05T04:52:51.136774756 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0xcfc:0x2 failed: Failed to find address range.
+1796446371.153601 [    0.006111] SELinux: CONFIG_SECURITY_SELINUX_CHECKREQPROT_VALUE is non-zero.  This is deprecated and will be rejected in a future kernel release.
+1796446371.155168 [    0.006111] SELinux: https://github.com/SELinuxProject/selinux-kernel/wiki/DEPRECATE-checkreqprot
+1796446371.155680 2026-12-05T04:52:51.155646823 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+1796446371.155709 2026-12-05T04:52:51.155668055 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+1796446371.155971 2026-12-05T04:52:51.155949768 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+1796446371.155993 2026-12-05T04:52:51.155965621 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+1796446371.157828 [    0.006111] PCI: Fatal: No config space access function found
+1796446371.160776 2026-12-05T04:52:51.160747371 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0x87:0x1 failed: Failed to find address range.
+1796446371.719434 S16 INIT uptime=0.56 mode=main
+1796446371.722706 [    0.568736] EXT4-fs (vdb): write access unavailable, skipping orphan cleanup
+1796446371.785233 S16 GUEST HELLO 0.63 main
+1796446371.786109 S16 GUEST READY 0.63 python 3.12.3 input app.py,test_app.py
+1796446371.795002 S16 GUEST ROFS root=errno=30 remount_rc=32 input_write=errno=30
+1796446371.884383 S16 GUEST TOOL zipapp_rc=0 zipapp_s=0.033 run_rc=0 run_out='s16-app 9d5ac819b49048ea' tests_rc=0 tests=['OK'] run_s=0.055
+1796446371.885623 S16 GUEST NET approved connected
+1796446371.886443 S16 GUEST NET refused_tcp refused:OSError:113
+1796446371.887599 S16 GUEST NET refused_udp sendto=29
+1796446371.889393 S16 GUEST EXPORT app.pyz 700 6dc54cbaee5aad90e3ee05d8d73771420fde29e5ed9bfe76ee24fa48f8e12727 0.000
+1796446372.107462 S16 GUEST EXPORT bulk.bin 67108864 d4e93a25afe271e6780175096ae2636fe435a316369e2c7310f365d797148b7b 0.096
+1796446372.123341 S16 GUEST BLKREAD 107986944 0.014
+1796446372.123446 S16 GUEST STREAM 0.96
+1796446376.136844 S16 GUEST STREAMEND sent=80 err=none
+1796446376.341614 S16 GUEST DONE 4.98
+1796446376.345579 S16 GUEST workload status=0
+1796446376.349569 [    4.991158] reboot: Restarting system
+1796446376.352804 HOST SERIAL END {"received": 2484, "line_discarded": 0, "over_total": false, "lines": 30, "total_cap": 262144, "line_cap": 400, "vmhwm_kib": 13824, "reader": "chunks"}

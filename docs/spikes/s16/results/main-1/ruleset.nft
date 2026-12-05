@@ -1,0 +1,68 @@
+table inet playpen {}
+delete table inet playpen
+table inet playpen {
+	counter dropped {}
+	counter cut {}
+	counter grant0 {}
+	counter grant1 {}
+	set drop4 {
+		type ipv4_addr . inet_proto . inet_service
+		size 1024
+		flags dynamic
+		counter
+	}
+	set drop6 {
+		type ipv6_addr . inet_proto . inet_service
+		size 1024
+		flags dynamic
+		counter
+	}
+	set dropaddr4 {
+		type ipv4_addr . inet_proto
+		size 1024
+		flags dynamic
+		counter
+	}
+	set dropaddr6 {
+		type ipv6_addr . inet_proto
+		size 1024
+		flags dynamic
+		counter
+	}
+	set cut {
+		type mark
+		flags dynamic
+	}
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		iifname "tap0" meta mark @cut counter name "cut" drop
+		oifname "tap0" meta mark @cut drop
+		iifname "tap0" ct state established,related accept
+		oifname "tap0" ct state established,related accept
+		iifname "tap0" oifname "enp174s0" ip daddr 172.16.0.1 tcp dport 56991 counter name grant0 accept
+		iifname "tap0" oifname "enp174s0" ip daddr 172.16.0.1 tcp dport 46097 counter name grant1 accept
+		iifname "tap0" meta nfproto ipv4 meta l4proto { tcp, udp } add @drop4 { ip daddr . meta l4proto . th dport }
+		iifname "tap0" meta nfproto ipv4 meta l4proto != { tcp, udp } add @drop4 { ip daddr . meta l4proto . 0 }
+		iifname "tap0" meta nfproto ipv6 meta l4proto { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . th dport }
+		iifname "tap0" meta nfproto ipv6 meta l4proto != { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . 0 }
+		iifname "tap0" meta nfproto ipv4 add @dropaddr4 { ip daddr . meta l4proto }
+		iifname "tap0" meta nfproto ipv6 add @dropaddr6 { ip6 daddr . meta l4proto }
+		iifname "tap0" counter name "dropped" reject with icmpx admin-prohibited
+	}
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept
+		iifname "tap0" meta nfproto ipv4 meta l4proto { tcp, udp } add @drop4 { ip daddr . meta l4proto . th dport }
+		iifname "tap0" meta nfproto ipv4 add @dropaddr4 { ip daddr . meta l4proto }
+		iifname "tap0" counter name "dropped" drop
+	}
+	chain output {
+		type filter hook output priority filter; policy drop;
+		oif "lo" accept
+		oifname "tap0" icmp type destination-unreachable accept
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "enp174s0" masquerade
+	}
+}

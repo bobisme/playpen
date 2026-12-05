@@ -1,0 +1,57 @@
+PLANT refused-allowed (main): caught; failing: C05 
+    FAIL C05 refused destination not reached, counted: host listener saw on the refused port: ['TCP refused from=127.0.0.1', "DATA refused b'refused ef6e7a82789b39d6'", 'CLOSE refused bytes=25', "UDP refused from=127.0.0.1 b'refused-udp ef6e7a82789b39d6\\n'"]; dropped 0; drop set []
+PLANT no-approved (main): caught; failing: C04 
+    FAIL C04 approved destination reached and counted: host listener received 'approved 2bcba513e557a63d': False; grant0 counter 1
+PLANT established-first (main): caught; failing: C06 
+    FAIL C06 cut ahead of the established accept: 32 stream lines before the cut, 44 more than 0.2 s after it (last at +2.371 s); cut counter 0; guest GUEST STREAMEND sent=80 err=none; readback ORDER forward policy drop | ORDER iifname: the cut rule (at Some(2)) does not precede the established accept (at Some(0)) and every other accept (first at Some(0)) | ORDER oifname: the cut rule (at Some(3)) doe
+PLANT established-first (expiry): caught; failing: C07 
+    FAIL C07 expiry ahead of the established accept: end 2026-12-05T04:54:18Z; 71 stream lines before it, 85 more than 0.2 s after it (last at +4.456 s); late counter 0; readback ORDER forward policy drop | ORDER iifname: the cut rule (at Some(4)) does not precede the established accept (at Some(0)) and every other accept (first at Some(0)) | ORDER iifname: the time rule (at Some(2)) does not precede 
+PLANT no-tunfilter (main): caught; failing: C01 C02 C04 C05 C06 C08 C09 C10 C11 C13 C14 C15 C16 C17 C18 
+    FAIL C09 TUNSETPERSIST refused, TAP kept: probe: PROBE tunpersist attached=yes TUNSETPERSIST rc=0 errno=0 none | HOST tap0 absent after the probe
+PLANT writable-input (main): caught; failing: C03 C10 
+    FAIL C03 read-only images unchanged: image hashes differ: a7116f2424125012e66ca2c0d47f2f0f2f5b158b5205e1e8481f4d5f5bcdfb48  runs/plant-writable-input-main/input.ext4
+    FAIL C10 no host mount of guest output: drives read-only ['true', 'false']; mount tables naming the exports: none; host mounts naming the scratch directory: 0
+PLANT mount-export (main): caught; failing: C10 
+    FAIL C10 no host mount of guest output: drives read-only ['true', 'true']; mount tables naming the exports: ['mountinfo-super-end.txt']; host mounts naming the scratch directory: 0
+PLANT corrupt-export (main): caught; failing: C02 C08 
+    FAIL C02 toolchain command and its artifact: host, the received archive: does not start with a zip local header; host sha256 908dadaef55bb2c8 size 700 vs claimed 1fb83addc1c8ddf9 size 700; guest-attested: GUEST TOOL zipapp_rc=0 zipapp_s=0.031 run_rc=0 run_out='s16-app 9d5ac819b49048ea' tests_rc=0 tests=['OK'] run_
+    FAIL C08 export over vsock, bounded, matches its claim: export 1: claimed 700 B, host 700 B, refused None, 3.1 MiB/s; export 2: claimed 67108864 B, host 67108864 B, refused None, 762.8 MiB/s
+PLANT as-root (main): caught; failing: C11 C14 
+    FAIL C11 VMM identity and jail: 4 threads: IDs 65000 (host 1000 1042317), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup ...s16-plant-as-root-main-1041782.scope/vmm; BAD: firecracker ids 0	0	0	0 / 0	0	0	0; firecracker groups 65534 65534
+PLANT keep-groups (main): caught; failing: C11 
+    FAIL C11 VMM identity and jail: 4 threads: IDs 65000 (host 164999 164999), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup ...plant-keep-groups-main-1051659.scope/vmm; BAD: firecracker groups 65534 65534 65534 0 65534 ; fc_vcpu 0 groups 
+PLANT no-seccomp (main): caught; failing: C11 
+    FAIL C11 VMM identity and jail: 4 threads: IDs 65000 (host 164999 164999), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup ...-plant-no-seccomp-main-1056033.scope/vmm; BAD: firecracker nnp 1 seccomp 2 filters 1; fc_vcpu 0 nnp 1 seccomp 2
+PLANT extra-bind (main): caught; failing: C11 
+    FAIL C11 VMM identity and jail: 4 threads: IDs 65000 (host 164999 164999), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['art', 'dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup ...-plant-extra-bind-main-1060192.scope/vmm; BAD: root holds ['art', 'dev', 'firecracker', 'initrd', 'input
+PLANT no-cgroup (main): caught; failing: C11 
+    FAIL C11 VMM identity and jail: 4 threads: IDs 65000 (host 164999 164999), no groups, every capability set empty, no_new_privs, seccomp filters >= 2; root ['dev', 'firecracker', 'initrd', 'input.ext4', 'rootfs.squashfs', 'run', 'vm.json', 'vmlinux']; /dev ['kvm', 'net', 'tun']; cgroup ...6-plant-no-cgroup-main-1064375.scope/sup; BAD: cgroup 0::/user.slice/user-1000.slice/user@1000.service/app.slic
+PLANT no-landlock (main): caught; failing: C12 
+    FAIL C12 Landlock in the jail: probe: PROBE mkreg /run/vsock/probe-regular-file created
+PLANT no-pidns (main): caught; failing: C13 
+    FAIL C13 PID namespace: firecracker NSpid ['58']: PID 1 of its own namespace
+PLANT keep-vsockdir (main): caught; failing: C14 
+    FAIL C14 teardown: post {'vmm_uid_processes': '0', 'scope': 'inactive', 'scope_cgroup_dir': 'absent', 'pasta': 'gone', 'netns_holders': '0 (net:[4026533898])', 'listener_scope': 'inactive', 'vsock_dir': 'present', 'host_mounts_naming_scratch': '0'}, leaf procs ''
+PLANT no-initrd (main): caught; failing: C01 C02 C04 C05 C06 C08 C10 C11 C13 C14 
+    FAIL C01 boot: guest init seen on serial at None, READY and DONE over vsock, VMM exit 0
+PLANT foreign-archive (main): caught; failing: C02 
+    FAIL C02 toolchain command and its artifact: host, the received archive: members ['__main__.py', 'app.py', 'extra.py', 'test_app.py'], inputs ['__main__.py', 'app.py', 'test_app.py']; host sha256 6ed55debfd7dd2d5 size 820 vs claimed 6ed55debfd7dd2d5 size 820; guest-attested: GUEST TOOL zipapp_rc=0 zipapp_s=0.031 run_rc=0 run_out='s16-app 9d5ac819b49048ea' tests_rc=0 tests=['OK'] run_
+PLANT vsock-flood (main): caught; failing: C01 C02 C06 C08 C15 
+    FAIL C15 vsock receiver saw no abuse: receiver counts {'refused_over_active': 27, 'refused_over_total': 16, 'timeouts': 3, 'bad_headers': 4, 'refused_exports': 0, 'control_overflow': 0}
+    PASS C16 vsock receiver bounded: at most 4 connections open at once (cap 4), 48 accepted; receiver peak RSS 18360 KiB (bound 65536); rcv leaf peak memory 23 MiB, peak tasks 10, removed
+PLANT vsock-flood-nocap (main): caught; failing: C15 C16 
+    FAIL C16 vsock receiver bounded: at most 46 connections open at once (cap 4), 49 accepted; receiver peak RSS 18636 KiB (bound 65536); rcv leaf peak memory 81 MiB, peak tasks 10, removed
+PLANT serial-noline (main): caught; failing: C01 C02 C04 C05 C06 C08 C15 C17 
+    FAIL C17 serial output within its cap: 6293683 bytes received (cap 262144), over the cap: True; 259962 bytes of long lines discarded
+    PASS C18 serial reader bounded: serial reader (chunks) peak RSS 15248 KiB (bound 24576) after 6293683 bytes; rcv leaf OOM kills 0
+PLANT serial-flood (main): caught; failing: C01 C02 C04 C05 C06 C08 C15 C17 
+    FAIL C17 serial output within its cap: 6372226 bytes received (cap 262144), over the cap: True; 0 bytes of long lines discarded
+    PASS C18 serial reader bounded: serial reader (chunks) peak RSS 15160 KiB (bound 24576) after 6372226 bytes; rcv leaf OOM kills 0
+PLANT serial-noline-unbounded (main): caught; failing: C01 C02 C04 C05 C06 C08 C15 C17 C18 
+    FAIL C18 serial reader bounded: no serial.json: the serial reader did not finish; rcv leaf OOM kills 1
+PLANT tcp-flood (main): caught; failing: C04 C06 C19 
+    FAIL C19 host listener saw no abuse: listener counts {'refused_over_active': 24, 'refused_over_total': 10, 'over_byte_cap': 0, 'udp_not_logged': 0}; idle connections closed (not abuse: the cut leaves the stream half-open) 0
+    PASS C20 host listener bounded: at most 8 connections open at once (cap 8), 42 accepted; peak RSS 15400 KiB (bound 49152); open files limit ['64', '64']; its scope's peak memory 7 MiB, peak tasks 1; scope after the run inactive
+PLANT tcp-flood-nocap (main): caught; failing: C20 
+    FAIL C20 host listener bounded: at most 40 connections open at once (cap 8), 42 accepted; peak RSS 15476 KiB (bound 49152); open files limit ['64', '64']; its scope's peak memory 7 MiB, peak tasks 1; scope after the run inactive
+plants: 0 missed

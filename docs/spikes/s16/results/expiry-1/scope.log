@@ -1,0 +1,14 @@
+vmm_leaf_procs_before_kill 0
+oom 0
+oom_kill 0
+vmm_memory_peak 93437952
+vmm_pids_peak 5
+vmm_leaf removed
+rcv_leaf_procs_before_kill 0
+rcv memory.events:max 0
+rcv memory.events:oom 0
+rcv memory.events:oom_kill 0
+rcv pids.events:max 0
+rcv_memory_peak 28434432
+rcv_pids_peak 10
+rcv_leaf removed

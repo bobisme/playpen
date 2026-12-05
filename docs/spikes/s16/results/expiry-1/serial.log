@@ -1,0 +1,23 @@
+1796446379.050314 vmmjail: Landlock ABI 11 applied, 9 rules
+1796446379.050346 2026-12-05T04:52:59.046632803 [anonymous-instance:fc_vcpu 0] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+1796446379.050358 2026-12-05T04:52:59.046634816 [anonymous-instance:fc_vcpu 1] Received a VcpuEvent::Resume message with immediate_exit enabled. immediate_exit was disabled before proceeding
+1796446379.050366 2026-12-05T04:52:59.048580447 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0xcf8:0x4 failed: Failed to find address range.
+1796446379.050374 2026-12-05T04:52:59.048611284 [anonymous-instance:fc_vcpu 0] vcpu: IO read @ 0xcfc:0x2 failed: Failed to find address range.
+1796446379.065577 [    0.006176] SELinux: CONFIG_SECURITY_SELINUX_CHECKREQPROT_VALUE is non-zero.  This is deprecated and will be rejected in a future kernel release.
+1796446379.067004 [    0.006176] SELinux: https://github.com/SELinuxProject/selinux-kernel/wiki/DEPRECATE-checkreqprot
+1796446379.067553 2026-12-05T04:52:59.067531974 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+1796446379.067575 2026-12-05T04:52:59.067562640 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+1796446379.067833 2026-12-05T04:52:59.067821920 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x70:0x1 failed: Failed to find address range.
+1796446379.067846 2026-12-05T04:52:59.067834869 [anonymous-instance:fc_vcpu 0] vcpu: IO write @ 0x71:0x1 failed: Failed to find address range.
+1796446379.069844 [    0.006176] PCI: Fatal: No config space access function found
+1796446379.073309 2026-12-05T04:52:59.073263941 [anonymous-instance:fc_vcpu 1] vcpu: IO read @ 0x87:0x1 failed: Failed to find address range.
+1796446379.639060 S16 INIT uptime=0.56 mode=expiry
+1796446379.643319 [    0.573589] EXT4-fs (vdb): write access unavailable, skipping orphan cleanup
+1796446379.704155 S16 GUEST HELLO 0.63 expiry
+1796446379.704757 S16 GUEST READY 0.63 python 3.12.3 input app.py,test_app.py
+1796446379.704950 S16 GUEST STREAM 0.63
+1796446387.731078 S16 GUEST STREAMEND sent=160 err=none
+1796446387.737344 S16 GUEST DONE 8.66
+1796446387.737386 S16 GUEST workload status=0
+1796446387.737394 [    8.667682] reboot: Restarting system
+1796446387.773312 HOST SERIAL END {"received": 1940, "line_discarded": 0, "over_total": false, "lines": 22, "total_cap": 262144, "line_cap": 400, "vmhwm_kib": 13856, "reader": "chunks"}

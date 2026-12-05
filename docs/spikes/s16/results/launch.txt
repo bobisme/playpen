@@ -1,0 +1,6 @@
+run main-1 mode=main plants=none scope_rc=0 vmm_rc=0
+run expiry-1 mode=expiry plants=none scope_rc=0 vmm_rc=0
+run main-2 mode=main plants=none scope_rc=0 vmm_rc=0
+run expiry-2 mode=expiry plants=none scope_rc=0 vmm_rc=0
+run main-3 mode=main plants=none scope_rc=0 vmm_rc=0
+run expiry-3 mode=expiry plants=none scope_rc=0 vmm_rc=0

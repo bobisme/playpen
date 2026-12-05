@@ -1,0 +1,1 @@
+{"accepted": 2, "refused_over_active": 0, "refused_over_total": 0, "over_byte_cap": 0, "udp": 0, "udp_not_logged": 0, "idle_closed": 0, "max_active": 1, "open_at_end": 0, "vmhwm_kib": 15416, "nofile": ["64", "64"], "limits": {"active": 8, "total": 32, "idle_s": 10.0, "udp_logged": 64}}

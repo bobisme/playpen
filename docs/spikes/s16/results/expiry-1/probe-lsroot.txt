@@ -1,0 +1,7 @@
+vmmjail: Landlock ABI 11 applied, 10 rules
+PROBE lsroot opendir errno=13
+PROBE stat /proc No such file or directory
+PROBE stat /home No such file or directory
+PROBE stat /etc/passwd No such file or directory
+PROBE stat /sys No such file or directory
+PROBE stat /var/tmp No such file or directory

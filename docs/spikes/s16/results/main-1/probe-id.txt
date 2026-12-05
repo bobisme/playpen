@@ -1,0 +1,2 @@
+vmmjail: Landlock ABI 11 applied, 10 rules
+PROBE id uid=65000,65000,65000 gid=65000,65000,65000 groups=0 eff=0000000000000000 prm=0000000000000000 nnp=1

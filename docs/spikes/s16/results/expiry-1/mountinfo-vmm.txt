@@ -1,0 +1,10 @@
+1598 1137 0:153 / / ro,nosuid,nodev,relatime - tmpfs s16root rw,size=1024k,mode=755,uid=1000,gid=1000,inode64,huge=advise
+1599 1598 259:4 /var/tmp/playpen-s16/cycle-c3/art/firecracker /firecracker ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw
+1600 1598 259:4 /var/tmp/playpen-s16/cycle-c3/art/vmlinux /vmlinux ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw
+1601 1598 259:4 /var/tmp/playpen-s16/cycle-c3/build/initrd.cpio /initrd ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw
+1602 1598 259:4 /var/tmp/playpen-s16/cycle-c3/art/rootfs.squashfs /rootfs.squashfs ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw
+1603 1598 259:4 /var/tmp/playpen-s16/cycle-c3/runs/expiry-1/input.ext4 /input.ext4 ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw
+1604 1598 259:4 /var/tmp/playpen-s16/cycle-c3/runs/expiry-1/vm.json /vm.json ro,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw
+1605 1598 0:9 /kvm /dev/kvm rw,nosuid - devtmpfs devtmpfs rw,size=4096k,nr_inodes=16369134,mode=755,inode64,huge=advise
+1606 1598 0:9 /net/tun /dev/net/tun rw,nosuid - devtmpfs devtmpfs rw,size=4096k,nr_inodes=16369134,mode=755,inode64,huge=advise
+1607 1598 259:4 /var/tmp/playpen-s16/cycle-c3/runs/expiry-1/vsock /run/vsock rw,nosuid,nodev,relatime - ext4 /dev/nvme0n1p2 rw

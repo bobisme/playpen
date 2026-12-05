@@ -1,0 +1,103 @@
+TASK 65 firecracker
+Uid:	65000	65000	65000	65000
+Gid:	65000	65000	65000	65000
+Groups:	 
+NSpid:	65	1
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	2
+TASK 66 fc_vcpu 0
+Uid:	65000	65000	65000	65000
+Gid:	65000	65000	65000	65000
+Groups:	 
+NSpid:	66	2
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	2
+TASK 67 fc_vcpu 1
+Uid:	65000	65000	65000	65000
+Gid:	65000	65000	65000	65000
+Groups:	 
+NSpid:	67	3
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	2
+TASK 68 kvm-nx-lpage-re
+Uid:	65000	65000	65000	65000
+Gid:	65000	65000	65000	65000
+Groups:	 
+NSpid:	68	4
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	0000000000000000
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	2
+CGROUP 0::/user.slice/user-1000.slice/user@1000.service/app.slice/s16-main-1-955177.scope/vmm
+ROOT dev firecracker initrd input.ext4 rootfs.squashfs run vm.json vmlinux 
+ROOTDEV /proc/65/root/dev: kvm net  /proc/65/root/dev/net: tun 
+ROOTRUN v.sock v.sock_5000 v.sock_5001 
+FD 0 /dev/null
+FD 1 pipe:[841826807]
+FD 10 anon_inode:[eventfd]
+FD 11 /input.ext4
+FD 12 anon_inode:[timerfd]
+FD 13 anon_inode:[eventfd]
+FD 14 anon_inode:[eventfd]
+FD 15 anon_inode:[timerfd]
+FD 16 anon_inode:[timerfd]
+FD 17 /dev/net/tun
+FD 18 anon_inode:[eventfd]
+FD 19 anon_inode:[eventfd]
+FD 2 pipe:[841826807]
+FD 20 anon_inode:[eventfd]
+FD 21 socket:[841703109]
+FD 22 anon_inode:[eventpoll]
+FD 23 anon_inode:[eventfd]
+FD 24 anon_inode:[eventfd]
+FD 25 anon_inode:[eventfd]
+FD 26 anon_inode:[eventfd]
+FD 27 /dev/kvm
+FD 28 anon_inode:kvm-vm
+FD 29 anon_inode:[eventfd]
+FD 3 anon_inode:[eventpoll]
+FD 30 anon_inode:[eventfd]
+FD 31 anon_inode:kvm-vcpu:0
+FD 32 anon_inode:[eventfd]
+FD 33 anon_inode:kvm-vcpu:1
+FD 34 anon_inode:[eventfd]
+FD 35 anon_inode:[eventfd]
+FD 36 anon_inode:[eventfd]
+FD 37 anon_inode:[eventfd]
+FD 38 anon_inode:[eventfd]
+FD 39 anon_inode:[eventfd]
+FD 4 anon_inode:[timerfd]
+FD 40 anon_inode:[eventfd]
+FD 41 anon_inode:[eventfd]
+FD 42 anon_inode:[eventfd]
+FD 43 anon_inode:[eventfd]
+FD 44 anon_inode:kvm-vcpu:0
+FD 45 anon_inode:kvm-vcpu:1
+FD 5 socket:[841914834]
+FD 7 /rootfs.squashfs
+FD 8 anon_inode:[timerfd]
+FD 9 anon_inode:[eventfd]
+FDCOUNT 45
+UIDMAP  0 1000 1 1 100000 65536 
