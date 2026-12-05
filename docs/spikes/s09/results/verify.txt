@@ -1,0 +1,77 @@
+ok    qemu exit status: 0
+ok    guest reached its end marker
+ok    A0: harness reached its end
+ok    A0: Yama 0
+ok    A0: no AppArmor policy
+ok    A0: 31 attempts, every program attached in each
+ok    A0: arrangement checks
+ok    A1: harness reached its end
+ok    A1: Yama 1
+ok    A1: no AppArmor policy
+ok    A1: 38 attempts, every program attached in each
+ok    A1: arrangement checks
+ok    An: harness reached its end
+ok    An: Yama 1
+ok    An: no AppArmor policy
+ok    An: 31 attempts, every program attached in each
+ok    An: arrangement checks
+ok    Laa: harness reached its end
+ok    Laa: Yama 0
+ok    Laa: AppArmor policy loaded
+ok    Laa: 31 attempts, every program attached in each
+ok    Laa: arrangement checks
+ok    Lbpf: harness reached its end
+ok    Lbpf: Yama 0
+ok    Lbpf: no AppArmor policy
+ok    Lbpf: 31 attempts, every program attached in each
+ok    Lbpf: arrangement checks
+ok    Bid: harness reached its end
+ok    Bid: Yama 1
+ok    Bid: no AppArmor policy
+ok    Bid: 38 attempts, every program attached in each
+ok    Bid: arrangement checks
+ok    B: harness reached its end
+ok    B: Yama 1
+ok    B: AppArmor policy loaded
+ok    B: 38 attempts, every program attached in each
+ok    B: arrangement checks
+ok    Wuid: harness reached its end
+ok    Wuid: Yama 1
+ok    Wuid: no AppArmor policy
+ok    Wuid: 7 attempts, every program attached in each
+ok    Wuid: arrangement checks
+ok    Wpeer: harness reached its end
+ok    Wpeer: Yama 1
+ok    Wpeer: AppArmor policy loaded
+ok    Wpeer: 7 attempts, every program attached in each
+ok    Wpeer: arrangement checks
+ok    Walive: harness reached its end
+ok    Walive: Yama 1
+ok    Walive: no AppArmor policy
+ok    Walive: 7 attempts, every program attached in each
+ok    Walive: arrangement checks
+ok    Wstale: harness reached its end
+ok    Wstale: Yama 1
+ok    Wstale: AppArmor policy loaded
+ok    Wstale: 7 attempts, every program attached in each
+ok    Wstale: arrangement checks
+ok    Jplant: harness reached its end
+ok    Jplant: Yama 1
+ok    Jplant: AppArmor policy loaded
+ok    Jplant: 2 attempts, every program attached in each
+ok    Jplant: arrangement checks
+ok    Fplant: harness reached its end
+ok    Fplant: Yama 1
+ok    Fplant: AppArmor policy loaded
+ok    Fplant: 2 attempts, every program attached in each
+ok    Fplant: arrangement checks
+ok    Pplant: harness reached its end
+ok    Pplant: Yama 1
+ok    Pplant: AppArmor policy loaded
+ok    Pplant: 2 attempts, every program attached in each
+ok    Pplant: arrangement checks
+ok    analyzer RESULT lines: 272
+ok    analyzer RESULT lines ok: 272
+ok    C6 attribution
+ok    analysis: 0 failed
+verify run10: 0 failed

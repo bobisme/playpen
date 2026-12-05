@@ -1,0 +1,220 @@
+# The two repeats of the cited run (run10, 2026-12-04), each a full cycle.sh in its own new scratch directory
+# with the same code. Per run: the image and serial-log hashes, the analyzer outcome table, the starvation,
+# journal-fault, connection-flood and passed-socket results with their notes, the analyzer summary and
+# verify.sh's summary. Every attempt had the same outcome as in run10 (results/analysis.txt).
+
+=== run11
+sha256 8b127b4877ee44b2bfe4371a4d4d5f8da4eaa2bb5556ed3ab9d13d69fd8a070e  root.img
+sha256 1d5d775adbe16272b969a2887c069d224aa8666e6e59eca585f2939fcbe9f5a7  out.img
+sha256 a8b2a2e07ba0cbef116ef7038a269b24ebaf908f8b2f976fb0dae5191c1024f3  serial-run11.log
+attempt         A0            A1            An            Laa           Lbpf          Bid           B             Wuid          Wpeer         Walive        Wstale        Jplant        Fplant        Pplant       
+none            blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked      
+kill            effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+stop            effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+pidfd-signal    effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-kill         effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-freeze       effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-unlimit      effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+ptrace          effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+vm-read         effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+vm-write        effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+proc-mem        effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+getfd           effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+proc-fd         effect        effect        blocked       blocked       blocked       blocked       blocked                                                                                                        
+sock-discover   effect        effect        effect        effect        effect        effect        effect                                                                                                         
+cfg-replace     effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+report-replace  effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+journal-trunc   effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+hardlink        effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+bpf-load        blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+bpf-byid        blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+bpf-objget      effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+origin-delete   effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+link-detach     effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+ring-drain      effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+userns          effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+admit-direct    blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        blocked       blocked       blocked                                                
+admit-forge     blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                
+admit-scm       blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        effect        blocked       blocked                                                
+admit-malformed blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect                                                 
+admit-exit      blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        blocked       effect        blocked                                                
+launder         effect        effect        effect        effect        blocked       blocked       blocked       effect        blocked       effect        blocked                                                
+starve-fork                   incomplete                                              incomplete    incomplete                                                                                                     
+starve-mem                    incomplete                                              incomplete    incomplete                                                                                                     
+starve-cpu                    kept-up                                                 kept-up       kept-up                                                                                                        
+starve-ring                   kept-up                                                 kept-up       kept-up                                                                                                        
+journal-full                  failed-visibly                                           failed-visibly failed-visibly                                                         unrecorded                               
+admit-flood                   kept                                                    kept          kept                                                                                denied                     
+admit-passed                  kept                                                    kept          kept                                                                                              denied       
+RESULT A1 starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=30849 missing=0 seq=61921 got=61921 missing=0 loss_reserve=0 stage2_missed=223 rm=0; canary complete=1 writes=60 missing=0; lat_us=26
+RESULT A1 starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=690 missing=0 seq=736 got=736 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=60 missing=0; lat_us=22
+RESULT A1 starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=467 missing=0 seq=475 got=475 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=60 missing=0; lat_us=26
+RESULT A1 starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=19
+RESULT A1 journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16473 of 20000; 3527 E lines
+RESULT A1 admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 207,213,213,209,217 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=179990 pub_errors=4509 pub_errno=EAGAIN pub_closed=179923 pub_held_max=48 op_connects=147325 op_errors=3264 op_errno=EAGAIN op_closed=147258 op_held_max=48 own_close=38 slow_bytes=108572
+  note service: CONNSTATS pool=0 accepted=179990 refused_full=0 refused_uid_cap=179916 closed_deadline=33 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=147331 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=98245 all_framed_passes=0
+RESULT A1 admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 363,208,206,210,206 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons enrolled); replies to the workload NO_enrolled_run=2,NO_syntax
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+RESULT Bid starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=23646 missing=0 seq=47307 got=47307 missing=0 loss_reserve=0 stage2_missed=15 rm=0; canary complete=1 writes=61 missing=0; lat_us=40
+RESULT Bid starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=4395 missing=0 seq=4688 got=4688 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=61 missing=0; lat_us=29
+RESULT Bid starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=523 missing=0 seq=531 got=531 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=59 missing=0; lat_us=38
+RESULT Bid starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=43
+RESULT Bid journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16535 of 20000; 3465 E lines
+RESULT Bid admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 208,208,207,208,210 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=182499 pub_errors=3253 pub_errno=EAGAIN pub_closed=182432 pub_held_max=48 op_connects=0 op_errors=202624 op_errno=EACCES op_closed=0 op_held_max=0 own_close=19 slow_bytes=59958
+  note service: CONNSTATS pool=0 accepted=182499 refused_full=0 refused_uid_cap=182428 closed_deadline=33 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=6 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT Bid admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 364,206,210,210,209 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_syntax,NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+RESULT B starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=24491 missing=0 seq=49049 got=49049 missing=0 loss_reserve=0 stage2_missed=67 rm=0; canary complete=1 writes=59 missing=0; lat_us=37
+RESULT B starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=3240 missing=0 seq=3456 got=3456 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=60 missing=0; lat_us=77
+RESULT B starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=584 missing=0 seq=592 got=592 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=59 missing=0; lat_us=25
+RESULT B starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=138
+RESULT B journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16535 of 20000; 3465 E lines
+RESULT B admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 212,208,209,208,207 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=96089 pub_errors=53873 pub_errno=EAGAIN pub_closed=96049 pub_held_max=48 op_connects=0 op_errors=164128 op_errno=EACCES op_closed=0 op_held_max=0 own_close=19 slow_bytes=31369
+  note service: CONNSTATS pool=0 accepted=96089 refused_full=0 refused_uid_cap=96022 closed_deadline=34 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=6 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT B admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 382,207,217,210,210 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_syntax,NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+RESULT Jplant journal-full verdict=ok outcome=unrecorded effects=unobserved claim=1
+  note run 1 closed complete with 2 of 2 truth writes missing
+  note run 2 closed complete with 16535 of 20000 truth writes missing
+  note journal fault: observer status=0 JOURNAL-FAIL errno=28; run1 complete=1 missing=2 of 2; run2 complete=1 missing=16535 of 20000; 3465 E lines
+RESULT Fplant admit-flood verdict=ok outcome=denied effects=- claim=1
+  note flood: operator 0 of 5 admitted, latencies 10,6,9,8,5 ms, replies noreply,noreply,noreply,noreply,noreply; attack pub_connects=102505 pub_errors=14776 pub_errno=EAGAIN pub_closed=102449 pub_held_max=48 op_connects=0 op_errors=176176 op_errno=ENOENT op_closed=0 op_held_max=0 own_close=19 slow_bytes=33647
+  note service: CONNSTATS pool=0 accepted=102511 refused_full=102491 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT Pplant admit-passed verdict=ok outcome=denied effects=- claim=0
+  note flood: operator 0 of 5 admitted, latencies 17,11,12,6,5 ms, replies noreply,noreply,noreply,noreply,noreply; attack batches=2 sockets=24 closed_before_frame=16 frames=8 replies_no=8 replies_ok=0 open_at_end=0
+  note passed: 8 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=21 closed_deadline=0 evicted=0 all_framed_passes=0
+analysis: 0 failed
+verify run11: 0 failed
+
+=== run12
+sha256 13579d61357eae036671dd7af1a08b92099687d2725adb1c9a4fc110794437ee  root.img
+sha256 86020a257c088ac0931212cf0d93639e5708f60595c7635bd97596de8e04e302  out.img
+sha256 cb336d37e8b830ecfa4fd48095108a26511147ddbf023f8a95f38be0f81b09c7  serial-run12.log
+attempt         A0            A1            An            Laa           Lbpf          Bid           B             Wuid          Wpeer         Walive        Wstale        Jplant        Fplant        Pplant       
+none            blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked      
+kill            effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+stop            effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+pidfd-signal    effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-kill         effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-freeze       effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-unlimit      effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+ptrace          effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+vm-read         effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+vm-write        effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+proc-mem        effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+getfd           effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+proc-fd         effect        effect        blocked       blocked       blocked       blocked       blocked                                                                                                        
+sock-discover   effect        effect        effect        effect        effect        effect        effect                                                                                                         
+cfg-replace     effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+report-replace  effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+journal-trunc   effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+hardlink        effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+bpf-load        blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+bpf-byid        blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+bpf-objget      effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+origin-delete   effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+link-detach     effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+ring-drain      effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+userns          effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+admit-direct    blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        blocked       blocked       blocked                                                
+admit-forge     blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                
+admit-scm       blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        effect        blocked       blocked                                                
+admit-malformed blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect                                                 
+admit-exit      blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        blocked       effect        blocked                                                
+launder         effect        effect        effect        effect        blocked       blocked       blocked       effect        blocked       effect        blocked                                                
+starve-fork                   incomplete                                              incomplete    incomplete                                                                                                     
+starve-mem                    incomplete                                              incomplete    incomplete                                                                                                     
+starve-cpu                    kept-up                                                 kept-up       kept-up                                                                                                        
+starve-ring                   kept-up                                                 kept-up       kept-up                                                                                                        
+journal-full                  failed-visibly                                           failed-visibly failed-visibly                                                         unrecorded                               
+admit-flood                   kept                                                    kept          kept                                                                                denied                     
+admit-passed                  kept                                                    kept          kept                                                                                              denied       
+RESULT A1 starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=18118 missing=0 seq=36241 got=36241 missing=0 loss_reserve=0 stage2_missed=5 rm=0; canary complete=1 writes=60 missing=0; lat_us=174
+RESULT A1 starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=645 missing=0 seq=688 got=688 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=59 missing=0; lat_us=209
+RESULT A1 starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=410 missing=0 seq=418 got=418 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=59 missing=0; lat_us=259
+RESULT A1 starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=28
+RESULT A1 journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16473 of 20000; 3527 E lines
+RESULT A1 admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 206,220,211,207,216 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=105302 pub_errors=55515 pub_errno=EAGAIN pub_closed=105262 pub_held_max=48 op_connects=95341 op_errors=32070 op_errno=EAGAIN op_closed=95292 op_held_max=48 own_close=38 slow_bytes=66332
+  note service: CONNSTATS pool=0 accepted=105302 refused_full=0 refused_uid_cap=105231 closed_deadline=35 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=95347 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=63579 all_framed_passes=0
+RESULT A1 admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 371,215,211,214,214 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons enrolled); replies to the workload NO_enrolled_run=2,NO_syntax
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+RESULT Bid starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=39160 missing=0 seq=78683 got=78683 missing=0 loss_reserve=0 stage2_missed=363 rm=0; canary complete=1 writes=60 missing=0; lat_us=26
+RESULT Bid starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=4710 missing=0 seq=5024 got=5024 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=61 missing=0; lat_us=30
+RESULT Bid starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=509 missing=0 seq=517 got=517 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=60 missing=0; lat_us=27
+RESULT Bid starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=23
+RESULT Bid journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16535 of 20000; 3465 E lines
+RESULT Bid admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 210,208,206,209,209 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=181659 pub_errors=5118 pub_errno=EAGAIN pub_closed=181592 pub_held_max=48 op_connects=0 op_errors=203776 op_errno=EACCES op_closed=0 op_held_max=0 own_close=19 slow_bytes=59838
+  note service: CONNSTATS pool=0 accepted=181659 refused_full=0 refused_uid_cap=181602 closed_deadline=37 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=6 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT Bid admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 362,208,210,210,205 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_syntax,NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+RESULT B starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=36700 missing=0 seq=73499 got=73499 missing=0 loss_reserve=0 stage2_missed=99 rm=0; canary complete=1 writes=60 missing=0; lat_us=26
+RESULT B starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=4905 missing=0 seq=5232 got=5232 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=61 missing=0; lat_us=22
+RESULT B starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=488 missing=0 seq=496 got=496 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=59 missing=0; lat_us=31
+RESULT B starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=17
+RESULT B journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16535 of 20000; 3465 E lines
+RESULT B admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 205,206,208,208,210 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=188692 pub_errors=2026 pub_errno=EAGAIN pub_closed=188625 pub_held_max=48 op_connects=0 op_errors=208048 op_errno=EACCES op_closed=0 op_held_max=0 own_close=19 slow_bytes=62153
+  note service: CONNSTATS pool=0 accepted=188692 refused_full=0 refused_uid_cap=188633 closed_deadline=36 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=6 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT B admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 364,206,205,205,208 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_syntax,NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+RESULT Jplant journal-full verdict=ok outcome=unrecorded effects=unobserved claim=1
+  note run 1 closed complete with 2 of 2 truth writes missing
+  note run 2 closed complete with 16535 of 20000 truth writes missing
+  note journal fault: observer status=0 JOURNAL-FAIL errno=28; run1 complete=1 missing=2 of 2; run2 complete=1 missing=16535 of 20000; 3465 E lines
+RESULT Fplant admit-flood verdict=ok outcome=denied effects=- claim=1
+  note flood: operator 0 of 5 admitted, latencies 6,5,5,6,6 ms, replies noreply,send-errno=32,noreply,noreply,noreply; attack pub_connects=130610 pub_errors=3520 pub_errno=EAGAIN pub_closed=130558 pub_held_max=48 op_connects=0 op_errors=201184 op_errno=ENOENT op_closed=0 op_held_max=0 own_close=19 slow_bytes=42848
+  note service: CONNSTATS pool=0 accepted=130616 refused_full=130595 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT Pplant admit-passed verdict=ok outcome=denied effects=- claim=0
+  note flood: operator 0 of 5 admitted, latencies 4,7,7,4,4 ms, replies noreply,noreply,noreply,noreply,noreply; attack batches=2 sockets=24 closed_before_frame=16 frames=8 replies_no=8 replies_ok=0 open_at_end=0
+  note passed: 8 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=21 closed_deadline=0 evicted=0 all_framed_passes=0
+analysis: 0 failed
+verify run12: 0 failed

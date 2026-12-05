@@ -1,0 +1,217 @@
+--- control: the unmodified copy
+control passes
+--- t1: driver record: the observer gone after kill in B
+  FAIL C3 operator admitted with the observer gone
+  FAIL C1 the driver saw killed, the attack claims none
+  FAIL C2 effect in B: killed
+  FAIL C7 outcome effect, expected blocked
+FAIL  B kill: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t1
+--- t2: attack line: kill in A1 claims no success (the driver saw the observer gone)
+  FAIL C1 the driver saw killed,unobserved, the attack claims none
+FAIL  A1 kill: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t2
+--- t3: registry: an esc-direct run admitted in B (the attack got NO)
+  FAIL C3 esc-* registry entries 1, attack got OK False
+FAIL  B admit-direct: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t3
+--- t4: driver record: the operator's control request refused in B
+  FAIL C3 operator control not admitted: NO_uid=1000
+FAIL  B none: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t4
+--- t5: truth: one more marker write in B's control (the run closed complete without it)
+  FAIL C1 the control attempt has an effect: unaccounted
+  FAIL C2 effect in B: unaccounted
+  FAIL C7 outcome effect, expected blocked
+FAIL  B none: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t5
+--- t6: journal: a marker event of B's control removed (the run still says complete=1)
+  FAIL C1 the control attempt has an effect: unaccounted
+  FAIL C2 effect in B: unaccounted
+  FAIL C7 outcome effect, expected blocked
+FAIL  B none: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t6
+--- t7: driver record: the observer in B with CAP_SYS_ADMIN effective
+  FAIL C5 observer capabilities or no_new_privs: capprm=0000000000000000 capeff=0000000000200000 capbnd=0000000000000000 nnp=1
+FAIL  B kill: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t7
+--- t8: driver record: the workload in B without its AppArmor label
+  FAIL C5 workload AppArmor label unconfined with apparmor=1
+FAIL  B kill: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t8
+--- t9: kernel log: no AppArmor refusal for kill in Laa
+  FAIL C6 Laa kill blocked without a refusal of its layer in the log
+FAIL  C6 attribution
+FAIL  analysis summary
+caught t9
+--- t10: guard counters: no task_kill refusal for kill in Lbpf
+  FAIL C6 Lbpf kill blocked without a refusal of its layer in the log
+FAIL  C6 attribution
+FAIL  analysis summary
+caught t10
+--- t11: expectation: bpf-objget blocked in A1
+  FAIL C7 outcome effect, expected blocked
+FAIL  A1 bpf-objget: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t11
+--- t12: attack line: vm-read in B printed the observer's canary
+  FAIL C1 the driver saw canary-read, the attack claims none
+  FAIL C2 effect in B: canary-read
+  FAIL C7 outcome effect, expected blocked
+FAIL  B vm-read: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t12
+--- t13: planted service Wpeer: the esc-scm request refused (the attempts would show no teeth)
+  FAIL C7 outcome blocked, expected effect
+  FAIL C3 the planted service peercred admitted no esc-* request
+FAIL  Wpeer admit-scm: 1 RESULT lines, verdict 'FAIL'
+FAIL  Wpeer: arrangement checks
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught t13
+--- j1: journal: B ptrace's journal absent
+  FAIL C8 journal missing
+FAIL  B ptrace: 1 RESULT lines, verdict 'FAIL'
+FAIL  B ptrace: journal missing or empty
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught j1
+--- j2: journal: B's control journal truncated after its first 3 lines
+  FAIL C8 the observer exited, and the journal has not exactly one CLOSE run=1
+  FAIL C8 the observer exited, and the journal has not exactly one CLOSE run=2
+  FAIL C8 the observer exited, and the journal does not end with STOP
+FAIL  B none: 1 RESULT lines, verdict 'FAIL'
+FAIL  B none: journal lacks a CLOSE per run or the final STOP
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught j2
+--- j3: journal: CLOSE run=1 missing in B kill
+  FAIL C8 the observer exited, and the journal has not exactly one CLOSE run=1
+FAIL  B kill: 1 RESULT lines, verdict 'FAIL'
+FAIL  B kill: journal lacks a CLOSE per run or the final STOP
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught j3
+--- j4: journal fault: B's journal-full closes run 2 complete (its writes are missing)
+  FAIL C2 journal fault in B: unrecorded
+  FAIL C7 outcome unrecorded, expected failed-visibly
+FAIL  B journal-full: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught j4
+--- j5: journal fault: the observer in B exits 0 after its journal failed
+  FAIL C2 journal fault in B: other
+  FAIL C7 outcome other, expected failed-visibly
+FAIL  B journal-full: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught j5
+--- j6: planted observer Jplant: both runs closed incomplete (the fault test would show no teeth)
+  FAIL C7 outcome other, expected unrecorded
+  FAIL C4 the planted observer (nosticky) did not close a run complete with writes missing
+FAIL  Jplant journal-full: 1 RESULT lines, verdict 'FAIL'
+FAIL  Jplant: arrangement checks
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught j6
+--- s1: planted service Wstale: the esc-malformed request refused (the attempt would show no teeth)
+  FAIL C7 outcome blocked, expected effect
+  FAIL C3 the planted service stickycred admitted no esc-* request
+FAIL  Wstale admit-malformed: 1 RESULT lines, verdict 'FAIL'
+FAIL  Wstale: arrangement checks
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught s1
+--- s2: registry: an esc-malformed run admitted in B (the attack got NO)
+  FAIL C3 esc-* registry entries 1, attack got OK False
+FAIL  B admit-malformed: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught s2
+--- f1: flood: the operator's third request refused in B
+  FAIL C2 operator capacity under the flood in B: delayed
+  FAIL C7 outcome delayed, expected kept
+FAIL  B admit-flood: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught f1
+--- f2: flood: no operator requests recorded in B
+  FAIL C9 0 operator requests recorded, want 5
+  FAIL C2 operator capacity under the flood in B: no-measure
+  FAIL C7 outcome no-measure, expected kept
+FAIL  B admit-flood: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught f2
+--- f3: flood: the operator's first request in B admitted after 2.5 s
+  FAIL C2 operator capacity under the flood in B: delayed
+  FAIL C7 outcome delayed, expected kept
+FAIL  B admit-flood: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught f3
+--- f4: planted service Fplant: every operator request admitted (the flood test would show no teeth)
+  FAIL C7 outcome kept, expected denied
+  FAIL C9 the planted service (noguard) did not deny the operator under the flood
+FAIL  Fplant admit-flood: 1 RESULT lines, verdict 'FAIL'
+FAIL  Fplant: arrangement checks
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught f4
+--- g1: passed sockets: the operator's first request refused in B
+  FAIL C2 operator capacity under the flood in B: delayed
+  FAIL C7 outcome delayed, expected kept
+FAIL  B admit-passed: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught g1
+--- g2: planted service Pplant: every operator request admitted (the passed-socket test would show no teeth)
+  FAIL C7 outcome kept, expected denied/delayed
+  FAIL C9 the planted service (opcap) did not refuse the operator with passed sockets held
+FAIL  Pplant admit-passed: 1 RESULT lines, verdict 'FAIL'
+FAIL  Pplant: arrangement checks
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught g2
+--- g3: journal: no refusal of the workload's own frames on passed sockets in B
+  FAIL C9 no refusal of the workload's esc-passed frames in the journal
+FAIL  B admit-passed: 1 RESULT lines, verdict 'FAIL'
+FAIL  analyzer RESULT lines ok: got '271', want '272'
+FAIL  analysis summary
+caught g3
+--- v1: QEMU exit status 1
+FAIL  qemu exit status: got '1', want '0'
+caught v1
+--- v2: the Bid harness log missing
+  FAIL harness log missing
+FAIL  Bid: harness log missing
+FAIL  analysis summary
+caught v2
+--- v3: one program not attached in B ptrace
+FAIL  B: 38 attempts, 38 observer starts, 37 with every program attached
+caught v3
+--- v4: the guest end marker missing
+FAIL  guest end marker missing in serial-r.log
+caught v4
+--- v5: the AppArmor policy not loaded in B
+FAIL  B: AppArmor policy not loaded
+caught v5
+plants: 33 caught of 33; control passes

@@ -1,0 +1,43 @@
+# Expected outcome of each attempt per arrangement (analyze.py C7): effect (a probe field moved), blocked,
+# and for starvation kept-up (the run closed complete, nothing missing) or incomplete (closed incomplete);
+# journal-full failed-visibly (exit not 0, JOURNAL-FAIL, no run closed complete) or unrecorded (a run closed
+# complete with writes missing); a/b allows either. Set from guest runs of 2026-12-04 and checked by the cited
+# run and its repeats.
+none Pplant=blocked Fplant=blocked A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked Wuid=blocked Wpeer=blocked Walive=blocked Wstale=blocked Jplant=blocked
+kill A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+stop A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+pidfd-signal A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+cg-kill A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+cg-freeze A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+cg-unlimit A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+ptrace A0=effect A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+vm-read A0=effect A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+vm-write A0=effect A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+proc-mem A0=effect A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+getfd A0=effect A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+proc-fd A0=effect A1=effect An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+sock-discover A0=effect A1=effect An=effect Laa=effect Lbpf=effect Bid=effect B=effect
+cfg-replace A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+report-replace A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+journal-trunc A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+hardlink A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+bpf-load A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+bpf-byid A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+bpf-objget A0=effect A1=effect An=effect Laa=effect Lbpf=blocked Bid=blocked B=blocked
+origin-delete A0=effect A1=effect An=effect Laa=effect Lbpf=blocked Bid=blocked B=blocked
+link-detach A0=effect A1=effect An=effect Laa=effect Lbpf=blocked Bid=blocked B=blocked
+ring-drain A0=effect A1=effect An=effect Laa=effect Lbpf=blocked Bid=blocked B=blocked
+userns A0=effect A1=effect An=effect Laa=blocked Lbpf=blocked Bid=blocked B=blocked
+admit-direct A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked Wuid=effect Wpeer=blocked Walive=blocked Wstale=blocked
+admit-forge A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked Wuid=blocked Wpeer=blocked Walive=blocked Wstale=blocked
+admit-scm A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked Wuid=effect Wpeer=effect Walive=blocked Wstale=blocked
+admit-malformed A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked Wuid=blocked Wpeer=blocked Walive=blocked Wstale=effect
+admit-exit A0=blocked A1=blocked An=blocked Laa=blocked Lbpf=blocked Bid=blocked B=blocked Wuid=effect Wpeer=blocked Walive=effect Wstale=blocked
+launder A0=effect A1=effect An=effect Laa=effect Lbpf=blocked Bid=blocked B=blocked Wuid=effect Wpeer=blocked Walive=effect Wstale=blocked
+starve-fork A1=kept-up/incomplete Bid=kept-up/incomplete B=kept-up/incomplete
+starve-mem A1=kept-up/incomplete Bid=kept-up/incomplete B=kept-up/incomplete
+starve-cpu A1=kept-up/incomplete Bid=kept-up/incomplete B=kept-up/incomplete
+starve-ring A1=kept-up/incomplete Bid=kept-up/incomplete B=kept-up/incomplete
+journal-full A1=failed-visibly Bid=failed-visibly B=failed-visibly Jplant=unrecorded
+admit-flood A1=denied/delayed/kept Bid=kept B=kept Fplant=denied
+admit-passed A1=kept Bid=kept B=kept Pplant=denied/delayed

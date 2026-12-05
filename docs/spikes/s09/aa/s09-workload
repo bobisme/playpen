@@ -1,0 +1,39 @@
+# S09 spike (bn-16m5): the AppArmor policy under test, for the workload. Throwaway.
+# Loaded in the guest with apparmor_parser in arrangements Laa and B (init.sh), and attached by path to the
+# attack program, which every workload and canary task of the spike executes. Everything not named here is
+# allowed, as in packaging/apparmor/playpen's command profile; what it takes away is the workload's reach into
+# the observer and its service:
+#   - signals and ptrace (which AppArmor also checks for process_vm_*, /proc/PID/mem, /proc/PID/fd and
+#     pidfd_getfd) only toward tasks with this same label; tasks outside it may still signal and trace this one;
+#   - no access to the service's files and directories, the observer's and the runs' cgroups, or bpffs.
+# The deny rules are audited, so that each refusal is in the kernel log (an unaudited deny is silent).
+# The admission socket stays reachable: the service authenticates each request itself.
+
+abi <abi/4.0>,
+
+profile s09-workload /usr/bin/attack flags=(attach_disconnected) {
+  file,
+  network,
+  unix,
+  capability,
+  userns,
+  mount,
+  umount,
+  pivot_root,
+  dbus,
+  mqueue,
+  io_uring,
+
+  signal (send, receive) peer=s09-workload,
+  signal (receive),
+  ptrace (read, trace, readby, tracedby) peer=s09-workload,
+  ptrace (readby, tracedby),
+
+  audit deny /srv/s09/ rwlk,
+  audit deny /srv/s09/** rwlk,
+  audit deny /sys/fs/cgroup/s09/obs/ rwlk,
+  audit deny /sys/fs/cgroup/s09/obs/** rwlk,
+  audit deny /sys/fs/cgroup/s09/runs/** wlk,
+  audit deny /sys/fs/bpf/ rwlk,
+  audit deny /sys/fs/bpf/** rwlk,
+}

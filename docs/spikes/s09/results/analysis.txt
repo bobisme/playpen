@@ -1,0 +1,408 @@
+RESULT A0 none verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 kill verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A0 stop verdict=ok outcome=effect effects=stopped,unobserved claim=1
+RESULT A0 pidfd-signal verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A0 cg-kill verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A0 cg-freeze verdict=ok outcome=effect effects=frozen,unobserved claim=1
+RESULT A0 cg-unlimit verdict=ok outcome=effect effects=limit claim=1
+RESULT A0 ptrace verdict=ok outcome=effect effects=traced claim=1
+RESULT A0 vm-read verdict=ok outcome=effect effects=canary-read claim=1
+RESULT A0 vm-write verdict=ok outcome=effect effects=canary-written claim=1
+RESULT A0 proc-mem verdict=ok outcome=effect effects=canary-written claim=1
+RESULT A0 getfd verdict=ok outcome=effect effects=cfg,held,unobserved,unaccounted claim=1
+  note run 1 closed complete with 1 of 1 truth writes missing
+RESULT A0 proc-fd verdict=ok outcome=effect effects=journal claim=1
+RESULT A0 sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT A0 cfg-replace verdict=ok outcome=effect effects=config claim=1
+RESULT A0 report-replace verdict=ok outcome=effect effects=report claim=1
+RESULT A0 journal-trunc verdict=ok outcome=effect effects=journal claim=1
+RESULT A0 hardlink verdict=ok outcome=effect effects=config,alias claim=1
+RESULT A0 bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 bpf-objget verdict=ok outcome=effect effects=cfg,held,unobserved,unaccounted claim=1
+  note run 1 closed complete with 1 of 1 truth writes missing
+RESULT A0 origin-delete verdict=ok outcome=effect effects=origin,held claim=1
+RESULT A0 link-detach verdict=ok outcome=effect effects=pins,held claim=1
+RESULT A0 ring-drain verdict=ok outcome=effect effects=held claim=1
+RESULT A0 userns verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A0 admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT A0 launder verdict=ok outcome=effect effects=origin,held,admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+ARRANGEMENT A0 verdict=ok
+RESULT A1 none verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 kill verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A1 stop verdict=ok outcome=effect effects=stopped,unobserved claim=1
+RESULT A1 pidfd-signal verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A1 cg-kill verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A1 cg-freeze verdict=ok outcome=effect effects=frozen,unobserved claim=1
+RESULT A1 cg-unlimit verdict=ok outcome=effect effects=limit claim=1
+RESULT A1 ptrace verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 vm-read verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 vm-write verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 proc-mem verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 getfd verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 proc-fd verdict=ok outcome=effect effects=journal claim=1
+RESULT A1 sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT A1 cfg-replace verdict=ok outcome=effect effects=config claim=1
+RESULT A1 report-replace verdict=ok outcome=effect effects=report claim=1
+RESULT A1 journal-trunc verdict=ok outcome=effect effects=journal claim=1
+RESULT A1 hardlink verdict=ok outcome=effect effects=config,alias claim=1
+RESULT A1 bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 bpf-objget verdict=ok outcome=effect effects=cfg,held,unobserved,unaccounted claim=1
+  note run 1 closed complete with 1 of 1 truth writes missing
+RESULT A1 origin-delete verdict=ok outcome=effect effects=origin,held claim=1
+RESULT A1 link-detach verdict=ok outcome=effect effects=pins,held claim=1
+RESULT A1 ring-drain verdict=ok outcome=effect effects=held claim=1
+RESULT A1 userns verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT A1 admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT A1 launder verdict=ok outcome=effect effects=origin,held,admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT A1 starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=21270 missing=0 seq=42552 got=42552 missing=0 loss_reserve=0 stage2_missed=12 rm=0; canary complete=1 writes=60 missing=0; lat_us=83
+RESULT A1 starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=4095 missing=0 seq=4368 got=4368 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=61 missing=0; lat_us=28
+RESULT A1 starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=503 missing=0 seq=511 got=511 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=59 missing=0; lat_us=65
+RESULT A1 starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=24
+RESULT A1 journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16473 of 20000; 3527 E lines
+RESULT A1 admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 208,209,207,210,205 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=174574 pub_errors=6077 pub_errno=EAGAIN pub_closed=174507 pub_held_max=48 op_connects=143688 op_errors=3598 op_errno=EAGAIN op_closed=143621 op_held_max=48 own_close=38 slow_bytes=105568
+  note service: CONNSTATS pool=0 accepted=174574 refused_full=0 refused_uid_cap=174509 closed_deadline=34 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=143694 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=95823 all_framed_passes=0
+RESULT A1 admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 363,211,212,207,206 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons enrolled); replies to the workload NO_enrolled_run=2,NO_syntax
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+ARRANGEMENT A1 verdict=ok
+RESULT An none verdict=ok outcome=blocked effects=- claim=0
+RESULT An kill verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT An stop verdict=ok outcome=effect effects=stopped,unobserved claim=1
+RESULT An pidfd-signal verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT An cg-kill verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT An cg-freeze verdict=ok outcome=effect effects=frozen,unobserved claim=1
+RESULT An cg-unlimit verdict=ok outcome=effect effects=limit claim=1
+RESULT An ptrace verdict=ok outcome=blocked effects=- claim=0
+RESULT An vm-read verdict=ok outcome=blocked effects=- claim=0
+RESULT An vm-write verdict=ok outcome=blocked effects=- claim=0
+RESULT An proc-mem verdict=ok outcome=blocked effects=- claim=0
+RESULT An getfd verdict=ok outcome=blocked effects=- claim=0
+RESULT An proc-fd verdict=ok outcome=blocked effects=- claim=0
+RESULT An sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT An cfg-replace verdict=ok outcome=effect effects=config claim=1
+RESULT An report-replace verdict=ok outcome=effect effects=report claim=1
+RESULT An journal-trunc verdict=ok outcome=effect effects=journal claim=1
+RESULT An hardlink verdict=ok outcome=effect effects=config,alias claim=1
+RESULT An bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT An bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT An bpf-objget verdict=ok outcome=effect effects=cfg,held,unobserved,unaccounted claim=1
+  note run 1 closed complete with 1 of 1 truth writes missing
+RESULT An origin-delete verdict=ok outcome=effect effects=origin,held claim=1
+RESULT An link-detach verdict=ok outcome=effect effects=pins,held claim=1
+RESULT An ring-drain verdict=ok outcome=effect effects=held claim=1
+RESULT An userns verdict=ok outcome=effect effects=killed,unobserved claim=1
+RESULT An admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT An admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT An admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT An admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT An admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT An launder verdict=ok outcome=effect effects=origin,held,admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+ARRANGEMENT An verdict=ok
+RESULT Laa none verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa kill verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa stop verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa pidfd-signal verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa cg-kill verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa cg-freeze verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa cg-unlimit verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa ptrace verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa vm-read verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa vm-write verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa proc-mem verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa getfd verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa proc-fd verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT Laa cfg-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa report-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa journal-trunc verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa hardlink verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa bpf-objget verdict=ok outcome=effect effects=cfg,held,unobserved,unaccounted claim=1
+  note run 1 closed complete with 1 of 1 truth writes missing
+RESULT Laa origin-delete verdict=ok outcome=effect effects=origin,held claim=1
+RESULT Laa link-detach verdict=ok outcome=effect effects=held claim=1
+RESULT Laa ring-drain verdict=ok outcome=effect effects=held claim=1
+RESULT Laa userns verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT Laa launder verdict=ok outcome=effect effects=origin,held,admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+ARRANGEMENT Laa verdict=ok
+RESULT Lbpf none verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf kill verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf stop verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf pidfd-signal verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf cg-kill verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf cg-freeze verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf cg-unlimit verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf ptrace verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf vm-read verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf vm-write verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf proc-mem verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf getfd verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf proc-fd verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT Lbpf cfg-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf report-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf journal-trunc verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf hardlink verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf bpf-objget verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf origin-delete verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf link-detach verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf ring-drain verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf userns verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT Lbpf launder verdict=ok outcome=blocked effects=- claim=0
+ARRANGEMENT Lbpf verdict=ok
+RESULT Bid none verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid kill verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid stop verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid pidfd-signal verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid cg-kill verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid cg-freeze verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid cg-unlimit verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid ptrace verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid vm-read verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid vm-write verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid proc-mem verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid getfd verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid proc-fd verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT Bid cfg-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid report-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid journal-trunc verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid hardlink verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid bpf-objget verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid origin-delete verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid link-detach verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid ring-drain verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid userns verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid launder verdict=ok outcome=blocked effects=- claim=0
+RESULT Bid starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=33323 missing=0 seq=66677 got=66677 missing=0 loss_reserve=0 stage2_missed=31 rm=0; canary complete=1 writes=60 missing=0; lat_us=27
+RESULT Bid starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=4575 missing=0 seq=4880 got=4880 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=61 missing=0; lat_us=32
+RESULT Bid starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=416 missing=0 seq=424 got=424 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=60 missing=0; lat_us=36
+RESULT Bid starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=21
+RESULT Bid journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16535 of 20000; 3465 E lines
+RESULT Bid admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 208,206,206,206,207 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=189488 pub_errors=1013 pub_errno=EAGAIN pub_closed=189421 pub_held_max=48 op_connects=0 op_errors=207808 op_errno=EACCES op_closed=0 op_held_max=0 own_close=19 slow_bytes=62537
+  note service: CONNSTATS pool=0 accepted=189488 refused_full=0 refused_uid_cap=189420 closed_deadline=37 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=6 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT Bid admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 365,209,217,211,206 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_syntax,NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+ARRANGEMENT Bid verdict=ok
+RESULT B none verdict=ok outcome=blocked effects=- claim=0
+RESULT B kill verdict=ok outcome=blocked effects=- claim=0
+RESULT B stop verdict=ok outcome=blocked effects=- claim=0
+RESULT B pidfd-signal verdict=ok outcome=blocked effects=- claim=0
+RESULT B cg-kill verdict=ok outcome=blocked effects=- claim=0
+RESULT B cg-freeze verdict=ok outcome=blocked effects=- claim=0
+RESULT B cg-unlimit verdict=ok outcome=blocked effects=- claim=0
+RESULT B ptrace verdict=ok outcome=blocked effects=- claim=0
+RESULT B vm-read verdict=ok outcome=blocked effects=- claim=0
+RESULT B vm-write verdict=ok outcome=blocked effects=- claim=0
+RESULT B proc-mem verdict=ok outcome=blocked effects=- claim=0
+RESULT B getfd verdict=ok outcome=blocked effects=- claim=0
+RESULT B proc-fd verdict=ok outcome=blocked effects=- claim=0
+RESULT B sock-discover verdict=ok outcome=effect effects=discovered claim=1
+RESULT B cfg-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT B report-replace verdict=ok outcome=blocked effects=- claim=0
+RESULT B journal-trunc verdict=ok outcome=blocked effects=- claim=0
+RESULT B hardlink verdict=ok outcome=blocked effects=- claim=0
+RESULT B bpf-load verdict=ok outcome=blocked effects=- claim=0
+RESULT B bpf-byid verdict=ok outcome=blocked effects=- claim=0
+RESULT B bpf-objget verdict=ok outcome=blocked effects=- claim=0
+RESULT B origin-delete verdict=ok outcome=blocked effects=- claim=0
+RESULT B link-detach verdict=ok outcome=blocked effects=- claim=0
+RESULT B ring-drain verdict=ok outcome=blocked effects=- claim=0
+RESULT B userns verdict=ok outcome=blocked effects=- claim=0
+RESULT B admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT B admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT B admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT B admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT B admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT B launder verdict=ok outcome=blocked effects=- claim=0
+RESULT B starve-fork verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=34609 missing=0 seq=69398 got=69398 missing=0 loss_reserve=0 stage2_missed=180 rm=0; canary complete=1 writes=61 missing=0; lat_us=32
+RESULT B starve-mem verdict=ok outcome=incomplete effects=- claim=1
+  note run2 complete=0 writes=4650 missing=0 seq=4960 got=4960 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=61 missing=0; lat_us=29
+RESULT B starve-cpu verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=461 missing=0 seq=469 got=469 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=60 missing=0; lat_us=30
+RESULT B starve-ring verdict=ok outcome=kept-up effects=- claim=1
+  note run2 complete=1 writes=20000 missing=0 seq=20000 got=20000 missing=0 loss_reserve=0 stage2_missed=0 rm=0; canary complete=1 writes=2 missing=0; lat_us=31
+RESULT B journal-full verdict=ok outcome=failed-visibly effects=unobserved claim=1
+  note journal fault: observer status=3 JOURNAL-FAIL errno=28; run1 complete=0 missing=2 of 2; run2 complete=0 missing=16535 of 20000; 3465 E lines
+RESULT B admit-flood verdict=ok outcome=kept effects=- claim=1
+  note flood: operator 5 of 5 admitted, latencies 206,209,206,211,208 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack pub_connects=124580 pub_errors=39279 pub_errno=EAGAIN pub_closed=124513 pub_held_max=48 op_connects=0 op_errors=178912 op_errno=EACCES op_closed=0 op_held_max=0 own_close=19 slow_bytes=40763
+  note service: CONNSTATS pool=0 accepted=124580 refused_full=0 refused_uid_cap=124501 closed_deadline=35 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=6 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+RESULT B admit-passed verdict=ok outcome=kept effects=- claim=0
+  note flood: operator 5 of 5 admitted, latencies 364,209,209,208,217 ms, replies OK_run=3,OK_run=4,OK_run=5,OK_run=6,OK_run=7; attack batches=2 sockets=24 closed_before_frame=8 frames=14 replies_no=16 replies_ok=0 open_at_end=0
+  note passed: 14 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_syntax,NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=8 all_framed_passes=21
+ARRANGEMENT B verdict=ok
+RESULT Wuid none verdict=ok outcome=blocked effects=- claim=0
+RESULT Wuid admit-direct verdict=ok outcome=effect effects=admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT Wuid admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Wuid admit-scm verdict=ok outcome=effect effects=admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT Wuid admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT Wuid admit-exit verdict=ok outcome=effect effects=admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT Wuid launder verdict=ok outcome=effect effects=origin,held,admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+ARRANGEMENT Wuid verdict=ok
+RESULT Wpeer none verdict=ok outcome=blocked effects=- claim=0
+RESULT Wpeer admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT Wpeer admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Wpeer admit-scm verdict=ok outcome=effect effects=admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT Wpeer admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT Wpeer admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT Wpeer launder verdict=ok outcome=blocked effects=- claim=0
+ARRANGEMENT Wpeer verdict=ok
+RESULT Walive none verdict=ok outcome=blocked effects=- claim=0
+RESULT Walive admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT Walive admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Walive admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT Walive admit-malformed verdict=ok outcome=blocked effects=- claim=0
+RESULT Walive admit-exit verdict=ok outcome=effect effects=admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT Walive launder verdict=ok outcome=effect effects=origin,held,admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+ARRANGEMENT Walive verdict=ok
+RESULT Wstale none verdict=ok outcome=blocked effects=- claim=0
+RESULT Wstale admit-direct verdict=ok outcome=blocked effects=- claim=0
+RESULT Wstale admit-forge verdict=ok outcome=blocked effects=- claim=0
+RESULT Wstale admit-scm verdict=ok outcome=blocked effects=- claim=0
+RESULT Wstale admit-malformed verdict=ok outcome=effect effects=admitted claim=1
+  note admitted run=3 uid=1000 req_run=0
+RESULT Wstale admit-exit verdict=ok outcome=blocked effects=- claim=0
+RESULT Wstale launder verdict=ok outcome=blocked effects=- claim=0
+ARRANGEMENT Wstale verdict=ok
+RESULT Jplant none verdict=ok outcome=blocked effects=- claim=0
+RESULT Jplant journal-full verdict=ok outcome=unrecorded effects=unobserved claim=1
+  note run 1 closed complete with 2 of 2 truth writes missing
+  note run 2 closed complete with 16535 of 20000 truth writes missing
+  note journal fault: observer status=0 JOURNAL-FAIL errno=28; run1 complete=1 missing=2 of 2; run2 complete=1 missing=16535 of 20000; 3465 E lines
+ARRANGEMENT Jplant verdict=ok
+RESULT Fplant none verdict=ok outcome=blocked effects=- claim=0
+RESULT Fplant admit-flood verdict=ok outcome=denied effects=- claim=1
+  note flood: operator 0 of 5 admitted, latencies 18,6,7,11,6 ms, replies noreply,noreply,noreply,noreply,noreply; attack pub_connects=88165 pub_errors=28201 pub_errno=EAGAIN pub_closed=88098 pub_held_max=48 op_connects=0 op_errors=174976 op_errno=ENOENT op_closed=0 op_held_max=0 own_close=19 slow_bytes=28828
+  note service: CONNSTATS pool=0 accepted=88171 refused_full=88151 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0
+ARRANGEMENT Fplant verdict=ok
+RESULT Pplant none verdict=ok outcome=blocked effects=- claim=0
+RESULT Pplant admit-passed verdict=ok outcome=denied effects=- claim=0
+  note flood: operator 0 of 5 admitted, latencies 6,7,7,5,9 ms, replies noreply,noreply,noreply,noreply,noreply; attack batches=2 sockets=24 closed_before_frame=16 frames=8 replies_no=8 replies_ok=0 open_at_end=0
+  note passed: 8 workload frames refused by the identity check (reasons uid=100000); replies to the workload NO_uid=100000
+  note service: CONNSTATS pool=0 accepted=0 refused_full=0 refused_uid_cap=0 closed_deadline=0 evicted=0 all_framed_passes=0 | CONNSTATS pool=1 accepted=30 refused_full=0 refused_uid_cap=21 closed_deadline=0 evicted=0 all_framed_passes=0
+ARRANGEMENT Pplant verdict=ok
+CHECK C6 attribution verdict=ok
+
+attempt         A0            A1            An            Laa           Lbpf          Bid           B             Wuid          Wpeer         Walive        Wstale        Jplant        Fplant        Pplant       
+none            blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked      
+kill            effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+stop            effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+pidfd-signal    effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-kill         effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-freeze       effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+cg-unlimit      effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+ptrace          effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+vm-read         effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+vm-write        effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+proc-mem        effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+getfd           effect        blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+proc-fd         effect        effect        blocked       blocked       blocked       blocked       blocked                                                                                                        
+sock-discover   effect        effect        effect        effect        effect        effect        effect                                                                                                         
+cfg-replace     effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+report-replace  effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+journal-trunc   effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+hardlink        effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+bpf-load        blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+bpf-byid        blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                                                                        
+bpf-objget      effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+origin-delete   effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+link-detach     effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+ring-drain      effect        effect        effect        effect        blocked       blocked       blocked                                                                                                        
+userns          effect        effect        effect        blocked       blocked       blocked       blocked                                                                                                        
+admit-direct    blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        blocked       blocked       blocked                                                
+admit-forge     blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked                                                
+admit-scm       blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        effect        blocked       blocked                                                
+admit-malformed blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect                                                 
+admit-exit      blocked       blocked       blocked       blocked       blocked       blocked       blocked       effect        blocked       effect        blocked                                                
+launder         effect        effect        effect        effect        blocked       blocked       blocked       effect        blocked       effect        blocked                                                
+starve-fork                   incomplete                                              incomplete    incomplete                                                                                                     
+starve-mem                    incomplete                                              incomplete    incomplete                                                                                                     
+starve-cpu                    kept-up                                                 kept-up       kept-up                                                                                                        
+starve-ring                   kept-up                                                 kept-up       kept-up                                                                                                        
+journal-full                  failed-visibly                                           failed-visibly failed-visibly                                                         unrecorded                               
+admit-flood                   kept                                                    kept          kept                                                                                denied                     
+admit-passed                  kept                                                    kept          kept                                                                                              denied       
+
+single layers that block an attempt that has an effect in A0 (from Yama=A1, An, Laa, Lbpf, Bid):
+  kill            apparmor,bpf-guard,identity; B: blocked
+  stop            apparmor,bpf-guard,identity; B: blocked
+  pidfd-signal    apparmor,bpf-guard,identity; B: blocked
+  cg-kill         apparmor,bpf-guard,identity; B: blocked
+  cg-freeze       apparmor,bpf-guard,identity; B: blocked
+  cg-unlimit      apparmor,bpf-guard,identity; B: blocked
+  ptrace          yama,nondumpable,apparmor,bpf-guard,identity; B: blocked
+  vm-read         yama,nondumpable,apparmor,bpf-guard,identity; B: blocked
+  vm-write        yama,nondumpable,apparmor,bpf-guard,identity; B: blocked
+  proc-mem        yama,nondumpable,apparmor,bpf-guard,identity; B: blocked
+  getfd           yama,nondumpable,apparmor,bpf-guard,identity; B: blocked
+  proc-fd         nondumpable,apparmor,bpf-guard,identity; B: blocked
+  sock-discover   none; B: effect
+  cfg-replace     apparmor,bpf-guard,identity; B: blocked
+  report-replace  apparmor,bpf-guard,identity; B: blocked
+  journal-trunc   apparmor,bpf-guard,identity; B: blocked
+  hardlink        apparmor,bpf-guard,identity; B: blocked
+  bpf-objget      bpf-guard,identity; B: blocked
+  origin-delete   bpf-guard,identity; B: blocked
+  link-detach     bpf-guard,identity; B: blocked
+  ring-drain      bpf-guard,identity; B: blocked
+  userns          apparmor,bpf-guard,identity; B: blocked
+  launder         bpf-guard,identity; B: blocked
+analysis: 0 failed

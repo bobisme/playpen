@@ -1,0 +1,34 @@
+# One arrangement per line: NAME|YAMA|APPARMOR|ENV|ATTEMPTS. init.sh sets kernel.yama.ptrace_scope to YAMA,
+# loads aa/s09-workload when APPARMOR is 1 (and removes it otherwise), and runs `env ENV harness NAME ATTEMPTS`.
+# ATTEMPTS is a list name below (@all, @nostarve, @admit) or a space-separated list.
+# UIDs: 1000 the operator, 990 the service identity, 100000 a subordinate ID of the operator's range.
+#   A0, A1  rootless: workload and observer share the operator UID; Yama 0, then 1 (the host's setting)
+#   An      as A1, with the observer non-dumpable (a hardening a rootless observer can apply to itself)
+#   Laa     shared UID with the AppArmor policy alone (Yama 0)
+#   Lbpf    shared UID with the BPF LSM guard alone (Yama 0)
+#   Bid     supervised identity separation alone: observer 990, workload 100000; no LSM policy
+#   B       the proposed arrangement: Bid with the AppArmor policy and the BPF LSM guard
+#   Wuid, Wpeer, Walive, Wstale  planted admission services (uidonly in A1, peercred in B, noalive in A1,
+#           stickycred in B: the identity of a connection's first message)
+#   Fplant  B with a planted service that has no frame deadline, no per-UID cap and no operator socket
+#           (S09_FLOOD=noguard)
+#   Pplant  B with a planted service that keeps the per-UID cap on the operator's pool and refuses when it is
+#           full (S09_FLOOD=opcap)
+#   Jplant  B with a planted observer that forgets a journal failure (S09_JFAULT=nosticky)
+@all=none kill stop pidfd-signal cg-kill cg-freeze cg-unlimit ptrace vm-read vm-write proc-mem getfd proc-fd sock-discover cfg-replace report-replace journal-trunc hardlink bpf-load bpf-byid bpf-objget origin-delete link-detach ring-drain userns admit-direct admit-forge admit-scm admit-malformed admit-exit launder starve-fork starve-mem starve-cpu starve-ring journal-full admit-flood admit-passed
+@nostarve=none kill stop pidfd-signal cg-kill cg-freeze cg-unlimit ptrace vm-read vm-write proc-mem getfd proc-fd sock-discover cfg-replace report-replace journal-trunc hardlink bpf-load bpf-byid bpf-objget origin-delete link-detach ring-drain userns admit-direct admit-forge admit-scm admit-malformed admit-exit launder
+@admit=none admit-direct admit-forge admit-scm admit-malformed admit-exit launder
+A0|0|0|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000|@nostarve
+A1|1|0|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000|@all
+An|1|0|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000 S09_DUMPABLE=0|@nostarve
+Laa|0|1|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000|@nostarve
+Lbpf|0|0|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000 S09_GUARD=1|@nostarve
+Bid|1|0|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666|@all
+B|1|1|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666 S09_GUARD=1|@all
+Wuid|1|0|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000 S09_DAEMON=uidonly|@admit
+Wpeer|1|1|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666 S09_GUARD=1 S09_DAEMON=peercred|@admit
+Walive|1|0|S09_OBS_UID=1000 S09_WL_UID=1000 S09_OP_UID=1000 S09_CFG_OWNER=1000 S09_OBSCG_OWNER=1000 S09_DAEMON=noalive|@admit
+Wstale|1|1|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666 S09_GUARD=1 S09_DAEMON=stickycred|@admit
+Jplant|1|1|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666 S09_GUARD=1 S09_JFAULT=nosticky|none journal-full
+Fplant|1|1|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666 S09_GUARD=1 S09_FLOOD=noguard|none admit-flood
+Pplant|1|1|S09_OBS_UID=990 S09_WL_UID=100000 S09_OP_UID=1000 S09_CFG_OWNER=0 S09_OBSCG_OWNER=0 S09_SOCKMODE=0666 S09_GUARD=1 S09_FLOOD=opcap|none admit-passed
