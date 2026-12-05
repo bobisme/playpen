@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval::{AllowRule, Approval, Proto};
 use crate::contacts;
-pub use crate::nft_readback::verify_policy;
+pub use crate::nft_readback::{Coverage, ForwardReadback, verify_forward, verify_policy};
 
 /// Name of the nftables table playpen loads.
 pub const TABLE: &str = "playpen";
@@ -106,10 +106,10 @@ pub struct Instrumentation {
     pub tripwire: bool,
 }
 
-/// The table's counters and sets. With `record_contacts`, also the counter
-/// and the sets of [`crate::contacts`]. With `tripwire`, the cut set has a
-/// declared size.
-fn declarations(out: &mut String, timed: bool, with: Instrumentation) {
+/// The table's counters and sets: a grant counter for each approval index
+/// in `grants`. With `record_contacts`, also the counter and the sets of
+/// [`crate::contacts`]. With `tripwire`, the cut set has a declared size.
+fn declarations(out: &mut String, timed: bool, grants: &[usize], with: Instrumentation) {
     let _ = writeln!(out, "\tcounter dropped {{");
     let _ = writeln!(out, "\t}}");
     if timed {
@@ -118,7 +118,7 @@ fn declarations(out: &mut String, timed: bool, with: Instrumentation) {
     }
     let _ = writeln!(out, "\tcounter {CUT_COUNTER} {{");
     let _ = writeln!(out, "\t}}");
-    for index in 0..with.grant_counters {
+    for &index in grants {
         let _ = writeln!(
             out,
             "\tcounter {} {{}}",
@@ -187,7 +187,8 @@ pub fn render_instrumented(approval: &Approval, with: Instrumentation) -> String
     let _ = writeln!(out, "table inet {TABLE} {{}}");
     let _ = writeln!(out, "delete table inet {TABLE}");
     let _ = writeln!(out, "table inet {TABLE} {{");
-    declarations(&mut out, end.is_some(), with);
+    let grants: Vec<usize> = (0..with.grant_counters).collect();
+    declarations(&mut out, end.is_some(), &grants, with);
     let _ = writeln!(out, "\tchain output {{");
     let _ = writeln!(
         out,
@@ -203,7 +204,12 @@ pub fn render_instrumented(approval: &Approval, with: Instrumentation) -> String
         out,
         "\t\tip6 daddr ff02::/16 icmpv6 type {{ mld-listener-report, mld2-listener-report, nd-router-solicit }} drop"
     );
-    end_rules(&mut out, end, true);
+    end_rules(
+        &mut out,
+        end,
+        "",
+        Some("everything but loopback is refused"),
+    );
     let _ = writeln!(out, "\t\tct state established,related accept");
     // Neighbour discovery: only the two messages address resolution needs,
     // and only with hop limit 255 (RFC 4861), so it never leaves the link.
@@ -227,7 +233,7 @@ pub fn render_instrumented(approval: &Approval, with: Instrumentation) -> String
             let _ = writeln!(out, " accept");
         }
     }
-    record_drops(&mut out);
+    record_drops(&mut out, "", true);
     if with.tripwire {
         let _ = writeln!(
             out,
@@ -251,7 +257,7 @@ pub fn render_instrumented(approval: &Approval, with: Instrumentation) -> String
         "\t\ttype filter hook input priority filter; policy drop;"
     );
     let _ = writeln!(out, "\t\tiif \"lo\" accept");
-    end_rules(&mut out, end, false);
+    end_rules(&mut out, end, "", None);
     if with.record_contacts {
         reply_rules(&mut out);
     }
@@ -271,35 +277,304 @@ pub fn render_instrumented(approval: &Approval, with: Instrumentation) -> String
     out
 }
 
+/// The longest interface name the kernel takes: `IFNAMSIZ` (16) less its
+/// terminating NUL.
+pub const IFNAME_MAX: usize = 15;
+
+/// Why an interface name was refused ([`IfName::new`], [`ForwardLinks::new`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IfNameError {
+    /// The name is empty.
+    Empty,
+    /// The name is longer than [`IFNAME_MAX`] bytes.
+    TooLong {
+        /// Its length in bytes.
+        len: usize,
+    },
+    /// `.` or `..`, which the kernel refuses.
+    Dots,
+    /// A byte the kernel refuses in a name: NUL, `/`, `:` or white space.
+    KernelRefuses {
+        /// The byte.
+        byte: u8,
+    },
+    /// A byte the kernel takes but the ruleset does not write: `"` and `\`
+    /// would end or escape the quoted name, `*` would make the match a
+    /// wildcard, and any byte that is not printable ASCII.
+    NotWritten {
+        /// The byte.
+        byte: u8,
+    },
+    /// `lo`, which the gate's input and output chains accept as loopback.
+    Loopback,
+    /// The TAP and the uplink are the same interface.
+    Same,
+}
+
+impl std::fmt::Display for IfNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the interface name is empty"),
+            Self::TooLong { len } => write!(
+                f,
+                "the interface name has {len} bytes; the kernel takes at most {IFNAME_MAX}"
+            ),
+            Self::Dots => write!(f, "the kernel refuses the interface names . and .."),
+            Self::KernelRefuses { byte } => write!(
+                f,
+                "the kernel refuses byte {byte:#04x} in an interface name"
+            ),
+            Self::NotWritten { byte } => write!(
+                f,
+                "byte {byte:#04x} in an interface name is not written into the ruleset"
+            ),
+            Self::Loopback => write!(f, "lo cannot be the TAP or the uplink"),
+            Self::Same => write!(f, "the TAP and the uplink must be different interfaces"),
+        }
+    }
+}
+
+impl std::error::Error for IfNameError {}
+
+/// An interface name the kernel accepts and the ruleset can quote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IfName(String);
+
+impl IfName {
+    /// Checks `name` as the kernel's `dev_valid_name` does, and refuses the
+    /// bytes the ruleset does not write ([`IfNameError::NotWritten`]).
+    ///
+    /// # Errors
+    /// As [`IfNameError`] says.
+    pub fn new(name: &str) -> Result<Self, IfNameError> {
+        if name.is_empty() {
+            return Err(IfNameError::Empty);
+        }
+        if name.len() > IFNAME_MAX {
+            return Err(IfNameError::TooLong { len: name.len() });
+        }
+        if name == "." || name == ".." {
+            return Err(IfNameError::Dots);
+        }
+        for byte in name.bytes() {
+            // The kernel's isspace() also takes 0xa0, which is not ASCII
+            // and so is refused below anyway.
+            if matches!(
+                byte,
+                0 | b'/' | b':' | b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r'
+            ) {
+                return Err(IfNameError::KernelRefuses { byte });
+            }
+            if !byte.is_ascii_graphic() || matches!(byte, b'"' | b'\\' | b'*') {
+                return Err(IfNameError::NotWritten { byte });
+            }
+        }
+        Ok(Self(name.to_owned()))
+    }
+
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The two interfaces of the forward gate: the guest's TAP and the uplink
+/// its approved traffic leaves by. The caller creates them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardLinks {
+    tap: IfName,
+    uplink: IfName,
+}
+
+impl ForwardLinks {
+    /// Checks both names ([`IfName::new`]); neither may be `lo`, and they
+    /// must differ.
+    ///
+    /// # Errors
+    /// As [`IfNameError`] says.
+    pub fn new(tap: &str, uplink: &str) -> Result<Self, IfNameError> {
+        let tap = IfName::new(tap)?;
+        let uplink = IfName::new(uplink)?;
+        if tap.as_str() == "lo" || uplink.as_str() == "lo" {
+            return Err(IfNameError::Loopback);
+        }
+        if tap == uplink {
+            return Err(IfNameError::Same);
+        }
+        Ok(Self { tap, uplink })
+    }
+
+    /// The guest's TAP.
+    #[must_use]
+    pub const fn tap(&self) -> &IfName {
+        &self.tap
+    }
+
+    /// The uplink.
+    #[must_use]
+    pub const fn uplink(&self) -> &IfName {
+        &self.uplink
+    }
+}
+
+/// The grants the forward gate accepts, with their index in the approval.
+///
+/// Only the IPv4 ones: IPv6 is not forwarded in this preview. An IPv6
+/// grant is withheld, and its traffic is refused and counted like any
+/// other.
+pub fn forward_grants(approval: &Approval) -> impl Iterator<Item = (usize, &AllowRule)> {
+    approval
+        .rules()
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| rule.net.addr().is_ipv4())
+}
+
+/// The ruleset of the forward gate: the same table, sets and counters as
+/// [`render_approval`], for traffic the kernel forwards from the guest's
+/// TAP to the uplink.
+///
+/// The forward chain (policy drop) has, in this order:
+/// 1. the time rule (with an end time) and the cut rule in each direction,
+///    counted for the guest's egress only;
+/// 2. the refusal of all IPv6 in each direction: from the TAP recorded,
+///    counted and dropped, to the TAP dropped;
+/// 3. one rule for each IPv4 grant ([`forward_grants`]) from the TAP to the
+///    uplink, with the grant's counter (`grant_N`, N its place in the
+///    approval), which every packet from the guest must match, not only
+///    the first of a flow;
+/// 4. one rule for each IPv4 grant that accepts the replies and related
+///    errors to the TAP of a flow the guest opened to that grant, by the
+///    flow's original destination in conntrack;
+/// 5. the refusal path from the TAP, which records and counts as the
+///    output chain's does and rejects.
+///
+/// There is no accept of established traffic by state alone: a flow that
+/// conntrack tracked before the gate was loaded, or that a narrower gate
+/// no longer approves, passes only if a grant of this gate approves it. The input chain refuses and counts what the guest sends to the
+/// gateway itself. The output chain sends nothing but loopback and the
+/// refusals' ICMP errors to the TAP. Approved traffic is masqueraded on the
+/// uplink.
+#[must_use]
+pub fn render_forward(approval: &Approval, links: &ForwardLinks) -> String {
+    let end = end_second(approval);
+    let tap = links.tap.as_str();
+    let uplink = links.uplink.as_str();
+    let egress = format!("iifname \"{tap}\" ");
+    let ingress = format!("oifname \"{tap}\" ");
+    let grants: Vec<usize> = forward_grants(approval).map(|(index, _)| index).collect();
+    let mut out = String::new();
+    let _ = writeln!(out, "table inet {TABLE} {{}}");
+    let _ = writeln!(out, "delete table inet {TABLE}");
+    let _ = writeln!(out, "table inet {TABLE} {{");
+    declarations(&mut out, end.is_some(), &grants, Instrumentation::default());
+    let _ = writeln!(out, "\tchain forward {{");
+    let _ = writeln!(
+        out,
+        "\t\ttype filter hook forward priority filter; policy drop;"
+    );
+    end_rules(
+        &mut out,
+        end,
+        &egress,
+        Some("everything from the guest is refused"),
+    );
+    end_rules(&mut out, end, &ingress, None);
+    // IPv6 is not forwarded in this preview: refused before any accept.
+    record_drops(&mut out, &egress, false);
+    let _ = writeln!(
+        out,
+        "\t\t{egress}meta nfproto ipv6 counter name \"dropped\" drop"
+    );
+    let _ = writeln!(out, "\t\t{ingress}meta nfproto ipv6 drop");
+    for (index, rule) in forward_grants(approval) {
+        let matches = match_expr(rule, &approval.exclusions(rule));
+        let _ = writeln!(
+            out,
+            "\t\t{egress}oifname \"{uplink}\" {matches} counter name {} accept",
+            crate::grant_use::counter_name(index)
+        );
+    }
+    for (_, rule) in forward_grants(approval) {
+        let _ = writeln!(
+            out,
+            "\t\t{ingress}ct state established,related {} accept",
+            reply_expr(rule, &approval.exclusions(rule))
+        );
+    }
+    record_drops(&mut out, &egress, true);
+    let _ = writeln!(
+        out,
+        "\t\t{egress}counter name \"dropped\" reject with icmpx admin-prohibited"
+    );
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\tchain input {{");
+    let _ = writeln!(
+        out,
+        "\t\ttype filter hook input priority filter; policy drop;"
+    );
+    let _ = writeln!(out, "\t\tiif \"lo\" accept");
+    record_drops(&mut out, &egress, true);
+    let _ = writeln!(out, "\t\t{egress}counter name \"dropped\" drop");
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\tchain output {{");
+    let _ = writeln!(
+        out,
+        "\t\ttype filter hook output priority filter; policy drop;"
+    );
+    let _ = writeln!(out, "\t\toif \"lo\" accept");
+    let _ = writeln!(
+        out,
+        "\t\t{ingress}icmp type destination-unreachable icmp code admin-prohibited accept"
+    );
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "\tchain postrouting {{");
+    let _ = writeln!(
+        out,
+        "\t\ttype nat hook postrouting priority srcnat; policy accept;"
+    );
+    let _ = writeln!(out, "\t\toifname \"{uplink}\" masquerade");
+    let _ = writeln!(out, "\t}}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 /// The rules of the refusal path that record each refused packet before it
 /// is counted: its destination (address, protocol and port) in the drop
 /// set of its family, and its address and protocol in the per-address set.
-fn record_drops(out: &mut String) {
+/// Each rule starts with `prefix` (empty, or an interface match and a
+/// space). Without `ipv4`, only the rules for IPv6.
+fn record_drops(out: &mut String, prefix: &str, ipv4: bool) {
+    if ipv4 {
+        let _ = writeln!(
+            out,
+            "\t\t{prefix}meta nfproto ipv4 meta l4proto {{ tcp, udp }} add @drop4 {{ ip daddr . meta l4proto . th dport }}"
+        );
+        let _ = writeln!(
+            out,
+            "\t\t{prefix}meta nfproto ipv4 meta l4proto != {{ tcp, udp }} add @drop4 {{ ip daddr . meta l4proto . 0 }}"
+        );
+    }
     let _ = writeln!(
         out,
-        "\t\tmeta nfproto ipv4 meta l4proto {{ tcp, udp }} add @drop4 {{ ip daddr . meta l4proto . th dport }}"
+        "\t\t{prefix}meta nfproto ipv6 meta l4proto {{ tcp, udp }} add @drop6 {{ ip6 daddr . meta l4proto . th dport }}"
     );
     let _ = writeln!(
         out,
-        "\t\tmeta nfproto ipv4 meta l4proto != {{ tcp, udp }} add @drop4 {{ ip daddr . meta l4proto . 0 }}"
-    );
-    let _ = writeln!(
-        out,
-        "\t\tmeta nfproto ipv6 meta l4proto {{ tcp, udp }} add @drop6 {{ ip6 daddr . meta l4proto . th dport }}"
-    );
-    let _ = writeln!(
-        out,
-        "\t\tmeta nfproto ipv6 meta l4proto != {{ tcp, udp }} add @drop6 {{ ip6 daddr . meta l4proto . 0 }}"
+        "\t\t{prefix}meta nfproto ipv6 meta l4proto != {{ tcp, udp }} add @drop6 {{ ip6 daddr . meta l4proto . 0 }}"
     );
     // Each in a rule of its own: a full set ends only the rule that adds
     // to it.
+    if ipv4 {
+        let _ = writeln!(
+            out,
+            "\t\t{prefix}meta nfproto ipv4 add @dropaddr4 {{ ip daddr . meta l4proto }}"
+        );
+    }
     let _ = writeln!(
         out,
-        "\t\tmeta nfproto ipv4 add @dropaddr4 {{ ip daddr . meta l4proto }}"
-    );
-    let _ = writeln!(
-        out,
-        "\t\tmeta nfproto ipv6 add @dropaddr6 {{ ip6 daddr . meta l4proto }}"
+        "\t\t{prefix}meta nfproto ipv6 add @dropaddr6 {{ ip6 daddr . meta l4proto }}"
     );
 }
 
@@ -349,18 +624,22 @@ fn contacted_chain(out: &mut String) {
     let _ = writeln!(out, "\t}}");
 }
 
-/// The time rule (with an end time) and the cut rule. Only the output
-/// chain counts what they refuse: what arrives was not sent by the command.
-fn end_rules(out: &mut String, end: Option<i64>, output: bool) {
+/// The time rule (with an end time) and the cut rule, each starting with
+/// `prefix` (empty, or an interface match and a space). With a `note`
+/// they count what they refuse, and the time rule has a comment that ends
+/// in the note. Only what the command sends is counted: what arrives was
+/// not sent by it.
+fn end_rules(out: &mut String, end: Option<i64>, prefix: &str, note: Option<&str>) {
+    let counted = note.is_some();
     let count = |name: &str| {
-        if output {
+        if counted {
             format!(" counter name \"{name}\"")
         } else {
             String::new()
         }
     };
     if let Some(second) = end {
-        if output {
+        if let Some(note) = note {
             let stamp = time::OffsetDateTime::from_unix_timestamp(second)
                 .ok()
                 .and_then(|t| {
@@ -368,14 +647,19 @@ fn end_rules(out: &mut String, end: Option<i64>, output: bool) {
                         .ok()
                 })
                 .unwrap_or_default();
-            let _ = writeln!(
-                out,
-                "\t\t# From {stamp}, when the approval ends, everything but loopback is refused."
-            );
+            let _ = writeln!(out, "\t\t# From {stamp}, when the approval ends, {note}.");
         }
-        let _ = writeln!(out, "\t\tmeta time >= {second}{} drop", count(LATE_COUNTER));
+        let _ = writeln!(
+            out,
+            "\t\t{prefix}meta time >= {second}{} drop",
+            count(LATE_COUNTER)
+        );
     }
-    let _ = writeln!(out, "\t\tmeta mark @{CUT_SET}{} drop", count(CUT_COUNTER));
+    let _ = writeln!(
+        out,
+        "\t\t{prefix}meta mark @{CUT_SET}{} drop",
+        count(CUT_COUNTER)
+    );
 }
 
 /// Packets refused on their way out after the approval ended.
@@ -440,6 +724,27 @@ fn match_expr(rule: &AllowRule, excluded: &[std::net::Ipv4Addr]) -> String {
     };
     format!(
         "{family} daddr {}{except} {proto} dport {}",
+        rule.net, rule.ports
+    )
+}
+
+/// The match of [`match_expr`] on a flow's original destination in
+/// conntrack, so that it holds for the replies of the flow as well: the
+/// address, the edge exclusions, the protocol and the destination port.
+/// IPv4 only.
+fn reply_expr(rule: &AllowRule, excluded: &[std::net::Ipv4Addr]) -> String {
+    let proto = match rule.proto {
+        Proto::Tcp => "tcp",
+        Proto::Udp => "udp",
+    };
+    let except = if excluded.is_empty() {
+        String::new()
+    } else {
+        let list: Vec<String> = excluded.iter().map(ToString::to_string).collect();
+        format!(" ct original ip daddr != {{ {} }}", list.join(", "))
+    };
+    format!(
+        "ct original ip daddr {}{except} ct protocol {proto} ct original proto-dst {}",
         rule.net, rule.ports
     )
 }
@@ -1348,5 +1653,167 @@ mod tests {
         assert!(parse_counters("not json").is_err());
         assert!(parse_counters("{}").is_err());
         assert!(parse_counters(r#"{"nftables": []}"#).is_err());
+    }
+
+    #[test]
+    fn interface_names_are_checked_as_the_kernel_does() {
+        for good in ["tap0", "eth-0.1_x", "a", "abcdefghijklmno", "..."] {
+            assert_eq!(
+                IfName::new(good).map(|n| n.as_str().to_owned()),
+                Ok(good.to_owned())
+            );
+        }
+        for (bad, why) in [
+            ("", IfNameError::Empty),
+            ("abcdefghijklmnop", IfNameError::TooLong { len: 16 }),
+            (".", IfNameError::Dots),
+            ("..", IfNameError::Dots),
+            ("a/b", IfNameError::KernelRefuses { byte: b'/' }),
+            ("a:1", IfNameError::KernelRefuses { byte: b':' }),
+            ("a b", IfNameError::KernelRefuses { byte: b' ' }),
+            ("a\tb", IfNameError::KernelRefuses { byte: b'\t' }),
+            ("a\nb", IfNameError::KernelRefuses { byte: b'\n' }),
+            ("a\u{b}b", IfNameError::KernelRefuses { byte: 0x0b }),
+            ("a\0b", IfNameError::KernelRefuses { byte: 0 }),
+            ("tap\"0", IfNameError::NotWritten { byte: b'"' }),
+            ("tap\\0", IfNameError::NotWritten { byte: b'\\' }),
+            ("tap*", IfNameError::NotWritten { byte: b'*' }),
+            ("t\u{7f}", IfNameError::NotWritten { byte: 0x7f }),
+            ("t\u{e9}", IfNameError::NotWritten { byte: 0xc3 }),
+        ] {
+            assert_eq!(IfName::new(bad), Err(why), "{bad:?}");
+        }
+        assert!(ForwardLinks::new("tap0", "up0").is_ok());
+        assert_eq!(ForwardLinks::new("tap0", "tap0"), Err(IfNameError::Same));
+        assert_eq!(ForwardLinks::new("lo", "up0"), Err(IfNameError::Loopback));
+        assert_eq!(ForwardLinks::new("tap0", "lo"), Err(IfNameError::Loopback));
+        assert_eq!(
+            ForwardLinks::new("tap0", "up 0"),
+            Err(IfNameError::KernelRefuses { byte: b' ' })
+        );
+        assert_eq!(ForwardLinks::new("", "up0"), Err(IfNameError::Empty));
+    }
+
+    fn links() -> ForwardLinks {
+        ForwardLinks::new("tap0", "up0").expect("valid names")
+    }
+
+    fn forward_approval(end: Option<&str>) -> Approval {
+        Approval::new(
+            rules(&[
+                "198.51.100.7:8000/tcp",
+                "192.0.2.0/30:8000-8002/udp",
+                "192.0.2.4/30:53/udp",
+                "[2001:db8::7]:8000/tcp",
+            ]),
+            end.map(|e| EndsAt::parse(e).unwrap_or_else(|e| panic!("{e}"))),
+        )
+    }
+
+    #[test]
+    fn the_forward_gate_puts_the_end_rules_first_and_the_grants_on_the_tap() {
+        let text = render_forward(&forward_approval(Some("2026-12-01T12:34:56Z")), &links());
+        assert_eq!(
+            chain(&text, "forward"),
+            "chain forward {
+		type filter hook forward priority filter; policy drop;
+		# From 2026-12-01T12:34:56Z, when the approval ends, everything from the guest is refused.
+		iifname \"tap0\" meta time >= 1796128496 counter name \"late\" drop
+		iifname \"tap0\" meta mark @cut counter name \"cut\" drop
+		oifname \"tap0\" meta time >= 1796128496 drop
+		oifname \"tap0\" meta mark @cut drop
+		iifname \"tap0\" meta nfproto ipv6 meta l4proto { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . th dport }
+		iifname \"tap0\" meta nfproto ipv6 meta l4proto != { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . 0 }
+		iifname \"tap0\" meta nfproto ipv6 add @dropaddr6 { ip6 daddr . meta l4proto }
+		iifname \"tap0\" meta nfproto ipv6 counter name \"dropped\" drop
+		oifname \"tap0\" meta nfproto ipv6 drop
+		iifname \"tap0\" oifname \"up0\" ip daddr 198.51.100.7 tcp dport 8000 counter name grant_1 accept
+		iifname \"tap0\" oifname \"up0\" ip daddr 192.0.2.0/30 ip daddr != { 192.0.2.0, 192.0.2.3 } udp dport 8000-8002 counter name grant_2 accept
+		iifname \"tap0\" oifname \"up0\" ip daddr 192.0.2.4/30 ip daddr != { 192.0.2.4, 192.0.2.7 } udp dport 53 counter name grant_3 accept
+		oifname \"tap0\" ct state established,related ct original ip daddr 198.51.100.7 ct protocol tcp ct original proto-dst 8000 accept
+		oifname \"tap0\" ct state established,related ct original ip daddr 192.0.2.0/30 ct original ip daddr != { 192.0.2.0, 192.0.2.3 } ct protocol udp ct original proto-dst 8000-8002 accept
+		oifname \"tap0\" ct state established,related ct original ip daddr 192.0.2.4/30 ct original ip daddr != { 192.0.2.4, 192.0.2.7 } ct protocol udp ct original proto-dst 53 accept
+		iifname \"tap0\" meta nfproto ipv4 meta l4proto { tcp, udp } add @drop4 { ip daddr . meta l4proto . th dport }
+		iifname \"tap0\" meta nfproto ipv4 meta l4proto != { tcp, udp } add @drop4 { ip daddr . meta l4proto . 0 }
+		iifname \"tap0\" meta nfproto ipv6 meta l4proto { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . th dport }
+		iifname \"tap0\" meta nfproto ipv6 meta l4proto != { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . 0 }
+		iifname \"tap0\" meta nfproto ipv4 add @dropaddr4 { ip daddr . meta l4proto }
+		iifname \"tap0\" meta nfproto ipv6 add @dropaddr6 { ip6 daddr . meta l4proto }
+		iifname \"tap0\" counter name \"dropped\" reject with icmpx admin-prohibited"
+        );
+        assert_eq!(
+            chain(&text, "input"),
+            "chain input {
+		type filter hook input priority filter; policy drop;
+		iif \"lo\" accept
+		iifname \"tap0\" meta nfproto ipv4 meta l4proto { tcp, udp } add @drop4 { ip daddr . meta l4proto . th dport }
+		iifname \"tap0\" meta nfproto ipv4 meta l4proto != { tcp, udp } add @drop4 { ip daddr . meta l4proto . 0 }
+		iifname \"tap0\" meta nfproto ipv6 meta l4proto { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . th dport }
+		iifname \"tap0\" meta nfproto ipv6 meta l4proto != { tcp, udp } add @drop6 { ip6 daddr . meta l4proto . 0 }
+		iifname \"tap0\" meta nfproto ipv4 add @dropaddr4 { ip daddr . meta l4proto }
+		iifname \"tap0\" meta nfproto ipv6 add @dropaddr6 { ip6 daddr . meta l4proto }
+		iifname \"tap0\" counter name \"dropped\" drop"
+        );
+        assert_eq!(
+            chain(&text, "output"),
+            "chain output {
+		type filter hook output priority filter; policy drop;
+		oif \"lo\" accept
+		oifname \"tap0\" icmp type destination-unreachable icmp code admin-prohibited accept"
+        );
+        assert_eq!(
+            chain(&text, "postrouting"),
+            "chain postrouting {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname \"up0\" masquerade"
+        );
+        // The IPv6 grant is withheld: no counter, no accept.
+        assert!(text.contains("\tcounter grant_3 {}\n"));
+        assert!(!text.contains("grant_4"));
+        assert!(!text.contains("2001:db8"));
+        // The same declarations as the output target's with the same grant
+        // counters.
+        let output = render_instrumented(
+            &forward_approval(Some("2026-12-01T12:34:56Z")),
+            Instrumentation {
+                grant_counters: 3,
+                ..Instrumentation::default()
+            },
+        );
+        let head = |t: &str| t[..t.find("\tchain ").unwrap_or(0)].to_owned();
+        assert_eq!(head(&text), head(&output));
+    }
+
+    #[test]
+    fn the_forward_gate_without_an_end_time_or_grants() {
+        let text = render_forward(&Approval::new(vec![], None), &links());
+        assert_eq!(
+            chain(&text, "forward")
+                .lines()
+                .filter(|l| l.contains("accept")
+                    || l.contains("@cut")
+                    || l.contains("time")
+                    || l.contains("drop\n")
+                    || l.ends_with("drop"))
+                .collect::<Vec<_>>(),
+            [
+                "\t\tiifname \"tap0\" meta mark @cut counter name \"cut\" drop",
+                "\t\toifname \"tap0\" meta mark @cut drop",
+                "\t\tiifname \"tap0\" meta nfproto ipv6 counter name \"dropped\" drop",
+                "\t\toifname \"tap0\" meta nfproto ipv6 drop",
+            ]
+        );
+        // No accept of established traffic by state alone.
+        assert!(!text.contains("established,related accept"));
+        assert!(!text.contains("counter late") && !text.contains("meta time"));
+        assert!(!text.contains("grant_"));
+        // Another TAP and uplink, written where the first ones were.
+        let other = ForwardLinks::new("vm-tap.7", "enp5s0").expect("valid names");
+        let text = render_forward(&forward_approval(None), &other);
+        assert!(!text.contains("tap0") && !text.contains("up0"));
+        assert!(text.contains(
+            "\t\tiifname \"vm-tap.7\" oifname \"enp5s0\" ip daddr 198.51.100.7 tcp dport 8000 counter name grant_1 accept\n"
+        ));
+        assert!(text.contains("\t\toifname \"enp5s0\" masquerade\n"));
     }
 }

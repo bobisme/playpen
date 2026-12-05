@@ -9,7 +9,7 @@ use crate::approval::{AllowRule, Approval, Proto};
 use crate::contacts;
 use crate::ruleset::{
     ADDRESS_SET_SIZE, ADDRESS_SETS, CUT_COUNTER, CUT_MARK, CUT_SET, CUT_SET_SIZE, DROP_SET_SIZE,
-    Instrumentation, LATE_COUNTER, TABLE, end_second,
+    ForwardLinks, Instrumentation, LATE_COUNTER, TABLE, end_second, forward_grants,
 };
 
 /// The time zone `nft` is run in when it lists the table. `nft --json`
@@ -72,10 +72,13 @@ fn prefix(addr: IpAddr, len: u8) -> Value {
     }
 }
 
-/// The time rule, when the approval has an end time, and the cut rule.
-/// Only the output chain counts what they refuse.
-fn end_rules(end: Option<i64>, output: bool) -> Vec<Value> {
-    let counted = |name: &str, mut expr: Vec<Value>| {
+/// The time rule, when the approval has an end time, and the cut rule,
+/// each starting with the matches in `prefix`. Only what the command or
+/// the guest sends is `counted`.
+fn end_rules(end: Option<i64>, prefix: &[Value], output: bool) -> Vec<Value> {
+    let counted = |name: &str, tail: Vec<Value>| {
+        let mut expr = prefix.to_vec();
+        expr.extend(tail);
         if output {
             expr.push(json!({"counter":name}));
         }
@@ -96,16 +99,16 @@ fn end_rules(end: Option<i64>, output: bool) -> Vec<Value> {
     rules
 }
 
-/// The table, its chains (without rules), counters and sets. With
-/// `record_contacts`, also the chain, counter and sets of
-/// [`crate::contacts`].
-fn declarations(timed: bool, with: Instrumentation) -> Table {
+/// The table, its chains (without rules), counters and sets: a grant
+/// counter for each approval index in `grants`. With `record_contacts`,
+/// also the chain, counter and sets of [`crate::contacts`].
+fn declarations(timed: bool, grants: &[usize], with: Instrumentation) -> Table {
     let mut table = Table::default();
     let mut counters = vec![String::from("dropped"), CUT_COUNTER.to_owned()];
     if timed {
         counters.push(LATE_COUNTER.to_owned());
     }
-    counters.extend((0..with.grant_counters).map(crate::grant_use::counter_name));
+    counters.extend(grants.iter().copied().map(crate::grant_use::counter_name));
     if with.record_contacts {
         counters.push(contacts::COUNTER.to_owned());
         table.objects.insert(
@@ -167,11 +170,9 @@ fn declarations(timed: bool, with: Instrumentation) -> Table {
 
 fn expected(approval: &Approval, with: Instrumentation) -> Table {
     let end = end_second(approval);
-    let mut table = declarations(end.is_some(), with);
-    let established = json!([
-        matcher("in", json!({"ct":{"key":"state"}}), [2, 4].map(Value::from).to_vec().into()),
-        {"accept":null}
-    ]);
+    let grants: Vec<usize> = (0..with.grant_counters).collect();
+    let mut table = declarations(end.is_some(), &grants, with);
+    let established = established(&[]);
     let icmp_type = |types: &[u8]| {
         matcher(
             "==",
@@ -200,28 +201,14 @@ fn expected(approval: &Approval, with: Instrumentation) -> Table {
         icmp_type(&[131, 133, 143]),
         {"drop":null}
     ]));
-    output.extend(end_rules(end, true));
+    output.extend(end_rules(end, &[], true));
     output.push(established.clone());
     output.push(neighbour_discovery.clone());
     output.extend(approval.rules().iter().enumerate().map(|(index, rule)| {
         let counter = (index < with.grant_counters).then(|| crate::grant_use::counter_name(index));
         grant(approval, rule, counter.as_deref(), with.record_contacts)
     }));
-    for (family, set) in [("ip", "@drop4"), ("ip6", "@drop6")] {
-        for (operation, port) in [("==", payload("th", "dport")), ("!=", json!(0))] {
-            output.push(json!([
-                matcher(operation, meta("l4proto"), members([json!(6), json!(17)])),
-                {"set":{"op":"add","elem":{"concat":[payload(family,"daddr"),meta("l4proto"),port]},"set":set}}
-            ]));
-        }
-    }
-    // nft prints these without their `meta nfproto` matches, as the
-    // additions in the contacted chain.
-    for (family, set) in [("ip", ADDRESS_SETS[0]), ("ip6", ADDRESS_SETS[1])] {
-        output.push(json!([
-            {"set":{"op":"add","elem":{"concat":[payload(family,"daddr"),meta("l4proto")]},"set":format!("@{set}")}}
-        ]));
-    }
+    output.extend(drop_records(&[]));
     // With --on-drop: the tripwire, and a drop instead of the reject (see
     // `ruleset::render_instrumented`).
     if with.tripwire {
@@ -235,7 +222,7 @@ fn expected(approval: &Approval, with: Instrumentation) -> Table {
     });
     let input = table.chains.get_mut("input").expect("declared input chain");
     input.push(json!([matcher("==", meta("iif"), json!("lo")), {"accept":null}]));
-    input.extend(end_rules(end, false));
+    input.extend(end_rules(end, &[], false));
     if with.record_contacts {
         for (family, answered, reset) in [
             ("ip", contacts::ANSWERED4, contacts::RESET4),
@@ -267,6 +254,48 @@ fn expected(approval: &Approval, with: Instrumentation) -> Table {
     table
 }
 
+/// The accept of established and related traffic, after the matches in
+/// `prefix`.
+fn established(prefix: &[Value]) -> Value {
+    let mut expr = prefix.to_vec();
+    expr.extend([
+        matcher(
+            "in",
+            json!({"ct":{"key":"state"}}),
+            [2, 4].map(Value::from).to_vec().into(),
+        ),
+        json!({"accept":null}),
+    ]);
+    Value::Array(expr)
+}
+
+/// The rules of the refusal path that record a refused packet in the drop
+/// sets and the per-address sets, each after the matches in `prefix`.
+fn drop_records(prefix: &[Value]) -> Vec<Value> {
+    let rule = |tail: Vec<Value>| {
+        let mut expr = prefix.to_vec();
+        expr.extend(tail);
+        Value::Array(expr)
+    };
+    let mut rules = Vec::new();
+    for (family, set) in [("ip", "@drop4"), ("ip6", "@drop6")] {
+        for (operation, port) in [("==", payload("th", "dport")), ("!=", json!(0))] {
+            rules.push(rule(vec![
+                matcher(operation, meta("l4proto"), members([json!(6), json!(17)])),
+                json!({"set":{"op":"add","elem":{"concat":[payload(family,"daddr"),meta("l4proto"),port]},"set":set}}),
+            ]));
+        }
+    }
+    // nft prints these without their `meta nfproto` matches, as the
+    // additions in the contacted chain.
+    for (family, set) in [("ip", ADDRESS_SETS[0]), ("ip6", ADDRESS_SETS[1])] {
+        rules.push(rule(vec![json!(
+            {"set":{"op":"add","elem":{"concat":[payload(family,"daddr"),meta("l4proto")]},"set":format!("@{set}")}}
+        )]));
+    }
+    rules
+}
+
 /// A grant rule: its matches, its counter with `--report-grant-use`, and
 /// `accept`, or with `record_contacts` `goto contacted`.
 fn grant(
@@ -280,33 +309,12 @@ fn grant(
     } else {
         "ip6"
     };
-    let mut expr = vec![matcher(
+    let mut expr = destination(approval, rule, &payload(family, "daddr"));
+    expr.push(matcher(
         "==",
-        payload(family, "daddr"),
-        prefix(rule.net.addr(), rule.net.prefix()),
-    )];
-    let excluded = approval.exclusions(rule);
-    if !excluded.is_empty() {
-        expr.push(matcher(
-            "!=",
-            payload(family, "daddr"),
-            match excluded.as_slice() {
-                [addr] => json!(addr.to_string()),
-                _ => members(excluded.iter().map(|addr| json!(addr.to_string()))),
-            },
-        ));
-    }
-    let protocol = match rule.proto {
-        Proto::Tcp => "tcp",
-        Proto::Udp => "udp",
-    };
-    let (first, last) = (rule.ports.first(), rule.ports.last());
-    let ports = if first == last {
-        json!(first)
-    } else {
-        json!({"range":[first,last]})
-    };
-    expr.push(matcher("==", payload(protocol, "dport"), ports));
+        payload(protocol_name(rule), "dport"),
+        ports(rule),
+    ));
     if let Some(name) = counter {
         expr.push(json!({"counter":name}));
     }
@@ -316,6 +324,49 @@ fn grant(
         expr.push(json!({"accept":null}));
     }
     Value::Array(expr)
+}
+
+/// The matches of `rule`'s address on `left`, and of its edge exclusions.
+fn destination(approval: &Approval, rule: &AllowRule, left: &Value) -> Vec<Value> {
+    let mut expr = vec![matcher(
+        "==",
+        left.clone(),
+        prefix(rule.net.addr(), rule.net.prefix()),
+    )];
+    let excluded = approval.exclusions(rule);
+    if !excluded.is_empty() {
+        expr.push(matcher(
+            "!=",
+            left.clone(),
+            match excluded.as_slice() {
+                [addr] => json!(addr.to_string()),
+                _ => members(excluded.iter().map(|addr| json!(addr.to_string()))),
+            },
+        ));
+    }
+    expr
+}
+
+const fn protocol_name(rule: &AllowRule) -> &'static str {
+    match rule.proto {
+        Proto::Tcp => "tcp",
+        Proto::Udp => "udp",
+    }
+}
+
+/// `rule`'s ports: one port, or a range.
+fn ports(rule: &AllowRule) -> Value {
+    let (first, last) = (rule.ports.first(), rule.ports.last());
+    if first == last {
+        json!(first)
+    } else {
+        json!({"range":[first,last]})
+    }
+}
+
+/// A flow's original destination address in conntrack.
+fn ct_original(key: &str) -> Value {
+    json!({"ct":{"key":key,"dir":"original"}})
 }
 
 fn symbol(value: &mut Value, names: &[(&str, u8)]) {
@@ -402,7 +453,18 @@ fn normalize_expression(expr: &mut Value) {
                     ("mld2-listener-report", 143),
                 ],
             );
-        } else if left == payload("ip", "daddr") || left == payload("ip6", "daddr") {
+        } else if left == meta("nfproto") {
+            symbol(right, &[("ipv4", 2), ("ipv6", 10)]);
+        } else if left == json!({"ct":{"key":"protocol"}}) {
+            symbol(right, &[("tcp", 6), ("udp", 17)]);
+        } else if left == payload("icmp", "type") {
+            symbol(right, &[("destination-unreachable", 3)]);
+        } else if left == payload("icmp", "code") {
+            symbol(right, &[("admin-prohibited", 13)]);
+        } else if left == payload("ip", "daddr")
+            || left == payload("ip6", "daddr")
+            || left == ct_original("ip daddr")
+        {
             if let Some(values) = right
                 .as_object_mut()
                 .filter(|o| o.len() == 1)
@@ -575,7 +637,12 @@ pub fn verify_instrumented(
     let value: Value =
         serde_json::from_str(json).map_err(|e| format!("nft printed invalid JSON: {e}"))?;
     let actual = parse(value)?;
-    let expected = expected(approval, with);
+    compare(&actual, &expected(approval, with))
+}
+
+/// Whether the loaded table is the expected one: the same declarations,
+/// the same chains, and in each the same rules in the same order.
+fn compare(actual: &Table, expected: &Table) -> Result<(), String> {
     if actual.objects != expected.objects {
         return Err("nft table, chains, or accounting declarations differ".into());
     }
@@ -603,6 +670,456 @@ pub fn verify_instrumented(
         }
     }
     Ok(())
+}
+
+/// Whether a family of forwarded traffic was checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Coverage {
+    /// The loaded rules for it were read back and match the approval.
+    Assessed,
+    /// It is not forwarded in this preview. A rule ahead of every accept
+    /// refuses it (from the guest recorded and counted), and the readback
+    /// checks that rule; no grant for it is assessed.
+    NotAssessed,
+}
+
+/// What [`verify_forward`] found in a loaded forward gate.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ForwardReadback {
+    /// IPv4: [`Coverage::Assessed`].
+    pub ipv4: Coverage,
+    /// IPv6: [`Coverage::NotAssessed`].
+    pub ipv6: Coverage,
+    /// The approval indices of the grants the forward chain accepts, each
+    /// by one rule from the TAP to the uplink with its own counter and one
+    /// for the replies of the flows to it.
+    pub grants: Vec<usize>,
+    /// The approval indices of the IPv6 grants, which the gate withholds.
+    pub withheld: Vec<usize>,
+}
+
+/// The table [`crate::ruleset::render_forward`] loads.
+fn expected_forward(approval: &Approval, links: &ForwardLinks) -> Table {
+    let end = end_second(approval);
+    let grants: Vec<usize> = forward_grants(approval).map(|(index, _)| index).collect();
+    let mut table = declarations(end.is_some(), &grants, Instrumentation::default());
+    let tap = links.tap().as_str();
+    let uplink = links.uplink().as_str();
+    let egress = matcher("==", meta("iifname"), json!(tap));
+    let ingress = matcher("==", meta("oifname"), json!(tap));
+    let to_uplink = matcher("==", meta("oifname"), json!(uplink));
+    let forward = table
+        .chains
+        .get_mut("forward")
+        .expect("declared forward chain");
+    forward.extend(end_rules(end, std::slice::from_ref(&egress), true));
+    forward.extend(end_rules(end, std::slice::from_ref(&ingress), false));
+    forward.extend(
+        drop_records(std::slice::from_ref(&egress))
+            .into_iter()
+            .filter(|rule| {
+                let text = rule.to_string();
+                text.contains("\"@drop6\"") || text.contains("\"@dropaddr6\"")
+            }),
+    );
+    let ipv6 = matcher("==", meta("nfproto"), json!(10));
+    forward.push(json!([egress, ipv6, {"counter":"dropped"}, {"drop":null}]));
+    forward.push(json!([ingress, ipv6, {"drop":null}]));
+    forward.extend(
+        wanted_grants(approval, links)
+            .into_iter()
+            .map(|(_, _, rule)| rule),
+    );
+    forward.extend(drop_records(std::slice::from_ref(&egress)));
+    forward.push(json!([egress, {"counter":"dropped"}, {"reject":{"type":"icmpx","expr":3}}]));
+    let input = table.chains.get_mut("input").expect("declared input chain");
+    input.push(json!([matcher("==", meta("iif"), json!("lo")), {"accept":null}]));
+    input.extend(drop_records(std::slice::from_ref(&egress)));
+    input.push(json!([egress, {"counter":"dropped"}, {"drop":null}]));
+    let output = table
+        .chains
+        .get_mut("output")
+        .expect("declared output chain");
+    output.push(json!([matcher("==", meta("oif"), json!("lo")), {"accept":null}]));
+    output.push(json!([
+        ingress,
+        matcher("==", payload("icmp", "type"), json!(3)),
+        matcher("==", payload("icmp", "code"), json!(13)),
+        {"accept":null}
+    ]));
+    table.objects.insert(
+        (String::from("chain"), String::from("postrouting")),
+        json!({"family":"inet","table":TABLE,"name":"postrouting","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}),
+    );
+    table.chains.insert(
+        String::from("postrouting"),
+        vec![json!([to_uplink, {"masquerade":null}])],
+    );
+    table
+}
+
+/// The forward chain's rule that accepts the replies to the TAP of a flow
+/// the guest opened to `rule`, by the flow's original destination.
+fn reply_grant(approval: &Approval, rule: &AllowRule, ingress: &Value) -> Value {
+    let mut expr = vec![
+        ingress.clone(),
+        matcher(
+            "in",
+            json!({"ct":{"key":"state"}}),
+            [2, 4].map(Value::from).to_vec().into(),
+        ),
+    ];
+    expr.extend(destination(approval, rule, &ct_original("ip daddr")));
+    let protocol = match rule.proto {
+        Proto::Tcp => 6,
+        Proto::Udp => 17,
+    };
+    expr.push(matcher(
+        "==",
+        json!({"ct":{"key":"protocol"}}),
+        json!(protocol),
+    ));
+    expr.push(matcher("==", ct_original("proto-dst"), ports(rule)));
+    expr.push(json!({"accept":null}));
+    Value::Array(expr)
+}
+
+/// The forward chain's rule for the grant at `index` of the approval: from
+/// the TAP to the uplink, the grant's matches, its counter, accept.
+fn forward_grant(
+    approval: &Approval,
+    rule: &AllowRule,
+    index: usize,
+    egress: &Value,
+    to_uplink: &Value,
+) -> Value {
+    let counter = crate::grant_use::counter_name(index);
+    let mut expr = vec![egress.clone(), to_uplink.clone()];
+    if let Value::Array(tail) = grant(approval, rule, Some(&counter), false) {
+        expr.extend(tail);
+    }
+    Value::Array(expr)
+}
+
+/// Which way a forward rule's traffic goes, by its match on the TAP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// `iifname TAP`: from the guest.
+    FromGuest,
+    /// `oifname TAP`: to the guest.
+    ToGuest,
+}
+
+impl Way {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::FromGuest => "from the TAP",
+            Self::ToGuest => "to the TAP",
+        }
+    }
+}
+
+/// One loaded rule, as the order and grant checks see it.
+struct Seen<'a> {
+    way: Option<Way>,
+    verdict: Option<&'a str>,
+    cut: bool,
+    late: bool,
+    /// It matches on an IPv6 header field.
+    ipv6: bool,
+    counters: Vec<&'a str>,
+}
+
+fn classify<'a>(rule: &'a Value, tap: &str) -> Seen<'a> {
+    let mut out = Seen {
+        way: None,
+        verdict: None,
+        cut: false,
+        late: false,
+        ipv6: false,
+        counters: Vec::new(),
+    };
+    let (mut from, mut to) = (false, false);
+    for expr in rule.as_array().map_or(&[][..], Vec::as_slice) {
+        let Some(object) = expr.as_object() else {
+            continue;
+        };
+        for (key, body) in object {
+            match key.as_str() {
+                "match" => {
+                    let is = |side: &str, want: &Value| body.get(side) == Some(want);
+                    let eq = is("op", &json!("=="));
+                    if eq && is("left", &meta("iifname")) && is("right", &json!(tap)) {
+                        from = true;
+                    }
+                    if eq && is("left", &meta("oifname")) && is("right", &json!(tap)) {
+                        to = true;
+                    }
+                    if eq && is("left", &meta("mark")) && is("right", &json!(format!("@{CUT_SET}")))
+                    {
+                        out.cut = true;
+                    }
+                    if is("left", &meta("time")) {
+                        out.late = true;
+                    }
+                    if body.pointer("/left/payload/protocol") == Some(&json!("ip6"))
+                        || body
+                            .pointer("/left/ct/key")
+                            .and_then(Value::as_str)
+                            .is_some_and(|key| key.starts_with("ip6"))
+                        || (eq && is("left", &meta("nfproto")) && is("right", &json!(10)))
+                    {
+                        out.ipv6 = true;
+                    }
+                }
+                "counter" => {
+                    if let Some(name) = body.as_str() {
+                        out.counters.push(name);
+                    }
+                }
+                "accept" | "drop" | "reject" | "goto" | "jump" | "queue" | "return"
+                | "continue" => out.verdict = Some(key.as_str()),
+                _ => {}
+            }
+        }
+    }
+    out.way = match (from, to) {
+        (true, false) => Some(Way::FromGuest),
+        (false, true) => Some(Way::ToGuest),
+        _ => None,
+    };
+    out
+}
+
+/// The checks on the loaded forward gate that do not depend on the
+/// expected table: the forward policy is drop ([`check_order`],
+/// [`map_accepts`], [`check_counters`] for the rest).
+fn check_forward(
+    actual: &Table,
+    approval: &Approval,
+    links: &ForwardLinks,
+) -> Result<ForwardReadback, String> {
+    let tap = links.tap().as_str();
+    let forward_chain = actual
+        .objects
+        .get(&(String::from("chain"), String::from("forward")))
+        .ok_or("no forward chain")?;
+    if forward_chain.get("hook") != Some(&json!("forward"))
+        || forward_chain.get("type") != Some(&json!("filter"))
+    {
+        return Err("the forward chain is not a filter on the forward hook".into());
+    }
+    if forward_chain.get("policy") != Some(&json!("drop")) {
+        return Err("the forward chain's policy is not drop".into());
+    }
+    let rules = actual.chains.get("forward").map_or(&[][..], Vec::as_slice);
+    let seen: Vec<Seen<'_>> = rules.iter().map(|rule| classify(rule, tap)).collect();
+    check_order(&seen, approval.ends_at.is_some())?;
+    let wanted = wanted_grants(approval, links);
+    let mut grants = map_accepts(approval, rules, &seen, &wanted)?;
+    check_counters(actual, tap, &wanted)?;
+    grants.sort_unstable();
+    Ok(ForwardReadback {
+        ipv4: Coverage::Assessed,
+        ipv6: Coverage::NotAssessed,
+        grants,
+        withheld: approval
+            .rules()
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| rule.net.addr().is_ipv6())
+            .map(|(index, _)| index)
+            .collect(),
+    })
+}
+
+/// The forward chain's verdicts are accept, drop and reject only; every
+/// accept is bound to one direction of the TAP and matches no IPv6 header
+/// field; and in each direction the cut rule, the time rule when `timed`,
+/// and the refusal of IPv6 come before every accept.
+fn check_order(seen: &[Seen<'_>], timed: bool) -> Result<(), String> {
+    if let Some(at) = seen.iter().position(|r| {
+        r.verdict
+            .is_some_and(|v| !matches!(v, "accept" | "drop" | "reject"))
+    }) {
+        return Err(format!(
+            "forward rule {} has a verdict other than accept, drop or reject",
+            at + 1
+        ));
+    }
+    if let Some(at) = seen
+        .iter()
+        .position(|r| r.verdict == Some("accept") && r.way.is_none())
+    {
+        return Err(format!(
+            "forward rule {} accepts traffic that is not bound to one direction of the TAP",
+            at + 1
+        ));
+    }
+    if let Some(at) = seen
+        .iter()
+        .position(|r| r.verdict == Some("accept") && r.ipv6)
+    {
+        return Err(format!(
+            "forward rule {} accepts IPv6, which the gate does not forward",
+            at + 1
+        ));
+    }
+    for way in [Way::FromGuest, Way::ToGuest] {
+        let first = |test: &dyn Fn(&Seen<'_>) -> bool| {
+            seen.iter().position(|r| r.way == Some(way) && test(r))
+        };
+        let accept = first(&|r| r.verdict == Some("accept"));
+        let mut ends = vec![("cut", first(&|r| r.cut && r.verdict == Some("drop")))];
+        if timed {
+            ends.push(("time", first(&|r| r.late && r.verdict == Some("drop"))));
+        }
+        ends.push((
+            "IPv6 refusal",
+            first(&|r| r.ipv6 && r.verdict == Some("drop")),
+        ));
+        for (what, at) in ends {
+            match (at, accept) {
+                (None, _) => {
+                    return Err(format!("forward has no {what} rule {}", way.name()));
+                }
+                (Some(end), Some(accept)) if accept < end => {
+                    return Err(format!(
+                        "forward rule {}, an accept {}, comes before the {what} rule (rule {})",
+                        accept + 1,
+                        way.name(),
+                        end + 1
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Each IPv4 grant's approval index with its two forward rules: from the
+/// TAP to the uplink, and for the replies to the TAP.
+fn wanted_grants(approval: &Approval, links: &ForwardLinks) -> Vec<(usize, Way, Value)> {
+    let egress = matcher("==", meta("iifname"), json!(links.tap().as_str()));
+    let ingress = matcher("==", meta("oifname"), json!(links.tap().as_str()));
+    let to_uplink = matcher("==", meta("oifname"), json!(links.uplink().as_str()));
+    let mut wanted: Vec<(usize, Way, Value)> = forward_grants(approval)
+        .map(|(index, rule)| {
+            (
+                index,
+                Way::FromGuest,
+                forward_grant(approval, rule, index, &egress, &to_uplink),
+            )
+        })
+        .collect();
+    wanted.extend(
+        forward_grants(approval)
+            .map(|(index, rule)| (index, Way::ToGuest, reply_grant(approval, rule, &ingress))),
+    );
+    wanted
+}
+
+/// The approval index of the grant each accept of the forward chain from
+/// the TAP is. Every accept must be one grant's rule in one direction, and
+/// each grant's rule in each direction must be there once.
+fn map_accepts(
+    approval: &Approval,
+    rules: &[Value],
+    seen: &[Seen<'_>],
+    wanted: &[(usize, Way, Value)],
+) -> Result<Vec<usize>, String> {
+    let mut found: Vec<(usize, Way)> = Vec::new();
+    for (at, rule) in rules.iter().enumerate() {
+        if seen[at].verdict != Some("accept") {
+            continue;
+        }
+        let (index, way) = wanted
+            .iter()
+            .find(|(_, _, want)| want == rule)
+            .map(|(index, way, _)| (*index, *way))
+            .ok_or_else(|| format!("forward rule {} accepts what no grant approves", at + 1))?;
+        if found.contains(&(index, way)) {
+            return Err(format!(
+                "forward rule {} accepts grant {} again",
+                at + 1,
+                index + 1
+            ));
+        }
+        found.push((index, way));
+    }
+    if let Some((index, way, _)) = wanted
+        .iter()
+        .find(|(index, way, _)| !found.contains(&(*index, *way)))
+    {
+        let rule = approval.rules().get(*index).map(ToString::to_string);
+        let what = match way {
+            Way::FromGuest => "no accept from the TAP",
+            Way::ToGuest => "no accept of its replies to the TAP",
+        };
+        return Err(format!(
+            "grant {} ({}) has {what} in the forward chain",
+            index + 1,
+            rule.unwrap_or_default()
+        ));
+    }
+    Ok(found
+        .into_iter()
+        .filter(|(_, way)| *way == Way::FromGuest)
+        .map(|(index, _)| index)
+        .collect())
+}
+
+/// Every counter in the forward and input chains is on traffic from the
+/// TAP: the time and cut counters on their rules, `dropped` on a refusal,
+/// and a grant's counter on that grant's rule only.
+fn check_counters(actual: &Table, tap: &str, wanted: &[(usize, Way, Value)]) -> Result<(), String> {
+    for chain in ["forward", "input"] {
+        let rules = actual.chains.get(chain).map_or(&[][..], Vec::as_slice);
+        for (at, rule) in rules.iter().enumerate() {
+            let s = classify(rule, tap);
+            for name in &s.counters {
+                let bound = s.way == Some(Way::FromGuest)
+                    && match *name {
+                        LATE_COUNTER => s.late,
+                        CUT_COUNTER => s.cut,
+                        "dropped" => matches!(s.verdict, Some("drop" | "reject")),
+                        other => wanted.iter().any(|(index, _, want)| {
+                            crate::grant_use::counter_name(*index) == other && want == rule
+                        }),
+                    };
+                if !bound {
+                    return Err(format!(
+                        "{chain} rule {} counts {name} on traffic it is not bound to",
+                        at + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify the loaded forward gate against `approval` and `links`.
+///
+/// First the checks of policy, order, grants and counters on the loaded
+/// rules alone, then the whole table against the one
+/// [`crate::ruleset::render_forward`] renders.
+///
+/// # Errors
+/// When nft's JSON is invalid, unsupported, or differs from the approval.
+pub fn verify_forward(
+    json: &str,
+    approval: &Approval,
+    links: &ForwardLinks,
+) -> Result<ForwardReadback, String> {
+    let value: Value =
+        serde_json::from_str(json).map_err(|e| format!("nft printed invalid JSON: {e}"))?;
+    let actual = parse(value)?;
+    let found = check_forward(&actual, approval, links)?;
+    compare(&actual, &expected_forward(approval, links))?;
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -1055,5 +1572,412 @@ mod tests {
                 "[\"192.0.2.3\", \"192.0.2.0\"]",
             );
         verify_policy(&equivalent, &approval()).expect("equivalent ruleset");
+    }
+
+    const FORWARD: &str = include_str!("../tests/fixtures/nft/forward.json");
+    const FORWARD_NUMERIC: &str = include_str!("../tests/fixtures/nft/forward-numeric.json");
+
+    fn forward_approval(end: Option<&str>) -> Approval {
+        let rules = [
+            "198.51.100.7:8000/tcp",
+            "192.0.2.0/30:8000-8002/udp",
+            "192.0.2.4/30:53/udp",
+            "[2001:db8::7]:8000/tcp",
+        ]
+        .map(|spec| parse_allow(spec).expect("valid fixture grant"));
+        Approval::new(
+            rules.to_vec(),
+            end.map(|e| EndsAt::parse(e).expect("valid fixture end")),
+        )
+    }
+
+    fn timed() -> Approval {
+        forward_approval(Some("2026-12-01T12:34:56Z"))
+    }
+
+    fn links() -> ForwardLinks {
+        ForwardLinks::new("tap0", "up0").expect("valid names")
+    }
+
+    fn forward(json: &str) -> Result<ForwardReadback, String> {
+        verify_forward(json, &timed(), &links())
+    }
+
+    /// The line of the forward rule with nft handle `handle`.
+    fn rule_line(json: &str, handle: u32) -> &str {
+        let needle = format!("\"chain\": \"forward\", \"handle\": {handle},");
+        json.lines()
+            .find(|l| l.contains(&needle))
+            .unwrap_or_else(|| panic!("no forward rule {handle}"))
+    }
+
+    /// The fixture with forward rule `handle` moved to just before rule
+    /// `before`.
+    fn moved(handle: u32, before: u32) -> String {
+        let line = rule_line(FORWARD, handle);
+        let without = FORWARD.replacen(&format!("{line}\n"), "", 1);
+        let anchor = rule_line(FORWARD, before);
+        let out = without.replacen(&format!("{anchor}\n"), &format!("{line}\n{anchor}\n"), 1);
+        assert_ne!(FORWARD, out);
+        out
+    }
+
+    #[test]
+    fn readback_of_the_recorded_forward_gate_matches() {
+        let want = ForwardReadback {
+            ipv4: Coverage::Assessed,
+            ipv6: Coverage::NotAssessed,
+            grants: vec![0, 1, 2],
+            withheld: vec![3],
+        };
+        assert_eq!(forward(FORWARD), Ok(want.clone()));
+        assert_eq!(forward(FORWARD_NUMERIC), Ok(want));
+        // The two targets are told apart.
+        assert!(verify_policy(FORWARD, &timed()).is_err());
+        assert!(verify_forward(UNTIL, &until("2026-12-01T12:34:56Z"), &links()).is_err());
+        // Another TAP, another uplink, another end, no end.
+        for other in [
+            ForwardLinks::new("tap1", "up0").expect("valid names"),
+            ForwardLinks::new("tap0", "up1").expect("valid names"),
+        ] {
+            assert!(verify_forward(FORWARD, &timed(), &other).is_err());
+        }
+        assert!(
+            verify_forward(
+                FORWARD,
+                &forward_approval(Some("2026-12-01T12:34:57Z")),
+                &links()
+            )
+            .is_err()
+        );
+        assert!(verify_forward(FORWARD, &forward_approval(None), &links()).is_err());
+    }
+
+    /// The fixture with the line `line` added just before forward rule
+    /// `before`.
+    fn inserted(line: &str, before: u32) -> String {
+        let anchor = rule_line(FORWARD, before);
+        let out = FORWARD.replacen(&format!("{anchor}\n"), &format!("{line}\n{anchor}\n"), 1);
+        assert_ne!(FORWARD, out);
+        out
+    }
+
+    /// The fixture without forward rule `handle`.
+    fn removed(handle: u32) -> String {
+        let line = rule_line(FORWARD, handle);
+        FORWARD.replacen(&format!("{line}\n"), "", 1)
+    }
+
+    /// The accept of established traffic by state alone, as the first
+    /// shape of the gate had it, in direction `key` (`iifname` or
+    /// `oifname`).
+    fn by_state(key: &str) -> String {
+        format!(
+            "  {{\"rule\": {{\"family\": \"inet\", \"table\": \"playpen\", \"chain\": \"forward\", \"handle\": 90, \"expr\": [{{\"match\": {{\"op\": \"==\", \"left\": {{\"meta\": {{\"key\": \"{key}\"}}}}, \"right\": \"tap0\"}}}}, {{\"match\": {{\"op\": \"in\", \"left\": {{\"ct\": {{\"key\": \"state\"}}}}, \"right\": [\"established\", \"related\"]}}}}, {{\"accept\": null}}]}}}},"
+        )
+    }
+
+    #[test]
+    fn an_accept_by_state_alone_is_refused() {
+        // The first shape: established and related accepted by state
+        // alone, after the end rules. Ahead of the IPv6 refusal it is
+        // refused by order; after it, as no grant's rule.
+        assert_eq!(
+            forward(&inserted(&by_state("iifname"), 21)),
+            Err(
+                "forward rule 5, an accept from the TAP, comes before the IPv6 refusal rule (rule 9)"
+                    .into()
+            )
+        );
+        assert_eq!(
+            forward(&inserted(&by_state("iifname"), 27)),
+            Err("forward rule 10 accepts what no grant approves".into())
+        );
+        assert_eq!(
+            forward(&inserted(&by_state("oifname"), 27)),
+            Err("forward rule 10 accepts what no grant approves".into())
+        );
+        // A reply accept that is not limited to established and related.
+        let line = rule_line(FORWARD, 32);
+        let any_state = FORWARD.replacen(
+            line,
+            &line.replacen(
+                "{\"match\": {\"op\": \"in\", \"left\": {\"ct\": {\"key\": \"state\"}}, \"right\": [\"established\", \"related\"]}}, ",
+                "",
+                1,
+            ),
+            1,
+        );
+        assert_ne!(FORWARD, any_state);
+        assert_eq!(
+            forward(&any_state),
+            Err("forward rule 13 accepts what no grant approves".into())
+        );
+    }
+
+    #[test]
+    fn an_accept_before_the_end_rules_is_refused() {
+        // A reply accept above the end rules.
+        assert_eq!(
+            forward(&moved(32, 16)),
+            Err("forward rule 1, an accept to the TAP, comes before the cut rule (rule 5)".into())
+        );
+        // Grant 1 above them.
+        assert_eq!(
+            forward(&moved(27, 16)),
+            Err(
+                "forward rule 1, an accept from the TAP, comes before the cut rule (rule 3)".into()
+            )
+        );
+    }
+
+    #[test]
+    fn the_cut_or_time_rule_after_an_accept_is_refused() {
+        // The cut rule from the TAP after grant 1.
+        assert_eq!(
+            forward(&moved(17, 29)),
+            Err(
+                "forward rule 9, an accept from the TAP, comes before the cut rule (rule 10)"
+                    .into()
+            )
+        );
+        // The time rule to the TAP after the first reply accept.
+        assert_eq!(
+            forward(&moved(18, 34)),
+            Err(
+                "forward rule 12, an accept to the TAP, comes before the time rule (rule 13)"
+                    .into()
+            )
+        );
+        // No cut rule to the TAP at all.
+        assert_eq!(
+            forward(&removed(19)),
+            Err("forward has no cut rule to the TAP".into())
+        );
+    }
+
+    #[test]
+    fn the_ipv6_refusal_must_come_before_every_accept() {
+        assert_eq!(
+            forward(&removed(25)),
+            Err("forward has no IPv6 refusal rule from the TAP".into())
+        );
+        assert_eq!(
+            forward(&removed(26)),
+            Err("forward has no IPv6 refusal rule to the TAP".into())
+        );
+        assert_eq!(
+            forward(&moved(25, 29)),
+            Err(
+                "forward rule 9, an accept from the TAP, comes before the IPv6 refusal rule (rule 10)"
+                    .into()
+            )
+        );
+        assert_eq!(
+            forward(&moved(26, 34)),
+            Err(
+                "forward rule 12, an accept to the TAP, comes before the IPv6 refusal rule (rule 13)"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn a_grant_left_out_or_widened_is_refused() {
+        assert_eq!(
+            forward(&removed(29)),
+            Err(
+                "grant 2 (192.0.2.0/30:8000-8002/udp) has no accept from the TAP in the forward chain"
+                    .into()
+            )
+        );
+        assert_eq!(
+            forward(&removed(34)),
+            Err(
+                "grant 2 (192.0.2.0/30:8000-8002/udp) has no accept of its replies to the TAP in the forward chain"
+                    .into()
+            )
+        );
+        // An extra port on grant 1, and on its replies.
+        let wider = FORWARD.replacen(
+            "\"right\": 8000}}, {\"counter\": \"grant_1\"}",
+            "\"right\": {\"range\": [8000, 8001]}}}, {\"counter\": \"grant_1\"}",
+            1,
+        );
+        assert_ne!(FORWARD, wider);
+        assert_eq!(
+            forward(&wider),
+            Err("forward rule 10 accepts what no grant approves".into())
+        );
+        let wider = FORWARD.replacen(
+            "\"dir\": \"original\"}}, \"right\": 8000}}",
+            "\"dir\": \"original\"}}, \"right\": {\"range\": [8000, 8001]}}}",
+            1,
+        );
+        assert_ne!(FORWARD, wider);
+        assert_eq!(
+            forward(&wider),
+            Err("forward rule 13 accepts what no grant approves".into())
+        );
+        // The edges of grant 2 no longer excluded.
+        let edges = FORWARD.replacen(
+            "{\"match\": {\"op\": \"!=\", \"left\": {\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": {\"set\": [\"192.0.2.0\", \"192.0.2.3\"]}}}, ",
+            "",
+            1,
+        );
+        assert_ne!(FORWARD, edges);
+        assert_eq!(
+            forward(&edges),
+            Err("forward rule 11 accepts what no grant approves".into())
+        );
+        // The withheld IPv6 grant accepted.
+        let v6 = FORWARD.replacen(
+            "{\"payload\": {\"protocol\": \"ip\", \"field\": \"daddr\"}}, \"right\": \"198.51.100.7\"",
+            "{\"payload\": {\"protocol\": \"ip6\", \"field\": \"daddr\"}}, \"right\": \"2001:db8::7\"",
+            1,
+        );
+        assert_ne!(FORWARD, v6);
+        assert_eq!(
+            forward(&v6),
+            Err("forward rule 10 accepts IPv6, which the gate does not forward".into())
+        );
+        // Grant 1 twice.
+        let line = rule_line(FORWARD, 27);
+        let twice = FORWARD.replacen(&format!("{line}\n"), &format!("{line}\n{line}\n"), 1);
+        assert_eq!(
+            forward(&twice),
+            Err("forward rule 11 accepts grant 1 again".into())
+        );
+    }
+
+    #[test]
+    fn a_forward_policy_of_accept_is_refused() {
+        let open = FORWARD.replacen(
+            "\"hook\": \"forward\", \"prio\": 0, \"policy\": \"drop\"",
+            "\"hook\": \"forward\", \"prio\": 0, \"policy\": \"accept\"",
+            1,
+        );
+        assert_ne!(FORWARD, open);
+        assert_eq!(
+            forward(&open),
+            Err("the forward chain's policy is not drop".into())
+        );
+    }
+
+    #[test]
+    fn accepts_and_counters_are_bound_to_the_tap_and_its_direction() {
+        let tap = "{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"iifname\"}}, \"right\": \"tap0\"}}, ";
+        // Grant 1 from any interface.
+        let line = rule_line(FORWARD, 27);
+        let unbound = FORWARD.replacen(line, &line.replacen(tap, "", 1), 1);
+        assert_ne!(FORWARD, unbound);
+        assert_eq!(
+            forward(&unbound),
+            Err(
+                "forward rule 10 accepts traffic that is not bound to one direction of the TAP"
+                    .into()
+            )
+        );
+        // Grant 1 from the uplink to the TAP.
+        let reversed = FORWARD.replacen(
+            line,
+            &line
+                .replacen(
+                    "\"iifname\"}}, \"right\": \"tap0\"",
+                    "\"iifname\"}}, \"right\": \"up0\"",
+                    1,
+                )
+                .replacen(
+                    "\"oifname\"}}, \"right\": \"up0\"",
+                    "\"oifname\"}}, \"right\": \"tap0\"",
+                    1,
+                ),
+            1,
+        );
+        assert_ne!(FORWARD, reversed);
+        assert_eq!(
+            forward(&reversed),
+            Err("forward rule 10 accepts what no grant approves".into())
+        );
+        // The cut counter on traffic to the guest.
+        let line = rule_line(FORWARD, 19);
+        let counted = FORWARD.replacen(
+            line,
+            &line.replacen(
+                "{\"drop\": null}",
+                "{\"counter\": \"cut\"}, {\"drop\": null}",
+                1,
+            ),
+            1,
+        );
+        assert_ne!(FORWARD, counted);
+        assert_eq!(
+            forward(&counted),
+            Err("forward rule 4 counts cut on traffic it is not bound to".into())
+        );
+        // The refusal counted without being refused.
+        let unrefused = FORWARD.replacen(
+            "{\"counter\": \"dropped\"}, {\"reject\": {\"type\": \"icmpx\", \"expr\": \"admin-prohibited\"}}",
+            "{\"counter\": \"dropped\"}",
+            1,
+        );
+        assert_ne!(FORWARD, unrefused);
+        assert_eq!(
+            forward(&unrefused),
+            Err("forward rule 22 counts dropped on traffic it is not bound to".into())
+        );
+        // Grant 2's counter on grant 1.
+        let swapped = FORWARD.replacen(
+            "{\"counter\": \"grant_1\"}",
+            "{\"counter\": \"grant_2\"}",
+            1,
+        );
+        assert_ne!(FORWARD, swapped);
+        assert!(forward(&swapped).is_err());
+        // A verdict that leaves the chain.
+        let jump = FORWARD.replacen(
+            "{\"counter\": \"grant_1\"}, {\"accept\": null}",
+            "{\"counter\": \"grant_1\"}, {\"jump\": {\"target\": \"output\"}}",
+            1,
+        );
+        assert_ne!(FORWARD, jump);
+        assert_eq!(
+            forward(&jump),
+            Err("forward rule 10 has a verdict other than accept, drop or reject".into())
+        );
+    }
+
+    #[test]
+    fn the_rest_of_the_table_is_compared_whole() {
+        // Masquerade on the TAP instead of the uplink; ICMP errors of any
+        // kind to the TAP; no records of refused packets to the gateway;
+        // the IPv6 refusal uncounted. These pass the order, grant and
+        // counter checks and fail the comparison.
+        for (from, to, error) in [
+            (
+                "{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"up0\"}}, {\"masquerade\": null}",
+                "{\"match\": {\"op\": \"==\", \"left\": {\"meta\": {\"key\": \"oifname\"}}, \"right\": \"tap0\"}}, {\"masquerade\": null}",
+                "postrouting rule 1 differs",
+            ),
+            (
+                "{\"match\": {\"op\": \"==\", \"left\": {\"payload\": {\"protocol\": \"icmp\", \"field\": \"code\"}}, \"right\": 13}}, ",
+                "",
+                "output rule 2 differs",
+            ),
+            (
+                "\"set\": \"@dropaddr4\"}}]}},\n  {\"rule\": {\"family\": \"inet\", \"table\": \"playpen\", \"chain\": \"input\"",
+                "\"set\": \"@dropaddr6\"}}]}},\n  {\"rule\": {\"family\": \"inet\", \"table\": \"playpen\", \"chain\": \"input\"",
+                "input rule 6 differs",
+            ),
+            (
+                "\"right\": \"ipv6\"}}, {\"counter\": \"dropped\"}, {\"drop\": null}",
+                "\"right\": \"ipv6\"}}, {\"drop\": null}",
+                "forward rule 8 differs",
+            ),
+        ] {
+            let altered = FORWARD.replacen(from, to, 1);
+            assert_ne!(FORWARD, altered, "{from}");
+            assert_eq!(forward(&altered), Err(error.into()), "{from}");
+        }
     }
 }

@@ -90,3 +90,24 @@ as well (`cut` and `stop` render the same table). It differs from
 `contacts.json` only in the size of the `cut` set, the addition to it
 before the `dropped` counter, and `drop` in place of the reject: the two
 options change separate parts of the table.
+
+`forward.json` and `forward-numeric.json` are the forward gate
+(`ruleset::render_forward`, bn-1vnc) for TAP `tap0`, uplink `up0` and the
+approval `198.51.100.7:8000/tcp`, `192.0.2.0/30:8000-8002/udp`,
+`192.0.2.4/30:53/udp`, `[2001:db8::7]:8000/tcp` ending
+2026-12-01T12:34:56Z. They were recorded again on 2026-12-05, when the
+accept of established traffic by state alone was replaced by the IPv6
+refusal and one reply rule per grant, on Linux 7.3.6-arch1-2 with
+nftables 1.1.7, loaded with `nft -f` and listed with
+`TZ=UTC0 nft --json list table inet playpen` (and `--numeric`) in
+`unshare -Urn`, one record per line. The IPv6 grant has no rule and no
+counter. nft prints `meta nfproto ipv6` as `"ipv6"` (`10` with
+`--numeric`); `ct protocol tcp` as `{"ct": {"key": "protocol"}}` with
+`"tcp"` (`6`), and `ct original ip daddr` and `ct original proto-dst` with
+`"dir": "original"`; the output chain's `icmp type
+destination-unreachable` by name (`3` with `--numeric`) and `icmp code
+admin-prohibited` as `13` in both; the masquerade as
+`{"masquerade": null}`; and the NAT chain with `"prio": 100`. It prints
+the rules that add to the drop sets without their `meta nfproto` matches,
+as in the output chain. The comparator reads these.
+`tests/forward_gate.rs` loads the gate for random approvals the same way.
