@@ -153,12 +153,24 @@ fn cut_hid_drops(v: &Value) -> bool {
     }
 }
 
-/// A full report as inert JSON: at most 1 MiB, of the 0.1.0 or 0.2.0
-/// schema (0.2.0 adds only the optional `pass.broker`).
+/// Whether a report's `playpen_version` names a schema this build reads:
+/// 0.1.0, or 0.2.N for a decimal N without a leading zero.
+fn known_schema(version: &str) -> bool {
+    version == "0.1.0"
+        || version.strip_prefix("0.2.").is_some_and(|patch| {
+            !patch.is_empty()
+                && patch.bytes().all(|b| b.is_ascii_digit())
+                && (patch == "0" || !patch.starts_with('0'))
+        })
+}
+
+/// A full report as inert JSON: at most 1 MiB, of the 0.1.0 or a 0.2
+/// schema (0.2.0 adds only the optional `pass.broker`; a patch release
+/// keeps its minor release's schema).
 ///
 /// # Errors
 /// When the file cannot be read, is too large, is not JSON, or is not a
-/// full 0.1.0 or 0.2.0 report.
+/// full 0.1.0 or 0.2.N report.
 pub fn read_report(path: &Path) -> Result<Value, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
@@ -169,7 +181,7 @@ pub fn read_report(path: &Path) -> Result<Value, String> {
         return Err("report exceeds 1 MiB".into());
     }
     let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-    if !matches!(v["playpen_version"].as_str(), Some("0.1.0" | "0.2.0")) {
+    if !v["playpen_version"].as_str().is_some_and(known_schema) {
         return Err("unsupported or reduced report schema".into());
     }
     Ok(v)
@@ -463,6 +475,38 @@ fn print(result: &Comparison, format: Format) {
         }
         for name in &result.unmapped_lookups_no_longer_observed {
             outln!("lookup without --host no longer observed: {name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::known_schema;
+
+    #[test]
+    fn reads_this_build_s_own_reports() {
+        assert!(known_schema(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn reads_0_1_0_and_every_0_2_patch_only() {
+        for v in ["0.1.0", "0.2.0", "0.2.1", "0.2.10"] {
+            assert!(known_schema(v), "{v}");
+        }
+        for v in [
+            "",
+            "0.1.1",
+            "0.2",
+            "0.2.",
+            "0.2.01",
+            "0.2.1-rc1",
+            "0.2.+1",
+            "0.2.1 ",
+            "0.3.0",
+            "1.0.0",
+            "0.20.0",
+        ] {
+            assert!(!known_schema(v), "{v}");
         }
     }
 }

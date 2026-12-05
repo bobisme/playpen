@@ -912,8 +912,10 @@ binary (static, built for `x86_64-unknown-linux-musl`), the AppArmor profile
 `apparmor/qualify-with-test-profile.sh` that loads it only while a command
 runs (see [Qualify on
 Ubuntu](#qualify-on-ubuntu-the-test-only-profile)), `REVISION` (the commit
-it was built from) and `SHA256SUMS`. None is published yet: `packaging/build-release.sh` builds
-one from a clean checkout and prints its digest. Get the tarball's
+it was built from) and `SHA256SUMS`. Releases are published on the
+[GitHub releases page](https://github.com/bobisme/playpen/releases);
+`packaging/build-release.sh` also builds one from a clean checkout and
+prints its digest. Get the tarball's
 SHA-256 from a source you trust apart from the download. Then, in the
 directory that holds the download, copy the tarball into a new directory
 only you can write, check that copy and install from it. The commands
@@ -922,11 +924,11 @@ extracted or installed:
 
 ```sh
 d=$(mktemp -d) &&
-  cp playpen-0.2.0-x86_64-linux-musl.tar.gz "$d/" &&
+  cp playpen-0.2.1-x86_64-linux-musl.tar.gz "$d/" &&
   cd "$d" &&
-  echo 'SHA256  playpen-0.2.0-x86_64-linux-musl.tar.gz' | sha256sum -c &&
-  tar -xzf playpen-0.2.0-x86_64-linux-musl.tar.gz &&
-  cd playpen-0.2.0-x86_64-linux-musl &&
+  echo 'SHA256  playpen-0.2.1-x86_64-linux-musl.tar.gz' | sha256sum -c &&
+  tar -xzf playpen-0.2.1-x86_64-linux-musl.tar.gz &&
+  cd playpen-0.2.1-x86_64-linux-musl &&
   sha256sum -c SHA256SUMS &&
   sudo install -m 0755 playpen /usr/local/bin/playpen
 ```
@@ -942,7 +944,7 @@ it in place of the `sha256sum -c` line that names the tarball, with the
 checkout's path (here `CHECKOUT`) written out:
 
 ```sh
-  CHECKOUT/packaging/verify-release.sh "$d/playpen-0.2.0-x86_64-linux-musl.tar.gz" SHA256 REVISION &&
+  CHECKOUT/packaging/verify-release.sh "$d/playpen-0.2.1-x86_64-linux-musl.tar.gz" SHA256 REVISION &&
 ```
 
 It runs nothing from the tarball. A pass proves that the tarball has

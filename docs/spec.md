@@ -2613,8 +2613,8 @@ stops can themselves disclose information, including timing-related behavior.
 
 ### Offline report comparison
 
-`playpen compare BEFORE AFTER [--format json]` reads full 0.1.0 and 0.2.0
-reports as inert data (0.2.0 adds only `pass.broker`) (at most 1 MiB each). It compares effective grants, network, host
+`playpen compare BEFORE AFTER [--format json]` reads full 0.1.0 and 0.2.N
+reports as inert data (0.2.0 adds only `pass.broker`; a patch release keeps its schema) (at most 1 MiB each). It compares effective grants, network, host
 mappings (an entry from `--pass-hosts` counts as its `NAME=ADDR`), exposed
 sockets, display and socket guard independently of observed
 blocked endpoint tuples. Packet counts do not themselves trigger changes.
@@ -2660,7 +2660,7 @@ input is invalid. When new observations and a policy change coexist, exit
 playpen suggest REPORT [--format text|pretty|json]
 ```
 
-Reads one full 0.1.0 or 0.2.0 report as inert data (at most 1 MiB), as `compare`
+Reads one full 0.1.0 or 0.2.N report as inert data (at most 1 MiB), as `compare`
 does, and prints the narrowest options that admit what the report's
 `contacted` lists:
 
@@ -2725,7 +2725,7 @@ report has no `contacted` field (the run was without `--report-contacts`),
 when `contacted` is null (the record is unavailable; the message gives
 `contacted_error`), or when `truncated` is not `false`. It is
 `invalid-report` when the file cannot be read, is larger than 1 MiB, is
-not JSON or not a full 0.1.0 or 0.2.0 report (a shareable report is not), when a
+not JSON or not a full 0.1.0 or 0.2.N report (a shareable report is not), when a
 destination is not exactly an address, `tcp` or `udp`, a port, a packet
 count and (when the entry has them) the flags `answered` and `reset`, when a destination is listed twice, when a destination is not
 admitted by `allowed`, or when `allowed` or `hosts` does not parse.

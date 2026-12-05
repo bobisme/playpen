@@ -464,7 +464,7 @@ fn pass_broker_is_listed_and_version_names_the_capability() {
         assert!(workflow.contains(op), "{op}: {workflow}");
     }
     let version = json(&invoke(&["version", "--format", "json"], None).stdout);
-    assert_eq!(version["version"], "0.2.0", "{version}");
+    assert_eq!(version["version"], "0.2.1", "{version}");
     assert_eq!(
         version["capabilities"],
         serde_json::json!(["pass-broker-v1"])

@@ -1532,6 +1532,134 @@ Serial logs (SHA-256): `arch-install`
 `arch-launchbench`
 `dbac09948618260cd5deeecf2407977eba6c9520ea12e3c9a0d128bdf32896ff`.
 
+## 11. The 0.2.1 release candidate (bn-2n6v)
+
+0.2.1 is v0.2.0 (`e62d660`) with bn-6f33 (`cleanup` counts every live
+native run), bn-2lta (`--events-fd` keeps up to 1 MiB for a slow reader)
+and `84f2d91` (`compare` and `suggest` read reports of every 0.2 patch
+release). Before that fix, the full suite at the version bump failed 8
+tests in `contacts`, `on_drop` and `run`: `suggest` refused the build's
+own reports (`unsupported or reduced report schema`).
+
+An earlier candidate, of `f8ffad3` (tarball `dc043e5c…`, binary
+`eb64363d…`), was built and checked on 2026-12-04, but its guest stages
+could not run: the second source of the Ubuntu cloud image key,
+`git.launchpad.net/…/ubuntu-cloudimage-keyring.gpg`, answered `403`.
+The branch was then rebased onto main `b327b3b` (the observer modules
+and docs). On 2026-12-05 the candidate was built again at the rebased
+revision, and every gate below ran on it, on the Arch development host
+(7.3.6-arch1-2, rustc 1.100.0) and in its guests.
+
+| What | Value |
+|---|---|
+| Revision | `95ff033620ec21808c214d74cfb8c3c13e24366d` |
+| Tarball `playpen-0.2.1-x86_64-linux-musl.tar.gz` | `098db68d94c53e51a3331333a4b173cc00d3eaf20620bb3b06227b3db2ee9591` |
+| `playpen` | `dce47f6d6e57f85777e149adfa3dad78e9197b6ca5a258658609b5b8e13f0ebe` |
+| `apparmor/playpen` | `c7ea1a2dd5b88c27e909b3aea2669fcab5021fe5118162625dfd21fd7c9cac1a` (as in 0.2.0) |
+
+On the host, at that revision:
+- `packaging/build-release.sh --out DIR`, twice, each in its own clean
+  clone: exit 0 each, both printed `sha256 098db68d…`, and the two
+  tarballs are byte-identical (`cmp`). `verify-release.sh` with that
+  digest and the revision: exit 0, `verify-release: OK
+  playpen-0.2.1-x86_64-linux-musl sha256 098db68d… (REVISION claims
+  95ff033…; playpen is static musl)`. The binary says `playpen 0.2.1`.
+- `packaging/test-release.sh` in a third clean clone: exit 0, `the two
+  tarballs are byte-identical`, both with the digests above, 12
+  planted negatives `refused as expected`, `the payload did not run`,
+  `all checks passed`.
+- `cargo test --offline --locked --no-fail-fast`: exit 0; 760 passed,
+  0 failed, 13 ignored.
+- The native suite (`tests/native.rs`), eight copies at once with two
+  test threads each, `PLAYPEN_BIN` the candidate's binary: each exit 0,
+  94 passed, 0 failed, 1 ignored, no `SKIPPED`. The host's load average
+  was 11.5 at the start and 11.4 at the end.
+- The published v0.2.0 tarball, build A below: `verify-release.sh` with
+  `f877a8b7…de753` and `e62d660`: exit 0, `playpen is static musl`.
+
+Guest inputs: `run.sh DIR fetch verify workload-fetch`, into a new
+directory, exit 0. Both Ubuntu keys came from both sources again. 148
+Arch package signatures good; both cloud images `OK` against their
+signed sums; 26.04 46 and 26.10 40 packages matched their signed
+indexes. The 26.04 image had changed since section 9: `28e6cfe7…`, was
+`7b90593f…`; 26.10 is `6a412b88…`, as in section 9. `arch-install`
+(exit 0) made a new Arch disk, `909fd1e9…`, from the medium and 142
+signed packages, on 7.3.6-arch1-2.
+
+**Launch bench** (`arch-launchbench`, as in section 10, with
+`PLAYPEN` the candidate's binary, `PLAYPEN_REVISION` its revision and
+`tests/launch_bench.rs` of the same revision): exit 0, the check
+`valid`.
+
+| Run | default p95 | native p95 | native p95 minus default p95 | timed native launches with the own-copy line |
+|---|---|---|---|---|
+| candidate | 23.2 ms | 42.6 ms | 19.4 ms, passed | 50 of 50 (and 50 of 50 without limits) |
+| plant | 23.6 ms | 169.7 ms | 146.0 ms, failed as it must | 50 of 50 (50 of 50) |
+| candidate again | 23.1 ms | 44.4 ms | 21.3 ms, passed | 50 of 50 (50 of 50) |
+| control, 0755 | 25.7 ms | 44.6 ms | 18.9 ms, passed | 0 of 50 (0 of 50) |
+
+The host's load average was 7.9 before the stage and 10.8 after it; the
+guest's stayed below 1.0.
+
+**Install, upgrade, killed-run recovery and Uninstall** (the three
+lifecycle stages of section 9, after `lifecycle-inputs`, with
+`GUEST_CPUS=12 GUEST_MEM=16384`, one guest at a time, at least 79 GiB
+available before each). Build A is the published v0.2.0 tarball,
+`f877a8b7f7594f2ae46d18ec61f7cfc3347661e9259c0a95fe182d80f76de753`,
+`REV_A=e62d660`, binary `064eb799…`. Build B is the candidate above.
+README "Uninstall" came from the candidate's README.md (`3176c1cb…`).
+
+| Stage | Exit | Check | Qualify A (baseline) | Qualify B |
+|---|---|---|---|---|
+| `arch-lifecycle` (7.3.6-arch1-2) | 0 | `complete` | exit 0, `ok=true`, every row passed | exit 0, `ok=true`, selection passed, every row and case passed |
+| `ubuntu2610-lifecycle` (7.3.0-11-generic) | 0 | `complete` | exit 1, `ok=false`, every row `unsupported` | the same as Arch, under `qualify-with-test-profile.sh`, group-only in all 91 samples |
+| `ubuntu2604hwe-lifecycle` (7.3.0-10-generic) | 0 | `complete` | exit 1, `ok=false`, every row `unsupported` | the same, group-only in all 91 samples |
+
+On every host:
+- each install exited 0, and the installed binaries had exactly the A
+  and B digests above (`755 root:root` on Arch, `750
+  root:playpen-users` on Ubuntu);
+- B's first `cleanup` removed exactly the killed run's directory
+  (`run-40991-…` on Arch, `run-3017-…` on 26.10, `run-2995-…` on 26.04
+  HWE); no run directory and no process of a subordinate ID was left;
+- README "Uninstall" stage 1 said `playpen: stage 1 done`; stages 1, 2
+  (`stage2-ubuntu.sh` on Ubuntu) and 3 exited 0; afterwards no binary,
+  command, profile, group, cache, subordinate file or process was
+  left, `/run/user/UID/playpen` held only `slots` and 4 lock files of
+  the user's, the unrelated files and processes were unchanged, and
+  `/run/user/UID` was gone 2 s after `loginctl terminate-user`.
+
+On Ubuntu, A's qualify did not hang as the trial baseline of section 9
+did: v0.2.0 refused every row with `missing prerequisite: the AppArmor
+test profile playpen-qualify is not loaded`, since the guest runs A's
+qualify without `qualify-with-test-profile.sh`. The check records A's
+result and does not require it. Also on Ubuntu, both builds' profiles
+loaded in enforce mode; `install` (uutils 0.12.0 on 26.10, 0.10.0 on
+26.04 HWE) under `strace` made the same calls as in section 9; native
+runs were refused without `newuidmap` and without a subordinate range;
+`unshare -Ur` in a run of B printed `unshare: unshare failed: Permission
+denied` with the label `playpen//&playpen//command (enforce)`; doctor
+after B's qualify warned of nothing and said `ok: true`; and the other
+loaded profiles were the same after the removal (182 on 26.10, 181 on
+26.04 HWE).
+
+Not rerun for 0.2.1: the stages of sections 1 to 8 other than these
+(`*-trial`, `arch-overlay`, `*-workload`, `*-apparmor`). The bone's
+gates do not name them, and the profiles and qualify they exercise are
+also covered by B's qualify above.
+
+Serial logs (SHA-256): `arch-install`
+`cee268e796d1bfb670ce90683787a67b159c9ac13eba23e0ca69fdd1d6d5ecd2`,
+`arch-launchbench`
+`ecd02d57300cd998e06892f13f3b7c9a0c0da0894b0b98b8532a38ba2c418aec`,
+`arch-lifecycle`
+`980ae3effc3b833d895f71bfbaa5e3a3f9d48d946fc59adff17fa05e7c74e5d8`,
+`ubuntu2610-lifecycle`
+`d3c3d293a85b40794c0e002361e98741f84b64f87c17fe6f3f7266dfac2a7797`,
+`ubuntu2604hwe-lifecycle`
+`1aa913f04ddc5b2b96f5155d03ebd715400896bfe458ec2d17563e6accadf0bb`.
+The lifecycle inputs disk was `2fabc7f0…`.
+
 ## Not tried, or not verified
 
 - What is between the calls of `install` (section 9): the trace shows
