@@ -7,8 +7,9 @@
 # shared-library closure; a results disk; a 4 MiB disk (/tiny, for ENOSPC); and a 16 MiB disk (/eio)
 # whose target.bin has its block 2 on a sector QEMU's blkdebug fails with EIO on every write. Boot the
 # host's kernel image: KVM, no network device, no host share, lsm=capability,landlock,lockdown,yama,bpf
-# (apparmor before bpf with PLAYPEN_GUEST_APPARMOR=1). Read the results disk back with debugfs, print
-# the test binary's output, and exit with verify.sh's decision.
+# (apparmor before bpf with PLAYPEN_GUEST_APPARMOR=1; the list PLAYPEN_GUEST_LSM names instead). Read
+# the results disk back with debugfs, print the test binary's output, and exit with verify.sh's
+# decision.
 #
 # Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until no qemu process runs and
 # `free -g` shows more than 40 GiB available, then boot, or refuse with exit 1. Runners sharing a
@@ -188,6 +189,11 @@ sector=$((blk * 8))
 
 lsm=capability,landlock,lockdown,yama,bpf
 [ "${PLAYPEN_GUEST_APPARMOR:-}" != 1 ] || lsm=capability,landlock,lockdown,yama,apparmor,bpf
+if [ -n "${PLAYPEN_GUEST_LSM:-}" ]; then
+	[ -z "${PLAYPEN_GUEST_APPARMOR:-}" ] || die "set PLAYPEN_GUEST_LSM or PLAYPEN_GUEST_APPARMOR, not both" 2
+	[[ $PLAYPEN_GUEST_LSM =~ ^[a-z]+(,[a-z]+)*$ ]] || die "PLAYPEN_GUEST_LSM=$PLAYPEN_GUEST_LSM is not a comma-separated list of LSM names" 2
+	lsm=$PLAYPEN_GUEST_LSM
+fi
 eio='{"driver":"raw","node-name":"eio","file":{"driver":"blkdebug","inject-error":[{"event":"write_aio","iotype":"write","errno":5,"sector":'$sector',"immediately":true}],"image":{"driver":"file","filename":"'$D/eio.img'"}}}'
 
 # One guest at a time on this host.

@@ -15,6 +15,9 @@ unwrap_used = "deny"
 unnecessary_wraps = "allow"
 
 [dependencies]
+# Loads the observer's BPF sensor (src/observer/load.rs): pure Rust, so the
+# static musl release needs no C library for it (plan 14.17).
+aya = "=0.16.0"
 # The pass loader and its checks; the library only (no clap of its own).
 hallpass = { version = "=0.2.0", default-features = false }
 clap = { version = "4.6.8", features = ["derive"] }
@@ -24,6 +27,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 # The digest of a packet capture, read in pieces; already in the tree for hallpass.
 sha2 = "0.11.1"
+# Reads the sensor object's section names (each program's attach point);
+# already in the tree for aya.
+object = { version = "=0.40.0", default-features = false, features = ["elf", "read_core", "std"] }
 time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
 
 [build-dependencies]

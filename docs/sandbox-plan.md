@@ -1838,7 +1838,7 @@ The admission rules are those of §14.15. One collector runs per host; a second 
 
 **AppArmor.** Also confirmed by the user on 2026-12-05: the BPF guard is required on every host. The AppArmor profile is loaded and tested wherever the host has AppArmor enabled (Ubuntu). A host without it (Arch by default) qualifies on the guard alone, and the report says so.
 
-**BPF toolchain.** The sensor is written in C and loaded with libbpf-rs, so the spike programs port directly. The build needs clang and libbpf.
+**BPF toolchain.** The sensor is written in C with CO-RE, so the spike programs port directly, and it is loaded with aya (`=0.16.0`), a loader in Rust. The build needs clang and llvm-strip. The libbpf BPF headers and a `vmlinux.h` generated from the 7.3.6 BTF are checked in, and the build checks the header's SHA-256. *Changed 2026-12-05 (bn-n9dq): the first choice, libbpf-rs, could not build for the static musl release target. Its bundled elfutils needs argp, and the build host has no musl C toolchain. aya needs no C library. In a guest a static musl binary loaded fentry, fexit, `tp_btf` and LSM programs, read each tracing program's `recursion_misses`, and applied CO-RE relocations that matched userspace values.*
 
 **Not now.** Each of these is a known limit, stated in the report or README where it applies:
 

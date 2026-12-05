@@ -15,6 +15,8 @@
 #   PLAYPEN_GUEST_SCRATCH  base directory for run directories (default /var/tmp/playpen-guest-UID)
 #   PLAYPEN_GUEST_KERNEL   kernel image (default /boot/vmlinuz-linux)
 #   PLAYPEN_GUEST_APPARMOR 1 adds apparmor to the guest's LSM list
+#   PLAYPEN_GUEST_LSM      the guest's whole LSM list instead (lsm=), e.g. one without bpf; not with
+#                          PLAYPEN_GUEST_APPARMOR
 #   PLAYPEN_GUEST_ALLOW_SKIP 1 reports the tests as ignored, instead of failing, when the guest cannot
 #                          boot (no KVM, no kernel image, a missing tool)
 #   PLAYPEN_GUEST_SERIAL_MAX bytes of serial console kept (default 8 MiB); more fails the run

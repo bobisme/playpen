@@ -2,12 +2,17 @@
 //! compile-time variable `PLAYPEN_HALLPASS_REVISION`, so `playpen version`
 //! and the pass broker's `hello` can name the ledger format they write.
 //! The rules are in `build/hallpass_revision.rs`.
+//!
+//! It also compiles the observer's BPF sensor into `$OUT_DIR/sensor.bpf.o`
+//! (`build/sensor.rs`).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 #[path = "build/hallpass_revision.rs"]
 mod hallpass_revision;
+#[path = "build/sensor.rs"]
+mod sensor;
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned());
@@ -28,6 +33,14 @@ fn main() {
         "cargo:rustc-env=PLAYPEN_HALLPASS_REVISION={}",
         found.sha1
     );
+    let _ = writeln!(out, "cargo:rerun-if-changed=build/sensor.rs");
+    let _ = writeln!(out, "cargo:rerun-if-env-changed=CLANG");
+    let _ = writeln!(out, "cargo:rerun-if-env-changed=LLVM_STRIP");
+    for input in sensor::INPUTS {
+        let _ = writeln!(out, "cargo:rerun-if-changed={input}");
+    }
+    let out_dir = std::env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR is not set"));
+    sensor::build(Path::new(&dir), Path::new(&out_dir)).unwrap_or_else(|e| panic!("{e}"));
 }
 
 /// `$CARGO_HOME`, or `~/.cargo` when it is unset, as cargo itself does.

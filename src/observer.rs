@@ -2,6 +2,7 @@
 //! 14.17).
 
 pub mod judge;
+pub mod load;
 
 #[cfg(test)]
 mod judge_differential_tests;

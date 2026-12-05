@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 # Planted negatives for the guest runner (bn-2yrb). Usage: tests/guest/selftest.sh
 #
-# Boots five guests, one after another, in a new directory under the scratch base: the canary
-# (guest_canary), which must pass, and each planted failure of tests/guest_plants.rs alone, each of
+# Boots six guests, one after another, in a new directory under the scratch base: the canary
+# (guest_canary), which must pass; the canary's LSM test in a guest booted by PLAYPEN_GUEST_LSM
+# without bpf, which must fail; and each planted failure of tests/guest_plants.rs alone, each of
 # which must make the cargo run fail with verify.sh's line for it (the serial flood runs with a 1 MiB
 # bound, to keep it short). Then it checks copies of the canary's run directory with one thing changed
 # each (QEMU's exit status 1; the serial end marker removed; a serial bound below the log's size),
 # which verify.sh must fail, and an unchanged copy, which it must pass. Last, without booting: a missing
-# kernel image, a scratch base others can write (mode 0777), a base under a directory of the caller's
-# with mode 1777, and /var/tmp itself (root's, 1777) as the base must each be refused. The last line
+# kernel image, a PLAYPEN_GUEST_LSM that is not a list of names, a scratch base others can write
+# (mode 0777), a base under a directory of the caller's with mode 1777, and /var/tmp itself (root's,
+# 1777) as the base must each be refused. The last line
 # counts the plants caught; exit 0 only if all were and the controls passed.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -17,7 +19,7 @@ mkdir -p -- "$(dirname -- "$base")" || exit 2
 [ -d "$base" ] || mkdir -m 700 -- "$base" || exit 2
 S=$(mktemp -d -- "$base/selftest.XXXXXX") || exit 2
 export PLAYPEN_GUEST_SCRATCH=$S
-unset PLAYPEN_GUEST_ALLOW_SKIP PLAYPEN_GUEST_KERNEL PLAYPEN_GUEST_SERIAL_MAX
+unset PLAYPEN_GUEST_ALLOW_SKIP PLAYPEN_GUEST_KERNEL PLAYPEN_GUEST_SERIAL_MAX PLAYPEN_GUEST_LSM PLAYPEN_GUEST_APPARMOR
 caught=0 total=0 ctl=1
 
 # guest NAME TARGET [-- ARGS]: run.sh with the arguments, its output in $S/NAME.log; prints the
@@ -47,6 +49,8 @@ guest noresult guest_plants -- --exact plant_no_result
 plant "a test that prints no result (the binary exits 0 mid-run)" "$S/noresult.log" '^FAIL  plant_no_result: 0 result lines' $?
 guest noend guest_plants -- --exact plant_no_end_marker
 plant "a guest that powers off before its end marker" "$S/noend.log" '^FAIL  guest end marker missing' $?
+PLAYPEN_GUEST_LSM=capability,landlock,lockdown,yama guest nobpf guest_canary -- --exact runs_as_root_with_the_bpf_lsm
+plant "a guest booted by PLAYPEN_GUEST_LSM without bpf" "$S/nobpf.log" '^FAIL  runs_as_root_with_the_bpf_lsm: 1 result lines: FAILED' $?
 PLAYPEN_GUEST_SERIAL_MAX=1048576 guest flood guest_plants -- --exact plant_floods_serial
 st=$?
 fsize=$(stat -c %s -- "$(sed -n 's/^guest: run directory //p' "$S/flood.log")/serial.log")
@@ -101,6 +105,8 @@ refused() { # NAME DESCRIPTION PATTERN [VAR=VALUE...]
 }
 refused nokernel "a missing kernel image fails" '^guest: cannot boot a guest .*kernel image /nonexistent/vmlinuz' \
 	PLAYPEN_GUEST_KERNEL=/nonexistent/vmlinuz
+refused badlsm "a PLAYPEN_GUEST_LSM that is not a list of names" '^guest: PLAYPEN_GUEST_LSM=bpf;x is not a comma-separated list' \
+	'PLAYPEN_GUEST_LSM=bpf;x'
 mkdir -m 700 "$S/open" && chmod 0777 "$S/open"
 refused open "a scratch base with mode 0777" "^guest: scratch base: $S/open \(mode 777" PLAYPEN_GUEST_SCRATCH="$S/open"
 mkdir -m 700 "$S/sticky" && chmod 1777 "$S/sticky"
