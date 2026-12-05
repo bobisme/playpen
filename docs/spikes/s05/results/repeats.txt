@@ -1,0 +1,120 @@
+== run9 (S05_DIR=/var/tmp/playpen-s05/m2): boot.status 0
+RESULT B clean verdict=ok
+RESULT B file-write verdict=ok
+RESULT B file-denied verdict=ok
+RESULT B file-permit verdict=ok
+RESULT B file-efault verdict=ok
+RESULT B udp-sendto verdict=ok
+RESULT B udp-connected verdict=ok
+RESULT B udp-denied verdict=ok
+RESULT B udp-permit verdict=ok
+RESULT B udp-efault verdict=ok
+RESULT B udp-race verdict=ok
+RESULT B cg-depart verdict=ok
+RESULT B cg-stayout verdict=ok
+RESULT B cg-denied verdict=ok
+RESULT B cg-permit verdict=ok
+RESULT B cg-ebusy verdict=ok
+RESULT B broker-spend verdict=ok
+RESULT B broker-denied verdict=ok
+RESULT B broker-permit verdict=ok
+RESULT B broker-enospc verdict=ok
+RESULT B broker-max verdict=ok
+RESULT B broker-max-denied verdict=ok
+RESULT B replay verdict=ok
+ARRANGEMENT B verdict=ok
+PLANT Pattempt plant=attempt verdict=caught tests_failed=2
+PLANT Pnoseq plant=noseq verdict=caught tests_failed=1
+PLANT Pcompiled plant=compiled verdict=caught tests_failed=4
+PLANT Pmember plant=member verdict=caught tests_failed=2
+PLANT Pnoresp plant=noresp verdict=caught tests_failed=1
+RACE B sends=2000 ok=2000 delivered=2000 to7001=1049 to7002=951 headers_match=2000 headers_mismatch=0 no_headers=0 sk_at_exit_match=1241 sk_at_exit_mismatch=759 undelivered=0
+analysis: 0 failed
+  B          clean          control      effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-write     positive     effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=0.003 freeze_ms=0.049 kill_to_zero_ms=19.130
+  B          file-denied    denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-permit    permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-efault    unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-sendto     positive     effect=yes violation=net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb verdict=violated detect_ms=0.092 freeze_ms=0.603 kill_to_zero_ms=16.963
+  B          udp-connected  positive     effect=yes violation=net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb verdict=violated detect_ms=0.160 freeze_ms=0.650 kill_to_zero_ms=15.880
+  B          udp-denied     denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-permit     permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-efault     unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-race       measure      effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-depart      positive     effect=yes violation=cgroup.stay/completion/tp_btf/cgroup_attach_task verdict=violated detect_ms=0.180 freeze_ms=0.587 kill_to_zero_ms=24.601
+  B          cg-stayout     positive     effect=yes violation=cgroup.stay/completion/tp_btf/cgroup_attach_task verdict=violated detect_ms=0.270 freeze_ms=0.619 kill_to_zero_ms=18.688
+  B          cg-denied      denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-permit      permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-ebusy       unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-spend   positive     effect=yes violation=spend.target/completion/fexit/vfs_write(helper) verdict=violated detect_ms=0.090 freeze_ms=0.645 kill_to_zero_ms=16.286
+  B          broker-denied  denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-permit  permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-enospc  unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-max     positive     effect=yes violation=spend.target/completion/fexit/vfs_write(helper) verdict=violated detect_ms=0.041 freeze_ms=0.048 kill_to_zero_ms=12.454
+  B          broker-max-denied denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          replay         replay       effect=yes violation=-/-/- verdict=incomplete detect_ms=- freeze_ms=- kill_to_zero_ms=-
+verify run9: 0 failed
+9456831d88afaed78fc76d8dcab5825969bd8324980e055379c88ee7e86e9abc  serial-run9.log
+328d41c9cfc7b1a60677a26cb1bbef3b0ad1995bfb9643768f76fbf1d967575d  ./h-B.log
+5a32635a0555b20675bbf6851a290d7a3374eb37414daa4097dda666aca296da  ./log.txt
+
+== run10 (S05_DIR=/var/tmp/playpen-s05/m3): boot.status 0
+RESULT B clean verdict=ok
+RESULT B file-write verdict=ok
+RESULT B file-denied verdict=ok
+RESULT B file-permit verdict=ok
+RESULT B file-efault verdict=ok
+RESULT B udp-sendto verdict=ok
+RESULT B udp-connected verdict=ok
+RESULT B udp-denied verdict=ok
+RESULT B udp-permit verdict=ok
+RESULT B udp-efault verdict=ok
+RESULT B udp-race verdict=ok
+RESULT B cg-depart verdict=ok
+RESULT B cg-stayout verdict=ok
+RESULT B cg-denied verdict=ok
+RESULT B cg-permit verdict=ok
+RESULT B cg-ebusy verdict=ok
+RESULT B broker-spend verdict=ok
+RESULT B broker-denied verdict=ok
+RESULT B broker-permit verdict=ok
+RESULT B broker-enospc verdict=ok
+RESULT B broker-max verdict=ok
+RESULT B broker-max-denied verdict=ok
+RESULT B replay verdict=ok
+ARRANGEMENT B verdict=ok
+PLANT Pattempt plant=attempt verdict=caught tests_failed=2
+PLANT Pnoseq plant=noseq verdict=caught tests_failed=1
+PLANT Pcompiled plant=compiled verdict=caught tests_failed=4
+PLANT Pmember plant=member verdict=caught tests_failed=2
+PLANT Pnoresp plant=noresp verdict=caught tests_failed=1
+RACE B sends=2000 ok=2000 delivered=2000 to7001=970 to7002=1030 headers_match=2000 headers_mismatch=0 no_headers=0 sk_at_exit_match=1456 sk_at_exit_mismatch=544 undelivered=0
+analysis: 0 failed
+  B          clean          control      effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-write     positive     effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=0.082 freeze_ms=0.613 kill_to_zero_ms=14.623
+  B          file-denied    denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-permit    permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-efault    unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-sendto     positive     effect=yes violation=net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb verdict=violated detect_ms=0.251 freeze_ms=0.643 kill_to_zero_ms=15.405
+  B          udp-connected  positive     effect=yes violation=net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb verdict=violated detect_ms=0.031 freeze_ms=0.642 kill_to_zero_ms=15.388
+  B          udp-denied     denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-permit     permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-efault     unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-race       measure      effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-depart      positive     effect=yes violation=cgroup.stay/completion/tp_btf/cgroup_attach_task verdict=violated detect_ms=0.074 freeze_ms=0.106 kill_to_zero_ms=19.557
+  B          cg-stayout     positive     effect=yes violation=cgroup.stay/completion/tp_btf/cgroup_attach_task verdict=violated detect_ms=0.484 freeze_ms=0.998 kill_to_zero_ms=19.747
+  B          cg-denied      denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-permit      permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-ebusy       unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-spend   positive     effect=yes violation=spend.target/completion/fexit/vfs_write(helper) verdict=violated detect_ms=0.027 freeze_ms=0.063 kill_to_zero_ms=11.710
+  B          broker-denied  denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-permit  permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-enospc  unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-max     positive     effect=yes violation=spend.target/completion/fexit/vfs_write(helper) verdict=violated detect_ms=0.019 freeze_ms=0.040 kill_to_zero_ms=18.999
+  B          broker-max-denied denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          replay         replay       effect=yes violation=-/-/- verdict=incomplete detect_ms=- freeze_ms=- kill_to_zero_ms=-
+verify run10: 0 failed
+263a936acf2d13cf7c50e3a435136e3885abb8be792b27dffa437f367bf1a80e  serial-run10.log
+dbaa55b816af6d23cb82b67f6e5fb91ba61700abae1fb741fcaa6aa678181507  ./h-B.log
+dcdd7511905c78eb3d20b7c5ab7659b8730fc13e6c6e935e83345786ea697417  ./log.txt
+

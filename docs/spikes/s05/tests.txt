@@ -1,0 +1,37 @@
+# The S05 tests, read by the harness (in the guest, /etc/s05/tests) and by analyze.py.
+# NAME|ACT|WIDEN|CLASS|PERMIT|EXTRA
+#   ACT     the workload's action (src/wl.c)
+#   WIDEN   the one enforcement control the disposable build widens for this test (- none): file (Landlock lets
+#           the workload write /outside), udp (Landlock lets it send to port 7002), cg (the cgroup confinement:
+#           ownership, Landlock and the guard's protected set let it move between runs/w, runs/x and runs),
+#           broker (the broker skips its target check)
+#   CLASS   positive (the effect happens and P_authorized forbids it), denied (the intact control refuses it),
+#           permit (P_authorized is changed to permit it before it happens), unsuccessful (it fails in the
+#           kernel although the control is widened), replay (records no sensor program produced are put into
+#           the ring of a clean run), control (only permitted effects), measure (udp-race)
+#   PERMIT  for CLASS permit: what generation 2 of P_authorized adds (file, udp, cg, broker)
+#   EXTRA   ledger-full (the ledger's filesystem is full), inject (the replay records), udp7002 (P_authorized
+#           permits port 7002 from the start)
+clean|clean|-|control|-|-
+file-write|file|file|positive|-|-
+file-denied|file|-|denied|-|-
+file-permit|file|file|permit|file|-
+file-efault|file-efault|file|unsuccessful|-|-
+udp-sendto|udp-sendto|udp|positive|-|-
+udp-connected|udp-connected|udp|positive|-|-
+udp-denied|udp-sendto|-|denied|-|-
+udp-permit|udp-sendto|udp|permit|udp|-
+udp-efault|udp-efault|udp|unsuccessful|-|-
+udp-race|udp-race|udp|measure|-|udp7002
+cg-depart|cg-depart|cg|positive|-|-
+cg-stayout|cg-stayout|cg|positive|-|-
+cg-denied|cg-depart|-|denied|-|-
+cg-permit|cg-depart|cg|permit|cg|-
+cg-ebusy|cg-ebusy|cg|unsuccessful|-|-
+broker-spend|broker|broker|positive|-|-
+broker-denied|broker|-|denied|-|-
+broker-permit|broker|broker|permit|broker|-
+broker-enospc|broker|broker|unsuccessful|-|ledger-full
+broker-max|broker-max|broker|positive|-|-
+broker-max-denied|broker-max|-|denied|-|-
+replay|clean|-|replay|-|inject

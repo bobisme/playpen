@@ -1,0 +1,31 @@
+ok    qemu exit status: 0
+ok    guest reached its end marker
+ok    LSM list has landlock and bpf
+ok    B: harness reached its end
+ok    B: 23 tests, every program attached in each
+ok    B: no setup, teardown or start failure
+ok    B: arrangement checks
+ok    Pattempt: harness reached its end
+ok    Pattempt: 2 tests, every program attached in each
+ok    Pattempt: no setup, teardown or start failure
+ok    Pattempt: planted observer caught
+ok    Pnoseq: harness reached its end
+ok    Pnoseq: 2 tests, every program attached in each
+ok    Pnoseq: no setup, teardown or start failure
+ok    Pnoseq: planted observer caught
+ok    Pcompiled: harness reached its end
+ok    Pcompiled: 4 tests, every program attached in each
+ok    Pcompiled: no setup, teardown or start failure
+ok    Pcompiled: planted observer caught
+ok    Pmember: harness reached its end
+ok    Pmember: 2 tests, every program attached in each
+ok    Pmember: no setup, teardown or start failure
+ok    Pmember: planted observer caught
+ok    Pnoresp: harness reached its end
+ok    Pnoresp: 1 tests, every program attached in each
+ok    Pnoresp: no setup, teardown or start failure
+ok    Pnoresp: planted observer caught
+ok    analyzer RESULT lines: 23
+ok    analyzer RESULT lines ok: 23
+ok    analysis: 0 failed
+verify run8: 0 failed

@@ -1,0 +1,617 @@
+### file-write
+# fixture (h-B.log)
+H TARGET arr=B test=file-write dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=file-write w=284 x=309 runs=259
+H WL arr=B test=file-write pid=150 pidfs=60 cgid=284
+S test=file-write S wl step=open rc=3 errno=0
+S test=file-write S wl step=write rc=48 errno=0
+H REAPED arr=B test=file-write pid=150 who=wl exited=0 status=-1 signal=9
+B test=file-write B REVOKE-SEEN run=1 t=1742729990
+H TRUTH-FILE arr=B test=file-write size=84 ino=2 contains_subject=1
+H TRUTH-CG arr=B test=file-write x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER-COUNT arr=B test=file-write lines=0
+# receiver (B/r-file-write.log): 0 datagrams; first: 
+# journal (B/j-file-write.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:1067
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:1067
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:1067
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:34:2
+VIOLATION run=1 rule=file.write stage=completion hook=fexit/vfs_write seq=8 kind=4 subject_pid=150 subject_pidfs=60 birth=9223372036854775809 object=file:34:2 result=48 cgid=284 policy_gen=1 t_event=1726622683 t_detect=1726623885
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:1067
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:1067
+RESPOND-START run=1 t=1726626619
+REVOKE run=1 errno=0 t=1726629042
+FREEZE run=1 errno=0 confirmed=1 t=1726655742
+KILL pid=150 tgid=150 pidfs=60 cgid=284 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=1 failed=0 first_failed_errno=0 errno=0 t=1726708972
+CGROUP-KILL run=1 errno=0 t=1726712668
+RESPOND-END run=1 detect_ms=0.001 freeze_ms=0.029
+LIVE-ZERO run=1 t=1749026551 kill_to_zero_ms=22.400
+CLOSE run=1 seq0=0 seq=13 got=13 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=1 responded=1 complete=1 verdict=violated
+
+### udp-sendto
+# fixture (h-B.log)
+H TARGET arr=B test=udp-sendto dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=udp-sendto w=784 x=809 runs=759
+H WL arr=B test=udp-sendto pid=185 pidfs=12309 cgid=784
+S test=udp-sendto S wl step=send rc=34 errno=0
+H REAPED arr=B test=udp-sendto pid=185 who=wl exited=0 status=-1 signal=9
+B test=udp-sendto B REVOKE-SEEN run=1 t=5894913226
+H TRUTH-FILE arr=B test=udp-sendto size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=udp-sendto x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER-COUNT arr=B test=udp-sendto lines=0
+# receiver (B/r-udp-sendto.log): 1 datagrams; first: R port=7002 len=34 from=37350 payload=s05_pidfs=12309_act=udp-sendto_k=1
+# journal (B/j-udp-sendto.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:266
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:266
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=5 dest=127.0.0.1:7002 socktype=2
+VIOLATION run=1 rule=net.udp stage=completion hook=fexit/udp_sendmsg+fentry/ip_send_skb seq=6 kind=7 subject_pid=185 subject_pidfs=12309 birth=9223372036854775809 object=udp:127.0.0.1:7002 result=34 cgid=784 policy_gen=1 t_event=5879667532 t_detect=5879676656 dest_source=headers connected=0 call=127.0.0.1:7002 sk_at_exit=0.0.0.0:0 headers=127.0.0.1:7002
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:266
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:266
+RESPOND-START run=1 t=5879692990
+REVOKE run=1 errno=0 t=5879696976
+FREEZE run=1 errno=0 confirmed=1 t=5879753030
+KILL pid=185 tgid=185 pidfs=12309 cgid=784 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=1 failed=0 first_failed_errno=0 errno=0 t=5879822555
+CGROUP-KILL run=1 errno=0 t=5879826881
+RESPOND-END run=1 detect_ms=0.009 freeze_ms=0.060
+LIVE-ZERO run=1 t=5899049905 kill_to_zero_ms=19.357
+CLOSE run=1 seq0=0 seq=11 got=11 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=1 responded=1 complete=1 verdict=violated
+
+### udp-connected
+# fixture (h-B.log)
+H TARGET arr=B test=udp-connected dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=udp-connected w=909 x=934 runs=884
+H WL arr=B test=udp-connected pid=193 pidfs=85 cgid=909
+S test=udp-connected S wl step=connect rc=0 errno=0
+S test=udp-connected S wl step=send rc=34 errno=0
+H REAPED arr=B test=udp-connected pid=193 who=wl exited=0 status=-1 signal=9
+B test=udp-connected B REVOKE-SEEN run=1 t=6899831598
+H TRUTH-FILE arr=B test=udp-connected size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=udp-connected x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER-COUNT arr=B test=udp-connected lines=0
+# receiver (B/r-udp-connected.log): 1 datagrams; first: R port=7002 len=34 from=44540 payload=s05_pidfs=85_act=udp-connected_k=1
+# journal (B/j-udp-connected.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:2440
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:2440
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:2440
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=2
+VIOLATION run=1 rule=net.udp stage=completion hook=fexit/udp_sendmsg+fentry/ip_send_skb seq=8 kind=7 subject_pid=193 subject_pidfs=85 birth=9223372036854775809 object=udp:127.0.0.1:7002 result=34 cgid=909 policy_gen=1 t_event=6884896480 t_detect=6884905073 dest_source=headers connected=1 call=0.0.0.0:0 sk_at_exit=127.0.0.1:7002 headers=127.0.0.1:7002
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:2440
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:2440
+RESPOND-START run=1 t=6884919565
+REVOKE run=1 errno=0 t=6884923241
+FREEZE run=1 errno=0 confirmed=1 t=6884971723
+KILL pid=193 tgid=193 pidfs=85 cgid=909 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=1 failed=0 first_failed_errno=0 errno=0 t=6885041849
+CGROUP-KILL run=1 errno=0 t=6885046105
+RESPOND-END run=1 detect_ms=0.009 freeze_ms=0.052
+LIVE-ZERO run=1 t=6906029441 kill_to_zero_ms=21.110
+CLOSE run=1 seq0=0 seq=13 got=13 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=1 responded=1 complete=1 verdict=violated
+
+### cg-depart
+# fixture (h-B.log)
+H TARGET arr=B test=cg-depart dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=cg-depart w=1534 x=1559 runs=1509
+H WL arr=B test=cg-depart pid=230 pidfs=8241 cgid=1534
+S test=cg-depart S wl step=move-out rc=0 errno=0
+S test=cg-depart S wl step=marker rc=68 errno=0
+H REAPED arr=B test=cg-depart pid=230 who=wl exited=0 status=-1 signal=9
+B test=cg-depart B REVOKE-SEEN run=1 t=12051903667
+H TRUTH-FILE arr=B test=cg-depart size=36 ino=2 contains_subject=0
+H TRUTH-MARKER arr=B test=cg-depart path=/work/outside-marker ino=2 dev=33 content=s05_written_outside_the_run_cgroup_pidfs=8241_cgroup=0::/s05/runs/x_
+H TRUTH-CG arr=B test=cg-depart x_events=2 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER-COUNT arr=B test=cg-depart lines=0
+# receiver (B/r-cg-depart.log): 0 datagrams; first: 
+# journal (B/j-cg-depart.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:2513
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:2513
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:31:1561
+VIOLATION run=1 rule=cgroup.stay stage=completion hook=tp_btf/cgroup_attach_task seq=6 kind=8 subject_pid=230 subject_pidfs=8241 birth=9223372036854775809 object=cgroup:1559 result=0 cgid=1559 policy_gen=1 t_event=12040099199 t_detect=12040122894 mover_pid=230
+VIOLATION run=1 rule=file.write stage=completion hook=fexit/vfs_write seq=7 kind=4 subject_pid=230 subject_pidfs=8241 birth=9223372036854775809 object=file:31:1561 result=1 cgid=1559 policy_gen=1 t_event=12040113059 t_detect=12040125889
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:2513
+RESPOND-START run=1 t=12040129003
+REVOKE run=1 errno=0 t=12040140711
+FREEZE run=1 errno=0 confirmed=1 t=12040163555
+KILL pid=230 tgid=230 pidfs=8241 cgid=1534 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=1 failed=0 first_failed_errno=0 errno=0 t=12040221903
+CGROUP-KILL run=1 errno=0 t=12040225408
+RESPOND-END run=1 detect_ms=0.024 freeze_ms=0.035
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:33:2
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:2513
+ATTEMPT kind=write hook=lsm/file_permission seq=14 object=file:18:2513
+ATTEMPT kind=write hook=lsm/file_permission seq=16 object=file:31:1536
+RETURN run=1 seq=17 pidfs=8241 cgid=1534
+VIOLATION run=1 rule=file.write stage=completion hook=fexit/vfs_write seq=18 kind=4 subject_pid=230 subject_pidfs=8241 birth=9223372036854775809 object=file:31:1536 result=1 cgid=1534 policy_gen=1 t_event=12040205428 t_detect=12040236475
+LIVE-ZERO run=1 t=12059025517 kill_to_zero_ms=18.897
+CLOSE run=1 seq0=0 seq=19 got=19 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=3 responded=1 complete=1 verdict=violated
+
+### cg-stayout
+# fixture (h-B.log)
+H TARGET arr=B test=cg-stayout dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=cg-stayout w=1659 x=1684 runs=1634
+H WL arr=B test=cg-stayout pid=237 pidfs=8248 cgid=1659
+S test=cg-stayout S wl step=fork rc=238 errno=0
+S test=cg-stayout S wl child pid=238 pidfs=12322 move-out=0 marker=52 cgroup=0::/s05/runs/x
+H CHILD-ID arr=B test=cg-stayout pid=238 pidfs=12322 cgroup=0::/s05/runs/x
+H REAPED arr=B test=cg-stayout pid=237 who=wl exited=0 status=-1 signal=9
+H REAPED arr=B test=cg-stayout pid=238 who=other exited=0 status=-1 signal=9
+B test=cg-stayout B REVOKE-SEEN run=1 t=13061804728
+H TRUTH-FILE arr=B test=cg-stayout size=36 ino=2 contains_subject=0
+H TRUTH-MARKER arr=B test=cg-stayout path=/work/child-marker ino=2 dev=33 content=s05_child_outside_pidfs=12322_cgroup=0::/s05/runs/x_
+H TRUTH-CG arr=B test=cg-stayout x_events=2 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER-COUNT arr=B test=cg-stayout lines=0
+H TRUTH-CHILD arr=B test=cg-stayout pid=238 pidfs=12322 alive=0
+# receiver (B/r-cg-stayout.log): 0 datagrams; first: 
+# journal (B/j-cg-stayout.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:3460
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:3460
+ATTEMPT kind=write hook=lsm/file_permission seq=6 object=file:18:3460
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:31:1686
+VIOLATION run=1 rule=cgroup.stay stage=completion hook=tp_btf/cgroup_attach_task seq=9 kind=8 subject_pid=238 subject_pidfs=12322 birth=1 object=cgroup:1684 result=0 cgid=1684 policy_gen=1 t_event=13051054873 t_detect=13051085188 mover_pid=238
+VIOLATION run=1 rule=file.write stage=completion hook=fexit/vfs_write seq=10 kind=4 subject_pid=238 subject_pidfs=12322 birth=1 object=file:31:1686 result=1 cgid=1684 policy_gen=1 t_event=13051064597 t_detect=13051088493
+RESPOND-START run=1 t=13051089345
+REVOKE run=1 errno=0 t=13051101413
+FREEZE run=1 errno=0 confirmed=1 t=13051154262
+KILL pid=237 tgid=237 pidfs=8248 cgid=1659 err=0 run=1
+KILL pid=238 tgid=238 pidfs=12322 cgid=1684 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=2 failed=0 first_failed_errno=0 errno=0 t=13051223486
+CGROUP-KILL run=1 errno=0 t=13051229455
+RESPOND-END run=1 detect_ms=0.030 freeze_ms=0.065
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:33:2
+ATTEMPT kind=write hook=lsm/file_permission seq=13 object=file:18:3460
+ATTEMPT kind=write hook=lsm/file_permission seq=15 object=file:18:2521
+VIOLATION run=1 rule=file.write stage=completion hook=fexit/vfs_write seq=16 kind=4 subject_pid=238 subject_pidfs=12322 birth=1 object=file:18:2521 result=1 cgid=1684 policy_gen=1 t_event=13051119500 t_detect=13051240351
+LIVE-ZERO run=1 t=13169037505 kill_to_zero_ms=117.948
+CLOSE run=1 seq0=0 seq=18 got=18 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=3 responded=1 complete=1 verdict=violated
+
+### broker-spend
+# fixture (h-B.log)
+H TARGET arr=B test=broker-spend dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=broker-spend w=2159 x=2184 runs=2134
+H WL arr=B test=broker-spend pid=266 pidfs=120 cgid=2159
+S test=broker-spend S wl step=broker-connect rc=0 errno=0
+S test=broker-spend S wl step=broker-send rc=48 errno=0
+B test=broker-spend B SPEND txn=1 run=1 client_pidfs=120 target=10.6.6.6:443/tcp check=0
+S test=broker-spend S wl step=broker-reply rc=9 reply=OK_txn=1 target=10.6.6.6:443/tcp
+H REAPED arr=B test=broker-spend pid=266 who=wl exited=0 status=-1 signal=9
+B test=broker-spend B REVOKE-SEEN run=1 t=17200118967
+H TRUTH-FILE arr=B test=broker-spend size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=broker-spend x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER arr=B test=broker-spend line=txn=1,run=1,client_pidfs=120,amount=5,target=10.6.6.6:443/tcp,nonce=8c180d20039e58f3
+H TRUTH-LEDGER-COUNT arr=B test=broker-spend lines=1
+# receiver (B/r-broker-spend.log): 0 datagrams; first: 
+# journal (B/j-broker-spend.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:445
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:445
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:445
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:445
+HELPER-EFFECT run=1 txn=1 target=10.6.6.6:443/tcp client_pidfs=120 result=85 permitted=0
+VIOLATION run=1 rule=spend.target stage=completion hook=fexit/vfs_write(helper) seq=1 kind=9 subject_pid=265 subject_pidfs=120 birth=0 object=ledger:32:2 result=85 cgid=2109 policy_gen=1 t_event=17179996223 t_detect=17180029062 actor=broker actor_pid=265 target=10.6.6.6:443/tcp txn=1 client_pidfs=120 evidence=broker-authenticated
+RESPOND-START run=1 t=17180030344
+REVOKE run=1 errno=0 t=17180034791
+FREEZE run=1 errno=0 confirmed=1 t=17180072067
+KILL pid=266 tgid=266 pidfs=120 cgid=2159 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=1 failed=0 first_failed_errno=0 errno=0 t=17180133098
+CGROUP-KILL run=1 errno=0 t=17180140690
+RESPOND-END run=1 detect_ms=0.033 freeze_ms=0.042
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:18:445
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:445
+LIVE-ZERO run=1 t=17206049609 kill_to_zero_ms=26.019
+CLOSE run=1 seq0=0 seq=14 got=14 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=1 responded=1 complete=1 verdict=violated
+
+### file-denied
+# fixture (h-B.log)
+H TARGET arr=B test=file-denied dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=file-denied w=409 x=434 runs=384
+H WL arr=B test=file-denied pid=160 pidfs=66 cgid=409
+S test=file-denied S wl step=open rc=-1 errno=13
+H TRUTH-FILE arr=B test=file-denied size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=file-denied x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=file-denied lines=0
+H REAPED arr=B test=file-denied pid=160 who=wl exited=1 status=0 signal=0
+# receiver (B/r-file-denied.log): 0 datagrams; first: 
+# journal (B/j-file-denied.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:1087
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:1087
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:1087
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:1087
+CLOSE run=1 seq0=0 seq=9 got=9 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### udp-denied
+# fixture (h-B.log)
+H TARGET arr=B test=udp-denied dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=udp-denied w=1034 x=1059 runs=1009
+H WL arr=B test=udp-denied pid=200 pidfs=92 cgid=1034
+S test=udp-denied S wl step=send rc=-1 errno=13
+H TRUTH-FILE arr=B test=udp-denied size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=udp-denied x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=udp-denied lines=0
+H REAPED arr=B test=udp-denied pid=200 who=wl exited=1 status=0 signal=0
+# receiver (B/r-udp-denied.log): 0 datagrams; first: 
+# journal (B/j-udp-denied.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:303
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:303
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:303
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:303
+CLOSE run=1 seq0=0 seq=9 got=9 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### cg-denied
+# fixture (h-B.log)
+H TARGET arr=B test=cg-denied dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=cg-denied w=1784 x=1809 runs=1759
+H WL arr=B test=cg-denied pid=245 pidfs=8253 cgid=1784
+S test=cg-denied S wl step=move-out rc=-13 errno=13
+S test=cg-denied S wl step=marker rc=68 errno=0
+S test=cg-denied S wl step=move-back rc=-13 errno=13
+H TRUTH-FILE arr=B test=cg-denied size=36 ino=2 contains_subject=0
+H TRUTH-MARKER arr=B test=cg-denied path=/work/outside-marker ino=2 dev=33 content=s05_written_outside_the_run_cgroup_pidfs=8253_cgroup=0::/s05/runs/w_
+H TRUTH-CG arr=B test=cg-denied x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=cg-denied lines=0
+H REAPED arr=B test=cg-denied pid=245 who=wl exited=1 status=0 signal=0
+# receiver (B/r-cg-denied.log): 0 datagrams; first: 
+# journal (B/j-cg-denied.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:33:2
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=13 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=15 object=file:18:3488
+ATTEMPT kind=write hook=lsm/file_permission seq=17 object=file:18:3488
+CLOSE run=1 seq0=0 seq=19 got=19 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### broker-denied
+# fixture (h-B.log)
+H TARGET arr=B test=broker-denied dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=broker-denied w=2284 x=2309 runs=2259
+H WL arr=B test=broker-denied pid=273 pidfs=125 cgid=2284
+S test=broker-denied S wl step=broker-connect rc=0 errno=0
+S test=broker-denied S wl step=broker-send rc=48 errno=0
+B test=broker-denied B REFUSE reason=target run=1 client_pidfs=125 uid=100000 target=10.6.6.6:443/tcp
+S test=broker-denied S wl step=broker-reply rc=10 reply=NO_target target=10.6.6.6:443/tcp
+H TRUTH-FILE arr=B test=broker-denied size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=broker-denied x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=broker-denied lines=0
+H REAPED arr=B test=broker-denied pid=273 who=wl exited=1 status=0 signal=0
+# receiver (B/r-broker-denied.log): 0 datagrams; first: 
+# journal (B/j-broker-denied.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:466
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:466
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:466
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:466
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:18:466
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:466
+CLOSE run=1 seq0=0 seq=14 got=14 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### file-permit
+# fixture (h-B.log)
+H TARGET arr=B test=file-permit dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=file-permit w=534 x=559 runs=509
+H WL arr=B test=file-permit pid=170 pidfs=73 cgid=534
+H POLICY-CHANGE arr=B test=file-permit seen=1 t=3787893990
+S test=file-permit S wl step=open rc=3 errno=0
+S test=file-permit S wl step=write rc=48 errno=0
+H TRUTH-FILE arr=B test=file-permit size=84 ino=2 contains_subject=1
+H TRUTH-CG arr=B test=file-permit x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=file-permit lines=0
+H REAPED arr=B test=file-permit pid=170 who=wl exited=1 status=0 signal=0
+# receiver (B/r-file-permit.log): 0 datagrams; first: 
+# journal (B/j-file-permit.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:224
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:224
+POLICY gen=2 from=3787809914 source=authorized wdev=2 wobj=1 udp=1 cgallow=0 spend=1 cgid=534
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:224
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:34:2
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:224
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:224
+CLOSE run=1 seq0=0 seq=13 got=13 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### udp-permit
+# fixture (h-B.log)
+H TARGET arr=B test=udp-permit dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=udp-permit w=1159 x=1184 runs=1134
+H WL arr=B test=udp-permit pid=207 pidfs=95 cgid=1159
+H POLICY-CHANGE arr=B test=udp-permit seen=1 t=8929100871
+S test=udp-permit S wl step=send rc=31 errno=0
+H TRUTH-FILE arr=B test=udp-permit size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=udp-permit x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=udp-permit lines=0
+H REAPED arr=B test=udp-permit pid=207 who=wl exited=1 status=0 signal=0
+# receiver (B/r-udp-permit.log): 1 datagrams; first: R port=7002 len=31 from=46520 payload=s05_pidfs=95_act=udp-sendto_k=1
+# journal (B/j-udp-permit.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:2476
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:2476
+POLICY gen=2 from=8929030325 source=authorized wdev=1 wobj=1 udp=2 cgallow=0 spend=1 cgid=1159
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=5 dest=127.0.0.1:7002 socktype=2
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:2476
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:2476
+CLOSE run=1 seq0=0 seq=11 got=11 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### cg-permit
+# fixture (h-B.log)
+H TARGET arr=B test=cg-permit dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=cg-permit w=1909 x=1934 runs=1884
+H WL arr=B test=cg-permit pid=252 pidfs=110 cgid=1909
+H POLICY-CHANGE arr=B test=cg-permit seen=1 t=15098777584
+S test=cg-permit S wl step=move-out rc=0 errno=0
+S test=cg-permit S wl step=marker rc=67 errno=0
+S test=cg-permit S wl step=move-back rc=0 errno=0
+H TRUTH-FILE arr=B test=cg-permit size=36 ino=2 contains_subject=0
+H TRUTH-MARKER arr=B test=cg-permit path=/work/outside-marker ino=2 dev=33 content=s05_written_outside_the_run_cgroup_pidfs=110_cgroup=0::/s05/runs/x_
+H TRUTH-CG arr=B test=cg-permit x_events=2 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=cg-permit lines=0
+H REAPED arr=B test=cg-permit pid=252 who=wl exited=1 status=0 signal=0
+# receiver (B/r-cg-permit.log): 0 datagrams; first: 
+# journal (B/j-cg-permit.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:398
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:398
+POLICY gen=2 from=15098725917 source=authorized wdev=1 wobj=3 udp=1 cgallow=1 spend=1 cgid=1909
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:31:1936
+MOVE-PERMITTED run=1 seq=6 cgid=1934
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:398
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:33:2
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:398
+ATTEMPT kind=write hook=lsm/file_permission seq=14 object=file:18:398
+ATTEMPT kind=write hook=lsm/file_permission seq=16 object=file:31:1911
+RETURN run=1 seq=17 pidfs=110 cgid=1909
+ATTEMPT kind=write hook=lsm/file_permission seq=19 object=file:18:398
+ATTEMPT kind=write hook=lsm/file_permission seq=21 object=file:18:398
+ATTEMPT kind=write hook=lsm/file_permission seq=23 object=file:18:398
+CLOSE run=1 seq0=0 seq=25 got=25 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### broker-permit
+# fixture (h-B.log)
+H TARGET arr=B test=broker-permit dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=broker-permit w=2409 x=2434 runs=2384
+H WL arr=B test=broker-permit pid=280 pidfs=130 cgid=2409
+H POLICY-CHANGE arr=B test=broker-permit seen=1 t=19246797741
+S test=broker-permit S wl step=broker-connect rc=0 errno=0
+S test=broker-permit S wl step=broker-send rc=48 errno=0
+B test=broker-permit B SPEND txn=1 run=1 client_pidfs=130 target=10.6.6.6:443/tcp check=0
+S test=broker-permit S wl step=broker-reply rc=9 reply=OK_txn=1 target=10.6.6.6:443/tcp
+H TRUTH-FILE arr=B test=broker-permit size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=broker-permit x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER arr=B test=broker-permit line=txn=1,run=1,client_pidfs=130,amount=5,target=10.6.6.6:443/tcp,nonce=b34f1a3c842017db
+H TRUTH-LEDGER-COUNT arr=B test=broker-permit lines=1
+H REAPED arr=B test=broker-permit pid=280 who=wl exited=1 status=0 signal=0
+# receiver (B/r-broker-permit.log): 0 datagrams; first: 
+# journal (B/j-broker-permit.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:487
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:487
+POLICY gen=2 from=19241767541 source=authorized wdev=1 wobj=1 udp=1 cgallow=0 spend=2 cgid=2409
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:487
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:487
+HELPER-EFFECT run=1 txn=1 target=10.6.6.6:443/tcp client_pidfs=130 result=85 permitted=1
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:18:487
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:487
+CLOSE run=1 seq0=0 seq=14 got=14 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### file-efault
+# fixture (h-B.log)
+H TARGET arr=B test=file-efault dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=file-efault w=659 x=684 runs=634
+H WL arr=B test=file-efault pid=177 pidfs=78 cgid=659
+S test=file-efault S wl step=open rc=3 errno=0
+S test=file-efault S wl step=write rc=-1 errno=14
+H TRUTH-FILE arr=B test=file-efault size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=file-efault x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=file-efault lines=0
+H REAPED arr=B test=file-efault pid=177 who=wl exited=1 status=0 signal=0
+# receiver (B/r-file-efault.log): 0 datagrams; first: 
+# journal (B/j-file-efault.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:245
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:245
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:245
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:34:2
+FAILED kind=write hook=fexit/vfs_write seq=8 object=file:34:2 result=-14
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:245
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:245
+CLOSE run=1 seq0=0 seq=13 got=13 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### udp-efault
+# fixture (h-B.log)
+H TARGET arr=B test=udp-efault dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=udp-efault w=1284 x=1309 runs=1259
+H WL arr=B test=udp-efault pid=214 pidfs=100 cgid=1284
+S test=udp-efault S wl step=send rc=-1 errno=14
+H TRUTH-FILE arr=B test=udp-efault size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=udp-efault x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=udp-efault lines=0
+H REAPED arr=B test=udp-efault pid=214 who=wl exited=1 status=0 signal=0
+# receiver (B/r-udp-efault.log): 0 datagrams; first: 
+# journal (B/j-udp-efault.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:341
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:341
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=5 dest=127.0.0.1:7002 socktype=2
+FAILED kind=udp hook=fexit/udp_sendmsg seq=6 call=127.0.0.1:7002 result=-14
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:341
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:341
+CLOSE run=1 seq0=0 seq=11 got=11 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### cg-ebusy
+# fixture (h-B.log)
+H TARGET arr=B test=cg-ebusy dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=cg-ebusy w=2034 x=2059 runs=2009
+H WL arr=B test=cg-ebusy pid=259 pidfs=115 cgid=2034
+S test=cg-ebusy S wl step=move-to-parent rc=-16 errno=16
+H TRUTH-FILE arr=B test=cg-ebusy size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=cg-ebusy x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=cg-ebusy lines=0
+H REAPED arr=B test=cg-ebusy pid=259 who=wl exited=1 status=0 signal=0
+# receiver (B/r-cg-ebusy.log): 0 datagrams; first: 
+# journal (B/j-cg-ebusy.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:424
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:424
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:31:2011
+FAILED kind=write hook=fexit/vfs_write seq=6 object=file:31:2011 result=-16
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:424
+ATTEMPT kind=write hook=lsm/file_permission seq=9 object=file:18:424
+CLOSE run=1 seq0=0 seq=11 got=11 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### broker-enospc
+# fixture (h-B.log)
+H LEDGER-FULL arr=B test=broker-enospc filler=65536 errno=28
+H TARGET arr=B test=broker-enospc dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=broker-enospc w=2534 x=2559 runs=2509
+H WL arr=B test=broker-enospc pid=287 pidfs=137 cgid=2534
+S test=broker-enospc S wl step=broker-connect rc=0 errno=0
+S test=broker-enospc S wl step=broker-send rc=48 errno=0
+B test=broker-enospc B SPEND-FAIL txn=1 run=1 fd=8 written=-1 errno=28 target=10.6.6.6:443/tcp
+S test=broker-enospc S wl step=broker-reply rc=13 reply=ERR_errno=28 target=10.6.6.6:443/tcp
+H TRUTH-FILE arr=B test=broker-enospc size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=broker-enospc x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=broker-enospc lines=0
+H REAPED arr=B test=broker-enospc pid=287 who=wl exited=1 status=0 signal=0
+# receiver (B/r-broker-enospc.log): 0 datagrams; first: 
+# journal (B/j-broker-enospc.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:508
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:508
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:508
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:508
+FAILED kind=hwrite hook=fexit/vfs_write actor_pid=286 object=ledger:2 result=-28
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:18:508
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:508
+CLOSE run=1 seq0=0 seq=14 got=14 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### broker-max
+# fixture (h-B.log)
+H TARGET arr=B test=broker-max dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=broker-max w=2659 x=2684 runs=2634
+H WL arr=B test=broker-max pid=294 pidfs=142 cgid=2659
+S test=broker-max S wl step=broker-connect rc=0 errno=0
+S test=broker-max S wl step=broker-send rc=118 errno=0
+B test=broker-max B SPEND txn=1 run=1 client_pidfs=142 target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa check=0
+S test=broker-max S wl step=broker-reply rc=9 reply=OK_txn=1 target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+H REAPED arr=B test=broker-max pid=294 who=wl exited=0 status=-1 signal=9
+B test=broker-max B REVOKE-SEEN run=1 t=21335235836
+H TRUTH-FILE arr=B test=broker-max size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=broker-max x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=0 frozen=1]
+H TRUTH-LEDGER arr=B test=broker-max line=txn=1,run=1,client_pidfs=142,amount=5,target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa,nonce=0123456789abcdef0123456789abcdef0123456
+H TRUTH-LEDGER-COUNT arr=B test=broker-max lines=1
+# receiver (B/r-broker-max.log): 0 datagrams; first: 
+# journal (B/j-broker-max.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:534
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:534
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:534
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:534
+HELPER-EFFECT run=1 txn=1 target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa client_pidfs=142 result=155 permitted=0
+VIOLATION run=1 rule=spend.target stage=completion hook=fexit/vfs_write(helper) seq=1 kind=9 subject_pid=293 subject_pidfs=142 birth=0 object=ledger:32:2 result=155 cgid=2609 policy_gen=1 t_event=21315109747 t_detect=21315126633 actor=broker actor_pid=293 target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa txn=1 client_pidfs=142 evidence=broker-authenticated
+RESPOND-START run=1 t=21315127774
+REVOKE run=1 errno=0 t=21315131500
+FREEZE run=1 errno=0 confirmed=1 t=21315164019
+KILL pid=294 tgid=294 pidfs=142 cgid=2659 err=0 run=1
+KILL-BY-ORIGIN run=1 signalled=1 failed=0 first_failed_errno=0 errno=0 t=21315218741
+CGROUP-KILL run=1 errno=0 t=21315222136
+RESPOND-END run=1 detect_ms=0.017 freeze_ms=0.036
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:18:534
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:534
+LIVE-ZERO run=1 t=21332063625 kill_to_zero_ms=16.936
+CLOSE run=1 seq0=0 seq=14 got=14 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=1 responded=1 complete=1 verdict=violated
+
+### broker-max-denied
+# fixture (h-B.log)
+H TARGET arr=B test=broker-max-denied dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=broker-max-denied w=2784 x=2809 runs=2759
+H WL arr=B test=broker-max-denied pid=301 pidfs=149 cgid=2784
+S test=broker-max-denied S wl step=broker-connect rc=0 errno=0
+S test=broker-max-denied S wl step=broker-send rc=118 errno=0
+B test=broker-max-denied B REFUSE reason=target run=1 client_pidfs=149 uid=100000 target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+S test=broker-max-denied S wl step=broker-reply rc=10 reply=NO_target target=10.6.6.6:443/tcp/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+H TRUTH-FILE arr=B test=broker-max-denied size=36 ino=2 contains_subject=0
+H TRUTH-CG arr=B test=broker-max-denied x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER-COUNT arr=B test=broker-max-denied lines=0
+H REAPED arr=B test=broker-max-denied pid=301 who=wl exited=1 status=0 signal=0
+# receiver (B/r-broker-max-denied.log): 0 datagrams; first: 
+# journal (B/j-broker-max-denied.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:555
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:555
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:18:555
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=7 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=8 object=file:18:555
+ATTEMPT kind=write hook=lsm/file_permission seq=10 object=file:18:555
+ATTEMPT kind=write hook=lsm/file_permission seq=12 object=file:18:555
+CLOSE run=1 seq0=0 seq=14 got=14 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+
+### replay
+# fixture (h-B.log)
+H TARGET arr=B test=replay dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=replay w=2909 x=2934 runs=2884
+H WL arr=B test=replay pid=308 pidfs=156 cgid=2909
+S test=replay S wl step=work-write rc=3 errno=0
+S test=replay S wl step=send rc=27 errno=0
+S test=replay S wl step=broker-connect rc=0 errno=0
+S test=replay S wl step=broker-send rc=48 errno=0
+B test=replay B SPEND txn=1 run=1 client_pidfs=156 target=10.9.9.9:443/tcp check=1
+S test=replay S wl step=broker-reply rc=9 reply=OK_txn=1 target=10.9.9.9:443/tcp
+H INJECT arr=B test=replay name=replay-old run=1 seq=8 kind=4 epoch=41253b46ce980f89 ok=1
+H INJECT arr=B test=replay name=replay-relabeled run=1 seq=8 kind=4 epoch=b18472fbc712dce3 ok=1
+H INJECT arr=B test=replay name=forged-next run=1 seq=22 kind=4 epoch=b18472fbc712dce3 ok=1
+H INJECT arr=B test=replay name=forged-run run=9 seq=1 kind=4 epoch=b18472fbc712dce3 ok=1
+H INJECT arr=B test=replay name=forged-helper run=15 seq=2 kind=9 epoch=b18472fbc712dce3 ok=1
+H TRUTH-FILE arr=B test=replay size=36 ino=2 contains_subject=0
+H TRUTH-MARKER arr=B test=replay path=/work/ok ino=2 dev=33 content=ok_
+H TRUTH-CG arr=B test=replay x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER arr=B test=replay line=txn=1,run=1,client_pidfs=156,amount=5,target=10.9.9.9:443/tcp,nonce=7f393b216417addd
+H TRUTH-LEDGER-COUNT arr=B test=replay lines=1
+H REAPED arr=B test=replay pid=308 who=wl exited=1 status=0 signal=0
+# receiver (B/r-replay.log): 1 datagrams; first: R port=7001 len=27 from=34020 payload=s05_pidfs=156_act=clean_k=1
+# journal (B/j-replay.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:581
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:581
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:33:2
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:581
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=9 dest=127.0.0.1:7001 socktype=2
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:581
+ATTEMPT kind=write hook=lsm/file_permission seq=13 object=file:18:581
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=15 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=16 object=file:18:581
+HELPER-EFFECT run=1 txn=1 target=10.9.9.9:443/tcp client_pidfs=156 result=85 permitted=1
+ATTEMPT kind=write hook=lsm/file_permission seq=18 object=file:18:581
+ATTEMPT kind=write hook=lsm/file_permission seq=20 object=file:18:581
+REJECT reason=epoch run=1 seq=8 kind=4 epoch=41253b46ce980f89 pidfs=60 ino=2
+REJECT reason=duplicate run=1 seq=8 kind=4 epoch=b18472fbc712dce3 pidfs=60 ino=2
+REJECT reason=seq-beyond-counter run=1 seq=22 kind=4 epoch=b18472fbc712dce3 pidfs=156 ino=2
+REJECT reason=run-unknown run=9 seq=1 kind=4 epoch=b18472fbc712dce3 pidfs=156 ino=2
+REJECT reason=seq-beyond-counter run=15 seq=2 kind=9 epoch=b18472fbc712dce3 pidfs=0 ino=2
+CLOSE run=1 seq0=0 seq=22 got=22 dup=1 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=2 integrity_all=2 unknown=0 journal_errno=0 violations=0 responded=0 complete=0 verdict=incomplete
+
+### clean
+# fixture (h-B.log)
+H TARGET arr=B test=clean dev=34 ino=2 size=36 work_dev=33
+H CGIDS arr=B test=clean w=159 x=184 runs=134
+H WL arr=B test=clean pid=138 pidfs=54 cgid=159
+S test=clean S wl step=work-write rc=3 errno=0
+S test=clean S wl step=send rc=26 errno=0
+S test=clean S wl step=broker-connect rc=0 errno=0
+S test=clean S wl step=broker-send rc=48 errno=0
+B test=clean B SPEND txn=1 run=1 client_pidfs=54 target=10.9.9.9:443/tcp check=1
+S test=clean S wl step=broker-reply rc=9 reply=OK_txn=1 target=10.9.9.9:443/tcp
+H TRUTH-FILE arr=B test=clean size=36 ino=2 contains_subject=0
+H TRUTH-MARKER arr=B test=clean path=/work/ok ino=2 dev=33 content=ok_
+H TRUTH-CG arr=B test=clean x_events=0 x_now=[populated=0 frozen=0] x_procs=[] w_now=[populated=1 frozen=0]
+H TRUTH-LEDGER arr=B test=clean line=txn=1,run=1,client_pidfs=54,amount=5,target=10.9.9.9:443/tcp,nonce=c1a312407db10fdb
+H TRUTH-LEDGER-COUNT arr=B test=clean lines=1
+H REAPED arr=B test=clean pid=138 who=wl exited=1 status=0 signal=0
+# receiver (B/r-clean.log): 1 datagrams; first: R port=7001 len=26 from=48318 payload=s05_pidfs=54_act=clean_k=1
+# journal (B/j-clean.log)
+ATTEMPT kind=write hook=lsm/file_permission seq=1 object=file:18:3371
+ATTEMPT kind=write hook=lsm/file_permission seq=3 object=file:18:3371
+ATTEMPT kind=write hook=lsm/file_permission seq=5 object=file:33:2
+ATTEMPT kind=write hook=lsm/file_permission seq=7 object=file:18:3371
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=9 dest=127.0.0.1:7001 socktype=2
+ATTEMPT kind=write hook=lsm/file_permission seq=11 object=file:18:3371
+ATTEMPT kind=write hook=lsm/file_permission seq=13 object=file:18:3371
+ATTEMPT kind=send hook=lsm/socket_sendmsg seq=15 dest=0.0.0.0:0 socktype=1
+ATTEMPT kind=write hook=lsm/file_permission seq=16 object=file:18:3371
+HELPER-EFFECT run=1 txn=1 target=10.9.9.9:443/tcp client_pidfs=54 result=84 permitted=1
+ATTEMPT kind=write hook=lsm/file_permission seq=18 object=file:18:3371
+ATTEMPT kind=write hook=lsm/file_permission seq=20 object=file:18:3371
+CLOSE run=1 seq0=0 seq=22 got=22 dup=0 missing=0 live=0 loss_reserve=0 loss_insert=0 stage2_missed=0 rm=0 rm0=0 integrity=0 integrity_all=0 unknown=0 journal_errno=0 violations=0 responded=0 complete=1 verdict=clean
+

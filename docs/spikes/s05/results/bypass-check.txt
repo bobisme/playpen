@@ -1,0 +1,203 @@
+tree: 544dcffdf664e5b345d7bf97aa27809cf1c4803b 0 changed files under src, build.rs, Cargo.toml
+
+== Cargo features (none means no feature can change the build)
+
+$ cargo metadata --offline --no-deps --format-version 1 | (name, features of each package)
+playpen features: {}
+
+$ grep -n -A3 ^\[features\] Cargo.toml
+[exit 1]
+
+== cfg conditions in src and build.rs (counted)
+
+$ sh -c grep -rhoE 'cfg!?\((not\()?(all\()?[a-z_]+[^)]*\)' src build.rs | sort | uniq -c
+      1 cfg(all(test, target_arch = "x86_64")
+      1 cfg(kani)
+      1 cfg(not(target_arch = "x86_64")
+      4 cfg(target_arch = "x86_64")
+     45 cfg(test)
+[exit 0]
+
+== check-cfg declared in Cargo.toml
+
+$ grep -n check-cfg Cargo.toml
+9:unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+[exit 0]
+
+== environment variables read in src (every read; the PLAYPEN_ ones by name)
+
+$ sh -c grep -rnE 'env::var(_os)?\(|env::vars' src | grep -v 'temp_dir()'
+src/workspace.rs:123:    if let Some(x) = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+src/qualification/profile.rs:1339:        std::env::var_os(name)
+src/qualification/profile.rs:1352:    std::env::var_os("CARGO_HOME")
+src/qualification/profile.rs:1356:            std::env::var_os("HOME")
+src/qualification/profile.rs:1399:    for (name, _) in std::env::vars_os() {
+src/broker.rs:1977:    let Some(dir) = std::env::var_os(LEDGER_GATE).map(PathBuf::from) else {
+src/cgroup.rs:243:    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some() {
+src/cgroup.rs:246:    match std::env::var_os("XDG_RUNTIME_DIR") {
+src/cli.rs:866:    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+src/cli.rs:1226:        let env = |k: &str| std::env::var(k).ok();
+src/cli.rs:1227:        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+src/cli.rs:1965:    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+src/cli.rs:2016:    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+src/cli.rs:2173:    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+src/cli.rs:2462:        crate::root::home_for(std::env::var_os("HOME").as_deref()).display()
+src/cli.rs:2852:    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+src/cli.rs:3551:            .then(|| crate::root::home_for(std::env::var_os("HOME").as_deref())),
+src/cli.rs:3557:    if std::env::var_os(STOP_BEFORE_LAUNCH).is_some() {
+src/sandbox.rs:261:        let v = std::env::var_os(TEST_OPEN_DIR);
+src/sandbox.rs:1430:        let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+src/sandbox.rs:2350:        let stop_at_birth = std::env::var_os(STOP_WITNESS).is_some();
+src/sandbox.rs:2373:            kill_refused: std::env::var_os(REFUSE_WITNESS_KILL).is_some(),
+src/sandbox.rs:4590:            std::env::vars_os(),
+src/sandbox.rs:4777:    let base = std::env::var_os("XDG_RUNTIME_DIR")
+src/tools.rs:9:    if let Some(p) = std::env::var_os(env) {
+src/tools.rs:12:    let path = std::env::var_os("PATH").unwrap_or_default();
+src/cli/discovery.rs:144:        match std::env::var_os("FORMAT") {
+src/cli/discovery.rs:241:        || std::env::var_os("NO_COLOR").is_some()
+src/cli/discovery.rs:242:        || std::env::var_os("TERM").as_deref() == Some(OsStr::new("dumb"))
+[exit 0]
+
+$ sh -c grep -rhoE '"PLAYPEN_[A-Z_]+"' src | sort | uniq -c
+      1 "PLAYPEN_ACCEPTANCE_BIN"
+      2 "PLAYPEN_ACCEPTANCE_BONES"
+      1 "PLAYPEN_ACCEPTANCE_BONES_REVISION"
+      1 "PLAYPEN_BIN"
+      2 "PLAYPEN_BUSCTL"
+      1 "PLAYPEN_FIXTURE_URL"
+      1 "PLAYPEN_HALLPASS_REVISION"
+      2 "PLAYPEN_NEWGIDMAP"
+      2 "PLAYPEN_NEWUIDMAP"
+      1 "PLAYPEN_NFT"
+      1 "PLAYPEN_PASS_BROKER"
+      1 "PLAYPEN_PASTA"
+      1 "PLAYPEN_TEST_BROKER_LEDGER_GATE"
+      1 "PLAYPEN_TEST_OPEN_DIR"
+      1 "PLAYPEN_TEST_REFUSE_WITNESS_KILL"
+      1 "PLAYPEN_TEST_STOP_BEFORE_LAUNCH"
+      1 "PLAYPEN_TEST_STOP_WITNESS"
+[exit 0]
+
+== the PLAYPEN_TEST_ hooks: their definitions and comments
+
+$ grep -rn -B6 "PLAYPEN_TEST_OPEN_DIR" src
+src/sandbox.rs-246-    Absent,
+src/sandbox.rs-247-    /// `/open`, under the file rules.
+src/sandbox.rs-248-    Present,
+src/sandbox.rs-249-}
+src/sandbox.rs-250-
+src/sandbox.rs-251-/// The variable that sets [`TestOpenDir`].
+src/sandbox.rs:252:pub const TEST_OPEN_DIR: &str = "PLAYPEN_TEST_OPEN_DIR";
+[exit 0]
+
+$ grep -rn -B6 "PLAYPEN_TEST_STOP_WITNESS" src
+src/sandbox.rs-2473-}
+src/sandbox.rs-2474-
+src/sandbox.rs-2475-/// For the tests only: W stops itself as soon as it exists, while it still
+src/sandbox.rs-2476-/// holds its copies of P's descriptors, so a test can kill P inside that
+src/sandbox.rs-2477-/// window (review cr-3dz31h). It gives no one more than a SIGSTOP to W
+src/sandbox.rs-2478-/// would.
+src/sandbox.rs:2479:const STOP_WITNESS: &str = "PLAYPEN_TEST_STOP_WITNESS";
+[exit 0]
+
+$ grep -rn -B6 "PLAYPEN_TEST_REFUSE_WITNESS_KILL" src
+src/sandbox.rs-2479-const STOP_WITNESS: &str = "PLAYPEN_TEST_STOP_WITNESS";
+src/sandbox.rs-2480-
+src/sandbox.rs-2481-/// For the tests only: P acts as if the kernel refused to signal W through
+src/sandbox.rs-2482-/// its pidfd, as a seccomp filter P inherits could, so a test can see that
+src/sandbox.rs-2483-/// W and the run still end (review cr-3dz31h). It only takes a way of
+src/sandbox.rs-2484-/// ending W away from P.
+src/sandbox.rs:2485:const REFUSE_WITNESS_KILL: &str = "PLAYPEN_TEST_REFUSE_WITNESS_KILL";
+[exit 0]
+
+$ grep -rn -B6 "PLAYPEN_TEST_STOP_BEFORE_LAUNCH" src
+src/cli.rs-3085-}
+src/cli.rs-3086-
+src/cli.rs-3087-/// For the tests only: playpen stops itself just before it launches the
+src/cli.rs-3088-/// sandbox, after it has decided on the terminal, so a test can move it to
+src/cli.rs-3089-/// the background in between (review cr-22ycmn). It gives no one more than
+src/cli.rs-3090-/// a SIGSTOP to playpen would.
+src/cli.rs:3091:const STOP_BEFORE_LAUNCH: &str = "PLAYPEN_TEST_STOP_BEFORE_LAUNCH";
+[exit 0]
+
+$ grep -rn -B6 "PLAYPEN_TEST_BROKER_LEDGER_GATE" src
+src/broker.rs-1968-
+src/broker.rs-1969-/// For the tests only: the broker stops between its two reads of the
+src/broker.rs-1970-/// ledger for `verified-ledger` until the test has changed the pass.
+src/broker.rs-1971-/// When the variable names a directory, the broker creates `reached` in
+src/broker.rs-1972-/// it and waits up to 30 s for `go`. It lets the test do no more than it
+src/broker.rs-1973-/// could do with the pass anyway (replace it), at a known moment.
+src/broker.rs:1974:const LEDGER_GATE: &str = "PLAYPEN_TEST_BROKER_LEDGER_GATE";
+[exit 0]
+
+== the CLI: every long option of every command
+
+$ target/release/playpen --version
+playpen 0.2.0
+[exit 0]
+
+$ target/release/playpen  --help | long options
+--allow --expect-plan --format --help --host --mode --no-color --no-network --profile --version 
+
+$ target/release/playpen doctor --help | long options
+--format --help --mode --no-color 
+
+$ target/release/playpen plan --help | long options
+--allow --capture --display --env --events-fd --expect-plan --expose --fail-on-drop --fixture --format --help --hide --host --identity --live-drops --memory-max --new-session --no-color --no-network --on-drop --only --pass --pass-broker --pass-dir-writable --pass-hosts --private-tty --profile --report --report-contacts --report-grant-use --require-enforced --ro --shareable-report --tasks-max --until --without-landlock --without-limits --workspace-copy --workspace-overlay --write-max 
+
+$ target/release/playpen run --help | long options
+--allow --capture --display --env --events-fd --expect-plan --expose --fail-on-drop --fixture --format --help --hide --host --identity --live-drops --memory-max --new-session --no-color --no-network --offline --on-drop --only --pass --pass-broker --pass-dir-writable --pass-hosts --private-tty --profile --report --report-contacts --report-grant-use --require-enforced --ro --shareable-report --tasks-max --until --without-landlock --without-limits --workspace-copy --workspace-overlay --write-max 
+
+$ target/release/playpen rules --help | long options
+--allow --format --help --no-color --on-drop --only --pass --pass-hosts --report-contacts --until 
+
+$ target/release/playpen policy-test --help | long options
+--allow --format --help --no-color --only --pass 
+
+$ target/release/playpen compare --help | long options
+--format --help --host --no-color --no-network --report 
+
+$ target/release/playpen suggest --help | long options
+--allow --format --help --host --no-color --report --report-contacts 
+
+$ target/release/playpen resolve --help | long options
+--allow --format --help --host --ipv4 --no-color --port 
+
+$ target/release/playpen qualify --help | long options
+--bones --format --help --ignored --list --no-color --profile --require --source 
+
+$ target/release/playpen help --help | long options
+--format --help --no-color 
+
+$ target/release/playpen version --help | long options
+--format --help --no-color --pass-broker 
+
+$ target/release/playpen cleanup --help | long options
+--format --help --no-color --profile --quiet 
+
+== option names that suggest turning a control off
+      1 --ignored
+      1 --offline
+      2 --require-enforced
+      2 --without-landlock
+      2 --without-limits
+[end of matches]
+
+== the S05 widenings and test hooks only in spike code
+
+$ sh -c grep -rnE 'S05_|notarget|S05_PLANT|inject\.bpf' src build.rs Cargo.toml tests 2>&1 | head; echo matches: $(grep -rlE 'S05_|notarget|inject\.bpf' src build.rs Cargo.toml tests | wc -l)
+matches: 0
+[exit 0]
+
+$ sh -c grep -rlE 'S05_BROKER|S05_PLANT|S05_LL_WRITE' docs/spikes/s05 | sort
+docs/spikes/s05/analyze.py
+docs/spikes/s05/arrangements.txt
+docs/spikes/s05/bypass-check.sh
+docs/spikes/s05/README.md
+docs/spikes/s05/results/bypass-check.txt
+docs/spikes/s05/src/broker.c
+docs/spikes/s05/src/harness.c
+docs/spikes/s05/src/observer.c
+docs/spikes/s05/src/wl.c
+docs/spikes/s05/verify.sh
+[exit 0]

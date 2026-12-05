@@ -1,0 +1,32 @@
+=== S05 guest 2026-12-05T01:53:52Z
+KERNEL 7.3.6-arch1-2 #1 SMP PREEMPT_DYNAMIC Sat, 28 Nov 2026 21:15:57 +0000
+CMDLINE console=ttyS0 root=/dev/vda ro rootfstype=ext4 init=/init lsm=capability,landlock,lockdown,yama,bpf panic=-1
+LSM capability,landlock,lockdown,yama,bpf
+CPUS 4 MEM MemTotal:        8121220 kB
+SHA sensor 0a6bdda38ae94a36 inject d423ef8e8d422a1a observer 196c5b8a94cdb9d2 harness 36d9f325d7f110cb wl f06a08c40eaa22eb broker 1fad9cdee7a9d173 rcv fa330c13d7b68dd0
+SYSCTL unprivileged_bpf_disabled=2 yama=1
+=== arrangement B 01:53:52
+harness exit=0 lines=2691
+H ARR arr=B obs_uid=990 wl_uid=100000 op_uid=1000 guard=1 plant=none tests_known=23
+H END arr=B
+=== arrangement Pattempt 01:54:16
+harness exit=0 lines=59
+H ARR arr=Pattempt obs_uid=990 wl_uid=100000 op_uid=1000 guard=1 plant=attempt tests_known=23
+H END arr=Pattempt
+=== arrangement Pnoseq 01:54:19
+harness exit=0 lines=73
+H ARR arr=Pnoseq obs_uid=990 wl_uid=100000 op_uid=1000 guard=1 plant=noseq tests_known=23
+H END arr=Pnoseq
+=== arrangement Pcompiled 01:54:21
+harness exit=0 lines=118
+H ARR arr=Pcompiled obs_uid=990 wl_uid=100000 op_uid=1000 guard=1 plant=compiled tests_known=23
+H END arr=Pcompiled
+=== arrangement Pmember 01:54:25
+harness exit=0 lines=71
+H ARR arr=Pmember obs_uid=990 wl_uid=100000 op_uid=1000 guard=1 plant=member tests_known=23
+H END arr=Pmember
+=== arrangement Pnoresp 01:54:27
+harness exit=0 lines=30
+H ARR arr=Pnoresp obs_uid=990 wl_uid=100000 op_uid=1000 guard=1 plant=noresp tests_known=23
+H END arr=Pnoresp
+=== done 2026-12-05T01:54:28Z

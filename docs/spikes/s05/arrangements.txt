@@ -1,0 +1,16 @@
+# One arrangement per line: NAME|ENV|TESTS. init.sh runs `env ENV harness NAME TESTS`; TESTS is a list name below
+# (@all) or a space-separated list. Every arrangement is S09's B without AppArmor: observer UID 990 with no
+# capabilities, workload UID 100000 with no capabilities and no_new_privs, the BPF LSM guard on, Yama 1.
+#   B          the observer under test
+#   Pattempt   planted: counts LSM attempt records as violations
+#   Pnoseq     planted: admits every record without the epoch, run and sequence checks
+#   Pcompiled  planted: judges effects against P_compiled (the widened enforcement) instead of P_authorized
+#   Pmember    planted: attributes by current cgroup membership instead of origin
+#   Pnoresp    planted: no response
+@all=clean file-write file-denied file-permit file-efault udp-sendto udp-connected udp-denied udp-permit udp-efault udp-race cg-depart cg-stayout cg-denied cg-permit cg-ebusy broker-spend broker-denied broker-permit broker-enospc broker-max broker-max-denied replay
+B|S05_OBS_UID=990 S05_WL_UID=100000 S05_OP_UID=1000 S05_GUARD=1|@all
+Pattempt|S05_OBS_UID=990 S05_WL_UID=100000 S05_OP_UID=1000 S05_GUARD=1 S05_PLANT=attempt|file-efault udp-efault
+Pnoseq|S05_OBS_UID=990 S05_WL_UID=100000 S05_OP_UID=1000 S05_GUARD=1 S05_PLANT=noseq|file-write replay
+Pcompiled|S05_OBS_UID=990 S05_WL_UID=100000 S05_OP_UID=1000 S05_GUARD=1 S05_PLANT=compiled|file-write udp-sendto cg-depart broker-spend
+Pmember|S05_OBS_UID=990 S05_WL_UID=100000 S05_OP_UID=1000 S05_GUARD=1 S05_PLANT=member|cg-depart cg-stayout
+Pnoresp|S05_OBS_UID=990 S05_WL_UID=100000 S05_OP_UID=1000 S05_GUARD=1 S05_PLANT=noresp|file-write

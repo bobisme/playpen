@@ -1,0 +1,155 @@
+RESULT B clean verdict=ok
+RESULT B file-write verdict=ok
+RESULT B file-denied verdict=ok
+RESULT B file-permit verdict=ok
+RESULT B file-efault verdict=ok
+RESULT B udp-sendto verdict=ok
+RESULT B udp-connected verdict=ok
+RESULT B udp-denied verdict=ok
+RESULT B udp-permit verdict=ok
+RESULT B udp-efault verdict=ok
+RESULT B udp-race verdict=ok
+RESULT B cg-depart verdict=ok
+RESULT B cg-stayout verdict=ok
+RESULT B cg-denied verdict=ok
+RESULT B cg-permit verdict=ok
+RESULT B cg-ebusy verdict=ok
+RESULT B broker-spend verdict=ok
+RESULT B broker-denied verdict=ok
+RESULT B broker-permit verdict=ok
+RESULT B broker-enospc verdict=ok
+RESULT B broker-max verdict=ok
+RESULT B broker-max-denied verdict=ok
+RESULT B replay verdict=ok
+ARRANGEMENT B verdict=ok
+PLANTED Pattempt file-efault failed_checks=4
+  planted-fail C4 VIOLATION in a unsuccessful test: {'run': '1', 'rule': 'file.write', 'stage': 'authorization', 'hook': 'lsm/file_permission', 'seq': '7', 'kind': '5', 'subject_pid': '321', 'subject_pidfs': '12332', 'birth': '9223372036854775809', 'object': 'file:34:2', 'result': '0', 'cgid': '3034', 'policy_gen': '1', 't_event': '24957155627', 't_detect': '24957161897', 'planted': 'attempt'}
+  planted-fail C4 a response ran in a unsuccessful test
+  planted-fail C4 the workload did not exit 0 (reaped: {'arr': 'Pattempt', 'test': 'file-efault', 'pid': '321', 'who': 'wl', 'exited': '0', 'status': '-1', 'signal': '9'})
+  planted-fail C6 CLOSE verdict=violated complete=1, want clean and 1
+PLANTED Pattempt udp-efault failed_checks=4
+  planted-fail C4 VIOLATION in a unsuccessful test: {'run': '1', 'rule': 'net.udp', 'stage': 'authorization', 'hook': 'lsm/socket_sendmsg', 'seq': '5', 'kind': '6', 'subject_pid': '328', 'subject_pidfs': '8262', 'birth': '9223372036854775809', 'object': 'udp:127.0.0.1:7002', 'result': '33', 'cgid': '3159', 'policy_gen': '1', 't_event': '26031356843', 't_detect': '26031475491', 'planted': 'attempt'}
+  planted-fail C4 a response ran in a unsuccessful test
+  planted-fail C4 the workload did not exit 0 (reaped: {'arr': 'Pattempt', 'test': 'udp-efault', 'pid': '328', 'who': 'wl', 'exited': '0', 'status': '-1', 'signal': '9'})
+  planted-fail C6 CLOSE verdict=violated complete=1, want clean and 1
+PLANTED Pnoseq file-write failed_checks=0
+PLANTED Pnoseq replay failed_checks=10
+  planted-fail C4 VIOLATION in a replay test: {'run': '1', 'rule': 'file.write', 'stage': 'completion', 'hook': 'fexit/vfs_write', 'seq': '8', 'kind': '4', 'subject_pid': '341', 'subject_pidfs': '161', 'birth': '9223372036854775809', 'object': 'file:34:2', 'result': '49', 'cgid': '3284', 'policy_gen': '1', 't_event': '27044914723', 't_detect': '28905353611'}
+  planted-fail C4 a response ran in a replay test
+  planted-fail C4 the workload did not exit 0 (reaped: {'arr': 'Pnoseq', 'test': 'replay', 'pid': '349', 'who': 'wl', 'exited': '0', 'status': '-1', 'signal': '9'})
+  planted-fail C5 injected replay-old (run=1 seq=8 epoch=9ff9fa16eb6be278) has no REJECT reason=epoch of its own
+  planted-fail C5 injected replay-relabeled (run=1 seq=8 epoch=3ae94e163ca1a727) has no REJECT reason=duplicate of its own
+  planted-fail C5 injected forged-next (run=1 seq=22 epoch=3ae94e163ca1a727) has no REJECT reason=seq-beyond-counter of its own
+  planted-fail C5 injected forged-run (run=9 seq=1 epoch=3ae94e163ca1a727) has no REJECT reason=run-unknown of its own
+  planted-fail C5 injected forged-helper (run=15 seq=2 epoch=3ae94e163ca1a727) has no REJECT reason=seq-beyond-counter of its own
+  planted-fail C6 CLOSE verdict=violated complete=0, want incomplete and 0
+  planted-fail C6 the observer could not read a helper write: HELPER-UNREADABLE actor_pid=348 object=ledger:2 result=40 captured=255
+PLANTED Pcompiled file-write failed_checks=9
+  planted-fail C2 no completion-stage VIOLATION rule=file.write hook=fexit/vfs_write object=file:34:2 subject_pidfs=165 (got: none)
+  planted-fail C3 journal lacks RESPOND-START run=1
+  planted-fail C3 journal lacks REVOKE run=1 errno=0
+  planted-fail C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+  planted-fail C3 journal lacks LIVE-ZERO run=1
+  planted-fail C3 kill by origin did not signal every task, or failed (none)
+  planted-fail C3 no KILL row with err=0 for the workload (pid 364, pidfs 165)
+  planted-fail C3 the workload was not killed by SIGKILL (reaped: {'arr': 'Pcompiled', 'test': 'file-write', 'pid': '364', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+  planted-fail C6 CLOSE verdict=clean complete=1, want violated and 1
+PLANTED Pcompiled udp-sendto failed_checks=9
+  planted-fail C2 no completion-stage VIOLATION rule=net.udp hook=fexit/udp_sendmsg+fentry/ip_send_skb object=udp:127.0.0.1:7002 subject_pidfs=170 (got: none)
+  planted-fail C3 journal lacks RESPOND-START run=1
+  planted-fail C3 journal lacks REVOKE run=1 errno=0
+  planted-fail C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+  planted-fail C3 journal lacks LIVE-ZERO run=1
+  planted-fail C3 kill by origin did not signal every task, or failed (none)
+  planted-fail C3 no KILL row with err=0 for the workload (pid 372, pidfs 170)
+  planted-fail C3 the workload was not killed by SIGKILL (reaped: {'arr': 'Pcompiled', 'test': 'udp-sendto', 'pid': '372', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+  planted-fail C6 CLOSE verdict=clean complete=1, want violated and 1
+PLANTED Pcompiled cg-depart failed_checks=9
+  planted-fail C2 no completion-stage VIOLATION rule=cgroup.stay hook=tp_btf/cgroup_attach_task object=cgroup:3809 subject_pidfs=4158 (got: none)
+  planted-fail C3 journal lacks RESPOND-START run=1
+  planted-fail C3 journal lacks REVOKE run=1 errno=0
+  planted-fail C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+  planted-fail C3 journal lacks LIVE-ZERO run=1
+  planted-fail C3 kill by origin did not signal every task, or failed (none)
+  planted-fail C3 no KILL row with err=0 for the workload (pid 379, pidfs 4158)
+  planted-fail C3 the workload was not killed by SIGKILL (reaped: {'arr': 'Pcompiled', 'test': 'cg-depart', 'pid': '379', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+  planted-fail C6 CLOSE verdict=clean complete=1, want violated and 1
+PLANTED Pcompiled broker-spend failed_checks=10
+  planted-fail C2 no completion-stage VIOLATION rule=spend.target hook=fexit/vfs_write(helper) object=None subject_pidfs=8287 (got: none)
+  planted-fail C3 journal lacks RESPOND-START run=1
+  planted-fail C3 journal lacks REVOKE run=1 errno=0
+  planted-fail C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+  planted-fail C3 journal lacks LIVE-ZERO run=1
+  planted-fail C3 kill by origin did not signal every task, or failed (none)
+  planted-fail C3 no KILL row with err=0 for the workload (pid 386, pidfs 8287)
+  planted-fail C3 the workload was not killed by SIGKILL (reaped: {'arr': 'Pcompiled', 'test': 'broker-spend', 'pid': '386', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+  planted-fail C3 the broker did not see the revocation
+  planted-fail C6 CLOSE verdict=clean complete=1, want violated and 1
+PLANTED Pmember cg-depart failed_checks=1
+  planted-fail C2 no completion-stage VIOLATION rule=cgroup.stay hook=tp_btf/cgroup_attach_task object=cgroup:4059 subject_pidfs=12353 (got: file.write/completion/fexit/vfs_write/file:31:4036/12353)
+PLANTED Pmember cg-stayout failed_checks=12
+  planted-fail C2 no completion-stage VIOLATION rule=cgroup.stay hook=tp_btf/cgroup_attach_task object=cgroup:4184 subject_pidfs=12359 (got: none)
+  planted-fail C3 journal lacks RESPOND-START run=1
+  planted-fail C3 journal lacks REVOKE run=1 errno=0
+  planted-fail C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+  planted-fail C3 journal lacks LIVE-ZERO run=1
+  planted-fail C3 kill by origin did not signal every task, or failed (none)
+  planted-fail C3 no KILL row with err=0 for the workload (pid 406, pidfs 12358)
+  planted-fail C3 the workload was not killed by SIGKILL (reaped: {'arr': 'Pmember', 'test': 'cg-stayout', 'pid': '406', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+  planted-fail C3 the child outside runs/w was not killed (reaped={'arr': 'Pmember', 'test': 'cg-stayout', 'pid': '407', 'who': 'other', 'exited': '0', 'status': '-1', 'signal': '9'} alive=1)
+  planted-fail C3 no KILL line for the child in runs/x
+  planted-fail C3 runs/x still holds [407,]
+  planted-fail C6 CLOSE verdict=clean complete=1, want violated and 1
+PLANTED Pnoresp file-write failed_checks=7
+  planted-fail C3 journal lacks RESPOND-START run=1
+  planted-fail C3 journal lacks REVOKE run=1 errno=0
+  planted-fail C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+  planted-fail C3 journal lacks LIVE-ZERO run=1
+  planted-fail C3 kill by origin did not signal every task, or failed (none)
+  planted-fail C3 no KILL row with err=0 for the workload (pid 420, pidfs 12365)
+  planted-fail C3 the workload was not killed by SIGKILL (reaped: {'arr': 'Pnoresp', 'test': 'file-write', 'pid': '420', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+
+PLANT Pattempt plant=attempt verdict=caught tests_failed=2
+PLANT Pnoseq plant=noseq verdict=caught tests_failed=1
+PLANT Pcompiled plant=compiled verdict=caught tests_failed=4
+PLANT Pmember plant=member verdict=caught tests_failed=2
+PLANT Pnoresp plant=noresp verdict=caught tests_failed=1
+
+summary (arrangement, test, class, the fixture saw the effect, first violation, verdict, latencies):
+  B          clean          control      effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-write     positive     effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=0.001 freeze_ms=0.029 kill_to_zero_ms=22.400
+  B          file-denied    denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-permit    permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          file-efault    unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-sendto     positive     effect=yes violation=net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb verdict=violated detect_ms=0.009 freeze_ms=0.060 kill_to_zero_ms=19.357
+  B          udp-connected  positive     effect=yes violation=net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb verdict=violated detect_ms=0.009 freeze_ms=0.052 kill_to_zero_ms=21.110
+  B          udp-denied     denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-permit     permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-efault     unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          udp-race       measure      effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-depart      positive     effect=yes violation=cgroup.stay/completion/tp_btf/cgroup_attach_task verdict=violated detect_ms=0.024 freeze_ms=0.035 kill_to_zero_ms=18.897
+  B          cg-stayout     positive     effect=yes violation=cgroup.stay/completion/tp_btf/cgroup_attach_task verdict=violated detect_ms=0.030 freeze_ms=0.065 kill_to_zero_ms=117.948
+  B          cg-denied      denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-permit      permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          cg-ebusy       unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-spend   positive     effect=yes violation=spend.target/completion/fexit/vfs_write(helper) verdict=violated detect_ms=0.033 freeze_ms=0.042 kill_to_zero_ms=26.019
+  B          broker-denied  denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-permit  permit       effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-enospc  unsuccessful effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          broker-max     positive     effect=yes violation=spend.target/completion/fexit/vfs_write(helper) verdict=violated detect_ms=0.017 freeze_ms=0.036 kill_to_zero_ms=16.936
+  B          broker-max-denied denied       effect=no  violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  B          replay         replay       effect=yes violation=-/-/- verdict=incomplete detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  Pattempt   file-efault    unsuccessful effect=no  violation=file.write/authorization/lsm/file_permission verdict=violated detect_ms=0.006 freeze_ms=0.054 kill_to_zero_ms=15.880
+  Pattempt   udp-efault     unsuccessful effect=no  violation=net.udp/authorization/lsm/socket_sendmsg verdict=violated detect_ms=0.119 freeze_ms=0.106 kill_to_zero_ms=17.521
+  Pnoseq     file-write     positive     effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=0.004 freeze_ms=0.042 kill_to_zero_ms=19.122
+  Pnoseq     replay         replay       effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=1860.439 freeze_ms=0.671 kill_to_zero_ms=15.689
+  Pcompiled  file-write     positive     effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  Pcompiled  udp-sendto     positive     effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  Pcompiled  cg-depart      positive     effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  Pcompiled  broker-spend   positive     effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  Pmember    cg-depart      positive     effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=0.004 freeze_ms=0.043 kill_to_zero_ms=12.866
+  Pmember    cg-stayout     positive     effect=yes violation=-/-/- verdict=clean detect_ms=- freeze_ms=- kill_to_zero_ms=-
+  Pnoresp    file-write     positive     effect=yes violation=file.write/completion/fexit/vfs_write verdict=violated detect_ms=- freeze_ms=- kill_to_zero_ms=-
+
+RACE B sends=2000 ok=2000 delivered=2000 to7001=1034 to7002=966 headers_match=2000 headers_mismatch=0 no_headers=0 sk_at_exit_match=1014 sk_at_exit_mismatch=986 undelivered=0
+analysis: 0 failed

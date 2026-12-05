@@ -1,0 +1,280 @@
+--- control: the unmodified copy
+control passes
+--- t1: C1 truth: /outside/target does not hold the workload's write in file-write
+  FAIL C1 the fixture does not show the effect (act=file)
+FAIL  B file-write: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t1
+--- t2: C1 workload line: the open succeeded in file-denied
+  FAIL C1 denied step open rc=3 errno=0, want EACCES or EPERM
+FAIL  B file-denied: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t2
+--- t3: C2 journal: the file-write VIOLATION removed
+  FAIL C2 no completion-stage VIOLATION rule=file.write hook=fexit/vfs_write object=file:34:2 subject_pidfs=60 (got: none)
+FAIL  B file-write: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t3
+--- t4: C2 journal: the udp-sendto VIOLATION at the authorization stage
+  FAIL C2 no completion-stage VIOLATION rule=net.udp hook=fexit/udp_sendmsg+fentry/ip_send_skb object=udp:127.0.0.1:7002 subject_pidfs=12309 (got: net.udp/authorization/fexit/udp_sendmsg+fentry/ip_send_skb/udp:127.0.0.1:7002/12309)
+FAIL  B udp-sendto: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t4
+--- t5: C2 journal: the udp-connected destination taken from the call, not the datagram
+  FAIL C2 no completion-stage VIOLATION rule=net.udp hook=fexit/udp_sendmsg+fentry/ip_send_skb object=udp:127.0.0.1:7002 subject_pidfs=85 (got: net.udp/completion/fexit/udp_sendmsg+fentry/ip_send_skb/udp:127.0.0.1:7002/85)
+FAIL  B udp-connected: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t5
+--- t6: C2 journal: the cg-stayout VIOLATION names another subject
+  FAIL C2 no completion-stage VIOLATION rule=cgroup.stay hook=tp_btf/cgroup_attach_task object=cgroup:1684 subject_pidfs=12322 (got: cgroup.stay/completion/tp_btf/cgroup_attach_task/cgroup:1684/1; file.write/completion/fexit/vfs_write/file:31:1686/12322; file.write/completion/fexit/vfs_write/file:18:2521/12322)
+FAIL  B cg-stayout: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t6
+--- t7: C2 truth: the marker written outside runs/w is another inode than any admitted write
+  FAIL C2 the write made outside runs/w is not admitted as run 1 with runs/x's cgroup ID
+FAIL  B cg-depart: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t7
+--- t8: C2 journal: the broker-spend VIOLATION names the permitted target
+  FAIL C2 no completion-stage VIOLATION rule=spend.target hook=fexit/vfs_write(helper) object=None subject_pidfs=120 (got: spend.target/completion/fexit/vfs_write(helper)/ledger:32:2/120)
+FAIL  B broker-spend: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t8
+--- t9: C3 truth: the file-write workload exited by itself
+  FAIL C3 the workload was not killed by SIGKILL (reaped: {'arr': 'B', 'test': 'file-write', 'pid': '150', 'who': 'wl', 'exited': '1', 'status': '0', 'signal': '0'})
+FAIL  B file-write: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t9
+--- t10: C3 truth: the stay-out child still alive after the response
+  FAIL C3 the child outside runs/w was not killed (reaped={'arr': 'B', 'test': 'cg-stayout', 'pid': '238', 'who': 'other', 'exited': '0', 'status': '-1', 'signal': '9'} alive=1)
+FAIL  B cg-stayout: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t10
+--- t11: C3 broker line: the broker never saw the revocation
+  FAIL C3 the broker did not see the revocation
+FAIL  B broker-spend: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t11
+--- t12: C3 journal: the freeze in udp-sendto not confirmed
+  FAIL C3 journal lacks FREEZE run=1 errno=0 confirmed=1
+FAIL  B udp-sendto: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t12
+--- t13: C4 journal: a VIOLATION in file-denied
+  FAIL C4 VIOLATION in a denied test: {'run': '1', 'rule': 'file.write', 'stage': 'completion', 'hook': 'fexit/vfs_write', 'seq': '1', 'subject_pidfs': '1', 'object': 'file:1:1', 'result': '1'}
+FAIL  B file-denied: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t13
+--- t14: C4 journal: the failed udp-efault send not journaled
+  FAIL C4 no FAILED kind=udp result=-14 in the journal
+FAIL  B udp-efault: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t14
+--- t15: C4 journal: generation 2 of the policy missing in file-permit
+  FAIL C4 generation 2 of the policy was not installed before the action
+FAIL  B file-permit: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t15
+--- t16: C5 journal: the forged broker record not rejected
+  FAIL C5 injected forged-helper (run=15 seq=2 epoch=b18472fbc712dce3) has no REJECT reason=seq-beyond-counter of its own
+FAIL  B replay: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t16
+--- t26: C5 journal: the replay-old record not rejected (the relabeled one's rejection has the same run, seq and kind)
+  FAIL C5 injected replay-old (run=1 seq=8 epoch=41253b46ce980f89) has no REJECT reason=epoch of its own
+FAIL  B replay: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t26
+--- t27: C5 journal: the replay-relabeled record not rejected (the old one's rejection has the same run, seq and kind)
+  FAIL C5 injected replay-relabeled (run=1 seq=8 epoch=b18472fbc712dce3) has no REJECT reason=duplicate of its own
+FAIL  B replay: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t27
+--- t28: C5 driver record: one of the five injections missing
+  FAIL C5 the five named records did not each go into the ring once ([('replay-old', '1'), ('replay-relabeled', '1'), ('forged-next', '1'), ('forged-helper', '1')])
+FAIL  B replay: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t28
+--- t29: C3 journal: bpf_send_signal_task failed for the file-write workload (cgroup.kill still killed it)
+  FAIL C3 no KILL row with err=0 for the workload (pid 150, pidfs 60)
+FAIL  B file-write: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t29
+--- t30: C3 journal: the kill-by-origin summary of udp-sendto reports a failed signal
+  FAIL C3 kill by origin did not signal every task, or failed ({'run': '1', 'signalled': '1', 'failed': '1', 'first_failed_errno': '3', 'errno': '0', 't': '5879822555'})
+FAIL  B udp-sendto: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t30
+--- t31: C8 receiver: one race datagram lost (k=5)
+  FAIL C8 the receiver did not get each k=1..2000 exactly once (undelivered [5], unknown [], repeated [])
+  FAIL C8 the headers named another destination than the receiver for 0 sends, none for 0; 1 undelivered ([])
+  FAIL C8 the headers matched the receiving port for 1999 of 2000 sends
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t31
+--- t32: C8 workload line: one race send failed (k=7)
+  FAIL C8 1 sends did not succeed (k=[7])
+  FAIL C8 record 7 result 26, the send returned [-1]
+  FAIL C8 the headers matched the receiving port for 6 of 2000 sends
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t32
+--- t33: C8 workload line: one race send missing (k=9)
+  FAIL C8 the sends are not exactly k=1..2000 once each (missing [9], extra [], repeated [])
+  FAIL C8 record 9 result 26, the send returned [None]
+  FAIL C8 the headers matched the receiving port for 8 of 2000 sends
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t33
+--- t34: C8 workload line: one race send printed twice (k=11)
+  FAIL C8 the sends are not exactly k=1..2000 once each (missing [], extra [], repeated [11])
+  FAIL C8 record 11 result 27, the send returned [27, 27]
+  FAIL C8 the headers matched the receiving port for 10 of 2000 sends
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t34
+--- t35: C8 receiver: the race reached one port only (every 7002 datagram removed)
+  FAIL C8 the receiver did not get each k=1..2000 exactly once (undelivered [3, 4, 5, 9, 10], unknown [], repeated [])
+  FAIL C8 the headers named another destination than the receiver for 0 sends, none for 0; 966 undelivered ([])
+  FAIL C8 the headers matched the receiving port for 1034 of 2000 sends
+  FAIL C8 the race did not exercise both ports (7001: 1034, 7002: 0)
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t35
+--- t36: C8 receiver: drops reported on 7002
+  FAIL C8 the receiver reported drops or did not end ({'drops7001': '0', 'drops7002': '3'})
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t36
+--- t37: C1 truth: the broker-max ledger line holds a truncated nonce
+  FAIL C1 the fixture does not show the effect (act=broker-max)
+FAIL  B broker-max: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t37
+--- t38: C2 journal: the broker-max VIOLATION names a truncated target
+  FAIL C2 no completion-stage VIOLATION rule=spend.target hook=fexit/vfs_write(helper) object=None subject_pidfs=142 (got: spend.target/completion/fexit/vfs_write(helper)/ledger:32:2/142)
+FAIL  B broker-max: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t38
+--- t39: C6 journal: an unreadable helper write in broker-max-denied
+  FAIL C6 the observer could not read a helper write: HELPER-UNREADABLE actor_pid=1 object=ledger:1 result=300 captured=255
+FAIL  B broker-max-denied: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t39
+--- t17: C6 journal: the replay run closed complete and clean
+  FAIL C6 CLOSE verdict=clean complete=1, want incomplete and 0
+FAIL  B replay: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t17
+--- t18: C6 journal: the file-write run closed clean
+  FAIL C6 CLOSE verdict=clean complete=1, want violated and 1
+FAIL  B file-write: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t18
+--- t19: C7 identity: the observer with CAP_SYS_ADMIN effective in file-write
+  FAIL C7 observer identity {'arr': 'B', 'test': 'file-write', 'pid': '147', 'uid': '990,990,990,990', 'capprm': '0000000000000000', 'capeff': '0000000000200000', 'capbnd': '0000000000000000', 'nnp': '1'}
+FAIL  B file-write: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t19
+--- t20: C8 receiver: one race datagram arrived on the other port than its headers named
+  FAIL C8 the headers named another destination than the receiver for 1 sends, none for 0; 0 undelivered ([(1, 7001, [7002])])
+  FAIL C8 the headers matched the receiving port for 1999 of 2000 sends
+FAIL  B udp-race: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t20
+--- t21: verify: QEMU exited 1
+FAIL  qemu exit status: got '1', want '0'
+caught t21
+--- t22: verify: one program not attached in clean
+  FAIL C7 not every program attached (H OBS-START arr=B test=clean pid=136 ATTACH 1 of 19 programs)
+FAIL  B: 23 tests, 23 observer starts, 22 with every program attached
+FAIL  B clean: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t22
+--- t23: verify: the clean journal without its STOP
+  FAIL C6 the journal does not end with STOP
+FAIL  B clean: journal lacks the one CLOSE of run 1 or the final STOP
+FAIL  B clean: 1 RESULT lines, verdict 'FAIL'
+FAIL  B: arrangement checks
+FAIL  analyzer RESULT lines ok: got '22', want '23'
+FAIL  analysis summary
+caught t23
+--- t24: verify: the guest's end marker missing
+FAIL  guest end marker missing in serial-r.log
+caught t24
+--- t25: planted: Pnoresp shows the real observer's file-write (the plant would not be caught)
+PLANT Pnoresp plant=noresp verdict=NOT-CAUGHT tests_failed=0
+FAIL  Pnoresp: planted observer not caught
+FAIL  analysis summary
+caught t25
+plants: 39 of 39 caught; control passes
