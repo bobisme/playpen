@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# cargo's runner for guest_ test targets (bn-2yrb); run.sh sets it, see there.
+# Usage: runner.sh TEST-BINARY [LIBTEST-ARGS...]
+#
+# One guest per test binary. In a new run directory under the scratch base: stage a read-only root
+# disk with init.sh as /init, the binary (and target/PROFILE/playpen) at their host paths and their
+# shared-library closure; a results disk; a 4 MiB disk (/tiny, for ENOSPC); and a 16 MiB disk (/eio)
+# whose target.bin has its block 2 on a sector QEMU's blkdebug fails with EIO on every write. Boot the
+# host's kernel image: KVM, no network device, no host share, lsm=capability,landlock,lockdown,yama,bpf
+# (apparmor before bpf with PLAYPEN_GUEST_APPARMOR=1). Read the results disk back with debugfs, print
+# the test binary's output, and exit with verify.sh's decision.
+#
+# Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until no qemu process runs and
+# `free -g` shows more than 40 GiB available, then boot, or refuse with exit 1. Runners sharing a
+# scratch base also take turns on a lock.
+#
+# Without /dev/kvm, the kernel image or a tool, the run fails, naming what is missing. Only with
+# PLAYPEN_GUEST_ALLOW_SKIP=1 does the binary run on the host instead, with the arguments given, so its
+# tests are reported as ignored after a "guest: SKIP" line on stderr.
+#
+# The scratch base and every directory above it must be writable by no one but the caller, except a
+# root-owned directory with the sticky bit (/var/tmp, /tmp); the base itself must be the caller's. Files
+# are staged only to destinations that do not exist yet, under directories the runner made.
+#
+# The serial console is captured up to PLAYPEN_GUEST_SERIAL_MAX bytes (default 8 MiB). Past that, the
+# capture stops, QEMU is killed, and the run fails, whatever the guest wrote later.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+say() { printf 'guest: %s\n' "$*" >&2; }
+die() {
+	say "$1"
+	exit "${2:-1}"
+}
+
+bin=${1:?usage: runner.sh TEST-BINARY [LIBTEST-ARGS...]}
+shift
+case $bin in /*) ;; *) die "test binary $bin is not an absolute path" 2 ;; esac
+[ -f "$bin" ] && [ -x "$bin" ] || die "test binary $bin is not an executable file" 2
+name=$(basename -- "$bin")
+[[ $name =~ ^guest_[a-z0-9_]+-[0-9a-f]+$ ]] || die "$name is not a guest_ test target; this runner runs only those (use tests/guest/run.sh)" 2
+
+args=()
+for a in "$@"; do
+	case $a in
+	--ignored | --include-ignored) ;; # the guest runs every selected test, ignored or not
+	-q | --quiet | --format | --format=* | --logfile | --logfile=* | --list | -Z* | --nocapture | --no-capture | --show-output)
+		die "libtest option $a is not supported: the runner reads libtest's default result lines" 2
+		;;
+	*$'\n'*) die "an argument holds a newline" 2 ;;
+	*) args+=("$a") ;;
+	esac
+done
+
+# Every test of a guest target is #[ignore]d, so the host never runs one by mistake.
+all=$("$bin" --list --format terse) || die "$name --list failed"
+ignored=$("$bin" --list --format terse --ignored) || die "$name --list --ignored failed"
+[ "$all" = "$ignored" ] || die "every test in $name must be #[ignore]d; these are not: $(comm -23 <(echo "$all" | sort) <(echo "$ignored" | sort) | tr '\n' ' ')" 2
+
+kernel=${PLAYPEN_GUEST_KERNEL:-/boot/vmlinuz-linux}
+why=
+for t in qemu-system-x86_64 mkfs.ext4 debugfs ldd flock timeout pgrep free; do
+	command -v "$t" > /dev/null || why="$t is not installed"
+done
+[ -r "$kernel" ] || why="kernel image $kernel is not readable"
+[ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] || why="/dev/kvm is not readable and writable"
+if [ -n "$why" ]; then
+	[ "${PLAYPEN_GUEST_ALLOW_SKIP:-}" = 1 ] || die "cannot boot a guest for $name: $why (PLAYPEN_GUEST_ALLOW_SKIP=1 reports its tests as ignored instead)"
+	say "SKIP $name: $why; its tests run on the host and are reported as ignored (PLAYPEN_GUEST_ALLOW_SKIP=1)"
+	exec "$bin" "${args[@]}"
+fi
+
+# The tests the guest must report, one result line each.
+expected=$("$bin" --list --format terse --include-ignored "${args[@]}" | sed -n 's/: test$//p') || die "$name --list failed"
+[ -n "$expected" ] || die "no test of $name is selected by: ${args[*]}"
+
+# A new run directory under a canonical scratch base outside the repository.
+base=${PLAYPEN_GUEST_SCRATCH:-/var/tmp/playpen-guest-$(id -u)}
+case $base in /*) ;; *) die "PLAYPEN_GUEST_SCRATCH=$base is not an absolute path" 2 ;; esac
+[ "$(realpath -m -- "$base")" = "$base" ] || die "scratch base $base is not canonical" 2
+case $(dirname -- "$base") in /) die "scratch base $base is a top-level directory" 2 ;; esac
+if [ -n "${HOME:-}" ]; then
+	home=$(realpath -e -- "$HOME")
+	case $home/ in "$base"/*) die "scratch base $base is or contains \$HOME" 2 ;; esac
+	[ "$(dirname -- "$base")" != "$home" ] || die "scratch base $base is at the top level of \$HOME" 2
+fi
+for r in "$(git -C "$HERE" rev-parse --show-toplevel)" "$(dirname "$(git -C "$HERE" rev-parse --path-format=absolute --git-common-dir)")"; do
+	r=$(realpath -e -- "$r")
+	case $base/ in "$r"/*) die "scratch base $base is inside the repository $r" 2 ;; esac
+	case $r/ in "$base"/*) die "scratch base $base contains the repository $r" 2 ;; esac
+done
+me=$(id -u)
+# safe DIR: refuse DIR unless it is a real directory owned by the caller or root that no one else can
+# write, or a root-owned directory with the sticky bit, in which no one else can rename the caller's
+# entries.
+safe() {
+	local st owner mode
+	[ ! -L "$1" ] && [ -d "$1" ] || die "scratch base: $1 is not a directory" 2
+	st=$(stat -c '%u %a' -- "$1") || die "scratch base: cannot stat $1" 2
+	owner=${st% *} mode=$((8#${st#* }))
+	[ "$owner" = "$me" ] || [ "$owner" = 0 ] || die "scratch base: $1 is owned by UID $owner" 2
+	[ $((mode & 8#022)) -eq 0 ] || { [ "$owner" = 0 ] && [ $((mode & 8#1000)) -ne 0 ]; } ||
+		die "scratch base: $1 (mode ${st#* }, UID $owner) can be written by others" 2
+}
+parent=$(dirname -- "$base")
+mkdir -p -- "$parent"
+a=$parent
+while :; do
+	safe "$a"
+	[ "$a" != / ] || break
+	a=$(dirname -- "$a")
+done
+[ -e "$base" ] || [ -L "$base" ] || mkdir -m 700 -- "$base"
+safe "$base"
+[ "$(stat -c %u -- "$base")" = "$me" ] || die "scratch base $base is not a directory of mine" 2
+[ "$(realpath -e -- "$base")" = "$base" ] || die "scratch base $base is not canonical" 2
+D=$(mktemp -d -- "$base/run.XXXXXX")
+[ "$(stat -c '%u %a' -- "$D")" = "$me 700" ] || die "run directory $D is not mine with mode 700"
+token=$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')
+MARK=.playpen-guest-run
+printf 'tests/guest run directory; images here are deleted at exit\n%s\n' "$token" > "$D/$MARK"
+mine() { [ -f "$D/$MARK" ] && [ ! -L "$D/$MARK" ] && [ "$(sed -n 2p "$D/$MARK")" = "$token" ]; }
+cleanup() {
+	mine || return 0
+	[ ! -d "$D/root" ] || rm -r -- "$D/root"
+	[ ! -d "$D/eiotree" ] || rm -r -- "$D/eiotree"
+	rm -f -- "$D/root.img" "$D/tiny.img" "$D/eio.img"
+}
+trap cleanup EXIT
+printf '%s\n' "$token" > "$D/token"
+printf '%s\n' "$expected" > "$D/expected.txt"
+
+# The read-only root.
+R=$D/root
+mkdir "$R"
+mkdir -p "$R"/{usr/bin,usr/lib,proc,sys,dev,tmp,run,out,tiny,eio,root,etc/guest}
+# put SRC DST: copy the file SRC (following a symlink in SRC) to DST under the root, which must not
+# exist yet, so the copy cannot follow a symlink at the destination.
+put() {
+	[ ! -e "$2" ] && [ ! -L "$2" ] || die "staging: $2 exists already"
+	cp -L -T -- "$1" "$2"
+}
+ln -s usr/bin "$R/bin"
+ln -s usr/bin "$R/sbin"
+ln -s usr/lib "$R/lib"
+ln -s usr/lib "$R/lib64"
+ln -s lib "$R/usr/lib64"
+copy() { # copy host files to the same paths in the root, with their shared-library closure
+	local f l libs
+	for f in "$@"; do
+		mkdir -p -- "$R$(dirname -- "$f")"
+		put "$f" "$R$f"
+		libs=$(ldd -- "$f") || die "ldd $f failed"
+		! grep -q 'not found' <<< "$libs" || die "ldd $f: a library is not found"
+		for l in $(awk '/=> \//{print $3} /^\t\/.*ld-linux/{print $1}' <<< "$libs"); do
+			[ -e "$R$l" ] || { mkdir -p -- "$R$(dirname -- "$l")"; put "$l" "$R$l"; }
+		done
+	done
+}
+copy /usr/bin/bash /usr/bin/mount /usr/bin/umount /usr/bin/cat /usr/bin/sync /usr/bin/env /usr/bin/sleep \
+	/usr/bin/mkdir /usr/bin/uname
+ln -s bash "$R/usr/bin/sh"
+copy "$bin"
+# The playpen binary the tests name with env!("CARGO_BIN_EXE_playpen"): TARGET-DIR/PROFILE/playpen.
+target=$("${CARGO:-cargo}" metadata --offline --no-deps --format-version 1 ${CARGO_MANIFEST_PATH:+--manifest-path "$CARGO_MANIFEST_PATH"} |
+	grep -o '"target_directory":"[^"]*"' | cut -d'"' -f4) || die "cargo metadata failed"
+rel=${bin#"$target"/}
+if [ -n "$target" ] && [ "$rel" != "$bin" ] && [ -x "$target/${rel%%/*}/playpen" ]; then
+	copy "$target/${rel%%/*}/playpen"
+fi
+put "$HERE/init.sh" "$R/init"
+chmod 755 "$R/init"
+printf '%s\n' "$bin" > "$R/etc/guest/bin"
+if [ ${#args[@]} -gt 0 ]; then printf '%s\n' "${args[@]}" > "$R/etc/guest/args"; else : > "$R/etc/guest/args"; fi
+put "$D/token" "$R/etc/guest/token"
+printf 'root:x:0:0:root:/root:/bin/bash\n' > "$R/etc/passwd"
+printf 'root:x:0:\n' > "$R/etc/group"
+
+size=$(($(du -sm -- "$R" | cut -f1) * 5 / 4 + 64))
+mkfs.ext4 -q -L pgroot -d "$R" "$D/root.img" "${size}M"
+mkfs.ext4 -q -L pgout "$D/out.img" 256M
+mkfs.ext4 -q -L pgtiny -b 4096 -O ^has_journal "$D/tiny.img" 4M
+mkdir "$D/eiotree"
+head -c 65536 /dev/zero | tr '\0' '\356' > "$D/eiotree/target.bin"
+mkfs.ext4 -q -L pgeio -b 4096 -d "$D/eiotree" "$D/eio.img" 16M
+blk=$(debugfs -R 'bmap /target.bin 2' "$D/eio.img" 2> "$D/debugfs-bmap.err")
+case $blk in "" | *[!0-9]*) die "debugfs bmap of target.bin gave '$blk'; see $D/debugfs-bmap.err" ;; esac
+sector=$((blk * 8))
+
+lsm=capability,landlock,lockdown,yama,bpf
+[ "${PLAYPEN_GUEST_APPARMOR:-}" != 1 ] || lsm=capability,landlock,lockdown,yama,apparmor,bpf
+eio='{"driver":"raw","node-name":"eio","file":{"driver":"blkdebug","inject-error":[{"event":"write_aio","iotype":"write","errno":5,"sector":'$sector',"immediately":true}],"image":{"driver":"file","filename":"'$D/eio.img'"}}}'
+
+# One guest at a time on this host.
+wait_s=${PLAYPEN_GUEST_WAIT:-900}
+case $wait_s in "" | *[!0-9]*) die "PLAYPEN_GUEST_WAIT=$wait_s is not a number of seconds" 2 ;; esac
+exec 9>> "$base/.boot.lock"
+flock -w "$wait_s" 9 || die "refusing to boot: another runner held $base/.boot.lock for $wait_s s"
+deadline=$((SECONDS + wait_s))
+need=40 # GiB available, at least this plus one
+while :; do
+	others=$(pgrep -a qemu || true)
+	avail=$(free -g | awk '/^Mem:/{print $7}')
+	case $avail in "" | *[!0-9]*) die "cannot read available memory from free -g" ;; esac
+	[ -n "$others" ] || [ "$avail" -le "$need" ] || break
+	busy=
+	[ -z "$others" ] || busy="another qemu is running: $(tr '\n' ' ' <<< "$others")"
+	[ "$avail" -gt "$need" ] || busy="${busy:+$busy; }available memory $avail GiB, not over $need"
+	[ "$SECONDS" -lt "$deadline" ] || die "refusing to boot after waiting $wait_s s: $busy"
+	say "waiting: $busy"
+	sleep 15
+done
+tmo=${PLAYPEN_GUEST_TIMEOUT:-1800}
+case $tmo in "" | *[!0-9]* | 0*) die "PLAYPEN_GUEST_TIMEOUT=$tmo is not a positive number of seconds" 2 ;; esac
+smax=${PLAYPEN_GUEST_SERIAL_MAX:-8388608}
+case $smax in "" | *[!0-9]* | 0*) die "PLAYPEN_GUEST_SERIAL_MAX=$smax is not a positive number of bytes" 2 ;; esac
+echo "$smax" > "$D/serial.max"
+say "booting $name in $D (lsm=$lsm, $avail GiB available, no other qemu)"
+# QEMU writes the serial console to its stdout. The reader keeps at most smax + 1 bytes; one more
+# than smax means the bound was hit: it then kills QEMU and discards the rest.
+{
+	st=0
+	timeout "$tmo" qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8G -no-reboot -nodefaults \
+	-display none -nic none -serial stdio -pidfile "$D/qemu.pid" \
+	-kernel "$kernel" \
+	-append "console=ttyS0 root=/dev/vda ro rootfstype=ext4 init=/init lsm=$lsm panic=-1" \
+	-drive file="$D/root.img",format=raw,if=none,id=root,readonly=on -device virtio-blk-pci,drive=root \
+	-drive file="$D/out.img",format=raw,if=none,id=out -device virtio-blk-pci,drive=out \
+	-drive file="$D/tiny.img",format=raw,if=none,id=tiny -device virtio-blk-pci,drive=tiny \
+	-blockdev "$eio" -device virtio-blk-pci,drive=eio \
+	2> "$D/qemu.log" < /dev/null || st=$?
+	echo "$st" > "$D/boot.status"
+} | {
+	head -c "$((smax + 1))" > "$D/serial.log"
+	if [ "$(stat -c %s -- "$D/serial.log")" -gt "$smax" ]; then
+		say "the guest wrote over $smax bytes to its serial console; stopping it"
+		[ ! -s "$D/qemu.pid" ] || kill "$(cat -- "$D/qemu.pid")" || true
+	fi
+	cat > /dev/null
+} || true
+exec 9>&-
+
+# Fetch what reached the results disk (debugfs, no mount).
+mkdir "$D/result"
+list=$(debugfs -R 'ls -p /' "$D/out.img" 2> "$D/debugfs-ls.err") || die "debugfs ls of the results disk failed; see $D/debugfs-ls.err"
+for f in test.log status end; do
+	if awk -F/ -v f="$f" '$6 == f {found = 1} END {exit !found}' <<< "$list"; then
+		debugfs -R "cat /$f" "$D/out.img" > "$D/result/$f" 2>> "$D/debugfs-cat.err" || die "debugfs cat /$f failed"
+	fi
+done
+
+[ ! -f "$D/result/test.log" ] || cat -- "$D/result/test.log"
+v=0
+bash "$HERE/verify.sh" "$D" || v=$?
+if [ "$v" -ne 0 ]; then
+	say "the guest run failed; the serial log's last lines ($D/serial.log):"
+	tr -d '\r' < "$D/serial.log" | tail -n 30 | tail -c 4096 >&2
+	echo >&2
+fi
+say "run directory $D"
+exit "$v"
