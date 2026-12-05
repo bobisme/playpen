@@ -605,6 +605,15 @@ impl Approval {
         &self.rules
     }
 
+    /// The network and broadcast addresses of every IPv4 network of /30
+    /// or broader in the approval's source: its rules, or for a pass every
+    /// destination of the pass. No rule for a network opens them; a rule
+    /// for that single address does.
+    #[must_use]
+    pub const fn edge_addresses(&self) -> &BTreeSet<Ipv4Addr> {
+        &self.edge_addresses
+    }
+
     pub(crate) fn exclusions(&self, rule: &AllowRule) -> Vec<Ipv4Addr> {
         excluded_for(&self.edge_addresses, rule)
     }

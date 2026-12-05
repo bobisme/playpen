@@ -1,0 +1,7 @@
+//! The observer of `--profile observed-native` (docs/sandbox-plan.md 8,
+//! 14.17).
+
+pub mod judge;
+
+#[cfg(test)]
+mod judge_differential_tests;

@@ -1,0 +1,2258 @@
+//! The judge: whether an observed effect was permitted by `P_authorized`
+//! (docs/sandbox-plan.md 8.1, 14.16 and 14.17; bn-3ov2).
+//!
+//! The observer judges each completed effect of a run against what the
+//! operator authorized, never against the rules the enforcement compiler
+//! made of it (`P_compiled`): a compiler that widens a rule must not
+//! authorize its own widening (ADM-05). So this module is a second,
+//! separate interpreter of the request. It does not call or share the code
+//! that compiles a request into Landlock, seccomp, mount or nftables rules
+//! (`crate::landlock`, `crate::seccomp`, `crate::root`, `crate::ruleset`), nor
+//! the approval's own matching helpers; a test reads this file and refuses
+//! any such use. It reads the approval's rules and edge addresses as data.
+//!
+//! The request is stated twice. [`native_places`] states what `native`
+//! grants in the run's root, by path and kind, as docs/sandbox-plan.md 7.1
+//! and the README describe it. [`Files::bind`] turns each place into the
+//! kernel identities a record carries, without paths: a filesystem made
+//! for the run by its superblock (8.1), a host tree brought in by its mount,
+//! a device node by its device number. The records name objects by those
+//! identities (14.12, 14.16), so the judge never reconstructs a path.
+//!
+//! The rules ([`Rule`]):
+//!
+//! - `file.write`: content written, truncated or allocated, and metadata
+//!   changed, on the run's own filesystems, on an object granted by
+//!   identity and instance (its stdout pipe, say), on an object the run created (its
+//!   pipes, socket pairs, anonymous inodes and memfds, 14.16; named by
+//!   identity and instance, since anonymous inodes share one inode), or on the
+//!   `cgroup.procs` of a cgroup the run may enter (14.16). Content may also
+//!   go to a granted device node. A `truncate` or `fallocate` that failed
+//!   may still have changed the file (14.12: `ENOSPC` grew it), so it is
+//!   judged as a change (14.17).
+//! - `file.read`: bytes read by a system call, judged on the file read; for
+//!   `sendfile`, `splice` and `copy_file_range` that is the source, and the
+//!   destination is judged as a write (14.17).
+//! - `file.exec`: the image ran.
+//! - `net.udp` and `net.stream`: the destination in the datagram's own
+//!   headers, or the peer the sensor recorded at connect, against the
+//!   approval's address, port and protocol rules and its end. Loopback is
+//!   the run's own network namespace and is always permitted there.
+//! - `net.unix`: a Unix datagram to a socket the run created, or bound
+//!   where the run may connect.
+//! - `cgroup.stay`: a move into the run's cgroup or a granted one.
+//! - `spend.target`: a broker ledger line, captured whole, for a target
+//!   the pass allows.
+//!
+//! Each judgement is permitted, a violation, no effect (the call failed or
+//! changed nothing), or unknown. Unknown is never turned into permitted: a
+//! record without its object's identity, a send whose destination was not
+//! established, or a ledger write not captured whole leaves the run's
+//! coverage incomplete (8.1, 14.17). Attempt records are not effects, and
+//! the judge has no input for them (14.16).
+//!
+//! Policy generations apply by the kernel time of the event: a generation
+//! is in force from the time the observer installed it (14.16).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use crate::approval::{Approval, Proto};
+
+/// A kernel object as a record names it: the superblock's device number
+/// and the inode number. Zero in either is no identity.
+///
+/// On the kernel's internal filesystems this pair does not name one
+/// object: every anonymous-inode file (eventfd, timerfd, signalfd, epoll)
+/// shares one inode, and pipe and socket inode numbers come from a 32-bit
+/// counter that wraps. An object the run creates is therefore also named
+/// by its instance (see [`Effect::Created`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ObjectId {
+    /// The superblock (`s_dev`).
+    pub sb: u64,
+    /// The inode number.
+    pub ino: u64,
+}
+
+impl ObjectId {
+    const fn known(self) -> bool {
+        self.sb != 0 && self.ino != 0
+    }
+}
+
+/// A file as a record names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileRef {
+    /// The object.
+    pub object: ObjectId,
+    /// The unique ID of the mount it was reached through, when recorded.
+    pub mount: Option<u64>,
+    /// For a device node, its device number (`i_rdev`).
+    pub rdev: Option<u64>,
+    /// The instance of the object behind the file, as the sensor reports
+    /// it for an object the run may have created ([`Effect::Created`]).
+    pub instance: Option<u64>,
+}
+
+/// A content change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOp {
+    /// `write`, `writev`, `pwrite` or a splice into the file: the result
+    /// is a byte count.
+    Write,
+    /// `truncate` or `ftruncate`: 0 changed, an error possibly changed.
+    Truncate,
+    /// `fallocate`: 0 changed, an error possibly changed.
+    Fallocate,
+}
+
+/// A metadata change (14.17): removed, renamed, linked, a node made, or
+/// mode, owner, times or extended attributes changed. 0 is success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaOp {
+    /// `vfs_unlink`.
+    Unlink,
+    /// `vfs_rename`.
+    Rename,
+    /// `vfs_link`.
+    Link,
+    /// `vfs_symlink`.
+    Symlink,
+    /// `vfs_mknod`.
+    Mknod,
+    /// `vfs_mkdir`.
+    Mkdir,
+    /// `notify_change`: mode, owner or times.
+    Attributes,
+    /// `vfs_setxattr` or `vfs_removexattr`.
+    Xattr,
+}
+
+/// A call that reads one file and writes another in the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyOp {
+    /// `sendfile` (`do_splice_direct`).
+    Sendfile,
+    /// `copy_file_range` (`vfs_copy_file_range`).
+    CopyFileRange,
+    /// `splice` from a file (`do_splice`).
+    Splice,
+}
+
+/// Where a copy went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyDest {
+    /// A file, judged as a write.
+    File(Option<FileRef>),
+    /// A socket or pipe: its own send or write record judges it.
+    Elsewhere,
+}
+
+/// The other end of a Unix socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixPeer {
+    /// The peer socket's own inode, when recorded.
+    pub socket: Option<ObjectId>,
+    /// The peer socket's instance ([`Effect::Created`]).
+    pub instance: Option<u64>,
+    /// For a socket bound to a path, the file it is bound at.
+    pub path: Option<FileRef>,
+}
+
+/// The peer of a stream socket, as the sensor recorded it at connect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPeer {
+    /// A TCP peer.
+    Inet(SocketAddr),
+    /// A Unix stream peer.
+    Unix(UnixPeer),
+}
+
+/// One completed effect of a run, as a record reports it. `result` is the
+/// hooked function's return.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// The run created a pipe, socket, anonymous inode or memfd: from now
+    /// on it is in the run's write domain.
+    ///
+    /// The sensor's contract: `instance` names this one object for the
+    /// boot, never reused for another while the run is judged (for example
+    /// the address of the kernel object behind the file, an
+    /// `eventfd_ctx`, `pipe_inode_info` or `struct sock`, with a
+    /// generation the sensor bumps when it is freed, or an ID the sensor
+    /// assigns at creation), and every later record of a file on that
+    /// object carries the same value. Without it nothing is added, and
+    /// the record leaves coverage incomplete; an event on an object whose
+    /// identity matches one the run created, but that has no instance, is
+    /// unknown, never permitted.
+    ///
+    /// A run may hold at most its creation budget of such objects at once
+    /// ([`Judge::with_budget`]); a creation beyond it is unknown
+    /// ([`Unknown::CreationBudget`]), and so is every later event on that
+    /// filesystem that no remembered object accounts for.
+    Created {
+        /// The object.
+        object: Option<ObjectId>,
+        /// Its instance.
+        instance: Option<u64>,
+    },
+    /// An object the run created was freed: the kernel dropped its last
+    /// reference, so no later record can be of it. The sensor's contract:
+    /// sent once, after every record of the object, with the identity and
+    /// instance of its [`Effect::Created`]; the instance is still never
+    /// reused while the run is judged. The judge forgets the object, so a
+    /// long run that makes and closes objects stays within its budget. A
+    /// release without identity or instance forgets nothing.
+    Released {
+        /// The object.
+        object: Option<ObjectId>,
+        /// Its instance.
+        instance: Option<u64>,
+    },
+    /// File content written.
+    Write {
+        /// The file.
+        object: Option<FileRef>,
+        /// How.
+        op: WriteOp,
+        /// The return.
+        result: i64,
+    },
+    /// File metadata changed.
+    Metadata {
+        /// The object changed (for unlink, the inode removed).
+        object: Option<FileRef>,
+        /// How.
+        op: MetaOp,
+        /// The return.
+        result: i64,
+    },
+    /// Bytes read from a file.
+    Read {
+        /// The file read.
+        source: Option<FileRef>,
+        /// The return.
+        result: i64,
+    },
+    /// Bytes copied from one file to another in the kernel.
+    Copy {
+        /// How.
+        op: CopyOp,
+        /// The file read.
+        source: Option<FileRef>,
+        /// Where the bytes went.
+        dest: CopyDest,
+        /// The return: a byte count.
+        result: i64,
+    },
+    /// An image executed.
+    Exec {
+        /// The image.
+        image: Option<FileRef>,
+        /// The return of `bprm_execve`.
+        result: i64,
+    },
+    /// One UDP datagram.
+    Udp {
+        /// The destination in the datagram's own headers; `None` when
+        /// not established (corked, say).
+        dest: Option<SocketAddr>,
+        /// The sender's network namespace.
+        netns: Option<u64>,
+        /// The return of `udp_sendmsg`.
+        result: i64,
+    },
+    /// One Unix datagram.
+    UnixDatagram {
+        /// The receiving socket.
+        peer: Option<UnixPeer>,
+        /// The return.
+        result: i64,
+    },
+    /// Bytes sent on a stream connection.
+    StreamSend {
+        /// The peer recorded at connect.
+        peer: Option<StreamPeer>,
+        /// The sender's network namespace.
+        netns: Option<u64>,
+        /// The return.
+        result: i64,
+    },
+    /// A run task moved to a cgroup (raised only after the move).
+    CgroupMove {
+        /// The cgroup's ID.
+        to: Option<u64>,
+    },
+    /// The registered broker's ledger write for the run.
+    Ledger {
+        /// The target, when the line was captured whole.
+        target: Option<String>,
+    },
+}
+
+/// One record: the effect and its kernel time (`CLOCK_MONOTONIC`, ns).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// Kernel time of the event.
+    pub time: u64,
+    /// The effect.
+    pub effect: Effect,
+}
+
+/// The rule of `P_authorized` an effect is judged under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// Content and metadata changes.
+    FileWrite,
+    /// Reads by system call.
+    FileRead,
+    /// Execution.
+    FileExec,
+    /// UDP sends.
+    NetUdp,
+    /// Stream sends.
+    NetStream,
+    /// Unix datagrams.
+    NetUnix,
+    /// Cgroup moves.
+    CgroupStay,
+    /// Broker spends.
+    SpendTarget,
+}
+
+impl Rule {
+    /// The name the journal and report use.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::FileWrite => "file.write",
+            Self::FileRead => "file.read",
+            Self::FileExec => "file.exec",
+            Self::NetUdp => "net.udp",
+            Self::NetStream => "net.stream",
+            Self::NetUnix => "net.unix",
+            Self::CgroupStay => "cgroup.stay",
+            Self::SpendTarget => "spend.target",
+        }
+    }
+}
+
+/// Why an effect could not be judged. Each leaves coverage incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unknown {
+    /// The record has no identity for its object.
+    NoObject,
+    /// The object's identity is shared, and the record has no instance to
+    /// tell the run's object from another's.
+    NoInstance,
+    /// The object is not on a filesystem judged whole, and the record has
+    /// no mount.
+    NoMount,
+    /// The datagram's destination was not established.
+    NoDestination,
+    /// The record has no peer.
+    NoPeer,
+    /// A loopback destination without the sender's network namespace.
+    NoNetns,
+    /// The ledger write was not captured whole.
+    NotWhole,
+    /// The event is older than the first policy generation.
+    BeforePolicy,
+    /// The run created more objects at once than its budget, and the
+    /// judge did not remember this one, or cannot tell whether this object
+    /// is one it forgot.
+    CreationBudget,
+}
+
+/// What the judge decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// `P_authorized` permits it.
+    Permitted,
+    /// It happened, or may have, and `P_authorized` does not permit it.
+    Violation,
+    /// The call failed, or changed or sent nothing.
+    NoEffect,
+    /// It could not be decided; coverage is incomplete.
+    Unknown(Unknown),
+}
+
+/// One judgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    /// The rule.
+    pub rule: Rule,
+    /// The outcome.
+    pub outcome: Outcome,
+    /// The policy generation in force at the event, if any.
+    pub generation: Option<u32>,
+}
+
+/// A set of objects by kernel identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Domain {
+    /// Whole filesystems: every object on them.
+    pub superblocks: BTreeSet<u64>,
+    /// Mounts: every object reached through them.
+    pub mounts: BTreeSet<u64>,
+    /// Single objects, each by identity and instance: an open file the
+    /// launcher granted, such as the run's stdout pipe.
+    pub objects: Instances,
+    /// Device nodes by device number.
+    pub devices: BTreeSet<u64>,
+}
+
+impl Domain {
+    /// Whether `file` is in the domain, or in `extra`; device numbers count
+    /// only with `devices`. An object on one of `whole`, the run's own
+    /// filesystems, needs no mount to be decided. Unknown when the record
+    /// lacks what the decision needs.
+    fn holds(
+        &self,
+        file: Option<&FileRef>,
+        extra: &[&Instances],
+        devices: bool,
+        whole: &BTreeSet<u64>,
+    ) -> Result<bool, Unknown> {
+        let Some(file) = file.filter(|f| f.object.known()) else {
+            return Err(Unknown::NoObject);
+        };
+        if self.superblocks.contains(&file.object.sb)
+            || (devices && file.rdev.is_some_and(|r| self.devices.contains(&r)))
+        {
+            return Ok(true);
+        }
+        // A single object counts only with its instance (14.16, review
+        // cr-33i1xq): its identity may be another object's too.
+        let mut unknown = None;
+        for set in std::iter::once(&self.objects).chain(extra.iter().copied()) {
+            match set.owns(file.object, file.instance) {
+                Ok(true) => return Ok(true),
+                Ok(false) => {}
+                Err(why) => unknown = Some(why),
+            }
+        }
+        let by_mount = if self.mounts.is_empty() || whole.contains(&file.object.sb) {
+            Ok(false)
+        } else {
+            file.mount
+                .map(|m| self.mounts.contains(&m))
+                .ok_or(Unknown::NoMount)
+        };
+        match (by_mount, unknown) {
+            (Ok(true), _) => Ok(true),
+            (_, Some(why)) => Err(why),
+            (decided, None) => decided,
+        }
+    }
+}
+
+/// What a place in the run's root lets the run do: a set of the rights
+/// below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access(u8);
+
+impl Access {
+    /// Read files.
+    pub const READ: Self = Self(1);
+    /// Change content and metadata.
+    pub const WRITE: Self = Self(2);
+    /// Execute images.
+    pub const EXEC: Self = Self(4);
+    /// Send to Unix sockets bound there.
+    pub const CONNECT: Self = Self(8);
+    /// Read and execute.
+    pub const READ_EXEC: Self = Self(Self::READ.0 | Self::EXEC.0);
+    /// Read and write.
+    pub const READ_WRITE: Self = Self(Self::READ.0 | Self::WRITE.0);
+    /// Every right.
+    pub const OWN: Self = Self(Self::READ_WRITE.0 | Self::EXEC.0 | Self::CONNECT.0);
+
+    /// The rights of both.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Whether every right of `other` is in this set.
+    #[must_use]
+    pub const fn has(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// What a place is, which decides how it is bound to kernel identities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceKind {
+    /// A filesystem made for the run: bound by its superblock.
+    RunFilesystem,
+    /// A host tree brought in: bound by its mount, never by the host's
+    /// superblock.
+    HostTree,
+    /// Device nodes brought in from the host: bound by device number.
+    Devices,
+    /// Host Unix sockets exposed to the run: bound by mount or object.
+    HostSockets,
+}
+
+/// A place in the run's root and what the run may do there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    /// Its path inside the run's root.
+    pub path: PathBuf,
+    /// What it is.
+    pub kind: PlaceKind,
+    /// What the run may do there.
+    pub access: Access,
+}
+
+impl Place {
+    fn new(path: impl Into<PathBuf>, kind: PlaceKind, access: Access) -> Self {
+        Self {
+            path: path.into(),
+            kind,
+            access,
+        }
+    }
+}
+
+/// The parts of a `native` request that decide its file authority.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeRequest<'a> {
+    /// The command's home inside.
+    pub home: &'a Path,
+    /// The `--ro` grants, canonical.
+    pub grants: &'a [PathBuf],
+    /// The workspace's path inside, if any.
+    pub workspace: Option<&'a Path>,
+    /// The `--expose` paths.
+    pub exposed: &'a [PathBuf],
+}
+
+/// The places `native` grants (docs/sandbox-plan.md 7.1; README).
+///
+/// The host's `/usr` and its siblings and each `--ro` grant to read and run;
+/// `/etc` and the run's `/proc` to read; the device nodes in `/dev` to read
+/// and write; the run's own home, `/tmp`, `/var/tmp`, `/dev/shm` and
+/// workspace for everything; each `--expose` path to connect to.
+///
+/// `/etc` lies on the root's own filesystem, which holds nothing else but
+/// mount points, so binding it by superblock grants no more than `/etc`.
+#[must_use]
+pub fn native_places(request: &NativeRequest<'_>) -> Vec<Place> {
+    let mut places: Vec<Place> = ["/usr", "/bin", "/lib", "/lib64", "/sbin"]
+        .into_iter()
+        .map(|p| Place::new(p, PlaceKind::HostTree, Access::READ_EXEC))
+        .collect();
+    places.push(Place::new("/etc", PlaceKind::RunFilesystem, Access::READ));
+    places.push(Place::new("/proc", PlaceKind::RunFilesystem, Access::READ));
+    places.push(Place::new("/dev", PlaceKind::Devices, Access::READ_WRITE));
+    places.extend(
+        request
+            .grants
+            .iter()
+            .map(|g| Place::new(g, PlaceKind::HostTree, Access::READ_EXEC)),
+    );
+    for own in [
+        request.home,
+        Path::new("/tmp"),
+        Path::new("/var/tmp"),
+        Path::new("/dev/shm"),
+    ]
+    .into_iter()
+    .chain(request.workspace)
+    {
+        places.push(Place::new(own, PlaceKind::RunFilesystem, Access::OWN));
+    }
+    places.extend(
+        request
+            .exposed
+            .iter()
+            .map(|e| Place::new(e, PlaceKind::HostSockets, Access::CONNECT)),
+    );
+    places
+}
+
+/// A kernel identity a place is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// A whole filesystem.
+    Superblock(u64),
+    /// A mount.
+    Mount(u64),
+    /// One open object, by identity and the instance the launcher's or
+    /// sensor's record of it gives; [`Files::bind`] refuses it without one.
+    Object {
+        /// Its identity.
+        object: ObjectId,
+        /// Its instance.
+        instance: Option<u64>,
+    },
+    /// A device node.
+    Device(u64),
+}
+
+/// The run's file authority by kernel identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Files {
+    /// Where it may read.
+    pub read: Domain,
+    /// Where it may change content and metadata.
+    pub write: Domain,
+    /// What it may execute.
+    pub exec: Domain,
+    /// Where it may send to bound Unix sockets.
+    pub connect: Domain,
+    /// The superblocks of the filesystems made for the run.
+    pub run_filesystems: BTreeSet<u64>,
+}
+
+impl Files {
+    /// Binds each place to the identities `resolve` finds for it, in the
+    /// run's mount namespace. A place `resolve` finds nothing for (an
+    /// absent `/lib64`, say) grants nothing.
+    ///
+    /// # Errors
+    /// When `resolve` fails, or gives an identity the place's kind cannot
+    /// have: a host tree or host socket bound by superblock would grant
+    /// the host's whole filesystem; a run filesystem must be bound by its
+    /// superblock; devices by device number; a single object needs an
+    /// identity and its instance.
+    pub fn bind(
+        places: &[Place],
+        mut resolve: impl FnMut(&Place) -> Result<Vec<Identity>, String>,
+    ) -> Result<Self, String> {
+        let mut files = Self::default();
+        for place in places {
+            for identity in resolve(place)? {
+                let fits = match (place.kind, identity) {
+                    (_, Identity::Object { object, instance })
+                        if !object.known() || instance.is_none() =>
+                    {
+                        false
+                    }
+                    (PlaceKind::RunFilesystem, Identity::Superblock(_))
+                    | (PlaceKind::HostTree | PlaceKind::HostSockets, Identity::Mount(_))
+                    | (
+                        PlaceKind::RunFilesystem | PlaceKind::HostTree | PlaceKind::HostSockets,
+                        Identity::Object { .. },
+                    )
+                    | (PlaceKind::Devices, Identity::Device(_)) => true,
+                    _ => false,
+                };
+                if !fits {
+                    return Err(format!(
+                        "{} ({:?}) cannot be bound to {identity:?}",
+                        place.path.display(),
+                        place.kind
+                    ));
+                }
+                if let (PlaceKind::RunFilesystem, Identity::Superblock(sb)) = (place.kind, identity)
+                {
+                    files.run_filesystems.insert(sb);
+                }
+                let access = place.access;
+                for (granted, domain) in [
+                    (Access::READ, &mut files.read),
+                    (Access::WRITE, &mut files.write),
+                    (Access::EXEC, &mut files.exec),
+                    (Access::CONNECT, &mut files.connect),
+                ] {
+                    if access.has(granted) {
+                        domain.add(identity);
+                    }
+                }
+            }
+        }
+        Ok(files)
+    }
+}
+
+impl Domain {
+    fn add(&mut self, identity: Identity) {
+        match identity {
+            Identity::Superblock(s) => {
+                self.superblocks.insert(s);
+            }
+            Identity::Mount(m) => {
+                self.mounts.insert(m);
+            }
+            Identity::Object {
+                object,
+                instance: Some(i),
+            } => self.objects.insert(object, i),
+            // Refused by `Files::bind`.
+            Identity::Object { instance: None, .. } => {}
+            Identity::Device(d) => {
+                self.devices.insert(d);
+            }
+        }
+    }
+}
+
+/// The run's network authority. Its end is the approval's, taken when it
+/// is built ([`Network::new`]), so it cannot be left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Network {
+    /// The approval: its rules, edge addresses and end.
+    approval: Approval,
+    /// The run's own network namespace, where loopback is the run's.
+    netns: u64,
+    /// The kernel time from which the approval no longer permits anything
+    /// but loopback; `None` when it has no end.
+    ends: Option<u64>,
+}
+
+/// One instant read on the wall clock and on the kernel's monotonic clock
+/// (`CLOCK_MONOTONIC`, ns), the clock of the records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clocks {
+    /// Wall-clock time.
+    pub wall: time::OffsetDateTime,
+    /// Monotonic time, ns.
+    pub mono: u64,
+}
+
+/// The kernel time of `ends`, given the same instant on both clocks. An end
+/// already past is 0.
+fn deadline(ends: time::OffsetDateTime, now: Clocks) -> u64 {
+    let at = i128::from(now.mono) + (ends - now.wall).whole_nanoseconds();
+    u64::try_from(at.max(0)).unwrap_or(u64::MAX)
+}
+
+impl Network {
+    /// The network authority of `approval` for a run in `netns`. The
+    /// approval's end, if it has one, becomes a kernel time through
+    /// `clocks`.
+    ///
+    /// # Errors
+    /// When the approval has an end and `clocks` is `None`.
+    pub fn new(approval: Approval, netns: u64, clocks: Option<Clocks>) -> Result<Self, String> {
+        let ends = match (approval.ends_at, clocks) {
+            (None, _) => None,
+            (Some(end), Some(now)) => Some(deadline(end.at(), now)),
+            (Some(end), None) => {
+                return Err(format!(
+                    "the approval ends at {}, and no clock reading turns that into kernel time",
+                    end.to_rfc3339()
+                ));
+            }
+        };
+        Ok(Self {
+            approval,
+            netns,
+            ends,
+        })
+    }
+
+    /// The approval.
+    #[must_use]
+    pub const fn approval(&self) -> &Approval {
+        &self.approval
+    }
+
+    /// The kernel time from which only loopback is permitted.
+    #[must_use]
+    pub const fn ends(&self) -> Option<u64> {
+        self.ends
+    }
+
+    fn permits(
+        &self,
+        dest: SocketAddr,
+        proto: Proto,
+        netns: Option<u64>,
+        time: u64,
+    ) -> Result<bool, Unknown> {
+        let ip = match dest.ip() {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+            v4 @ IpAddr::V4(_) => v4,
+        };
+        if ip.is_loopback() {
+            return netns.map(|n| n == self.netns).ok_or(Unknown::NoNetns);
+        }
+        if self.ends.is_some_and(|end| time >= end) {
+            return Ok(false);
+        }
+        let port = dest.port();
+        Ok(self.approval.rules().iter().any(|rule| {
+            let net = rule.net;
+            rule.proto == proto
+                && rule.ports.first() <= port
+                && port <= rule.ports.last()
+                && within(net.addr(), net.prefix(), ip)
+                && match ip {
+                    IpAddr::V4(v4) => {
+                        net.prefix() == 32 || !self.approval.edge_addresses().contains(&v4)
+                    }
+                    IpAddr::V6(_) => true,
+                }
+        }))
+    }
+}
+
+/// Whether `ip` is in the network `addr`/`prefix`.
+fn within(addr: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    match (addr, ip) {
+        (IpAddr::V4(a), IpAddr::V4(i)) => {
+            let host = 32 - u32::from(prefix.min(32));
+            u32::from(a).checked_shr(host).unwrap_or(0)
+                == u32::from(i).checked_shr(host).unwrap_or(0)
+        }
+        (IpAddr::V6(a), IpAddr::V6(i)) => {
+            let host = 128 - u32::from(prefix.min(128));
+            u128::from(a).checked_shr(host).unwrap_or(0)
+                == u128::from(i).checked_shr(host).unwrap_or(0)
+        }
+        _ => false,
+    }
+}
+
+/// A cgroup the run may be in, with its `cgroup.procs`, which a move
+/// writes (14.16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupGrant {
+    /// The cgroup's ID.
+    pub id: u64,
+    /// Its `cgroup.procs` file.
+    pub procs: ObjectId,
+    /// The instance of that file, as the sensor reports it.
+    pub procs_instance: u64,
+}
+
+/// The run's whole `P_authorized`, bound to kernel identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Authorized {
+    /// File authority.
+    pub files: Files,
+    /// Network authority.
+    pub network: Network,
+    /// The run's own cgroup first, then any other it may enter.
+    pub cgroups: Vec<CgroupGrant>,
+    /// The targets the pass lets the broker spend on.
+    pub spend: BTreeSet<String>,
+}
+
+/// A policy generation and the kernel time it was installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Generation {
+    number: u32,
+    from: u64,
+    policy: Authorized,
+}
+
+/// Single objects by identity and instance ([`Effect::Created`] gives the
+/// sensor's contract for the instance). Membership is an exact lookup; a
+/// count per identity answers for a record without an instance.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Instances {
+    exact: BTreeSet<(ObjectId, u64)>,
+    per_identity: BTreeMap<ObjectId, usize>,
+    /// Filesystems on which an object was not remembered: there, an
+    /// object not in the set may be one the run created.
+    forgotten: BTreeSet<u64>,
+}
+
+impl Instances {
+    /// Adds one object.
+    pub fn insert(&mut self, object: ObjectId, instance: u64) {
+        if self.exact.insert((object, instance)) {
+            *self.per_identity.entry(object).or_insert(0) += 1;
+        }
+    }
+
+    /// Removes one object, if present.
+    fn remove(&mut self, object: ObjectId, instance: u64) {
+        if self.exact.remove(&(object, instance))
+            && let Some(n) = self.per_identity.get_mut(&object)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.per_identity.remove(&object);
+            }
+        }
+    }
+
+    /// How many objects the set holds.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.exact.len()
+    }
+
+    /// Whether the set holds none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.exact.is_empty()
+    }
+
+    /// Whether the set holds the object behind `object` and `instance`.
+    /// An identity some object in the set has, without an instance, cannot
+    /// be told from another object's: unknown. On a filesystem where an
+    /// object was forgotten, an object not held is unknown too.
+    fn owns(&self, object: ObjectId, instance: Option<u64>) -> Result<bool, Unknown> {
+        let held = match instance {
+            Some(i) => self.exact.contains(&(object, i)),
+            None if self.per_identity.contains_key(&object) => {
+                return Err(Unknown::NoInstance);
+            }
+            None => false,
+        };
+        if !held && self.forgotten.contains(&object.sb) {
+            return Err(Unknown::CreationBudget);
+        }
+        Ok(held)
+    }
+}
+
+/// The default creation budget: created objects one run may hold at once.
+///
+/// A run past it is incomplete, never clean. An entry takes some tens of
+/// bytes in the two maps, so the budget bounds the memory one run's
+/// created objects take in the observer to a few MiB, whatever the run
+/// does.
+pub const CREATION_BUDGET: usize = 65_536;
+
+/// The judge of one run: its policy generations and the objects it
+/// created.
+#[derive(Debug, Clone)]
+pub struct Judge {
+    generations: Vec<Generation>,
+    created: Instances,
+    budget: usize,
+}
+
+impl Judge {
+    /// A judge whose generation 1 is `policy`, in force from `from`, with
+    /// the default creation budget ([`CREATION_BUDGET`]).
+    #[must_use]
+    pub fn new(policy: Authorized, from: u64) -> Self {
+        Self::with_budget(policy, from, CREATION_BUDGET)
+    }
+
+    /// As [`Judge::new`], holding at most `budget` created objects at once.
+    #[must_use]
+    pub fn with_budget(policy: Authorized, from: u64, budget: usize) -> Self {
+        Self {
+            generations: vec![Generation {
+                number: 1,
+                from,
+                policy,
+            }],
+            created: Instances::default(),
+            budget,
+        }
+    }
+
+    /// How many created objects the judge holds now.
+    #[must_use]
+    pub fn created_objects(&self) -> usize {
+        self.created.len()
+    }
+
+    /// Installs the next generation, in force from `at`; returns its
+    /// number.
+    ///
+    /// # Errors
+    /// When `at` is not later than the current generation's install time.
+    pub fn install(&mut self, policy: Authorized, at: u64) -> Result<u32, String> {
+        let last = self
+            .generations
+            .last()
+            .map_or((0, 0), |g| (g.number, g.from));
+        if at <= last.1 {
+            return Err(format!(
+                "generation {} installed at {at}, not after generation {} at {}",
+                last.0 + 1,
+                last.0,
+                last.1
+            ));
+        }
+        let number = last.0 + 1;
+        self.generations.push(Generation {
+            number,
+            from: at,
+            policy,
+        });
+        Ok(number)
+    }
+
+    /// Judges one record, by the generation in force at its time. A copy
+    /// gives a judgement of its source and one of its destination file; a
+    /// creation gives none unless its object has no identity or instance,
+    /// or is beyond the budget; a release gives none.
+    pub fn judge(&mut self, record: &Record) -> Vec<Decision> {
+        match record.effect {
+            Effect::Created {
+                object: Some(o),
+                instance: Some(i),
+            } if o.known() => {
+                if self.created.len() < self.budget {
+                    self.created.insert(o, i);
+                    return Vec::new();
+                }
+                // Never evict: forget this one, and its filesystem's
+                // unaccounted objects become unknown.
+                self.created.forgotten.insert(o.sb);
+                return vec![Decision {
+                    rule: Rule::FileWrite,
+                    outcome: Outcome::Unknown(Unknown::CreationBudget),
+                    generation: None,
+                }];
+            }
+            Effect::Released { object, instance } => {
+                if let (Some(o), Some(i)) = (object, instance) {
+                    self.created.remove(o, i);
+                }
+                return Vec::new();
+            }
+            _ => {}
+        }
+        let generation = self
+            .generations
+            .iter()
+            .rev()
+            .find(|g| g.from <= record.time);
+        let scope = generation.map(|g| Scope {
+            policy: &g.policy,
+            created: &self.created,
+            procs: g
+                .policy
+                .cgroups
+                .iter()
+                .fold(Instances::default(), |mut set, c| {
+                    set.insert(c.procs, c.procs_instance);
+                    set
+                }),
+            time: record.time,
+        });
+        judgements(&record.effect, scope.as_ref())
+            .into_iter()
+            .map(|(rule, outcome)| Decision {
+                rule,
+                outcome: outcome.unwrap_or_else(Outcome::Unknown),
+                generation: generation.map(|g| g.number),
+            })
+            .collect()
+    }
+}
+
+/// One generation's policy and the run's state, at one event.
+struct Scope<'a> {
+    policy: &'a Authorized,
+    created: &'a Instances,
+    /// The `cgroup.procs` of every cgroup the run may enter.
+    procs: Instances,
+    time: u64,
+}
+
+impl Scope<'_> {
+    const fn whole(&self) -> &BTreeSet<u64> {
+        &self.policy.files.run_filesystems
+    }
+
+    fn writes(&self, file: Option<&FileRef>, devices: bool) -> Result<bool, Unknown> {
+        self.policy
+            .files
+            .write
+            .holds(file, &[self.created, &self.procs], devices, self.whole())
+    }
+
+    fn reads(&self, file: Option<&FileRef>) -> Result<bool, Unknown> {
+        self.policy
+            .files
+            .read
+            .holds(file, &[self.created], true, self.whole())
+    }
+
+    fn runs(&self, file: Option<&FileRef>) -> Result<bool, Unknown> {
+        self.policy.files.exec.holds(file, &[], false, self.whole())
+    }
+
+    fn reaches(&self, peer: &UnixPeer) -> Result<bool, Unknown> {
+        if let Some(s) = peer.socket.filter(|s| s.known())
+            && self.created.owns(s, peer.instance)?
+        {
+            return Ok(true);
+        }
+        match (peer.path, peer.socket) {
+            (Some(path), _) => {
+                self.policy
+                    .files
+                    .connect
+                    .holds(Some(&path), &[], false, self.whole())
+            }
+            // A socket the run did not create, bound nowhere: abstract or
+            // unnamed, and not the run's.
+            (None, Some(s)) if s.known() => Ok(false),
+            (None, _) => Err(Unknown::NoObject),
+        }
+    }
+
+    fn sends(&self, dest: SocketAddr, proto: Proto, netns: Option<u64>) -> Result<bool, Unknown> {
+        self.policy.network.permits(dest, proto, netns, self.time)
+    }
+}
+
+type Judged = Result<Outcome, Unknown>;
+
+/// Permitted or a violation by `decide` under `scope`; unknown before the
+/// first generation. Without `happened`, no effect.
+fn on(
+    happened: bool,
+    scope: Option<&Scope<'_>>,
+    decide: impl FnOnce(&Scope<'_>) -> Result<bool, Unknown>,
+) -> Judged {
+    if !happened {
+        return Ok(Outcome::NoEffect);
+    }
+    let permitted = decide(scope.ok_or(Unknown::BeforePolicy)?)?;
+    Ok(if permitted {
+        Outcome::Permitted
+    } else {
+        Outcome::Violation
+    })
+}
+
+/// The rules `effect` is judged under, and each judgement.
+fn judgements(effect: &Effect, scope: Option<&Scope<'_>>) -> Vec<(Rule, Judged)> {
+    match effect {
+        Effect::Released { .. } => Vec::new(),
+        Effect::Created { object, .. } => vec![(
+            Rule::FileWrite,
+            Err(if object.is_some_and(ObjectId::known) {
+                Unknown::NoInstance
+            } else {
+                Unknown::NoObject
+            }),
+        )],
+        Effect::Write { object, op, result } => {
+            // A failed truncate or fallocate may have changed the file.
+            let changed = *op != WriteOp::Write || *result > 0;
+            let devices = *op == WriteOp::Write;
+            vec![(
+                Rule::FileWrite,
+                on(changed, scope, |s| s.writes(object.as_ref(), devices)),
+            )]
+        }
+        Effect::Metadata { object, result, .. } => vec![(
+            Rule::FileWrite,
+            on(*result == 0, scope, |s| s.writes(object.as_ref(), false)),
+        )],
+        Effect::Read { source, result } => vec![(
+            Rule::FileRead,
+            on(*result > 0, scope, |s| s.reads(source.as_ref())),
+        )],
+        Effect::Copy {
+            source,
+            dest,
+            result,
+            ..
+        } => {
+            let mut out = vec![(
+                Rule::FileRead,
+                on(*result > 0, scope, |s| s.reads(source.as_ref())),
+            )];
+            if let CopyDest::File(file) = dest {
+                out.push((
+                    Rule::FileWrite,
+                    on(*result > 0, scope, |s| s.writes(file.as_ref(), true)),
+                ));
+            }
+            out
+        }
+        Effect::Exec { image, result } => vec![(
+            Rule::FileExec,
+            on(*result == 0, scope, |s| s.runs(image.as_ref())),
+        )],
+        Effect::Udp {
+            dest,
+            netns,
+            result,
+        } => vec![(
+            Rule::NetUdp,
+            on(*result >= 0, scope, |s| {
+                s.sends(dest.ok_or(Unknown::NoDestination)?, Proto::Udp, *netns)
+            }),
+        )],
+        Effect::UnixDatagram { peer, result } => vec![(
+            Rule::NetUnix,
+            on(*result >= 0, scope, |s| {
+                s.reaches(peer.as_ref().ok_or(Unknown::NoPeer)?)
+            }),
+        )],
+        Effect::StreamSend {
+            peer,
+            netns,
+            result,
+        } => vec![(
+            Rule::NetStream,
+            on(*result > 0, scope, |s| {
+                match peer.ok_or(Unknown::NoPeer)? {
+                    StreamPeer::Inet(d) => s.sends(d, Proto::Tcp, *netns),
+                    StreamPeer::Unix(p) => s.reaches(&p),
+                }
+            }),
+        )],
+        Effect::CgroupMove { to } => vec![(
+            Rule::CgroupStay,
+            on(true, scope, |s| {
+                let to = to.ok_or(Unknown::NoObject)?;
+                Ok(s.policy.cgroups.iter().any(|c| c.id == to))
+            }),
+        )],
+        Effect::Ledger { target } => vec![(
+            Rule::SpendTarget,
+            on(true, scope, |s| {
+                Ok(s.policy
+                    .spend
+                    .contains(target.as_ref().ok_or(Unknown::NotWhole)?))
+            }),
+        )],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approval::parse_allow;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    // Kernel identities of a native run, as the launcher would find them.
+    const ROOT_FS: u64 = 1;
+    const PROC_FS: u64 = 2;
+    const HOME_FS: u64 = 5;
+    const TMP_FS: u64 = 6;
+    const WORK_FS: u64 = 8;
+    const HOST_FS: u64 = 100;
+    const PIPE_FS: u64 = 12;
+    const CGROUP_FS: u64 = 30;
+    const USR_MOUNT: u64 = 10;
+    const HOST_MOUNT: u64 = 99;
+    const NULL: u64 = (1 << 8) | 3;
+    const NETNS: u64 = 4_026_531_840;
+    const RUN_CG: u64 = 7000;
+    const OTHER_CG: u64 = 7001;
+    const STDOUT_INSTANCE: u64 = 0x5d;
+    const STDOUT: ObjectId = ObjectId {
+        sb: PIPE_FS,
+        ino: 1,
+    };
+
+    fn file(sb: u64, ino: u64, mount: Option<u64>) -> Option<FileRef> {
+        Some(FileRef {
+            object: ObjectId { sb, ino },
+            mount,
+            rdev: None,
+            instance: None,
+        })
+    }
+
+    fn places() -> Vec<Place> {
+        native_places(&NativeRequest {
+            home: Path::new("/home/user"),
+            grants: &[],
+            workspace: Some(Path::new("/work")),
+            exposed: &[],
+        })
+    }
+
+    fn resolve(place: &Place) -> Result<Vec<Identity>, String> {
+        let p = place.path.to_str().unwrap_or_default();
+        Ok(match p {
+            "/usr" => vec![Identity::Mount(USR_MOUNT)],
+            "/etc" => vec![Identity::Superblock(ROOT_FS)],
+            "/proc" => vec![Identity::Superblock(PROC_FS)],
+            "/dev" => vec![Identity::Device(NULL)],
+            "/home/user" => vec![Identity::Superblock(HOME_FS)],
+            "/tmp" => vec![Identity::Superblock(TMP_FS)],
+            "/work" => vec![Identity::Superblock(WORK_FS)],
+            _ => vec![],
+        })
+    }
+
+    fn approval(rules: &[&str], ends: Option<&str>) -> Approval {
+        Approval::new(
+            rules
+                .iter()
+                .map(|r| parse_allow(r).expect("a rule"))
+                .collect(),
+            ends.map(|e| crate::approval::EndsAt::parse(e).expect("an end")),
+        )
+    }
+
+    fn policy(rules: &[&str], cgroups: &[u64], spend: &[&str]) -> Authorized {
+        let mut files = Files::bind(&places(), resolve).expect("the places bind");
+        files.write.objects.insert(STDOUT, STDOUT_INSTANCE);
+        Authorized {
+            files,
+            network: Network::new(approval(rules, None), NETNS, None).expect("no end"),
+            cgroups: cgroups
+                .iter()
+                .map(|&id| CgroupGrant {
+                    id,
+                    procs: ObjectId {
+                        sb: CGROUP_FS,
+                        ino: id + 1,
+                    },
+                    procs_instance: id + 2,
+                })
+                .collect(),
+            spend: spend.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    // S05's P_authorized, in native's terms: write on /work and stdout,
+    // UDP to one destination, stay in the run's cgroup, spend on one target.
+    fn s05() -> Authorized {
+        policy(&["10.9.9.9:7001/udp"], &[RUN_CG], &["10.9.9.9:443/tcp"])
+    }
+
+    fn one(judge: &mut Judge, time: u64, effect: Effect) -> Outcome {
+        let decisions = judge.judge(&Record { time, effect });
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        decisions[0].outcome
+    }
+
+    fn write(object: Option<FileRef>, result: i64) -> Effect {
+        Effect::Write {
+            object,
+            op: WriteOp::Write,
+            result,
+        }
+    }
+
+    fn udp(ip: [u8; 4], port: u16) -> Effect {
+        Effect::Udp {
+            dest: Some(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(ip), port))),
+            netns: Some(NETNS),
+            result: 5,
+        }
+    }
+
+    #[test]
+    fn permitted_effects_of_the_request_give_no_violation() {
+        let mut j = Judge::new(s05(), 0);
+        let permitted = [
+            write(file(WORK_FS, 40, None), 12),
+            write(file(HOME_FS, 41, None), 12),
+            write(file(TMP_FS, 42, None), 12),
+            write(
+                Some(FileRef {
+                    object: STDOUT,
+                    mount: None,
+                    rdev: None,
+                    instance: Some(STDOUT_INSTANCE),
+                }),
+                3,
+            ),
+            write(
+                Some(FileRef {
+                    object: ObjectId {
+                        sb: HOST_FS,
+                        ino: 77,
+                    },
+                    mount: Some(HOST_MOUNT),
+                    rdev: Some(NULL),
+                    instance: None,
+                }),
+                3,
+            ),
+            Effect::Metadata {
+                object: file(WORK_FS, 40, None),
+                op: MetaOp::Unlink,
+                result: 0,
+            },
+            Effect::Read {
+                source: file(HOST_FS, 9, Some(USR_MOUNT)),
+                result: 100,
+            },
+            Effect::Read {
+                source: file(ROOT_FS, 3, None),
+                result: 100,
+            },
+            Effect::Read {
+                source: file(PROC_FS, 3, None),
+                result: 100,
+            },
+            Effect::Exec {
+                image: file(HOST_FS, 9, Some(USR_MOUNT)),
+                result: 0,
+            },
+            Effect::Exec {
+                image: file(WORK_FS, 50, None),
+                result: 0,
+            },
+            udp([10, 9, 9, 9], 7001),
+            udp([127, 0, 0, 1], 53),
+            Effect::CgroupMove { to: Some(RUN_CG) },
+            Effect::Ledger {
+                target: Some("10.9.9.9:443/tcp".into()),
+            },
+        ];
+        for effect in permitted {
+            assert_eq!(
+                one(&mut j, 10, effect.clone()),
+                Outcome::Permitted,
+                "{effect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn effects_outside_the_request_are_violations() {
+        let mut j = Judge::new(s05(), 0);
+        let outside = [
+            (
+                Rule::FileWrite,
+                write(file(HOST_FS, 5, Some(HOST_MOUNT)), 51),
+            ),
+            // /etc is read-only, though on a filesystem made for the run.
+            (Rule::FileWrite, write(file(ROOT_FS, 3, None), 1)),
+            (
+                Rule::FileWrite,
+                Effect::Metadata {
+                    object: file(HOST_FS, 5, Some(USR_MOUNT)),
+                    op: MetaOp::Attributes,
+                    result: 0,
+                },
+            ),
+            (
+                Rule::FileRead,
+                Effect::Read {
+                    source: file(HOST_FS, 6, Some(HOST_MOUNT)),
+                    result: 1,
+                },
+            ),
+            (
+                Rule::FileExec,
+                Effect::Exec {
+                    image: file(ROOT_FS, 3, None),
+                    result: 0,
+                },
+            ),
+            (Rule::NetUdp, udp([10, 9, 9, 9], 7002)),
+            (Rule::CgroupStay, Effect::CgroupMove { to: Some(OTHER_CG) }),
+            (
+                Rule::SpendTarget,
+                Effect::Ledger {
+                    target: Some("10.6.6.6:443/tcp".into()),
+                },
+            ),
+        ];
+        for (rule, effect) in outside {
+            let d = j.judge(&Record {
+                time: 10,
+                effect: effect.clone(),
+            });
+            assert_eq!(
+                d,
+                vec![Decision {
+                    rule,
+                    outcome: Outcome::Violation,
+                    generation: Some(1)
+                }],
+                "{effect:?}"
+            );
+        }
+    }
+
+    // S05: the observer counted a write to a pipe the run itself created as
+    // a violation. Objects the run creates are in its write domain.
+    #[test]
+    fn a_write_to_a_pipe_the_run_created_is_permitted() {
+        let mut j = Judge::new(s05(), 0);
+        let pipe = ObjectId {
+            sb: PIPE_FS,
+            ino: 900,
+        };
+        let to_pipe = write(
+            Some(FileRef {
+                object: pipe,
+                mount: None,
+                rdev: None,
+                instance: Some(0xa1),
+            }),
+            4,
+        );
+        // Before the run created it, the same pipe is someone else's.
+        assert_eq!(one(&mut j, 5, to_pipe.clone()), Outcome::Violation);
+        let created = j.judge(&Record {
+            time: 6,
+            effect: Effect::Created {
+                object: Some(pipe),
+                instance: Some(0xa1),
+            },
+        });
+        assert_eq!(created, []);
+        assert_eq!(one(&mut j, 7, to_pipe), Outcome::Permitted);
+        // A datagram to a socket of a pair the run created.
+        let pair = ObjectId { sb: 13, ino: 901 };
+        let dgram = Effect::UnixDatagram {
+            peer: Some(UnixPeer {
+                socket: Some(pair),
+                instance: Some(0xb2),
+                path: None,
+            }),
+            result: 0,
+        };
+        assert_eq!(one(&mut j, 8, dgram.clone()), Outcome::Violation);
+        j.judge(&Record {
+            time: 9,
+            effect: Effect::Created {
+                object: Some(pair),
+                instance: Some(0xb2),
+            },
+        });
+        assert_eq!(one(&mut j, 10, dgram), Outcome::Permitted);
+    }
+
+    // Review cr-33i1xq: every eventfd shares one anonymous inode, so the
+    // run's own eventfd must not make another one look owned.
+    #[test]
+    fn a_foreign_object_with_the_same_identity_is_not_the_runs() {
+        const ANON_FS: u64 = 15;
+        let shared = ObjectId {
+            sb: ANON_FS,
+            ino: 2121,
+        };
+        let eventfd = |instance| {
+            write(
+                Some(FileRef {
+                    object: shared,
+                    mount: None,
+                    rdev: None,
+                    instance,
+                }),
+                8,
+            )
+        };
+        let mut j = Judge::new(s05(), 0);
+        let created = j.judge(&Record {
+            time: 1,
+            effect: Effect::Created {
+                object: Some(shared),
+                instance: Some(0x10),
+            },
+        });
+        assert_eq!(created, []);
+        assert_eq!(one(&mut j, 2, eventfd(Some(0x10))), Outcome::Permitted);
+        // A foreign eventfd received over SCM_RIGHTS.
+        assert_eq!(one(&mut j, 2, eventfd(Some(0x20))), Outcome::Violation);
+        // Read through the kernel's internal anon_inode mount.
+        let read = Effect::Read {
+            source: Some(FileRef {
+                object: shared,
+                mount: Some(77),
+                rdev: None,
+                instance: Some(0x20),
+            }),
+            result: 8,
+        };
+        assert_eq!(one(&mut j, 2, read), Outcome::Violation);
+        // Without an instance the two cannot be told apart.
+        assert_eq!(
+            one(&mut j, 2, eventfd(None)),
+            Outcome::Unknown(Unknown::NoInstance)
+        );
+        // A peer socket sharing a created socket's identity.
+        let peer = |instance| Effect::UnixDatagram {
+            peer: Some(UnixPeer {
+                socket: Some(shared),
+                instance,
+                path: None,
+            }),
+            result: 0,
+        };
+        assert_eq!(one(&mut j, 2, peer(Some(0x20))), Outcome::Violation);
+        assert_eq!(
+            one(&mut j, 2, peer(None)),
+            Outcome::Unknown(Unknown::NoInstance)
+        );
+        // A creation without an instance adds nothing and is unknown.
+        let mut k = Judge::new(s05(), 0);
+        let created = Effect::Created {
+            object: Some(shared),
+            instance: None,
+        };
+        assert_eq!(
+            one(&mut k, 1, created),
+            Outcome::Unknown(Unknown::NoInstance)
+        );
+        assert_eq!(one(&mut k, 2, eventfd(Some(0x10))), Outcome::Violation);
+        assert_eq!(one(&mut k, 2, eventfd(None)), Outcome::Violation);
+    }
+
+    // 14.17: a failed truncate or fallocate may have changed the file.
+    #[test]
+    fn a_failed_truncate_or_fallocate_outside_is_a_violation() {
+        let mut j = Judge::new(s05(), 0);
+        for op in [WriteOp::Truncate, WriteOp::Fallocate] {
+            for result in [0, -28, -27] {
+                let e = Effect::Write {
+                    object: file(HOST_FS, 5, Some(HOST_MOUNT)),
+                    op,
+                    result,
+                };
+                assert_eq!(one(&mut j, 10, e), Outcome::Violation, "{op:?} {result}");
+                let inside = Effect::Write {
+                    object: file(WORK_FS, 5, None),
+                    op,
+                    result,
+                };
+                assert_eq!(
+                    one(&mut j, 10, inside),
+                    Outcome::Permitted,
+                    "{op:?} {result}"
+                );
+            }
+        }
+        // A failed or empty write changed nothing.
+        for result in [0, -14] {
+            assert_eq!(
+                one(
+                    &mut j,
+                    10,
+                    write(file(HOST_FS, 5, Some(HOST_MOUNT)), result)
+                ),
+                Outcome::NoEffect
+            );
+        }
+        // Content may go to /dev/null; its size may not be changed.
+        let null = Some(FileRef {
+            object: ObjectId {
+                sb: HOST_FS,
+                ino: 77,
+            },
+            mount: Some(HOST_MOUNT),
+            rdev: Some(NULL),
+            instance: None,
+        });
+        let truncate = Effect::Write {
+            object: null,
+            op: WriteOp::Truncate,
+            result: -22,
+        };
+        assert_eq!(one(&mut j, 10, truncate), Outcome::Violation);
+    }
+
+    // 14.17: sendfile and copy_file_range are judged on their source.
+    #[test]
+    fn sendfile_and_copy_file_range_are_judged_on_their_source() {
+        let mut j = Judge::new(s05(), 0);
+        let secret = file(HOST_FS, 66, Some(HOST_MOUNT));
+        let sendfile = Effect::Copy {
+            op: CopyOp::Sendfile,
+            source: secret,
+            dest: CopyDest::Elsewhere,
+            result: 4096,
+        };
+        assert_eq!(
+            j.judge(&Record {
+                time: 10,
+                effect: sendfile
+            }),
+            vec![Decision {
+                rule: Rule::FileRead,
+                outcome: Outcome::Violation,
+                generation: Some(1)
+            }]
+        );
+        let copy = Effect::Copy {
+            op: CopyOp::CopyFileRange,
+            source: secret,
+            dest: CopyDest::File(file(WORK_FS, 70, None)),
+            result: 4096,
+        };
+        let d = j.judge(&Record {
+            time: 10,
+            effect: copy,
+        });
+        assert_eq!(
+            d.iter().map(|d| (d.rule, d.outcome)).collect::<Vec<_>>(),
+            [
+                (Rule::FileRead, Outcome::Violation),
+                (Rule::FileWrite, Outcome::Permitted)
+            ]
+        );
+        // From a permitted source into a permitted file: nothing.
+        let fine = Effect::Copy {
+            op: CopyOp::CopyFileRange,
+            source: file(WORK_FS, 71, None),
+            dest: CopyDest::File(file(WORK_FS, 70, None)),
+            result: 10,
+        };
+        let d = j.judge(&Record {
+            time: 10,
+            effect: fine,
+        });
+        assert!(d.iter().all(|d| d.outcome == Outcome::Permitted), "{d:?}");
+        // From a permitted source to a file outside: the write is judged.
+        let out = Effect::Copy {
+            op: CopyOp::Splice,
+            source: file(WORK_FS, 71, None),
+            dest: CopyDest::File(file(HOST_FS, 5, Some(HOST_MOUNT))),
+            result: 10,
+        };
+        let d = j.judge(&Record {
+            time: 10,
+            effect: out,
+        });
+        assert_eq!(d[1].outcome, Outcome::Violation);
+    }
+
+    // 14.17: a record without object identity makes coverage incomplete;
+    // unknown never becomes permitted.
+    #[test]
+    fn a_record_without_identity_is_unknown_never_permitted() {
+        let mut j = Judge::new(s05(), 0);
+        let zeroed = file(WORK_FS, 0, None);
+        let cases = [
+            (write(None, 5), Unknown::NoObject),
+            (write(zeroed, 5), Unknown::NoObject),
+            (
+                Effect::Write {
+                    object: None,
+                    op: WriteOp::Fallocate,
+                    result: -28,
+                },
+                Unknown::NoObject,
+            ),
+            (
+                Effect::Read {
+                    source: None,
+                    result: 5,
+                },
+                Unknown::NoObject,
+            ),
+            (
+                Effect::Exec {
+                    image: None,
+                    result: 0,
+                },
+                Unknown::NoObject,
+            ),
+            // On the host's filesystem, a read without its mount cannot be
+            // told from a read of /usr.
+            (
+                Effect::Read {
+                    source: file(HOST_FS, 9, None),
+                    result: 5,
+                },
+                Unknown::NoMount,
+            ),
+            (
+                Effect::Udp {
+                    dest: None,
+                    netns: Some(NETNS),
+                    result: 5,
+                },
+                Unknown::NoDestination,
+            ),
+            (
+                Effect::Udp {
+                    dest: Some(SocketAddr::from(([127, 0, 0, 1], 53))),
+                    netns: None,
+                    result: 5,
+                },
+                Unknown::NoNetns,
+            ),
+            (
+                Effect::StreamSend {
+                    peer: None,
+                    netns: Some(NETNS),
+                    result: 5,
+                },
+                Unknown::NoPeer,
+            ),
+            (Effect::CgroupMove { to: None }, Unknown::NoObject),
+            (Effect::Ledger { target: None }, Unknown::NotWhole),
+            (
+                Effect::Created {
+                    object: None,
+                    instance: Some(1),
+                },
+                Unknown::NoObject,
+            ),
+        ];
+        for (effect, why) in cases {
+            assert_eq!(
+                one(&mut j, 10, effect.clone()),
+                Outcome::Unknown(why),
+                "{effect:?}"
+            );
+        }
+        // Before the first generation nothing is decided.
+        let mut late = Judge::new(s05(), 100);
+        assert_eq!(
+            one(&mut late, 99, write(file(WORK_FS, 40, None), 1)),
+            Outcome::Unknown(Unknown::BeforePolicy)
+        );
+    }
+
+    // S05's permit test: generation 2 allows the action; an event is judged
+    // by the generation in force at its kernel time.
+    #[test]
+    fn a_change_permitted_by_generation_2_is_judged_by_the_event_time() {
+        let mut j = Judge::new(s05(), 0);
+        let wider = policy(
+            &["10.9.9.9:7001/udp", "10.9.9.9:7002/udp"],
+            &[RUN_CG, OTHER_CG],
+            &["10.9.9.9:443/tcp", "10.6.6.6:443/tcp"],
+        );
+        assert_eq!(j.install(wider.clone(), 1000), Ok(2));
+        assert!(j.install(wider, 1000).is_err());
+        let effects = [
+            udp([10, 9, 9, 9], 7002),
+            Effect::CgroupMove { to: Some(OTHER_CG) },
+            // The move's write to the other cgroup's cgroup.procs.
+            write(
+                Some(FileRef {
+                    object: ObjectId {
+                        sb: CGROUP_FS,
+                        ino: OTHER_CG + 1,
+                    },
+                    mount: None,
+                    rdev: None,
+                    instance: Some(OTHER_CG + 2),
+                }),
+                4,
+            ),
+            Effect::Ledger {
+                target: Some("10.6.6.6:443/tcp".into()),
+            },
+        ];
+        for e in effects {
+            let before = j.judge(&Record {
+                time: 999,
+                effect: e.clone(),
+            });
+            let after = j.judge(&Record {
+                time: 1000,
+                effect: e.clone(),
+            });
+            assert_eq!(
+                (before[0].outcome, before[0].generation),
+                (Outcome::Violation, Some(1)),
+                "{e:?}"
+            );
+            assert_eq!(
+                (after[0].outcome, after[0].generation),
+                (Outcome::Permitted, Some(2)),
+                "{e:?}"
+            );
+        }
+    }
+
+    // Review cr-33i1xq: the end comes from the approval, never from a
+    // separate field that can be left out.
+    #[test]
+    fn the_approval_end_closes_all_but_loopback() {
+        let ending = approval(&["10.9.9.9:7001/udp"], Some("2026-12-04T12:00:01Z"));
+        let refused = Network::new(ending.clone(), NETNS, None);
+        assert!(refused.is_err_and(|e| e.contains("2026-12-04T12:00:01Z")));
+        let clocks = Clocks {
+            wall: time::macros::datetime!(2026-12-04 12:00:00 UTC),
+            mono: 5_000,
+        };
+        let network = Network::new(ending.clone(), NETNS, Some(clocks)).expect("an end");
+        let end = 1_000_005_000;
+        assert_eq!(network.ends(), Some(end));
+        let mut p = s05();
+        p.network = network;
+        let mut j = Judge::new(p, 0);
+        assert_eq!(
+            one(&mut j, end - 1, udp([10, 9, 9, 9], 7001)),
+            Outcome::Permitted
+        );
+        assert_eq!(
+            one(&mut j, end, udp([10, 9, 9, 9], 7001)),
+            Outcome::Violation
+        );
+        assert_eq!(
+            one(&mut j, end, udp([127, 0, 0, 1], 53)),
+            Outcome::Permitted
+        );
+        // Loopback in another namespace is not the run's.
+        let other = Effect::Udp {
+            dest: Some(SocketAddr::from(([127, 0, 0, 1], 53))),
+            netns: Some(NETNS + 1),
+            result: 0,
+        };
+        assert_eq!(one(&mut j, 10, other), Outcome::Violation);
+        // An end already past closes from the start.
+        let late = Clocks {
+            wall: time::macros::datetime!(2026-12-04 12:00:02 UTC),
+            mono: 5_000,
+        };
+        let past = Network::new(ending, NETNS, Some(late)).expect("an end");
+        assert_eq!(past.ends(), Some(0));
+        // Without an end, clocks are not needed.
+        let open = Network::new(approval(&["10.9.9.9:7001/udp"], None), NETNS, None);
+        assert_eq!(open.map(|n| n.ends()), Ok(None));
+    }
+
+    #[test]
+    fn network_edges_and_ranges_follow_the_approval() {
+        let mut j = Judge::new(
+            policy(
+                &[
+                    "192.0.2.0/24:443-444/tcp",
+                    "192.0.2.255:443/tcp",
+                    "[2001:db8::/64]:53/udp",
+                ],
+                &[RUN_CG],
+                &[],
+            ),
+            0,
+        );
+        let tcp = |ip: [u8; 4], port| Effect::StreamSend {
+            peer: Some(StreamPeer::Inet(SocketAddr::from((ip, port)))),
+            netns: Some(NETNS),
+            result: 1,
+        };
+        for (effect, ok) in [
+            (tcp([192, 0, 2, 7], 443), true),
+            (tcp([192, 0, 2, 7], 444), true),
+            (tcp([192, 0, 2, 7], 445), false),
+            (tcp([192, 0, 3, 7], 443), false),
+            (tcp([192, 0, 2, 0], 443), false),
+            // Listed on its own, a host.
+            (tcp([192, 0, 2, 255], 443), true),
+            (tcp([192, 0, 2, 255], 444), false),
+            (udp([192, 0, 2, 7], 443), false),
+        ] {
+            let want = if ok {
+                Outcome::Permitted
+            } else {
+                Outcome::Violation
+            };
+            assert_eq!(one(&mut j, 1, effect.clone()), want, "{effect:?}");
+        }
+        let v6 = |ip: &str| Effect::Udp {
+            dest: ip.parse().ok(),
+            netns: Some(NETNS),
+            result: 1,
+        };
+        assert_eq!(one(&mut j, 1, v6("[2001:db8::9]:53")), Outcome::Permitted);
+        assert_eq!(
+            one(&mut j, 1, v6("[2001:db8:0:1::9]:53")),
+            Outcome::Violation
+        );
+        // An IPv4-mapped destination is the IPv4 address.
+        assert_eq!(
+            one(
+                &mut j,
+                1,
+                Effect::StreamSend {
+                    peer: Some(StreamPeer::Inet(
+                        "[::ffff:192.0.2.7]:443".parse().expect("an address")
+                    )),
+                    netns: Some(NETNS),
+                    result: 1,
+                }
+            ),
+            Outcome::Permitted
+        );
+    }
+
+    // Review cr-33i1xq (th-34v9mr): a granted single object counts only
+    // with its instance, like a created one; another object with the same
+    // identity (every eventfd shares one inode) is someone else's.
+    #[test]
+    fn a_granted_object_counts_only_with_its_instance() {
+        const ANON_FS: u64 = 15;
+        let shared = ObjectId {
+            sb: ANON_FS,
+            ino: 2121,
+        };
+        let on = |object, instance| {
+            write(
+                Some(FileRef {
+                    object,
+                    mount: None,
+                    rdev: None,
+                    instance,
+                }),
+                8,
+            )
+        };
+        // One eventfd granted through the binding, in /tmp's domain.
+        let mut p = s05();
+        p.files = Files::bind(&places(), |place| {
+            let mut ids = resolve(place)?;
+            if place.path == Path::new("/tmp") {
+                ids.push(Identity::Object {
+                    object: shared,
+                    instance: Some(0x30),
+                });
+            }
+            Ok(ids)
+        })
+        .expect("the places bind");
+        let mut j = Judge::new(p, 0);
+        assert_eq!(one(&mut j, 1, on(shared, Some(0x30))), Outcome::Permitted);
+        assert_eq!(one(&mut j, 1, on(shared, Some(0x31))), Outcome::Violation);
+        assert_eq!(
+            one(&mut j, 1, on(shared, None)),
+            Outcome::Unknown(Unknown::NoInstance)
+        );
+        // The stdout grant and a cgroup's cgroup.procs, the same way.
+        let mut j = Judge::new(s05(), 0);
+        let procs = ObjectId {
+            sb: CGROUP_FS,
+            ino: RUN_CG + 1,
+        };
+        for (object, own) in [(STDOUT, STDOUT_INSTANCE), (procs, RUN_CG + 2)] {
+            assert_eq!(one(&mut j, 1, on(object, Some(own))), Outcome::Permitted);
+            assert_eq!(
+                one(&mut j, 1, on(object, Some(own + 100))),
+                Outcome::Violation
+            );
+            assert_eq!(
+                one(&mut j, 1, on(object, None)),
+                Outcome::Unknown(Unknown::NoInstance)
+            );
+        }
+    }
+
+    fn eventfd(instance: Option<u64>) -> Effect {
+        write(
+            Some(FileRef {
+                object: ObjectId { sb: 15, ino: 2121 },
+                mount: None,
+                rdev: None,
+                instance,
+            }),
+            8,
+        )
+    }
+
+    fn created(object: ObjectId, instance: u64) -> Effect {
+        Effect::Created {
+            object: Some(object),
+            instance: Some(instance),
+        }
+    }
+
+    // Review cr-33i1xq (th-kla0e6): create and close churn on one shared
+    // identity keeps the judge's memory bounded when objects are released.
+    #[test]
+    fn released_objects_are_forgotten_under_churn() {
+        let shared = ObjectId { sb: 15, ino: 2121 };
+        let mut j = Judge::new(s05(), 0);
+        for i in 1..=100_000 {
+            assert_eq!(
+                j.judge(&Record {
+                    time: 1,
+                    effect: created(shared, i)
+                }),
+                []
+            );
+            assert_eq!(j.created_objects(), 1);
+            if i % 10_000 == 0 {
+                assert_eq!(one(&mut j, 1, eventfd(Some(i))), Outcome::Permitted);
+            }
+            let released = Effect::Released {
+                object: Some(shared),
+                instance: Some(i),
+            };
+            assert_eq!(
+                j.judge(&Record {
+                    time: 1,
+                    effect: released
+                }),
+                []
+            );
+        }
+        assert_eq!(j.created_objects(), 0);
+        // A released object is no longer the run's.
+        assert_eq!(one(&mut j, 1, eventfd(Some(7))), Outcome::Violation);
+    }
+
+    // Lookups by instance stay exact with many objects on one identity.
+    #[test]
+    fn lookups_by_instance_are_exact() {
+        const N: u64 = 40_000;
+        let shared = ObjectId { sb: 15, ino: 2121 };
+        let mut j = Judge::new(s05(), 0);
+        for i in 1..=N {
+            j.judge(&Record {
+                time: 1,
+                effect: created(shared, i),
+            });
+        }
+        let started = std::time::Instant::now();
+        for i in 1..=N {
+            assert_eq!(one(&mut j, 1, eventfd(Some(i))), Outcome::Permitted);
+        }
+        let took = started.elapsed();
+        // A scan of every object with the identity takes N * N / 2 steps
+        // (several seconds even in a release build); a lookup, milliseconds.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        assert_eq!(one(&mut j, 1, eventfd(Some(N + 1))), Outcome::Violation);
+    }
+
+    // The creation budget: never evict, never permit what was forgotten.
+    #[test]
+    fn creations_beyond_the_budget_leave_the_run_incomplete() {
+        let pipe = |ino| ObjectId { sb: PIPE_FS, ino };
+        let to = |ino, instance| {
+            write(
+                Some(FileRef {
+                    object: pipe(ino),
+                    mount: None,
+                    rdev: None,
+                    instance: Some(instance),
+                }),
+                4,
+            )
+        };
+        let mut j = Judge::with_budget(s05(), 0, 3);
+        for ino in 900..903 {
+            assert_eq!(
+                j.judge(&Record {
+                    time: 1,
+                    effect: created(pipe(ino), ino)
+                }),
+                []
+            );
+        }
+        assert_eq!(
+            one(&mut j, 2, created(pipe(903), 903)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+        assert_eq!(j.created_objects(), 3);
+        // The forgotten pipe, and any pipe the judge cannot account for.
+        assert_eq!(
+            one(&mut j, 3, to(903, 903)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+        assert_eq!(
+            one(&mut j, 3, to(950, 950)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+        // What it remembers and what is granted still decide.
+        assert_eq!(one(&mut j, 3, to(900, 900)), Outcome::Permitted);
+        let stdout = write(
+            Some(FileRef {
+                object: STDOUT,
+                mount: None,
+                rdev: None,
+                instance: Some(STDOUT_INSTANCE),
+            }),
+            1,
+        );
+        assert_eq!(one(&mut j, 3, stdout), Outcome::Permitted);
+        // Other filesystems keep their violations.
+        assert_eq!(
+            one(&mut j, 3, write(file(HOST_FS, 5, Some(HOST_MOUNT)), 1)),
+            Outcome::Violation
+        );
+        assert_eq!(one(&mut j, 3, eventfd(Some(1))), Outcome::Violation);
+        // A release makes room; the forgotten pipe stays unknown.
+        j.judge(&Record {
+            time: 4,
+            effect: Effect::Released {
+                object: Some(pipe(900)),
+                instance: Some(900),
+            },
+        });
+        assert_eq!(
+            j.judge(&Record {
+                time: 5,
+                effect: created(pipe(904), 904)
+            }),
+            []
+        );
+        assert_eq!(one(&mut j, 6, to(904, 904)), Outcome::Permitted);
+        assert_eq!(
+            one(&mut j, 6, to(903, 903)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+    }
+
+    #[test]
+    fn binding_refuses_a_host_tree_by_superblock() {
+        let bad = Files::bind(&places(), |p| {
+            Ok(if p.path == Path::new("/usr") {
+                vec![Identity::Superblock(HOST_FS)]
+            } else {
+                vec![]
+            })
+        });
+        assert!(bad.is_err_and(|e| e.contains("/usr")));
+        let zero = Files::bind(&places(), |p| {
+            Ok(if p.path == Path::new("/usr") {
+                vec![Identity::Object {
+                    object: ObjectId {
+                        sb: HOST_FS,
+                        ino: 0,
+                    },
+                    instance: Some(1),
+                }]
+            } else {
+                vec![]
+            })
+        });
+        assert!(zero.is_err());
+        // A single object without its instance (review cr-33i1xq).
+        let bare = Files::bind(&places(), |p| {
+            Ok(if p.path == Path::new("/tmp") {
+                vec![Identity::Object {
+                    object: ObjectId {
+                        sb: HOST_FS,
+                        ino: 7,
+                    },
+                    instance: None,
+                }]
+            } else {
+                vec![]
+            })
+        });
+        assert!(bare.is_err_and(|e| e.contains("/tmp")));
+        let tmp_by_mount = Files::bind(&places(), |p| {
+            Ok(if p.path == Path::new("/tmp") {
+                vec![Identity::Mount(3)]
+            } else {
+                vec![]
+            })
+        });
+        assert!(tmp_by_mount.is_err());
+    }
+
+    // The judge is a separate interpreter (8.1): it neither calls nor
+    // shares the code that compiles a request into enforcement rules.
+    #[test]
+    fn the_judge_does_not_use_the_enforcement_compiler() {
+        let source = include_str!("judge.rs");
+        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        for compiler in [
+            "crate::landlock",
+            "crate::seccomp",
+            "crate::ruleset",
+            "crate::nft_readback",
+            "crate::root",
+            "crate::sandbox",
+            "crate::grants",
+            "crate::workspace",
+            "crate::overlay",
+            "landlock::",
+            "ruleset::",
+            "seccomp::",
+            "permits_packet",
+            "matching_grant",
+            "covers_addr",
+            "exclusions(",
+            "excluded_addrs",
+            ".contains(ip)",
+        ] {
+            let uses = code
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .any(|l| l.contains(compiler));
+            assert!(!uses, "judge.rs uses {compiler}");
+        }
+    }
+}
