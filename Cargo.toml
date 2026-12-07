@@ -31,6 +31,10 @@ sha2 = "0.11.1"
 # already in the tree for aya.
 object = { version = "=0.40.0", default-features = false, features = ["elf", "read_core", "std"] }
 time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
+# Unpacks the pinned Firecracker release (src/firecracker.rs) in process, so
+# the unpacked size is capped as it streams and the offline path needs no
+# gzip on the host. The pure-Rust backend keeps the static musl release.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 [build-dependencies]
 # build.rs reads the published hallpass crate's .cargo_vcs_info.json, and

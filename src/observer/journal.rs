@@ -940,7 +940,7 @@ fn fs_type(f: &File) -> io::Result<i64> {
 
 /// Refuses `f`, the `what` at `path`, unless it is on one of
 /// [`DURABLE_FILESYSTEMS`].
-fn refuse_not_durable(f: &File, what: &str, path: &Path) -> io::Result<()> {
+pub(crate) fn refuse_not_durable(f: &File, what: &str, path: &Path) -> io::Result<()> {
     let t = fs_type(f)?;
     if DURABLE_FILESYSTEMS.iter().any(|&(magic, _)| magic == t) {
         return Ok(());
@@ -999,7 +999,7 @@ fn unsafe_dir(what: &str, path: &Path, m: &std::fs::Metadata) -> io::Error {
 /// A path with a `..` component is refused. With no link in the path and
 /// every component safe, no other user can make the path name another
 /// directory later, so readers that open it by path reach the same one.
-fn open_safe_dir(path: &Path, euid: u32) -> io::Result<File> {
+pub(crate) fn open_safe_dir(path: &Path, euid: u32) -> io::Result<File> {
     use std::path::Component;
     let abs = if path.is_absolute() {
         path.to_owned()
@@ -1021,7 +1021,7 @@ fn open_safe_dir(path: &Path, euid: u32) -> io::Result<File> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "{} is a symbolic link; the journals' and the status log's paths may have none",
+                    "{} is a symbolic link; the paths playpen keeps its state under may have none",
                     p.display()
                 ),
             ));

@@ -149,11 +149,30 @@ enum Cmd {
         #[arg(long)]
         quiet: bool,
     },
+    /// The hostile backend's preview (plan §11.1); not public yet.
+    #[command(hide = true)]
+    Hostile {
+        #[command(subcommand)]
+        what: HostileCmd,
+    },
     /// Checks run inside the sandbox by doctor and the tests.
     #[command(hide = true)]
     Probe {
         #[command(subcommand)]
         what: ProbeCmd,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum HostileCmd {
+    /// Download the pinned Firecracker release over HTTPS, check it against
+    /// the SHA-256 compiled into playpen and its SHA256SUMS, and cache its
+    /// firecracker binary where only you can write.
+    Fetch {
+        /// Check and install this tarball of the release instead of
+        /// downloading it (offline use).
+        #[arg(long, value_name = "FILE")]
+        tarball: Option<PathBuf>,
     },
 }
 
@@ -560,7 +579,48 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Qualify {
             source, required, ..
         } => crate::qualification::run_formatted(&required, source.as_deref(), format),
+        Cmd::Hostile {
+            what: HostileCmd::Fetch { tarball },
+        } => hostile_fetch(tarball.as_deref(), format),
         Cmd::Probe { what } => probe(what),
+    }
+}
+
+/// `playpen hostile fetch`: an explicit step of its own, not part of doctor
+/// (which checks and changes nothing) or of a launch (which only looks the
+/// binary up, and must not reach the network on its own).
+fn hostile_fetch(tarball: Option<&Path>, format: Format) -> i32 {
+    use crate::firecracker::{self, Cache, FIRECRACKER, Source};
+    let source = tarball.map_or(Source::Download, Source::Tarball);
+    let result =
+        Cache::from_env().and_then(|cache| firecracker::fetch(&FIRECRACKER, &cache, source));
+    match result {
+        Ok(v) => {
+            let sha = firecracker::hex(v.sha256());
+            if format == Format::Json {
+                outln!(
+                    "{}",
+                    serde_json::json!({
+                        "version": FIRECRACKER.version(),
+                        "path": v.path().display().to_string(),
+                        "sha256": sha,
+                        "source": tarball.map_or_else(|| FIRECRACKER.url().to_owned(), |p| p.display().to_string()),
+                        "advice": [],
+                    })
+                );
+            } else {
+                outln!(
+                    "playpen: Firecracker {} checked and cached at {} (SHA-256 {sha})",
+                    FIRECRACKER.version(),
+                    v.path().display()
+                );
+            }
+            0
+        }
+        Err(e) if e.is_refusal() => {
+            discovery::error(format, "refused", &format!("refused: {e}"), EXIT_REFUSED)
+        }
+        Err(e) => discovery::error(format, "error", &e.to_string(), EXIT_ERROR),
     }
 }
 
