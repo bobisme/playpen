@@ -47,7 +47,12 @@ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 # The VMM's jail must be started from a single-threaded process, and
 # libtest runs every test on a thread of its own: this target runs its
-# cases from its own main (tests/vmm_jail.rs).
+# cases from its own main (tests/vmm_jail.rs, and tests/guest_net.rs,
+# which starts the jail too).
 [[test]]
 name = "vmm_jail"
+harness = false
+
+[[test]]
+name = "guest_net"
 harness = false

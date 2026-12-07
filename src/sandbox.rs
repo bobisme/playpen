@@ -3101,7 +3101,7 @@ fn nft_command(nft: &Path) -> Command {
     cmd
 }
 
-fn load_ruleset(nft: &Path, text: &str) -> Result<(), String> {
+pub(crate) fn load_ruleset(nft: &Path, text: &str) -> Result<(), String> {
     let mut child = nft_command(nft)
         .args(["-f", "-"])
         .spawn()
@@ -3124,7 +3124,7 @@ fn load_ruleset(nft: &Path, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn list_table(nft: &Path) -> Result<String, String> {
+pub(crate) fn list_table(nft: &Path) -> Result<String, String> {
     let out = nft_command(nft)
         .stdin(Stdio::null())
         // nft prints `meta time` as a date in its own time zone.

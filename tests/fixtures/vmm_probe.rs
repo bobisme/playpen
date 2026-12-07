@@ -13,6 +13,13 @@
 //!   mksock=DIR  bind a Unix socket in DIR (and remove it again)
 //!   tun=NAME    attach to the TAP NAME as Firecracker does, then
 //!               TUNSETPERSIST 0, then the same through x32's ioctl
+//!   attach=NAME attach to the TAP NAME as Firecracker does and stay
+//!               attached until standard input ends (tests/guest_net.rs)
+//!   send=NAME   as attach=NAME, and write frames to the TAP every 20 ms
+//!               until standard input ends: UDP from 192.0.2.2 to
+//!               192.0.2.1 ports 5001 and 5002 (Ethernet broadcast), and
+//!               from fe80::2 to ff02::1 port 5003; then print how many
+//!               writes the kernel took and the first error
 //!   udp         make a UDP socket, then connect it and send from it to
 //!               192.0.2.1:9
 //!   abort       abort (SIGABRT, which dumps core) once its standard input
@@ -139,6 +146,148 @@ fn mksock(dir: &str) {
     }
 }
 
+/// Attaches to the TAP `name` as Firecracker does; the descriptor, or
+/// `None` after printing why not.
+fn attach(name: &str) -> Option<std::fs::File> {
+    let f = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/net/tun")
+    {
+        Ok(f) => f,
+        Err(e) => {
+            println!("PROBE attach open errno={}", e.raw_os_error().unwrap_or(0));
+            return None;
+        }
+    };
+    let mut ifr = [0u8; 40];
+    ifr[..name.len().min(15)].copy_from_slice(&name.as_bytes()[..name.len().min(15)]);
+    ifr[16..18].copy_from_slice(&(IFF_TAP | IFF_NO_PI | IFF_VNET_HDR).to_ne_bytes());
+    // SAFETY: a 40-byte ifreq for the kernel to read and write.
+    if unsafe { ioctl(f.as_raw_fd(), TUNSETIFF, ifr.as_mut_ptr()) } != 0 {
+        println!("PROBE attach errno={}", errno());
+        return None;
+    }
+    println!("PROBE attach ok");
+    Some(f)
+}
+
+/// The frames `send=` writes, each after the 10-byte virtio-net header
+/// that `IFF_VNET_HDR` asks for (all zero: no offloads).
+fn frames() -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for port in [5001u16, 5002] {
+        let mut f = vec![0u8; 10];
+        f.extend_from_slice(&[0xff; 6]);
+        f.extend_from_slice(&[0x06, 0, 0xc0, 0, 2, 2]);
+        f.extend_from_slice(&[0x08, 0x00]);
+        let payload = b"probe";
+        let udp_len = 8 + payload.len() as u16;
+        let mut ip = vec![0x45, 0];
+        ip.extend_from_slice(&(20 + udp_len).to_be_bytes());
+        ip.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0, 192, 0, 2, 2, 192, 0, 2, 1]);
+        let sum = checksum(&ip, 0);
+        ip[10..12].copy_from_slice(&sum.to_be_bytes());
+        f.extend_from_slice(&ip);
+        f.extend_from_slice(&40000u16.to_be_bytes());
+        f.extend_from_slice(&port.to_be_bytes());
+        f.extend_from_slice(&udp_len.to_be_bytes());
+        f.extend_from_slice(&[0, 0]);
+        f.extend_from_slice(payload);
+        out.push(f);
+    }
+    let mut f = vec![0u8; 10];
+    f.extend_from_slice(&[0x33, 0x33, 0, 0, 0, 1]);
+    f.extend_from_slice(&[0x06, 0, 0xc0, 0, 2, 2]);
+    f.extend_from_slice(&[0x86, 0xdd]);
+    let payload = b"probe";
+    let udp_len = 8 + payload.len() as u16;
+    let mut src = [0u8; 16];
+    src[0] = 0xfe;
+    src[1] = 0x80;
+    src[15] = 2;
+    let mut dst = [0u8; 16];
+    dst[0] = 0xff;
+    dst[1] = 0x02;
+    dst[15] = 1;
+    f.extend_from_slice(&[0x60, 0, 0, 0]);
+    f.extend_from_slice(&udp_len.to_be_bytes());
+    f.extend_from_slice(&[17, 255]);
+    f.extend_from_slice(&src);
+    f.extend_from_slice(&dst);
+    let mut udp = Vec::new();
+    udp.extend_from_slice(&40000u16.to_be_bytes());
+    udp.extend_from_slice(&5003u16.to_be_bytes());
+    udp.extend_from_slice(&udp_len.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]);
+    udp.extend_from_slice(payload);
+    // The pseudo-header: addresses, length, next header.
+    let mut pseudo = Vec::new();
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.extend_from_slice(&u32::from(udp_len).to_be_bytes());
+    pseudo.extend_from_slice(&[0, 0, 0, 17]);
+    pseudo.extend_from_slice(&udp);
+    let sum = checksum(&pseudo, 0);
+    udp[6..8].copy_from_slice(&sum.to_be_bytes());
+    f.extend_from_slice(&udp);
+    out.push(f);
+    out
+}
+
+/// The Internet checksum of `data`.
+fn checksum(data: &[u8], start: u32) -> u16 {
+    let mut sum = start;
+    for pair in data.chunks(2) {
+        let word = u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]);
+        sum += u32::from(word);
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// `send=NAME`: attaches, then writes [`frames`] every 20 ms from a thread
+/// until the process ends; returns the descriptor and the counts.
+fn send(name: &str) -> Option<(std::fs::File, std::sync::Arc<[std::sync::atomic::AtomicU32; 3]>)> {
+    use std::sync::atomic::Ordering;
+    let f = attach(name)?;
+    let counts = std::sync::Arc::new([
+        std::sync::atomic::AtomicU32::new(0),
+        std::sync::atomic::AtomicU32::new(0),
+        std::sync::atomic::AtomicU32::new(0),
+    ]);
+    let mut out = f.try_clone().ok()?;
+    let c = counts.clone();
+    std::thread::spawn(move || {
+        let frames = frames();
+        loop {
+            for frame in &frames {
+                match out.write(frame) {
+                    Ok(_) => {
+                        c[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        c[1].fetch_add(1, Ordering::Relaxed);
+                        let code = e.raw_os_error().unwrap_or(0);
+                        // The first error only.
+                        let _ = c[2].compare_exchange(
+                            0,
+                            code.unsigned_abs(),
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                        );
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
+    println!("PROBE send started");
+    Some((f, counts))
+}
+
 fn tun(name: &str) {
     let f = match std::fs::OpenOptions::new()
         .read(true)
@@ -240,6 +389,8 @@ fn orphan() {
 }
 
 fn main() {
+    let mut held = Vec::new();
+    let mut sending = None;
     for arg in std::env::args().skip(1) {
         match arg.split_once('=') {
             Some(("threads", n)) => {
@@ -255,6 +406,8 @@ fn main() {
             Some(("mkreg", dir)) => mkreg(dir),
             Some(("mksock", dir)) => mksock(dir),
             Some(("tun", name)) => tun(name),
+            Some(("attach", name)) => held.extend(attach(name)),
+            Some(("send", name)) => sending = send(name),
             None if arg == "udp" => udp(),
             None if arg == "pdeathsig" => pdeathsig(),
             None if arg == "orphan" => orphan(),
@@ -266,6 +419,17 @@ fn main() {
     let _ = std::io::stdout().flush();
     let mut rest = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut rest);
+    drop(held);
+    if let Some((_f, counts)) = &sending {
+        use std::sync::atomic::Ordering;
+        println!(
+            "PROBE sent ok={} failed={} errno={}",
+            counts[0].load(Ordering::Relaxed),
+            counts[1].load(Ordering::Relaxed),
+            counts[2].load(Ordering::Relaxed)
+        );
+        let _ = std::io::stdout().flush();
+    }
     if std::env::args().any(|a| a == "abort") {
         std::process::abort();
     }
