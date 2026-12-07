@@ -1,0 +1,763 @@
+//! Run origin in the sensor's task storage: enrollment of a run's root,
+//! lookup by pidfd, and the per-run counters (docs/sandbox-plan.md 8.2,
+//! 14.13, 14.14, 14.17; bn-6awx).
+//!
+//! The sensor keeps each run task's [`Origin`] in a BPF task-storage map,
+//! `origin`. The service enrolls a run's root: it writes the root's origin
+//! through the root's pidfd ([`Origins::enroll`]), with the map descriptor
+//! it kept after the load (14.17, privilege model). From then on the
+//! sensor's `lsm/task_alloc` copies the origin to every task the root and
+//! its descendants create, or refuses the task with `ENOMEM` when the
+//! storage or the live-lineage entry cannot be had, so a run task without
+//! origin is never created.
+//!
+//! Births: the sensor numbers the tasks it propagates to from 1 in a load;
+//! a root's birth is [`ROOT_BIRTH`] with the root's pidfs inode, which the
+//! kernel never reuses in a boot (14.13), so the two never meet.
+//!
+//! [`RunCounters`] are the run's counters outside the ring (S08): the
+//! sequence counter every record of the run takes a number from before its
+//! ring reservation, the live count, and the losses: failed reservations,
+//! refused tasks (no lineage entry, no storage) and missed second stages.
+
+use std::fmt;
+use std::io;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use aya::maps::Map;
+
+use super::load::Sensor;
+
+/// Run numbers are `1..MAX_RUN`; 0 is "no run" (`MAXRUN` in the sensor).
+pub const MAX_RUN: u64 = 1024;
+
+/// The bit that marks a root's birth: a root's birth is this bit with its
+/// pidfs inode.
+pub const ROOT_BIRTH: u64 = 1 << 63;
+
+/// The live-lineage map's entries: the most live tasks the sensor has
+/// propagated an origin to, every run on the host together. The next task
+/// is refused with `ENOMEM` (`LINEAGE_ENTRIES` in the sensor).
+pub const LINEAGE_ENTRIES: u32 = 65_536;
+
+/// [`Origin::flags`]: enrolled by the service, not created by a run task.
+pub const O_ROOT: u32 = 2;
+/// [`Origin::flags`]: the second stage ran for this task.
+pub const O_STAGE2: u32 = 4;
+/// [`Origin::flags`]: counted in its run's live count.
+pub const O_COUNTED: u32 = 8;
+
+/// `struct origin` of the sensor: one task's origin.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// The run.
+    pub run: u64,
+    /// The task's birth: from the sensor's count, or [`ROOT_BIRTH`] with
+    /// the pidfs inode for a root.
+    pub birth: u64,
+    /// The creator's birth; 0 for a root.
+    pub parent_birth: u64,
+    /// The task's pidfs inode, set by the second stage (by enrollment for a
+    /// root); for a task the second stage missed, set when it exits; 0
+    /// until then.
+    pub pidfs: u64,
+    /// `O_*` flags.
+    pub flags: u32,
+    pad: u32,
+}
+
+/// `struct rcnt` of the sensor: one run's counters.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunCounters {
+    /// The last sequence number given to a record of the run.
+    pub seq: u64,
+    /// Live tasks of the run: its root, from enrollment, and every task
+    /// created with its origin, until each is freed.
+    pub live: u64,
+    /// Records lost because the ring had no room.
+    pub loss_reserve: u64,
+    /// Tasks refused because the lineage map had no entry for them.
+    pub loss_insert: u64,
+    /// Tasks freed without their second stage.
+    pub stage2_missed: u64,
+    /// Tasks refused because their task storage could not be had.
+    pub refuse_storage: u64,
+    pad: [u64; 2],
+}
+
+// SAFETY: plain integers, repr(C), no padding bytes.
+unsafe impl aya::Pod for RunCounters {}
+
+const _: () = assert!(std::mem::size_of::<Origin>() == 40);
+const _: () = assert!(std::mem::size_of::<RunCounters>() == 64);
+
+/// A root just enrolled: the one owner of its run's claim.
+///
+/// It is neither `Clone` nor `Copy`, its fields are private, and
+/// [`Origins::release`] takes it by value, so a claim is given back at most
+/// once, by the enrollment that took it. A second release of one
+/// enrollment does not compile:
+///
+/// ```compile_fail,E0382
+/// use playpen::observer::origin::{Enrolled, Origins};
+/// fn twice(origins: &Origins, enrolled: Enrolled) {
+///     let _ = origins.release(enrolled);
+///     let _ = origins.release(enrolled);
+/// }
+/// ```
+///
+/// Nor does a copy made from its fields:
+///
+/// ```compile_fail,E0451
+/// use playpen::observer::origin::{Enrolled, Origins};
+/// fn forge(origins: &Origins, enrolled: &Enrolled) {
+///     let _ = origins.release(Enrolled { origin: *enrolled.origin(), counters: *enrolled.counters() });
+/// }
+/// ```
+///
+/// One release compiles:
+///
+/// ```
+/// use playpen::observer::origin::{Enrolled, Origins};
+/// fn once(origins: &Origins, enrolled: Enrolled) {
+///     let _ = origins.release(enrolled);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Enrolled {
+    origin: Origin,
+    counters: RunCounters,
+}
+
+impl Enrolled {
+    /// The origin written into the root's task storage.
+    #[must_use]
+    pub const fn origin(&self) -> &Origin {
+        &self.origin
+    }
+
+    /// The run's counters as enrollment left them (`live` 1). The run's
+    /// records take sequence numbers above `seq`.
+    #[must_use]
+    pub const fn counters(&self) -> &RunCounters {
+        &self.counters
+    }
+}
+
+/// A release that did not happen, with the enrollment, which still owns
+/// the claim and can be released later.
+#[derive(Debug)]
+pub struct Unreleased {
+    /// The enrollment, still owning its claim.
+    pub enrolled: Enrolled,
+    /// Why it was not released.
+    pub error: EnrollError,
+}
+
+impl fmt::Display for Unreleased {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "run {} was not released: {}",
+            self.enrolled.origin.run, self.error
+        )
+    }
+}
+
+impl std::error::Error for Unreleased {}
+
+/// Why an [`Origins`] handle was not made.
+#[derive(Debug)]
+pub enum OriginsError {
+    /// Another handle on this sensor holds the lock on its pin directory,
+    /// in this process or another.
+    Held(PathBuf),
+    /// The pin directory could not be opened or locked.
+    Lock {
+        /// The pin directory.
+        dir: PathBuf,
+        /// The error.
+        error: io::Error,
+    },
+    /// A map is missing, of another type, or its descriptor could not be
+    /// duplicated or read.
+    Map(io::Error),
+    /// The handle was made in another process: this one is a fork of it,
+    /// which shares its lock and copied its enrollments. Only the process
+    /// that made the handle enrolls, releases or takes a closure snapshot.
+    /// The processes are told apart by their pidfs inodes: a PID number can
+    /// be the same in a fork in another PID namespace.
+    Forked {
+        /// The process that made the handle.
+        created: ProcessId,
+        /// This process.
+        now: ProcessId,
+    },
+    /// This process's own pidfd could not be opened or read, so whether it
+    /// made the handle is not known.
+    Identity(io::Error),
+}
+
+/// A process, by the pidfs inode of its `struct pid` (unique for the
+/// boot), with its PID number in its own namespace for display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessId {
+    /// The PID, in the process's own PID namespace.
+    pub pid: u32,
+    /// The pidfs device.
+    pub dev: u64,
+    /// The pidfs inode.
+    pub ino: u64,
+}
+
+impl ProcessId {
+    /// The calling process: `pidfd_open(getpid())`, `fstat`, close.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginsError::Identity`] when the pidfd cannot be opened or read.
+    pub fn current() -> Result<Self, OriginsError> {
+        Self::open_current().map(|(_, id)| id)
+    }
+
+    /// The calling process's pidfd (close-on-exec, as `pidfd_open` always
+    /// makes it) and its identity.
+    fn open_current() -> Result<(OwnedFd, Self), OriginsError> {
+        let pid = std::process::id();
+        let raw = libc::pid_t::try_from(pid)
+            .map_err(|_| OriginsError::Identity(io::Error::other(format!("PID {pid}"))))?;
+        // SAFETY: pidfd_open takes a PID and flags and returns a new
+        // descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw, 0_u32) };
+        if fd < 0 {
+            return Err(OriginsError::Identity(io::Error::last_os_error()));
+        }
+        let fd = i32::try_from(fd)
+            .map_err(|_| OriginsError::Identity(io::Error::other("a pidfd above i32")))?;
+        // SAFETY: fd is the descriptor pidfd_open just returned to us.
+        let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        let id = Self::of_pidfd(fd.as_fd(), pid)?;
+        Ok((fd, id))
+    }
+
+    /// The identity of the pidfd `fd`, shown with `pid`.
+    fn of_pidfd(fd: BorrowedFd<'_>, pid: u32) -> Result<Self, OriginsError> {
+        let st =
+            nix::sys::stat::fstat(fd).map_err(|e| OriginsError::Identity(io::Error::from(e)))?;
+        Ok(Self {
+            pid,
+            dev: st.st_dev,
+            ino: st.st_ino,
+        })
+    }
+}
+
+impl fmt::Display for ProcessId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "pidfs inode {} (device {:#x}, PID {} in its namespace)",
+            self.ino, self.dev, self.pid
+        )
+    }
+}
+
+impl fmt::Display for OriginsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Held(dir) => write!(
+                f,
+                "another enrollment handle holds the sensor pinned in {}; one is allowed",
+                dir.display()
+            ),
+            Self::Lock { dir, error } => {
+                write!(
+                    f,
+                    "cannot lock the pin directory {}: {error}",
+                    dir.display()
+                )
+            }
+            Self::Map(e) => write!(f, "the sensor's maps: {e}"),
+            Self::Forked { created, now } => write!(
+                f,
+                "the enrollment handle was made by the process of {created}; this process, of {now}, is another (a fork) and may not use it"
+            ),
+            Self::Identity(e) => write!(f, "this process's pidfd: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for OriginsError {}
+
+/// Why a root was not enrolled.
+#[derive(Debug)]
+pub enum EnrollError {
+    /// The run number is not in `1..MAX_RUN`.
+    Run(u64),
+    /// The descriptor is not a pidfd whose inode could be read.
+    Pidfd(io::Error),
+    /// Another enrollment holds the run's slot: it was claimed and not
+    /// released ([`Origins::release`]).
+    RunClaimed(u64),
+    /// The run still has live tasks: its slot is in use.
+    RunLive {
+        /// The run.
+        run: u64,
+        /// Its live count.
+        live: u64,
+    },
+    /// The run's claim or counters could not be read or written.
+    Counters(io::Error),
+    /// The root's origin could not be written: it has one already
+    /// (`EEXIST`), it has exited (`ENOENT`), or the kernel refused.
+    Origin(io::Error),
+    /// The handle cannot be used here: [`OriginsError::Forked`].
+    Handle(OriginsError),
+}
+
+impl fmt::Display for EnrollError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Run(run) => write!(f, "run {run} is not in 1..{MAX_RUN}"),
+            Self::Pidfd(e) => write!(f, "the root's pidfd cannot be read: {e}"),
+            Self::RunClaimed(run) => write!(f, "run {run} is claimed by another enrollment"),
+            Self::RunLive { run, live } => {
+                write!(f, "run {run} has {live} live tasks; its slot is in use")
+            }
+            Self::Counters(e) => write!(f, "the run's counters: {e}"),
+            Self::Origin(e) => write!(f, "the root's origin was not written: {e}"),
+            Self::Handle(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for EnrollError {}
+
+/// The sensor's origin, counter and run-claim maps, by descriptors of
+/// their own: they stay usable after the load's root privilege is dropped.
+///
+/// A run's slot is claimed by inserting the run into the sensor's `runs`
+/// map with `BPF_NOEXIST`, which the kernel does atomically under the
+/// map's bucket lock. The claim is shared by every handle on the map, in
+/// any process, so two enrollments into one run cannot both proceed, and
+/// only the holder of a claim writes that run's live count from userspace
+/// or gives the claim back.
+///
+/// Only one handle exists per sensor: [`Origins::of`] takes an exclusive
+/// `flock` on the sensor's pin directory, held for the handle's life, and
+/// refuses when another handle, in any process, holds it. Within the
+/// handle, enrollments and releases run one at a time. So a claim's owner
+/// is one [`Enrolled`] value of one handle, and nothing can come between a
+/// release's ownership check and its delete; the `BPF_NOEXIST` claim stays
+/// as a second line of defence.
+///
+/// A fork shares the lock (it follows the open file description) and copies
+/// the handle and its enrollments, so the handle is bound to the process
+/// that made it, by its pidfs inode, not its PID number, which a fork into
+/// another PID namespace can share: in any other, [`Origins::enroll`], [`Origins::release`]
+/// and [`Origins::closure`] return [`OriginsError::Forked`] before they
+/// touch a map or take the handle's mutex, which a fork may have copied
+/// locked. The locked descriptor is close-on-exec, so an exec'd program
+/// does not inherit the lock either.
+#[derive(Debug)]
+pub struct Origins {
+    origin: OwnedFd,
+    counters: OwnedFd,
+    runs: OwnedFd,
+    /// The pin directory, locked.
+    _lock: OwnedFd,
+    /// A pidfd of the process that made the handle, held open for the
+    /// handle's life. It holds a reference to the creator's `struct pid`,
+    /// and pidfs ties an inode number to that `struct pid`, so while any
+    /// copy of this descriptor is open (this handle, or a fork's inherited
+    /// copy of it) the creator's inode is not free to be given to another
+    /// process, whatever the allocator does with freed numbers; a fork with
+    /// a copy of the handle cannot have it. It is close-on-exec, as
+    /// `pidfd_open` makes every pidfd.
+    creator_fd: OwnedFd,
+    /// The creator's identity when the handle was made, for messages.
+    creator: ProcessId,
+    serial: Mutex<()>,
+}
+
+impl Origins {
+    /// The one enrollment handle of `sensor`: locks its pin directory and
+    /// takes descriptors of its `origin`, `rc` and `runs` maps.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginsError::Held`] while another handle on the sensor lives;
+    /// [`OriginsError::Identity`], [`OriginsError::Lock`] or
+    /// [`OriginsError::Map`] otherwise.
+    pub fn of(sensor: &Sensor) -> Result<Self, OriginsError> {
+        let (creator_fd, creator) = ProcessId::open_current()?;
+        let lock = lock_dir(sensor.pin_dir())?;
+        let missing = |what: &str| {
+            OriginsError::Map(io::Error::new(io::ErrorKind::NotFound, what.to_owned()))
+        };
+        let dup = |fd: BorrowedFd<'_>| fd.try_clone_to_owned().map_err(OriginsError::Map);
+        let origin = match sensor.ebpf().map("origin") {
+            Some(Map::Unsupported(m)) => dup(m.fd().as_fd())?,
+            _ => return Err(missing("no task storage map `origin` in the sensor")),
+        };
+        let counters = match sensor.ebpf().map("rc") {
+            Some(Map::Array(m)) => dup(m.fd().as_fd())?,
+            _ => return Err(missing("no array map `rc` in the sensor")),
+        };
+        let runs = match sensor.ebpf().map("runs") {
+            Some(Map::HashMap(m)) => dup(m.fd().as_fd())?,
+            _ => return Err(missing("no hash map `runs` in the sensor")),
+        };
+        Ok(Self {
+            origin,
+            counters,
+            runs,
+            _lock: lock,
+            creator_fd,
+            creator,
+            serial: Mutex::new(()),
+        })
+    }
+
+    /// `Ok` in the process that made the handle; [`OriginsError::Forked`]
+    /// in a fork of it, or [`OriginsError::Identity`] when this process's
+    /// pidfd cannot be read.
+    fn in_own_process(&self) -> Result<(), OriginsError> {
+        let held = ProcessId::of_pidfd(self.creator_fd.as_fd(), self.creator.pid)?;
+        let now = ProcessId::current()?;
+        if (now.dev, now.ino) == (held.dev, held.ino) {
+            Ok(())
+        } else {
+            Err(OriginsError::Forked {
+                created: self.creator,
+                now,
+            })
+        }
+    }
+
+    /// Enrolls the process `root` (a pidfd) in `run`: claims the run's
+    /// slot, sets its live count to 1 and writes the root's origin, which
+    /// the root must not have yet. The root should not run until this
+    /// returns (the launcher's parked child): a task it creates before has
+    /// no origin. The slot stays claimed until [`Origins::release`].
+    ///
+    /// # Errors
+    ///
+    /// An [`EnrollError`]; [`EnrollError::Handle`] in a fork of the
+    /// process that made the handle. A failure after the claim undoes only
+    /// what this call did: the live count it set, then its own claim.
+    pub fn enroll(&self, run: u64, root: BorrowedFd<'_>) -> Result<Enrolled, EnrollError> {
+        self.in_own_process().map_err(EnrollError::Handle)?;
+        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = u32::try_from(run)
+            .ok()
+            .filter(|_| run != 0 && run < MAX_RUN)
+            .ok_or(EnrollError::Run(run))?;
+        let pidfs = nix::sys::stat::fstat(root)
+            .map_err(|e| EnrollError::Pidfd(e.into()))?
+            .st_ino;
+        if pidfs == 0 || pidfs & ROOT_BIRTH != 0 {
+            return Err(EnrollError::Pidfd(io::Error::other(format!(
+                "pidfs inode {pidfs} cannot make a root birth"
+            ))));
+        }
+        match map_update(self.runs.as_fd(), &key, &pidfs, BPF_NOEXIST) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                return Err(EnrollError::RunClaimed(run));
+            }
+            Err(e) => return Err(EnrollError::Counters(e)),
+        }
+        // From here this call holds the claim: no other enrollment writes
+        // the run's live count, and no task carries the run while it is 0.
+        let unclaim = |err: EnrollError| {
+            let _ = map_delete(self.runs.as_fd(), &key);
+            err
+        };
+        let before = self
+            .counters(run)
+            .map_err(|e| unclaim(EnrollError::Counters(e)))?;
+        if before.live != 0 {
+            return Err(unclaim(EnrollError::RunLive {
+                run,
+                live: before.live,
+            }));
+        }
+        let counters = RunCounters { live: 1, ..before };
+        self.write_counters(run, &counters)
+            .map_err(|e| unclaim(EnrollError::Counters(e)))?;
+        let origin = Origin {
+            run,
+            birth: ROOT_BIRTH | pidfs,
+            parent_birth: 0,
+            pidfs,
+            flags: O_ROOT | O_COUNTED,
+            pad: 0,
+        };
+        let fd = root.as_raw_fd();
+        if let Err(e) = map_update(self.origin.as_fd(), &fd, &origin, BPF_NOEXIST) {
+            // No task carries the run, so the live count is still the 1
+            // written above; put back the 0 this call found.
+            if let Ok(now) = self.counters(run)
+                && now.live == 1
+            {
+                let _ = self.write_counters(run, &RunCounters { live: 0, ..now });
+            }
+            return Err(unclaim(EnrollError::Origin(e)));
+        }
+        Ok(Enrolled { origin, counters })
+    }
+
+    /// Gives back the claim `enrolled` took on its run's slot, once the run
+    /// has no live task, so a later enrollment can take the slot. It takes
+    /// the enrollment by value: the claim is given back once, by its owner
+    /// (see [`Enrolled`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Unreleased`], which returns the enrollment, with
+    /// [`EnrollError::RunLive`] while a task of the run lives,
+    /// [`EnrollError::RunClaimed`] when the slot is not claimed by this
+    /// enrollment, [`EnrollError::Counters`] when a map cannot be read, or
+    /// [`EnrollError::Handle`] in a fork of the process that made the
+    /// handle, where the claim is not touched.
+    pub fn release(&self, enrolled: Enrolled) -> Result<(), Box<Unreleased>> {
+        if let Err(e) = self.in_own_process() {
+            return Err(Box::new(Unreleased {
+                enrolled,
+                error: EnrollError::Handle(e),
+            }));
+        }
+        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        self.release_claim(&enrolled)
+            .map_err(|error| Box::new(Unreleased { enrolled, error }))
+    }
+
+    fn release_claim(&self, enrolled: &Enrolled) -> Result<(), EnrollError> {
+        let run = enrolled.origin.run;
+        let key = u32::try_from(run)
+            .ok()
+            .filter(|_| run != 0 && run < MAX_RUN)
+            .ok_or(EnrollError::Run(run))?;
+        let mut holder = 0_u64;
+        match map_lookup(self.runs.as_fd(), &key, &mut holder) {
+            Ok(()) if holder == enrolled.origin.pidfs => {}
+            Ok(()) => return Err(EnrollError::RunClaimed(run)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                return Err(EnrollError::RunClaimed(run));
+            }
+            Err(e) => return Err(EnrollError::Counters(e)),
+        }
+        let c = self.counters(run).map_err(EnrollError::Counters)?;
+        if c.live != 0 {
+            return Err(EnrollError::RunLive { run, live: c.live });
+        }
+        map_delete(self.runs.as_fd(), &key).map_err(EnrollError::Counters)
+    }
+
+    /// The origin of the task `pidfd` names (a process, or a thread with
+    /// `PIDFD_THREAD`); `None` when it has none. A task that has exited has
+    /// none either: a caller that needs "no run" must check that the task
+    /// still lives after the lookup (8.2).
+    ///
+    /// # Errors
+    ///
+    /// Any lookup error but `ENOENT`.
+    pub fn lookup(&self, pidfd: BorrowedFd<'_>) -> io::Result<Option<Origin>> {
+        let fd = pidfd.as_raw_fd();
+        let mut origin = Origin::default();
+        match map_lookup(self.origin.as_fd(), &fd, &mut origin) {
+            Ok(()) => Ok(Some(origin)),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The closure snapshot of the run `enrolled` holds: its counters once
+    /// the run has no live task, or `None` while it has one.
+    ///
+    /// It runs under the handle's mutex, so no enrollment or release of
+    /// the handle comes between its reads. It reads the counters; when that
+    /// read shows a live count of 0 it reads them again, and returns the
+    /// second read only when it also shows 0 and the run's claim still
+    /// holds this enrollment's root. One lookup copies the 64-byte value
+    /// without a lock, so it can pair a live count of 0 with a sequence
+    /// counter or a loss count from before the last task's final writes;
+    /// every write a task makes comes before its live decrement, so the
+    /// second read holds all of them, and the claim check shows the slot
+    /// was not given to another enrollment.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginsError::Forked`] in a fork of the process that made the
+    /// handle; [`OriginsError::Map`] when a map cannot be read.
+    pub fn closure(&self, enrolled: &Enrolled) -> Result<Option<RunCounters>, OriginsError> {
+        self.closure_between(enrolled, || {})
+    }
+
+    /// [`Origins::closure`], running `between` after the read that showed a
+    /// live count of 0 and before the second read, with the handle's mutex
+    /// held: a test seam, so a guest test can show which read is returned,
+    /// that the second read and the claim are checked, and that an
+    /// enrollment waits for the snapshot.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Origins::closure`].
+    #[doc(hidden)]
+    pub fn closure_between(
+        &self,
+        enrolled: &Enrolled,
+        between: impl FnOnce(),
+    ) -> Result<Option<RunCounters>, OriginsError> {
+        self.in_own_process()?;
+        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let run = enrolled.origin.run;
+        if self.counters(run).map_err(OriginsError::Map)?.live != 0 {
+            return Ok(None);
+        }
+        between();
+        let second = self.counters(run).map_err(OriginsError::Map)?;
+        if second.live != 0 {
+            return Ok(None);
+        }
+        let key = run_key(run).map_err(OriginsError::Map)?;
+        let mut holder = 0_u64;
+        match map_lookup(self.runs.as_fd(), &key, &mut holder) {
+            Ok(()) if holder == enrolled.origin.pidfs => Ok(Some(second)),
+            Ok(()) => Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
+            Err(e) => Err(OriginsError::Map(e)),
+        }
+    }
+
+    /// The counters of `run`, from one lookup. This is not a closure fence:
+    /// the lookup copies the value without a lock, so its fields can come
+    /// from different moments; use [`Origins::closure`].
+    ///
+    /// # Errors
+    ///
+    /// When `run` is out of range or the map cannot be read.
+    pub fn counters(&self, run: u64) -> io::Result<RunCounters> {
+        let key = run_key(run)?;
+        let mut c = RunCounters::default();
+        map_lookup(self.counters.as_fd(), &key, &mut c)?;
+        Ok(c)
+    }
+
+    fn write_counters(&self, run: u64, c: &RunCounters) -> io::Result<()> {
+        let key = run_key(run)?;
+        map_update(self.counters.as_fd(), &key, c, BPF_ANY)
+    }
+}
+
+/// Opens `dir`, close-on-exec, and takes an exclusive, non-blocking
+/// `flock` on it. bpffs holds no regular files, so the lock is on the pin
+/// directory itself.
+fn lock_dir(dir: &Path) -> Result<OwnedFd, OriginsError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let bad = |error: io::Error| OriginsError::Lock {
+        dir: dir.to_owned(),
+        error,
+    };
+    let fd = OwnedFd::from(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)
+            .map_err(bad)?,
+    );
+    // SAFETY: flock on a descriptor this function owns.
+    if unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            return Err(OriginsError::Held(dir.to_owned()));
+        }
+        return Err(bad(e));
+    }
+    Ok(fd)
+}
+
+fn run_key(run: u64) -> io::Result<u32> {
+    if run >= MAX_RUN {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    u32::try_from(run).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+const BPF_MAP_LOOKUP_ELEM: libc::c_long = 1;
+const BPF_MAP_UPDATE_ELEM: libc::c_long = 2;
+const BPF_MAP_DELETE_ELEM: libc::c_long = 3;
+const BPF_ANY: u64 = 0;
+const BPF_NOEXIST: u64 = 1;
+
+/// The `BPF_MAP_*_ELEM` member of `union bpf_attr`.
+#[repr(C)]
+struct ElemAttr {
+    map_fd: u32,
+    pad: u32,
+    key: u64,
+    value: u64,
+    flags: u64,
+}
+
+fn map_call<K, V>(
+    cmd: libc::c_long,
+    map: BorrowedFd<'_>,
+    key: &K,
+    value: *const V,
+    flags: u64,
+) -> io::Result<()> {
+    let attr = ElemAttr {
+        map_fd: u32::try_from(map.as_raw_fd())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?,
+        pad: 0,
+        key: std::ptr::from_ref(key) as u64,
+        value: value as u64,
+        flags,
+    };
+    // SAFETY: a BPF_MAP_*_ELEM attribute of the size passed; key and value
+    // point at live values of the map's key and value sizes (the callers'
+    // types mirror the sensor's), which the kernel reads or, for a lookup,
+    // writes, before the call returns.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            std::ptr::from_ref(&attr),
+            std::mem::size_of::<ElemAttr>(),
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn map_update<K, V>(map: BorrowedFd<'_>, key: &K, value: &V, flags: u64) -> io::Result<()> {
+    map_call(
+        BPF_MAP_UPDATE_ELEM,
+        map,
+        key,
+        std::ptr::from_ref(value),
+        flags,
+    )
+}
+
+fn map_delete<K>(map: BorrowedFd<'_>, key: &K) -> io::Result<()> {
+    map_call::<K, u8>(BPF_MAP_DELETE_ELEM, map, key, std::ptr::null(), 0)
+}
+
+fn map_lookup<K, V>(map: BorrowedFd<'_>, key: &K, value: &mut V) -> io::Result<()> {
+    map_call(
+        BPF_MAP_LOOKUP_ELEM,
+        map,
+        key,
+        std::ptr::from_mut(value).cast_const(),
+        0,
+    )
+}

@@ -729,13 +729,17 @@ mod tests {
             "fexit/tcp_sendmsg",
             "fexit/unix_stream_sendmsg",
             "tp_btf/cgroup_attach_task",
+            "lsm/task_alloc",
+            "tp_btf/task_newtask",
+            "lsm/task_free",
+            "tp_btf/sched_process_exit",
         ] {
             assert!(
                 sections.iter().any(|s| s == want),
                 "{want} missing from {sections:?}"
             );
         }
-        assert_eq!(specs.len(), 32, "{sections:?}");
+        assert_eq!(specs.len(), 36, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
@@ -745,10 +749,24 @@ mod tests {
     /// The sensor's source, which the object was compiled from.
     const SENSOR_SOURCE: &str = include_str!("bpf/sensor.bpf.c");
 
-    /// A BPF LSM program receives the verdict of the BPF programs before it
-    /// as its last argument and replaces it with its own return value. An
-    /// observing program must take that `int ret` and return it on every
-    /// path, or it overturns an earlier denial (cr-1bvl5w).
+    /// The LSM hooks the sensor attaches to that the kernel declares void
+    /// (`include/linux/lsm_hook_defs.h` on 7.3.6:
+    /// `LSM_HOOK(void, LSM_RET_VOID, task_free, struct task_struct *task)`):
+    /// no verdict reaches the program, and the kernel ignores its return.
+    const VOID_LSM_HOOKS: &[&str] = &["task_free"];
+
+    /// The LSM programs that may refuse, and the one form their refusal
+    /// may take: it keeps an earlier denial (`ret`), and refuses with
+    /// `-ENOMEM` only when there was none. `task_alloc` refuses a task
+    /// whose origin storage or lineage entry cannot be had (S06).
+    const REFUSING_LSM_PROGRAMS: &[(&str, &str)] = &[("task_alloc", "return ret ? ret : -ENOMEM")];
+
+    /// A BPF LSM program on an int hook receives the verdict of the BPF
+    /// programs before it as its last argument and replaces it with its
+    /// own return value. An observing program must take that `int ret` and
+    /// return it on every path, or it overturns an earlier denial
+    /// (cr-1bvl5w); a refusing one may return only `ret` or its refusal
+    /// form above. A program on a void hook takes no `ret` and returns 0.
     #[test]
     fn every_lsm_program_returns_the_verdict_it_was_given() {
         let specs = programs(SENSOR_OBJECT).expect("parse the sensor object");
@@ -772,19 +790,39 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(" ");
             assert!(
-                signature.starts_with(&format!("int BPF_PROG({},", spec.name))
-                    && signature.ends_with(", int ret)"),
-                "{}: the last argument must be the incoming verdict `int ret`: {signature}",
+                signature.starts_with(&format!("int BPF_PROG({},", spec.name)),
+                "{}: not a BPF_PROG named for its program: {signature}",
                 spec.name
             );
+            let void = VOID_LSM_HOOKS.contains(&spec.target.as_str());
+            let mut allowed = vec![if void { "return 0" } else { "return ret" }];
+            if void {
+                assert!(
+                    !signature.contains(" ret)"),
+                    "{}: a void hook passes no verdict, so the program takes no `ret`: {signature}",
+                    spec.name
+                );
+            } else {
+                assert!(
+                    signature.ends_with(", int ret)"),
+                    "{}: the last argument must be the incoming verdict `int ret`: {signature}",
+                    spec.name
+                );
+                allowed.extend(
+                    REFUSING_LSM_PROGRAMS
+                        .iter()
+                        .filter(|(name, _)| *name == spec.name)
+                        .map(|(_, form)| *form),
+                );
+            }
             let body = &rest[open..close];
             let mut returns = 0;
             for (i, _) in body.match_indices("return") {
                 let stmt = body[i..].split(';').next().unwrap_or_default();
                 let stmt: String = stmt.split_whitespace().collect::<Vec<_>>().join(" ");
-                assert_eq!(
-                    stmt, "return ret",
-                    "{}: every path must return ret",
+                assert!(
+                    allowed.contains(&stmt.as_str()),
+                    "{}: every path must return one of {allowed:?}, not `{stmt}`",
                     spec.name
                 );
                 returns += 1;
@@ -792,6 +830,30 @@ mod tests {
             assert!(returns > 0, "{}: no return", spec.name);
         }
     }
+
+    /// The test-only builds of the sensor (`SENSOR_TEST`) add the `tcfg`
+    /// map that injects failures; the released object must not have it.
+    #[test]
+    fn the_released_sensor_has_no_test_hooks() {
+        let file = object::File::parse(SENSOR_OBJECT).expect("parse the sensor object");
+        let names: Vec<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+        assert!(names.contains(&"lineage"), "no lineage map: {names:?}");
+        assert!(names.contains(&"origin"), "no origin map: {names:?}");
+        assert!(
+            !names.contains(&"tcfg"),
+            "the test map tcfg is in the released object"
+        );
+        // The same check finds it in the test build.
+        let test = object::File::parse(SENSOR_TEST_OBJECT).expect("parse the test object");
+        assert!(
+            test.symbols().any(|s| s.name() == Ok("tcfg")),
+            "no tcfg in the test build"
+        );
+    }
+
+    /// The sensor built with `SENSOR_TEST` (build/sensor.rs).
+    static SENSOR_TEST_OBJECT: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/sensor_test.bpf.o"));
 
     #[test]
     fn a_section_without_a_known_kind_is_refused() {

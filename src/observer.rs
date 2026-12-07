@@ -4,6 +4,7 @@
 pub mod journal;
 pub mod judge;
 pub mod load;
+pub mod origin;
 
 #[cfg(test)]
 mod judge_differential_tests;

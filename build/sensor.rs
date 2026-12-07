@@ -35,9 +35,16 @@ pub const INPUTS: &[&str] = &[
     "tests/bpf/verdict_unix_send.bpf.c",
 ];
 
-/// Compiles the sensor into `out/sensor.bpf.o`, and the test-only
-/// `tests/bpf/verdict_unix_send.bpf.c` into `out/verdict_unix_send.bpf.o`
-/// for `tests/guest_sensor.rs`; only that test embeds the second.
+/// Compiles the sensor into `out/sensor.bpf.o`, and these test-only
+/// objects, which only the guest tests embed:
+///
+/// - `tests/bpf/verdict_unix_send.bpf.c` into `out/verdict_unix_send.bpf.o`
+///   for `tests/guest_sensor.rs`;
+/// - the sensor with `SENSOR_TEST` (a live-lineage map of 64 entries and
+///   the `tcfg` map that injects a storage failure or skips the second
+///   stage) into `out/sensor_test.bpf.o`, and with `SENSOR_PLANT_SKIP_THREADS`
+///   as well (threads get no origin) into `out/sensor_skip_threads.bpf.o`,
+///   for `tests/guest_origin.rs`.
 ///
 /// # Errors
 ///
@@ -60,21 +67,31 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
             header.display()
         ));
     }
+    let sensor = "src/observer/bpf/sensor.bpf.c";
+    compile(root, sensor, &[], &out.join("sensor.bpf.o"))?;
     compile(
         root,
-        "src/observer/bpf/sensor.bpf.c",
-        &out.join("sensor.bpf.o"),
+        sensor,
+        &["-DSENSOR_TEST"],
+        &out.join("sensor_test.bpf.o"),
+    )?;
+    compile(
+        root,
+        sensor,
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_SKIP_THREADS"],
+        &out.join("sensor_skip_threads.bpf.o"),
     )?;
     compile(
         root,
         "tests/bpf/verdict_unix_send.bpf.c",
+        &[],
         &out.join("verdict_unix_send.bpf.o"),
     )
 }
 
-/// Compiles `source` (relative to `root`) into `object` and strips its
-/// debug information.
-fn compile(root: &Path, source: &str, object: &Path) -> Result<(), String> {
+/// Compiles `source` (relative to `root`) with the preprocessor `defines`
+/// into `object` and strips its debug information.
+fn compile(root: &Path, source: &str, defines: &[&str], object: &Path) -> Result<(), String> {
     let clang = std::env::var("CLANG").unwrap_or_else(|_| "clang".to_owned());
     let status = Command::new(&clang)
         .current_dir(root)
@@ -90,10 +107,9 @@ fn compile(root: &Path, source: &str, object: &Path) -> Result<(), String> {
             "-fdebug-compilation-dir=.",
             "-Isrc/observer/bpf",
             "-Isrc/observer/bpf/include",
-            "-c",
-            source,
-            "-o",
         ])
+        .args(defines)
+        .args(["-c", source, "-o"])
         .arg(object)
         .status()
         .map_err(|e| format!("cannot run {clang}: {e}"))?;

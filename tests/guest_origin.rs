@@ -1,0 +1,2219 @@
+//! Run origin propagates in task storage, and a task that cannot carry it
+//! is refused (bn-6awx; docs/sandbox-plan.md 8.2, 14.13, 14.14). Run as
+//! root in a disposable KVM guest booted with `bpf` in its LSM list:
+//! `tests/guest/run.sh guest_origin`.
+//!
+//! These are the checks of the S06 spike's `analyze.py` (false attribution,
+//! missing origin, creator, lineage), made against ground truth the test
+//! takes from the kernel itself, not from the sensor: each task's pidfs
+//! inode (`pidfd_open` and `fstat`), its PID namespace (`NS_GET_ID`) and its
+//! cgroup (the cgroup directory's inode). Green does not prove S06's corpus
+//! (storms, `io_uring` workers, PID reuse, nested namespaces); the
+//! origin-stress work does.
+//!
+//! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
+//! lists them as ignored. The tests take turns: each loads a sensor of its
+//! own, and a test's counts are read while no other workload runs.
+
+#![allow(
+    clippy::disallowed_macros,
+    reason = "test code may print with the std macros"
+)]
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use aya::maps::{Array, HashMap, MapData, RingBuf};
+use playpen::observer::load::Sensor;
+use playpen::observer::origin::{
+    self, Enrolled, O_COUNTED, O_ROOT, O_STAGE2, Origin, Origins, ROOT_BIRTH, RunCounters,
+};
+
+/// The sensor built with `SENSOR_TEST`: a live-lineage map of 64 entries and
+/// the `tcfg` map (build/sensor.rs).
+static SENSOR_TEST_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sensor_test.bpf.o"));
+
+/// The same with `SENSOR_PLANT_SKIP_THREADS`: threads get no origin.
+static SENSOR_SKIP_THREADS_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_skip_threads.bpf.o"));
+
+/// `tcfg` slots of the test build.
+const T_FAIL_STORAGE: u32 = 0;
+const T_SKIP_STAGE2: u32 = 1;
+const T_SLOW_FREE: u32 = 2;
+
+/// Record kinds of the sensor.
+const K_TASK_NEW: u16 = 80;
+const K_TASK_REFUSED: u16 = 81;
+const K_TASK_UNSTAGED: u16 = 82;
+
+/// `gc` slot: lineage entries `task_free` failed to remove.
+const G_LINEAGE_KEPT: u32 = 2;
+
+/// `PIDFD_THREAD`, which is `O_EXCL`.
+const PIDFD_THREAD: libc::c_uint = libc::O_EXCL as libc::c_uint;
+
+/// `NS_GET_ID`: `_IOR(0xb7, 0xd, __u64)`.
+const NS_GET_ID: libc::c_ulong = 0x8008_b70d;
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Writes a line to the test binary's stdout, which libtest does not
+/// capture, so it reaches the guest's test log.
+fn show(line: &str) {
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+}
+
+fn in_guest() {
+    assert!(
+        nix::unistd::geteuid().is_root() && std::env::var("PLAYPEN_GUEST").as_deref() == Ok("1"),
+        "a guest test; run it with tests/guest/run.sh guest_origin"
+    );
+}
+
+fn load(object: &[u8], name: &str) -> Sensor {
+    let dir = PathBuf::from(format!("/sys/fs/bpf/playpen-origin-{name}"));
+    Sensor::load_object(object, &dir).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn set_tcfg(sensor: &mut Sensor, slot: u32, value: u64) {
+    let mut tcfg: Array<&mut MapData, u64> =
+        Array::try_from(sensor.ebpf_mut().map_mut("tcfg").expect("tcfg map")).expect("tcfg");
+    tcfg.set(slot, &value, 0).expect("set tcfg");
+}
+
+fn gc(sensor: &Sensor, slot: u32) -> u64 {
+    let gc: Array<&MapData, u64> =
+        Array::try_from(sensor.ebpf().map("gc").expect("gc map")).expect("gc");
+    gc.get(&slot, 0).expect("gc slot")
+}
+
+fn newtask_misses(sensor: &Sensor) -> u64 {
+    sensor
+        .recursion_misses()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .iter()
+        .find(|m| m.name == "task_newtask")
+        .expect("task_newtask misses")
+        .misses
+}
+
+// ---- records ----
+
+/// One record of the sensor's ring (`struct ev`).
+#[derive(Debug, Clone, Copy)]
+struct Record {
+    kind: u16,
+    epoch: u64,
+    run: u64,
+    seq: u64,
+    birth: u64,
+    pbirth: u64,
+    pidfs: u64,
+    dev: u64,
+    ino: u64,
+    ret: i64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    cgid: u64,
+    pid: u32,
+}
+
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    u64::from_ne_bytes(d[at..at + 8].try_into().expect("8 bytes"))
+}
+
+fn decode(d: &[u8]) -> Record {
+    assert!(d.len() >= 152, "a record of {} bytes", d.len());
+    assert_eq!(
+        u32::from_ne_bytes(d[0..4].try_into().expect("magic")),
+        0x5050_5345,
+        "magic"
+    );
+    Record {
+        kind: u16::from_ne_bytes(d[4..6].try_into().expect("kind")),
+        epoch: u64_at(d, 8),
+        run: u64_at(d, 16),
+        seq: u64_at(d, 24),
+        birth: u64_at(d, 40),
+        pbirth: u64_at(d, 48),
+        pidfs: u64_at(d, 56),
+        dev: u64_at(d, 64),
+        ino: u64_at(d, 72),
+        ret: i64::from_ne_bytes(d[80..88].try_into().expect("ret")),
+        a1: u64_at(d, 88),
+        a2: u64_at(d, 96),
+        a3: u64_at(d, 104),
+        cgid: u64_at(d, 112),
+        pid: u32::from_ne_bytes(d[120..124].try_into().expect("pid")),
+    }
+}
+
+/// The task records (kinds 80 to 82) in the ring; the others are dropped.
+fn drain(sensor: &mut Sensor) -> Vec<Record> {
+    let epoch = sensor.epoch();
+    let mut rb = RingBuf::try_from(sensor.ebpf_mut().map_mut("rb").expect("rb map")).expect("ring");
+    let mut out = Vec::new();
+    while let Some(item) = rb.next() {
+        let r = decode(&item);
+        assert_eq!(r.epoch, epoch, "a record of another epoch: {r:?}");
+        if (K_TASK_NEW..=K_TASK_UNSTAGED).contains(&r.kind) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+// ---- the workload: a parked root and the tasks it creates ----
+
+/// What a workload task reports to the test: a tag and a value, written in
+/// one `write(2)` of 16 bytes.
+const TAG_ERR: u64 = 0xEE;
+
+/// The ends a workload's tasks use.
+#[derive(Clone, Copy)]
+struct Ctx {
+    report: i32,
+    hold: i32,
+    /// A second hold pipe, which the test closes on its own.
+    late: i32,
+}
+
+fn say(c: Ctx, tag: u64, val: u64) {
+    let m = [tag, val];
+    // SAFETY: writing 16 bytes from a live array.
+    unsafe { libc::write(c.report, m.as_ptr().cast(), 16) };
+}
+
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// Reports a failed step and ends the process.
+fn fail(c: Ctx, step: u64) -> ! {
+    say(
+        c,
+        TAG_ERR,
+        (step << 16) | u64::try_from(errno()).unwrap_or(0),
+    );
+    // SAFETY: ends the process.
+    unsafe { libc::_exit(1) }
+}
+
+/// Blocks until the test closes the hold pipe.
+fn hold(c: Ctx) {
+    wait_eof(c.hold);
+}
+
+/// Blocks until the pipe `fd` reads from is closed at the other end.
+fn wait_eof(fd: i32) {
+    let mut b = 0_u8;
+    // SAFETY: reading into a live byte.
+    while unsafe { libc::read(fd, std::ptr::from_mut(&mut b).cast(), 1) } > 0 {}
+}
+
+fn wait_all() {
+    let mut status = 0;
+    // SAFETY: reaps children until there are none.
+    while unsafe { libc::waitpid(-1, &raw mut status, 0) } > 0 {}
+}
+
+fn gettid() -> u64 {
+    // SAFETY: gettid has no arguments.
+    u64::try_from(unsafe { libc::gettid() }).unwrap_or(0)
+}
+
+fn getpid() -> u64 {
+    // SAFETY: getpid has no arguments.
+    u64::try_from(unsafe { libc::getpid() }).unwrap_or(0)
+}
+
+/// `fork`; the child runs `child`, which does not return.
+fn fork_into(c: Ctx, step: u64, child: impl FnOnce() -> !) -> libc::pid_t {
+    // SAFETY: the child runs only the closure, which ends with _exit or exec.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        fail(c, step);
+    }
+    if pid == 0 {
+        child();
+    }
+    pid
+}
+
+fn exit0() -> ! {
+    // SAFETY: ends the process.
+    unsafe { libc::_exit(0) }
+}
+
+/// A parked root, its pidfd, and the test's ends of its pipes.
+struct Root {
+    pid: libc::pid_t,
+    pidfd: OwnedFd,
+    go: OwnedFd,
+    report: OwnedFd,
+    hold: Option<OwnedFd>,
+    late: Option<OwnedFd>,
+}
+
+fn pipe() -> (i32, i32) {
+    let mut p = [0_i32; 2];
+    // SAFETY: pipe2 fills the two-element array.
+    assert_eq!(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    p.into()
+}
+
+fn owned(fd: i32) -> OwnedFd {
+    // SAFETY: fd is a descriptor this process opened and owns.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+/// Forks a root that waits for [`Root::release`] and then runs `work`.
+fn park(work: impl FnOnce(Ctx) -> !) -> Root {
+    let (go_r, go_w) = pipe();
+    let (rep_r, rep_w) = pipe();
+    let (hold_r, hold_w) = pipe();
+    let (late_r, late_w) = pipe();
+    // SAFETY: the child closes the test's ends, waits on the go pipe and
+    // runs the workload, which ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        // The child keeps only its own ends, as descriptors 0 (go), 1
+        // (report), 2 (hold) and 3 (late): an end of another root's pipe held open
+        // here would keep that root from seeing its hold pipe close.
+        // SAFETY: descriptor operations in the child; every pipe end is
+        // above 2, since the test's 0 to 2 are open.
+        unsafe {
+            libc::dup2(go_r, 0);
+            libc::dup2(rep_w, 1);
+            libc::dup2(hold_r, 2);
+            libc::dup2(late_r, 3);
+            libc::syscall(libc::SYS_close_range, 4_u32, u32::MAX, 0_u32);
+        }
+        let c = Ctx {
+            report: 1,
+            hold: 2,
+            late: 3,
+        };
+        let mut b = 0_u8;
+        // SAFETY: reading into a live byte.
+        if unsafe { libc::read(0, std::ptr::from_mut(&mut b).cast(), 1) } != 1 {
+            fail(c, 0);
+        }
+        work(c);
+    }
+    // SAFETY: closing the child's ends in the test.
+    unsafe {
+        libc::close(go_r);
+        libc::close(rep_w);
+        libc::close(hold_r);
+        libc::close(late_r);
+    }
+    Root {
+        pid,
+        pidfd: pidfd(pid, 0),
+        go: owned(go_w),
+        report: owned(rep_r),
+        hold: Some(owned(hold_w)),
+        late: Some(owned(late_w)),
+    }
+}
+
+impl Root {
+    fn release(&self) {
+        let b = *b"g";
+        assert_eq!(
+            nix::unistd::write(&self.go, &b).expect("release the root"),
+            1
+        );
+    }
+
+    /// The next `n` reports, within 20 s.
+    fn reports(&self, n: usize) -> Vec<(u64, u64)> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut out = Vec::new();
+        while out.len() < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let mut pfd = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(&self.report),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+            // SAFETY: polling one live pollfd.
+            let r = unsafe { libc::poll(&raw mut pfd, 1, ms) };
+            assert!(r > 0, "{} of {n} reports after 20 s: {out:?}", out.len());
+            let mut m = [0_u64; 2];
+            let got = nix::unistd::read(
+                &self.report,
+                // SAFETY: a view of the array as its 16 bytes.
+                unsafe { std::slice::from_raw_parts_mut(m.as_mut_ptr().cast::<u8>(), 16) },
+            )
+            .expect("read a report");
+            assert_eq!(
+                got, 16,
+                "a report of {got} bytes, or the workload ended: {out:?}"
+            );
+            assert_ne!(
+                m[0],
+                TAG_ERR,
+                "a workload step {} failed with errno {}",
+                m[1] >> 16,
+                m[1] & 0xffff
+            );
+            out.push(m.into());
+        }
+        out
+    }
+
+    /// Ends a root that may still be parked: closes every pipe, so a parked
+    /// root reads the end of its go pipe and exits, and reaps it.
+    fn abandon(self) {
+        let Self {
+            pid,
+            go,
+            hold,
+            late,
+            ..
+        } = self;
+        drop((go, hold, late));
+        let mut status = 0;
+        // SAFETY: reaping our own child.
+        assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    }
+
+    /// Closes the hold pipe and reaps the root; returns its exit status.
+    fn finish(mut self) -> i32 {
+        drop(self.hold.take());
+        let mut status = 0;
+        // SAFETY: reaping our own child.
+        assert_eq!(
+            unsafe { libc::waitpid(self.pid, &raw mut status, 0) },
+            self.pid
+        );
+        status
+    }
+}
+
+fn pidfd(pid: libc::pid_t, flags: libc::c_uint) -> OwnedFd {
+    // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, flags) };
+    assert!(
+        r >= 0,
+        "pidfd_open {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    owned(i32::try_from(r).expect("descriptor"))
+}
+
+fn inode(fd: &OwnedFd) -> u64 {
+    nix::sys::stat::fstat(fd.as_fd()).expect("fstat").st_ino
+}
+
+/// The ID (`NS_GET_ID`) of the PID namespace of the task `tid`.
+fn pid_ns_id(tid: libc::pid_t) -> u64 {
+    let f = std::fs::File::open(format!("/proc/{tid}/ns/pid")).expect("open the PID namespace");
+    let mut id = 0_u64;
+    // SAFETY: NS_GET_ID writes one u64 into id.
+    let r = unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(&f), NS_GET_ID, &raw mut id) };
+    assert_eq!(r, 0, "NS_GET_ID: {}", std::io::Error::last_os_error());
+    id
+}
+
+/// A cgroup the test makes, with the root moved into it while parked.
+struct Cgroup(PathBuf);
+
+impl Cgroup {
+    fn new(name: &str, root: libc::pid_t) -> Self {
+        let p = Path::new("/sys/fs/cgroup").join(name);
+        std::fs::create_dir(&p).expect("make the cgroup");
+        std::fs::write(p.join("cgroup.procs"), root.to_string()).expect("move the root");
+        Self(p)
+    }
+
+    /// The cgroup's ID: its directory's inode, which is its kernfs ID.
+    fn id(&self) -> u64 {
+        std::fs::metadata(&self.0).expect("stat the cgroup").ino()
+    }
+}
+
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < deadline, "{what}: not within 10 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---- the tree workload and the attribution check ----
+
+/// The tasks of the tree workload, by tag: name, creator, whether a thread.
+const TREE: &[(u64, &str, &str, bool)] = &[
+    (1, "fork", "root", false),
+    (2, "grandchild", "fork", false),
+    (3, "thread", "root", true),
+    (4, "thread's fork", "thread", false),
+    (5, "exec", "root", false),
+    (6, "thread's thread", "thread", true),
+];
+
+/// The root makes a child that makes a child, a thread that makes a child
+/// and a thread, and a child that execs `cat`; each task reports its own
+/// TID and holds until the test closes the hold pipe.
+fn tree(c: Ctx) -> ! {
+    fork_into(c, 1, || {
+        fork_into(c, 2, || {
+            say(c, 2, getpid());
+            hold(c);
+            exit0()
+        });
+        say(c, 1, getpid());
+        hold(c);
+        wait_all();
+        exit0()
+    });
+    fork_into(c, 5, || {
+        say(c, 5, getpid());
+        // SAFETY: stdin from the hold pipe, stdout to /dev/null, then exec.
+        unsafe {
+            libc::dup2(c.hold, 0);
+            let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY);
+            libc::dup2(null, 1);
+            let argv = [c"cat".as_ptr(), std::ptr::null()];
+            libc::execv(c"/usr/bin/cat".as_ptr(), argv.as_ptr());
+        }
+        fail(c, 5)
+    });
+    let t = std::thread::Builder::new()
+        .spawn(move || {
+            say(c, 3, gettid());
+            fork_into(c, 4, || {
+                say(c, 4, getpid());
+                hold(c);
+                exit0()
+            });
+            let t2 = std::thread::Builder::new()
+                .spawn(move || {
+                    say(c, 6, gettid());
+                    hold(c);
+                })
+                .unwrap_or_else(|_| fail(c, 6));
+            hold(c);
+            let _ = t2.join();
+        })
+        .unwrap_or_else(|_| fail(c, 3));
+    hold(c);
+    let _ = t.join();
+    wait_all();
+    exit0()
+}
+
+/// One task of the truth, from the kernel.
+struct Task {
+    name: &'static str,
+    creator: &'static str,
+    tid: libc::pid_t,
+    pidfs: u64,
+    pid_ns: u64,
+    cgroup: u64,
+    /// The sensor's origin of the task, looked up by its pidfd.
+    origin: Option<Origin>,
+}
+
+/// The root and the tree's tasks once each has reported, with their origins.
+fn truth(root: &Root, origins: &Origins, cgroup: &Cgroup) -> Vec<Task> {
+    let reports: BTreeMap<u64, u64> = root.reports(TREE.len()).into_iter().collect();
+    let mut tasks = vec![Task {
+        name: "root",
+        creator: "",
+        tid: root.pid,
+        pidfs: inode(&root.pidfd),
+        pid_ns: pid_ns_id(root.pid),
+        cgroup: cgroup.id(),
+        origin: origins
+            .lookup(root.pidfd.as_fd())
+            .expect("look up the root"),
+    }];
+    for &(tag, name, creator, thread) in TREE {
+        let tid = libc::pid_t::try_from(reports[&tag]).expect("a TID");
+        if tag == 5 {
+            wait_for("the exec child runs cat", || {
+                std::fs::read_link(format!("/proc/{tid}/exe"))
+                    .is_ok_and(|p| p == Path::new("/usr/bin/cat"))
+            });
+        }
+        let fd = pidfd(tid, if thread { PIDFD_THREAD } else { 0 });
+        tasks.push(Task {
+            name,
+            creator,
+            tid,
+            pidfs: inode(&fd),
+            pid_ns: pid_ns_id(tid),
+            cgroup: cgroup.id(),
+            origin: origins.lookup(fd.as_fd()).expect("look up a task"),
+        });
+    }
+    tasks
+}
+
+/// S06's checks of one group against its truth: for a run (`run` > 0)
+/// every task carries the run (missing origin, false attribution), its
+/// own pidfs inode (identity), its creator's birth (lineage), and has one
+/// second-stage record naming its creator by pidfs inode (creator), its
+/// PID namespace and its cgroup; for a control (`run` 0) no task carries
+/// an origin and no record names one. Returns every failure.
+fn attribution(run: u64, tasks: &[Task], records: &[Record]) -> Vec<String> {
+    let mut bad = Vec::new();
+    let by_name: BTreeMap<&str, &Task> = tasks.iter().map(|t| (t.name, t)).collect();
+    for t in tasks {
+        let named: Vec<&Record> = records.iter().filter(|r| r.pidfs == t.pidfs).collect();
+        if run == 0 {
+            if let Some(o) = t.origin {
+                bad.push(format!(
+                    "false attribution: {} carries run {}",
+                    t.name, o.run
+                ));
+            }
+            for r in named {
+                bad.push(format!("false attribution: record {r:?} names {}", t.name));
+            }
+            continue;
+        }
+        let Some(o) = t.origin else {
+            bad.push(format!("missing origin: {} has none", t.name));
+            continue;
+        };
+        if o.run != run {
+            bad.push(format!(
+                "false attribution: {} carries run {}, not {run}",
+                t.name, o.run
+            ));
+        }
+        if o.pidfs != t.pidfs {
+            bad.push(format!(
+                "identity: {} has pidfs {} in its origin, the kernel says {}",
+                t.name, o.pidfs, t.pidfs
+            ));
+        }
+        if t.name == "root" {
+            if o.flags & O_ROOT == 0 || o.birth != ROOT_BIRTH | t.pidfs || o.parent_birth != 0 {
+                bad.push(format!("lineage: the root's origin is {o:?}"));
+            }
+            continue;
+        }
+        if o.flags & (O_ROOT | O_STAGE2 | O_COUNTED) != O_STAGE2 | O_COUNTED {
+            bad.push(format!("identity: {} has flags {:#x}", t.name, o.flags));
+        }
+        let creator = by_name[t.creator];
+        let creator_birth = creator.origin.map(|c| c.birth);
+        if creator_birth != Some(o.parent_birth) {
+            bad.push(format!(
+                "lineage: {} has parent birth {}, its creator {} has birth {creator_birth:?}",
+                t.name, o.parent_birth, creator.name
+            ));
+        }
+        let new: Vec<&&Record> = named.iter().filter(|r| r.kind == K_TASK_NEW).collect();
+        let [r] = new.as_slice() else {
+            bad.push(format!(
+                "missing origin: {} has {} second-stage records",
+                t.name,
+                new.len()
+            ));
+            continue;
+        };
+        if r.run != run || r.birth != o.birth || r.pbirth != o.parent_birth {
+            bad.push(format!(
+                "lineage: {}'s second-stage record {r:?}, origin {o:?}",
+                t.name
+            ));
+        }
+        if r.a2 != creator.pidfs {
+            bad.push(format!(
+                "creator: {}'s record names creator pidfs {}, the truth's {} is {}",
+                t.name, r.a2, creator.name, creator.pidfs
+            ));
+        }
+        if r.a3 != t.pid_ns || r.dev != u64::try_from(t.tid).unwrap_or(0) || r.ino != 0 {
+            bad.push(format!(
+                "pid namespace: {}'s record says namespace {} PID {} level {}, the truth {} PID {}",
+                t.name, r.a3, r.dev, r.ino, t.pid_ns, t.tid
+            ));
+        }
+        if r.cgid != t.cgroup {
+            bad.push(format!(
+                "cgroup: {}'s record says cgroup {}, the truth {}",
+                t.name, r.cgid, t.cgroup
+            ));
+        }
+        if u64::from(r.pid) != u64::try_from(t.tid).unwrap_or(0) {
+            bad.push(format!("identity: {}'s record has PID {}", t.name, r.pid));
+        }
+    }
+    bad
+}
+
+/// A record no task of the truth explains.
+fn unexplained(records: &[Record], groups: &[&[Task]]) -> Vec<String> {
+    records
+        .iter()
+        .filter(|r| r.kind == K_TASK_NEW)
+        .filter(|r| !groups.iter().any(|g| g.iter().any(|t| t.pidfs == r.pidfs)))
+        .map(|r| format!("unexplained record {r:?}"))
+        .collect()
+}
+
+fn show_tasks(group: &str, tasks: &[Task]) {
+    for t in tasks {
+        show(&format!(
+            "{group} {}: tid {} pidfs {} pidns {} cgroup {} origin {:?}",
+            t.name, t.tid, t.pidfs, t.pid_ns, t.cgroup, t.origin
+        ));
+    }
+}
+
+/// Runs the tree under `object` with run 1 enrolled beside an unenrolled
+/// control; returns the failures of the attribution check and the run's
+/// counters while every task lived.
+fn run_tree(object: &[u8], name: &str) -> (Vec<String>, RunCounters, RunCounters) {
+    let mut sensor = load(object, name);
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let misses = newtask_misses(&sensor);
+    let run_root = park(tree);
+    let ctl_root = park(tree);
+    let run_cg = Cgroup::new(&format!("{name}-run"), run_root.pid);
+    let ctl_cg = Cgroup::new(&format!("{name}-ctl"), ctl_root.pid);
+    let enrolled = origins
+        .enroll(1, run_root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    show(&format!("enrolled: {enrolled:?}"));
+    assert_eq!(enrolled.counters().live, 1);
+    run_root.release();
+    ctl_root.release();
+    let run_tasks = truth(&run_root, &origins, &run_cg);
+    let ctl_tasks = truth(&ctl_root, &origins, &ctl_cg);
+    let live = origins.counters(1).expect("run 1's counters");
+    let records = drain(&mut sensor);
+    show_tasks("run", &run_tasks);
+    show_tasks("control", &ctl_tasks);
+    for r in &records {
+        show(&format!("record {r:?}"));
+    }
+    let mut bad = attribution(1, &run_tasks, &records);
+    let mut seqs: Vec<u64> = records
+        .iter()
+        .filter(|r| r.run == 1)
+        .map(|r| r.seq)
+        .collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    if seqs.len() != records.iter().filter(|r| r.run == 1).count()
+        || seqs.first() == Some(&0)
+        || seqs.last().is_some_and(|&s| s > live.seq)
+    {
+        bad.push(format!(
+            "sequence: run 1's records have {seqs:?}, its counter {}",
+            live.seq
+        ));
+    }
+    bad.extend(attribution(0, &ctl_tasks, &records));
+    bad.extend(unexplained(&records, &[&run_tasks, &ctl_tasks]));
+    assert_eq!(run_root.finish(), 0, "the run's root failed");
+    assert_eq!(ctl_root.finish(), 0, "the control's root failed");
+    wait_for("run 1's live count reaches 0", || {
+        origins.counters(1).is_ok_and(|c| c.live == 0)
+    });
+    let end = origins.counters(1).expect("run 1's counters");
+    let late = drain(&mut sensor);
+    show(&format!("live counters {live:?}; at the end {end:?}"));
+    show(&format!(
+        "task_newtask recursion misses: {misses} before, {} after; lineage entries kept {}",
+        newtask_misses(&sensor),
+        gc(&sensor, G_LINEAGE_KEPT)
+    ));
+    for r in &late {
+        bad.push(format!("a record after the tasks ended: {r:?}"));
+    }
+    (bad, live, end)
+}
+
+/// An enrolled root's fork, thread and exec children, and theirs, carry its
+/// run and the right parent birth by pidfs inode; an unenrolled control
+/// running the same code (same names) carries none. The run's live count
+/// is its tasks and returns to 0 when they end.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn an_enrolled_roots_children_carry_its_origin_and_a_control_none() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (bad, live, end) = run_tree(playpen::observer::load::SENSOR_OBJECT, "tree");
+    for b in &bad {
+        show(&format!("FAIL {b}"));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+    assert_eq!(live.live, 1 + TREE.len() as u64, "{live:?}");
+    assert_eq!(
+        (live.loss_insert, live.refuse_storage, live.loss_reserve),
+        (0, 0, 0),
+        "{live:?}"
+    );
+    assert_eq!(end.live, 0, "{end:?}");
+    assert_eq!(end.stage2_missed, 0, "{end:?}");
+    // Each second-stage record took a number from the run's counter.
+    assert!(live.seq >= TREE.len() as u64, "{live:?}");
+}
+
+/// The planted sensor that gives threads no origin (a test build) fails the
+/// attribution check: the check is not vacuous.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_sensor_that_skips_threads_fails_the_attribution_check() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (bad, _, _) = run_tree(SENSOR_SKIP_THREADS_OBJECT, "skip-threads");
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    for name in ["thread", "thread's thread", "thread's fork"] {
+        assert!(
+            bad.iter()
+                .any(|b| b == &format!("missing origin: {name} has none")),
+            "the check did not report {name}: {bad:#?}"
+        );
+    }
+    assert!(
+        !bad.iter().any(|b| b.starts_with("false attribution")),
+        "{bad:#?}"
+    );
+}
+
+/// Waits for `n` reports of `tag` and returns their values.
+fn values(root: &Root, n: usize, tag: u64) -> Vec<u64> {
+    root.reports(n)
+        .into_iter()
+        .map(|(t, v)| {
+            assert_eq!(t, tag, "report tag");
+            v
+        })
+        .collect()
+}
+
+/// Forks and threads made under an injected storage failure.
+const FORKS: usize = 5;
+const THREADS: usize = 3;
+
+/// Tries [`FORKS`] forks and [`THREADS`] threads and reports each errno,
+/// then the errno of a `waitpid` for any child.
+fn inject(c: Ctx) -> ! {
+    for _ in 0..FORKS {
+        // SAFETY: a child, if one is made, ends at once.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            exit0();
+        }
+        say(
+            c,
+            1,
+            if pid < 0 {
+                u64::try_from(errno()).unwrap_or(0)
+            } else {
+                0
+            },
+        );
+    }
+    for _ in 0..THREADS {
+        let e = std::thread::Builder::new().spawn(|| {}).map_or_else(
+            |e| e.raw_os_error().unwrap_or(-1),
+            |t| {
+                let _ = t.join();
+                0
+            },
+        );
+        say(c, 1, u64::try_from(e).unwrap_or(u64::MAX));
+    }
+    let mut status = 0;
+    // SAFETY: asks for any child without waiting.
+    let w = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+    say(
+        c,
+        1,
+        if w < 0 {
+            u64::try_from(errno()).unwrap_or(0)
+        } else {
+            0
+        },
+    );
+    hold(c);
+    exit0()
+}
+
+/// With the storage injected to fail for the root's thread group (a test
+/// build), each fork fails with ENOMEM and each thread with EAGAIN (glibc's
+/// errno for the clone's ENOMEM); no child exists; every refusal is
+/// counted and recorded. A second run in the same sensor forks as usual.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn an_injected_storage_failure_refuses_the_task_with_enomem_and_is_counted() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(SENSOR_TEST_OBJECT, "inject");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let root = park(inject);
+    let other = park(|c| {
+        let pid = fork_into(c, 1, exit0);
+        let mut status = 0;
+        // SAFETY: reaping the child.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        say(c, 1, 0);
+        hold(c);
+        exit0()
+    });
+    set_tcfg(
+        &mut sensor,
+        T_FAIL_STORAGE,
+        u64::try_from(root.pid).expect("pid"),
+    );
+    let enrolled: Enrolled = origins
+        .enroll(1, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    origins
+        .enroll(2, other.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    root.release();
+    other.release();
+    let got = values(&root, FORKS + THREADS + 1, 1);
+    values(&other, 1, 1);
+    let c1 = origins.counters(1).expect("run 1's counters");
+    let c2 = origins.counters(2).expect("run 2's counters");
+    let records = drain(&mut sensor);
+    show(&format!("fork errnos {:?}", &got[..FORKS]));
+    show(&format!("thread errnos {:?}", &got[FORKS..FORKS + THREADS]));
+    show(&format!("waitpid errno {}", got[FORKS + THREADS]));
+    show(&format!("run 1 counters {c1:?}; run 2 {c2:?}"));
+    for r in &records {
+        show(&format!("record {r:?}"));
+    }
+    let enomem = u64::try_from(libc::ENOMEM).expect("errno");
+    let eagain = u64::try_from(libc::EAGAIN).expect("errno");
+    assert_eq!(&got[..FORKS], &[enomem; FORKS], "fork errnos");
+    assert_eq!(
+        &got[FORKS..FORKS + THREADS],
+        &[eagain; THREADS],
+        "thread errnos"
+    );
+    assert_eq!(
+        got[FORKS + THREADS],
+        u64::try_from(libc::ECHILD).expect("errno"),
+        "a child exists"
+    );
+    assert_eq!(c1.refuse_storage, (FORKS + THREADS) as u64, "{c1:?}");
+    assert_eq!((c1.live, c1.loss_insert), (1, 0), "{c1:?}");
+    let refused: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.kind == K_TASK_REFUSED)
+        .collect();
+    assert_eq!(refused.len(), FORKS + THREADS, "{records:#?}");
+    for r in refused {
+        assert_eq!(
+            (r.run, r.a1, r.ret, r.pidfs, r.birth),
+            (
+                1,
+                1,
+                -i64::from(libc::ENOMEM),
+                inode(&root.pidfd),
+                enrolled.origin().birth
+            ),
+            "{r:?}"
+        );
+    }
+    // The other run was not refused: its child was made and recorded.
+    assert_eq!((c2.refuse_storage, c2.loss_insert), (0, 0), "{c2:?}");
+    assert!(
+        records.iter().any(|r| r.kind == K_TASK_NEW && r.run == 2),
+        "{records:#?}"
+    );
+    assert_eq!(root.finish(), 0);
+    assert_eq!(other.finish(), 0);
+}
+
+/// With a live-lineage map of 64 entries (a test build), the root's 64
+/// children held alive are made and the 65th is refused with ENOMEM,
+/// counted as a failed insertion and recorded.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_lineage_map_of_64_entries_refuses_the_65th_live_task() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(SENSOR_TEST_OBJECT, "capacity");
+    let lineage = sensor
+        .ebpf()
+        .map("lineage")
+        .and_then(|m| match m {
+            aya::maps::Map::HashMap(d) => d.info().ok(),
+            _ => None,
+        })
+        .expect("lineage map info");
+    show(&format!("lineage map: {} entries", lineage.max_entries()));
+    assert_eq!(lineage.max_entries(), 64);
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let root = park(|c| {
+        let mut made = 0_u64;
+        let mut err = 0_u64;
+        for _ in 0..100 {
+            // SAFETY: the child holds, then ends.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                hold(c);
+                exit0();
+            }
+            if pid < 0 {
+                err = u64::try_from(errno()).unwrap_or(0);
+                break;
+            }
+            made += 1;
+        }
+        say(c, 1, made);
+        say(c, 1, err);
+        hold(c);
+        wait_all();
+        exit0()
+    });
+    origins
+        .enroll(1, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    root.release();
+    let got = values(&root, 2, 1);
+    let c = origins.counters(1).expect("run 1's counters");
+    let records = drain(&mut sensor);
+    show(&format!(
+        "children made {}, then errno {}; counters {c:?}",
+        got[0], got[1]
+    ));
+    assert_eq!(got, [64, u64::try_from(libc::ENOMEM).expect("errno")]);
+    assert_eq!(
+        (c.live, c.loss_insert, c.refuse_storage),
+        (65, 1, 0),
+        "{c:?}"
+    );
+    let refused: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.kind == K_TASK_REFUSED)
+        .collect();
+    assert_eq!(refused.len(), 1, "{records:#?}");
+    assert_eq!((refused[0].run, refused[0].a1), (1, 2), "{:?}", refused[0]);
+    assert_eq!(
+        records.iter().filter(|r| r.kind == K_TASK_NEW).count(),
+        64,
+        "second-stage records"
+    );
+    assert_eq!(root.finish(), 0);
+    wait_for("run 1's live count reaches 0", || {
+        origins.counters(1).is_ok_and(|c| c.live == 0)
+    });
+    assert_eq!(gc(&sensor, G_LINEAGE_KEPT), 0);
+}
+
+/// An incident names the task by its pidfs inode, not only its PID.
+fn incident_identity(r: &Record, run: u64, origin: &Origin, pidfs: u64) -> Result<(), String> {
+    if r.kind != K_TASK_UNSTAGED {
+        return Err(format!("not an incident: {r:?}"));
+    }
+    if r.run != run || r.birth != origin.birth || r.pbirth != origin.parent_birth {
+        return Err(format!(
+            "the incident names run {} birth {} parent birth {}, the origin {origin:?}",
+            r.run, r.birth, r.pbirth
+        ));
+    }
+    if r.pidfs != pidfs {
+        return Err(format!(
+            "the incident names pidfs inode {} (PID {}), the task's is {pidfs}",
+            r.pidfs, r.pid
+        ));
+    }
+    Ok(())
+}
+
+/// With the second stage skipped for the root's children (a test build),
+/// a child carries its origin without the mark, and when it is freed
+/// `task_free` reports it with its run, birth and pidfs inode, and counts it.
+/// The same check refuses the incident with only the PID.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_task_freed_without_its_second_stage_is_reported_by_pidfs_inode() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(SENSOR_TEST_OBJECT, "unstaged");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let root = park(|c| {
+        let pid = fork_into(c, 1, || {
+            say(c, 1, getpid());
+            hold(c);
+            exit0()
+        });
+        hold(c);
+        let mut status = 0;
+        // SAFETY: reaping the child.
+        unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        exit0()
+    });
+    set_tcfg(
+        &mut sensor,
+        T_SKIP_STAGE2,
+        u64::try_from(root.pid).expect("pid"),
+    );
+    let enrolled = origins
+        .enroll(1, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    root.release();
+    let child = libc::pid_t::try_from(values(&root, 1, 1)[0]).expect("pid");
+    let fd = pidfd(child, 0);
+    let pidfs = inode(&fd);
+    let origin = origins
+        .lookup(fd.as_fd())
+        .expect("look up the child")
+        .expect("the child's origin");
+    show(&format!("child {child} pidfs {pidfs}: origin {origin:?}"));
+    assert_eq!(origin.run, 1);
+    assert_eq!(origin.parent_birth, enrolled.origin().birth);
+    assert_eq!(origin.flags & O_STAGE2, 0, "the second stage ran");
+    assert_eq!(origin.pidfs, 0);
+    assert_eq!(root.finish(), 0);
+    drop(fd);
+    wait_for("run 1's live count reaches 0", || {
+        origins.counters(1).is_ok_and(|c| c.live == 0)
+    });
+    let c = origins.counters(1).expect("run 1's counters");
+    let records = drain(&mut sensor);
+    show(&format!("counters {c:?}"));
+    for r in &records {
+        show(&format!("record {r:?}"));
+    }
+    assert_eq!(c.stage2_missed, 1, "{c:?}");
+    let incidents: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.kind == K_TASK_UNSTAGED)
+        .collect();
+    assert_eq!(incidents.len(), 1, "{records:#?}");
+    let incident = incidents[0];
+    assert_eq!(i64::from(incident.pid), i64::from(child));
+    incident_identity(incident, 1, &origin, pidfs).unwrap_or_else(|e| panic!("{e}"));
+    // An incident with only the PID fails the identity check.
+    let pid_only = Record {
+        pidfs: 0,
+        ..*incident
+    };
+    let err = incident_identity(&pid_only, 1, &origin, pidfs).expect_err("only a PID");
+    show(&format!("an incident with only a PID: {err}"));
+    assert!(err.starts_with("the incident names pidfs inode 0"), "{err}");
+}
+
+/// A task refused after `task_alloc` (here by the cgroup's pids limit) never
+/// ran: `task_free` counts it out of the run and the lineage map and does not
+/// report it as a missed second stage.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_task_refused_after_task_alloc_is_not_a_missed_second_stage() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(playpen::observer::load::SENSOR_OBJECT, "pidsmax");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let root = park(|c| {
+        let pid = fork_into(c, 1, || {
+            hold(c);
+            exit0()
+        });
+        // SAFETY: a child, if one is made, ends at once.
+        let second = unsafe { libc::fork() };
+        if second == 0 {
+            exit0();
+        }
+        say(c, 1, u64::try_from(pid).unwrap_or(0));
+        say(
+            c,
+            1,
+            if second < 0 {
+                u64::try_from(errno()).unwrap_or(0)
+            } else {
+                0
+            },
+        );
+        hold(c);
+        wait_all();
+        exit0()
+    });
+    let _ = std::fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+pids");
+    let cg = Cgroup::new("pidsmax", root.pid);
+    std::fs::write(cg.0.join("pids.max"), "2").expect("set pids.max");
+    origins
+        .enroll(1, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    root.release();
+    let got = values(&root, 2, 1);
+    show(&format!(
+        "first child {}, second fork errno {}",
+        got[0], got[1]
+    ));
+    assert_ne!(got[0], 0);
+    assert_eq!(got[1], u64::try_from(libc::EAGAIN).expect("errno"));
+    wait_for("run 1's live count is the root and its child", || {
+        origins.counters(1).is_ok_and(|c| c.live == 2)
+    });
+    let c = origins.counters(1).expect("run 1's counters");
+    show(&format!("counters {c:?}"));
+    assert_eq!(
+        (c.stage2_missed, c.loss_insert, c.refuse_storage),
+        (0, 0, 0),
+        "{c:?}"
+    );
+    assert_eq!(root.finish(), 0);
+    wait_for("run 1's live count reaches 0", || {
+        origins.counters(1).is_ok_and(|c| c.live == 0)
+    });
+    let records = drain(&mut sensor);
+    for r in &records {
+        show(&format!("record {r:?}"));
+    }
+    assert!(
+        !records.iter().any(|r| r.kind == K_TASK_UNSTAGED),
+        "{records:#?}"
+    );
+    assert_eq!(origins.counters(1).expect("counters").stage2_missed, 0);
+    assert_eq!(gc(&sensor, G_LINEAGE_KEPT), 0);
+}
+
+/// Enrollment refuses a run number out of range, a root that has an origin
+/// already (and gives back what it took), and a run whose slot another
+/// enrollment holds; a claim is given back only by its own enrollment and
+/// only once the run has no live task.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn enrollment_refuses_a_bad_run_a_second_origin_and_a_claimed_slot() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "enroll");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let parked = || {
+        park(|c| {
+            hold(c);
+            exit0()
+        })
+    };
+    let (root, other, third) = (parked(), parked(), parked());
+    for run in [0, origin::MAX_RUN] {
+        let err = origins
+            .enroll(run, root.pidfd.as_fd())
+            .expect_err("a bad run");
+        show(&format!("run {run}: {err}"));
+        assert!(
+            matches!(err, origin::EnrollError::Run(r) if r == run),
+            "{err}"
+        );
+    }
+    let first = origins
+        .enroll(3, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let err = origins
+        .enroll(4, root.pidfd.as_fd())
+        .expect_err("a second origin");
+    show(&format!("a second enrollment: {err}"));
+    let origin::EnrollError::Origin(e) = &err else {
+        panic!("{err}");
+    };
+    assert_eq!(e.raw_os_error(), Some(libc::EEXIST), "{err}");
+    assert_eq!(
+        origins.counters(4).expect("run 4").live,
+        0,
+        "run 4's live count was left set"
+    );
+    // The refused enrollment gave its claim on run 4 back.
+    let fourth = origins
+        .enroll(4, other.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("run 4 after a refused enrollment: {e}"));
+    let err = origins
+        .enroll(3, third.pidfd.as_fd())
+        .expect_err("a claimed slot");
+    show(&format!("a claimed slot: {err}"));
+    assert!(matches!(err, origin::EnrollError::RunClaimed(3)), "{err}");
+    assert_eq!(origins.lookup(third.pidfd.as_fd()).expect("look up"), None);
+    // A release while the root lives is refused and hands the enrollment
+    // back. A second release of one enrollment does not compile (the
+    // compile_fail doctests on Enrolled).
+    let unreleased = origins.release(first).expect_err("a live run");
+    show(&format!("release while the root lives: {unreleased}"));
+    assert!(
+        matches!(
+            unreleased.error,
+            origin::EnrollError::RunLive { run: 3, live: 1 }
+        ),
+        "{unreleased}"
+    );
+    let first = unreleased.enrolled;
+    root.release();
+    assert_eq!(root.finish(), 0);
+    wait_for("run 3's live count reaches 0", || {
+        origins.counters(3).is_ok_and(|c| c.live == 0)
+    });
+    origins
+        .release(first)
+        .unwrap_or_else(|e| panic!("release run 3: {e}"));
+    origins
+        .enroll(3, third.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("run 3 after its release: {e}"));
+    assert_eq!(fourth.origin().run, 4);
+    other.release();
+    third.release();
+    assert_eq!(other.finish(), 0);
+    assert_eq!(third.finish(), 0);
+}
+
+/// Pins the calling thread to one CPU.
+fn pin_to_cpu(cpu: usize) {
+    // SAFETY: a zeroed cpu_set_t is empty; CPU_SET writes within it, and
+    // sched_setaffinity reads it for the calling thread.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        assert_eq!(
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw const set),
+            0,
+            "pin to CPU {cpu}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Enrollments made in parallel on this many threads.
+const RACERS: usize = 4;
+/// Iterations of each parallel-enrollment test, one run slot each.
+const RACE_ITERATIONS: u64 = 1000;
+
+/// `RACERS` threads enroll at once, released together; returns each
+/// result.
+fn race(origins: &Origins, jobs: &[(u64, &OwnedFd)]) -> Vec<Result<Enrolled, origin::EnrollError>> {
+    let gate = std::sync::Barrier::new(jobs.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = jobs
+            .iter()
+            .map(|&(run, fd)| {
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    origins.enroll(run, fd.as_fd())
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("an enrolling thread"))
+            .collect()
+    })
+}
+
+fn parked_roots(n: usize) -> Vec<Root> {
+    (0..n)
+        .map(|_| {
+            park(|c| {
+                hold(c);
+                exit0()
+            })
+        })
+        .collect()
+}
+
+/// Distinct parked roots enrolled into one run at once: exactly one is
+/// admitted, the run's live count is 1, and the others carry no origin.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn parallel_enrollments_of_distinct_roots_into_one_run_admit_exactly_one() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "race-distinct");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    for run in 1..=RACE_ITERATIONS {
+        let roots = parked_roots(RACERS);
+        let jobs: Vec<(u64, &OwnedFd)> = roots.iter().map(|r| (run, &r.pidfd)).collect();
+        let results = race(&origins, &jobs);
+        let admitted = results.iter().filter(|r| r.is_ok()).count();
+        let live = origins.counters(run).expect("counters").live;
+        let carrying = roots
+            .iter()
+            .filter(|r| origins.lookup(r.pidfd.as_fd()).expect("look up").is_some())
+            .count();
+        if (admitted, live, carrying) != (1, 1, 1) {
+            let errs: Vec<String> = results
+                .iter()
+                .filter_map(|r| r.as_ref().err().map(ToString::to_string))
+                .collect();
+            panic!(
+                "iteration {run}: {admitted} admitted, live count {live}, {carrying} roots carry run {run}; refusals {errs:?}"
+            );
+        }
+        for r in roots {
+            r.abandon();
+        }
+    }
+    show(&format!(
+        "{RACE_ITERATIONS} iterations of {RACERS} distinct roots into one run: one admitted each time"
+    ));
+}
+
+/// One parked root enrolled at once by several callers, into one run and
+/// into distinct runs: it is admitted once; a refused caller's rollback
+/// leaves the admitted run's live count at 1, and the other runs at 0 and
+/// free again.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn parallel_enrollments_of_one_root_admit_it_once() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "race-same");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    // Same run: iterations use runs 1..=RACE_ITERATIONS / 2.
+    for run in 1..=RACE_ITERATIONS / 2 {
+        let root = parked_roots(1).pop().expect("a root");
+        let jobs = vec![(run, &root.pidfd); RACERS];
+        let results = race(&origins, &jobs);
+        let admitted = results.iter().filter(|r| r.is_ok()).count();
+        let live = origins.counters(run).expect("counters").live;
+        let carried = origins
+            .lookup(root.pidfd.as_fd())
+            .expect("look up")
+            .map(|o| o.run);
+        assert_eq!(
+            (admitted, live, carried),
+            (1, 1, Some(run)),
+            "same run, iteration {run}: {results:?}"
+        );
+        root.abandon();
+    }
+    // Distinct runs: each iteration uses RACERS runs above those.
+    let base = RACE_ITERATIONS / 2;
+    let rounds = (origin::MAX_RUN - 1 - base) / RACERS as u64;
+    for i in 0..rounds {
+        let root = parked_roots(1).pop().expect("a root");
+        let runs: Vec<u64> = (0..RACERS as u64)
+            .map(|k| base + 1 + i * RACERS as u64 + k)
+            .collect();
+        let jobs: Vec<(u64, &OwnedFd)> = runs.iter().map(|&r| (r, &root.pidfd)).collect();
+        let results = race(&origins, &jobs);
+        let admitted: Vec<u64> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok().map(|e| e.origin().run))
+            .collect();
+        let lives: Vec<u64> = runs
+            .iter()
+            .map(|&r| origins.counters(r).expect("counters").live)
+            .collect();
+        let carried = origins
+            .lookup(root.pidfd.as_fd())
+            .expect("look up")
+            .map(|o| o.run);
+        let [winner] = admitted.as_slice() else {
+            panic!("distinct runs, round {i}: admitted {admitted:?}: {results:?}");
+        };
+        for (&r, &live) in runs.iter().zip(&lives) {
+            assert_eq!(
+                live,
+                u64::from(r == *winner),
+                "distinct runs, round {i}: run {r} live {live}, winner {winner}: {lives:?}"
+            );
+        }
+        assert_eq!(carried, Some(*winner), "round {i}");
+        root.abandon();
+        // Each refused caller gave its claim back: its run is free again.
+        for &r in runs.iter().filter(|&&r| r != *winner) {
+            let probe = parked_roots(1).pop().expect("a root");
+            let e = origins
+                .enroll(r, probe.pidfd.as_fd())
+                .unwrap_or_else(|e| panic!("round {i}: run {r} was left claimed: {e}"));
+            assert_eq!(e.origin().run, r);
+            probe.abandon();
+        }
+    }
+    show(&format!(
+        "{} iterations of one root into one run and {rounds} rounds of one root into {RACERS} runs: admitted once each time",
+        RACE_ITERATIONS / 2
+    ));
+}
+
+/// A run's last task, freed without its second stage while a test hook
+/// slows its `task_free` (a test build), is counted and its incident is in
+/// the ring before the run's live count reads 0, against a collector that
+/// closes the run the moment it reads 0.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn the_live_count_reaches_0_only_after_the_last_tasks_incident() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The child outlives the root: it must be reparented to the test,
+    // which reaps it, or its task_free never runs.
+    // SAFETY: a prctl on this process.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let mut sensor = load(SENSOR_TEST_OBJECT, "fence");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let root = park(|c| {
+        fork_into(c, 1, || {
+            say(c, 1, getpid());
+            wait_eof(c.late);
+            exit0()
+        });
+        hold(c);
+        exit0()
+    });
+    set_tcfg(
+        &mut sensor,
+        T_SKIP_STAGE2,
+        u64::try_from(root.pid).expect("pid"),
+    );
+    let enrolled = origins
+        .enroll(1, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("{e}"));
+    root.release();
+    let child = libc::pid_t::try_from(values(&root, 1, 1)[0]).expect("pid");
+    set_tcfg(&mut sensor, T_SLOW_FREE, u64::try_from(child).expect("pid"));
+    let mut late = root
+        .late
+        .as_ref()
+        .map(|f| f.try_clone().expect("dup the late pipe"));
+    assert_eq!(root.finish(), 0);
+    wait_for("the root is counted out", || {
+        origins.counters(1).is_ok_and(|c| c.live == 1)
+    });
+    // The child's task_free runs from an RCU callback on the CPU that reaped
+    // it, in softirq: a collector on that CPU could not run until it ended.
+    // So the reaper is pinned to CPU 0 and the collector to CPU 1.
+    pin_to_cpu(0);
+    // The collector: take the closure snapshot once the live count is 0.
+    let collector = std::thread::scope(|scope| {
+        let collector = scope.spawn(|| {
+            pin_to_cpu(1);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut polls_at_1 = 0_u64;
+            loop {
+                if let Some(c) = origins.closure(&enrolled).expect("closure") {
+                    break (c, polls_at_1, Instant::now());
+                }
+                polls_at_1 += 1;
+                assert!(Instant::now() < deadline, "the live count did not reach 0");
+            }
+        });
+        drop(late.take());
+        let mut status = 0;
+        // SAFETY: reaping the child, reparented to this subreaper.
+        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+        let reaped = Instant::now();
+        let (c, polls, at) = collector.join().expect("the collector");
+        (c, polls, at.saturating_duration_since(reaped))
+    });
+    let (closed, polls_at_1, after_reap) = collector;
+    // Then take what the ring holds.
+    let records = drain(&mut sensor);
+    // SAFETY: a prctl on this process.
+    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0) };
+    show(&format!(
+        "closed at {closed:?} after {polls_at_1} reads at live 1, {after_reap:?} after the reap; ring then held {records:?}"
+    ));
+    assert!(
+        polls_at_1 > 0,
+        "the slowed task_free was not seen in progress"
+    );
+    assert_eq!(
+        closed.stage2_missed, 1,
+        "the collector read live 0 before the missed second stage was counted: {closed:?}"
+    );
+    let incidents: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.kind == K_TASK_UNSTAGED)
+        .collect();
+    assert_eq!(
+        incidents.len(),
+        1,
+        "the collector read live 0 before the incident was in the ring: {records:?}"
+    );
+    assert!(
+        incidents[0].seq <= closed.seq,
+        "the closure snapshot's sequence counter does not include the incident: {closed:?} {:?}",
+        incidents[0]
+    );
+}
+
+/// One enrollment handle per sensor: a second, in this process or in
+/// another, is refused while the first lives; once it is dropped, a new one
+/// is made.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_second_enrollment_handle_is_refused_here_and_in_another_process() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "handle");
+    let first = Origins::of(&sensor).expect("the first handle");
+    let err = Origins::of(&sensor).expect_err("a second handle in this process");
+    show(&format!("a second handle here: {err}"));
+    assert!(matches!(err, origin::OriginsError::Held(_)), "{err}");
+    // In another process: 0 when refused as held, 1 when made, 2 otherwise.
+    // SAFETY: the child makes one handle attempt and ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        let code = match Origins::of(&sensor) {
+            Err(origin::OriginsError::Held(_)) => 0,
+            Ok(_) => 1,
+            Err(_) => 2,
+        };
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    // SAFETY: reaping the child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    show(&format!(
+        "a second handle in process {pid}: exit status {}",
+        libc::WEXITSTATUS(status)
+    ));
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the other process's handle was not refused as held: status {status:#x}"
+    );
+    drop(first);
+    let again = Origins::of(&sensor).expect("a handle after the first was dropped");
+    drop(again);
+}
+
+/// Enrolls a parked root in `run`, lets it exit and waits until the run's
+/// live count is 0: an enrollment whose run is closed.
+fn closed_enrollment(origins: &Origins, run: u64) -> Enrolled {
+    let root = park(|c| {
+        hold(c);
+        exit0()
+    });
+    let enrolled = origins
+        .enroll(run, root.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("enroll run {run}: {e}"));
+    root.release();
+    assert_eq!(root.finish(), 0);
+    wait_for("the run's live count reaches 0", || {
+        origins.counters(run).is_ok_and(|c| c.live == 0)
+    });
+    enrolled
+}
+
+/// The run's claim in the sensor's `runs` map: the pidfs inode of the
+/// enrolled root, or `None`.
+fn claim(sensor: &Sensor, run: u32) -> Option<u64> {
+    let runs: HashMap<&MapData, u32, u64> =
+        HashMap::try_from(sensor.ebpf().map("runs").expect("runs map")).expect("runs");
+    runs.get(&run, 0).ok()
+}
+
+/// Writes the run's counters through the sensor's own `rc` map, as a task
+/// of the run would.
+fn set_counters(sensor: &mut Sensor, run: u32, f: impl FnOnce(&mut RunCounters)) {
+    let mut rc: Array<&mut MapData, RunCounters> =
+        Array::try_from(sensor.ebpf_mut().map_mut("rc").expect("rc map")).expect("rc");
+    let mut c = rc.get(&run, 0).expect("rc[run]");
+    f(&mut c);
+    rc.set(run, &c, 0).expect("write rc[run]");
+}
+
+/// `closure` returns the counters read after the read that showed a live
+/// count of 0, not that read: a write made between the two (here by the
+/// test, standing in for a producer whose last writes a torn lookup
+/// missed) is in the snapshot. A torn lookup itself was not reproduced.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn the_closure_snapshot_is_read_after_the_live_count_reads_0() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(playpen::observer::load::SENSOR_OBJECT, "closure");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let run = 9_u32;
+    let enrolled = closed_enrollment(&origins, u64::from(run));
+    let first = origins.counters(u64::from(run)).expect("counters");
+    assert_eq!((first.live, first.stage2_missed), (0, 0), "{first:?}");
+    assert_ne!(first.seq, 77, "{first:?}");
+    let snapshot = origins
+        .closure_between(&enrolled, || {
+            set_counters(&mut sensor, run, |c| {
+                c.seq = 77;
+                c.stage2_missed = 1;
+            });
+        })
+        .expect("closure")
+        .expect("live 0");
+    show(&format!("closure snapshot {snapshot:?}"));
+    assert_eq!(
+        (snapshot.seq, snapshot.stage2_missed),
+        (77, 1),
+        "closure returned the first read: {snapshot:?}"
+    );
+    origins
+        .release(enrolled)
+        .unwrap_or_else(|e| panic!("release: {e}"));
+}
+
+/// A live count that is 0 at the first read and not at the second (a task
+/// of the run counted in between) gives no closure snapshot.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_closure_whose_second_read_shows_a_live_task_is_none() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(playpen::observer::load::SENSOR_OBJECT, "closure-live");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let run = 10_u32;
+    let enrolled = closed_enrollment(&origins, u64::from(run));
+    let got = origins
+        .closure_between(&enrolled, || set_counters(&mut sensor, run, |c| c.live = 1))
+        .expect("closure");
+    show(&format!("closure with live 1 at the second read: {got:?}"));
+    assert_eq!(got, None, "closure ignored the second read's live count");
+    set_counters(&mut sensor, run, |c| c.live = 0);
+    let got = origins.closure(&enrolled).expect("closure");
+    show(&format!("closure with live 0 again: {got:?}"));
+    assert!(got.is_some_and(|c| c.live == 0), "{got:?}");
+    origins
+        .release(enrolled)
+        .unwrap_or_else(|e| panic!("release: {e}"));
+}
+
+/// A run whose claim no longer holds the enrollment's root at the second
+/// read (here the test writes another inode, standing in for a
+/// re-enrollment) gives no closure snapshot.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_closure_whose_claim_changed_is_none() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(playpen::observer::load::SENSOR_OBJECT, "closure-claim");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let run = 11_u32;
+    let enrolled = closed_enrollment(&origins, u64::from(run));
+    let ours = enrolled.origin().pidfs;
+    assert_eq!(claim(&sensor, run), Some(ours));
+    let put = |sensor: &mut Sensor, holder: u64| {
+        let mut runs: HashMap<&mut MapData, u32, u64> =
+            HashMap::try_from(sensor.ebpf_mut().map_mut("runs").expect("runs map")).expect("runs");
+        runs.insert(&run, &holder, 0).expect("write the claim");
+    };
+    let got = origins
+        .closure_between(&enrolled, || put(&mut sensor, ours + 1))
+        .expect("closure");
+    show(&format!(
+        "closure with the claim on inode {} not {ours}: {got:?}",
+        ours + 1
+    ));
+    assert_eq!(got, None, "closure did not check the run's claim");
+    put(&mut sensor, ours);
+    let got = origins.closure(&enrolled).expect("closure");
+    show(&format!("closure with the claim back: {got:?}"));
+    assert!(got.is_some(), "{got:?}");
+    origins
+        .release(enrolled)
+        .unwrap_or_else(|e| panic!("release: {e}"));
+    assert_eq!(claim(&sensor, run), None);
+}
+
+/// `closure` holds the handle's mutex: an enrollment another thread starts
+/// while a closure is between its reads returns only after the closure.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn an_enrollment_waits_for_a_closure_in_progress() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "closure-serial");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let enrolled = closed_enrollment(&origins, 12);
+    let other = park(|c| {
+        hold(c);
+        exit0()
+    });
+    let t0 = Instant::now();
+    let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+    let (snapshot, seam_end, closure_end, called, second, enroll_end) =
+        std::thread::scope(|scope| {
+            let closer = scope.spawn(|| {
+                let mut seam_end = Duration::ZERO;
+                let snapshot = origins
+                    .closure_between(&enrolled, || {
+                        inside_tx.send(()).expect("signal");
+                        std::thread::sleep(Duration::from_millis(300));
+                        seam_end = t0.elapsed();
+                    })
+                    .expect("closure");
+                (snapshot, seam_end, t0.elapsed())
+            });
+            inside_rx.recv().expect("the closure is between its reads");
+            let called = t0.elapsed();
+            let second = origins.enroll(13, other.pidfd.as_fd());
+            let enroll_end = t0.elapsed();
+            let (snapshot, seam_end, closure_end) = closer.join().expect("the closure");
+            (snapshot, seam_end, closure_end, called, second, enroll_end)
+        });
+    show(&format!(
+        "enroll called at {called:?}, closure between its reads until {seam_end:?}, closure returned at {closure_end:?}, enroll returned at {enroll_end:?}"
+    ));
+    assert!(snapshot.is_some(), "{snapshot:?}");
+    let second = second.unwrap_or_else(|e| panic!("enroll run 13: {e}"));
+    assert!(
+        called < seam_end,
+        "the enrollment was not called during the closure"
+    );
+    assert!(
+        enroll_end >= seam_end,
+        "the enrollment returned while the closure was between its reads"
+    );
+    other.release();
+    assert_eq!(other.finish(), 0);
+    wait_for("run 13's live count reaches 0", || {
+        origins.counters(13).is_ok_and(|c| c.live == 0)
+    });
+    origins.release(second).unwrap_or_else(|e| panic!("{e}"));
+    origins.release(enrolled).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// In a fork of the process that made `origins`: tries enroll (of `spare`
+/// into `other_run`), closure and release (of `enrolled`), each of which
+/// must return `Forked`. Returns 0, or bit 0 when release was not refused
+/// as `Forked`, bit 1 for enroll, bit 2 for closure.
+fn use_in_fork(origins: &Origins, enrolled: Enrolled, other_run: u64, spare: &OwnedFd) -> i32 {
+    let forked = |e: &origin::OriginsError| matches!(e, origin::OriginsError::Forked { .. });
+    let mut code = 0;
+    let r = origins.enroll(other_run, spare.as_fd());
+    show(&format!("child enroll: {r:?}"));
+    if !matches!(&r, Err(origin::EnrollError::Handle(e)) if forked(e)) {
+        code |= 2;
+    }
+    let r = origins.closure(&enrolled);
+    show(&format!("child closure: {r:?}"));
+    if !matches!(&r, Err(e) if forked(e)) {
+        code |= 4;
+    }
+    match origins.release(enrolled) {
+        Err(u) if matches!(&u.error, origin::EnrollError::Handle(e) if forked(e)) => {
+            show(&format!("child release: {u}"));
+        }
+        r => {
+            show(&format!("child release: {r:?}"));
+            code |= 1;
+        }
+    }
+    code
+}
+
+/// A fork of the process that made the handle shares its lock and copies
+/// its enrollments, but cannot use them: its enroll, closure and release
+/// return `Forked` and leave the claim alone; the parent then releases.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_forked_copy_of_the_handle_cannot_enroll_release_or_close() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "forked");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let run = 14_u32;
+    let enrolled = closed_enrollment(&origins, u64::from(run));
+    let ours = enrolled.origin().pidfs;
+    let spare = park(|c| {
+        hold(c);
+        exit0()
+    });
+    // In the child: bit 0 when release was not refused as Forked, bit 1
+    // for enroll, bit 2 for closure.
+    // SAFETY: the child makes three calls and ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        let code = use_in_fork(&origins, enrolled, 15, &spare.pidfd);
+        // SAFETY: ends the child without running the test's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    // SAFETY: reaping the child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    show(&format!(
+        "the fork {pid}: exit status {}; run {run}'s claim {:?}, live {}",
+        libc::WEXITSTATUS(status),
+        claim(&sensor, run),
+        origins.counters(u64::from(run)).expect("counters").live
+    ));
+    assert!(
+        libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+        "the fork used the handle: status {status:#x}"
+    );
+    assert_eq!(
+        claim(&sensor, run),
+        Some(ours),
+        "the fork touched the claim"
+    );
+    assert_eq!(claim(&sensor, 15), None, "the fork enrolled run 15");
+    origins
+        .release(enrolled)
+        .unwrap_or_else(|e| panic!("the parent's release: {e}"));
+    assert_eq!(claim(&sensor, run), None);
+    spare.abandon();
+}
+
+/// Forks; the child runs `f` (catching a panic as 99) and ends with its
+/// code. Returns the child's PID.
+fn fork_with(f: impl FnOnce() -> i32) -> libc::pid_t {
+    // SAFETY: the child runs only `f` and ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(99);
+        // SAFETY: ends the child without running the test's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    pid
+}
+
+/// Reaps `pid`; its exit code, or 128 and the signal.
+fn reap(pid: libc::pid_t) -> i32 {
+    let mut status = 0;
+    // SAFETY: reaping our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else {
+        128 + libc::WTERMSIG(status)
+    }
+}
+
+/// Moves this process's later children into a new PID namespace.
+fn unshare_pid() -> Result<(), std::io::Error> {
+    // SAFETY: unshare with one flag.
+    if unsafe { libc::unshare(libc::CLONE_NEWPID) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A fork whose PID number is the same as the handle's creator's (both are
+/// PID 1, of nested PID namespaces) still cannot use the handle: the
+/// creator is told apart by its pidfs inode.
+///
+/// The test forks a process that moves its children into a new PID
+/// namespace, then forks the creator, PID 1 there. The creator makes the
+/// handle, enrolls a root and lets it exit, moves its own children into a
+/// nested namespace and forks the fork under test, PID 1 there.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_fork_with_the_creators_pid_number_in_a_nested_namespace_cannot_use_the_handle() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "forked-ns");
+    let run = 16_u32;
+    let other_run = 17_u64;
+    let outer = fork_with(|| {
+        if let Err(e) = unshare_pid() {
+            show(&format!("unshare: {e}"));
+            return 10;
+        }
+        reap(fork_with(|| creator_in_namespace(&sensor, run, other_run)))
+    });
+    let code = reap(outer);
+    show(&format!(
+        "the creator's namespace ended with {code}; run {run}'s claim {:?}, run {other_run}'s {:?}",
+        claim(&sensor, run),
+        claim(&sensor, 17)
+    ));
+    assert_eq!(
+        code, 0,
+        "see the lines above: a fork used the handle (code 30 + bits) or a step failed"
+    );
+    assert_eq!(
+        claim(&sensor, run),
+        None,
+        "the creator's release did not happen"
+    );
+    assert_eq!(claim(&sensor, 17), None, "the fork enrolled run 17");
+}
+
+/// The creator, PID 1 of a new namespace (see the test above). 0 when the
+/// fork under test was refused every use and the creator then released;
+/// 30 plus the fork's bits (`use_in_fork`, and 8 when the fork's PID was not
+/// the creator's) when the fork was not refused; other codes for a failed
+/// step.
+fn creator_in_namespace(sensor: &Sensor, run: u32, other_run: u64) -> i32 {
+    let me = ProcessIdShow::now();
+    show(&format!("creator: {me}"));
+    if me.pid != 1 {
+        return 11;
+    }
+    let origins = match Origins::of(sensor) {
+        Ok(o) => o,
+        Err(e) => {
+            show(&format!("creator's handle: {e}"));
+            return 12;
+        }
+    };
+    let enrolled = closed_enrollment(&origins, u64::from(run));
+    let ours = enrolled.origin().pidfs;
+    let spare = park(|c| {
+        hold(c);
+        exit0()
+    });
+    if let Err(e) = unshare_pid() {
+        show(&format!("creator's unshare: {e}"));
+        return 13;
+    }
+    // The fork's copy of the enrollment is moved only in the branch that
+    // ends with _exit, so the creator keeps its own.
+    // SAFETY: the child makes three calls and ends with _exit.
+    let fork = unsafe { libc::fork() };
+    if fork < 0 {
+        return 16;
+    }
+    if fork == 0 {
+        let me = ProcessIdShow::now();
+        show(&format!("fork under test: {me}"));
+        let mut code = use_in_fork(&origins, enrolled, other_run, &spare.pidfd);
+        if me.pid != 1 {
+            code |= 8;
+        }
+        // SAFETY: ends the child without running the test's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let code = reap(fork);
+    let held = claim(sensor, run);
+    show(&format!(
+        "the fork exited {code}; run {run}'s claim {held:?} (the enrollment's root {ours}), live {}",
+        origins
+            .counters(u64::from(run))
+            .map_or(u64::MAX, |c| c.live)
+    ));
+    if code != 0 {
+        return 30 + code;
+    }
+    if held != Some(ours) {
+        return 14;
+    }
+    if let Err(e) = origins.release(enrolled) {
+        show(&format!("creator's release: {e}"));
+        return 15;
+    }
+    spare.abandon();
+    0
+}
+
+/// This process's PID number and pidfs inode, for the lines the namespace
+/// test shows.
+struct ProcessIdShow {
+    pid: u32,
+    id: Result<origin::ProcessId, String>,
+}
+
+impl ProcessIdShow {
+    fn now() -> Self {
+        Self {
+            pid: std::process::id(),
+            id: origin::ProcessId::current().map_err(|e| e.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for ProcessIdShow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.id {
+            Ok(id) => write!(f, "getpid {}, {id}", self.pid),
+            Err(e) => write!(f, "getpid {}, no pidfs inode: {e}", self.pid),
+        }
+    }
+}
+
+/// Forks the handle's creator gives the test, when it is reaped, before
+/// the creator's fork looks for its inode in new processes.
+const REUSE_FORKS: u32 = 2000;
+
+/// The creator of a handle exits and is reaped while its fork holds a copy
+/// of the handle; the fork then makes and reaps many processes, which take
+/// pidfs inodes. None is given the creator's inode, and none can use the
+/// handle. This is a sample, not a proof: on 7.3.6 the pidfs inodes of 2000
+/// processes were all distinct, so no inode, freed or not, was given again,
+/// and the test also passes with the creator's pidfd closed after the
+/// handle is made. The fix is the held pidfd (see `Origins`), not this
+/// test.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn no_new_process_gets_the_creators_pidfs_inode_while_a_copy_of_the_handle_lives() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // The creator's fork outlives the creator: it is reparented to the
+    // test, which reaps it.
+    // SAFETY: a prctl on this process.
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "reuse");
+    let run = 18_u32;
+    let (go_r, go_w) = pipe();
+    let (pid_r, pid_w) = pipe();
+    let creator = fork_with(|| {
+        let origins = Origins::of(&sensor).expect("the creator's handle");
+        let me = ProcessIdShow::now();
+        show(&format!("creator: {me}"));
+        let ours = me
+            .id
+            .as_ref()
+            .map(|id| id.ino)
+            .expect("the creator's inode");
+        let enrolled = closed_enrollment(&origins, u64::from(run));
+        let spare = park(|c| {
+            hold(c);
+            exit0()
+        });
+        // SAFETY: the fork waits for the go byte, forks and reaps, and
+        // ends with _exit.
+        let fork = unsafe { libc::fork() };
+        assert!(fork >= 0, "fork: {}", std::io::Error::last_os_error());
+        if fork == 0 {
+            let code = reuse_in_fork(go_r, ours, &origins, enrolled, &spare.pidfd);
+            // SAFETY: ends the fork without running destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let b = fork.to_ne_bytes();
+        // SAFETY: writing 4 live bytes to the pipe.
+        assert_eq!(unsafe { libc::write(pid_w, b.as_ptr().cast(), 4) }, 4);
+        0
+    });
+    assert_eq!(reap(creator), 0, "the creator failed");
+    let mut b = [0_u8; 4];
+    // SAFETY: reading into 4 live bytes.
+    assert_eq!(unsafe { libc::read(pid_r, b.as_mut_ptr().cast(), 4) }, 4);
+    let fork = libc::pid_t::from_ne_bytes(b);
+    // The creator is reaped: its pidfs inode is held only by the handle
+    // copy's pidfd in the fork.
+    // SAFETY: writing one live byte.
+    assert_eq!(unsafe { libc::write(go_w, b"g".as_ptr().cast(), 1) }, 1);
+    let code = reap(fork);
+    // The spare root ends when the fork's ends of its pipes close.
+    wait_all();
+    // SAFETY: a prctl on this process; closing the test's pipe ends.
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 0);
+        for fd in [go_r, go_w, pid_r, pid_w] {
+            libc::close(fd);
+        }
+    }
+    show(&format!(
+        "the creator's fork {fork} exited {code}; run {run}'s claim {:?}",
+        claim(&sensor, run)
+    ));
+    assert_eq!(
+        code, 0,
+        "a new process had the creator's inode (2), and used the handle (3) or was refused (2)"
+    );
+    assert!(claim(&sensor, run).is_some(), "the run's claim was taken");
+}
+
+/// The creator's fork: waits for the go byte (the creator is reaped by
+/// then), then makes and reaps [`REUSE_FORKS`] processes, reading each
+/// one's pidfs inode. A process with the creator's inode `creator` tries
+/// the handle. Returns 0 when none had it, 2 when one had it and was
+/// refused, 3 when one used the handle.
+fn reuse_in_fork(
+    go: i32,
+    creator: u64,
+    origins: &Origins,
+    enrolled: Enrolled,
+    spare: &OwnedFd,
+) -> i32 {
+    let mut b = 0_u8;
+    // SAFETY: reading into a live byte.
+    if unsafe { libc::read(go, std::ptr::from_mut(&mut b).cast(), 1) } != 1 {
+        return 10;
+    }
+    let me = ProcessIdShow::now();
+    show(&format!("creator's fork: {me}"));
+    let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut worst = 0;
+    for _ in 0..REUSE_FORKS {
+        // SAFETY: the child reads its identity, may try the handle, and
+        // ends with _exit.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return 11;
+        }
+        if pid == 0 {
+            let code = match origin::ProcessId::current() {
+                Ok(id) if id.ino == creator => {
+                    show(&format!("a new process has the creator's inode: {id}"));
+                    if use_in_fork(origins, enrolled, 19, spare) == 0 {
+                        2
+                    } else {
+                        3
+                    }
+                }
+                Ok(_) => 0,
+                Err(_) => 12,
+            };
+            // SAFETY: ends the child without running destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let ino = inode(&pidfd(pid, 0));
+        *seen.entry(ino).or_default() += 1;
+        worst = worst.max(reap(pid));
+    }
+    let repeated = seen.values().filter(|&&n| n > 1).count();
+    let most = seen.iter().max_by_key(|(_, n)| **n);
+    show(&format!(
+        "{REUSE_FORKS} processes after the creator was reaped: {} distinct pidfs inodes, {repeated} given more than once, the most often {most:?}, lowest {:?}, highest {:?}; the creator's {creator} {}",
+        seen.len(),
+        seen.keys().next(),
+        seen.keys().next_back(),
+        if seen.contains_key(&creator) {
+            "was given again"
+        } else {
+            "was not given"
+        }
+    ));
+    worst
+}

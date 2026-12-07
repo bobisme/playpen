@@ -16,7 +16,7 @@
 )]
 
 use std::io::Write as _;
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
@@ -25,10 +25,13 @@ use aya::programs::Lsm;
 use aya::programs::links::{FdLink, PinnedLink};
 use aya::{Btf, EbpfLoader};
 use playpen::observer::load::{self, LoadError, SENSOR_OBJECT, Sensor};
+use playpen::observer::origin::{self, Origins};
 
 /// The maps of the sensor object.
 const MAPS: &[&str] = &[
     "origin",
+    "lineage",
+    "runs",
     "rb",
     "rc",
     "cfg",
@@ -71,7 +74,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         show(&format!("attached {} {}", spec.section(), spec.name));
     }
     assert_eq!(sensor.programs(), specs.as_slice());
-    assert_eq!(specs.len(), 32);
+    assert_eq!(specs.len(), 36);
     assert_ne!(sensor.epoch(), 0);
 
     let active = std::fs::read_to_string(load::LSM_LIST).expect("read the LSM list");
@@ -124,13 +127,21 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         "pins other than maps and links"
     );
 
+    // The live-lineage map has the supported live lineage's entries.
+    let Map::HashMap(lineage) = sensor.ebpf().map("lineage").expect("lineage map") else {
+        panic!("lineage is not a hash map");
+    };
+    let entries = lineage.info().expect("lineage map info").max_entries();
+    show(&format!("lineage map: {entries} entries"));
+    assert_eq!(entries, origin::LINEAGE_ENTRIES);
+
     // The epoch reached the sensor: the pinned cfg map holds it.
     let cfg = MapData::from_pin(dir.join("map-cfg")).expect("cfg pin");
     let cfg: Array<MapData, u64> =
         Array::try_from(Map::from_map_data(cfg).expect("cfg map")).expect("cfg array");
     assert_eq!(cfg.get(&0, 0).expect("cfg[0]"), sensor.epoch());
 
-    // Recursion misses of every tracing program (every program but the LSM one).
+    // Recursion misses of every tracing program (every program but the LSM ones).
     let misses = sensor.recursion_misses().unwrap_or_else(|e| panic!("{e}"));
     for m in &misses {
         show(&format!(
@@ -146,7 +157,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         .collect();
     let read: Vec<&str> = misses.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(read, tracing);
-    assert_eq!(tracing.len(), 31);
+    assert_eq!(tracing.len(), 33);
 
     // A second load into the same directory is refused; another load draws
     // another epoch.
@@ -210,79 +221,13 @@ fn replace_all(hay: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 /// The test-only BPF LSM program of `tests/bpf/verdict_unix_send.bpf.c`.
 static VERDICT_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/verdict_unix_send.bpf.o"));
 
-/// The run a test task is enrolled in.
-const RUN: u64 = 7;
-
-/// `struct origin` of the sensor.
-#[repr(C)]
-struct Origin {
-    run: u64,
-    birth: u64,
-    parent_birth: u64,
-    pidfs: u64,
-    flags: u32,
-    pad: u32,
-}
-
-/// The `BPF_MAP_UPDATE_ELEM` member of `union bpf_attr`.
-#[repr(C)]
-struct Attr {
-    map_fd: u32,
-    pad: u32,
-    key: u64,
-    value: u64,
-    flags: u64,
-}
-
-/// Puts `origin` in the task storage of the process `pid` (`O_ROOT`), as
-/// enrollment will (bn-6awx): `BPF_MAP_UPDATE_ELEM` keyed by a pidfd.
-fn enroll(origin_fd: i32, pid: libc::pid_t) {
-    // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    assert!(
-        pidfd >= 0,
-        "pidfd_open: {}",
-        std::io::Error::last_os_error()
-    );
-    let pidfd = i32::try_from(pidfd).expect("descriptor");
-    let value = Origin {
-        run: RUN,
-        birth: 1,
-        parent_birth: 0,
-        pidfs: 0,
-        flags: 2,
-        pad: 0,
-    };
-    let attr = Attr {
-        map_fd: u32::try_from(origin_fd).expect("map fd"),
-        pad: 0,
-        key: std::ptr::from_ref(&pidfd) as u64,
-        value: std::ptr::from_ref(&value) as u64,
-        flags: 0,
-    };
-    // SAFETY: a BPF_MAP_UPDATE_ELEM attribute of the size passed, whose key
-    // and value point at live values of the map's key and value sizes.
-    let r = unsafe {
-        libc::syscall(
-            libc::SYS_bpf,
-            2_i64,
-            std::ptr::from_ref(&attr),
-            std::mem::size_of::<Attr>(),
-        )
-    };
-    let err = std::io::Error::last_os_error();
-    // SAFETY: closing the descriptor opened above.
-    unsafe { libc::close(pidfd) };
-    assert_eq!(r, 0, "enroll {pid}: {err}");
-}
-
 /// A child process sends one Unix datagram on a socket pair once the parent
-/// has set its verdict (and enrolled it, with `enroll`); returns the send's
+/// has set its verdict (and enrolled it in `enroll_in`); returns the send's
 /// errno, 0 when it succeeded.
 fn child_send(
     verdict: &mut HashMap<&mut MapData, u32, i32>,
     want: i32,
-    enroll_in: Option<i32>,
+    enroll_in: Option<(&Origins, u64)>,
 ) -> i32 {
     let mut sv = [0_i32; 2];
     let mut go = [0_i32; 2];
@@ -314,8 +259,19 @@ fn child_send(
     }
     let key = u32::try_from(pid).expect("pid");
     verdict.insert(&key, &want, 0).expect("set the verdict");
-    if let Some(fd) = enroll_in {
-        enroll(fd, pid);
+    if let Some((origins, run)) = enroll_in {
+        // SAFETY: pidfd_open takes a PID and flags and returns a new descriptor.
+        let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(
+            pidfd >= 0,
+            "pidfd_open: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: a descriptor just opened, owned here.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(i32::try_from(pidfd).expect("descriptor")) };
+        origins
+            .enroll(run, pidfd.as_fd())
+            .unwrap_or_else(|e| panic!("enroll {pid}: {e}"));
     }
     let mut e = -1_i32;
     // SAFETY: plain descriptor I/O on the pipes made above, then reaping the child.
@@ -423,12 +379,8 @@ fn the_lsm_program_keeps_the_verdict_of_an_earlier_bpf_program() {
         assert_eq!(info.program_id(), id, "{what}");
     }
 
-    let origin_fd = {
-        let Map::Unsupported(origin) = sensor.ebpf().map("origin").expect("origin map") else {
-            panic!("origin is not a task storage map");
-        };
-        origin.fd().as_fd().as_raw_fd()
-    };
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let mut run = 0;
     let cases = [
         ("denied, enrolled", -libc::EPERM, true, libc::EPERM),
         ("denied, not enrolled", -libc::EPERM, false, libc::EPERM),
@@ -440,7 +392,8 @@ fn the_lsm_program_keeps_the_verdict_of_an_earlier_bpf_program() {
         let mut verdict: HashMap<&mut MapData, u32, i32> =
             HashMap::try_from(ebpf.map_mut("verdict").expect("verdict map")).expect("verdict hash");
         for (what, want, enrolled, expect) in cases {
-            let e = child_send(&mut verdict, want, enrolled.then_some(origin_fd));
+            run += 1;
+            let e = child_send(&mut verdict, want, enrolled.then_some((&origins, run)));
             let seen = may_send_verdicts(&mut sensor);
             show(&format!(
                 "test program attached {deciding} the sensor decides {want}, {what}: send errno {e}; sensor saw verdicts {seen:?}"

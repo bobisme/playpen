@@ -4,15 +4,28 @@
 // it with aya, attaches every program and pins the maps and links.
 //
 // The programs are the completion hooks the claims of 14.17 rely on, as S05 and S07 attached them on
-// 7.3.6. Every program only observes: tracing programs return 0, and the LSM program returns the
-// verdict it was given. A program emits one record for a task that has an
-// origin in task storage (`origin`), with the run's next sequence number taken before the ring
-// reservation (S08). Origin propagation (task_alloc, task_newtask, task_free), the guard, the mapping
-// refusals and the kill iterator are added by their own bones; each effect bone refines the fields
-// of its family.
+// 7.3.6, and the origin propagation of S06 (14.13, bn-6awx). A program emits one record for a task
+// that has an origin in task storage (`origin`), with the run's next sequence number taken before the
+// ring reservation (S08). The guard, the mapping refusals and the kill iterator are added by their own
+// bones; each effect bone refines the fields of its family.
+//
+// Origin (S06). The service enrolls a run's root by writing its origin into task storage through a
+// pidfd (src/observer/origin.rs). `lsm/task_alloc` copies the creator's origin into the child's task
+// storage and adds the child to the live-lineage map, or refuses the task with -ENOMEM when either
+// cannot be had: a run task without origin is never created. `tp_btf/task_newtask` is the second stage:
+// the child's pidfs inode, PID namespace and own initial cgroup, and the mark that it ran. It is a
+// tracing program, so the kernel can skip it (a recursion miss, read by the loader as loss);
+// `lsm/task_free`, which is not guarded that way, reports each task without the mark, by the pidfs inode
+// `tp_btf/sched_process_exit` stored for it.
 //
 // The section name of each program is the attach point: "KIND/TARGET", read by the loader. A
 // program whose target the kernel lacks makes the load refuse, naming the program.
+//
+// build/sensor.rs also compiles this file with SENSOR_TEST into test-only objects that only the guest
+// tests embed: a live-lineage map of 64 entries and a `tcfg` map that fails the storage or skips the
+// second stage for the tasks one thread group creates; with SENSOR_PLANT_SKIP_THREADS as well, a
+// sensor that gives threads no origin, which the attribution check must catch. The released object is
+// built without SENSOR_TEST: it has the full lineage map and no `tcfg` (a unit test in load.rs checks).
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -34,6 +47,7 @@ enum {
 	K_BPRM_EXECVE = 50, K_SCHED_EXEC,
 	K_UDP_ENTRY = 60, K_UDP, K_UNIX_MAY_SEND, K_UNIX_DGRAM, K_TCP, K_UNIX_STREAM,
 	K_CGROUP_ATTACH = 70,
+	K_TASK_NEW = 80, K_TASK_REFUSED, K_TASK_UNSTAGED,
 };
 
 struct ev {
@@ -60,19 +74,46 @@ struct rcnt {
 	u64 loss_reserve;
 	u64 loss_insert;
 	u64 stage2_missed;
-	u64 pad[3];
+	u64 refuse_storage;
+	u64 pad[2];
 };
 
-// Origin in task storage (S06): set at enrollment and propagated by the origin bone.
+// Origin in task storage (S06), set by enrollment for a run's root and by task_alloc for every task
+// it creates. birth: a number the sensor gives each task it propagates to, counting from 1 in a load;
+// a root's is ROOT_BIRTH | its pidfs inode, given at enrollment. parent_birth: the creator's birth.
+// pidfs: the task's pidfs inode, from the second stage (or enrollment, for a root); 0 until then.
 struct origin {
 	u64 run, birth, parent_birth, pidfs;
 	u32 flags, pad;
 };
 
+#define O_ROOT 2    // enrolled by the service, not created by a run task
+#define O_STAGE2 4  // the second stage ran for this task
+#define O_COUNTED 8 // counted in its run's live count (and, unless a root, in the lineage map)
+
+#define ENOMEM 12
+#define TASK_NEW 0x00000800 // include/linux/sched.h: created, never woken
+
+// Live lineage (S06): one entry per live task the sensor propagated an origin to, keyed by birth.
+// An ordinary hash, preallocated at load and never evicting: a full map refuses the next task. Its
+// size is the supported live lineage of the host, every run together: 65,536 tasks, 96 bytes an entry
+// (6,292,704 bytes measured in S06). Roots are not in it.
+#ifndef LINEAGE_ENTRIES
+#ifdef SENSOR_TEST
+#define LINEAGE_ENTRIES 64
+#else
+#define LINEAGE_ENTRIES 65536
+#endif
+#endif
+struct lineage_entry {
+	u64 run, parent_birth, pidfs;
+};
+
 // cfg (array, u64): [C_EPOCH] the load's epoch, written by the loader before any program attaches.
 enum { C_EPOCH, C_N = 8 };
-// gc (array, u64): counters no run owns.
-enum { G_RESERVE_NORUN, G_N = 8 };
+// gc (array, u64): counters no run owns. G_BIRTHS: the last birth given. G_LINEAGE_KEPT: lineage
+// entries task_free failed to remove (the map's capacity shrinks by each).
+enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_N = 8 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -80,6 +121,55 @@ struct {
 	__type(key, int);
 	__type(value, struct origin);
 } origin SEC(".maps");
+
+// Run slots claimed by enrollment (src/observer/origin.rs): run -> the root's pidfs inode. Only
+// userspace uses it: an insert with BPF_NOEXIST is the atomic claim of a slot, shared by every
+// holder of the map, and only the claim's holder sets the run's live count or gives the claim back.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAXRUN);
+	__type(key, u32);
+	__type(value, u64);
+} runs SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, LINEAGE_ENTRIES);
+	__type(key, u64);
+	__type(value, struct lineage_entry);
+} lineage SEC(".maps");
+
+#ifdef SENSOR_TEST
+// tcfg (array, u64), test builds only: [T_FAIL_STORAGE] a thread group ID whose new tasks get no task
+// storage; [T_SKIP_STAGE2] one whose new tasks skip the second stage; [T_SLOW_FREE] one whose
+// task_free spins between removing the lineage entry and the rest, to widen that window.
+enum { T_FAIL_STORAGE, T_SKIP_STAGE2, T_SLOW_FREE, T_N = 4 };
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, T_N);
+	__type(key, u32);
+	__type(value, u64);
+} tcfg SEC(".maps");
+
+static __always_inline int test_current_is(u32 k)
+{
+	u64 *v = bpf_map_lookup_elem(&tcfg, &k);
+	return v && *v && *v == bpf_get_current_pid_tgid() >> 32;
+}
+
+static long test_spin(u32 i, void *ctx)
+{
+	return 0;
+}
+
+static __always_inline void test_slow_free(struct task_struct *t)
+{
+	u32 k = T_SLOW_FREE;
+	u64 *v = bpf_map_lookup_elem(&tcfg, &k);
+	if (v && *v && *v == (u64)BPF_CORE_READ(t, tgid))
+		bpf_loop(1 << 22, test_spin, NULL, 0);
+}
+#endif
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -542,11 +632,13 @@ int BPF_PROG(x_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int
 	return 0;
 }
 
-// An LSM program gets the verdict of the BPF LSM programs before it as its last argument, `ret`,
-// and its own return value replaces it. Every LSM program here only observes, so every path
-// returns `ret` unchanged: returning 0 would overturn an earlier BPF denial, for every task
-// (cr-1bvl5w). The unit test `every_lsm_program_returns_the_verdict_it_was_given` in
-// src/observer/load.rs holds each lsm/ program of this file to that.
+// An LSM program on a hook that returns int gets the verdict of the BPF LSM programs before it as its
+// last argument, `ret`, and its own return value replaces it. Every such program here returns `ret`
+// unchanged on every path, except task_alloc's refusals, which return `ret ? ret : -ENOMEM`:
+// returning 0 would overturn an earlier BPF denial, for every task (cr-1bvl5w). A program on a void
+// hook (task_free) has no verdict to keep and returns 0, which the kernel ignores. The unit test
+// `every_lsm_program_returns_the_verdict_it_was_given` in src/observer/load.rs holds each lsm/
+// program of this file to that.
 SEC("lsm/unix_may_send")
 int BPF_PROG(unix_may_send, struct socket *sock, struct socket *other, int ret)
 {
@@ -600,5 +692,181 @@ int BPF_PROG(cgroup_attach_task, struct cgroup *dst, const char *path, struct ta
 	e->a2 = threadgroup;
 	e->a3 = bpf_get_current_pid_tgid() >> 32;
 	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// ---- origin (S06, S08) ----
+
+// The PID namespace ID (NS_GET_ID) of a namespace: `ns_id` is in an anonymous member of ns_common,
+// which vmlinux.h cannot name without -fms-extensions; CO-RE finds the field by its name.
+struct ns_common___pp {
+	struct {
+		u64 ns_id;
+	};
+} __attribute__((preserve_access_index));
+struct pid_namespace___pp {
+	struct ns_common___pp ns;
+} __attribute__((preserve_access_index));
+
+static __always_inline u64 pidfs_of(struct task_struct *t)
+{
+	struct pid *p = BPF_CORE_READ(t, thread_pid);
+	return p ? BPF_CORE_READ(p, ino) : 0;
+}
+
+// A refused task: a record of the creator (its origin and identity), a1 the reason (1: no task
+// storage, 2: no lineage entry), a2 the clone flags, ret -ENOMEM.
+static __always_inline void refused(struct origin *po, struct task_struct *cur, u64 why, u64 clone_flags)
+{
+	struct ev *e = reserve(K_TASK_REFUSED, po, cur);
+	if (!e)
+		return;
+	e->pidfs = pidfs_of(cur);
+	e->ret = -ENOMEM;
+	e->a1 = why;
+	e->a2 = clone_flags;
+	bpf_ringbuf_submit(e, 0);
+}
+
+// The creator's origin passes to every task it creates: processes, threads, io_uring workers. The
+// verdict of the BPF programs before this one is kept: a task they refuse gets no origin, and every
+// return keeps a nonzero `ret`. This program refuses with -ENOMEM only when the child's storage or
+// its lineage entry cannot be had (S06).
+SEC("lsm/task_alloc")
+int BPF_PROG(task_alloc, struct task_struct *task, unsigned long clone_flags, int ret)
+{
+	if (ret)
+		return ret;
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct origin *po = origin_of(cur);
+	if (!po)
+		return ret;
+#ifdef SENSOR_PLANT_SKIP_THREADS
+	if (clone_flags & 0x00010000 /* CLONE_THREAD */)
+		return ret;
+#endif
+	u64 run = po->run, pbirth = po->birth;
+	struct rcnt *c = runc(run);
+	struct origin *co = NULL;
+#ifdef SENSOR_TEST
+	if (!test_current_is(T_FAIL_STORAGE))
+#endif
+		co = bpf_task_storage_get(&origin, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!co) {
+		if (c)
+			__sync_fetch_and_add(&c->refuse_storage, 1);
+		refused(po, cur, 1, clone_flags);
+		return ret ? ret : -ENOMEM;
+	}
+	u32 bk = G_BIRTHS;
+	u64 *births = bpf_map_lookup_elem(&gc, &bk);
+	u64 birth = births ? __sync_fetch_and_add(births, 1) + 1 : 0;
+	struct lineage_entry l = {.run = run, .parent_birth = pbirth};
+	if (!birth || bpf_map_update_elem(&lineage, &birth, &l, BPF_NOEXIST)) {
+		bpf_task_storage_delete(&origin, task);
+		if (c)
+			__sync_fetch_and_add(&c->loss_insert, 1);
+		refused(po, cur, 2, clone_flags);
+		return ret ? ret : -ENOMEM;
+	}
+	co->run = run;
+	co->birth = birth;
+	co->parent_birth = pbirth;
+	co->pidfs = 0;
+	co->flags = O_COUNTED;
+	if (c)
+		__sync_fetch_and_add(&c->live, 1);
+	return ret;
+}
+
+// The second stage, once the child has its PID: its pidfs inode goes into its origin and lineage
+// entry, and a record names it. The record's pid, tgid, pidfs and cgid are the child's (cgid: its own
+// initial cgroup, which task_alloc cannot read, 14.13); a1 the clone flags, a2 the creator's pidfs
+// inode, a3 the ID of the child's PID namespace (NS_GET_ID), dev its PID in that namespace, ino the
+// namespace's level.
+SEC("tp_btf/task_newtask")
+int BPF_PROG(task_newtask, struct task_struct *task, u64 clone_flags)
+{
+	struct origin *o = origin_of(task);
+	if (!o)
+		return 0;
+#ifdef SENSOR_TEST
+	if (test_current_is(T_SKIP_STAGE2))
+		return 0;
+#endif
+	struct pid *p = BPF_CORE_READ(task, thread_pid);
+	o->pidfs = p ? BPF_CORE_READ(p, ino) : 0;
+	o->flags |= O_STAGE2;
+	struct lineage_entry *l = bpf_map_lookup_elem(&lineage, &o->birth);
+	if (l)
+		l->pidfs = o->pidfs;
+	struct ev *e = reserve(K_TASK_NEW, o, task);
+	if (!e)
+		return 0;
+	e->a1 = clone_flags;
+	e->a2 = pidfs_of(bpf_get_current_task_btf());
+	if (p) {
+		unsigned int level = BPF_CORE_READ(p, level);
+		struct upid up = {};
+		bpf_probe_read_kernel(&up, sizeof(up), &p->numbers[level & 31]);
+		e->dev = (u32)up.nr;
+		e->ino = level;
+		if (up.ns)
+			e->a3 = BPF_CORE_READ((struct pid_namespace___pp *)up.ns, ns.ns_id);
+	}
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+// A task without the second stage's mark still has its PID when it exits: its pidfs inode goes into
+// its origin here, for task_free's incident. By task_free the kernel has detached the PID
+// (release_task clears task->thread_pid; measured on 7.3.6, bn-6awx). This is a tracing program too,
+// so it can be skipped as well; each skip is a recursion miss, which is loss already.
+SEC("tp_btf/sched_process_exit")
+int BPF_PROG(sched_process_exit, struct task_struct *task)
+{
+	struct origin *o = origin_of(task);
+	if (o && !(o->flags & O_STAGE2) && !o->pidfs)
+		o->pidfs = pidfs_of(task);
+	return 0;
+}
+
+// A void hook: the kernel ignores the return value, and there is no verdict to keep. Removes the
+// task's lineage entry and counts its run's live tasks down, as its last write: a collector that
+// reads a live count of 0 then finds every count and record of the run's tasks (the closure fence of
+// S08), the incident below included. A task that ran without its second stage
+// is reported: the run, birth and parent birth, and in pidfs its pidfs inode, read from
+// task->thread_pid if the kernel still has it, else the one sched_process_exit stored (0 when that
+// was skipped too). A task still TASK_NEW never ran: its creation failed after task_alloc (a pids
+// limit, a fatal signal), and it is not reported.
+SEC("lsm/task_free")
+int BPF_PROG(task_free, struct task_struct *task)
+{
+	struct origin *o = origin_of(task);
+	if (!o)
+		return 0;
+	struct rcnt *c = runc(o->run);
+	u32 counted = o->flags & O_COUNTED;
+	if (counted) {
+		o->flags &= ~O_COUNTED;
+		if (!(o->flags & O_ROOT) && bpf_map_delete_elem(&lineage, &o->birth))
+			bump(&gc, G_LINEAGE_KEPT);
+	}
+#ifdef SENSOR_TEST
+	test_slow_free(task);
+#endif
+	if (!(o->flags & (O_STAGE2 | O_ROOT)) && BPF_CORE_READ(task, __state) != TASK_NEW) {
+		if (c)
+			__sync_fetch_and_add(&c->stage2_missed, 1);
+		struct ev *e = reserve(K_TASK_UNSTAGED, o, task);
+		if (e) {
+			u64 pidfs = pidfs_of(task);
+			e->pidfs = pidfs ? pidfs : o->pidfs;
+			e->cgid = 0; // the task's cgroups are released before task_free
+			bpf_ringbuf_submit(e, 0);
+		}
+	}
+	if (counted && c)
+		__sync_fetch_and_add(&c->live, -1);
 	return 0;
 }
