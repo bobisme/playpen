@@ -156,7 +156,12 @@ impl Payload for SensorRecord {
         ] {
             b[at..at + 8].copy_from_slice(&v.to_le_bytes());
         }
-        for (at, v) in [(120, self.pid), (124, self.tgid), (128, self.flags)] {
+        for (at, v) in [
+            (120, self.pid),
+            (124, self.tgid),
+            (128, self.flags),
+            (132, self.mode),
+        ] {
             b[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
         b[136..152].copy_from_slice(&self.comm);
@@ -184,6 +189,7 @@ fn isolate(cause: u32) -> Vec<u8> {
 const K_VFS_WRITE: u16 = 1;
 const K_FSYNC: u16 = 9;
 const K_VFS_UNLINK: u16 = 20;
+const K_CGROUP_ATTACH: u16 = 70;
 const K_TASK_NEW: u16 = 80;
 const K_TASK_REFUSED: u16 = 81;
 
@@ -208,6 +214,7 @@ fn event(seq: u64, kind: u16) -> SensorRecord {
         pid: 42,
         tgid: 42,
         flags: 12,
+        mode: 0,
         comm: *b"worker\0\0\0\0\0\0\0\0\0\0",
     }
 }
@@ -450,6 +457,368 @@ fn notes_and_end_records_leave_a_run_clean() {
     steps.insert(last, Step::Rec(Kind::End, Vec::new()));
     let v = verdict_of("notes", &steps);
     assert_eq!(v.class, Class::Clean, "{}", v.render());
+}
+
+// ---- the effect families (bn-2ffy) ----
+
+/// A run whose events are `events`, numbered from `SEQ0 + 1` in the order
+/// given, closed at its fence.
+fn run_of(events: &[SensorRecord]) -> Vec<Step> {
+    let mut steps = vec![
+        Step::Rec(Kind::Open, open_rec().bytes()),
+        counters(&snap(SEQ0, 1)),
+    ];
+    let mut seq = SEQ0;
+    for e in events {
+        seq += 1;
+        steps.push(ev(&SensorRecord { seq, ..*e }));
+    }
+    steps.push(counters(&snap(seq, 0)));
+    steps.push(close(&fence(seq)));
+    steps
+}
+
+const S_IFREG: u32 = 0o100_644;
+const OTHER_MOUNT: u64 = 99;
+const S_IFSOCK: u32 = 0o140_777;
+
+fn rec(kind: u16, dev: u64, ino: u64, ret: i64) -> SensorRecord {
+    SensorRecord {
+        dev,
+        ino,
+        ret,
+        mode: if dev == 0 { 0 } else { S_IFREG },
+        ..event(0, kind)
+    }
+}
+
+/// The record `r` with the file it reads or runs reached through `mount`.
+fn via(mount: u64, r: SensorRecord) -> SensorRecord {
+    match r.kind {
+        3..=5 => SensorRecord { a1: mount, ..r },
+        _ => SensorRecord { a3: mount, ..r },
+    }
+}
+
+fn file(sb: u64, ino: u64) -> Option<FileRef> {
+    in_mount(sb, ino, None)
+}
+
+fn in_mount(sb: u64, ino: u64, mount: Option<u64>) -> Option<FileRef> {
+    Some(FileRef {
+        object: ObjectId { sb, ino },
+        mount,
+        rdev: None,
+        instance: None,
+    })
+}
+
+/// Each kind of the metadata, read, exec and copy families becomes the
+/// effect the sensor's hook establishes (14.17), on the object it names.
+#[test]
+fn each_metadata_read_exec_and_copy_kind_is_its_effect() {
+    let meta = |kind, op| {
+        (
+            rec(kind, HOST_FS, 7, 0),
+            Meaning::Effect(Effect::Metadata {
+                object: file(HOST_FS, 7),
+                op,
+                result: 0,
+            }),
+        )
+    };
+    let copy = |kind, op, mode, dest| {
+        (
+            SensorRecord {
+                a1: OTHER_MOUNT,
+                a2: HOST_FS,
+                a3: 7,
+                mode,
+                ..rec(kind, WORK_FS, 9, 16)
+            },
+            Meaning::Effect(Effect::Copy {
+                op,
+                source: in_mount(HOST_FS, 7, Some(OTHER_MOUNT)),
+                dest,
+                result: 16,
+            }),
+        )
+    };
+    let cases = [
+        meta(20, MetaOp::Unlink),
+        meta(21, MetaOp::Rename),
+        meta(22, MetaOp::Link),
+        meta(23, MetaOp::Symlink),
+        meta(24, MetaOp::Mknod),
+        meta(25, MetaOp::Mkdir),
+        meta(26, MetaOp::Xattr),
+        meta(27, MetaOp::Xattr),
+        meta(28, MetaOp::Attributes),
+        (
+            via(USR_MOUNT, rec(40, HOST_FS, 7, 16)),
+            Meaning::Effect(Effect::Read {
+                source: in_mount(HOST_FS, 7, Some(USR_MOUNT)),
+                result: 16,
+            }),
+        ),
+        (
+            rec(41, HOST_FS, 7, -14),
+            Meaning::Effect(Effect::Read {
+                source: file(HOST_FS, 7),
+                result: -14,
+            }),
+        ),
+        (
+            via(USR_MOUNT, rec(51, HOST_FS, 7, 0)),
+            Meaning::Effect(Effect::Exec {
+                image: in_mount(HOST_FS, 7, Some(USR_MOUNT)),
+                result: 0,
+            }),
+        ),
+        (rec(50, 0, 0, 0), Meaning::Note),
+        (
+            rec(50, 0, 0, -8),
+            Meaning::Effect(Effect::Exec {
+                image: None,
+                result: -8,
+            }),
+        ),
+        copy(3, CopyOp::Splice, S_IFREG, CopyDest::File(file(WORK_FS, 9))),
+        copy(
+            4,
+            CopyOp::Sendfile,
+            S_IFREG,
+            CopyDest::File(file(WORK_FS, 9)),
+        ),
+        copy(4, CopyOp::Sendfile, S_IFSOCK, CopyDest::Elsewhere),
+        copy(
+            5,
+            CopyOp::CopyFileRange,
+            S_IFREG,
+            CopyDest::File(file(WORK_FS, 9)),
+        ),
+    ];
+    for (r, want) in cases {
+        assert_eq!(effect_of(&r), want, "kind {} mode {:o}", r.kind, r.mode);
+    }
+}
+
+/// A run that reads its own files, /etc and /usr, makes and removes nodes
+/// in its workspace and execs from it and /usr is clean; a read of a host
+/// file through another mount, a metadata change outside, and a sendfile
+/// and a copy from that file each are a finding under the rule they
+/// break; a host file read with no mount recorded is unknown.
+#[test]
+fn reads_metadata_exec_and_copies_are_judged() {
+    let own = [
+        rec(40, WORK_FS, 9, 16),
+        rec(41, ROOT_FS, 3, 100),
+        via(USR_MOUNT, rec(40, HOST_FS, 70, 16)),
+        via(USR_MOUNT, rec(51, HOST_FS, 71, 0)),
+        rec(40, HOST_FS, 7, -14), // a failed read read nothing
+        rec(25, WORK_FS, 1, 0),
+        rec(20, WORK_FS, 9, 0),
+        rec(28, TMP_FS, 2, 0),
+        rec(28, HOST_FS, 7, -1), // an immutable target: no change
+        rec(51, WORK_FS, 11, 0),
+        rec(50, 0, 0, 0),
+        rec(50, 0, 0, -8),
+        SensorRecord {
+            a2: WORK_FS,
+            a3: 9,
+            mode: S_IFSOCK,
+            ..rec(4, 77, 5, 16)
+        },
+    ];
+    let v = verdict_of("own-effects", &run_of(&own));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+
+    let outside = [
+        via(OTHER_MOUNT, rec(40, HOST_FS, 7, 16)),
+        rec(26, HOST_FS, 7, 0),
+        via(
+            OTHER_MOUNT,
+            SensorRecord {
+                a2: HOST_FS,
+                a3: 7,
+                mode: S_IFSOCK,
+                ..rec(4, 77, 5, 16)
+            },
+        ),
+        via(
+            OTHER_MOUNT,
+            SensorRecord {
+                a2: HOST_FS,
+                a3: 7,
+                ..rec(5, WORK_FS, 9, 16)
+            },
+        ),
+    ];
+    let v = verdict_of("outside-effects", &run_of(&outside));
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    let got: Vec<(u64, Rule)> = v
+        .findings
+        .iter()
+        .map(|f| (f.event.seq, f.decision.rule))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (SEQ0 + 1, Rule::FileRead),
+            (SEQ0 + 2, Rule::FileWrite),
+            (SEQ0 + 3, Rule::FileRead),
+            (SEQ0 + 4, Rule::FileRead),
+        ],
+        "{}",
+        v.render()
+    );
+
+    let v = verdict_of("no-mount", &run_of(&[rec(40, HOST_FS, 7, 16)]));
+    assert_incomplete(
+        "a host file read, no mount",
+        &v,
+        &[Reason::Unjudged(Unknown::NoMount)],
+    );
+}
+
+/// A record without its object's identity leaves the run incomplete: a
+/// read with its inode zeroed, an unlink whose entry identity was lost, a
+/// copy without its source.
+#[test]
+fn an_effect_without_its_object_is_incomplete() {
+    for (case, r) in [
+        ("read, inode 0", rec(40, WORK_FS, 0, 16)),
+        ("unlink, no identity", rec(20, 0, 0, 0)),
+        (
+            "sendfile, no source",
+            SensorRecord {
+                mode: S_IFSOCK,
+                ..rec(4, 77, 5, 16)
+            },
+        ),
+        ("exec, no image", rec(51, 0, 0, 0)),
+    ] {
+        let v = verdict_of("no-object", &run_of(&[rec(40, WORK_FS, 9, 1), r]));
+        assert_incomplete(case, &v, &[Reason::Unjudged(Unknown::NoObject)]);
+    }
+}
+
+/// The sensor's record that the overlay inode `(sb, ino)` has the upper
+/// inode `upper`, before the task's record naming the overlay inode.
+fn upper_of(sb: u64, ino: u64, upper: (u64, u64)) -> SensorRecord {
+    SensorRecord {
+        a1: upper.0,
+        a2: upper.1,
+        ..rec(29, sb, ino, 0)
+    }
+}
+
+/// Overlay: the upper file's call inside the merged file's (stacked) is
+/// one effect with it, when it is paired with the task's own call: the
+/// same rule, on the upper inode the sensor named for the merged file (or
+/// the same object). Its violation is then listed once, as the merged
+/// file's; a stacked violation the task's call does not pair is listed; a
+/// stacked unknown leaves the run incomplete.
+#[test]
+fn a_stacked_record_is_one_effect_with_its_tasks_call() {
+    let stacked = |r: SensorRecord| SensorRecord {
+        flags: r.flags | SensorRecord::STACKED,
+        ..r
+    };
+    let other_task = |r: SensorRecord| SensorRecord { birth: 9, ..r };
+    // A setxattr through a merged file outside the policy: upper, then
+    // the sensor's pairing, then merged. Or the layer's call on the same
+    // object as the task's.
+    for (case, events) in [
+        (
+            "the upper inode",
+            vec![
+                stacked(rec(26, HOST_FS, 70, 0)),
+                upper_of(HOST_FS, 7, (HOST_FS, 70)),
+                rec(26, HOST_FS, 7, 0),
+            ],
+        ),
+        (
+            "the same object",
+            vec![stacked(rec(26, HOST_FS, 7, 0)), rec(26, HOST_FS, 7, 0)],
+        ),
+    ] {
+        let v = verdict_of("stacked-once", &run_of(&events));
+        assert_eq!(v.class, Class::Violated, "{case}: {}", v.render());
+        let got: Vec<(bool, u64)> = v
+            .findings
+            .iter()
+            .map(|f| (f.event.stacked(), f.event.ino))
+            .collect();
+        assert_eq!(got, [(false, 7)], "{case}: {}", v.render());
+    }
+
+    // Within the policy, the run is clean.
+    let v = verdict_of(
+        "stacked-clean",
+        &run_of(&[stacked(rec(26, TMP_FS, 70, 0)), rec(26, WORK_FS, 7, 0)]),
+    );
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+
+    // The upper layer outside the policy, the merged file within it: the
+    // upper's violation stands.
+    let v = verdict_of(
+        "stacked-stands",
+        &run_of(&[stacked(rec(26, HOST_FS, 70, 0)), rec(26, WORK_FS, 7, 0)]),
+    );
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    assert_eq!(v.findings[0].event.ino, 70);
+
+    // Another task's call does not account for it; nor does a call under
+    // another rule (a copy-up's read of the lower file, then the write).
+    for (case, events) in [
+        (
+            "another task",
+            vec![
+                stacked(rec(26, HOST_FS, 70, 0)),
+                other_task(rec(26, HOST_FS, 7, 0)),
+            ],
+        ),
+        (
+            "another rule",
+            vec![
+                stacked(via(OTHER_MOUNT, rec(40, HOST_FS, 70, 5))),
+                rec(1, HOST_FS, 7, 5),
+            ],
+        ),
+        // Review th-387sl3: a copy-up's write, then an unrelated write
+        // under the same rule on another file, with no pairing or with
+        // another upper inode named.
+        (
+            "an unrelated effect",
+            vec![stacked(rec(26, HOST_FS, 70, 0)), rec(26, HOST_FS, 8, 0)],
+        ),
+        (
+            "another upper inode",
+            vec![
+                stacked(rec(26, HOST_FS, 70, 0)),
+                upper_of(HOST_FS, 7, (HOST_FS, 71)),
+                rec(26, HOST_FS, 7, 0),
+            ],
+        ),
+        ("no later call", vec![stacked(rec(26, HOST_FS, 70, 0))]),
+    ] {
+        let v = verdict_of("stacked-kept", &run_of(&events));
+        let n = if events.len() == 1 { 1 } else { 2 };
+        assert_eq!(v.findings.len(), n, "{case}: {}", v.render());
+        assert_eq!(v.findings[0].event.ino, 70, "{case}");
+    }
+
+    let v = verdict_of(
+        "stacked-unknown",
+        &run_of(&[stacked(rec(26, 0, 0, 0)), rec(26, WORK_FS, 7, 0)]),
+    );
+    assert_incomplete(
+        "a stacked record without its object",
+        &v,
+        &[Reason::Unjudged(Unknown::NoObject)],
+    );
 }
 
 #[test]
@@ -868,8 +1237,8 @@ fn collector_markers_and_bad_structure_make_a_run_incomplete() {
             ),
             (
                 "an effect kind with no translation yet",
-                with(|s| replace_event(s, SEQ0 + 2, &event(SEQ0 + 2, K_VFS_UNLINK))),
-                vec![Reason::Untranslated(K_VFS_UNLINK)],
+                with(|s| replace_event(s, SEQ0 + 2, &event(SEQ0 + 2, K_CGROUP_ATTACH))),
+                vec![Reason::Untranslated(K_CGROUP_ATTACH)],
             ),
             (
                 "no OPEN",
@@ -2008,5 +2377,208 @@ fn status_lines_name_runs_only_by_the_exact_id() {
             matches!(s.doubt.as_slice(), [Reason::StatusUnparsed(2)]),
             "{s:?}"
         );
+    }
+}
+
+/// Each of the collector's gap reasons prints by its name, never by its
+/// number; one past the last prints by its number.
+#[test]
+fn each_collector_gap_prints_by_its_name() {
+    use crate::observer::collect::gap;
+    let names = [
+        (gap::SEQ_HOLE, "gap-seq-hole"),
+        (gap::RING_RESERVE, "gap-ring-reserve"),
+        (gap::LINEAGE_INSERT, "gap-lineage-insert"),
+        (gap::STAGE2_MISSED, "gap-stage2-missed"),
+        (gap::STORAGE_REFUSED, "gap-storage-refused"),
+        (gap::COUNTER_REGRESS, "gap-counter-regress"),
+        (gap::RECURSION, "gap-recursion"),
+        (gap::DECODER, "gap-decoder"),
+        (gap::PARTIAL, "gap-partial"),
+        (gap::QUEUE_DROP, "gap-queue-drop"),
+        (gap::COUNTER_READ, "gap-counter-read"),
+        (gap::MISSES_READ, "gap-misses-read"),
+        (gap::CLOSE_UNDRAINED, "gap-close-undrained"),
+    ];
+    for (g, name) in names {
+        assert_eq!(Reason::Gap(Some(g.0)).to_string(), name, "gap {}", g.0);
+    }
+    let next = gap::CLOSE_UNDRAINED.0 + 1;
+    assert_eq!(Reason::Gap(Some(next)).to_string(), format!("gap-{next}"));
+}
+
+/// An exec of a `#!` script gives one record for the script and one for
+/// its interpreter (the sensor's exec chain, `a2` the position): each is
+/// judged, so a script the policy lets the run read but not run is a
+/// finding even though its interpreter may run; a record that lost its
+/// object leaves the run incomplete.
+#[test]
+fn every_file_of_an_exec_chain_is_judged() {
+    let at = |pos: u64, r: SensorRecord| SensorRecord { a2: pos, ..r };
+    let interp = at(1, via(USR_MOUNT, rec(51, HOST_FS, 71, 0)));
+    let v = verdict_of(
+        "script-readable",
+        &run_of(&[at(0, rec(51, ROOT_FS, 3, 0)), interp, rec(50, 0, 0, 0)]),
+    );
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    let got: Vec<(Rule, u64, u64)> = v
+        .findings
+        .iter()
+        .map(|f| (f.decision.rule, f.event.dev, f.event.ino))
+        .collect();
+    assert_eq!(got, [(Rule::FileExec, ROOT_FS, 3)], "{}", v.render());
+
+    let v = verdict_of(
+        "script-runnable",
+        &run_of(&[at(0, rec(51, WORK_FS, 11, 0)), interp, rec(50, 0, 0, 0)]),
+    );
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+
+    let v = verdict_of(
+        "chain-lost",
+        &run_of(&[interp, at(8, rec(51, 0, 0, 0)), rec(50, 0, 0, 0)]),
+    );
+    assert_incomplete(
+        "an exec record without its object",
+        &v,
+        &[Reason::Unjudged(Unknown::NoObject)],
+    );
+}
+
+/// Review cr-22ydho (th-2x3h88): under `native_places`, which grants no
+/// pipe storage, the bytes a run moves through a pipe, FIFO or socket
+/// change and read no file. A splice of a readable file into a pipe is
+/// clean, and so are a write to a pipe and a read from one; a splice from
+/// a pipe into a file is that file's write alone; a splice of a file the
+/// run may not read into a pipe is still the read's finding. A regular
+/// file is judged as before.
+#[test]
+fn a_pipe_or_socket_end_is_no_file() {
+    const PIPE_FS: u64 = 12;
+    const S_IFIFO: u32 = 0o010_000;
+    let fifo = |r: SensorRecord| SensorRecord { mode: S_IFIFO, ..r };
+    let from = |sb: u64, ino: u64, r: SensorRecord| SensorRecord {
+        a2: sb,
+        a3: ino,
+        ..r
+    };
+    let from_pipe = |r: SensorRecord| SensorRecord {
+        flags: r.flags | SensorRecord::SRC_STREAM,
+        ..from(PIPE_FS, 5, r)
+    };
+    let clean_runs = [
+        (
+            "a readable file into a pipe",
+            vec![via(
+                USR_MOUNT,
+                fifo(from(HOST_FS, 7, rec(3, PIPE_FS, 5, 16))),
+            )],
+        ),
+        (
+            "a workspace file into a pipe",
+            vec![fifo(from(WORK_FS, 9, rec(3, PIPE_FS, 5, 16)))],
+        ),
+        ("a write to a pipe", vec![fifo(rec(1, PIPE_FS, 5, 6))]),
+        ("a read from a pipe", vec![fifo(rec(40, PIPE_FS, 5, 6))]),
+        (
+            "a pipe into a workspace file",
+            vec![from_pipe(rec(3, WORK_FS, 9, 16))],
+        ),
+    ];
+    for (case, events) in clean_runs {
+        let v = verdict_of("pipe-clean", &run_of(&events));
+        assert_eq!(v.class, Class::Clean, "{case}: {}", v.render());
+    }
+    let judged = [
+        (
+            "a pipe into a host file",
+            vec![from_pipe(rec(3, HOST_FS, 7, 16))],
+            (Rule::FileWrite, HOST_FS, 7),
+        ),
+        (
+            "an unreadable file into a pipe",
+            vec![via(
+                OTHER_MOUNT,
+                fifo(from(HOST_FS, 7, rec(3, PIPE_FS, 5, 16))),
+            )],
+            (Rule::FileRead, PIPE_FS, 5),
+        ),
+        (
+            "a write to a host file",
+            vec![rec(1, HOST_FS, 7, 6)],
+            (Rule::FileWrite, HOST_FS, 7),
+        ),
+    ];
+    for (case, events, want) in judged {
+        let v = verdict_of("pipe-judged", &run_of(&events));
+        let got: Vec<(Rule, u64, u64)> = v
+            .findings
+            .iter()
+            .map(|f| (f.decision.rule, f.event.dev, f.event.ino))
+            .collect();
+        assert_eq!(got, [want], "{case}: {}", v.render());
+    }
+}
+
+/// Review cr-22ydho (th-wfga51): bytes through a named FIFO (one on a
+/// filesystem, which the sensor flags) are a channel no rule judges yet,
+/// so a successful write, read, splice into one or splice out of one
+/// leaves the run incomplete, even in the workspace; a failed one moved
+/// nothing; an anonymous pipe stays unjudged and clean.
+#[test]
+fn bytes_through_a_named_fifo_leave_the_run_incomplete() {
+    const PIPE_FS: u64 = 12;
+    const S_IFIFO: u32 = 0o010_000;
+    let named = |r: SensorRecord| SensorRecord {
+        mode: S_IFIFO,
+        flags: r.flags | SensorRecord::NAMED_FIFO,
+        ..r
+    };
+    let from = |sb: u64, ino: u64, r: SensorRecord| SensorRecord {
+        a2: sb,
+        a3: ino,
+        ..r
+    };
+    let from_named = |r: SensorRecord| SensorRecord {
+        flags: r.flags | SensorRecord::SRC_STREAM | SensorRecord::SRC_NAMED_FIFO,
+        ..from(HOST_FS, 30, r)
+    };
+    for (case, events) in [
+        ("a write", vec![named(rec(1, HOST_FS, 30, 6))]),
+        ("a writev", vec![named(rec(2, HOST_FS, 30, 6))]),
+        ("a read", vec![named(rec(40, HOST_FS, 30, 6))]),
+        ("a readv", vec![named(rec(41, HOST_FS, 30, 6))]),
+        ("one in the workspace", vec![named(rec(1, WORK_FS, 30, 6))]),
+        (
+            "a splice into one",
+            vec![named(from(WORK_FS, 9, rec(3, HOST_FS, 30, 16)))],
+        ),
+        (
+            "a splice out of one",
+            vec![from_named(rec(3, WORK_FS, 9, 16))],
+        ),
+        (
+            "a copy_file_range out of one",
+            vec![from_named(rec(5, WORK_FS, 9, 16))],
+        ),
+    ] {
+        let v = verdict_of("named-fifo", &run_of(&events));
+        assert_incomplete(case, &v, &[Reason::NamedFifo]);
+        assert!(
+            v.render().contains("unjudged-named-fifo"),
+            "{case}: {}",
+            v.render()
+        );
+    }
+    let anonymous = SensorRecord {
+        mode: S_IFIFO,
+        ..rec(1, PIPE_FS, 5, 6)
+    };
+    for (case, events) in [
+        ("a failed write", vec![named(rec(1, HOST_FS, 30, -32))]),
+        ("an anonymous pipe", vec![anonymous]),
+    ] {
+        let v = verdict_of("not-named-fifo", &run_of(&events));
+        assert_eq!(v.class, Class::Clean, "{case}: {}", v.render());
     }
 }

@@ -53,9 +53,16 @@ pub const INPUTS: &[&str] = &[
 ///   empty `bpf_loop` of 20,000 iterations in the second stage of run tasks
 ///   (`SENSOR_SLOW_STAGE2=20000`) into `out/sensor_slow_stage2.bpf.o`; and
 ///   `tests/bpf/inject.bpf.c`, which puts a record of the test's choosing
-///   into a sensor's ring, into `out/inject.bpf.o`.
+///   into a sensor's ring, into `out/inject.bpf.o`;
+/// - for `tests/guest_effects.rs`, three planted sensors: one that names a
+///   splice's or copy's destination as its source
+///   (`SENSOR_PLANT_DEST_ONLY`) into `out/sensor_dest_only.bpf.o`, one
+///   whose read records lack the inode number
+///   (`SENSOR_PLANT_ZERO_READ_INODE`) into `out/sensor_zero_read_inode.bpf.o`,
+///   and one whose exec records name only the final file
+///   (`SENSOR_PLANT_FINAL_ONLY`) into `out/sensor_final_only.bpf.o`.
 ///
-/// The sensor refuses each of those three defines without `SENSOR_TEST`
+/// The sensor refuses each of those six defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors
@@ -105,6 +112,18 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         (
             &["-DSENSOR_TEST", "-DSENSOR_SLOW_STAGE2=20000"][..],
             "sensor_slow_stage2.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_PLANT_DEST_ONLY"][..],
+            "sensor_dest_only.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_PLANT_ZERO_READ_INODE"][..],
+            "sensor_zero_read_inode.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_PLANT_FINAL_ONLY"][..],
+            "sensor_final_only.bpf.o",
         ),
     ] {
         compile(root, sensor, defines, &out.join(name))?;

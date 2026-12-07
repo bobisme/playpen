@@ -233,6 +233,7 @@ fn record(epoch: u64, run: u64, seq: u64) -> SensorRecord {
         pid: 10,
         tgid: 10,
         flags: 2,
+        mode: 0o100_644,
         comm: *b"work\0\0\0\0\0\0\0\0\0\0\0\0",
     }
 }

@@ -708,6 +708,7 @@ mod tests {
             "fexit/__x64_sys_fsync",
             "fentry/__x64_sys_fdatasync",
             "fexit/__x64_sys_fdatasync",
+            "fentry/vfs_unlink",
             "fexit/vfs_unlink",
             "fexit/vfs_rename",
             "fexit/vfs_link",
@@ -719,6 +720,7 @@ mod tests {
             "fexit/notify_change",
             "fexit/vfs_read",
             "fexit/vfs_readv",
+            "fexit/do_open_execat",
             "fexit/bprm_execve",
             "tp_btf/sched_process_exec",
             "fentry/udp_sendmsg",
@@ -739,7 +741,7 @@ mod tests {
                 "{want} missing from {sections:?}"
             );
         }
-        assert_eq!(specs.len(), 36, "{sections:?}");
+        assert_eq!(specs.len(), 38, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();

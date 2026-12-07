@@ -23,6 +23,25 @@
 //! Arguments are compared on their low 32 bits, which is what the kernel
 //! reads for these (an `int`, or for `clone` its lower 32 bits).
 //!
+//! `--profile observed-native` adds to the baseline ([`observed_program`],
+//! docs/sandbox-plan.md 14.16, 14.17; bn-2ffy), each `EPERM`, the paths
+//! that complete an effect through no hook the observer has yet:
+//!
+//! - the `ioctl` requests that change file content or metadata, `FICLONE`,
+//!   `FICLONERANGE`, `FIDEDUPERANGE`, `FS_IOC_SETFLAGS` (with its 32-bit
+//!   spelling) and `FS_IOC_FSSETXATTR`; terminal and other requests stay
+//!   allowed;
+//! - `vmsplice`, which S07 measured completing into a FIFO without
+//!   `vfs_write`, and kernel AIO (`io_setup`, `io_submit`), whose `O_DIRECT`
+//!   writes can complete off the task;
+//! - `setsockopt(IPPROTO_UDP, UDP_CORK)`, since uncorking sends a datagram
+//!   through no `udp_sendmsg`; `sendmmsg`; and `sendto` or `sendmsg` with
+//!   `MSG_MORE` in its flags (`send` is `sendto` on `x86_64`). Seccomp cannot
+//!   tell a UDP socket from another, so `MSG_MORE` is refused on every
+//!   socket, as the plan says.
+//!
+//! `io_uring` is in the baseline already.
+//!
 //! Hand-written classic BPF with a small builder, not a filter crate: the
 //! program is about 110 instructions, follows the shell prototype's
 //! `mkfilter.c` one for one (docs/native-slice-prototype/, last in commit
@@ -69,8 +88,43 @@ const X32_BIT: u32 = 0x4000_0000;
 const CLONE_NAMESPACES: u32 = 0x7E02_0000;
 const TIOCSTI: u32 = 0x5412;
 const TIOCLINUX: u32 = 0x541C;
+
+/// The `ioctl` requests `observed-native` refuses (14.17).
+///
+/// A clone, a range clone or a deduplication changes a file's content, and
+/// the inode flags and extended attributes (immutable, append-only,
+/// project) its metadata, through no hook the observer measured.
+/// `include/uapi/linux/fs.h`.
+pub const OBSERVED_IOCTLS: [(&str, u32); 6] = [
+    ("FICLONE", 0x4004_9409),
+    ("FICLONERANGE", 0x4020_940D),
+    ("FIDEDUPERANGE", 0xC018_9436),
+    ("FS_IOC_SETFLAGS", 0x4008_6602),
+    ("FS_IOC32_SETFLAGS", 0x4004_6602),
+    ("FS_IOC_FSSETXATTR", 0x401C_5820),
+];
 /// `NETLINK_ROUTE`.
 const NETLINK_ROUTE: u32 = 0;
+/// `IPPROTO_UDP`, which is also `SOL_UDP`.
+const IPPROTO_UDP: u32 = 17;
+/// `UDP_CORK` (`include/uapi/linux/udp.h`).
+const UDP_CORK: u32 = 1;
+/// `MSG_MORE`.
+const MSG_MORE: u32 = 0x8000;
+
+/// The system calls `observed-native` refuses besides the baseline's.
+///
+/// `vmsplice` and kernel AIO go with the write family (bn-28xt),
+/// `sendmmsg` with the UDP family (bn-2f2p). The AIO calls that only use a
+/// context (`io_getevents`, `io_pgetevents`, `io_cancel`, `io_destroy`)
+/// stay allowed: without `io_setup` the run has no context (a new
+/// process image starts with none), so they can only fail.
+pub const OBSERVED_CALLS: [(&str, libc::c_long); 4] = [
+    ("vmsplice", libc::SYS_vmsplice),
+    ("io_setup", libc::SYS_io_setup),
+    ("io_submit", libc::SYS_io_submit),
+    ("sendmmsg", libc::SYS_sendmmsg),
+];
 
 /// One instruction, as `struct sock_filter`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,6 +222,33 @@ fn nr(n: libc::c_long) -> u32 {
 /// refused there, not run without its filter.
 #[cfg(target_arch = "x86_64")]
 pub fn program() -> Result<Vec<Insn>, String> {
+    Ok(build(&[], false))
+}
+
+/// The program of `--profile observed-native`.
+///
+/// The baseline, refusing as well, with `EPERM`, each path that completes
+/// an effect through no hook the observer has: the `ioctl` requests of [`OBSERVED_IOCTLS`], the
+/// calls of [`OBSERVED_CALLS`], `setsockopt(IPPROTO_UDP, UDP_CORK)`, and
+/// `sendto` and `sendmsg` with `MSG_MORE`.
+///
+/// Each refusal lifts only when its completion hook and its control land:
+/// the `ioctl` requests, `vmsplice` and kernel AIO with the write family
+/// (bn-28xt); `UDP_CORK`, `MSG_MORE` and `sendmmsg` with the UDP family
+/// (bn-2f2p).
+///
+/// # Errors
+/// As [`program`].
+#[cfg(target_arch = "x86_64")]
+pub fn observed_program() -> Result<Vec<Insn>, String> {
+    let requests: Vec<u32> = OBSERVED_IOCTLS.iter().map(|&(_, r)| r).collect();
+    Ok(build(&requests, true))
+}
+
+/// The baseline, with `ioctls` refused besides the terminal ones, and
+/// with `observed`, the rest of observed-native's refusals.
+#[cfg(target_arch = "x86_64")]
+fn build(ioctls: &[u32], observed: bool) -> Vec<Insn> {
     let mut p = Vec::with_capacity(128);
     // Architecture: anything but this one is killed.
     p.push(ins(LD_W_ABS, 0, 0, OFF_ARCH));
@@ -181,6 +262,29 @@ pub fn program() -> Result<Vec<Insn>, String> {
         p.push(ins(JMP_JEQ_K, 0, 1, nr(call)));
         p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
     }
+    if observed {
+        for (_, call) in OBSERVED_CALLS {
+            p.push(ins(JMP_JEQ_K, 0, 1, nr(call)));
+            p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
+        }
+        // setsockopt(fd, level, optname, ...): not IPPROTO_UDP's UDP_CORK.
+        p.push(ins(JMP_JEQ_K, 0, 6, nr(libc::SYS_setsockopt)));
+        p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(1)));
+        p.push(ins(JMP_JEQ_K, 0, 3, IPPROTO_UDP));
+        p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(2)));
+        p.push(ins(JMP_JEQ_K, 0, 1, UDP_CORK));
+        p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
+        p.push(ins(RET_K, 0, 0, RET_ALLOW));
+        // sendto(fd, buf, len, flags, ...) and sendmsg(fd, msg, flags): no
+        // MSG_MORE.
+        for (call, arg) in [(libc::SYS_sendto, 3), (libc::SYS_sendmsg, 2)] {
+            p.push(ins(JMP_JEQ_K, 0, 4, nr(call)));
+            p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(arg)));
+            p.push(ins(JMP_JSET_K, 0, 1, MSG_MORE));
+            p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
+            p.push(ins(RET_K, 0, 0, RET_ALLOW));
+        }
+    }
     p.push(ins(JMP_JEQ_K, 0, 1, nr(libc::SYS_clone3)));
     p.push(ins(RET_K, 0, 0, errno(libc::ENOSYS)));
 
@@ -191,11 +295,20 @@ pub fn program() -> Result<Vec<Insn>, String> {
     p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
     p.push(ins(RET_K, 0, 0, RET_ALLOW));
 
-    // ioctl(fd, request, ...): no terminal input injection.
-    p.push(ins(JMP_JEQ_K, 0, 5, nr(libc::SYS_ioctl)));
+    // ioctl(fd, request, ...): no terminal input injection, and the
+    // requests the caller adds. Each comparison jumps to the refusal when
+    // equal; the last one falls through to it, or skips it.
+    let refused: Vec<u32> = [TIOCSTI, TIOCLINUX]
+        .into_iter()
+        .chain(ioctls.iter().copied())
+        .collect();
+    let n = u8::try_from(refused.len()).unwrap_or(u8::MAX);
+    p.push(ins(JMP_JEQ_K, 0, n + 3, nr(libc::SYS_ioctl)));
     p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(1)));
-    p.push(ins(JMP_JEQ_K, 1, 0, TIOCSTI));
-    p.push(ins(JMP_JEQ_K, 0, 1, TIOCLINUX));
+    for (i, req) in (1..=n).zip(&refused) {
+        let last = i == n;
+        p.push(ins(JMP_JEQ_K, n - i, u8::from(last), *req));
+    }
     p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
     p.push(ins(RET_K, 0, 0, RET_ALLOW));
 
@@ -220,7 +333,7 @@ pub fn program() -> Result<Vec<Insn>, String> {
     p.push(ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)));
 
     p.push(ins(RET_K, 0, 0, RET_ALLOW));
-    Ok(p)
+    p
 }
 
 /// The baseline program for this architecture.
@@ -234,6 +347,15 @@ pub fn program() -> Result<Vec<Insn>, String> {
         "--profile native has no system call filter for {}; it runs only on x86_64",
         std::env::consts::ARCH
     ))
+}
+
+/// The `observed-native` program for this architecture.
+///
+/// # Errors
+/// Always here, as [`program`].
+#[cfg(not(target_arch = "x86_64"))]
+pub fn observed_program() -> Result<Vec<Insn>, String> {
+    program()
 }
 
 /// `TUNSETPERSIST` as the kernel reads the request: its low 32 bits.
@@ -671,14 +793,378 @@ mod tests {
 
     #[test]
     fn the_program_fits_and_every_jump_stays_inside() {
-        let p = program().unwrap_or_else(|e| panic!("{e}"));
-        assert!(p.len() < 4096, "{}", p.len());
-        for (pc, i) in p.iter().enumerate() {
-            if i.code & 0x07 == 0x05 {
-                let far = pc + 1 + usize::from(i.jt.max(i.jf));
-                assert!(far < p.len(), "jump at {pc} leaves the program");
+        for p in [program(), observed_program()] {
+            let p = p.unwrap_or_else(|e| panic!("{e}"));
+            assert!(p.len() < 4096, "{}", p.len());
+            for (pc, i) in p.iter().enumerate() {
+                if i.code & 0x07 == 0x05 {
+                    let far = pc + 1 + usize::from(i.jt.max(i.jf));
+                    assert!(far < p.len(), "jump at {pc} leaves the program");
+                }
+            }
+            assert_eq!(p.last().map(|i| (i.code, i.k)), Some((RET_K, RET_ALLOW)));
+        }
+    }
+
+    /// The requests, from `include/uapi/linux/fs.h`'s definitions:
+    /// `_IOC(dir, type, nr, size)` with the structures' sizes on `x86_64`.
+    #[test]
+    fn the_observed_requests_are_the_kernel_headers() {
+        let ioc =
+            |dir: u32, ty: u32, nr: u32, size: u32| (dir << 30) | (size << 16) | (ty << 8) | nr;
+        let (w, rw) = (1, 3);
+        assert_eq!(
+            OBSERVED_IOCTLS,
+            [
+                ("FICLONE", ioc(w, 0x94, 9, 4)),
+                ("FICLONERANGE", ioc(w, 0x94, 13, 32)),
+                ("FIDEDUPERANGE", ioc(rw, 0x94, 54, 24)),
+                ("FS_IOC_SETFLAGS", ioc(w, u32::from(b'f'), 2, 8)),
+                ("FS_IOC32_SETFLAGS", ioc(w, u32::from(b'f'), 2, 4)),
+                ("FS_IOC_FSSETXATTR", ioc(w, u32::from(b'X'), 32, 28)),
+            ]
+        );
+    }
+
+    fn observed(nr: libc::c_long, args: [u64; 6]) -> u32 {
+        let p = observed_program().unwrap_or_else(|e| panic!("{e}"));
+        decide(&p, AUDIT_ARCH, super::nr(nr), args).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// observed-native refuses each content or metadata `ioctl` of 14.17,
+    /// on its low 32 bits as the kernel reads it, and keeps the terminal
+    /// refusals; other requests pass. `native` refuses none of them.
+    #[test]
+    fn observed_native_refuses_the_content_and_metadata_ioctls() {
+        let a = |req: u32| [3, u64::from(req), 0, 0, 0, 0];
+        for (name, req) in OBSERVED_IOCTLS {
+            assert_eq!(
+                observed(libc::SYS_ioctl, a(req)),
+                err(libc::EPERM),
+                "{name}"
+            );
+            let high = [3, (0xdead_u64 << 32) | u64::from(req), 0, 0, 0, 0];
+            assert_eq!(observed(libc::SYS_ioctl, high), err(libc::EPERM), "{name}");
+            assert_eq!(run(libc::SYS_ioctl, a(req)), ALLOW, "native, {name}");
+        }
+        for req in [TIOCSTI, TIOCLINUX] {
+            assert_eq!(observed(libc::SYS_ioctl, a(req)), err(libc::EPERM));
+        }
+        // TIOCGWINSZ, TCGETS, FIONREAD, FS_IOC_GETFLAGS, FS_IOC_FSGETXATTR.
+        for req in [0x5413, 0x5401, 0x541B, 0x8008_6601, 0x801C_581F] {
+            assert_eq!(observed(libc::SYS_ioctl, a(req)), ALLOW, "{req:#x}");
+        }
+    }
+
+    /// Apart from its refusals, observed-native decides every call as
+    /// native does.
+    #[test]
+    fn observed_native_is_native_besides_the_ioctls() {
+        let native = program().unwrap_or_else(|e| panic!("{e}"));
+        let obs = observed_program().unwrap_or_else(|e| panic!("{e}"));
+        // The ioctl requests, two instructions per call, seven for
+        // setsockopt and five each for sendto and sendmsg.
+        assert_eq!(
+            obs.len(),
+            native.len() + OBSERVED_IOCTLS.len() + 2 * OBSERVED_CALLS.len() + 7 + 2 * 5
+        );
+        let mut calls: Vec<libc::c_long> = EPERM_CALLS.to_vec();
+        calls.extend([
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_clone,
+            libc::SYS_clone3,
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_ioctl,
+            libc::SYS_execve,
+        ]);
+        for call in calls {
+            for arg in [
+                0_u64,
+                1,
+                2,
+                10,
+                16,
+                40,
+                u64::from(TIOCSTI),
+                0x5413,
+                0x7E02_0000,
+            ] {
+                let args = [arg, arg, arg, 0, 0, 0];
+                assert_eq!(
+                    decide(&obs, AUDIT_ARCH, super::nr(call), args),
+                    decide(&native, AUDIT_ARCH, super::nr(call), args),
+                    "call {call} arg {arg:#x}"
+                );
             }
         }
-        assert_eq!(p.last().map(|i| (i.code, i.k)), Some((RET_K, RET_ALLOW)));
+        assert_eq!(decide(&obs, 0x4000_0003, 0, [0; 6]), Ok(RET_KILL_PROCESS));
+    }
+
+    /// The kernel applies the filter: in a child under observed-native's
+    /// program each request fails with `EPERM` before it reaches the file;
+    /// under native's, none fails with `EPERM` (the null argument makes the
+    /// call fail at the file, changing nothing).
+    #[test]
+    fn the_kernel_refuses_the_ioctls_under_the_observed_program() {
+        let errnos = |p: &[Insn]| -> Vec<i32> {
+            let dir = std::env::temp_dir();
+            let f = tempfile_in(&dir);
+            let prog = libc::sock_fprog {
+                len: u16::try_from(p.len()).expect("short"),
+                filter: p.as_ptr().cast_mut().cast::<libc::sock_filter>(),
+            };
+            let mut fds = [0_i32; 2];
+            // SAFETY: pipe fills the two-element array.
+            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: the child makes system calls only, then _exit.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                // SAFETY: as above; `prog` and the file outlive the calls.
+                unsafe {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                        || libc::syscall(libc::SYS_seccomp, SET_MODE_FILTER, 0, &raw const prog)
+                            != 0
+                    {
+                        libc::_exit(2);
+                    }
+                    for (_, req) in OBSERVED_IOCTLS {
+                        let r = libc::syscall(
+                            libc::SYS_ioctl,
+                            f,
+                            u64::from(req),
+                            std::ptr::null_mut::<u8>(),
+                        );
+                        let e: i32 = if r < 0 { *libc::__errno_location() } else { 0 };
+                        libc::write(fds[1], std::ptr::from_ref(&e).cast(), 4);
+                    }
+                    libc::_exit(0);
+                }
+            }
+            // SAFETY: closing our write end, reading the child's answers,
+            // reaping it.
+            unsafe {
+                libc::close(fds[1]);
+                let mut out = Vec::new();
+                let mut e = 0_i32;
+                while libc::read(fds[0], std::ptr::from_mut(&mut e).cast(), 4) == 4 {
+                    out.push(e);
+                }
+                let mut st = 0;
+                assert_eq!(libc::waitpid(pid, &raw mut st, 0), pid);
+                assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "{st:#x}");
+                libc::close(fds[0]);
+                libc::close(f);
+                out
+            }
+        };
+        let obs = errnos(&observed_program().unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(obs, [libc::EPERM; OBSERVED_IOCTLS.len()], "observed-native");
+        let native = errnos(&program().unwrap_or_else(|e| panic!("{e}")));
+        assert_eq!(native.len(), OBSERVED_IOCTLS.len());
+        for ((name, _), e) in OBSERVED_IOCTLS.iter().zip(&native) {
+            assert!(*e != libc::EPERM && *e != 0, "native, {name}: errno {e}");
+        }
+    }
+
+    /// The constants of observed-native's argument checks are the
+    /// kernel's.
+    #[test]
+    fn the_observed_constants_are_the_kernel_headers() {
+        assert_eq!(i64::from(IPPROTO_UDP), i64::from(libc::IPPROTO_UDP));
+        assert_eq!(i64::from(IPPROTO_UDP), i64::from(libc::SOL_UDP));
+        assert_eq!(i64::from(UDP_CORK), i64::from(libc::UDP_CORK));
+        assert_eq!(i64::from(MSG_MORE), i64::from(libc::MSG_MORE));
+    }
+
+    /// observed-native refuses the calls whose effects complete through no
+    /// hook the observer has (review cr-22ydho, th-qa06po), and native
+    /// allows each as before: `vmsplice`, `io_setup`, `io_submit`,
+    /// `sendmmsg`; `setsockopt` with `IPPROTO_UDP` and `UDP_CORK`; and
+    /// `sendto` and `sendmsg` with `MSG_MORE`. Other options, levels and
+    /// flags pass, and `io_uring` is refused by both.
+    #[test]
+    fn observed_native_refuses_the_unhooked_completion_paths() {
+        for (name, call) in OBSERVED_CALLS {
+            assert_eq!(observed(call, [0; 6]), err(libc::EPERM), "{name}");
+            assert_eq!(run(call, [0; 6]), ALLOW, "native, {name}");
+        }
+        for call in [
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert_eq!(observed(call, [0; 6]), err(libc::EPERM), "{call}");
+            assert_eq!(run(call, [0; 6]), err(libc::EPERM), "native, {call}");
+        }
+        for call in [
+            libc::SYS_io_getevents,
+            333, // io_pgetevents (libc has no constant)
+            libc::SYS_io_cancel,
+            libc::SYS_io_destroy,
+        ] {
+            assert_eq!(observed(call, [0; 6]), ALLOW, "{call}");
+        }
+        let udp = u64::from(IPPROTO_UDP);
+        let sso = |level: u64, opt: u64| [3, level, opt, 0, 4, 0];
+        assert_eq!(
+            observed(libc::SYS_setsockopt, sso(udp, 1)),
+            err(libc::EPERM)
+        );
+        let high = sso((0xdead_u64 << 32) | udp, (0xbeef_u64 << 32) | 1);
+        assert_eq!(observed(libc::SYS_setsockopt, high), err(libc::EPERM));
+        assert_eq!(run(libc::SYS_setsockopt, sso(udp, 1)), ALLOW, "native");
+        // UDP_ENCAP, TCP_NODELAY (level 6, option 1), SO_DEBUG (1, 1).
+        for (level, opt) in [(udp, 100), (6, 1), (1, 1)] {
+            assert_eq!(observed(libc::SYS_setsockopt, sso(level, opt)), ALLOW);
+        }
+        let more = u64::from(MSG_MORE);
+        let dontwait = u64::try_from(libc::MSG_DONTWAIT).unwrap_or(0);
+        for (call, at) in [(libc::SYS_sendto, 3), (libc::SYS_sendmsg, 2)] {
+            let with = |flags: u64| {
+                let mut a = [3, 0, 16, 0, 0, 0];
+                a[at] = flags;
+                a
+            };
+            assert_eq!(observed(call, with(more)), err(libc::EPERM), "{call}");
+            assert_eq!(observed(call, with(more | dontwait)), err(libc::EPERM));
+            assert_eq!(run(call, with(more)), ALLOW, "native, {call}");
+            for flags in [0, dontwait, 0x4000 /* MSG_NOSIGNAL */] {
+                assert_eq!(observed(call, with(flags)), ALLOW, "{call} {flags:#x}");
+            }
+        }
+    }
+
+    /// Native's program is byte for byte the one before bn-2ffy: its
+    /// digest as computed from `src/seccomp.rs` at commit 2b8ab2d.
+    #[test]
+    fn natives_program_is_unchanged() {
+        let p = program().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(p.len(), 111);
+        assert_eq!(
+            digest(&p),
+            "sha256:1d6a1b162abe4ffc76883ce9f897f3aa8a4a96bf728b7b5cf04e2e0e8c8d6f98"
+        );
+    }
+
+    /// Runs each system call of `calls` (raw, with its six arguments) in
+    /// a child under program `p`, and returns each one's errno (0 for
+    /// success). The child allocates nothing.
+    fn errnos_under(p: &[Insn], calls: &[(libc::c_long, [u64; 6])]) -> Vec<i32> {
+        let prog = libc::sock_fprog {
+            len: u16::try_from(p.len()).expect("short"),
+            filter: p.as_ptr().cast_mut().cast::<libc::sock_filter>(),
+        };
+        let mut fds = [0_i32; 2];
+        // SAFETY: pipe fills the two-element array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the child makes system calls only, then _exit.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: as above; `prog` and `calls` outlive the calls, and
+            // each argument is what the caller prepared.
+            unsafe {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(libc::SYS_seccomp, SET_MODE_FILTER, 0, &raw const prog) != 0
+                {
+                    libc::_exit(2);
+                }
+                for (nr, a) in calls {
+                    let r = libc::syscall(*nr, a[0], a[1], a[2], a[3], a[4], a[5]);
+                    let e: i32 = if r < 0 { *libc::__errno_location() } else { 0 };
+                    libc::write(fds[1], std::ptr::from_ref(&e).cast(), 4);
+                }
+                libc::_exit(0);
+            }
+        }
+        // SAFETY: closing our write end, reading the child's answers,
+        // reaping it.
+        unsafe {
+            libc::close(fds[1]);
+            let mut out = Vec::new();
+            let mut e = 0_i32;
+            while libc::read(fds[0], std::ptr::from_mut(&mut e).cast(), 4) == 4 {
+                out.push(e);
+            }
+            let mut st = 0;
+            assert_eq!(libc::waitpid(pid, &raw mut st, 0), pid);
+            assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0, "{st:#x}");
+            libc::close(fds[0]);
+            out
+        }
+    }
+
+    /// The kernel applies observed-native's refusals: in a child under its
+    /// program each call fails with `EPERM`; under native's, `io_setup`
+    /// succeeds and every other call reaches the kernel and fails on its
+    /// bad descriptor or argument, never with `EPERM`, so native is
+    /// unchanged.
+    #[test]
+    fn the_kernel_refuses_the_unhooked_completion_paths_under_the_observed_program() {
+        let mut ctx: u64 = 0;
+        let bad = u64::MAX; // descriptor -1
+        let calls: [(&str, libc::c_long, [u64; 6]); 7] = [
+            ("vmsplice", libc::SYS_vmsplice, [bad, 0, 0, 0, 0, 0]),
+            (
+                "io_setup",
+                libc::SYS_io_setup,
+                [1, (&raw mut ctx) as u64, 0, 0, 0, 0],
+            ),
+            ("io_submit", libc::SYS_io_submit, [0, 0, 0, 0, 0, 0]),
+            ("sendmmsg", libc::SYS_sendmmsg, [bad, 0, 0, 0, 0, 0]),
+            (
+                "setsockopt UDP_CORK",
+                libc::SYS_setsockopt,
+                [bad, u64::from(IPPROTO_UDP), u64::from(UDP_CORK), 0, 0, 0],
+            ),
+            (
+                "sendto MSG_MORE",
+                libc::SYS_sendto,
+                [bad, 0, 0, u64::from(MSG_MORE), 0, 0],
+            ),
+            (
+                "sendmsg MSG_MORE",
+                libc::SYS_sendmsg,
+                [bad, 0, u64::from(MSG_MORE), 0, 0, 0],
+            ),
+        ];
+        let raw: Vec<(libc::c_long, [u64; 6])> = calls.iter().map(|&(_, n, a)| (n, a)).collect();
+        let obs = errnos_under(&observed_program().unwrap_or_else(|e| panic!("{e}")), &raw);
+        let native = errnos_under(&program().unwrap_or_else(|e| panic!("{e}")), &raw);
+        for (((name, _, _), o), n) in calls.iter().zip(&obs).zip(&native) {
+            assert_eq!(*o, libc::EPERM, "observed-native, {name}");
+            let want_native = match *name {
+                "io_setup" => 0,
+                "io_submit" => libc::EINVAL,
+                _ => libc::EBADF,
+            };
+            assert_eq!(*n, want_native, "native, {name}");
+        }
+        assert_eq!((obs.len(), native.len()), (calls.len(), calls.len()));
+    }
+
+    /// A new unlinked regular file in `dir`, open for reading and writing.
+    fn tempfile_in(dir: &std::path::Path) -> i32 {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut path = dir.as_os_str().as_bytes().to_vec();
+        path.push(0);
+        // SAFETY: a NUL-terminated path; O_TMPFILE makes an unnamed file.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr().cast(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        assert!(
+            fd >= 0,
+            "O_TMPFILE in {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        );
+        fd
     }
 }

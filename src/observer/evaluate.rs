@@ -94,13 +94,63 @@
 //!
 //! # Judging
 //!
-//! An event is judged by [`effect_of`]: content writes, truncations and
-//! allocations (`vfs_write`, `vfs_writev`, `do_truncate`,
-//! `vfs_fallocate`) become [`Effect::Write`] on the record's superblock
-//! and inode. Records that are not effects (fsync, the UDP entry, a new
-//! task) are kept and not judged. Every other effect kind has no
-//! translation yet, and a run that holds one is incomplete until the bone
-//! that reports that effect family adds it.
+//! An event is judged by [`effect_of`], each on the object the record
+//! names by superblock and inode (14.17):
+//!
+//! - content writes, truncations and allocations (`vfs_write`,
+//!   `vfs_writev`, `do_truncate`, `vfs_fallocate`) become [`Effect::Write`];
+//! - `do_splice`, `do_splice_direct` (`sendfile`) and `vfs_copy_file_range`
+//!   become [`Effect::Copy`]: a read of the source (the record's `a1`, `a2`
+//!   and `a3`: its mount, superblock and inode) and a write of the
+//!   destination when it is a file. A destination that is a pipe, FIFO or
+//!   socket holds no file ([`CopyDest::Elsewhere`]; a socket's own send
+//!   record judges the send), and a source that is one (the sensor's
+//!   `SRC_STREAM` flag) is no file read, so the copy is the destination
+//!   file's write, or nothing;
+//! - a `vfs_write`, `vfs_writev`, `vfs_read` or `vfs_readv` on an
+//!   anonymous pipe or a socket is kept and not judged: its bytes change
+//!   and are no file (review cr-22ydho; before, `native_places`, which
+//!   grants no pipe storage and has no record of the pipes a run creates,
+//!   judged every write to the run's own pipe a violation);
+//! - a successful read, write, splice or copy through a named FIFO (the
+//!   sensor's `NAMED_FIFO` and `SRC_NAMED_FIFO` flags: a FIFO on a
+//!   filesystem, not pipefs) is a channel to whatever else opens it, which
+//!   no rule judges yet: the run is incomplete (`unjudged-named-fifo`)
+//!   until a FIFO rule exists (bn-14b9), wherever the FIFO is;
+//! - unlink, rename, link, symlink, mknod, mkdir, `notify_change` (mode,
+//!   owner, times) and the extended attribute calls become
+//!   [`Effect::Metadata`]; for symlink, mknod and mkdir the object is the
+//!   directory the node was made in. These calls have no file, so their
+//!   records name no mount: under a write domain that grants by mount they
+//!   are unknown outside the run's filesystems (`native` grants none);
+//! - `vfs_read` and `vfs_readv` become [`Effect::Read`], with the file's
+//!   mount (`a3`);
+//! - `sched_process_exec`, raised only for an exec that succeeded, gives
+//!   one record for each file the exec opened to execute, in order (`a2`):
+//!   the target, then a `#!` script's or `binfmt_misc` handler's
+//!   interpreter and an ELF image's interpreter. Each becomes
+//!   [`Effect::Exec`] of that file, with its mount (`a3`), so a script is
+//!   judged as well as the interpreter that replaced it. A record without
+//!   an object (the sensor lost the chain) is unknown, and the run
+//!   incomplete. A failed `bprm_execve` is an exec that ran nothing, and a
+//!   successful one is kept and not judged.
+//!
+//! Records that are not effects (fsync, the UDP entry, a new task) are kept
+//! and not judged. Every other effect kind (the sends and the cgroup move)
+//! has no translation yet, and a run that holds one is incomplete until the
+//! bone that reports that effect family adds it.
+//!
+//! A record the sensor marks stacked was made under overridden credentials:
+//! overlayfs makes its own calls on its upper and lower layers that way,
+//! inside the task's call on the merged file, and copies a file up before
+//! the first write to it. A stacked record is judged as any other. Its
+//! violation is not a second effect, and is listed once as the task's own,
+//! only when it is paired with the task's next own (unstacked) effect: the
+//! same rule, violated by that effect too, on the same object or on the
+//! upper inode the sensor names for that effect's overlay inode (a
+//! `K_OVL_UPPER` record just before it, 14.12, "Overlay"). Every other
+//! stacked violation is listed: a copy-up's write to an upper directory,
+//! or one followed by an unrelated effect under the same rule.
 //!
 //! The rendered report ([`Verdict::render`]) escapes every byte a record or
 //! the status log brought in (a task's `comm`, a status word): only
@@ -114,7 +164,10 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use super::journal::{self, Defect, Kind, RunId};
-use super::judge::{Decision, Effect, FileRef, Judge, ObjectId, Outcome, Record, Unknown, WriteOp};
+use super::judge::{
+    CopyDest, CopyOp, Decision, Effect, FileRef, Judge, MetaOp, ObjectId, Outcome, Record, Unknown,
+    WriteOp,
+};
 
 // ---- the collector's payloads ----
 
@@ -357,6 +410,7 @@ pub const EV_MAGIC: u32 = 0x5050_5345;
 pub const SENSOR_KINDS: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // file content
     20, 21, 22, 23, 24, 25, 26, 27, 28, // file metadata
+    29, // an overlay inode's upper inode
     40, 41, // reads
     50, 51, // exec
     60, 61, 62, 63, 64, 65, // datagrams and streams
@@ -368,12 +422,31 @@ pub const SENSOR_KINDS: &[u16] = &[
 mod k {
     pub const VFS_WRITE: u16 = 1;
     pub const VFS_WRITEV: u16 = 2;
+    pub const DO_SPLICE: u16 = 3;
+    pub const SPLICE_DIRECT: u16 = 4;
+    pub const COPY_FILE_RANGE: u16 = 5;
     pub const DO_TRUNCATE: u16 = 6;
     pub const VFS_FALLOCATE: u16 = 7;
     pub const FSYNC_ENTRY: u16 = 8;
     pub const FSYNC: u16 = 9;
     pub const FDATASYNC_ENTRY: u16 = 10;
     pub const FDATASYNC: u16 = 11;
+    pub const VFS_UNLINK: u16 = 20;
+    pub const VFS_RENAME: u16 = 21;
+    pub const VFS_LINK: u16 = 22;
+    pub const VFS_SYMLINK: u16 = 23;
+    pub const VFS_MKNOD: u16 = 24;
+    pub const VFS_MKDIR: u16 = 25;
+    pub const VFS_SETXATTR: u16 = 26;
+    pub const VFS_REMOVEXATTR: u16 = 27;
+    pub const NOTIFY_CHANGE: u16 = 28;
+    pub const VFS_READ: u16 = 40;
+    pub const VFS_READV: u16 = 41;
+    pub const BPRM_EXECVE: u16 = 50;
+    pub const SCHED_EXEC: u16 = 51;
+    /// An overlay inode's upper inode (`a1`, `a2`), before the record that
+    /// names the overlay inode.
+    pub const OVL_UPPER: u16 = 29;
     pub const UDP_ENTRY: u16 = 60;
     pub const TASK_NEW: u16 = 80;
     pub const TASK_REFUSED: u16 = 81;
@@ -399,7 +472,7 @@ pub struct SensorRecord {
     pub pbirth: u64,
     /// The task's pidfs inode.
     pub pidfs: u64,
-    /// The object's superblock (`s_dev`).
+    /// The object's superblock: its device as `stat` gives it.
     pub dev: u64,
     /// The object's inode.
     pub ino: u64,
@@ -417,13 +490,34 @@ pub struct SensorRecord {
     pub pid: u32,
     /// Its thread group.
     pub tgid: u32,
-    /// Its origin flags.
+    /// Its origin flags, and the record's own ([`SensorRecord::STACKED`]).
     pub flags: u32,
+    /// The object's `i_mode`; 0 without an object.
+    pub mode: u32,
     /// Its command name, as the kernel had it: any bytes.
     pub comm: [u8; 16],
 }
 
 impl SensorRecord {
+    /// The record flag `R_STACKED`: the call was made under overridden
+    /// credentials, as overlayfs makes its own calls on its layers inside
+    /// the task's call on the merged file.
+    pub const STACKED: u32 = 0x1_0000;
+    /// The `flags` bit of a splice or copy whose source is a pipe, FIFO or
+    /// socket.
+    pub const SRC_STREAM: u32 = 0x2_0000;
+    /// The `flags` bit of a record whose object is a named FIFO (one on a
+    /// filesystem, not pipefs).
+    pub const NAMED_FIFO: u32 = 0x4_0000;
+    /// The `flags` bit of a splice or copy whose source is a named FIFO.
+    pub const SRC_NAMED_FIFO: u32 = 0x8_0000;
+
+    /// Whether the call was a stacked filesystem's own.
+    #[must_use]
+    pub const fn stacked(&self) -> bool {
+        self.flags & Self::STACKED != 0
+    }
+
     /// Decodes a record of exactly [`RECORD_LEN`] bytes with the sensor's
     /// magic and size and a kind it writes.
     #[must_use]
@@ -457,6 +551,7 @@ impl SensorRecord {
             pid: le_u32(b, 120),
             tgid: le_u32(b, 124),
             flags: le_u32(b, 128),
+            mode: le_u32(b, 132),
             comm,
         })
     }
@@ -473,20 +568,35 @@ pub enum Meaning {
     Note,
     /// An effect this evaluator cannot yet turn into a judged one.
     Untranslated,
+    /// Bytes through a named FIFO (one on a filesystem, not an anonymous
+    /// pipe): a channel to whatever else opens it, which no rule judges
+    /// yet (bn-14b9), so the run is incomplete.
+    NamedFifo,
+}
+
+/// The file type bits of `i_mode`, and a socket's.
+const S_IFMT: u32 = 0o170_000;
+const S_IFSOCK: u32 = 0o140_000;
+const S_IFIFO: u32 = 0o010_000;
+
+/// Whether `mode` is a pipe, FIFO or socket: an end of a channel, whose
+/// bytes change no file and are no file's content.
+const fn is_stream(mode: u32) -> bool {
+    matches!(mode & S_IFMT, S_IFSOCK | S_IFIFO)
 }
 
 /// What `r` means: see the module documentation, "Judging".
 #[must_use]
 pub fn effect_of(r: &SensorRecord) -> Meaning {
-    let object = Some(FileRef {
-        object: ObjectId {
-            sb: r.dev,
-            ino: r.ino,
-        },
-        mount: None,
-        rdev: None,
-        instance: None,
-    });
+    let file = |sb, ino, mount| {
+        Some(FileRef {
+            object: ObjectId { sb, ino },
+            mount: (mount != 0).then_some(mount),
+            rdev: None,
+            instance: None,
+        })
+    };
+    let object = file(r.dev, r.ino, 0);
     let write = |op| {
         Meaning::Effect(Effect::Write {
             object,
@@ -494,11 +604,87 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
             result: r.ret,
         })
     };
+    let meta = |op| {
+        Meaning::Effect(Effect::Metadata {
+            object,
+            op,
+            result: r.ret,
+        })
+    };
+    // A splice or copy reads its source (a2, a3) and puts the bytes in its
+    // destination (the object): a file, judged as a write, or a pipe, FIFO
+    // or socket, which no file holds (a socket's own send record judges
+    // the send). A source that is a pipe, FIFO or socket is no file read:
+    // the copy is then the destination file's write, or nothing.
+    let stream_dest = is_stream(r.mode);
+    // Bytes through a named FIFO: no rule judges that channel yet.
+    let named_fifo =
+        r.ret > 0 && r.flags & (SensorRecord::NAMED_FIFO | SensorRecord::SRC_NAMED_FIFO) != 0;
+    let copy = |op| match (r.flags & SensorRecord::SRC_STREAM != 0, stream_dest) {
+        (true, true) => Meaning::Note,
+        (true, false) => write(WriteOp::Write),
+        (false, _) => Meaning::Effect(Effect::Copy {
+            op,
+            source: file(r.a2, r.a3, r.a1),
+            dest: if stream_dest {
+                CopyDest::Elsewhere
+            } else {
+                CopyDest::File(object)
+            },
+            result: r.ret,
+        }),
+    };
     match r.kind {
+        k::VFS_WRITE
+        | k::VFS_WRITEV
+        | k::VFS_READ
+        | k::VFS_READV
+        | k::DO_SPLICE
+        | k::SPLICE_DIRECT
+        | k::COPY_FILE_RANGE
+            if named_fifo =>
+        {
+            Meaning::NamedFifo
+        }
+        // A write to a pipe or socket, or a read from one, changes or reads
+        // no file: a socket's own send record judges a send.
+        k::VFS_WRITE | k::VFS_WRITEV | k::VFS_READ | k::VFS_READV if is_stream(r.mode) => {
+            Meaning::Note
+        }
         k::VFS_WRITE | k::VFS_WRITEV => write(WriteOp::Write),
         k::DO_TRUNCATE => write(WriteOp::Truncate),
         k::VFS_FALLOCATE => write(WriteOp::Fallocate),
-        k::FSYNC_ENTRY
+        k::DO_SPLICE => copy(CopyOp::Splice),
+        k::SPLICE_DIRECT => copy(CopyOp::Sendfile),
+        k::COPY_FILE_RANGE => copy(CopyOp::CopyFileRange),
+        k::VFS_UNLINK => meta(MetaOp::Unlink),
+        k::VFS_RENAME => meta(MetaOp::Rename),
+        k::VFS_LINK => meta(MetaOp::Link),
+        k::VFS_SYMLINK => meta(MetaOp::Symlink),
+        k::VFS_MKNOD => meta(MetaOp::Mknod),
+        k::VFS_MKDIR => meta(MetaOp::Mkdir),
+        k::VFS_SETXATTR | k::VFS_REMOVEXATTR => meta(MetaOp::Xattr),
+        k::NOTIFY_CHANGE => meta(MetaOp::Attributes),
+        k::VFS_READ | k::VFS_READV => Meaning::Effect(Effect::Read {
+            source: file(r.dev, r.ino, r.a3),
+            result: r.ret,
+        }),
+        // Each file the exec ran is named by a sched_process_exec record,
+        // raised only when the exec succeeded; bprm_execve's result tells a
+        // failed exec, which ran nothing.
+        k::SCHED_EXEC => Meaning::Effect(Effect::Exec {
+            image: file(r.dev, r.ino, r.a3),
+            result: 0,
+        }),
+        k::BPRM_EXECVE if r.ret == 0 => Meaning::Note,
+        k::BPRM_EXECVE => Meaning::Effect(Effect::Exec {
+            image: None,
+            result: r.ret,
+        }),
+        // OVL_UPPER pairs a layer's records with the task's call
+        // (check_event).
+        k::OVL_UPPER
+        | k::FSYNC_ENTRY
         | k::FSYNC
         | k::FDATASYNC_ENTRY
         | k::FDATASYNC
@@ -524,6 +710,7 @@ const fn collector_gap_name(code: u32) -> Option<&'static str> {
         25 => "queue-drop",
         26 => "counter-read",
         27 => "misses-read",
+        28 => "close-undrained",
         _ => return None,
     })
 }
@@ -739,6 +926,8 @@ pub enum Reason {
     LateMarker,
     /// The judge could not decide an effect.
     Unjudged(Unknown),
+    /// Bytes went through a named FIFO, which no rule judges yet.
+    NamedFifo,
     /// Effects, and no policy to judge them by.
     NoPolicy,
 }
@@ -807,6 +996,7 @@ impl std::fmt::Display for Reason {
             Self::StatusUnparsed(n) => write!(f, "status-line-{n}-unparsed"),
             Self::LateMarker => f.write_str("late-marker"),
             Self::Unjudged(u) => write!(f, "unjudged-{u:?}"),
+            Self::NamedFifo => f.write_str("unjudged-named-fifo"),
             Self::NoPolicy => f.write_str("no-policy"),
         }
     }
@@ -1201,7 +1391,40 @@ fn first_open(records: &[journal::Record], why: &mut Reasons) -> Option<OpenReco
     }
 }
 
+/// By the birth of the task: the violations of its stacked records
+/// ([`SensorRecord::stacked`]) until its own next effect is judged, and the
+/// upper inodes the sensor named for the overlay inode of that effect
+/// ([`k::OVL_UPPER`]).
+#[derive(Default)]
+struct Stacked {
+    pending: BTreeMap<u64, Vec<Finding>>,
+    uppers: BTreeMap<u64, Vec<(u64, u64)>>,
+}
+
+/// The object a finding is on: a copy's source for its read, else the
+/// record's object.
+const fn finding_object(f: &Finding) -> (u64, u64) {
+    let e = &f.event;
+    if matches!(f.decision.rule, super::judge::Rule::FileRead)
+        && matches!(e.kind, k::DO_SPLICE | k::SPLICE_DIRECT | k::COPY_FILE_RANGE)
+    {
+        (e.a2, e.a3)
+    } else {
+        (e.dev, e.ino)
+    }
+}
+
 /// One event record: its run and number, and its meaning.
+///
+/// A stacked record is judged like any other, so an unknown leaves the
+/// run incomplete; its violations wait for the next unstacked effect of
+/// the same task. A waiting violation that effect pairs (the same rule
+/// violated, on its object or on the upper inode the sensor named for it)
+/// is the same effect and is not listed again; the others are listed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the scan's state, passed by parts"
+)]
 fn check_event(
     r: &journal::Record,
     open: Option<&OpenRecord>,
@@ -1209,6 +1432,7 @@ fn check_event(
     seqs: &mut Vec<u64>,
     effects: &mut bool,
     why: &mut Reasons,
+    stacked: &mut Stacked,
     findings: &mut Vec<Finding>,
 ) {
     let Some(e) = SensorRecord::decode(&r.payload) else {
@@ -1219,15 +1443,48 @@ fn check_event(
         why.why(Reason::ForeignEvent);
     }
     seqs.push(e.seq);
+    if e.kind == k::OVL_UPPER {
+        if !e.stacked() {
+            stacked
+                .uppers
+                .entry(e.birth)
+                .or_default()
+                .push((e.a1, e.a2));
+        }
+        return;
+    }
+    // The upper inodes named for this record, which is the next own
+    // record of its task.
+    let uppers = if e.stacked() {
+        Vec::new()
+    } else {
+        stacked.uppers.remove(&e.birth).unwrap_or_default()
+    };
     match effect_of(&e) {
         Meaning::Effect(effect) => {
             *effects = true;
             if let Some(j) = judge.as_deref_mut() {
-                judge_event(r.jseq, &e, effect, j, why, findings);
+                let mut found = Vec::new();
+                judge_event(r.jseq, &e, effect, j, why, &mut found);
+                if e.stacked() {
+                    stacked.pending.entry(e.birth).or_default().extend(found);
+                } else {
+                    let inner = stacked.pending.remove(&e.birth).unwrap_or_default();
+                    let paired = |f: &Finding| {
+                        let object = finding_object(f);
+                        found.iter().any(|o| {
+                            o.decision.rule == f.decision.rule
+                                && (object == finding_object(o) || uppers.contains(&object))
+                        })
+                    };
+                    findings.extend(inner.into_iter().filter(|f| !paired(f)));
+                    findings.extend(found);
+                }
             }
         }
         Meaning::Incident => why.why(Reason::Incident(e.kind)),
         Meaning::Untranslated => why.why(Reason::Untranslated(e.kind)),
+        Meaning::NamedFifo => why.why(Reason::NamedFifo),
         Meaning::Note => {}
     }
 }
@@ -1259,6 +1516,7 @@ fn check_journal(
     let mut fence = None;
     let mut closed = false;
     let mut effects = false;
+    let mut stacked = Stacked::default();
     for (k, r) in scan.records.iter().enumerate() {
         if closed {
             why.why(Reason::AfterClose(r.kind));
@@ -1273,6 +1531,7 @@ fn check_journal(
                 &mut seqs,
                 &mut effects,
                 why,
+                &mut stacked,
                 findings,
             ),
             Kind::Counters => {
@@ -1300,6 +1559,9 @@ fn check_journal(
             }
         }
     }
+    // Stacked violations no later call of their task accounted for.
+    findings.extend(stacked.pending.into_values().flatten());
+    findings.sort_by_key(|f| f.jseq);
     if !closed {
         why.why(Reason::NoClose);
     }

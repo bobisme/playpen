@@ -27,8 +27,11 @@
 // sensor that gives threads no origin, which the attribution check must catch. The collector's loss
 // tests (bn-iei2) add three more: a 4 KiB ring (RB_BYTES), a lineage map of 16 entries
 // (LINEAGE_ENTRIES), and a second stage slowed by an empty bpf_loop for run tasks
-// (SENSOR_SLOW_STAGE2), which the kernel's recursion guard then skips. The released object is built
-// without any of these: it has the 16 MiB ring, the full lineage map and no `tcfg` (unit tests in
+// (SENSOR_SLOW_STAGE2), which the kernel's recursion guard then skips. The effect tests (bn-2ffy) add
+// three planted sensors: one that names a copy's destination as its source (SENSOR_PLANT_DEST_ONLY),
+// one whose read records lack the inode number (SENSOR_PLANT_ZERO_READ_INODE), and one whose exec
+// records name only the final file (SENSOR_PLANT_FINAL_ONLY). The released object is
+// built without any of these: it has the 16 MiB ring, the full lineage map and no `tcfg` (unit tests in
 // load.rs check).
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
@@ -46,7 +49,7 @@ enum {
 	K_VFS_WRITE = 1, K_VFS_WRITEV, K_DO_SPLICE, K_SPLICE_DIRECT, K_COPY_FILE_RANGE, K_DO_TRUNCATE,
 	K_VFS_FALLOCATE, K_FSYNC_ENTRY, K_FSYNC, K_FDATASYNC_ENTRY, K_FDATASYNC,
 	K_VFS_UNLINK = 20, K_VFS_RENAME, K_VFS_LINK, K_VFS_SYMLINK, K_VFS_MKNOD, K_VFS_MKDIR, K_VFS_SETXATTR,
-	K_VFS_REMOVEXATTR, K_NOTIFY_CHANGE,
+	K_VFS_REMOVEXATTR, K_NOTIFY_CHANGE, K_OVL_UPPER,
 	K_VFS_READ = 40, K_VFS_READV,
 	K_BPRM_EXECVE = 50, K_SCHED_EXEC,
 	K_UDP_ENTRY = 60, K_UDP, K_UNIX_MAY_SEND, K_UNIX_DGRAM, K_TCP, K_UNIX_STREAM,
@@ -67,9 +70,15 @@ struct ev {
 	s64 ret;
 	u64 a1, a2, a3;
 	u64 cgid;
-	u32 pid, tgid, flags, pad;
+	u32 pid, tgid, flags, mode; // mode: the object's i_mode, 0 without an object
 	char comm[16];
 };
+
+// Record flags, beside the origin's O_* flags in `flags`.
+#define R_STACKED 0x10000 // made under overridden credentials: a stacked filesystem's own call
+#define R_SRC_STREAM 0x20000 // a splice or copy whose source is a pipe, FIFO or socket, not a file
+#define R_NAMED_FIFO 0x40000 // the object is a named FIFO: on a filesystem, not pipefs
+#define R_SRC_NAMED_FIFO 0x80000 // a splice or copy whose source is a named FIFO
 
 // Per-run counters outside the ring (S08): index = run.
 struct rcnt {
@@ -307,12 +316,59 @@ static __always_inline struct ev *reserve(u32 kind, struct origin *o, struct tas
 	return e;
 }
 
-static __always_inline void set_inode(struct ev *e, struct inode *i)
+// An object's identity as a record carries it.
+struct obj {
+	u64 dev, ino;
+	u32 mode, named_fifo; // named_fifo: a FIFO on a filesystem other than pipefs
+	u64 udev, uino; // an overlay inode's upper inode, when it has one
+};
+
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630
+#define PIPEFS_MAGIC 0x50495045
+
+// The superblock's device as stat(2) and statx(2) give it (the kernel's new_encode_dev), so a record
+// names the device the judge bound by stat: s_dev is major << 20 | minor inside the kernel, which agrees
+// with the userspace encoding only for major 0 (tmpfs, pipes) and minors below 256.
+static __always_inline u64 sb_dev(struct super_block *sb)
 {
-	if (!i)
+	u32 d = BPF_CORE_READ(sb, s_dev);
+	u32 major = d >> 20, minor = d & 0xfffff;
+	return (minor & 0xff) | (major << 8) | ((u64)(minor & ~0xffu) << 12);
+}
+
+// An overlay inode's upper inode: overlayfs's private struct ovl_inode holds the merged inode
+// (vfs_inode) followed by the upper dentry (__upperdentry), so the upper dentry is at
+// sizeof(struct inode) past the merged inode; Linux 7.3.6's overlay module BTF has vfs_inode at 32
+// and __upperdentry at 592 in a struct inode of 560 bytes. Only for a superblock with overlayfs's
+// magic; none before a copy-up.
+static __always_inline void ovl_upper(struct inode *i, struct obj *o)
+{
+	if (BPF_CORE_READ(i, i_sb, s_magic) != OVERLAYFS_SUPER_MAGIC)
 		return;
-	e->dev = BPF_CORE_READ(i, i_sb, s_dev);
-	e->ino = BPF_CORE_READ(i, i_ino);
+	struct dentry *ud = NULL;
+	bpf_probe_read_kernel(&ud, sizeof(ud), (void *)i + bpf_core_type_size(struct inode));
+	struct inode *ui = ud ? BPF_CORE_READ(ud, d_inode) : NULL;
+	if (ui) {
+		o->udev = sb_dev(BPF_CORE_READ(ui, i_sb));
+		o->uino = BPF_CORE_READ(ui, i_ino);
+	}
+}
+
+static __always_inline struct obj obj_of(struct inode *i)
+{
+	struct obj o = {};
+	if (i) {
+		o.dev = sb_dev(BPF_CORE_READ(i, i_sb));
+		o.ino = BPF_CORE_READ(i, i_ino);
+		o.mode = BPF_CORE_READ(i, i_mode);
+		// An anonymous pipe's inode is on pipefs; a FIFO made with mknod
+		// is on the filesystem it was made in, and a channel to whatever
+		// else opens it.
+		o.named_fifo = (o.mode & 0170000) == 0010000 &&
+			       BPF_CORE_READ(i, i_sb, s_magic) != PIPEFS_MAGIC;
+		ovl_upper(i, &o);
+	}
+	return o;
 }
 
 static __always_inline struct inode *finode(struct file *f)
@@ -320,26 +376,73 @@ static __always_inline struct inode *finode(struct file *f)
 	return f ? BPF_CORE_READ(f, f_inode) : NULL;
 }
 
+// The unique ID of the mount a file was reached through (statx's STATX_MNT_ID_UNIQUE): the judge binds
+// a host tree by its mount, never by the host's superblock (14.17).
+static __always_inline u64 mnt_of(struct file *f)
+{
+	struct vfsmount *v = f ? BPF_CORE_READ(f, f_path.mnt) : NULL;
+	if (!v)
+		return 0;
+	struct mount *m = (void *)v - bpf_core_field_offset(struct mount, mnt);
+	return BPF_CORE_READ(m, mnt_id_unique);
+}
+
 static __always_inline u64 inode_id(struct inode *i)
 {
 	return i ? BPF_CORE_READ(i, i_ino) : 0;
 }
 
-// One record for the current task, if it has an origin.
-static __always_inline void emit(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, struct inode *i)
+// One record for the current task, if it has an origin, naming the object `ob`. A call made while
+// the task's credentials are overridden is marked R_STACKED: overlayfs does that for the calls it
+// makes on its layers (the upper file's setxattr inside the merged file's, a copy-up's splice and
+// link), so the evaluator counts them with the task's own call (14.12, "Overlay").
+//
+// A record naming an overlay inode with an upper inode is preceded by a K_OVL_UPPER record of the
+// same task: the overlay inode as its object, the upper inode's device and number in a1 and a2. The
+// evaluator pairs the layer's own (stacked) records on that upper inode with the task's call on
+// the overlay inode by it (bn-2ffy's review).
+static __always_inline void emit_obj_f(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, struct obj ob, u32 xflags)
 {
 	struct origin *o = cur_origin();
 	if (!o)
 		return;
-	struct ev *e = reserve(kind, o, bpf_get_current_task_btf());
+	struct task_struct *t = bpf_get_current_task_btf();
+	u32 stacked = BPF_CORE_READ(t, cred) != BPF_CORE_READ(t, real_cred) ? R_STACKED : 0;
+	struct ev *e;
+	if (ob.uino) {
+		e = reserve(K_OVL_UPPER, o, t);
+		if (e) {
+			e->a1 = ob.udev;
+			e->a2 = ob.uino;
+			e->dev = ob.dev;
+			e->ino = ob.ino;
+			e->mode = ob.mode;
+			e->flags |= stacked;
+			bpf_ringbuf_submit(e, 0);
+		}
+	}
+	e = reserve(kind, o, t);
 	if (!e)
 		return;
 	e->ret = ret;
 	e->a1 = a1;
 	e->a2 = a2;
 	e->a3 = a3;
-	set_inode(e, i);
+	e->dev = ob.dev;
+	e->ino = ob.ino;
+	e->mode = ob.mode;
+	e->flags |= stacked | xflags | (ob.named_fifo ? R_NAMED_FIFO : 0);
 	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline void emit_obj(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, struct obj ob)
+{
+	emit_obj_f(kind, ret, a1, a2, a3, ob, 0);
+}
+
+static __always_inline void emit(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, struct inode *i)
+{
+	emit_obj(kind, ret, a1, a2, a3, obj_of(i));
 }
 
 // IPv4 destination as (address in host order << 16) | port in host order; 0 when not IPv4 (S07).
@@ -396,12 +499,36 @@ int BPF_PROG(x_vfs_writev, struct file *file, const struct iovec *vec, unsigned 
 	return 0;
 }
 
-// Splice and copy: the object is the destination; a3 is the source's inode (the read side).
+// Splice and copy: the object is the destination (its mode tells a pipe or socket from a file); a1,
+// a2 and a3 are the source's mount, device and inode, the file read (14.17: judged on the source),
+// and R_SRC_STREAM marks a source that is a pipe, FIFO or socket, which is no file read
+// (R_SRC_NAMED_FIFO as well for a named FIFO, a channel the evaluator cannot judge yet). With
+// SENSOR_PLANT_DEST_ONLY (test builds), a sensor that names the destination as the source too.
+#if defined(SENSOR_PLANT_DEST_ONLY) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_DEST_ONLY is for test builds"
+#endif
+static __always_inline void emit_copy(u32 kind, s64 ret, struct file *in, struct file *out)
+{
+	struct obj dst = obj_of(finode(out));
+#ifdef SENSOR_PLANT_DEST_ONLY
+	struct obj src = dst;
+	u64 smnt = mnt_of(out);
+#else
+	struct obj src = obj_of(finode(in));
+	u64 smnt = mnt_of(in);
+#endif
+	u32 fmt = src.mode & 0170000;
+	u32 stream = fmt == 0010000 /* S_IFIFO */ || fmt == 0140000 /* S_IFSOCK */ ? R_SRC_STREAM : 0;
+	if (src.named_fifo)
+		stream |= R_SRC_NAMED_FIFO;
+	emit_obj_f(kind, ret, smnt, src.dev, src.ino, dst, stream);
+}
+
 SEC("fexit/do_splice")
 int BPF_PROG(x_do_splice, struct file *in, loff_t *off_in, struct file *out, loff_t *off_out, size_t len,
 	     unsigned int flags, ssize_t ret)
 {
-	emit(K_DO_SPLICE, ret, len, flags, inode_id(finode(in)), finode(out));
+	emit_copy(K_DO_SPLICE, ret, in, out);
 	return 0;
 }
 
@@ -409,7 +536,7 @@ SEC("fexit/do_splice_direct")
 int BPF_PROG(x_do_splice_direct, struct file *in, loff_t *ppos, struct file *out, loff_t *opos, size_t len,
 	     unsigned int flags, ssize_t ret)
 {
-	emit(K_SPLICE_DIRECT, ret, len, flags, inode_id(finode(in)), finode(out));
+	emit_copy(K_SPLICE_DIRECT, ret, in, out);
 	return 0;
 }
 
@@ -417,7 +544,7 @@ SEC("fexit/vfs_copy_file_range")
 int BPF_PROG(x_vfs_copy_file_range, struct file *in, loff_t pin, struct file *out, loff_t pout, size_t len,
 	     unsigned int flags, ssize_t ret)
 {
-	emit(K_COPY_FILE_RANGE, ret, len, flags, inode_id(finode(in)), finode(out));
+	emit_copy(K_COPY_FILE_RANGE, ret, in, out);
 	return 0;
 }
 
@@ -446,7 +573,7 @@ static __always_inline void fsync_entry(u32 kind, struct pt_regs *regs)
 	struct inode *i = finode(fd_file(BPF_CORE_READ(regs, di)));
 	struct fsync_obj v = {};
 	if (i) {
-		v.dev = BPF_CORE_READ(i, i_sb, s_dev);
+		v.dev = sb_dev(BPF_CORE_READ(i, i_sb));
 		v.ino = BPF_CORE_READ(i, i_ino);
 	}
 	bpf_map_update_elem(&fsync_file, &key, &v, BPF_ANY);
@@ -495,11 +622,44 @@ int BPF_PROG(x_sys_fdatasync, struct pt_regs *regs, long ret)
 
 // ---- file metadata ----
 
+// The inode an unlink removes is gone from its dentry at exit (S07), so its identity is read at entry,
+// per thread and dentry: overlayfs unlinks the upper file inside the merged file's unlink, from the
+// same thread. path_unlink, which S07 read it from, is not raised for that inner call.
+struct unlink_key {
+	u64 tid, dentry;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct unlink_key);
+	__type(value, struct obj);
+} unlink_obj SEC(".maps");
+
+SEC("fentry/vfs_unlink")
+int BPF_PROG(n_vfs_unlink, struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, void *delegated)
+{
+	if (!cur_origin())
+		return 0;
+	struct unlink_key k = {.tid = bpf_get_current_pid_tgid(), .dentry = (u64)dentry};
+	struct obj v = obj_of(BPF_CORE_READ(dentry, d_inode));
+	bpf_map_update_elem(&unlink_obj, &k, &v, BPF_ANY);
+	return 0;
+}
+
+// Without the entry's identity (a full map, a skipped entry program) the record has none, and the
+// run's coverage is incomplete.
 SEC("fexit/vfs_unlink")
 int BPF_PROG(x_vfs_unlink, struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 	     void *delegated, int ret)
 {
-	emit(K_VFS_UNLINK, ret, inode_id(dir), 0, 0, BPF_CORE_READ(dentry, d_inode));
+	struct unlink_key k = {.tid = bpf_get_current_pid_tgid(), .dentry = (u64)dentry};
+	struct obj *v = bpf_map_lookup_elem(&unlink_obj, &k);
+	struct obj o = {};
+	if (v) {
+		o = *v;
+		bpf_map_delete_elem(&unlink_obj, &k);
+	}
+	emit_obj(K_VFS_UNLINK, ret, inode_id(dir), 0, 0, o);
 	return 0;
 }
 
@@ -568,12 +728,21 @@ int BPF_PROG(x_notify_change, struct mnt_idmap *idmap, struct dentry *dentry, st
 	return 0;
 }
 
-// ---- reads (sendfile and copy_file_range sources are the a3 of the splice and copy records) ----
+// ---- reads (sendfile and copy_file_range sources are in the splice and copy records) ----
+// a3: the file's mount.
 
+// With SENSOR_PLANT_ZERO_READ_INODE (test builds), a read record without its inode number.
+#if defined(SENSOR_PLANT_ZERO_READ_INODE) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_ZERO_READ_INODE is for test builds"
+#endif
 SEC("fexit/vfs_read")
 int BPF_PROG(x_vfs_read, struct file *file, char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
-	emit(K_VFS_READ, ret, count, 0, 0, finode(file));
+	struct obj o = obj_of(finode(file));
+#ifdef SENSOR_PLANT_ZERO_READ_INODE
+	o.ino = 0;
+#endif
+	emit_obj(K_VFS_READ, ret, count, 0, mnt_of(file), o);
 	return 0;
 }
 
@@ -581,23 +750,106 @@ SEC("fexit/vfs_readv")
 int BPF_PROG(x_vfs_readv, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
-	emit(K_VFS_READV, ret, vlen, flags, 0, finode(file));
+	emit(K_VFS_READV, ret, vlen, flags, mnt_of(file), finode(file));
 	return 0;
 }
 
 // ---- exec ----
 
+// Every file an exec opens to execute: the target (alloc_bprm), a #! script's interpreter and a
+// binfmt_misc handler's (open_exec, after which exec_binprm replaces bprm->file with it, so the
+// target is gone by sched_process_exec), and an ELF image's interpreter (open_exec). Each succeeded
+// do_open_execat is stashed by thread, in order, and emitted at sched_process_exec, when the exec
+// has succeeded; a failed exec drops the stash at bprm_execve's exit. More files than EXEC_FILES
+// set `overflow`, and the exec emits a record without an object: the run is incomplete.
+#define EXEC_FILES 8
+struct exec_file {
+	u64 dev, ino, mnt;
+	u32 mode, pad;
+};
+struct exec_chain {
+	u32 n, overflow;
+	struct exec_file f[EXEC_FILES];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u32);
+	__type(value, struct exec_chain);
+} exec_files SEC(".maps");
+
+#if defined(SENSOR_PLANT_FINAL_ONLY) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_FINAL_ONLY is for test builds"
+#endif
+
+SEC("fexit/do_open_execat")
+int BPF_PROG(x_do_open_execat, int fd, struct filename *name, int flags, struct file *ret)
+{
+	if (!cur_origin() || (unsigned long)ret >= (unsigned long)-4095L || !ret)
+		return 0;
+	u32 k = (u32)bpf_get_current_pid_tgid();
+	struct exec_chain *c = bpf_map_lookup_elem(&exec_files, &k);
+	if (!c) {
+		struct exec_chain z = {};
+		bpf_map_update_elem(&exec_files, &k, &z, BPF_NOEXIST);
+		c = bpf_map_lookup_elem(&exec_files, &k);
+		if (!c)
+			return 0; // no stash: the exec's record has no object
+	}
+	u32 n = c->n;
+	if (n >= EXEC_FILES) {
+		c->overflow = 1;
+		return 0;
+	}
+	struct obj o = obj_of(finode(ret));
+	struct exec_file *x = &c->f[n & (EXEC_FILES - 1)];
+	x->dev = o.dev;
+	x->ino = o.ino;
+	x->mode = o.mode;
+	x->mnt = mnt_of(ret);
+	c->n = n + 1;
+	return 0;
+}
+
 SEC("fexit/bprm_execve")
 int BPF_PROG(x_bprm_execve, struct linux_binprm *bprm, int ret)
 {
+	if (ret) {
+		u32 k = (u32)bpf_get_current_pid_tgid();
+		bpf_map_delete_elem(&exec_files, &k);
+	}
 	emit(K_BPRM_EXECVE, ret, 0, 0, 0, NULL);
 	return 0;
 }
 
+// One record per file the exec executed, in the order it opened them (a2 the position, a3 the
+// mount); a1 the thread's id before the exec. Without the stash, or past EXEC_FILES, a record
+// without an object. With SENSOR_PLANT_FINAL_ONLY (test builds), only bprm->file, as before
+// bn-2ffy's review.
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(sched_process_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
 {
-	emit(K_SCHED_EXEC, 0, old_pid, 0, 0, finode(BPF_CORE_READ(bprm, file)));
+#ifdef SENSOR_PLANT_FINAL_ONLY
+	struct file *f = BPF_CORE_READ(bprm, file);
+	emit(K_SCHED_EXEC, 0, old_pid, 0, mnt_of(f), finode(f));
+#else
+	u32 k = (u32)old_pid;
+	struct exec_chain *c = bpf_map_lookup_elem(&exec_files, &k);
+	if (!c) {
+		emit(K_SCHED_EXEC, 0, old_pid, 0, 0, NULL);
+		return 0;
+	}
+	u32 n = c->n;
+	for (u32 i = 0; i < EXEC_FILES; i++) {
+		if (i >= n)
+			break;
+		struct obj o = {.dev = c->f[i].dev, .ino = c->f[i].ino, .mode = c->f[i].mode};
+		emit_obj(K_SCHED_EXEC, 0, old_pid, i, c->f[i].mnt, o);
+	}
+	if (c->overflow || n == 0)
+		emit(K_SCHED_EXEC, 0, old_pid, EXEC_FILES, 0, NULL);
+	bpf_map_delete_elem(&exec_files, &k);
+#endif
 	return 0;
 }
 

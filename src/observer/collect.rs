@@ -119,6 +119,7 @@ pub const EV_MAGIC: u32 = 0x5050_5345;
 pub const KINDS: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // file content
     20, 21, 22, 23, 24, 25, 26, 27, 28, // file metadata
+    29, // an overlay inode's upper inode
     40, 41, // reads
     50, 51, // exec
     60, 61, 62, 63, 64, 65, // datagrams and streams
@@ -145,7 +146,7 @@ pub struct SensorRecord {
     pub pbirth: u64,
     /// The task's pidfs inode.
     pub pidfs: u64,
-    /// The object's device.
+    /// The object's superblock: its device as `stat` gives it.
     pub dev: u64,
     /// The object's inode.
     pub ino: u64,
@@ -163,8 +164,10 @@ pub struct SensorRecord {
     pub pid: u32,
     /// Its thread group.
     pub tgid: u32,
-    /// Its origin flags.
+    /// Its origin flags, and the record's own (`R_STACKED`).
     pub flags: u32,
+    /// The object's `i_mode`; 0 without an object.
+    pub mode: u32,
     /// Its command name.
     pub comm: [u8; 16],
 }
@@ -254,6 +257,7 @@ impl SensorRecord {
             pid: ne_u32(b, 120),
             tgid: ne_u32(b, 124),
             flags: ne_u32(b, 128),
+            mode: ne_u32(b, 132),
             comm,
         })
     }
@@ -283,7 +287,12 @@ impl SensorRecord {
         ] {
             b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
         }
-        for (at, v) in [(120, self.pid), (124, self.tgid), (128, self.flags)] {
+        for (at, v) in [
+            (120, self.pid),
+            (124, self.tgid),
+            (128, self.flags),
+            (132, self.mode),
+        ] {
             b[at..at + 4].copy_from_slice(&v.to_ne_bytes());
         }
         b[136..152].copy_from_slice(&self.comm);

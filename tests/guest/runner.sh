@@ -10,7 +10,8 @@
 # host's kernel image: KVM, no network device, no host share, lsm=capability,landlock,lockdown,yama,bpf
 # (apparmor before bpf with PLAYPEN_GUEST_APPARMOR=1; the list PLAYPEN_GUEST_LSM names instead). Read
 # the results disk back with debugfs, print the test binary's output, and exit with verify.sh's
-# decision.
+# decision, failed as well by the target's host-side check (tests/guest/host/TARGET.sh) when it has one.
+# The running kernel's overlay module is staged at /etc/guest/overlay.ko when the host has it.
 #
 # Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until no qemu process runs and
 # `free -g` shows more than 40 GiB available, then boot, or refuse with exit 1. Runners sharing a
@@ -171,6 +172,13 @@ if [ -n "$target" ] && [ "$rel" != "$bin" ] && [ -x "$target/${rel%%/*}/playpen"
 fi
 put "$HERE/init.sh" "$R/init"
 chmod 755 "$R/init"
+# The overlay module of the running kernel, decompressed, at /etc/guest/overlay.ko, for tests that mount an
+# overlay (guest_effects). The guest has no other module. A guest booted from another kernel image cannot
+# load it, and such a test fails naming the module.
+ovl=/usr/lib/modules/$(uname -r)/kernel/fs/overlayfs/overlay.ko.zst
+if [ -r "$ovl" ] && command -v zstd > /dev/null; then
+	zstd -dq -o "$R/etc/guest/overlay.ko" -- "$ovl" || die "cannot decompress $ovl"
+fi
 printf '%s\n' "$bin" > "$R/etc/guest/bin"
 if [ ${#args[@]} -gt 0 ]; then printf '%s\n' "${args[@]}" > "$R/etc/guest/args"; else : > "$R/etc/guest/args"; fi
 put "$D/token" "$R/etc/guest/token"
@@ -276,6 +284,12 @@ done
 [ ! -f "$D/result/test.log" ] || cat -- "$D/result/test.log"
 v=0
 bash "$HERE/verify.sh" "$D" || v=$?
+# A target's own host-side check, tests/guest/host/TARGET.sh, when there is one: it reads the results disk
+# and the small disk with debugfs, after the guest powered off, before they are deleted.
+host=$HERE/host/${name%-*}.sh
+if [ -f "$host" ]; then
+	bash "$host" "$D" || v=1
+fi
 if [ "$v" -ne 0 ]; then
 	say "the guest run failed; the serial log's last lines ($D/serial.log):"
 	tr -d '\r' < "$D/serial.log" | tail -n 30 | tail -c 4096 >&2
