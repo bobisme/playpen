@@ -1,6 +1,7 @@
 //! The observer of `--profile observed-native` (docs/sandbox-plan.md 8,
 //! 14.17).
 
+pub mod journal;
 pub mod judge;
 pub mod load;
 

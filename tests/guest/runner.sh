@@ -5,7 +5,8 @@
 # One guest per test binary. In a new run directory under the scratch base: stage a read-only root
 # disk with init.sh as /init, the binary (and target/PROFILE/playpen) at their host paths and their
 # shared-library closure; a results disk; a 4 MiB disk (/tiny, for ENOSPC); and a 16 MiB disk (/eio)
-# whose target.bin has its block 2 on a sector QEMU's blkdebug fails with EIO on every write. Boot the
+# without a jbd2 journal, whose target.bin has its block 2 on a sector QEMU's blkdebug fails with EIO on
+# every write, as does the start of one inode-table block (/etc/guest/eio-meta-inode). Boot the
 # host's kernel image: KVM, no network device, no host share, lsm=capability,landlock,lockdown,yama,bpf
 # (apparmor before bpf with PLAYPEN_GUEST_APPARMOR=1; the list PLAYPEN_GUEST_LSM names instead). Read
 # the results disk back with debugfs, print the test binary's output, and exit with verify.sh's
@@ -176,16 +177,34 @@ put "$D/token" "$R/etc/guest/token"
 printf 'root:x:0:0:root:/root:/bin/bash\n' > "$R/etc/passwd"
 printf 'root:x:0:\n' > "$R/etc/group"
 
+# The eio disk comes before the root disk, so the root can carry the failing inode's number. It has no
+# jbd2 journal: with one, a metadata block reaches its home location only at a checkpoint after fsync
+# returned, so no fsync could see a metadata EIO; without one, fsync writes the file's inode itself.
+# Two sectors fail every write: target.bin's block 2 (data), and the start of the inode-table block
+# after the one holding the first free inode (metadata). That block's first inode number goes to
+# /etc/guest/eio-meta-inode; at least two free inodes come before it. The empty file spare has an inode
+# below that block, for a test that needs a file of its own after the inodes there were taken.
+mkdir "$D/eiotree" "$D/eiotree/meta"
+head -c 65536 /dev/zero | tr '\0' '\356' > "$D/eiotree/target.bin"
+: > "$D/eiotree/spare"
+mkfs.ext4 -q -L pgeio -b 4096 -I 256 -O ^has_journal -d "$D/eiotree" "$D/eio.img" 16M
+blk=$(debugfs -R 'bmap /target.bin 2' "$D/eio.img" 2> "$D/debugfs-bmap.err")
+case $blk in "" | *[!0-9]*) die "debugfs bmap of target.bin gave '$blk'; see $D/debugfs-bmap.err" ;; esac
+sector=$((blk * 8))
+ffi=$(debugfs -R ffi "$D/eio.img" 2> "$D/debugfs-ffi.err" | sed -n 's/^Free inode found: //p')
+case $ffi in "" | *[!0-9]*) die "debugfs ffi gave '$ffi'; see $D/debugfs-ffi.err" ;; esac
+mino=$((((ffi - 1) / 16 + 1) * 16 + 1)) # 16 inodes of 256 bytes per 4 KiB block
+[ $((mino - ffi)) -ge 3 ] || mino=$((mino + 16))
+imap=$(debugfs -R "imap <$mino>" "$D/eio.img" 2> "$D/debugfs-imap.err")
+mblk=$(sed -n 's/^.*located at block \([0-9]*\), offset 0x0000$/\1/p' <<< "$imap")
+case $mblk in "" | *[!0-9]*) die "inode $mino does not start an inode-table block: '$imap'" ;; esac
+msector=$((mblk * 8))
+printf '%s\n' "$mino" > "$R/etc/guest/eio-meta-inode"
+
 size=$(($(du -sm -- "$R" | cut -f1) * 5 / 4 + 64))
 mkfs.ext4 -q -L pgroot -d "$R" "$D/root.img" "${size}M"
 mkfs.ext4 -q -L pgout "$D/out.img" 256M
 mkfs.ext4 -q -L pgtiny -b 4096 -O ^has_journal "$D/tiny.img" 4M
-mkdir "$D/eiotree"
-head -c 65536 /dev/zero | tr '\0' '\356' > "$D/eiotree/target.bin"
-mkfs.ext4 -q -L pgeio -b 4096 -d "$D/eiotree" "$D/eio.img" 16M
-blk=$(debugfs -R 'bmap /target.bin 2' "$D/eio.img" 2> "$D/debugfs-bmap.err")
-case $blk in "" | *[!0-9]*) die "debugfs bmap of target.bin gave '$blk'; see $D/debugfs-bmap.err" ;; esac
-sector=$((blk * 8))
 
 lsm=capability,landlock,lockdown,yama,bpf
 [ "${PLAYPEN_GUEST_APPARMOR:-}" != 1 ] || lsm=capability,landlock,lockdown,yama,apparmor,bpf
@@ -194,7 +213,7 @@ if [ -n "${PLAYPEN_GUEST_LSM:-}" ]; then
 	[[ $PLAYPEN_GUEST_LSM =~ ^[a-z]+(,[a-z]+)*$ ]] || die "PLAYPEN_GUEST_LSM=$PLAYPEN_GUEST_LSM is not a comma-separated list of LSM names" 2
 	lsm=$PLAYPEN_GUEST_LSM
 fi
-eio='{"driver":"raw","node-name":"eio","file":{"driver":"blkdebug","inject-error":[{"event":"write_aio","iotype":"write","errno":5,"sector":'$sector',"immediately":true}],"image":{"driver":"file","filename":"'$D/eio.img'"}}}'
+eio='{"driver":"raw","node-name":"eio","file":{"driver":"blkdebug","inject-error":[{"event":"write_aio","iotype":"write","errno":5,"sector":'$sector',"immediately":true},{"event":"write_aio","iotype":"write","errno":5,"sector":'$msector',"immediately":true}],"image":{"driver":"file","filename":"'$D/eio.img'"}}}'
 
 # One guest at a time on this host.
 wait_s=${PLAYPEN_GUEST_WAIT:-900}

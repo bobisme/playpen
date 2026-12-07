@@ -1,0 +1,1978 @@
+//! The per-run journal: framed records, each with a journal sequence
+//! number and a CRC-32 (plan §9.3, §14.14).
+//!
+//! A journal is one file per run. Each record is a 32-byte header and a
+//! payload padded with zeros to a multiple of 8 bytes. All fields are
+//! little-endian:
+//!
+//! | Offset | Size | Field |
+//! |---|---|---|
+//! | 0 | 4 | magic, `PPJR` |
+//! | 4 | 1 | format version, [`VERSION`] |
+//! | 5 | 1 | record kind, [`Kind`] |
+//! | 6 | 2 | reserved, 0 |
+//! | 8 | 4 | payload length, at most [`MAX_PAYLOAD`] |
+//! | 12 | 4 | CRC-32 (zlib) of the header with this field 0, the payload and the padding |
+//! | 16 | 8 | journal sequence number: 0, 1, 2, ... in each journal |
+//! | 24 | 8 | run id |
+//!
+//! [`scan`] reads a journal and stops at the first record that is not
+//! whole and right: a short header or payload, a wrong magic, version,
+//! kind, reserved field, length or CRC, a sequence number out of turn, or
+//! another run's id. What follows that point is the journal's tail, which
+//! an evaluator treats as torn.
+//!
+//! [`Journals`] writes the journals of one service, one file per run in one
+//! directory (plan §14.14, §14.15):
+//!
+//! - Records are buffered and written at each flush, and every flush ends
+//!   with `fsync`. A journal's file and the directory entry are synced when
+//!   the journal is created.
+//! - [`Journals::resume`] reopens the journal of a run the writer did not
+//!   close, cuts the tail after the last good record and appends
+//!   [`Kind::Resume`] with the number of bytes cut. A resumed run never
+//!   closes complete.
+//! - Each journal has a size bound, [`Config::max_run_bytes`], and no
+//!   journal file ever grows past it. The collector's records and gaps may
+//!   fill it up to [`TAIL_ROOM`] before the end. A record that would go
+//!   further is dropped (counted in [`Close::dropped`]); the first one writes
+//!   a [`GapReason::SIZE_BOUND`] gap, and the run never closes complete.
+//!   Collector gaps after that point, or after a failure, are not written
+//!   one by one: they are counted, and the close writes one
+//!   [`GapReason::COALESCED`] gap with the records they lost.
+//! - The journal's own records fit in [`TAIL_ROOM`]: each is written at most
+//!   once per run (the size-bound gap, the failure's gap and `JOURNAL-FAIL`,
+//!   the coalesced gap, `CLOSE`), or once per resume (`RESUME`). Any own
+//!   record that would still take the file past the bound is not written; an
+//!   `OVERFLOW` status-log line names the run, which closes incomplete.
+//! - A reserve file in the directory holds space for the gap records. It is
+//!   removed at the first failure.
+//! - After [`Journals::start`] checks the journal directory, every access
+//!   to it is through the directory descriptor it opened then (`openat`,
+//!   `unlinkat`, `fsync`), never by path again: a directory renamed or
+//!   replaced at the configured path, or a symbolic link put there, after
+//!   the check is not followed. This holds whatever
+//!   `fs.protected_symlinks` is set to, so it is not checked. The status
+//!   log is likewise opened in its checked directory and kept open.
+//! - The journal directory and the status log's directory are the
+//!   effective UID's and writable by no one else (a sticky directory such
+//!   as `/tmp` may be above them, not be them), and neither path has a
+//!   symbolic link in it. So no other user can make either path name
+//!   something else later: readers that open [`Journals::path`],
+//!   [`Journals::late_path`] or [`Config::status_log`] by path reach the
+//!   files the writer wrote.
+//! - Every file the journals open in their directory is opened without
+//!   following links and without blocking (`O_NONBLOCK`), and must be a
+//!   regular file of the effective UID's with no group or other permission
+//!   bit (`mode & 0o077 == 0`): a FIFO or device of a journal's, a
+//!   marker's or the reserve's name is an error, never a hang, and so is a
+//!   file another user could have written. New files are made 0600 and
+//!   checked after they are made. A refused file is not written, chmodded
+//!   or truncated. On resume the refusal is a sticky `read` failure, on
+//!   the late lookup a sticky `late-lookup` failure, for a marker a sticky
+//!   `late-mark` failure (errno `EINVAL` for the type or owner, `EPERM` for
+//!   the mode), and for the reserve start fails; create meets an existing
+//!   file of the name as [`Error::Exists`]. An existing reserve is reused
+//!   only when it passes. The journal directory itself must be 0700 or
+//!   stricter, so no other user can list or open its entries.
+//! - Failures the journals cannot hold go to a status log on another path,
+//!   one line each, synced.
+//! - A journal failure is sticky. After any failed write, `fsync`,
+//!   truncation, create or directory sync, every open journal is cut back
+//!   to its last synced record and gets a gap and [`Kind::JournalFail`];
+//!   later records are dropped, no run closes complete, no new run starts,
+//!   and [`Journals::finish`] returns the failure so the service exits
+//!   non-zero ([`Failure::EXIT_CODE`]).
+//!
+//! - A record for a run whose journal is closed (a late event, a gap or a
+//!   second close) cannot be journaled. It is refused with
+//!   [`Error::LateEvent`]; the status log gets a synced
+//!   `LATE-EVENT run=… kind=…` line, and the journal directory a marker
+//!   file `run-<id>.late` ([`Journals::late_path`]) beside the journal,
+//!   synced with the directory, so that the journals alone do not read
+//!   complete. A marker that cannot be made is a sticky failure
+//!   ([`Op::LateMark`]). The journals remember the last
+//!   [`CLOSED_REMEMBERED`] closed runs; for any other run, and after a
+//!   restart, a journal on disk whose last record is `CLOSE` counts as
+//!   closed, and a checked late marker counts as closed and logged. So one
+//!   line is written per run, ever, however many runs a stream of late
+//!   records cycles over, and the status log cannot grow without bound.
+//!
+//! Status-log lines are ASCII words: the first names the event (`START`,
+//! `JOURNAL-FAIL`, `GAP`, `RESUME`, `UNRECORDED`, `RESERVE-RELEASED`,
+//! `OVERFLOW`, `GAP-COALESCED`, `LATE-EVENT`, `RECORD-REFUSED`,
+//! `RECORD-REFUSED-COALESCED`,
+//! `CLOSE-DETAIL-TRUNCATED`, `EXIT`, ...), and a line about
+//! one run has the word `run=` and the run id in 16 hex digits.
+//!
+//! The status log and the journal directory are checked at start (see
+//! [`Journals::start`]): no other user may change them or any directory
+//! above them, the status log is this service's own regular file, both are
+//! on local disk filesystems known to be durable
+//! ([`DURABLE_FILESYSTEMS`]: no memory, stacked, network or unknown
+//! filesystem), and the status log is not on the journals' filesystem.
+//!
+//! The evaluator's contract: any status-log line naming a run makes that
+//! run incomplete, whatever its journal says, and so does a `run-<id>.late`
+//! file in the journal directory. In particular a `LATE-EVENT` line or a
+//! late marker makes a run that closed complete incomplete: something of
+//! it happened after the close and is in no journal. Either one is enough;
+//! the marker keeps the journal directory from reading clean when the
+//! status log is lost.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+
+/// The first four bytes of every record.
+pub const MAGIC: [u8; 4] = *b"PPJR";
+
+/// The format version this code writes and reads.
+pub const VERSION: u8 = 1;
+
+/// The length of a record header.
+pub const HEADER_LEN: usize = 32;
+
+/// The longest payload a record may have.
+pub const MAX_PAYLOAD: usize = 64 * 1024;
+
+/// The id of a run, as the supervisor registered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RunId(pub u64);
+
+impl std::fmt::Display for RunId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:016x}", self.0)
+    }
+}
+
+/// The kind of a record. The journal itself writes [`Kind::Gap`],
+/// [`Kind::Resume`], [`Kind::JournalFail`] and [`Kind::Close`]; the
+/// collector writes the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    /// The run is registered and its journal starts.
+    Open = 1,
+    /// A sensor event of the run.
+    Event = 2,
+    /// A snapshot of the run's loss counters.
+    Counters = 3,
+    /// Records that should be here are not.
+    Gap = 4,
+    /// An isolation request and its result.
+    Isolate = 5,
+    /// The journal was reopened after the writer stopped without closing it.
+    Resume = 6,
+    /// The sensor load of the run's epoch is gone.
+    EpochLost = 7,
+    /// The supervisor ended the run.
+    End = 8,
+    /// A ring record that failed admission.
+    Reject = 9,
+    /// A helper write the observer could not read whole.
+    HelperUnreadable = 10,
+    /// A journal write or fsync failed; no run closes complete after it.
+    JournalFail = 11,
+    /// The run is closed, complete or not.
+    Close = 12,
+    /// The collector stopped while the run was open.
+    Stop = 13,
+}
+
+impl Kind {
+    /// The kind with code `code`, if this version defines one.
+    #[must_use]
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Open,
+            2 => Self::Event,
+            3 => Self::Counters,
+            4 => Self::Gap,
+            5 => Self::Isolate,
+            6 => Self::Resume,
+            7 => Self::EpochLost,
+            8 => Self::End,
+            9 => Self::Reject,
+            10 => Self::HelperUnreadable,
+            11 => Self::JournalFail,
+            12 => Self::Close,
+            13 => Self::Stop,
+            _ => return None,
+        })
+    }
+
+    /// Whether only the journal writes this kind.
+    #[must_use]
+    pub const fn is_journal_own(self) -> bool {
+        matches!(
+            self,
+            Self::Gap | Self::Resume | Self::JournalFail | Self::Close
+        )
+    }
+}
+
+/// The length of a record with a payload of `payload_len` bytes.
+#[must_use]
+pub const fn record_len(payload_len: usize) -> usize {
+    HEADER_LEN + payload_len.next_multiple_of(8)
+}
+
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i: u32 = 0;
+    while i < 256 {
+        let mut c = i;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 == 0 {
+                c >> 1
+            } else {
+                0xEDB8_8320 ^ (c >> 1)
+            };
+            k += 1;
+        }
+        table[i as usize] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Continues the CRC-32 (zlib, IEEE 802.3) `crc` over `bytes`. Start with 0.
+#[must_use]
+pub fn crc32(crc: u32, bytes: &[u8]) -> u32 {
+    let mut c = !crc;
+    for &b in bytes {
+        c = CRC_TABLE[((c ^ u32::from(b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// Appends the record `(jseq, run, kind, payload)` to `out`.
+///
+/// # Panics
+///
+/// If `payload` is longer than [`MAX_PAYLOAD`]; callers check first.
+pub fn encode(out: &mut Vec<u8>, jseq: u64, run: RunId, kind: Kind, payload: &[u8]) {
+    assert!(payload.len() <= MAX_PAYLOAD, "payload over MAX_PAYLOAD");
+    let start = out.len();
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&MAGIC);
+    out.push(VERSION);
+    out.push(kind as u8);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&jseq.to_le_bytes());
+    out.extend_from_slice(&run.0.to_le_bytes());
+    out.extend_from_slice(payload);
+    out.resize(start + record_len(payload.len()), 0);
+    let crc = crc32(0, &out[start..]);
+    out[start + 12..start + 16].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// One record read back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    /// Its journal sequence number.
+    pub jseq: u64,
+    /// The run it belongs to.
+    pub run: RunId,
+    /// Its kind.
+    pub kind: Kind,
+    /// Its payload, without the padding.
+    pub payload: Vec<u8>,
+}
+
+/// Why [`scan`] stopped before the end of the journal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defect {
+    /// Fewer bytes are left than the header or its payload needs.
+    Short,
+    /// The magic is not [`MAGIC`].
+    Magic,
+    /// The version is not [`VERSION`].
+    Version(u8),
+    /// The kind code is not defined in this version.
+    Kind(u8),
+    /// The reserved field is not 0.
+    Reserved,
+    /// The payload length is over [`MAX_PAYLOAD`].
+    Length(u32),
+    /// The CRC does not match.
+    Crc,
+    /// The journal sequence number is not the next one.
+    Sequence {
+        /// The number the record should have.
+        want: u64,
+        /// The number it has.
+        got: u64,
+    },
+    /// The record belongs to another run.
+    ForeignRun(RunId),
+}
+
+/// What [`scan`] found in a journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// The whole, right records from the start, in order.
+    pub records: Vec<Record>,
+    /// The length of those records in bytes.
+    pub valid_len: u64,
+    /// The bytes after them.
+    pub tail_len: u64,
+    /// Why the scan stopped before the end, if it did.
+    pub defect: Option<Defect>,
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    let mut a = [0u8; 4];
+    a.copy_from_slice(&b[at..at + 4]);
+    u32::from_le_bytes(a)
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+/// Decodes the record at the start of `b`, which must have journal
+/// sequence number `want` and belong to `run`. Returns it and its length.
+fn decode_one(b: &[u8], want: u64, run: RunId) -> Result<(Record, usize), Defect> {
+    if b.len() < HEADER_LEN {
+        return Err(Defect::Short);
+    }
+    if b[0..4] != MAGIC {
+        return Err(Defect::Magic);
+    }
+    if b[4] != VERSION {
+        return Err(Defect::Version(b[4]));
+    }
+    let kind = Kind::from_code(b[5]).ok_or(Defect::Kind(b[5]))?;
+    if b[6..8] != [0, 0] {
+        return Err(Defect::Reserved);
+    }
+    let len = le_u32(b, 8);
+    let plen = usize::try_from(len).map_err(|_| Defect::Length(len))?;
+    if plen > MAX_PAYLOAD {
+        return Err(Defect::Length(len));
+    }
+    let total = record_len(plen);
+    if b.len() < total {
+        return Err(Defect::Short);
+    }
+    let mut crc = crc32(0, &b[..12]);
+    crc = crc32(crc, &[0; 4]);
+    crc = crc32(crc, &b[16..total]);
+    if crc != le_u32(b, 12) {
+        return Err(Defect::Crc);
+    }
+    let jseq = le_u64(b, 16);
+    if jseq != want {
+        return Err(Defect::Sequence { want, got: jseq });
+    }
+    let owner = RunId(le_u64(b, 24));
+    if owner != run {
+        return Err(Defect::ForeignRun(owner));
+    }
+    let payload = b[HEADER_LEN..HEADER_LEN + plen].to_vec();
+    Ok((
+        Record {
+            jseq,
+            run,
+            kind,
+            payload,
+        },
+        total,
+    ))
+}
+
+/// Reads the journal of `run` in `bytes`: every whole, right record from
+/// the start, up to the first that is not.
+#[must_use]
+pub fn scan(bytes: &[u8], run: RunId) -> Scan {
+    let mut records = Vec::new();
+    let mut off = 0;
+    let mut defect = None;
+    while off < bytes.len() {
+        match decode_one(&bytes[off..], records.len() as u64, run) {
+            Ok((record, n)) => {
+                records.push(record);
+                off += n;
+            }
+            Err(d) => {
+                defect = Some(d);
+                break;
+            }
+        }
+    }
+    Scan {
+        records,
+        valid_len: off as u64,
+        tail_len: (bytes.len() - off) as u64,
+        defect,
+    }
+}
+
+/// Reads the journal file at `path` as [`scan`] does.
+///
+/// # Errors
+///
+/// When the file cannot be opened or read.
+pub fn read_journal(path: &Path, run: RunId) -> io::Result<Scan> {
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?
+        .read_to_end(&mut bytes)?;
+    Ok(scan(&bytes, run))
+}
+
+// ---- the payloads of the journal's own records ----
+
+/// Why records are missing. The journal defines the first three; the
+/// collector adds its own above [`GapReason::FIRST_COLLECTOR`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GapReason(pub u32);
+
+impl GapReason {
+    /// The disk was full. `count` is the records lost with the unwritten
+    /// buffer.
+    pub const ENOSPC: Self = Self(1);
+    /// The journal reached its size bound. Records after this one are
+    /// dropped; [`Close::dropped`] has their number.
+    pub const SIZE_BOUND: Self = Self(2);
+    /// A journal write or sync failed. `count` is the records lost with
+    /// the unwritten buffer.
+    pub const JOURNAL_FAILED: Self = Self(3);
+    /// Collector gaps after the size bound or a failure, written as one at
+    /// the close. `count` is the records they lost, summed; the status log
+    /// and [`Closure::coalesced_gaps`] have the number of gaps.
+    pub const COALESCED: Self = Self(4);
+    /// A record of the collector's that the journal refused for an open
+    /// run: a payload over [`MAX_PAYLOAD`], or a kind of the journal's own.
+    /// `count` is 1; the record is counted in [`Close::dropped`].
+    pub const REFUSED: Self = Self(5);
+    /// The first code the collector may use.
+    pub const FIRST_COLLECTOR: Self = Self(16);
+
+    const fn name(self) -> &'static str {
+        match self.0 {
+            1 => "enospc",
+            2 => "size-bound",
+            3 => "journal-failed",
+            4 => "coalesced",
+            5 => "refused",
+            _ => "collector",
+        }
+    }
+}
+
+/// The payload of a [`Kind::Gap`] record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gap {
+    /// Why records are missing.
+    pub reason: GapReason,
+    /// How many, as far as the writer knows.
+    pub count: u64,
+}
+
+/// The payload of a [`Kind::Resume`] record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resume {
+    /// The bytes cut after the last good record.
+    pub torn_bytes: u64,
+    /// The good records kept before this one.
+    pub records_kept: u64,
+}
+
+/// The operation that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Op {
+    /// Creating a journal file.
+    Create = 1,
+    /// Writing records.
+    Write = 2,
+    /// `fsync` of a journal.
+    Fsync = 3,
+    /// Cutting a journal back to its last synced record.
+    Truncate = 4,
+    /// Syncing the journal directory.
+    SyncDir = 5,
+    /// Reading a journal to resume it.
+    Read = 6,
+    /// Writing or syncing the status log.
+    StatusLog = 7,
+    /// Writing or syncing a run's late-event marker
+    /// ([`Journals::late_path`]).
+    LateMark = 8,
+    /// Looking up whether a run without an open journal has a closed one
+    /// on disk, for a record that came for it.
+    LateLookup = 9,
+}
+
+impl Op {
+    const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::Create,
+            2 => Self::Write,
+            3 => Self::Fsync,
+            4 => Self::Truncate,
+            5 => Self::SyncDir,
+            6 => Self::Read,
+            7 => Self::StatusLog,
+            8 => Self::LateMark,
+            9 => Self::LateLookup,
+            _ => return None,
+        })
+    }
+
+    /// Its name in status-log lines (`op=NAME`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Write => "write",
+            Self::Fsync => "fsync",
+            Self::Truncate => "truncate",
+            Self::SyncDir => "sync-dir",
+            Self::Read => "read",
+            Self::StatusLog => "status-log",
+            Self::LateMark => "late-mark",
+            Self::LateLookup => "late-lookup",
+        }
+    }
+}
+
+/// The first journal failure of a service. It is sticky.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// What failed.
+    pub op: Op,
+    /// The error number (`EIO` when the error had none).
+    pub errno: i32,
+    /// The run whose journal failed, if it was one run's.
+    pub run: Option<RunId>,
+}
+
+impl Failure {
+    /// The exit status of a service whose journal failed.
+    pub const EXIT_CODE: u8 = 3;
+}
+
+/// The payload of a [`Kind::JournalFail`] record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JournalFail {
+    /// What failed.
+    pub op: Op,
+    /// The error number.
+    pub errno: i32,
+}
+
+/// The payload of a [`Kind::Close`] record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Close {
+    /// Whether the run closed complete: the collector said so, and the
+    /// journal holds every record of the run, synced.
+    pub complete: bool,
+    /// Records dropped (size bound, or after a failure).
+    pub dropped: u64,
+    /// The collector's closure basis, opaque here.
+    pub detail: Vec<u8>,
+}
+
+/// The longest [`Close::detail`].
+pub const MAX_CLOSE_DETAIL: usize = 1024;
+
+/// How many closed runs [`Journals`] remembers; older ones are found
+/// closed on disk.
+pub const CLOSED_REMEMBERED: usize = 4096;
+
+/// Room kept at the end of each journal's size bound for the journal's own
+/// records: gaps, `JOURNAL-FAIL` and `CLOSE`.
+pub const TAIL_ROOM: u64 = 8 * 1024;
+
+/// The refused records of one run that each get a `RECORD-REFUSED` status
+/// line; the rest are counted in one `RECORD-REFUSED-COALESCED` line (see
+/// [`Journals::append`]).
+pub const REFUSED_LINES_PER_RUN: u64 = 1;
+
+impl Gap {
+    fn encode(self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(16);
+        p.extend_from_slice(&self.reason.0.to_le_bytes());
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&self.count.to_le_bytes());
+        p
+    }
+}
+
+impl Resume {
+    fn encode(self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(16);
+        p.extend_from_slice(&self.torn_bytes.to_le_bytes());
+        p.extend_from_slice(&self.records_kept.to_le_bytes());
+        p
+    }
+}
+
+impl JournalFail {
+    fn encode(self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(8);
+        p.push(self.op as u8);
+        p.extend_from_slice(&[0; 3]);
+        p.extend_from_slice(&self.errno.to_le_bytes());
+        p
+    }
+}
+
+impl Close {
+    fn encode(&self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(16 + self.detail.len());
+        p.push(u8::from(self.complete));
+        p.extend_from_slice(&[0; 7]);
+        p.extend_from_slice(&self.dropped.to_le_bytes());
+        p.extend_from_slice(&self.detail);
+        p
+    }
+}
+
+impl Record {
+    /// The gap this record holds, if it is a well-formed [`Kind::Gap`].
+    #[must_use]
+    pub fn gap(&self) -> Option<Gap> {
+        let p = &self.payload;
+        (self.kind == Kind::Gap && p.len() == 16 && p[4..8] == [0; 4]).then(|| Gap {
+            reason: GapReason(le_u32(p, 0)),
+            count: le_u64(p, 8),
+        })
+    }
+
+    /// The resume this record holds, if it is a well-formed [`Kind::Resume`].
+    #[must_use]
+    pub fn resume(&self) -> Option<Resume> {
+        let p = &self.payload;
+        (self.kind == Kind::Resume && p.len() == 16).then(|| Resume {
+            torn_bytes: le_u64(p, 0),
+            records_kept: le_u64(p, 8),
+        })
+    }
+
+    /// The failure this record holds, if it is a well-formed
+    /// [`Kind::JournalFail`].
+    #[must_use]
+    pub fn journal_fail(&self) -> Option<JournalFail> {
+        let p = &self.payload;
+        if self.kind != Kind::JournalFail || p.len() != 8 || p[1..4] != [0; 3] {
+            return None;
+        }
+        Some(JournalFail {
+            op: Op::from_code(p[0])?,
+            errno: i32::from_le_bytes([p[4], p[5], p[6], p[7]]),
+        })
+    }
+
+    /// The closure this record holds, if it is a well-formed [`Kind::Close`].
+    #[must_use]
+    pub fn close(&self) -> Option<Close> {
+        let p = &self.payload;
+        if self.kind != Kind::Close || p.len() < 16 || p[0] > 1 || p[1..8] != [0; 7] {
+            return None;
+        }
+        Some(Close {
+            complete: p[0] == 1,
+            dropped: le_u64(p, 8),
+            detail: p[16..].to_vec(),
+        })
+    }
+}
+
+// ---- the writer ----
+
+/// Where and how a service keeps its journals.
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// The journal directory. It holds one file per run and the reserve.
+    pub dir: PathBuf,
+    /// The status log: a regular file on another filesystem than `dir`
+    /// (start refuses anything else), so that a full or failing journal
+    /// disk does not take it too.
+    pub status_log: PathBuf,
+    /// The size of the reserve file.
+    pub reserve_bytes: u64,
+    /// The size bound of one run's journal.
+    pub max_run_bytes: u64,
+    /// The buffer size at which an append flushes on its own.
+    pub flush_bytes: usize,
+}
+
+impl Config {
+    /// A configuration with the default sizes: a 256 KiB reserve, 64 MiB
+    /// per run, and a flush at 48 KiB.
+    #[must_use]
+    pub const fn new(dir: PathBuf, status_log: PathBuf) -> Self {
+        Self {
+            dir,
+            status_log,
+            reserve_bytes: 256 * 1024,
+            max_run_bytes: 64 * 1024 * 1024,
+            flush_bytes: 48 * 1024,
+        }
+    }
+}
+
+/// A refused journal operation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The journals failed earlier (or this operation failed); the failure
+    /// is sticky.
+    Failed(Failure),
+    /// No open journal for this run.
+    UnknownRun(RunId),
+    /// The run's journal is already open.
+    RunOpen(RunId),
+    /// A journal for this run already exists; it cannot be created again.
+    Exists(RunId),
+    /// The journal of this run is closed; it is not resumed.
+    AlreadyClosed(RunId),
+    /// Only the journal writes this kind.
+    JournalOwnKind(Kind),
+    /// The payload is too long.
+    TooLong(usize),
+    /// The run's journal is closed: the record was not journaled, and a
+    /// `LATE-EVENT` status-log line names the run.
+    LateEvent(RunId),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(x) => write!(f, "journal failed: {} errno {}", x.op.name(), x.errno),
+            Self::UnknownRun(r) => write!(f, "no open journal for run {r}"),
+            Self::RunOpen(r) => write!(f, "the journal of run {r} is already open"),
+            Self::Exists(r) => write!(f, "a journal for run {r} already exists"),
+            Self::AlreadyClosed(r) => write!(f, "the journal of run {r} is closed"),
+            Self::JournalOwnKind(k) => write!(f, "only the journal writes {k:?} records"),
+            Self::TooLong(n) => write!(f, "payload of {n} bytes is too long"),
+            Self::LateEvent(r) => write!(f, "run {r} is closed; the record was not journaled"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What happened to an appended record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appended {
+    /// It is in the buffer, to be written and synced at the next flush.
+    Buffered,
+    /// It was dropped and counted (size bound, or after a failure).
+    Dropped,
+}
+
+/// What [`Journals::resume`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    /// The bytes cut after the last good record.
+    pub torn_bytes: u64,
+    /// The good records kept.
+    pub records_kept: u64,
+    /// Why the cut was made, if bytes were cut.
+    pub defect: Option<Defect>,
+}
+
+/// How a run closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Closure {
+    /// Whether it closed complete.
+    pub complete: bool,
+    /// Records dropped.
+    pub dropped: u64,
+    /// Collector gaps not written one by one (see [`GapReason::COALESCED`]).
+    pub coalesced_gaps: u64,
+    /// The detail given was over [`MAX_CLOSE_DETAIL`] and was cut (see
+    /// [`Journals::close`]).
+    pub detail_truncated: bool,
+}
+
+/// One open journal.
+#[derive(Debug)]
+struct RunJournal {
+    file: File,
+    /// Bytes on disk up to the last successful sync.
+    synced_len: u64,
+    /// The journal sequence number after the last synced record.
+    synced_jseq: u64,
+    /// The next journal sequence number.
+    next_jseq: u64,
+    /// Encoded records not yet written.
+    buf: Vec<u8>,
+    /// Records dropped.
+    dropped: u64,
+    /// A gap was written: by the collector, the bound or a failure.
+    gapped: bool,
+    /// The size bound was reached.
+    bounded: bool,
+    /// The run was resumed after the writer stopped.
+    resumed: bool,
+    /// Collector gaps counted instead of written, and the records they lost.
+    coalesced_gaps: u64,
+    coalesced_lost: u64,
+    /// Records refused for this run ([`Journals::refuse_record`]), and how
+    /// many of them got no `RECORD-REFUSED` line of their own.
+    refused: u64,
+    refused_unlogged: u64,
+}
+
+impl RunJournal {
+    const fn new(file: File, len: u64, records: u64) -> Self {
+        Self {
+            file,
+            synced_len: len,
+            synced_jseq: records,
+            next_jseq: records,
+            buf: Vec::new(),
+            dropped: 0,
+            gapped: false,
+            bounded: false,
+            resumed: false,
+            coalesced_gaps: 0,
+            coalesced_lost: 0,
+            refused: 0,
+            refused_unlogged: 0,
+        }
+    }
+
+    /// The journal's length with its buffer.
+    const fn size(&self) -> u64 {
+        self.synced_len + self.buf.len() as u64
+    }
+
+    fn push(&mut self, run: RunId, kind: Kind, payload: &[u8]) {
+        encode(&mut self.buf, self.next_jseq, run, kind, payload);
+        self.next_jseq += 1;
+    }
+
+    /// Writes and syncs the buffer.
+    fn write_out(&mut self) -> Result<(), (Op, io::Error)> {
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all(&self.buf).map_err(|e| (Op::Write, e))?;
+        self.file.sync_all().map_err(|e| (Op::Fsync, e))?;
+        self.synced_len += self.buf.len() as u64;
+        self.synced_jseq = self.next_jseq;
+        self.buf.clear();
+        Ok(())
+    }
+
+    /// Drops the buffer and cuts the file back to the last synced record.
+    /// Returns the number of records in the buffer.
+    fn discard(&mut self) -> (u64, io::Result<()>) {
+        let n = self.next_jseq - self.synced_jseq;
+        self.buf.clear();
+        self.next_jseq = self.synced_jseq;
+        (n, self.file.set_len(self.synced_len))
+    }
+}
+
+/// The directory holding the status log at `path`.
+fn status_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Syncs the directory `dir`, opened at `path`, so that the entries made in
+/// it survive a crash.
+fn sync_opened_dir(
+    dir: &File,
+    #[cfg_attr(not(test), expect(unused_variables, reason = "for tests only"))] path: &Path,
+) -> io::Result<()> {
+    #[cfg(test)]
+    tests::DIR_SYNCS.with(|s| s.borrow_mut().push(path.to_owned()));
+    dir.sync_all()
+}
+
+/// The filesystem types (`statfs` `f_type`) that may hold the journals or
+/// the status log: local disk filesystems whose files survive a reboot.
+///
+/// Anything else is refused, by type, before anything is made:
+///
+/// - memory filesystems (`tmpfs`, `ramfs`) lose every file at reboot;
+/// - stacked filesystems (`overlay`, FUSE, `ecryptfs`) report their own
+///   type, and where their files go (a tmpfs upper layer, a process's
+///   memory) cannot be told from it;
+/// - network filesystems (NFS, SMB, CIFS) keep files on another host, whose
+///   `fsync` and failures this service does not see as its own;
+/// - kernel interfaces (`proc`, `sysfs`, ...) are not storage;
+/// - unknown types are not known to be durable.
+///
+/// ZFS (`0x2fc12fc1` in `OpenZFS`) is left out until its magic is checked on
+/// a host that has it.
+pub const DURABLE_FILESYSTEMS: [(i64, &str); 4] = [
+    (0xef53, "ext2/ext3/ext4"),
+    (0x5846_5342, "xfs"),
+    (0x9123_683e, "btrfs"),
+    (0xf2f5_2010, "f2fs"),
+];
+
+/// The `f_type` of the filesystem holding `f`.
+fn fs_type(f: &File) -> io::Result<i64> {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "f_type is i64 here, narrower on 32-bit targets"
+    )]
+    Ok(i64::from(nix::sys::statfs::fstatfs(f)?.filesystem_type().0))
+}
+
+/// Refuses `f`, the `what` at `path`, unless it is on one of
+/// [`DURABLE_FILESYSTEMS`].
+fn refuse_not_durable(f: &File, what: &str, path: &Path) -> io::Result<()> {
+    let t = fs_type(f)?;
+    if DURABLE_FILESYSTEMS.iter().any(|&(magic, _)| magic == t) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{what} {} is on a filesystem not known to be durable (f_type {t:#x}); use ext4, xfs, btrfs or f2fs",
+            path.display()
+        ),
+    ))
+}
+
+/// Whether a directory with this owner and mode may be above the journals
+/// or the status log: owned by `euid` or root, and writable by no one else
+/// unless it is root's and sticky (as `/tmp`). The rule of the scratch base
+/// in tests/guest/runner.sh.
+const fn dir_is_safe(uid: u32, mode: u32, euid: u32) -> bool {
+    (uid == euid || uid == 0) && (mode & 0o022 == 0 || (uid == 0 && mode & 0o1000 != 0))
+}
+
+/// Whether a directory with this owner and mode may hold the journals or
+/// the status log itself: owned by `euid`, and writable by no one else. A
+/// sticky directory is not enough here: another user could make a file of
+/// the name the service uses before the service does.
+const fn leaf_dir_is_safe(uid: u32, mode: u32, euid: u32) -> bool {
+    uid == euid && mode & 0o022 == 0
+}
+
+/// Whether the status log, with this owner and mode, may be used: owned by
+/// `euid`, and writable by no one else.
+const fn status_file_is_safe(uid: u32, mode: u32, euid: u32) -> bool {
+    uid == euid && mode & 0o022 == 0
+}
+
+fn unsafe_dir(what: &str, path: &Path, m: &std::fs::Metadata) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "{what} {} (UID {}, mode {:04o}) can be changed by another user",
+            path.display(),
+            m.uid(),
+            m.mode() & 0o7777
+        ),
+    )
+}
+
+/// Opens the directory at `path` after checking that no other user can
+/// change it ([`leaf_dir_is_safe`]) or any directory above it
+/// ([`dir_is_safe`]), twice:
+///
+/// - as named: each prefix of the path from `/` down, none of which may be
+///   a symbolic link;
+/// - as opened: the directory and each `..` above it up to the root.
+///
+/// A path with a `..` component is refused. With no link in the path and
+/// every component safe, no other user can make the path name another
+/// directory later, so readers that open it by path reach the same one.
+fn open_safe_dir(path: &Path, euid: u32) -> io::Result<File> {
+    use std::path::Component;
+    let abs = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if abs.components().any(|c| c == Component::ParentDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has a .. component", path.display()),
+        ));
+    }
+    let mut prefixes: Vec<&Path> = abs.ancestors().collect();
+    prefixes.reverse();
+    let last = prefixes.len() - 1;
+    for (k, p) in prefixes.into_iter().enumerate() {
+        let m = std::fs::symlink_metadata(p)?;
+        if m.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is a symbolic link; the journals' and the status log's paths may have none",
+                    p.display()
+                ),
+            ));
+        }
+        let safe = if k == last {
+            leaf_dir_is_safe(m.uid(), m.mode(), euid)
+        } else {
+            dir_is_safe(m.uid(), m.mode(), euid)
+        };
+        if !safe {
+            return Err(unsafe_dir("the directory", p, &m));
+        }
+    }
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&abs)?;
+    let mut cur = dir.try_clone()?;
+    let mut leaf = true;
+    // Far more levels than any path has; the walk ends at the root.
+    for _ in 0..4096 {
+        let m = cur.metadata()?;
+        let safe = if leaf {
+            leaf_dir_is_safe(m.uid(), m.mode(), euid)
+        } else {
+            dir_is_safe(m.uid(), m.mode(), euid)
+        };
+        leaf = false;
+        if !safe {
+            return Err(unsafe_dir("a directory at or above", &abs, &m));
+        }
+        let up = File::from(nix::fcntl::openat(
+            &cur,
+            "..",
+            nix::fcntl::OFlag::O_PATH
+                | nix::fcntl::OFlag::O_DIRECTORY
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )?);
+        let um = up.metadata()?;
+        if (um.dev(), um.ino()) == (m.dev(), m.ino()) {
+            return Ok(dir);
+        }
+        cur = up;
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{} is too deep", path.display()),
+    ))
+}
+
+/// Refuses a journal directory with any group or other permission bit: no
+/// other user may list or open the journals.
+fn refuse_open_journal_dir(dir: &File, path: &Path) -> io::Result<()> {
+    let m = dir.metadata()?;
+    if m.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "the journal directory {} (mode {:04o}) is open to other users; make it 0700",
+                path.display(),
+                m.mode() & 0o7777
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Opens `name` in the directory `dir` with `flags` (and `O_NOFOLLOW`,
+/// `O_NONBLOCK`, `O_CLOEXEC`), mode 0600 when it is created, and refuses
+/// what is not a regular file owned by `euid` (`EINVAL`) or has any group
+/// or other permission bit (`EPERM`: another user could have rewritten
+/// it). A new file is checked as well, so a umask can only make it
+/// stricter. `O_NONBLOCK` keeps a FIFO or a device of the name from
+/// blocking the open; on a regular file it changes nothing. A refused file
+/// is neither written nor changed: no flag here truncates or writes on
+/// open.
+fn open_in(dir: &File, name: &str, flags: nix::fcntl::OFlag, euid: u32) -> io::Result<File> {
+    use nix::fcntl::OFlag;
+    let f = File::from(nix::fcntl::openat(
+        dir,
+        name,
+        flags | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::from_bits_truncate(0o600),
+    )?);
+    let m = f.metadata()?;
+    if !m.file_type().is_file() || m.uid() != euid {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
+    }
+    Ok(f)
+}
+
+/// Opens the reserve in `dir` to be written: made anew, or, if a file of
+/// the name is there, reused only when it is a regular file of `euid`'s
+/// with no group or other permission bit (checked before it is opened and
+/// truncated).
+fn open_reserve(dir: &File, euid: u32) -> io::Result<File> {
+    use nix::fcntl::OFlag;
+    match open_in(
+        dir,
+        RESERVE,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+        euid,
+    ) {
+        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
+        r => return r,
+    }
+    let st = nix::sys::stat::fstatat(dir, RESERVE, nix::fcntl::AtFlags::AT_SYMLINK_NOFOLLOW)?;
+    let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    if !regular || st.st_uid != euid || st.st_mode & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the reserve in the journal directory is not a regular file of UID {euid} that only it can use (mode {:o}, UID {})",
+                st.st_mode, st.st_uid
+            ),
+        ));
+    }
+    open_in(dir, RESERVE, OFlag::O_WRONLY | OFlag::O_TRUNC, euid)
+}
+
+/// The reserve file's name in the journal directory.
+const RESERVE: &str = "reserve";
+
+fn journal_name(run: RunId) -> String {
+    format!("run-{run}.journal")
+}
+
+fn late_name(run: RunId) -> String {
+    format!("run-{run}.late")
+}
+
+fn errno(e: &io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(libc::EIO)
+}
+
+/// The journals of one service. See the module documentation.
+#[derive(Debug)]
+pub struct Journals {
+    cfg: Config,
+    /// The effective UID at start, which owns every file the journals use.
+    euid: u32,
+    dir: File,
+    status: File,
+    /// The status log failed; no more lines are tried.
+    status_broken: bool,
+    /// The reserve file is in the directory.
+    reserve: bool,
+    failure: Option<Failure>,
+    runs: BTreeMap<RunId, RunJournal>,
+    /// Recently closed runs, and whether a `LATE-EVENT` line names each.
+    closed: BTreeMap<RunId, bool>,
+    /// `closed` in closing order, to forget the oldest.
+    closed_order: VecDeque<RunId>,
+}
+
+impl Journals {
+    /// Opens the journal directory and the status log, and writes the
+    /// reserve.
+    ///
+    /// # Errors
+    ///
+    /// When the configuration is invalid; the journal directory or the
+    /// status log's directory is not owned by this service's effective UID
+    /// or can be written by another user; a directory above either is not
+    /// owned by the effective UID or root or can be written by another
+    /// user (unless root's and sticky); the journal directory has any group
+    /// or other permission bit; either path has a symbolic link in it;
+    /// either cannot be opened; a `reserve` in the journal directory is not
+    /// a regular file of the effective UID's with no group or other
+    /// permission bit; the journal directory, the status log's directory or
+    /// the status log is on a filesystem not in [`DURABLE_FILESYSTEMS`];
+    /// the status log is not a regular file (a symlink is not followed), is
+    /// not owned by the effective UID, can be written by its group or
+    /// others, or is on the journal directory's filesystem; the status log's directory cannot be synced;
+    /// or the reserve cannot be written and synced. A refused status log
+    /// that existed is left as it was. A service that gets this error must
+    /// not start.
+    pub fn start(cfg: Config) -> io::Result<Self> {
+        if cfg.max_run_bytes < 2 * TAIL_ROOM || cfg.flush_bytes == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "max_run_bytes below twice TAIL_ROOM, or flush_bytes 0",
+            ));
+        }
+        // No other user may change the journals, the status log, or the
+        // directories that hold them: each is checked before anything is
+        // created, and an existing status log before anything is written.
+        let euid = nix::unistd::geteuid().as_raw();
+        let dir = open_safe_dir(&cfg.dir, euid)?;
+        refuse_open_journal_dir(&dir, &cfg.dir)?;
+        refuse_not_durable(&dir, "the journal directory", &cfg.dir)?;
+        let parent_path = status_parent(&cfg.status_log);
+        let parent = open_safe_dir(parent_path, euid)?;
+        let Some(name) = cfg.status_log.file_name() else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the status log's path has no file name",
+            ));
+        };
+        // The status log must be a regular file that survives a reboot, on
+        // another filesystem than the journals: a full or failing journal
+        // disk must not take the record of its own failure with it.
+        refuse_not_durable(&parent, "the status log", &cfg.status_log)?;
+        let journal_dev = dir.metadata()?.dev();
+        let same_fs = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the status log is on the journals' filesystem",
+            )
+        };
+        if parent.metadata()?.dev() == journal_dev {
+            return Err(same_fs());
+        }
+        let status = File::from(nix::fcntl::openat(
+            &parent,
+            name,
+            nix::fcntl::OFlag::O_WRONLY
+                | nix::fcntl::OFlag::O_APPEND
+                | nix::fcntl::OFlag::O_CREAT
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                // No reader needed for a FIFO: it is refused below, not
+                // waited on.
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )?);
+        let m = status.metadata()?;
+        if !m.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the status log is not a regular file",
+            ));
+        }
+        if !status_file_is_safe(m.uid(), m.mode(), euid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "the status log {} (UID {}, mode {:04o}) is not this service's alone",
+                    cfg.status_log.display(),
+                    m.uid(),
+                    m.mode() & 0o7777
+                ),
+            ));
+        }
+        if m.dev() == journal_dev {
+            return Err(same_fs());
+        }
+        refuse_not_durable(&status, "the status log", &cfg.status_log)?;
+        // The status log's directory entry must survive a crash as well: it
+        // holds the failures the journals cannot.
+        sync_opened_dir(&parent, parent_path)?;
+        {
+            let mut f = open_reserve(&dir, euid)?;
+            let zeros = vec![0u8; 64 * 1024];
+            let mut left = cfg.reserve_bytes;
+            while left > 0 {
+                let n = usize::try_from(left.min(zeros.len() as u64)).unwrap_or(zeros.len());
+                f.write_all(&zeros[..n])?;
+                left -= n as u64;
+            }
+            f.sync_all()?;
+        }
+        dir.sync_all()?;
+        let mut j = Self {
+            euid,
+            dir,
+            status,
+            status_broken: false,
+            reserve: true,
+            failure: None,
+            runs: BTreeMap::new(),
+            closed: BTreeMap::new(),
+            closed_order: VecDeque::new(),
+            cfg,
+        };
+        j.status(&format!(
+            "START reserve={} max_run_bytes={}",
+            j.cfg.reserve_bytes, j.cfg.max_run_bytes
+        ));
+        if let Some(f) = j.failure {
+            return Err(io::Error::from_raw_os_error(f.errno));
+        }
+        Ok(j)
+    }
+
+    /// The path of `run`'s journal, for readers. The writer itself opens
+    /// the journal in the directory it checked at start.
+    #[must_use]
+    pub fn path(&self, run: RunId) -> PathBuf {
+        self.cfg.dir.join(journal_name(run))
+    }
+
+    /// The first failure, if any. It never clears.
+    #[must_use]
+    pub const fn failure(&self) -> Option<Failure> {
+        self.failure
+    }
+
+    /// Creates the journal of a new run.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] after a failure, or when creating the file or
+    /// syncing the directory fails (which is then the failure);
+    /// [`Error::RunOpen`] or [`Error::Exists`] when the run has a journal.
+    pub fn create(&mut self, run: RunId) -> Result<(), Error> {
+        if let Some(f) = self.failure {
+            return Err(Error::Failed(f));
+        }
+        if self.runs.contains_key(&run) {
+            return Err(Error::RunOpen(run));
+        }
+        let file = match open_in(
+            &self.dir,
+            &journal_name(run),
+            nix::fcntl::OFlag::O_WRONLY
+                | nix::fcntl::OFlag::O_APPEND
+                | nix::fcntl::OFlag::O_CREAT
+                | nix::fcntl::OFlag::O_EXCL,
+            self.euid,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::Exists(run)),
+            Err(e) => return Err(self.fail(Op::Create, errno(&e), Some(run))),
+        };
+        self.runs.insert(run, RunJournal::new(file, 0, 0));
+        if let Err(e) = self.dir.sync_all() {
+            return Err(self.fail(Op::SyncDir, errno(&e), Some(run)));
+        }
+        Ok(())
+    }
+
+    /// Opens the journal of a run the writer did not close: cuts the tail
+    /// after the last good record, syncs, and appends a [`Kind::Resume`]
+    /// record with the bytes cut. The run will not close complete.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] after a failure, or when reading, cutting or
+    /// writing fails; [`Error::RunOpen`] when the journal is open;
+    /// [`Error::AlreadyClosed`] when its last good record is a close;
+    /// [`Error::UnknownRun`] when it has no journal file.
+    pub fn resume(&mut self, run: RunId) -> Result<Resumed, Error> {
+        if let Some(f) = self.failure {
+            return Err(Error::Failed(f));
+        }
+        if self.runs.contains_key(&run) {
+            return Err(Error::RunOpen(run));
+        }
+        let mut file = match open_in(
+            &self.dir,
+            &journal_name(run),
+            nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_APPEND,
+            self.euid,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::UnknownRun(run)),
+            Err(e) => return Err(self.fail(Op::Read, errno(&e), Some(run))),
+        };
+        let mut bytes = Vec::new();
+        if let Err(e) = file.read_to_end(&mut bytes) {
+            return Err(self.fail(Op::Read, errno(&e), Some(run)));
+        }
+        let s = scan(&bytes, run);
+        if s.records.last().is_some_and(|r| r.kind == Kind::Close) {
+            return Err(Error::AlreadyClosed(run));
+        }
+        if s.tail_len > 0 {
+            if let Err(e) = file.set_len(s.valid_len) {
+                return Err(self.fail(Op::Truncate, errno(&e), Some(run)));
+            }
+            if let Err(e) = file.sync_all() {
+                return Err(self.fail(Op::Fsync, errno(&e), Some(run)));
+            }
+        }
+        let kept = s.records.len() as u64;
+        let mut j = RunJournal::new(file, s.valid_len, kept);
+        j.resumed = true;
+        self.runs.insert(run, j);
+        self.status(&format!("RESUME run={run} torn={} kept={kept}", s.tail_len));
+        let rec = Resume {
+            torn_bytes: s.tail_len,
+            records_kept: kept,
+        };
+        self.write_own(run, Kind::Resume, &rec.encode());
+        if let Some(f) = self.failure {
+            return Err(Error::Failed(f));
+        }
+        Ok(Resumed {
+            torn_bytes: s.tail_len,
+            records_kept: kept,
+            defect: s.defect,
+        })
+    }
+
+    /// Appends a record of the collector's to `run`'s journal. It is
+    /// written at the next flush; an append flushes on its own when the
+    /// buffer reaches [`Config::flush_bytes`].
+    ///
+    /// The run's state is settled before the record is looked at: a record
+    /// for a closed run is late ([`Journals::not_open`]) whatever it is, and
+    /// a record the journal refuses for an open run still costs that run
+    /// its completeness.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LateEvent`] or [`Error::UnknownRun`] when the run has no
+    /// open journal (closed, or never had one); for an open run,
+    /// [`Error::JournalOwnKind`] for the journal's own kinds and
+    /// [`Error::TooLong`] for a payload over [`MAX_PAYLOAD`]: the record is
+    /// counted as dropped and a [`GapReason::REFUSED`] gap goes into its
+    /// journal (coalesced past the bound), so it will not close complete.
+    /// The first [`REFUSED_LINES_PER_RUN`] refusals of a run each get a
+    /// `RECORD-REFUSED` status line naming the run, the kind and the length;
+    /// the rest are counted and written as one `RECORD-REFUSED-COALESCED
+    /// run=… count=… refused=…` line when the run closes (or at finish,
+    /// with `open`), so the status log grows by a bounded number of lines
+    /// per run however many records are refused. A record dropped by the bound or after a failure is
+    /// not an error.
+    pub fn append(&mut self, run: RunId, kind: Kind, payload: &[u8]) -> Result<Appended, Error> {
+        if !self.runs.contains_key(&run) {
+            return Err(self.not_open(run, kind));
+        }
+        let refused = if kind.is_journal_own() {
+            Some(Error::JournalOwnKind(kind))
+        } else if payload.len() > MAX_PAYLOAD {
+            Some(Error::TooLong(payload.len()))
+        } else {
+            None
+        };
+        if let Some(e) = refused {
+            self.refuse_record(run, kind, payload.len());
+            return Err(e);
+        }
+        let failed = self.failure.is_some();
+        let (max, flush_bytes) = (self.cfg.max_run_bytes, self.cfg.flush_bytes);
+        let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
+        if failed || j.bounded {
+            j.dropped += 1;
+            return Ok(Appended::Dropped);
+        }
+        let size = j.synced_len + j.buf.len() as u64 + record_len(payload.len()) as u64;
+        if size + TAIL_ROOM > max {
+            j.dropped += 1;
+            self.hit_bound(run, 1);
+            return Ok(Appended::Dropped);
+        }
+        j.push(run, kind, payload);
+        if j.buf.len() >= flush_bytes {
+            self.flush_run(run);
+        }
+        Ok(Appended::Buffered)
+    }
+
+    /// Writes a gap record of the collector's into `run`'s journal now, if
+    /// it fits before [`TAIL_ROOM`]. Past that (the run is then bounded) or
+    /// after a failure, the gap is only counted, and the close writes one
+    /// [`GapReason::COALESCED`] gap for all of them. The run will not close
+    /// complete.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownRun`] when the run has no open journal.
+    pub fn gap(&mut self, run: RunId, gap: Gap) -> Result<(), Error> {
+        let failed = self.failure.is_some();
+        let max = self.cfg.max_run_bytes;
+        if !self.runs.contains_key(&run) {
+            return Err(self.not_open(run, Kind::Gap));
+        }
+        let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
+        j.gapped = true;
+        let fits = j.size() + record_len(16) as u64 + TAIL_ROOM <= max;
+        if failed || j.bounded || !fits {
+            j.coalesced_gaps += 1;
+            j.coalesced_lost = j.coalesced_lost.saturating_add(gap.count);
+            if !failed && !j.bounded {
+                self.hit_bound(run, 0);
+            }
+            return Ok(());
+        }
+        self.write_own(run, Kind::Gap, &gap.encode());
+        Ok(())
+    }
+
+    /// Counts a refused record of open `run` as dropped and records a
+    /// [`GapReason::REFUSED`] gap (through [`Journals::gap`], so past the
+    /// bound or after a failure it is coalesced). The first
+    /// [`REFUSED_LINES_PER_RUN`] refusals of a run each get a
+    /// `RECORD-REFUSED` line; later ones are only counted, and close (or
+    /// finish, for a run still open) writes one `RECORD-REFUSED-COALESCED`
+    /// line with their number, so a stream of refused records cannot grow
+    /// the status log without bound.
+    fn refuse_record(&mut self, run: RunId, kind: Kind, len: usize) {
+        let Some(j) = self.runs.get_mut(&run) else {
+            return;
+        };
+        j.dropped += 1;
+        j.refused += 1;
+        if j.refused > REFUSED_LINES_PER_RUN {
+            j.refused_unlogged += 1;
+        } else {
+            self.status(&format!("RECORD-REFUSED run={run} kind={kind:?} len={len}"));
+        }
+        let _ = self.gap(
+            run,
+            Gap {
+                reason: GapReason::REFUSED,
+                count: 1,
+            },
+        );
+    }
+
+    /// Marks `run` bounded and writes its one size-bound gap, with the
+    /// records dropped at that point.
+    fn hit_bound(&mut self, run: RunId, dropped: u64) {
+        if let Some(j) = self.runs.get_mut(&run) {
+            j.bounded = true;
+            j.gapped = true;
+        }
+        self.status(&format!("GAP run={run} reason=size-bound"));
+        let gap = Gap {
+            reason: GapReason::SIZE_BOUND,
+            count: dropped,
+        };
+        self.write_own(run, Kind::Gap, &gap.encode());
+    }
+
+    /// Writes and syncs every open journal's buffer.
+    pub fn flush_all(&mut self) {
+        let runs: Vec<RunId> = self.runs.keys().copied().collect();
+        for run in runs {
+            self.flush_run(run);
+        }
+    }
+
+    /// Closes `run`'s journal. Every record of the run is written and
+    /// synced first; the run closes complete only if `claim_complete` (the
+    /// collector's own verdict), that sync and every earlier one succeeded,
+    /// no failure happened, nothing was dropped, no gap was written and the
+    /// run was not resumed. The close record is written and synced; if
+    /// that fails, the run is reported incomplete and the status log names
+    /// it.
+    ///
+    /// A detail over [`MAX_CLOSE_DETAIL`] does not stop the close: it is
+    /// cut to fit, ending in `[detail truncated from N bytes]`, a
+    /// `CLOSE-DETAIL-TRUNCATED` status line names the run, the run closes
+    /// incomplete and [`Closure::detail_truncated`] is set.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::LateEvent`] or [`Error::UnknownRun`] when the run has no
+    /// open journal (closed, or never had one), whatever the detail.
+    pub fn close(
+        &mut self,
+        run: RunId,
+        claim_complete: bool,
+        detail: &[u8],
+    ) -> Result<Closure, Error> {
+        if !self.runs.contains_key(&run) {
+            return Err(self.not_open(run, Kind::Close));
+        }
+        let truncated = detail.len() > MAX_CLOSE_DETAIL;
+        let detail = if truncated {
+            let note = format!(" [detail truncated from {} bytes]", detail.len());
+            self.status(&format!(
+                "CLOSE-DETAIL-TRUNCATED run={run} len={}",
+                detail.len()
+            ));
+            let mut d = detail[..MAX_CLOSE_DETAIL - note.len()].to_vec();
+            d.extend_from_slice(note.as_bytes());
+            d
+        } else {
+            detail.to_vec()
+        };
+        self.flush_run(run);
+        let j = self.runs.get(&run).ok_or(Error::UnknownRun(run))?;
+        let (gaps, lost) = (j.coalesced_gaps, j.coalesced_lost);
+        let (refused, unlogged) = (j.refused, j.refused_unlogged);
+        if unlogged > 0 {
+            self.status(&format!(
+                "RECORD-REFUSED-COALESCED run={run} count={unlogged} refused={refused}"
+            ));
+        }
+        if gaps > 0 {
+            self.status(&format!("GAP-COALESCED run={run} gaps={gaps} lost={lost}"));
+            let gap = Gap {
+                reason: GapReason::COALESCED,
+                count: lost,
+            };
+            self.write_own(run, Kind::Gap, &gap.encode());
+        }
+        let failed = self.failure.is_some();
+        let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
+        let rec = Close {
+            complete: claim_complete
+                && !truncated
+                && !failed
+                && !j.resumed
+                && !j.gapped
+                && j.dropped == 0,
+            dropped: j.dropped,
+            detail,
+        };
+        let written = self.write_own(run, Kind::Close, &rec.encode());
+        let complete = rec.complete && written && self.failure.is_none();
+        let j = self.runs.remove(&run).ok_or(Error::UnknownRun(run))?;
+        self.remember_closed(run, false);
+        Ok(Closure {
+            complete,
+            dropped: j.dropped,
+            coalesced_gaps: j.coalesced_gaps,
+            detail_truncated: truncated,
+        })
+    }
+
+    /// Flushes every journal and ends the service's journaling. Journals
+    /// still open stay unfinished, for [`Journals::resume`].
+    ///
+    /// # Errors
+    ///
+    /// The sticky failure, if one happened; the service then exits with
+    /// [`Failure::EXIT_CODE`].
+    pub fn finish(mut self) -> Result<(), Failure> {
+        self.flush_all();
+        let open: Vec<(RunId, u64, u64)> = self
+            .runs
+            .iter()
+            .filter(|(_, j)| j.coalesced_gaps > 0)
+            .map(|(&r, j)| (r, j.coalesced_gaps, j.coalesced_lost))
+            .collect();
+        for (run, gaps, lost) in open {
+            self.status(&format!(
+                "GAP-COALESCED run={run} gaps={gaps} lost={lost} open"
+            ));
+        }
+        let refused: Vec<(RunId, u64, u64)> = self
+            .runs
+            .iter()
+            .filter(|(_, j)| j.refused_unlogged > 0)
+            .map(|(&r, j)| (r, j.refused_unlogged, j.refused))
+            .collect();
+        for (run, unlogged, total) in refused {
+            self.status(&format!(
+                "RECORD-REFUSED-COALESCED run={run} count={unlogged} refused={total} open"
+            ));
+        }
+        if let Some(f) = self.failure {
+            self.status(&format!(
+                "EXIT journal-fail op={} errno={}",
+                f.op.name(),
+                f.errno
+            ));
+            return Err(f);
+        }
+        if std::mem::take(&mut self.reserve) {
+            let _ = self.remove_reserve();
+            let _ = self.dir.sync_all();
+        }
+        self.status("EXIT ok");
+        self.failure.map_or(Ok(()), Err)
+    }
+
+    /// The refusal of a record for `run`, which has no open journal. If its
+    /// journal is closed (remembered, or on disk with `CLOSE` last), the
+    /// first such record writes a `LATE-EVENT` status-log line and the
+    /// refusal is [`Error::LateEvent`]; else it is [`Error::UnknownRun`].
+    ///
+    /// A lookup that fails other than with `ENOENT` on the journal file
+    /// cannot tell a closed run from none: it is a sticky failure
+    /// ([`Op::LateLookup`]) with a `LATE-LOOKUP-FAIL` line naming the run,
+    /// and the run gets a late marker. Later records for it are refused as
+    /// late. The refusal is [`Error::Failed`].
+    ///
+    /// A run that is not remembered is looked up on disk in two steps, at
+    /// most one of each per record: its late marker first, and only if
+    /// there is none, its journal. A marker that passes the checks of every
+    /// file in the directory means the run was closed and its late event
+    /// logged already: the record is refused as late with no new line and
+    /// no journal read, so a stream of late records over more runs than are
+    /// remembered cannot grow the status log. A marker that is there but
+    /// fails the checks is a sticky `late-lookup` failure, never taken as
+    /// logged.
+    fn not_open(&mut self, run: RunId, kind: Kind) -> Error {
+        let logged = match self.closed.get(&run) {
+            Some(&logged) => logged,
+            None => match self.marked_late(run).and_then(|marked| {
+                if marked {
+                    Ok(Some(true))
+                } else {
+                    self.closed_on_disk(run)
+                        .map(|closed| closed.then_some(false))
+                }
+            }) {
+                Ok(Some(logged)) => {
+                    self.remember_closed(run, logged);
+                    logged
+                }
+                Ok(None) => return Error::UnknownRun(run),
+                Err(e) => {
+                    let n = errno(&e);
+                    self.status(&format!(
+                        "LATE-LOOKUP-FAIL run={run} kind={kind:?} errno={n}"
+                    ));
+                    self.remember_closed(run, true);
+                    let failed = self.fail(Op::LateLookup, n, Some(run));
+                    if let Err(e) = self.mark_late(run, kind) {
+                        self.fail(Op::LateMark, errno(&e), Some(run));
+                    }
+                    return failed;
+                }
+            },
+        };
+        if !logged {
+            self.status(&format!("LATE-EVENT run={run} kind={kind:?}"));
+            self.closed.insert(run, true);
+            if let Err(e) = self.mark_late(run, kind) {
+                self.fail(Op::LateMark, errno(&e), Some(run));
+            }
+        }
+        Error::LateEvent(run)
+    }
+
+    /// The path of `run`'s late-event marker, beside its journal.
+    #[must_use]
+    pub fn late_path(&self, run: RunId) -> PathBuf {
+        self.cfg.dir.join(late_name(run))
+    }
+
+    fn remove_reserve(&self) -> io::Result<()> {
+        Ok(nix::unistd::unlinkat(
+            &self.dir,
+            RESERVE,
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        )?)
+    }
+
+    /// Makes `run`'s late-event marker, if it is not there, and syncs it
+    /// and the directory.
+    fn mark_late(&self, run: RunId, kind: Kind) -> io::Result<()> {
+        let mut f = open_in(
+            &self.dir,
+            &late_name(run),
+            nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_APPEND | nix::fcntl::OFlag::O_CREAT,
+            self.euid,
+        )?;
+        if f.metadata()?.len() == 0 {
+            f.write_all(format!("LATE-EVENT run={run} kind={kind:?}\n").as_bytes())?;
+        }
+        f.sync_all()?;
+        sync_opened_dir(&self.dir, &self.cfg.dir)
+    }
+
+    /// Whether `run` has a late marker that passes the checks of
+    /// [`open_in`]: `Ok(false)` when there is none (`ENOENT`), an error when
+    /// one is there but fails them or cannot be opened.
+    fn marked_late(&self, run: RunId) -> io::Result<bool> {
+        match open_in(
+            &self.dir,
+            &late_name(run),
+            nix::fcntl::OFlag::O_RDONLY,
+            self.euid,
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether `run`'s journal on disk ends with `CLOSE`: `Ok(false)` when
+    /// it has no journal file (`ENOENT`), an error when it cannot be read.
+    fn closed_on_disk(&self, run: RunId) -> io::Result<bool> {
+        #[cfg(test)]
+        tests::JOURNAL_READS.with(|n| n.set(n.get() + 1));
+        let mut f = match open_in(
+            &self.dir,
+            &journal_name(run),
+            nix::fcntl::OFlag::O_RDONLY,
+            self.euid,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        Ok(scan(&bytes, run)
+            .records
+            .last()
+            .is_some_and(|r| r.kind == Kind::Close))
+    }
+
+    /// Remembers `run` as closed, forgetting the oldest past
+    /// [`CLOSED_REMEMBERED`].
+    fn remember_closed(&mut self, run: RunId, logged: bool) {
+        match self.closed.entry(run) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(logged);
+                self.closed_order.push_back(run);
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                *e.get_mut() |= logged;
+            }
+        }
+        while self.closed_order.len() > CLOSED_REMEMBERED {
+            if let Some(old) = self.closed_order.pop_front() {
+                self.closed.remove(&old);
+            }
+        }
+    }
+
+    /// Writes one of the journal's own records into `run`'s journal and
+    /// syncs it. After a failure it is still tried, so a close or a gap
+    /// reaches the disk where it can. A record that would take the file past
+    /// [`Config::max_run_bytes`] is not written: an `OVERFLOW` line names the
+    /// run instead, and the run will not close complete. Returns whether the
+    /// record was put in the buffer.
+    fn write_own(&mut self, run: RunId, kind: Kind, payload: &[u8]) -> bool {
+        let max = self.cfg.max_run_bytes;
+        let Some(j) = self.runs.get_mut(&run) else {
+            return false;
+        };
+        if j.size() + record_len(payload.len()) as u64 > max {
+            j.gapped = true;
+            self.status(&format!("OVERFLOW run={run} kind={kind:?}"));
+            self.flush_run(run);
+            return false;
+        }
+        j.push(run, kind, payload);
+        self.flush_run(run);
+        true
+    }
+
+    fn flush_run(&mut self, run: RunId) {
+        let Some(j) = self.runs.get_mut(&run) else {
+            return;
+        };
+        let Err((op, e)) = j.write_out() else {
+            return;
+        };
+        let first = self.failure.is_none();
+        self.fail(op, errno(&e), Some(run));
+        if !first {
+            // The first failure cut every journal back already.
+            if let Some(j) = self.runs.get_mut(&run) {
+                let (_, cut) = j.discard();
+                if let Err(e) = cut {
+                    let n = errno(&e);
+                    self.status(&format!("TRUNCATE-FAIL run={run} errno={n}"));
+                }
+            }
+        }
+    }
+
+    /// Records a failure: a status-log line, and on the first failure the
+    /// sticky state, the reserve released and every open journal cut back
+    /// and marked. Returns the sticky failure.
+    fn fail(&mut self, op: Op, errno: i32, run: Option<RunId>) -> Error {
+        let who = run.map_or_else(String::new, |r| format!(" run={r}"));
+        self.status(&format!("JOURNAL-FAIL op={} errno={errno}{who}", op.name()));
+        self.mark_failed(Failure { op, errno, run });
+        Error::Failed(self.failure.unwrap_or(Failure { op, errno, run }))
+    }
+
+    fn mark_failed(&mut self, failure: Failure) {
+        if self.failure.is_some() {
+            return;
+        }
+        self.failure = Some(failure);
+        if std::mem::take(&mut self.reserve) {
+            match self.remove_reserve() {
+                Ok(()) => self.status("RESERVE-RELEASED"),
+                Err(e) => {
+                    let n = errno(&e);
+                    self.status(&format!("RESERVE-RELEASE-FAIL errno={n}"));
+                }
+            }
+        }
+        let reason = if failure.errno == libc::ENOSPC {
+            GapReason::ENOSPC
+        } else {
+            GapReason::JOURNAL_FAILED
+        };
+        let mark = JournalFail {
+            op: failure.op,
+            errno: failure.errno,
+        };
+        let max = self.cfg.max_run_bytes;
+        let mut lines = Vec::new();
+        for (&run, j) in &mut self.runs {
+            let (count, cut) = j.discard();
+            j.dropped += count;
+            if let Err(e) = cut {
+                lines.push(format!("TRUNCATE-FAIL run={run} errno={}", errno(&e)));
+            }
+            j.gapped = true;
+            lines.push(format!(
+                "GAP run={run} reason={} dropped={count}",
+                reason.name()
+            ));
+            if j.size() + (record_len(16) + record_len(8)) as u64 > max {
+                lines.push(format!("OVERFLOW run={run} kind=JournalFail"));
+                continue;
+            }
+            j.push(run, Kind::Gap, &Gap { reason, count }.encode());
+            j.push(run, Kind::JournalFail, &mark.encode());
+            if let Err((op, e)) = j.write_out() {
+                lines.push(format!(
+                    "UNRECORDED run={run} op={} errno={}",
+                    op.name(),
+                    errno(&e)
+                ));
+                let (_, cut) = j.discard();
+                if let Err(e) = cut {
+                    lines.push(format!("TRUNCATE-FAIL run={run} errno={}", errno(&e)));
+                }
+            }
+        }
+        for line in lines {
+            self.status(&line);
+        }
+    }
+
+    /// Appends one line to the status log and syncs it. A status log that
+    /// fails is itself a journal failure; no more lines are tried.
+    fn status(&mut self, line: &str) {
+        if self.status_broken {
+            return;
+        }
+        let mut b = Vec::with_capacity(line.len() + 1);
+        b.extend_from_slice(line.as_bytes());
+        b.push(b'\n');
+        let r = self
+            .status
+            .write_all(&b)
+            .and_then(|()| self.status.sync_all());
+        if let Err(e) = r {
+            self.status_broken = true;
+            self.mark_failed(Failure {
+                op: Op::StatusLog,
+                errno: errno(&e),
+                run: None,
+            });
+        }
+    }
+
+    /// Takes `file` as the open journal of `run`, as if created: a test
+    /// puts a descriptor that fails (a pipe) in a journal's place.
+    #[cfg(test)]
+    fn adopt(&mut self, run: RunId, file: File) {
+        self.runs.insert(run, RunJournal::new(file, 0, 0));
+    }
+}
+
+#[cfg(test)]
+#[path = "journal_tests.rs"]
+mod tests;
