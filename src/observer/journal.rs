@@ -925,11 +925,17 @@ pub const DURABLE_FILESYSTEMS: [(i64, &str); 4] = [
 
 /// The `f_type` of the filesystem holding `f`.
 fn fs_type(f: &File) -> io::Result<i64> {
+    // f_type's C type differs by libc: signed on glibc x86-64, unsigned on
+    // musl. Filesystem magic numbers are 32-bit values, so a lossless
+    // conversion exists from either; a value outside i64 cannot be one of
+    // DURABLE_FILESYSTEMS and is refused as unknown.
+    let raw = nix::sys::statfs::fstatfs(f)?.filesystem_type().0;
     #[allow(
         clippy::useless_conversion,
-        reason = "f_type is i64 here, narrower on 32-bit targets"
+        clippy::unnecessary_fallible_conversions,
+        reason = "f_type is i64 on glibc and u64 on musl"
     )]
-    Ok(i64::from(nix::sys::statfs::fstatfs(f)?.filesystem_type().0))
+    Ok(i64::try_from(raw).unwrap_or(i64::MIN))
 }
 
 /// Refuses `f`, the `what` at `path`, unless it is on one of
