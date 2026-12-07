@@ -36,7 +36,10 @@
 //!   names; any `RESUME`, `EPOCHLOST`, `STOP`, `REJECT`, `ISOLATE`,
 //!   `HELPER-UNREADABLE` or `JOURNAL-FAIL`. The sequence numbers inside a
 //!   `REJECT`'s record are never counted as seen;
-//! - a counter snapshot with a loss counter above 0, a counter lower than
+//! - a counter snapshot with a loss counter above its value in `OPEN` (the
+//!   sensor's counters are the slot's totals, kept across the runs that
+//!   use the slot, so only a rise over the enrollment is this run's loss)
+//!   or queue drops above 0, a counter lower than
 //!   in the snapshot before or than in `OPEN` (every per-run counter, not
 //!   only the sequence counter), a snapshot of another epoch, more
 //!   recursion misses than at enrollment, or more decoder errors than in
@@ -77,7 +80,7 @@
 //! | `Open` | epoch u64, slot u64, role u32, 0 u32, recursion misses u64, the enrollment counters (6 × u64) |
 //! | `Event` | the sensor's record (`struct ev`, [`RECORD_LEN`] bytes) |
 //! | `Counters` | epoch u64, recursion misses u64, decoder errors u64, queue drops u64, the counters (6 × u64) |
-//! | `Close` detail | ASCII words: `basis=live-zero epoch=<16 hex> seq=… admitted=… rejected=… gaps=…` |
+//! | `Close` detail | ASCII words: `basis=live-zero epoch=<16 hex> seq=… admitted=… rejected=… gaps=… drained=0\|1` ([`super::collect::close_detail`]) |
 //!
 //! The counters are, in order: `seq`, `live`, `loss_reserve`,
 //! `loss_insert`, `stage2_missed`, `refuse_storage`. `Reject`, `Isolate`
@@ -227,13 +230,33 @@ impl Snapshot {
         })
     }
 
-    /// The loss counters by name; each must be 0.
-    const fn losses(&self) -> [(&'static str, u64); 5] {
+    /// The run's loss by name: each loss counter's rise over its value at
+    /// enrollment `open` (the sensor's counters are the slot's totals,
+    /// kept across runs), and the queue drops, which the collector counts
+    /// per run from 0. Each must be 0. A counter below enrollment is a
+    /// regress, judged apart.
+    const fn losses(&self, open: &Counters) -> [(&'static str, u64); 5] {
         [
-            ("loss_reserve", self.counters.loss_reserve),
-            ("loss_insert", self.counters.loss_insert),
-            ("stage2_missed", self.counters.stage2_missed),
-            ("refuse_storage", self.counters.refuse_storage),
+            (
+                "loss_reserve",
+                self.counters.loss_reserve.saturating_sub(open.loss_reserve),
+            ),
+            (
+                "loss_insert",
+                self.counters.loss_insert.saturating_sub(open.loss_insert),
+            ),
+            (
+                "stage2_missed",
+                self.counters
+                    .stage2_missed
+                    .saturating_sub(open.stage2_missed),
+            ),
+            (
+                "refuse_storage",
+                self.counters
+                    .refuse_storage
+                    .saturating_sub(open.refuse_storage),
+            ),
             ("queue_drops", self.queue_drops),
         ]
     }
@@ -268,6 +291,9 @@ pub struct CloseDetail {
     pub rejected: u64,
     /// Gaps it recorded for the run.
     pub gaps: u64,
+    /// Its drain reached the ring's producer position as read at the
+    /// closure (`drained=1`); `false` when the close drain ran out first.
+    pub drained: bool,
 }
 
 impl CloseDetail {
@@ -277,8 +303,9 @@ impl CloseDetail {
     pub const LIVE_ZERO: &'static [u8] = b"live-zero";
 
     /// Decodes the detail: exactly the words `basis=`, `epoch=` (16 hex
-    /// digits), `seq=`, `admitted=`, `rejected=` and `gaps=` (decimal), in
-    /// that order, one space apart.
+    /// digits), `seq=`, `admitted=`, `rejected=` and `gaps=` (decimal) and
+    /// `drained=` (`0` or `1`), in that order, one space apart, as
+    /// [`super::collect::close_detail`] writes them.
     #[must_use]
     pub fn decode(d: &[u8]) -> Option<Self> {
         let mut words = d.split(|&b| b == b' ');
@@ -299,6 +326,11 @@ impl CloseDetail {
         let admitted = dec(field(b"admitted=")?)?;
         let rejected = dec(field(b"rejected=")?)?;
         let gaps = dec(field(b"gaps=")?)?;
+        let drained = match field(b"drained=")? {
+            b"1" => true,
+            b"0" => false,
+            _ => return None,
+        };
         if words.next().is_some() {
             return None;
         }
@@ -309,6 +341,7 @@ impl CloseDetail {
             admitted,
             rejected,
             gaps,
+            drained,
         })
     }
 }
@@ -671,6 +704,10 @@ pub enum Reason {
     CloseNotComplete,
     /// The close counts dropped records.
     CloseDropped(u64),
+    /// The collector's closure drain did not reach the ring's producer
+    /// position in time (`drained=0`): records before the fence may be
+    /// unread.
+    CloseUndrained,
     /// The close's detail was cut short.
     CloseDetailTruncated,
     /// The close is not based on the live count reaching 0; its basis.
@@ -755,6 +792,7 @@ impl std::fmt::Display for Reason {
             Self::CloseNotComplete => f.write_str("close-not-complete"),
             Self::CloseDropped(n) => write!(f, "close-dropped-{n}"),
             Self::CloseDetailTruncated => f.write_str("close-detail-truncated"),
+            Self::CloseUndrained => f.write_str("close-undrained"),
             Self::CloseBasis(b) => write!(f, "close-basis-{}", escape(b)),
             Self::CloseCount(what, n) => write!(f, "close-{what}-{n}"),
             Self::CloseAdmitted => f.write_str("close-admitted-mismatch"),
@@ -917,7 +955,7 @@ fn check_snapshot(
     if c.epoch != open.epoch {
         why.why(Reason::OtherEpoch);
     }
-    for (name, v) in c.losses() {
+    for (name, v) in c.losses(&open.counters) {
         if v > 0 {
             why.why(Reason::Loss(name));
         }
@@ -1090,6 +1128,9 @@ fn check_close(r: &journal::Record, open: Option<&OpenRecord>, why: &mut Reasons
     }
     if d.gaps > 0 {
         why.why(Reason::CloseCount("gaps", d.gaps));
+    }
+    if !d.drained {
+        why.why(Reason::CloseUndrained);
     }
     Some(Fence {
         seq: d.seq,
@@ -1393,4 +1434,4 @@ pub fn evaluate(
 
 #[cfg(test)]
 #[path = "evaluate_tests.rs"]
-mod tests;
+pub(super) mod tests;

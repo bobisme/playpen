@@ -33,6 +33,7 @@ pub const INPUTS: &[&str] = &[
     "src/observer/bpf/include/bpf/bpf_core_read.h",
     "src/observer/bpf/include/bpf/bpf_endian.h",
     "tests/bpf/verdict_unix_send.bpf.c",
+    "tests/bpf/inject.bpf.c",
 ];
 
 /// Compiles the sensor into `out/sensor.bpf.o`, and these test-only
@@ -44,7 +45,18 @@ pub const INPUTS: &[&str] = &[
 ///   the `tcfg` map that injects a storage failure or skips the second
 ///   stage) into `out/sensor_test.bpf.o`, and with `SENSOR_PLANT_SKIP_THREADS`
 ///   as well (threads get no origin) into `out/sensor_skip_threads.bpf.o`,
-///   for `tests/guest_origin.rs`.
+///   for `tests/guest_origin.rs`;
+/// - for `tests/guest_collect.rs`, the collector's loss tests: the sensor
+///   with `SENSOR_TEST` and a 4 KiB ring (`RB_BYTES=4096`) into
+///   `out/sensor_ring4k.bpf.o`, with a lineage map of 16 entries
+///   (`LINEAGE_ENTRIES=16`) into `out/sensor_lineage16.bpf.o`, and with an
+///   empty `bpf_loop` of 20,000 iterations in the second stage of run tasks
+///   (`SENSOR_SLOW_STAGE2=20000`) into `out/sensor_slow_stage2.bpf.o`; and
+///   `tests/bpf/inject.bpf.c`, which puts a record of the test's choosing
+///   into a sensor's ring, into `out/inject.bpf.o`.
+///
+/// The sensor refuses each of those three defines without `SENSOR_TEST`
+/// (`#error`), so none can reach the released object.
 ///
 /// # Errors
 ///
@@ -80,6 +92,28 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         sensor,
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_SKIP_THREADS"],
         &out.join("sensor_skip_threads.bpf.o"),
+    )?;
+    for (defines, name) in [
+        (
+            &["-DSENSOR_TEST", "-DRB_BYTES=4096"][..],
+            "sensor_ring4k.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DLINEAGE_ENTRIES=16"][..],
+            "sensor_lineage16.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_SLOW_STAGE2=20000"][..],
+            "sensor_slow_stage2.bpf.o",
+        ),
+    ] {
+        compile(root, sensor, defines, &out.join(name))?;
+    }
+    compile(
+        root,
+        "tests/bpf/inject.bpf.c",
+        &[],
+        &out.join("inject.bpf.o"),
     )?;
     compile(
         root,

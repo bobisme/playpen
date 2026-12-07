@@ -24,8 +24,12 @@
 // build/sensor.rs also compiles this file with SENSOR_TEST into test-only objects that only the guest
 // tests embed: a live-lineage map of 64 entries and a `tcfg` map that fails the storage or skips the
 // second stage for the tasks one thread group creates; with SENSOR_PLANT_SKIP_THREADS as well, a
-// sensor that gives threads no origin, which the attribution check must catch. The released object is
-// built without SENSOR_TEST: it has the full lineage map and no `tcfg` (a unit test in load.rs checks).
+// sensor that gives threads no origin, which the attribution check must catch. The collector's loss
+// tests (bn-iei2) add three more: a 4 KiB ring (RB_BYTES), a lineage map of 16 entries
+// (LINEAGE_ENTRIES), and a second stage slowed by an empty bpf_loop for run tasks
+// (SENSOR_SLOW_STAGE2), which the kernel's recursion guard then skips. The released object is built
+// without any of these: it has the 16 MiB ring, the full lineage map and no `tcfg` (unit tests in
+// load.rs check).
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -98,6 +102,12 @@ struct origin {
 // An ordinary hash, preallocated at load and never evicting: a full map refuses the next task. Its
 // size is the supported live lineage of the host, every run together: 65,536 tasks, 96 bytes an entry
 // (6,292,704 bytes measured in S06). Roots are not in it.
+#if defined(LINEAGE_ENTRIES) && !defined(SENSOR_TEST)
+#error "LINEAGE_ENTRIES is for test builds"
+#endif
+#if defined(SENSOR_SLOW_STAGE2) && !defined(SENSOR_TEST)
+#error "SENSOR_SLOW_STAGE2 is for test builds"
+#endif
 #ifndef LINEAGE_ENTRIES
 #ifdef SENSOR_TEST
 #define LINEAGE_ENTRIES 64
@@ -171,9 +181,16 @@ static __always_inline void test_slow_free(struct task_struct *t)
 }
 #endif
 
+// The ring: 16 MiB. Test builds may name a smaller one (RB_BYTES, with SENSOR_TEST only).
+#if defined(RB_BYTES) && !defined(SENSOR_TEST)
+#error "RB_BYTES is for test builds"
+#endif
+#ifndef RB_BYTES
+#define RB_BYTES (1 << 24)
+#endif
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 1 << 24);
+	__uint(max_entries, RB_BYTES);
 } rb SEC(".maps");
 
 struct {
@@ -793,6 +810,11 @@ int BPF_PROG(task_newtask, struct task_struct *task, u64 clone_flags)
 #ifdef SENSOR_TEST
 	if (test_current_is(T_SKIP_STAGE2))
 		return 0;
+#ifdef SENSOR_SLOW_STAGE2
+	// A slow second stage for run tasks: a task that forks on this CPU while it runs finds the
+	// program active, and the kernel skips it (a recursion miss).
+	bpf_loop(SENSOR_SLOW_STAGE2, test_spin, NULL, 0);
+#endif
 #endif
 	struct pid *p = BPF_CORE_READ(task, thread_pid);
 	o->pidfs = p ? BPF_CORE_READ(p, ino) : 0;

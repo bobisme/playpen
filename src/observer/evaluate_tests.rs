@@ -44,8 +44,9 @@ fn resolve(place: &Place) -> Result<Vec<Identity>, String> {
     })
 }
 
-/// The run's `P_authorized`: native with a workspace, no network.
-fn judge() -> Judge {
+/// The run's `P_authorized`: native with a workspace, no network. The
+/// collector's tests judge its journals with it too.
+pub(in crate::observer) fn judge() -> Judge {
     let places = native_places(&NativeRequest {
         home: Path::new("/home/user"),
         grants: &[],
@@ -117,8 +118,13 @@ impl Payload for CloseDetail {
         p.extend_from_slice(&self.basis);
         p.extend_from_slice(
             format!(
-                " epoch={:016x} seq={} admitted={} rejected={} gaps={}",
-                self.epoch, self.seq, self.admitted, self.rejected, self.gaps
+                " epoch={:016x} seq={} admitted={} rejected={} gaps={} drained={}",
+                self.epoch,
+                self.seq,
+                self.admitted,
+                self.rejected,
+                self.gaps,
+                u8::from(self.drained)
             )
             .as_bytes(),
         );
@@ -269,6 +275,7 @@ fn fence(seq: u64) -> CloseDetail {
         admitted: seq - SEQ0,
         rejected: 0,
         gaps: 0,
+        drained: true,
     }
 }
 
@@ -499,21 +506,28 @@ fn the_collectors_payloads_decode_exactly() {
         CloseDetail::decode(&fence(SEQ0 + 4).bytes()),
         Some(fence(SEQ0 + 4))
     );
-    // The collector's own format string, as collect.rs writes it.
-    let d = format!(
-        "basis=live-zero epoch={EPOCH:016x} seq={} admitted={} rejected={} gaps={}",
-        SEQ0 + 4,
-        4,
-        0,
-        0
-    );
+    // The collector's own detail, as collect.rs writes it (review
+    // cr-h2kbc5, th-laapt4: the reader once refused its last word).
+    let d = crate::observer::collect::close_detail(EPOCH, SEQ0 + 4, 4, 0, 0, true);
     assert_eq!(CloseDetail::decode(d.as_bytes()), Some(fence(SEQ0 + 4)));
+    let d = crate::observer::collect::close_detail(EPOCH, SEQ0 + 4, 4, 0, 0, false);
+    assert_eq!(
+        CloseDetail::decode(d.as_bytes()),
+        Some(CloseDetail {
+            drained: false,
+            ..fence(SEQ0 + 4)
+        })
+    );
     for bad in [
         &b"basis=live-zero"[..],
-        b"basis=live-zero epoch=1 seq=1 admitted=0 rejected=0 gaps=0",
-        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0 x=1",
-        b"basis=live-zero epoch=0000000000000001 seq=-1 admitted=0 rejected=0 gaps=0",
-        b"basis=live-zero  epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0",
+        b"basis=live-zero epoch=1 seq=1 admitted=0 rejected=0 gaps=0 drained=1",
+        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0",
+        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0 drained=1 x=1",
+        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0 drained=2",
+        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0 drained=",
+        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 drained=1 gaps=0",
+        b"basis=live-zero epoch=0000000000000001 seq=-1 admitted=0 rejected=0 gaps=0 drained=1",
+        b"basis=live-zero  epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0 drained=1",
     ] {
         assert_eq!(CloseDetail::decode(bad), None, "{}", escape(bad));
     }
@@ -755,6 +769,11 @@ fn a_close_that_is_not_closure_makes_a_run_incomplete() {
                 vec![Reason::CloseCount("gaps", 2)],
             ),
             (
+                "a drain that did not reach the producer",
+                fence_with(|d| d.drained = false),
+                vec![Reason::CloseUndrained],
+            ),
+            (
                 "more events admitted than journaled",
                 fence_with(|d| d.admitted += 1),
                 vec![Reason::CloseAdmitted],
@@ -978,6 +997,56 @@ fn a_final_snapshot_off_the_fence_is_incomplete() {
             ),
         ],
     );
+}
+
+/// Review cr-h2kbc5, th-2q3ose: the sensor's loss counters are the slot's
+/// totals, kept across the runs that reuse it. A run enrolled with loss
+/// already counted (an earlier run's) is clean while the counters stay at
+/// their enrollment values, and incomplete when one rises over it.
+#[test]
+fn loss_is_the_rise_over_enrollment() {
+    let names = [
+        "loss_reserve",
+        "loss_insert",
+        "stage2_missed",
+        "refuse_storage",
+    ];
+    let set = |c: &mut Counters, name: &str, v: u64| match name {
+        "loss_reserve" => c.loss_reserve = v,
+        "loss_insert" => c.loss_insert = v,
+        "stage2_missed" => c.stage2_missed = v,
+        _ => c.refuse_storage = v,
+    };
+    // Every snapshot of the run carries the inherited totals.
+    let inherit = |steps: &mut Vec<Step>, name: &str, v: u64| {
+        for st in steps.iter_mut() {
+            match st {
+                Step::Rec(Kind::Open, p) => {
+                    let mut o = OpenRecord::decode(p).expect("an OPEN");
+                    set(&mut o.counters, name, v);
+                    *p = o.bytes();
+                }
+                Step::Rec(Kind::Counters, p) => {
+                    let mut c = Snapshot::decode(p).expect("a snapshot");
+                    set(&mut c.counters, name, v);
+                    *p = c.bytes();
+                }
+                _ => {}
+            }
+        }
+    };
+    for name in names {
+        let steps = with(|s| inherit(s, name, 4));
+        let v = verdict_of(&format!("reused-{name}"), &steps);
+        assert_eq!(v.class, Class::Clean, "{name}: {}", v.render());
+        let mut steps = with(|s| inherit(s, name, 4));
+        let at = before_close(&steps);
+        let mut c = snap(SEQ0 + EVENTS, 0);
+        set(&mut c.counters, name, 5);
+        steps.insert(at, counters(&c));
+        let v = verdict_of(&format!("reused-rise-{name}"), &steps);
+        assert_incomplete(name, &v, &[Reason::Loss(name)]);
+    }
 }
 
 /// Review cr-2z9xm9, th-2d7ja0: no per-run counter falls below its value

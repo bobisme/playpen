@@ -1,0 +1,1630 @@
+//! The collector: drains the sensor's ring into the run journals, admits
+//! each record or rejects it, and accounts for every loss it can see
+//! (docs/sandbox-plan.md 9.2, 14.14, 14.16; bn-iei2).
+//!
+//! **Admission** (S05). A ring record is journaled as the run's
+//! [`Kind::Event`] only when it decodes, carries this load's epoch, names a
+//! registered run (a run or a helper, [`Role`]), has a sequence number above
+//! the run's start, not above the run's sequence counter as read now, and
+//! not seen before. Any other record is journaled as [`Kind::Reject`] with
+//! its reason and bytes: in its run's journal, or in the journal of every
+//! open run when its run is unknown or its epoch is another's (a record of
+//! another load names runs of that load's numbering, so its run cannot be
+//! trusted). A record that does not decode is loss that cannot be
+//! attributed (below).
+//!
+//! **Sequence numbers** (S08). The sensor takes a run's number before it
+//! reserves ring space, so numbers reach the ring in reservation order,
+//! which differs across CPUs. They are checked as a set: a number missing
+//! below the highest seen is a hole only once it has been missing for the
+//! reorder window ([`Config::reorder_window`], 1 s), or at the run's
+//! closure, where every number up to the closure fence's counter must have
+//! been seen.
+//!
+//! **Loss.** Each loss is a [`Kind::Gap`] with a collector reason
+//! ([`gap`]) and a count:
+//!
+//! - to the run itself: a rise in its counters outside the ring (failed
+//!   reservations, failed lineage insertions, refused task storage, missed
+//!   second stages), sequence holes, any counter lower than before (a reset,
+//!   or a wrap of the sequence counter), its counters unreadable, and
+//!   records of the run the collector's own queue dropped;
+//! - to every open run: a rise in any tracing program's recursion misses
+//!   (or misses that cannot be read), records that do not decode (a wrong
+//!   magic, size or kind, or a partial record), and queue drops of records
+//!   whose run is unknown.
+//!
+//! A run that got a gap or a rejection never closes complete. The first one
+//! also journals the configured isolation request ([`Kind::Isolate`],
+//! [`Isolation`]) and queues it for the response, which takes it with
+//! [`Collector::take_isolations`]. The collector itself freezes nothing.
+//!
+//! **Closure** ([`Collector::close`]) takes the run's closure fence (the
+//! counters [`super::origin::Origins::closure`] returns once the live count
+//! is 0), drains the ring after it, checks every loss counter against the
+//! fence, calls every unseen number up to the fence's counter a hole, and
+//! closes the journal, complete only if the run lost nothing. A record for
+//! a run that is closed goes to the journal as a late event, which the
+//! journal refuses and logs ([`Journals::append`]).
+//!
+//! The collector reads the sensor through a [`Source`]: [`Live`] for a
+//! loaded sensor, or a test's own.
+//!
+//! # Payloads
+//!
+//! All little-endian. The [`Kind::Event`] payload is the sensor's record as
+//! it came from the ring (`struct ev` of the sensor, [`RECORD_LEN`] bytes,
+//! in the kernel's byte order, little-endian on x86-64). The others:
+//!
+//! | Kind | Payload |
+//! |---|---|
+//! | `Open` | epoch u64, slot u64, role u32, 0 u32, recursion misses u64, the enrollment counters ([`RunCounters`], 6 × u64) |
+//! | `Counters` | epoch u64, recursion misses u64, decoder errors u64, queue drops u64, the counters (6 × u64) |
+//! | `Reject` | reason u32 ([`Reject`]), 0 u32, the record's bytes (at most [`RECORD_LEN`]) |
+//! | `Isolate` | action u32 ([`Isolation`]), state u32 (1: requested), cause u32 (the gap reason, or 0x100 + the reject reason), 0 u32 |
+//! | `Close` detail | ASCII words: `basis=live-zero epoch=… seq=… admitted=… rejected=… gaps=…` |
+//!
+//! The counters are, in order: `seq`, `live`, `loss_reserve`,
+//! `loss_insert`, `stage2_missed`, `refuse_storage`.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use aya::maps::{Map, MapData, RingBuf};
+
+use super::journal::{Closure, Error, Failure, Gap, GapReason, Journals, Kind, RunId};
+use super::load::{Misses, Sensor};
+use super::origin::{MAX_RUN, Origins, RunCounters};
+
+/// The length of a sensor record (`struct ev`).
+pub const RECORD_LEN: usize = 152;
+
+/// The magic of a sensor record (`EV_MAGIC`, "ESPP").
+pub const EV_MAGIC: u32 = 0x5050_5345;
+
+/// The record kinds the sensor writes (`K_*` in the sensor).
+pub const KINDS: &[u16] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // file content
+    20, 21, 22, 23, 24, 25, 26, 27, 28, // file metadata
+    40, 41, // reads
+    50, 51, // exec
+    60, 61, 62, 63, 64, 65, // datagrams and streams
+    70, // cgroup departure
+    80, 81, 82, // tasks
+];
+
+/// One sensor record, decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorRecord {
+    /// The record kind.
+    pub kind: u16,
+    /// The epoch of the load that wrote it.
+    pub epoch: u64,
+    /// The run slot, 1 to [`MAX_RUN`] - 1.
+    pub run: u64,
+    /// The run's sequence number.
+    pub seq: u64,
+    /// `bpf_ktime_get_ns` at the event.
+    pub ts: u64,
+    /// The task's birth.
+    pub birth: u64,
+    /// Its creator's birth.
+    pub pbirth: u64,
+    /// The task's pidfs inode.
+    pub pidfs: u64,
+    /// The object's device.
+    pub dev: u64,
+    /// The object's inode.
+    pub ino: u64,
+    /// The operation's result.
+    pub ret: i64,
+    /// Kind-specific arguments.
+    pub a1: u64,
+    /// Kind-specific arguments.
+    pub a2: u64,
+    /// Kind-specific arguments.
+    pub a3: u64,
+    /// The task's cgroup ID.
+    pub cgid: u64,
+    /// The task's PID.
+    pub pid: u32,
+    /// Its thread group.
+    pub tgid: u32,
+    /// Its origin flags.
+    pub flags: u32,
+    /// Its command name.
+    pub comm: [u8; 16],
+}
+
+/// Why a ring record did not decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// The record is not [`RECORD_LEN`] bytes long.
+    Partial(usize),
+    /// The magic is not [`EV_MAGIC`].
+    Magic(u32),
+    /// The record's own size field is not [`RECORD_LEN`].
+    Size(u16),
+    /// The kind is not one the sensor writes.
+    Kind(u16),
+}
+
+fn ne_u64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0_u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_ne_bytes(a)
+}
+
+fn ne_u32(b: &[u8], at: usize) -> u32 {
+    let mut a = [0_u8; 4];
+    a.copy_from_slice(&b[at..at + 4]);
+    u32::from_ne_bytes(a)
+}
+
+const fn ne_u16(b: &[u8], at: usize) -> u16 {
+    u16::from_ne_bytes([b[at], b[at + 1]])
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0_u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    let mut a = [0_u8; 4];
+    a.copy_from_slice(&b[at..at + 4]);
+    u32::from_le_bytes(a)
+}
+
+impl SensorRecord {
+    /// Decodes a ring record.
+    ///
+    /// # Errors
+    ///
+    /// The first [`DecodeError`] found, in the order: length, magic, size
+    /// field, kind.
+    pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
+        if b.len() != RECORD_LEN {
+            return Err(DecodeError::Partial(b.len()));
+        }
+        let magic = ne_u32(b, 0);
+        if magic != EV_MAGIC {
+            return Err(DecodeError::Magic(magic));
+        }
+        let kind = ne_u16(b, 4);
+        let size = ne_u16(b, 6);
+        if usize::from(size) != RECORD_LEN {
+            return Err(DecodeError::Size(size));
+        }
+        if !KINDS.contains(&kind) {
+            return Err(DecodeError::Kind(kind));
+        }
+        let mut comm = [0_u8; 16];
+        comm.copy_from_slice(&b[136..152]);
+        Ok(Self {
+            kind,
+            epoch: ne_u64(b, 8),
+            run: ne_u64(b, 16),
+            seq: ne_u64(b, 24),
+            ts: ne_u64(b, 32),
+            birth: ne_u64(b, 40),
+            pbirth: ne_u64(b, 48),
+            pidfs: ne_u64(b, 56),
+            dev: ne_u64(b, 64),
+            ino: ne_u64(b, 72),
+            ret: i64::from_ne_bytes(b[80..88].try_into().unwrap_or([0; 8])),
+            a1: ne_u64(b, 88),
+            a2: ne_u64(b, 96),
+            a3: ne_u64(b, 104),
+            cgid: ne_u64(b, 112),
+            pid: ne_u32(b, 120),
+            tgid: ne_u32(b, 124),
+            flags: ne_u32(b, 128),
+            comm,
+        })
+    }
+
+    /// The record as the sensor writes it.
+    #[must_use]
+    pub fn encode(&self) -> [u8; RECORD_LEN] {
+        let mut b = [0_u8; RECORD_LEN];
+        b[0..4].copy_from_slice(&EV_MAGIC.to_ne_bytes());
+        b[4..6].copy_from_slice(&self.kind.to_ne_bytes());
+        b[6..8].copy_from_slice(&u16::try_from(RECORD_LEN).unwrap_or(0).to_ne_bytes());
+        for (at, v) in [
+            (8, self.epoch),
+            (16, self.run),
+            (24, self.seq),
+            (32, self.ts),
+            (40, self.birth),
+            (48, self.pbirth),
+            (56, self.pidfs),
+            (64, self.dev),
+            (72, self.ino),
+            (80, self.ret.cast_unsigned()),
+            (88, self.a1),
+            (96, self.a2),
+            (104, self.a3),
+            (112, self.cgid),
+        ] {
+            b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        for (at, v) in [(120, self.pid), (124, self.tgid), (128, self.flags)] {
+            b[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        b[136..152].copy_from_slice(&self.comm);
+        b
+    }
+}
+
+/// The collector's gap reasons, from [`GapReason::FIRST_COLLECTOR`] up.
+pub mod gap {
+    use super::GapReason;
+
+    /// Sequence numbers of the run missing after the reorder window, or at
+    /// closure below the fence's counter. Attributable.
+    pub const SEQ_HOLE: GapReason = GapReason(16);
+    /// The run's failed ring reservations rose. Attributable.
+    pub const RING_RESERVE: GapReason = GapReason(17);
+    /// The run's failed lineage insertions rose. Attributable.
+    pub const LINEAGE_INSERT: GapReason = GapReason(18);
+    /// The run's missed second stages rose. Attributable.
+    pub const STAGE2_MISSED: GapReason = GapReason(19);
+    /// The run's refused task storage rose. Attributable.
+    pub const STORAGE_REFUSED: GapReason = GapReason(20);
+    /// A counter of the run is lower than before: a reset, or a wrap of
+    /// the sequence counter. Attributable.
+    pub const COUNTER_REGRESS: GapReason = GapReason(21);
+    /// A tracing program's recursion misses rose (or fell). Every open run.
+    pub const RECURSION: GapReason = GapReason(22);
+    /// A record that does not decode (magic, size field or kind). Every
+    /// open run.
+    pub const DECODER: GapReason = GapReason(23);
+    /// A record that is not [`super::RECORD_LEN`] bytes. Every open run.
+    pub const PARTIAL: GapReason = GapReason(24);
+    /// Records the collector's queue dropped: to their run, or to every
+    /// open run when their run is unknown.
+    pub const QUEUE_DROP: GapReason = GapReason(25);
+    /// The run's counters could not be read. Attributable.
+    pub const COUNTER_READ: GapReason = GapReason(26);
+    /// The recursion misses could not be read. Every open run.
+    pub const MISSES_READ: GapReason = GapReason(27);
+    /// Closure's drain did not see the ring empty within
+    /// [`super::Config::close_drain`]: loss raised before the fence may be
+    /// unread, so the run cannot be complete. Attributable.
+    pub const CLOSE_UNDRAINED: GapReason = GapReason(28);
+}
+
+/// Why a record was rejected (the [`Kind::Reject`] payload's reason).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Reject {
+    /// Another load's epoch. Every open run.
+    Epoch = 1,
+    /// A run that is not registered in this load, or out of range. Every
+    /// open run.
+    UnknownRun = 2,
+    /// The run's counter could not be read.
+    CounterRead = 3,
+    /// A sequence number not above the run's start.
+    BeforeStart = 4,
+    /// A sequence number above the run's counter as read now.
+    BeyondCounter = 5,
+    /// A sequence number seen before, above the numbers settled.
+    Duplicate = 6,
+    /// A sequence number at or below the numbers settled: seen before (a
+    /// duplicate), or called a hole after the reorder window and arriving
+    /// late.
+    Settled = 7,
+}
+
+impl Reject {
+    /// The reason with code `code`.
+    #[must_use]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        Some(match code {
+            1 => Self::Epoch,
+            2 => Self::UnknownRun,
+            3 => Self::CounterRead,
+            4 => Self::BeforeStart,
+            5 => Self::BeyondCounter,
+            6 => Self::Duplicate,
+            7 => Self::Settled,
+            _ => return None,
+        })
+    }
+}
+
+/// What the collector asks the response to do with a run that lost
+/// evidence (S08's configured action).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Isolation {
+    /// Nothing: the loss is journaled only.
+    None = 0,
+    /// Freeze the run's cgroup.
+    Freeze = 1,
+}
+
+/// What a registered slot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Role {
+    /// A run.
+    Run = 1,
+    /// A trusted helper (a broker), whose records are evidence for the runs
+    /// it serves (S05).
+    Helper = 2,
+}
+
+/// The collector's settings.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    /// The most records waiting in the queue; more are dropped and counted.
+    pub queue: usize,
+    /// How long a number may be missing below the highest seen before it
+    /// is a hole.
+    pub reorder_window: Duration,
+    /// The isolation requested on a run's first loss.
+    pub isolation: Isolation,
+    /// The most records one [`Collector::poll`] turn reads from the ring.
+    pub turn_records: usize,
+    /// How long one turn may keep reading: past it, the turn checks and
+    /// returns, whatever the ring still holds.
+    pub turn_time: Duration,
+    /// The most records read between two loss checks within a turn.
+    pub check_records: usize,
+    /// How long [`Collector::close`] may drain the ring for the run's last
+    /// records; numbers still missing then are holes.
+    pub close_drain: Duration,
+}
+
+/// The largest [`Config::queue`], [`Config::turn_records`] and
+/// [`Config::check_records`] accepted.
+pub const MAX_RECORDS: usize = 1 << 20;
+
+/// The longest [`Config::turn_time`] accepted.
+pub const MAX_TURN_TIME: Duration = Duration::from_secs(1);
+
+/// The longest [`Config::reorder_window`] and [`Config::close_drain`]
+/// accepted.
+pub const MAX_WINDOW: Duration = Duration::from_secs(60);
+
+/// Records read from the ring in one batch, between which a turn checks its
+/// bounds.
+const BATCH: usize = 256;
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            queue: 65_536,
+            reorder_window: Duration::from_secs(1),
+            isolation: Isolation::Freeze,
+            turn_records: 16_384,
+            turn_time: Duration::from_millis(20),
+            check_records: 4096,
+            close_drain: Duration::from_secs(2),
+        }
+    }
+}
+
+impl Config {
+    /// `Ok` when every setting is in range: each count from 1 to
+    /// [`MAX_RECORDS`], the turn time from 1 ms to [`MAX_TURN_TIME`], the
+    /// reorder window and the close drain from 1 ms to [`MAX_WINDOW`].
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Config`] naming the first setting out of range.
+    pub fn validate(&self) -> Result<(), CollectError> {
+        let ms = Duration::from_millis(1);
+        for (name, n) in [
+            ("queue", self.queue),
+            ("turn_records", self.turn_records),
+            ("check_records", self.check_records),
+        ] {
+            if n == 0 || n > MAX_RECORDS {
+                return Err(CollectError::Config(name));
+            }
+        }
+        for (name, d, max) in [
+            ("turn_time", self.turn_time, MAX_TURN_TIME),
+            ("reorder_window", self.reorder_window, MAX_WINDOW),
+            ("close_drain", self.close_drain, MAX_WINDOW),
+        ] {
+            if d < ms || d > max {
+                return Err(CollectError::Config(name));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What one [`Collector::poll`] turn did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+    /// Records read from the ring.
+    pub read: usize,
+    /// The consumer position reached the producer position, read after
+    /// the ring gave no record: the turn ended by draining the ring, not
+    /// by a bound.
+    pub drained: bool,
+    /// Times the ring gave no record while the producer position was
+    /// still ahead of the consumer: a record reserved and not yet
+    /// committed (busy) at the consumer position, or one written just
+    /// after. The turn read on, within its bounds.
+    pub busy: usize,
+    /// Loss checks run in the turn (at least the one before it returns).
+    pub checks: usize,
+}
+
+/// The detail of the `CLOSE` the collector writes at a run's closure.
+///
+/// The evaluator ([`super::evaluate::CloseDetail::decode`]) reads it: the
+/// closure's basis (the live count reaching 0), the epoch, the fence's
+/// sequence counter, the events admitted, the records rejected, the gaps
+/// recorded, and whether the drain reached the ring's producer position.
+#[must_use]
+pub fn close_detail(
+    epoch: u64,
+    seq: u64,
+    admitted: u64,
+    rejected: u64,
+    gaps: u64,
+    drained: bool,
+) -> String {
+    format!(
+        "basis=live-zero epoch={epoch:016x} seq={seq} admitted={admitted} rejected={rejected} \
+         gaps={gaps} drained={}",
+        u8::from(drained)
+    )
+}
+
+/// Where the collector reads the sensor.
+pub trait Source {
+    /// Calls `f` with the next record in the ring and returns `true`, or
+    /// returns `false` when the ring is empty.
+    fn next_record(&mut self, f: &mut dyn FnMut(&[u8])) -> bool;
+    /// The counters of run slot `slot` now.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    fn counters(&self, slot: u64) -> io::Result<RunCounters>;
+    /// The recursion misses of every tracing program now.
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    fn misses(&self) -> io::Result<Vec<Misses>>;
+    /// The ring's positions now, consumer and producer, as the kernel
+    /// keeps them: every record reserved before the producer position was
+    /// read lies before it, committed or not. `next_record` returning
+    /// `false` is not an empty ring: a busy record (reserved, not yet
+    /// committed) at the consumer position stops it too.
+    fn positions(&self) -> RingPositions;
+}
+
+/// A ring buffer's consumer and producer positions, in bytes since the
+/// map was made. They only grow (modulo 2^64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingPositions {
+    /// Where the next record to read starts.
+    pub consumer: u64,
+    /// Where the next record to reserve starts.
+    pub producer: u64,
+}
+
+impl RingPositions {
+    /// No reserved record lies between the consumer and the producer.
+    #[must_use]
+    pub const fn empty(self) -> bool {
+        self.consumer == self.producer
+    }
+
+    /// The consumer has reached `target` (a producer position read
+    /// earlier): every record reserved before then has been read.
+    #[must_use]
+    pub const fn reached(self, target: u64) -> bool {
+        // Positions grow modulo 2^64; the consumer is at or past the target
+        // when the difference, read as signed, is not negative.
+        self.consumer.wrapping_sub(target).cast_signed() >= 0
+    }
+}
+
+/// A loaded sensor as a [`Source`]: its pinned ring, opened as the
+/// collector's own, the counters through the enrollment handle, and the
+/// programs' recursion misses.
+pub struct Live<'a> {
+    ring: RingBuf<MapData>,
+    consumer: PosPage,
+    producer: PosPage,
+    sensor: &'a Sensor,
+    origins: &'a Origins,
+}
+
+impl std::fmt::Debug for Live<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Live")
+            .field("sensor", &self.sensor)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Live<'a> {
+    /// Opens the ring pinned in `sensor`'s pin directory.
+    ///
+    /// # Errors
+    ///
+    /// When the pin cannot be opened or is not a ring buffer.
+    pub fn open(sensor: &'a Sensor, origins: &'a Origins) -> io::Result<Self> {
+        Self::open_pin(&sensor.pin_dir().join("map-rb"), sensor, origins)
+    }
+
+    fn open_pin(pin: &Path, sensor: &'a Sensor, origins: &'a Origins) -> io::Result<Self> {
+        let data = MapData::from_pin(pin)
+            .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+        let map = Map::from_map_data(data)
+            .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+        let ring: RingBuf<MapData> = RingBuf::try_from(map)
+            .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+        // aya does not expose the positions; map the two pages that hold
+        // them again, read-only, from the same map. The kernel's ring
+        // buffer layout: the consumer page at offset 0, the producer page
+        // at one page.
+        let page = page_size()?;
+        let consumer = PosPage::map(std::os::fd::AsFd::as_fd(&ring), 0, page)?;
+        let producer = PosPage::map(std::os::fd::AsFd::as_fd(&ring), page, page)?;
+        Ok(Self {
+            ring,
+            consumer,
+            producer,
+            sensor,
+            origins,
+        })
+    }
+}
+
+impl Source for Live<'_> {
+    fn next_record(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {
+        self.ring.next().is_some_and(|item| {
+            f(&item);
+            true
+        })
+    }
+
+    fn counters(&self, slot: u64) -> io::Result<RunCounters> {
+        self.origins.counters(slot)
+    }
+
+    fn misses(&self) -> io::Result<Vec<Misses>> {
+        self.sensor
+            .recursion_misses()
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn positions(&self) -> RingPositions {
+        // The consumer first: it is this collector's own (aya stores it
+        // after each record), so it cannot pass the producer read after it.
+        let consumer = self.consumer.load();
+        let producer = self.producer.load();
+        RingPositions { consumer, producer }
+    }
+}
+
+fn page_size() -> io::Result<usize> {
+    // SAFETY: sysconf has no memory effects.
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(n).map_err(|_| io::Error::last_os_error())
+}
+
+/// One page of a ring buffer map, mapped read-only, whose first word is a
+/// position the kernel (producer) or the consumer stores.
+struct PosPage {
+    ptr: std::ptr::NonNull<libc::c_void>,
+    len: usize,
+}
+
+impl PosPage {
+    fn map(fd: std::os::fd::BorrowedFd<'_>, offset: usize, len: usize) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let off = libc::off_t::try_from(offset).map_err(|_| io::Error::other("offset"))?;
+        // SAFETY: a new shared read-only mapping of the map fd; the kernel
+        // checks the offset and length against the ring's pages.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                off,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = std::ptr::NonNull::new(ptr).ok_or_else(|| io::Error::other("mmap gave null"))?;
+        Ok(Self { ptr, len })
+    }
+
+    fn load(&self) -> u64 {
+        // SAFETY: the page is mapped for the life of self and page aligned,
+        // and the kernel and the consumer update the word atomically.
+        // Acquire pairs with the kernel's release store of the producer
+        // position.
+        let word = unsafe { &*self.ptr.as_ptr().cast::<std::sync::atomic::AtomicU64>() };
+        word.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Drop for PosPage {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the mapping made in map.
+        unsafe { libc::munmap(self.ptr.as_ptr(), self.len) };
+    }
+}
+
+// ---- payloads ----
+
+fn put_counters(p: &mut Vec<u8>, c: &RunCounters) {
+    for v in [
+        c.seq,
+        c.live,
+        c.loss_reserve,
+        c.loss_insert,
+        c.stage2_missed,
+        c.refuse_storage,
+    ] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn get_counters(p: &[u8], at: usize) -> RunCounters {
+    let mut c = RunCounters::default();
+    c.seq = le_u64(p, at);
+    c.live = le_u64(p, at + 8);
+    c.loss_reserve = le_u64(p, at + 16);
+    c.loss_insert = le_u64(p, at + 24);
+    c.stage2_missed = le_u64(p, at + 32);
+    c.refuse_storage = le_u64(p, at + 40);
+    c
+}
+
+/// The payload of the collector's [`Kind::Open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Open {
+    /// The sensor load's epoch.
+    pub epoch: u64,
+    /// The run slot.
+    pub slot: u64,
+    /// What the slot is.
+    pub role: Role,
+    /// Every tracing program's recursion misses, summed, at registration.
+    pub misses: u64,
+    /// The run's counters at enrollment; its records take numbers above
+    /// `counters.seq`.
+    pub counters: RunCounters,
+}
+
+impl Open {
+    /// The length of the payload.
+    pub const LEN: usize = 32 + 48;
+
+    /// The payload.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(Self::LEN);
+        p.extend_from_slice(&self.epoch.to_le_bytes());
+        p.extend_from_slice(&self.slot.to_le_bytes());
+        p.extend_from_slice(&(self.role as u32).to_le_bytes());
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&self.misses.to_le_bytes());
+        put_counters(&mut p, &self.counters);
+        p
+    }
+
+    /// The payload `p`, if it is a well-formed one.
+    #[must_use]
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        if p.len() != Self::LEN || p[20..24] != [0; 4] {
+            return None;
+        }
+        let role = match le_u32(p, 16) {
+            1 => Role::Run,
+            2 => Role::Helper,
+            _ => return None,
+        };
+        Some(Self {
+            epoch: le_u64(p, 0),
+            slot: le_u64(p, 8),
+            role,
+            misses: le_u64(p, 24),
+            counters: get_counters(p, 32),
+        })
+    }
+}
+
+/// The payload of the collector's [`Kind::Counters`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The sensor load's epoch.
+    pub epoch: u64,
+    /// Every tracing program's recursion misses, summed.
+    pub misses: u64,
+    /// Records that did not decode, since the collector started.
+    pub decoder_errors: u64,
+    /// The run's records the queue dropped.
+    pub queue_drops: u64,
+    /// The run's counters.
+    pub counters: RunCounters,
+}
+
+impl Snapshot {
+    /// The length of the payload.
+    pub const LEN: usize = 32 + 48;
+
+    /// The payload.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut p = Vec::with_capacity(Self::LEN);
+        for v in [
+            self.epoch,
+            self.misses,
+            self.decoder_errors,
+            self.queue_drops,
+        ] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        put_counters(&mut p, &self.counters);
+        p
+    }
+
+    /// The payload `p`, if it is a well-formed one.
+    #[must_use]
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        (p.len() == Self::LEN).then(|| Self {
+            epoch: le_u64(p, 0),
+            misses: le_u64(p, 8),
+            decoder_errors: le_u64(p, 16),
+            queue_drops: le_u64(p, 24),
+            counters: get_counters(p, 32),
+        })
+    }
+}
+
+/// The payload of a [`Kind::Reject`]: the reason and the record's bytes.
+#[must_use]
+pub fn encode_reject(reason: Reject, bytes: &[u8]) -> Vec<u8> {
+    let bytes = &bytes[..bytes.len().min(RECORD_LEN)];
+    let mut p = Vec::with_capacity(8 + bytes.len());
+    p.extend_from_slice(&(reason as u32).to_le_bytes());
+    p.extend_from_slice(&[0; 4]);
+    p.extend_from_slice(bytes);
+    p
+}
+
+/// The reason and record bytes of a [`Kind::Reject`] payload, if it is a
+/// well-formed one.
+#[must_use]
+pub fn decode_reject(p: &[u8]) -> Option<(Reject, &[u8])> {
+    if p.len() < 8 || p.len() > 8 + RECORD_LEN || p[4..8] != [0; 4] {
+        return None;
+    }
+    Some((Reject::from_code(le_u32(p, 0))?, &p[8..]))
+}
+
+/// The payload of a [`Kind::Isolate`] request.
+#[must_use]
+pub fn encode_isolate(action: Isolation, cause: u32) -> Vec<u8> {
+    let mut p = Vec::with_capacity(16);
+    p.extend_from_slice(&(action as u32).to_le_bytes());
+    p.extend_from_slice(&1_u32.to_le_bytes());
+    p.extend_from_slice(&cause.to_le_bytes());
+    p.extend_from_slice(&[0; 4]);
+    p
+}
+
+// ---- sequence numbers ----
+
+/// What [`SeqSet::take`] made of a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    New,
+    Duplicate,
+    Settled,
+}
+
+/// A run's sequence numbers above its start, checked as a set with a
+/// reorder window. Every number up to `floor` is settled: seen, or called a
+/// hole. `seen` holds the numbers seen above `floor`; `pending` the numbers
+/// below the highest seen that were missing when it was seen, with that
+/// time, oldest first.
+#[derive(Debug)]
+struct SeqSet {
+    floor: u64,
+    max: u64,
+    seen: BTreeSet<u64>,
+    pending: VecDeque<(u64, Instant)>,
+}
+
+impl SeqSet {
+    const fn new(start: u64) -> Self {
+        Self {
+            floor: start,
+            max: start,
+            seen: BTreeSet::new(),
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn take(&mut self, s: u64, now: Instant) -> Taken {
+        if s <= self.floor {
+            return Taken::Settled;
+        }
+        if !self.seen.insert(s) {
+            return Taken::Duplicate;
+        }
+        if s > self.max {
+            if s - self.max > 1 {
+                self.pending.push_back((s - 1, now));
+            }
+            self.max = s;
+        }
+        self.settle();
+        Taken::New
+    }
+
+    /// Moves `floor` up through the numbers seen in a row.
+    fn settle(&mut self) {
+        // A floor at u64::MAX has no next number: the counter wraps after
+        // it, which the counters check reports.
+        while let Some(next) = self.floor.checked_add(1)
+            && self.seen.first() == Some(&next)
+        {
+            self.seen.pop_first();
+            self.floor = next;
+        }
+        while self
+            .pending
+            .front()
+            .is_some_and(|&(upto, _)| upto <= self.floor)
+        {
+            self.pending.pop_front();
+        }
+    }
+
+    /// Settles every number up to `upto`; returns how many were not seen.
+    fn settle_to(&mut self, upto: u64) -> u64 {
+        if upto <= self.floor {
+            return 0;
+        }
+        let rest = upto
+            .checked_add(1)
+            .map_or_else(BTreeSet::new, |next| self.seen.split_off(&next));
+        let seen = self.seen.len() as u64;
+        self.seen = rest;
+        let missing = upto - self.floor - seen;
+        self.floor = upto;
+        self.max = self.max.max(upto);
+        self.settle();
+        missing
+    }
+
+    /// The holes of numbers missing for `window` at `now`.
+    fn expire(&mut self, now: Instant, window: Duration) -> u64 {
+        let mut lost = 0;
+        while let Some(&(upto, since)) = self.pending.front() {
+            if now.saturating_duration_since(since) < window {
+                break;
+            }
+            self.pending.pop_front();
+            lost += self.settle_to(upto);
+        }
+        lost
+    }
+}
+
+// ---- the collector ----
+
+/// One registered slot.
+#[derive(Debug)]
+struct Slot {
+    id: RunId,
+    start: u64,
+    seq: SeqSet,
+    /// The counters last checked (at registration, the enrollment's).
+    last: RunCounters,
+    /// The last snapshot journaled.
+    journaled: Option<Snapshot>,
+    /// Records of the run the queue dropped, and those already gapped.
+    drops: u64,
+    drops_gapped: u64,
+    admitted: u64,
+    rejected: u64,
+    gaps: u64,
+    /// The isolation request was made.
+    isolated: bool,
+}
+
+/// What the collector counted, for the service's status.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Records taken from the ring.
+    pub read: u64,
+    /// Records journaled as events.
+    pub admitted: u64,
+    /// Records rejected.
+    pub rejected: u64,
+    /// Records that did not decode (partial ones included).
+    pub decoder_errors: u64,
+    /// Partial records among them.
+    pub partial: u64,
+    /// Records the queue dropped.
+    pub queue_drops: u64,
+    /// Records of closed runs, refused by the journal as late.
+    pub late: u64,
+    /// Unattributable losses seen while no run was open.
+    pub unowned_losses: u64,
+    /// Registrations whose drain of the ring stopped at the turn bound
+    /// before the ring was empty (see [`Collector::register`]).
+    pub register_undrained: u64,
+    /// Closures whose drain did not reach the producer position in time.
+    pub close_undrained: u64,
+    /// Times the ring gave no record while records were still reserved
+    /// before the producer position (see [`Turn::busy`]).
+    pub busy: u64,
+}
+
+/// A refused collector operation.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CollectError {
+    /// The slot is out of range, or holds no open run.
+    Slot(u64),
+    /// The slot holds an open run already.
+    SlotOpen(u64),
+    /// A closure fence whose live count is not 0.
+    Live {
+        /// The slot.
+        slot: u64,
+        /// The fence's live count.
+        live: u64,
+    },
+    /// The journals refused.
+    Journal(Error),
+    /// A [`Config`] setting out of range (see [`Config::validate`]).
+    Config(&'static str),
+    /// The recursion misses could not be read at registration.
+    MissesRead,
+}
+
+impl From<Error> for CollectError {
+    fn from(e: Error) -> Self {
+        Self::Journal(e)
+    }
+}
+
+impl std::fmt::Display for CollectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slot(s) => write!(f, "no open run on slot {s} (slots are 1..{MAX_RUN})"),
+            Self::SlotOpen(s) => write!(f, "slot {s} holds an open run"),
+            Self::Live { slot, live } => write!(
+                f,
+                "slot {slot}: a closure fence with live count {live}; the run closes only at 0"
+            ),
+            Self::Journal(e) => write!(f, "{e}"),
+            Self::Config(name) => write!(f, "collector setting {name} is out of range"),
+            Self::MissesRead => write!(f, "the recursion misses could not be read"),
+        }
+    }
+}
+
+impl std::error::Error for CollectError {}
+
+/// The collector of one sensor load. It owns the service's journals.
+#[derive(Debug)]
+pub struct Collector {
+    epoch: u64,
+    cfg: Config,
+    journals: Journals,
+    open: BTreeMap<u64, Slot>,
+    /// Slots of runs closed in this load, until the slot is registered
+    /// again.
+    closed: BTreeMap<u64, RunId>,
+    queue: VecDeque<Vec<u8>>,
+    misses: BTreeMap<String, u64>,
+    pending_decoder: u64,
+    pending_partial: u64,
+    pending_drops: u64,
+    isolations: Vec<RunId>,
+    stats: Stats,
+}
+
+/// Every program's misses, summed.
+fn misses_sum(m: &[Misses]) -> u64 {
+    m.iter().fold(0, |a, x| a.saturating_add(x.misses))
+}
+
+impl Collector {
+    /// The collector of the load with epoch `epoch`, writing into
+    /// `journals`, with the programs' recursion misses `misses` now as the
+    /// baseline.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Config`] when `cfg` does not pass
+    /// [`Config::validate`].
+    pub fn new(
+        epoch: u64,
+        journals: Journals,
+        cfg: Config,
+        misses: &[Misses],
+    ) -> Result<Self, CollectError> {
+        cfg.validate()?;
+        Ok(Self {
+            epoch,
+            cfg,
+            journals,
+            open: BTreeMap::new(),
+            closed: BTreeMap::new(),
+            queue: VecDeque::new(),
+            misses: misses.iter().map(|m| (m.name.clone(), m.misses)).collect(),
+            pending_decoder: 0,
+            pending_partial: 0,
+            pending_drops: 0,
+            isolations: Vec::new(),
+            stats: Stats::default(),
+        })
+    }
+
+    /// The journals.
+    #[must_use]
+    pub const fn journals(&self) -> &Journals {
+        &self.journals
+    }
+
+    /// The load's epoch.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// What the collector counted.
+    #[must_use]
+    pub const fn stats(&self) -> Stats {
+        self.stats
+    }
+
+    /// The runs open now: slot and run.
+    #[must_use]
+    pub fn open_runs(&self) -> Vec<(u64, RunId)> {
+        self.open.iter().map(|(&s, r)| (s, r.id)).collect()
+    }
+
+    /// Registers run `id` on sensor slot `slot`, enrolled with `enrolled`
+    /// (the counters [`super::origin::Enrolled::counters`] returned), and
+    /// creates its journal with an [`Open`] record. Call it before the
+    /// run's root is released.
+    ///
+    /// First it ends the interval before the run: one [`Collector::poll`]
+    /// turn drains the ring, so undecodable, partial and unknown-run
+    /// records and queue drops already there are charged to the runs open
+    /// before this one (or to none), and the recursion misses read now are
+    /// charged to those runs and become the baseline. The drain is bounded
+    /// like any turn; when the bound stops it before the ring is empty,
+    /// what is left is read after the run is added, so loss in it is
+    /// charged to the new run too. That can make the new run incomplete
+    /// without cause, but never complete with loss unaccounted for.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Slot`] for a slot out of range,
+    /// [`CollectError::SlotOpen`] when the slot holds an open run,
+    /// [`CollectError::MissesRead`] when the recursion misses cannot be
+    /// read, [`CollectError::Journal`] with the journal's error
+    /// ([`Error::RunOpen`] or [`Error::Exists`] when `id` has a journal).
+    pub fn register(
+        &mut self,
+        slot: u64,
+        id: RunId,
+        role: Role,
+        enrolled: &RunCounters,
+        src: &mut dyn Source,
+        now: Instant,
+    ) -> Result<(), CollectError> {
+        if slot == 0 || slot >= MAX_RUN {
+            return Err(CollectError::Slot(slot));
+        }
+        if self.open.contains_key(&slot) {
+            return Err(CollectError::SlotOpen(slot));
+        }
+        // Ring loss and misses up to now are charged to the runs open
+        // before this one, and the misses baseline moves to them: neither
+        // is the new run's.
+        if !self.drain_to(src, now, self.cfg.turn_time) {
+            self.stats.register_undrained += 1;
+        }
+        let misses = src.misses().map_err(|_| CollectError::MissesRead)?;
+        self.check_misses(&misses);
+        self.journals.create(id)?;
+        let open = Open {
+            epoch: self.epoch,
+            slot,
+            role,
+            misses: misses_sum(&misses),
+            counters: *enrolled,
+        };
+        self.journals.append(id, Kind::Open, &open.encode())?;
+        self.closed.remove(&slot);
+        self.open.insert(
+            slot,
+            Slot {
+                id,
+                start: enrolled.seq,
+                seq: SeqSet::new(enrolled.seq),
+                last: *enrolled,
+                journaled: None,
+                drops: 0,
+                drops_gapped: 0,
+                admitted: 0,
+                rejected: 0,
+                gaps: 0,
+                isolated: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Moves records from the ring into the queue until the ring is empty
+    /// or `max` were read. A record that does not decode is counted for
+    /// every open run; one that finds the queue full is dropped and
+    /// counted for its run (every open run when the run is unknown).
+    /// Returns the records read.
+    pub fn fill(&mut self, src: &mut dyn Source, max: usize) -> usize {
+        let mut n = 0;
+        while n < max {
+            let mut got = None;
+            if !src.next_record(&mut |b| got = Some(b.to_vec())) {
+                break;
+            }
+            n += 1;
+            let Some(bytes) = got else { continue };
+            self.stats.read += 1;
+            let decoded = SensorRecord::decode(&bytes);
+            let rec = match decoded {
+                Ok(r) => r,
+                Err(e) => {
+                    self.stats.decoder_errors += 1;
+                    if matches!(e, DecodeError::Partial(_)) {
+                        self.stats.partial += 1;
+                        self.pending_partial += 1;
+                    } else {
+                        self.pending_decoder += 1;
+                    }
+                    continue;
+                }
+            };
+            if self.queue.len() >= self.cfg.queue {
+                self.stats.queue_drops += 1;
+                match self.open.get_mut(&rec.run) {
+                    Some(r) if rec.epoch == self.epoch => r.drops += 1,
+                    _ => self.pending_drops += 1,
+                }
+                continue;
+            }
+            self.queue.push_back(bytes);
+        }
+        n
+    }
+
+    /// Admits or rejects up to `max` queued records. Returns how many were
+    /// taken from the queue.
+    pub fn process(&mut self, src: &dyn Source, max: usize, now: Instant) -> usize {
+        let mut n = 0;
+        while n < max {
+            let Some(bytes) = self.queue.pop_front() else {
+                break;
+            };
+            n += 1;
+            self.admit(src, &bytes, now);
+        }
+        n
+    }
+
+    fn admit(&mut self, src: &dyn Source, bytes: &[u8], now: Instant) {
+        let Ok(rec) = SensorRecord::decode(bytes) else {
+            // fill queues only records that decode.
+            self.pending_decoder += 1;
+            return;
+        };
+        if rec.epoch != self.epoch {
+            self.reject_all(Reject::Epoch, bytes);
+            return;
+        }
+        if !self.open.contains_key(&rec.run) {
+            if let Some(&id) = self.closed.get(&rec.run) {
+                self.stats.late += 1;
+                // Refused by the journal: a LATE-EVENT line and a marker.
+                let _ = self.journals.append(id, Kind::Event, bytes);
+                return;
+            }
+            self.reject_all(Reject::UnknownRun, bytes);
+            return;
+        }
+        let Ok(counter) = src.counters(rec.run).map(|c| c.seq) else {
+            self.reject(rec.run, Reject::CounterRead, bytes);
+            return;
+        };
+        let Some(r) = self.open.get_mut(&rec.run) else {
+            return;
+        };
+        let reason = if rec.seq <= r.start {
+            Some(Reject::BeforeStart)
+        } else if rec.seq > counter {
+            Some(Reject::BeyondCounter)
+        } else {
+            match r.seq.take(rec.seq, now) {
+                Taken::New => None,
+                Taken::Duplicate => Some(Reject::Duplicate),
+                Taken::Settled => Some(Reject::Settled),
+            }
+        };
+        if let Some(reason) = reason {
+            self.reject(rec.run, reason, bytes);
+            return;
+        }
+        r.admitted += 1;
+        let id = r.id;
+        self.stats.admitted += 1;
+        let _ = self.journals.append(id, Kind::Event, bytes);
+    }
+
+    fn reject(&mut self, slot: u64, reason: Reject, bytes: &[u8]) {
+        self.stats.rejected += 1;
+        let Some(r) = self.open.get_mut(&slot) else {
+            return;
+        };
+        r.rejected += 1;
+        let id = r.id;
+        let _ = self
+            .journals
+            .append(id, Kind::Reject, &encode_reject(reason, bytes));
+        self.isolate(slot, 0x100 + reason as u32);
+    }
+
+    fn reject_all(&mut self, reason: Reject, bytes: &[u8]) {
+        self.stats.rejected += 1;
+        let slots: Vec<u64> = self.open.keys().copied().collect();
+        if slots.is_empty() {
+            self.stats.unowned_losses += 1;
+        }
+        for slot in slots {
+            if let Some(r) = self.open.get_mut(&slot) {
+                r.rejected += 1;
+                let id = r.id;
+                let _ = self
+                    .journals
+                    .append(id, Kind::Reject, &encode_reject(reason, bytes));
+            }
+            self.isolate(slot, 0x100 + reason as u32);
+        }
+    }
+
+    /// Journals a gap of `count` for the run on `slot`.
+    fn gap(&mut self, slot: u64, reason: GapReason, count: u64) {
+        let Some(r) = self.open.get_mut(&slot) else {
+            return;
+        };
+        r.gaps += 1;
+        let id = r.id;
+        let _ = self.journals.gap(id, Gap { reason, count });
+        self.isolate(slot, reason.0);
+    }
+
+    /// Journals a gap of `count` for every open run.
+    fn gap_all(&mut self, reason: GapReason, count: u64) {
+        let slots: Vec<u64> = self.open.keys().copied().collect();
+        if slots.is_empty() {
+            self.stats.unowned_losses += 1;
+        }
+        for slot in slots {
+            self.gap(slot, reason, count);
+        }
+    }
+
+    /// The run's first loss or rejection: the configured isolation request,
+    /// journaled and queued for the response.
+    fn isolate(&mut self, slot: u64, cause: u32) {
+        let action = self.cfg.isolation;
+        let Some(r) = self.open.get_mut(&slot) else {
+            return;
+        };
+        if r.isolated || action == Isolation::None {
+            return;
+        }
+        r.isolated = true;
+        let id = r.id;
+        let _ = self
+            .journals
+            .append(id, Kind::Isolate, &encode_isolate(action, cause));
+        self.isolations.push(id);
+    }
+
+    /// The isolation requests made since the last call, in order.
+    pub fn take_isolations(&mut self) -> Vec<RunId> {
+        std::mem::take(&mut self.isolations)
+    }
+
+    /// Accounts for the losses seen since the last check: records that did
+    /// not decode and unattributed queue drops (every open run), each run's
+    /// queue drops, sequence holes past the reorder window, recursion
+    /// misses (every open run) and each run's counters; then flushes the
+    /// journals.
+    pub fn check(&mut self, src: &dyn Source, now: Instant) {
+        self.unattributed();
+        match src.misses() {
+            Ok(m) => self.check_misses(&m),
+            Err(_) => self.gap_all(gap::MISSES_READ, 1),
+        }
+        let slots: Vec<u64> = self.open.keys().copied().collect();
+        for slot in slots {
+            self.check_drops(slot);
+            let window = self.cfg.reorder_window;
+            let holes = self
+                .open
+                .get_mut(&slot)
+                .map_or(0, |r| r.seq.expire(now, window));
+            if holes > 0 {
+                self.gap(slot, gap::SEQ_HOLE, holes);
+            }
+            match src.counters(slot) {
+                Ok(c) => self.check_counters(slot, &c),
+                Err(_) => self.gap(slot, gap::COUNTER_READ, 1),
+            }
+        }
+        self.journals.flush_all();
+    }
+
+    fn unattributed(&mut self) {
+        for (pending, reason) in [
+            (std::mem::take(&mut self.pending_decoder), gap::DECODER),
+            (std::mem::take(&mut self.pending_partial), gap::PARTIAL),
+            (std::mem::take(&mut self.pending_drops), gap::QUEUE_DROP),
+        ] {
+            if pending > 0 {
+                self.gap_all(reason, pending);
+            }
+        }
+    }
+
+    fn check_drops(&mut self, slot: u64) {
+        let Some(r) = self.open.get_mut(&slot) else {
+            return;
+        };
+        let new = r.drops - r.drops_gapped;
+        r.drops_gapped = r.drops;
+        if new > 0 {
+            self.gap(slot, gap::QUEUE_DROP, new);
+        }
+    }
+
+    fn check_misses(&mut self, now: &[Misses]) {
+        let mut rose = 0_u64;
+        let mut fell = false;
+        for m in now {
+            let before = self.misses.insert(m.name.clone(), m.misses).unwrap_or(0);
+            if m.misses > before {
+                rose = rose.saturating_add(m.misses - before);
+            } else if m.misses < before {
+                fell = true;
+            }
+        }
+        if rose > 0 || fell {
+            self.gap_all(gap::RECURSION, rose.max(1));
+        }
+    }
+
+    fn check_counters(&mut self, slot: u64, now: &RunCounters) {
+        let Some(r) = self.open.get_mut(&slot) else {
+            return;
+        };
+        let last = r.last;
+        r.last = *now;
+        let mut gaps = Vec::new();
+        for (reason, was, is) in [
+            (gap::RING_RESERVE, last.loss_reserve, now.loss_reserve),
+            (gap::LINEAGE_INSERT, last.loss_insert, now.loss_insert),
+            (gap::STAGE2_MISSED, last.stage2_missed, now.stage2_missed),
+            (
+                gap::STORAGE_REFUSED,
+                last.refuse_storage,
+                now.refuse_storage,
+            ),
+        ] {
+            if is > was {
+                gaps.push((reason, is - was));
+            }
+        }
+        if now.seq < last.seq
+            || now.loss_reserve < last.loss_reserve
+            || now.loss_insert < last.loss_insert
+            || now.stage2_missed < last.stage2_missed
+            || now.refuse_storage < last.refuse_storage
+        {
+            gaps.push((gap::COUNTER_REGRESS, 1));
+        }
+        let snap = Snapshot {
+            epoch: self.epoch,
+            misses: self
+                .misses
+                .values()
+                .fold(0_u64, |a, &m| a.saturating_add(m)),
+            decoder_errors: self.stats.decoder_errors,
+            queue_drops: r.drops,
+            counters: *now,
+        };
+        let id = r.id;
+        if r.journaled != Some(snap) {
+            r.journaled = Some(snap);
+            let _ = self.journals.append(id, Kind::Counters, &snap.encode());
+        }
+        for (reason, count) in gaps {
+            self.gap(slot, reason, count);
+        }
+    }
+
+    /// One turn of the collector's loop: reads the ring in batches,
+    /// admitting what each holds, until the ring is empty, the turn has read
+    /// [`Config::turn_records`], or [`Config::turn_time`] has passed; checks
+    /// for loss after every [`Config::check_records`] records read and
+    /// always before it returns. So a ring that never empties cannot keep
+    /// the loss checks, and the isolation requests they make, from running.
+    pub fn poll(&mut self, src: &mut dyn Source, now: Instant) -> Turn {
+        let started = Instant::now();
+        let mut turn = Turn {
+            read: 0,
+            drained: false,
+            busy: 0,
+            checks: 0,
+        };
+        let mut unchecked = 0;
+        while turn.read < self.cfg.turn_records && started.elapsed() < self.cfg.turn_time {
+            // No batch reads past the next check or the turn's end: a check
+            // runs at or before every check_records records.
+            let batch = BATCH
+                .min(self.cfg.queue)
+                .min(self.cfg.check_records - unchecked)
+                .min(self.cfg.turn_records - turn.read);
+            let read = self.fill(src, batch);
+            let queued = self.queue.len();
+            self.process(src, queued, now);
+            turn.read += read;
+            unchecked += read;
+            if read < batch {
+                // The ring gave no record. Empty only when the consumer has
+                // reached the producer; otherwise a busy record stands at
+                // the consumer position, and what lies behind it is read
+                // when it commits, within this turn's bounds or the next.
+                if src.positions().empty() {
+                    turn.drained = true;
+                    break;
+                }
+                turn.busy += 1;
+                self.stats.busy += 1;
+                std::thread::yield_now();
+            }
+            if unchecked >= self.cfg.check_records {
+                self.check(src, now);
+                turn.checks += 1;
+                unchecked = 0;
+            }
+        }
+        self.check(src, now);
+        turn.checks += 1;
+        turn
+    }
+
+    /// Reads the ring until the consumer reaches the producer position read
+    /// now, in poll turns (each ends with a check), for at most `limit`;
+    /// `true` when it did. Every record reserved before this call, busy or
+    /// not, has then been read and checked, however much is written after.
+    fn drain_to(&mut self, src: &mut dyn Source, now: Instant, limit: Duration) -> bool {
+        let target = src.positions().producer;
+        let started = Instant::now();
+        loop {
+            let turn = self.poll(src, now);
+            if turn.drained || src.positions().reached(target) {
+                return true;
+            }
+            if started.elapsed() >= limit {
+                return false;
+            }
+        }
+    }
+
+    /// Closes the run on `slot` at its closure fence `fence` (the
+    /// counters [`super::origin::Origins::closure`] returned, live 0):
+    /// drains the ring, checks every loss counter against the fence, calls
+    /// each number up to the fence's counter that was not seen a hole, and
+    /// closes the journal. The run closes complete only when nothing of it
+    /// was lost or rejected.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Slot`] when no run is open on `slot`,
+    /// [`CollectError::Live`] when the fence's live count is not 0 (nothing
+    /// is done then), or [`CollectError::Journal`] with the journal's error.
+    pub fn close(
+        &mut self,
+        slot: u64,
+        fence: &RunCounters,
+        src: &mut dyn Source,
+        now: Instant,
+    ) -> Result<Closure, CollectError> {
+        if !self.open.contains_key(&slot) {
+            return Err(CollectError::Slot(slot));
+        }
+        if fence.live != 0 {
+            return Err(CollectError::Live {
+                slot,
+                live: fence.live,
+            });
+        }
+        // The run's records, and every global loss raised before the fence
+        // (undecodable, partial and unknown-run records, queue drops,
+        // recursion misses), were in the ring or the counters when the fence
+        // was read, so they lie before the producer position read now.
+        // Drain until the consumer reaches that position (each turn ends
+        // with a check, which charges the pending global losses and the
+        // misses), within the close drain. Neither seeing every number of
+        // the run nor the ring giving no record is enough: global loss may
+        // sit behind the run's last record or behind a busy one. What
+        // other runs write after the snapshot does not hold closure up.
+        // When the drain runs out first, the run is incomplete.
+        let drained = self.drain_to(src, now, self.cfg.close_drain);
+        if !drained {
+            self.stats.close_undrained += 1;
+            self.gap(slot, gap::CLOSE_UNDRAINED, 1);
+        }
+        self.check_counters(slot, fence);
+        let holes = self
+            .open
+            .get_mut(&slot)
+            .map_or(0, |r| r.seq.settle_to(fence.seq));
+        if holes > 0 {
+            self.gap(slot, gap::SEQ_HOLE, holes);
+        }
+        let Some(r) = self.open.remove(&slot) else {
+            return Err(CollectError::Slot(slot));
+        };
+        let id = r.id;
+        let complete = r.gaps == 0 && r.rejected == 0;
+        let detail = close_detail(
+            self.epoch, fence.seq, r.admitted, r.rejected, r.gaps, drained,
+        );
+        self.closed.insert(slot, id);
+        Ok(self.journals.close(id, complete, detail.as_bytes())?)
+    }
+
+    /// Ends the collector: a [`Kind::Stop`] in every run still open, then
+    /// the journals' finish.
+    ///
+    /// # Errors
+    ///
+    /// The journals' sticky failure.
+    pub fn finish(mut self) -> Result<(), Failure> {
+        let open: Vec<RunId> = self.open.values().map(|r| r.id).collect();
+        for id in open {
+            let _ = self.journals.append(id, Kind::Stop, &[]);
+        }
+        self.journals.finish()
+    }
+}
+
+#[cfg(test)]
+#[path = "collect_tests.rs"]
+mod tests;
