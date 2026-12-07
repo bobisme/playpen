@@ -63,8 +63,9 @@
 //!   has no `START` line, or has a line with a `run=` word that does not
 //!   parse or no final newline makes every run incomplete;
 //! - a late marker `run-<id>.late` in the journal directory;
-//! - a registered run, or a run a status line or marker names, with no
-//!   journal, or a journal that cannot be read;
+//! - a registered run (one the caller names, or one with a registration
+//!   file `run-<id>.reg` in the journal directory), or a run a status line
+//!   or marker names, with no journal, or a journal that cannot be read;
 //! - an effect record the evaluator cannot turn into a judged effect, an
 //!   effect the judge could not decide (unknown), or effects and no policy
 //!   to judge them by.
@@ -1348,13 +1349,14 @@ fn late_name(run: RunId) -> String {
     format!("run-{run}.late")
 }
 
-/// The run a journal directory entry belongs to, if it is a journal or a
-/// late marker by name.
+/// The run a journal directory entry belongs to, if it is a journal, a
+/// late marker or a registration (bn-2g38) by name.
 fn run_of_entry(name: &[u8]) -> Option<RunId> {
     let rest = name.strip_prefix(b"run-")?;
     let id = rest
         .strip_suffix(b".journal")
-        .or_else(|| rest.strip_suffix(b".late"))?;
+        .or_else(|| rest.strip_suffix(b".late"))
+        .or_else(|| rest.strip_suffix(b".reg"))?;
     parse_run_id(id)
 }
 
@@ -1390,8 +1392,10 @@ pub fn evaluate_run(dir: &Path, run: RunId, status: &Status, judge: Option<&mut 
 
 /// A verdict for every run of the journal directory `dir`.
 ///
-/// The runs are each one `registered` names, each with a journal or a
-/// late marker in `dir`, and each the status log at `status_log` names.
+/// The runs are each one `registered` names, each with a journal, a late
+/// marker or a registration ([`super::registry`]) in `dir`, and each the
+/// status log at `status_log` names. So a run registered and never
+/// journaled is reported, incomplete (no journal).
 /// `judge_for` gives each run's judge, or `None` when there is no policy
 /// for it.
 ///

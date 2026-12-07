@@ -77,6 +77,10 @@
 //!   stricter, so no other user can list or open its entries.
 //! - Failures the journals cannot hold go to a status log on another path,
 //!   one line each, synced.
+//! - Each run's registration (`run-<id>.reg`, [`super::registry`]) is
+//!   written beside its journal by [`Journals::put_registration`]: a new
+//!   temporary file, synced, renamed over the registration, and the
+//!   directory synced, so it is on disk whole or not at all.
 //! - A journal failure is sticky. After any failed write, `fsync`,
 //!   truncation, create or directory sync, every open journal is cut back
 //!   to its last synced record and gets a gap and [`Kind::JournalFail`];
@@ -100,7 +104,9 @@
 //!
 //! Status-log lines are ASCII words: the first names the event (`START`,
 //! `JOURNAL-FAIL`, `GAP`, `RESUME`, `UNRECORDED`, `RESERVE-RELEASED`,
-//! `OVERFLOW`, `GAP-COALESCED`, `LATE-EVENT`, `RECORD-REFUSED`,
+//! `OVERFLOW`, `GAP-COALESCED`, `LATE-EVENT`, `RECORD-REFUSED`, and the
+//! collector's recovery lines `NO-JOURNAL`, `RECOVER-UNREADABLE`,
+//! `REGISTRATION-BAD`, `REGISTRATION-UNREADABLE`, `EPOCHLOST`,
 //! `RECORD-REFUSED-COALESCED`,
 //! `CLOSE-DETAIL-TRUNCATED`, `EXIT`, ...), and a line about
 //! one run has the word `run=` and the run id in 16 hex digits.
@@ -1157,6 +1163,34 @@ fn late_name(run: RunId) -> String {
     format!("run-{run}.late")
 }
 
+fn registration_name(run: RunId) -> String {
+    format!("run-{run}.reg")
+}
+
+/// The run id of a name's `<16 hex>` part, if it is exactly that (lower
+/// case, as [`RunId`] displays).
+fn parse_run_name(id: &[u8]) -> Option<RunId> {
+    if id.len() != 16
+        || !id
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(id).ok()?, 16)
+        .ok()
+        .map(RunId)
+}
+
+/// What [`Journals::on_disk`] found in the journal directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OnDisk {
+    /// Runs with a registration (`run-<id>.reg`).
+    pub registered: std::collections::BTreeSet<RunId>,
+    /// Runs with a journal (`run-<id>.journal`).
+    pub journaled: std::collections::BTreeSet<RunId>,
+}
+
 fn errno(e: &io::Error) -> i32 {
     e.raw_os_error().unwrap_or(libc::EIO)
 }
@@ -1752,6 +1786,177 @@ impl Journals {
     #[must_use]
     pub fn late_path(&self, run: RunId) -> PathBuf {
         self.cfg.dir.join(late_name(run))
+    }
+
+    /// The path of `run`'s registration ([`super::registry`]), beside its
+    /// journal, for readers.
+    #[must_use]
+    pub fn registration_path(&self, run: RunId) -> PathBuf {
+        self.cfg.dir.join(registration_name(run))
+    }
+
+    /// Writes `bytes` as `run`'s registration, `run-<id>.reg`, whole or not
+    /// at all: into a new temporary file (one left by a writer that
+    /// stopped half way is removed first), synced, renamed over the
+    /// registration, and the directory synced. A registration that was
+    /// there is replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] after a failure, or when a step fails, which is
+    /// then the sticky failure (as [`Op::Create`] for the temporary file
+    /// and the rename, [`Op::Write`], [`Op::Fsync`] or [`Op::SyncDir`]):
+    /// the registration may be missing or the earlier one, never torn.
+    pub fn put_registration(&mut self, run: RunId, bytes: &[u8]) -> Result<(), Error> {
+        use nix::fcntl::OFlag;
+        if let Some(f) = self.failure {
+            return Err(Error::Failed(f));
+        }
+        let tmp = format!("{}.tmp", registration_name(run));
+        match nix::unistd::unlinkat(
+            &self.dir,
+            tmp.as_str(),
+            nix::unistd::UnlinkatFlags::NoRemoveDir,
+        ) {
+            Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
+            Err(e) => return Err(self.fail(Op::Create, e as i32, Some(run))),
+        }
+        let mut f = match open_in(
+            &self.dir,
+            &tmp,
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
+            self.euid,
+        ) {
+            Ok(f) => f,
+            Err(e) => return Err(self.fail(Op::Create, errno(&e), Some(run))),
+        };
+        if let Err(e) = f.write_all(bytes) {
+            return Err(self.fail(Op::Write, errno(&e), Some(run)));
+        }
+        if let Err(e) = f.sync_all() {
+            return Err(self.fail(Op::Fsync, errno(&e), Some(run)));
+        }
+        drop(f);
+        if let Err(e) = nix::fcntl::renameat(
+            &self.dir,
+            tmp.as_str(),
+            &self.dir,
+            registration_name(run).as_str(),
+        ) {
+            return Err(self.fail(Op::Create, e as i32, Some(run)));
+        }
+        if let Err(e) = sync_opened_dir(&self.dir, &self.cfg.dir) {
+            return Err(self.fail(Op::SyncDir, errno(&e), Some(run)));
+        }
+        Ok(())
+    }
+
+    /// `run`'s registration as it is on disk (at most
+    /// [`super::registry::MAX_LEN`] + 1 bytes of it), or `None` when it
+    /// has none. Opened in the checked directory with the checks of every
+    /// file there.
+    ///
+    /// # Errors
+    ///
+    /// When it is there and cannot be opened or read, or fails the checks.
+    pub fn registration(&self, run: RunId) -> io::Result<Option<Vec<u8>>> {
+        let f = match open_in(
+            &self.dir,
+            &registration_name(run),
+            nix::fcntl::OFlag::O_RDONLY,
+            self.euid,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        f.take(super::registry::MAX_LEN as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// `run`'s journal as it is on disk, scanned, or `None` when it has
+    /// none. Opened in the checked directory with the checks of every file
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// When it is there and cannot be opened or read, or fails the checks.
+    pub fn read_run(&self, run: RunId) -> io::Result<Option<Scan>> {
+        let mut f = match open_in(
+            &self.dir,
+            &journal_name(run),
+            nix::fcntl::OFlag::O_RDONLY,
+            self.euid,
+        ) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        Ok(Some(scan(&bytes, run)))
+    }
+
+    /// The runs with a registration and the runs with a journal in the
+    /// journal directory, by name, listed through the checked directory.
+    ///
+    /// # Errors
+    ///
+    /// When the directory cannot be listed.
+    pub fn on_disk(&self) -> io::Result<OnDisk> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let mut d = nix::dir::Dir::openat(
+            &self.dir,
+            ".",
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_DIRECTORY,
+            nix::sys::stat::Mode::empty(),
+        )?;
+        let mut found = OnDisk::default();
+        for e in d.iter() {
+            let e = e?;
+            let name = std::ffi::OsStr::from_bytes(e.file_name().to_bytes());
+            let Some(rest) = name.as_bytes().strip_prefix(b"run-") else {
+                continue;
+            };
+            let (id, set) = if let Some(id) = rest.strip_suffix(b".reg") {
+                (id, &mut found.registered)
+            } else if let Some(id) = rest.strip_suffix(b".journal") {
+                (id, &mut found.journaled)
+            } else {
+                continue;
+            };
+            if let Some(run) = parse_run_name(id) {
+                set.insert(run);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Writes `line` to the status log, synced, for a finding of the
+    /// service's own that no journal can hold (recovery's `NO-JOURNAL`,
+    /// `EPOCHLOST`, ...). A line about one run must hold `run=<16 hex>`.
+    pub(crate) fn status_line(&mut self, line: &str) {
+        self.status(line);
+    }
+
+    /// Writes out `run`'s journal and lets it go without a `CLOSE`: it
+    /// stays unfinished on disk, as recovery leaves a run it cannot fence
+    /// (after [`Kind::EpochLost`]). A later record for the run is refused
+    /// as for a run that never had a journal.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::UnknownRun`] when it has no open journal; [`Error::Failed`]
+    /// when the write fails (or failed earlier).
+    pub fn release(&mut self, run: RunId) -> Result<(), Error> {
+        if !self.runs.contains_key(&run) {
+            return Err(Error::UnknownRun(run));
+        }
+        self.flush_run(run);
+        self.runs.remove(&run);
+        self.failure.map_or(Ok(()), |f| Err(Error::Failed(f)))
     }
 
     fn remove_reserve(&self) -> io::Result<()> {

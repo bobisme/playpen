@@ -94,6 +94,11 @@ struct Fake {
     /// When this many records have been read, slot 1's failed
     /// reservations rise by one (the sensor losing a record meanwhile).
     lose_after: Option<u64>,
+    /// The epoch the source reads, when not [`EPOCH`].
+    other_epoch: Option<u64>,
+    /// Each slot's claim, when the test set one: the closure fence is
+    /// read only for that holder.
+    holders: BTreeMap<u64, u64>,
 }
 
 impl Source for Fake {
@@ -138,6 +143,16 @@ impl Source for Fake {
             consumer: self.consumed,
             producer: self.consumed + self.ring.len() as u64,
         }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.other_epoch.unwrap_or(EPOCH)
+    }
+
+    fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>> {
+        let c = self.counters(slot)?;
+        let claim = self.holders.get(&slot).is_none_or(|&h| h == holder);
+        Ok((c.live == 0 && claim).then_some(c))
     }
 }
 
@@ -233,8 +248,21 @@ fn with_run(dir: &TestDir, cfg: Config, src: &mut Fake, slot: u64, id: u64) -> C
 fn register(c: &mut Collector, src: &mut Fake, slot: u64, id: u64, start: u64) {
     let enrolled = counters(start, 1);
     src.counters.insert(slot, enrolled);
-    c.register(slot, RunId(id), Role::Run, &enrolled, src, Instant::now())
-        .unwrap_or_else(|e| panic!("register {slot}: {e}"));
+    c.register(
+        slot,
+        RunId(id),
+        Role::Run,
+        holder(slot),
+        &enrolled,
+        src,
+        Instant::now(),
+    )
+    .unwrap_or_else(|e| panic!("register {slot}: {e}"));
+}
+
+/// The claim the tests give slot `slot`'s root.
+const fn holder(slot: u64) -> u64 {
+    5000 + slot
 }
 
 fn read(c: &Collector, id: u64) -> Scan {
@@ -321,8 +349,9 @@ fn assert_clean(c: &Collector, id: u64, want_events: &[u64]) {
 }
 
 fn closed(c: &mut Collector, src: &mut Fake, slot: u64, now: Instant) -> Closure {
-    let fence = src.fence(slot);
-    c.close(slot, &fence, src, now)
+    src.fence(slot);
+    c.end(slot).unwrap_or_else(|e| panic!("end {slot}: {e}"));
+    c.close(slot, src, now)
         .unwrap_or_else(|e| panic!("close {slot}: {e}"))
 }
 
@@ -749,9 +778,10 @@ fn closure_needs_live_0_and_a_later_record_is_late() {
     let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
     let t = Instant::now();
     let w = src.writes(1, 1);
-    let live = counters(1, 1);
+    assert_eq!(c.close(1, &mut src, t), Err(CollectError::NotEnded(1)));
+    c.end(1).expect("end");
     assert_eq!(
-        c.close(1, &live, &mut src, t),
+        c.close(1, &mut src, t),
         Err(CollectError::Live { slot: 1, live: 1 })
     );
     assert_eq!(c.open_runs(), [(1, RunId(11))]);
@@ -980,6 +1010,12 @@ fn a_turn_stops_at_its_time_bound() {
         }
         fn positions(&self) -> RingPositions {
             self.0.positions()
+        }
+        fn epoch(&self) -> u64 {
+            self.0.epoch()
+        }
+        fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>> {
+            self.0.closure(slot, holder)
         }
     }
     let dir = tmpdir("slow");
@@ -1279,7 +1315,7 @@ fn a_clean_run_on_a_slot_reused_after_loss_is_clean_to_the_evaluator() {
     let mut enrolled = src.counters[&1];
     enrolled.live = 1;
     src.counters.insert(1, enrolled);
-    c.register(1, RunId(12), Role::Run, &enrolled, &mut src, t)
+    c.register(1, RunId(12), Role::Run, holder(1), &enrolled, &mut src, t)
         .expect("register 12");
     let w = src.writes(1, 5);
     c.poll(&mut src, t);
@@ -1344,4 +1380,757 @@ fn a_check_runs_at_or_before_every_check_records_records() {
         gap < seventh && isolate < seventh,
         "GAP at {gap}, ISOLATE at {isolate}, event 7 at {seventh}"
     );
+}
+
+// ---- registration, closure and recovery (bn-2g38) ----
+
+use crate::observer::evaluate::{Class, Verdict, evaluate};
+use crate::observer::registry::{Registration, State};
+
+/// Every verdict for the journal directory, with no run named by the
+/// caller: the runs are those the directory and the status log hold.
+fn verdicts(dir: &TestDir) -> Vec<Verdict> {
+    evaluate(&dir.path, &dir.logs.join("status.log"), &[], |_| {
+        Some(crate::observer::evaluate::tests::judge())
+    })
+}
+
+fn verdict_of(vs: &[Verdict], id: u64) -> &Verdict {
+    vs.iter()
+        .find(|v| v.run == RunId(id))
+        .unwrap_or_else(|| panic!("no verdict for {id}"))
+}
+
+/// The run's reasons, as the evaluator names them.
+fn reasons(v: &Verdict) -> Vec<String> {
+    v.reasons.iter().map(ToString::to_string).collect()
+}
+
+fn status_log(dir: &TestDir) -> String {
+    std::fs::read_to_string(dir.logs.join("status.log")).expect("status log")
+}
+
+fn registration(dir: &TestDir, id: u64) -> Option<Registration> {
+    let path = dir.path.join(format!("run-{}.reg", RunId(id)));
+    std::fs::read(&path)
+        .ok()
+        .map(|b| Registration::decode(&b).unwrap_or_else(|| panic!("{}: {b:?}", path.display())))
+}
+
+/// The collector stops as a SIGKILL stops it: whatever it read from the
+/// ring or buffered for the journals and did not flush is gone. (Nothing
+/// of it runs on drop; the guest tests kill a real collector process.)
+fn killed(c: Collector) {
+    drop(c);
+}
+
+/// The registration is on disk, whole, when register returns, before the
+/// journal's first flush; the supervisor's end rewrites it as ended; a run
+/// id is never registered twice.
+#[test]
+fn a_run_is_registered_on_disk_before_register_returns() {
+    let dir = tmpdir("reg");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 3, 11);
+    assert_eq!(
+        registration(&dir, 11),
+        Some(Registration {
+            run: RunId(11),
+            epoch: EPOCH,
+            slot: 3,
+            role: Role::Run,
+            holder: holder(3),
+            start: 0,
+            state: State::Open,
+        })
+    );
+    assert!(
+        !dir.path.join(format!("run-{}.reg.tmp", RunId(11))).exists(),
+        "no temporary file is left"
+    );
+    c.end(3).expect("end");
+    assert_eq!(registration(&dir, 11).map(|r| r.state), Some(State::Ended));
+    let mut again = src.counters[&3];
+    again.live = 1;
+    assert_eq!(
+        c.register(
+            4,
+            RunId(11),
+            Role::Run,
+            holder(4),
+            &again,
+            &mut src,
+            Instant::now()
+        ),
+        Err(CollectError::Journal(Error::Exists(RunId(11))))
+    );
+    assert_eq!(registration(&dir, 11).map(|r| r.slot), Some(3));
+}
+
+/// Closure waits for the supervisor's end and then for a live count of 0
+/// in the run's own epoch, under the run's claim; until then nothing is
+/// closed. The fence is read after the drain: a record of the run that
+/// raised the counter while the drain ran is seen, not a hole.
+#[test]
+fn closure_needs_the_end_a_live_count_of_0_in_its_epoch_and_its_claim() {
+    let dir = tmpdir("fence");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    let mut w = src.writes(1, 2);
+    c.poll(&mut src, t);
+    assert_eq!(c.close(1, &mut src, t), Err(CollectError::NotEnded(1)));
+    c.end(1).expect("end");
+    // A task of the run lives (one that left the run's cgroup counts
+    // as much as one inside it).
+    assert_eq!(
+        c.close(1, &mut src, t),
+        Err(CollectError::Live { slot: 1, live: 1 })
+    );
+    src.fence(1);
+    // The source reads another load: no fence of the run's epoch.
+    src.other_epoch = Some(EPOCH ^ 0xff);
+    assert_eq!(
+        c.close(1, &mut src, t),
+        Err(CollectError::Epoch {
+            ours: EPOCH,
+            source: EPOCH ^ 0xff
+        })
+    );
+    src.other_epoch = None;
+    // The slot's claim is another root's.
+    src.holders.insert(1, holder(1) + 1);
+    assert!(matches!(
+        c.close(1, &mut src, t),
+        Err(CollectError::Live { slot: 1, .. })
+    ));
+    src.holders.insert(1, holder(1));
+    assert_eq!(c.open_runs(), [(1, RunId(11))]);
+    // A last record, already numbered, still in the ring at closure.
+    w.extend(src.writes(1, 1));
+    src.fence(1);
+    let closure = c.close(1, &mut src, t).expect("close");
+    assert!(closure.complete);
+    assert_clean(&c, 11, &w);
+    let j = read(&c, 11);
+    let detail = String::from_utf8(close_of(&j).detail).expect("ascii");
+    assert!(detail.contains(" seq=3 "), "{detail}");
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    assert_eq!(
+        verdict_of(&vs, 11).class,
+        Class::Clean,
+        "{}",
+        verdict_of(&vs, 11).render()
+    );
+}
+
+/// A record of the run held back past its CLOSE (reserved before the
+/// closure and committed after, here a test's delay) is a late event: the
+/// journal refuses it, the status log and a marker name the run, and the
+/// evaluator turns the run that closed complete into incomplete.
+#[test]
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the collector, time, writes, journal, verdict"
+)]
+fn a_record_held_back_past_close_is_a_late_event_and_the_run_incomplete() {
+    let dir = tmpdir("held");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    let w = src.writes(1, 3);
+    c.poll(&mut src, t);
+    let held = record(EPOCH, 1, w[1]).encode().to_vec();
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    src.ring.push_back(held);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().late, 1);
+    assert!(
+        status_log(&dir)
+            .lines()
+            .any(|l| l == format!("LATE-EVENT run={} kind=Event", RunId(11))),
+        "{}",
+        status_log(&dir)
+    );
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    let v = verdict_of(&vs, 11);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    let r = reasons(v);
+    assert!(r.contains(&"status-LATE-EVENT".to_owned()), "{r:?}");
+    assert!(r.contains(&"late-marker".to_owned()), "{r:?}");
+}
+
+/// A collector killed with the sensor's maps kept: on restart, recovery
+/// cuts the torn tail and appends RESUME, the run of this epoch is open
+/// again with the numbers it journaled, the records the dead collector
+/// read and never wrote are holes, and the run closes at its fence,
+/// incomplete. A run registered after recovery is clean.
+#[test]
+fn a_collector_killed_with_the_maps_kept_resumes_and_the_run_is_incomplete() {
+    let dir = tmpdir("collkill");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    let before = src.writes(1, 4);
+    c.poll(&mut src, t);
+    // Two records read from the ring into the queue, not yet journaled.
+    src.writes(1, 2);
+    assert_eq!(c.fill(&mut src, 2), 2);
+    let path = c.journals().path(RunId(11));
+    killed(c);
+    // Half a record at the tail, as a kill in the middle of a write
+    // leaves it.
+    {
+        use std::io::Write as _;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("journal");
+        f.write_all(&[0x50; 21]).expect("torn bytes");
+    }
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.resumed, [RunId(11)]);
+    assert_eq!(c.open_runs(), [(1, RunId(11))]);
+    assert_eq!(c.take_isolations(), [RunId(11)]);
+    let after = src.writes(1, 2);
+    c.poll(&mut src, t);
+    register(&mut c, &mut src, 2, 22, 0);
+    let w2 = src.writes(2, 3);
+    c.poll(&mut src, t);
+    assert!(!closed(&mut c, &mut src, 1, t).complete);
+    assert!(closed(&mut c, &mut src, 2, t).complete);
+    let j = read(&c, 11);
+    let resume = j
+        .records
+        .iter()
+        .find_map(journal::Record::resume)
+        .expect("RESUME");
+    assert_eq!(resume.torn_bytes, 21);
+    let mut got = events(&j);
+    got.sort_unstable();
+    assert_eq!(got, [before, after].concat());
+    assert!(gaps(&j).contains(&(gap::SEQ_HOLE.0, 2)), "{:?}", gaps(&j));
+    assert_clean(&c, 22, &w2);
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    let v = verdict_of(&vs, 11);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    assert!(
+        reasons(v).contains(&"resume".to_owned()),
+        "{:?}",
+        reasons(v)
+    );
+    assert_eq!(
+        verdict_of(&vs, 22).class,
+        Class::Clean,
+        "{}",
+        verdict_of(&vs, 22).render()
+    );
+}
+
+/// A load whose maps are lost (a new epoch): recovery resumes the old
+/// epoch's open run, marks it EPOCHLOST and closes nothing, since its
+/// live count can no longer be read; a planted recovery that closed it
+/// anyway would leave a CLOSE here. The slot's number in the new load is
+/// a new run, clean. Another restart leaves the lost run as it is.
+#[test]
+#[allow(
+    clippy::many_single_char_names,
+    reason = "the collector, time, writes, journal, verdict"
+)]
+fn a_run_of_a_lost_epoch_is_marked_and_never_closed() {
+    let dir = tmpdir("epochlost");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    src.writes(1, 3);
+    c.poll(&mut src, t);
+    killed(c);
+    let e2 = EPOCH ^ 0x5a5a;
+    let mut src = Fake {
+        other_epoch: Some(e2),
+        ..Fake::default()
+    };
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.epoch_lost, [RunId(11)]);
+    assert_eq!(c.open_runs(), []);
+    assert_eq!(c.take_isolations(), [RunId(11)]);
+    assert_eq!(c.close(1, &mut src, t), Err(CollectError::Slot(1)));
+    let j = read(&c, 11);
+    let kinds: Vec<Kind> = j.records.iter().map(|r| r.kind).collect();
+    assert!(!kinds.contains(&Kind::Close), "{kinds:?}");
+    let lost = j
+        .records
+        .iter()
+        .find(|r| r.kind == Kind::EpochLost)
+        .expect("EPOCHLOST");
+    assert_eq!(decode_epoch_lost(&lost.payload), Some((EPOCH, e2)));
+    assert!(
+        status_log(&dir)
+            .lines()
+            .any(|l| l.starts_with(&format!("EPOCHLOST run={} ", RunId(11)))),
+        "{}",
+        status_log(&dir)
+    );
+    // Slot 1 again in the new load: run 12, its records of epoch e2.
+    let enrolled = counters(0, 1);
+    src.counters.insert(1, enrolled);
+    c.register(1, RunId(12), Role::Run, holder(1), &enrolled, &mut src, t)
+        .expect("register 12");
+    let w = (0..4)
+        .map(|_| {
+            let s = src.issue(1);
+            src.ring.push_back(record(e2, 1, s).encode().to_vec());
+            s
+        })
+        .collect::<Vec<_>>();
+    c.poll(&mut src, t);
+    src.fence(1);
+    c.end(1).expect("end");
+    assert!(c.close(1, &mut src, t).expect("close 12").complete);
+    c.finish().expect("finish");
+    // Another restart: the lost run is settled; nothing more is written.
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover again");
+    assert_eq!(rec.settled, [RunId(11)]);
+    assert_eq!(rec.closed, [RunId(12)]);
+    assert_eq!(read(&c, 11).records.len(), j.records.len());
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    let v = verdict_of(&vs, 11);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    let r = reasons(v);
+    for want in ["epoch-lost", "resume", "no-close"] {
+        assert!(r.contains(&want.to_owned()), "{want}: {r:?}");
+    }
+    let v12 = verdict_of(&vs, 12);
+    assert_eq!(v12.class, Class::Clean, "{}", v12.render());
+    let mut got = events(
+        &read_journal(
+            &dir.path.join(format!("run-{}.journal", RunId(12))),
+            RunId(12),
+        )
+        .expect("12"),
+    );
+    got.sort_unstable();
+    assert_eq!(got, w);
+}
+
+/// Records of a lost epoch that name the slot a new run now has are not
+/// that run's: the router takes the epoch with the slot, so they are
+/// rejected (every open run), never admitted as its events. A router by
+/// run number alone would admit them.
+#[test]
+fn a_stale_record_of_a_lost_epoch_is_never_the_new_runs_event() {
+    let dir = tmpdir("stale");
+    let e2 = EPOCH ^ 0x77;
+    let mut src = Fake {
+        other_epoch: Some(e2),
+        ..Fake::default()
+    };
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    register(&mut c, &mut src, 1, 12, 0);
+    let t = Instant::now();
+    // The new run's numbers 1..=2 are its own; 3 and 4 are issued too,
+    // and the stale records of the old epoch carry them.
+    let mut own = Vec::new();
+    for _ in 0..2 {
+        let s = src.issue(1);
+        src.ring.push_back(record(e2, 1, s).encode().to_vec());
+        own.push(s);
+    }
+    for _ in 0..2 {
+        let s = src.issue(1);
+        src.ring.push_back(record(EPOCH, 1, s).encode().to_vec());
+    }
+    c.poll(&mut src, t);
+    src.fence(1);
+    c.end(1).expect("end");
+    assert!(!c.close(1, &mut src, t).expect("close").complete);
+    let j = read(&c, 12);
+    assert_eq!(events(&j), own);
+    assert_eq!(
+        rejects(&j),
+        [(Reject::Epoch, 3), (Reject::Epoch, 4)],
+        "the stale records are rejected"
+    );
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    assert_eq!(verdict_of(&vs, 12).class, Class::Incomplete);
+}
+
+/// A registered run with no journal (the service stopped between the two)
+/// is found at recovery, named in the status log, and reported incomplete
+/// by the evaluator from the journal directory alone.
+#[test]
+fn a_registered_run_with_no_journal_is_reported_incomplete() {
+    let dir = tmpdir("nojournal");
+    let src = Fake::default();
+    let mut j = journals(&dir);
+    let reg = Registration {
+        run: RunId(31),
+        epoch: EPOCH,
+        slot: 5,
+        role: Role::Run,
+        holder: holder(5),
+        start: 0,
+        state: State::Open,
+    };
+    j.put_registration(RunId(31), &reg.encode())
+        .expect("register");
+    let mut c = Collector::new(EPOCH, j, Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, Instant::now()).expect("recover");
+    assert_eq!(rec.unjournaled, [RunId(31)]);
+    assert_eq!(c.open_runs(), []);
+    c.finish().expect("finish");
+    assert!(
+        status_log(&dir)
+            .lines()
+            .any(|l| l == format!("NO-JOURNAL run={}", RunId(31))),
+        "{}",
+        status_log(&dir)
+    );
+    // The status log lost: the registration alone still names the run.
+    std::fs::write(
+        dir.logs.join("status.log"),
+        "START reserve=0 max_run_bytes=0\n",
+    )
+    .expect("a status log without the line");
+    let vs = verdicts(&dir);
+    let v = verdict_of(&vs, 31);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    assert!(
+        reasons(v).contains(&"no-journal".to_owned()),
+        "{:?}",
+        reasons(v)
+    );
+}
+
+/// After a restart, a record of a run closed before it is still a late
+/// event (the slot's closed run is read back from the registrations), not
+/// a record of an unknown run.
+#[test]
+fn a_late_record_after_a_restart_is_still_late() {
+    let dir = tmpdir("latere");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    let w = src.writes(1, 2);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    c.finish().expect("finish");
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.closed, [RunId(11)]);
+    src.ring.push_back(record(EPOCH, 1, w[0]).encode().to_vec());
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().late, 1);
+    assert_eq!(c.stats().unowned_losses, 0);
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    let v = verdict_of(&vs, 11);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    assert!(
+        reasons(v).contains(&"late-marker".to_owned()),
+        "{:?}",
+        reasons(v)
+    );
+}
+
+// ---- runs of one slot in one epoch (review th-v2c9s9) ----
+
+/// Run 11 on slot 1 with numbers 1..=3, closed at fence 3, and run 12
+/// registered on the slot after it (start 3), open.
+fn two_on_one_slot(dir: &TestDir, src: &mut Fake) -> Collector {
+    let mut c = with_run(dir, Config::default(), src, 1, 11);
+    let t = Instant::now();
+    assert_eq!(src.writes(1, 3), [1, 2, 3]);
+    c.poll(src, t);
+    assert!(closed(&mut c, src, 1, t).complete);
+    register(&mut c, src, 1, 12, 3);
+    c
+}
+
+/// The status-log lines that name run `id`.
+fn named(dir: &TestDir, id: u64) -> Vec<String> {
+    let word = format!("run={}", RunId(id));
+    status_log(dir)
+        .lines()
+        .filter(|l| l.split(' ').any(|w| w == word))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn class_of(dir: &TestDir, id: u64) -> Class {
+    let vs = verdicts(dir);
+    let v = verdict_of(&vs, id);
+    println!("{}", v.render().trim_end());
+    v.class
+}
+
+/// A late record of the slot's first run, numbered at its fence (the
+/// boundary), arrives while the slot's next run is open: it is the first
+/// run's late event, not the open run's rejection. The open run's own first
+/// number (the other side of the boundary) is its own.
+#[test]
+fn a_late_record_of_an_earlier_run_on_the_slot_is_that_runs_while_the_next_is_open() {
+    let dir = tmpdir("gen-open");
+    let mut src = Fake::default();
+    let mut c = two_on_one_slot(&dir, &mut src);
+    let t = Instant::now();
+    src.put(1, 3);
+    let w = src.writes(1, 2);
+    assert_eq!(w, [4, 5]);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().late, 1);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    assert_clean(&c, 12, &w);
+    c.finish().expect("finish");
+    assert_eq!(
+        named(&dir, 11),
+        [format!("LATE-EVENT run={} kind=Event", RunId(11))]
+    );
+    assert_eq!(named(&dir, 12), Vec::<String>::new());
+    assert_eq!(class_of(&dir, 11), Class::Incomplete);
+    assert_eq!(class_of(&dir, 12), Class::Clean);
+}
+
+/// After the slot's next run closed too, a late record numbered in the
+/// first run's interval is the first run's, not the last run's.
+#[test]
+fn a_late_record_after_the_next_run_closed_goes_to_the_run_whose_interval_holds_it() {
+    let dir = tmpdir("gen-closed");
+    let mut src = Fake::default();
+    let mut c = two_on_one_slot(&dir, &mut src);
+    let t = Instant::now();
+    let w = src.writes(1, 2);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    src.put(1, 1);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().late, 1);
+    assert_clean(&c, 12, &w);
+    c.finish().expect("finish");
+    assert_eq!(named(&dir, 11).len(), 1);
+    assert_eq!(named(&dir, 12), Vec::<String>::new());
+    assert_eq!(class_of(&dir, 11), Class::Incomplete);
+    assert_eq!(class_of(&dir, 12), Class::Clean);
+}
+
+/// The same after a restart: every closed run of the slot is read back
+/// with its interval, from its registration and its CLOSE's fence. The
+/// later run's first number, at the boundary, is the later run's.
+#[test]
+fn a_late_record_after_a_restart_goes_to_the_run_whose_interval_holds_it() {
+    let dir = tmpdir("gen-restart");
+    let mut src = Fake::default();
+    let mut c = two_on_one_slot(&dir, &mut src);
+    let t = Instant::now();
+    src.writes(1, 2);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    register(&mut c, &mut src, 1, 13, 5);
+    src.writes(1, 2);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    c.finish().expect("finish");
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.closed, [RunId(11), RunId(12), RunId(13)]);
+    // 4 is run 12's first number; run 11's fence is 3.
+    src.put(1, 4);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().late, 1);
+    c.finish().expect("finish");
+    assert_eq!(named(&dir, 11), Vec::<String>::new());
+    assert_eq!(named(&dir, 12).len(), 1);
+    assert_eq!(named(&dir, 13), Vec::<String>::new());
+    assert_eq!(class_of(&dir, 11), Class::Clean);
+    assert_eq!(class_of(&dir, 12), Class::Incomplete);
+    assert_eq!(class_of(&dir, 13), Class::Clean);
+}
+
+/// A number no known run's interval holds (between one run's fence and
+/// the next run's start) fails closed: every run of the slot is late and
+/// the open one has a rejection. A run registered with no journal may own
+/// any number above its start: a record there names it in the status log.
+#[test]
+fn a_record_no_interval_holds_or_one_of_an_uncertain_run_fails_closed() {
+    let dir = tmpdir("gen-gap");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    src.writes(1, 3);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    // Numbers 4 and 5 were issued to nobody the collector knows.
+    register(&mut c, &mut src, 1, 12, 5);
+    src.put(1, 4);
+    c.poll(&mut src, t);
+    let w = src.writes(1, 1);
+    c.poll(&mut src, t);
+    assert!(!closed(&mut c, &mut src, 1, t).complete);
+    assert_eq!(rejects(&read(&c, 12)), [(Reject::BeforeStart, 4)]);
+    assert_eq!(events(&read(&c, 12)), w);
+    // A run of slot 2 registered with no journal.
+    let reg = Registration {
+        run: RunId(21),
+        epoch: EPOCH,
+        slot: 2,
+        role: Role::Run,
+        holder: holder(2),
+        start: 0,
+        state: State::Open,
+    };
+    c.finish().expect("finish");
+    let mut j = journals(&dir);
+    j.put_registration(RunId(21), &reg.encode())
+        .expect("register");
+    let mut c = Collector::new(EPOCH, j, Config::default(), &src.misses).expect("collector");
+    assert_eq!(
+        c.recover(&src, t).expect("recover").unjournaled,
+        [RunId(21)]
+    );
+    src.put(2, 7);
+    c.poll(&mut src, t);
+    c.finish().expect("finish");
+    assert_eq!(named(&dir, 11).len(), 1, "{:?}", named(&dir, 11));
+    assert!(
+        named(&dir, 21).contains(&format!("LATE-UNROUTED run={}", RunId(21))),
+        "{:?}",
+        named(&dir, 21)
+    );
+    assert_eq!(class_of(&dir, 11), Class::Incomplete);
+    assert_eq!(class_of(&dir, 12), Class::Incomplete);
+    assert_eq!(class_of(&dir, 21), Class::Incomplete);
+}
+
+/// Run 11 closed at fence 3 and run 12 registered at start 3 on slot 1,
+/// with a queue of 1 record already holding run 12's first record (4).
+fn full_queue_after(dir: &TestDir, restart: bool) -> (Collector, Fake) {
+    let cfg = Config {
+        queue: 1,
+        ..Config::default()
+    };
+    let mut src = Fake::default();
+    let mut c = with_run(dir, cfg, &mut src, 1, 11);
+    let t = Instant::now();
+    assert_eq!(src.writes(1, 3), [1, 2, 3]);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    if restart {
+        c.finish().expect("finish");
+        c = Collector::new(EPOCH, journals(dir), cfg, &src.misses).expect("collector");
+        assert_eq!(c.recover(&src, t).expect("recover").closed, [RunId(11)]);
+    }
+    register(&mut c, &mut src, 1, 12, 3);
+    assert_eq!(src.writes(1, 1), [4]);
+    // A slow consumer: fill without processing.
+    assert_eq!(c.fill(&mut src, 1), 1);
+    (c, src)
+}
+
+/// A delayed record of the slot's closed run that the full queue drops is
+/// that run's (a late event), not a drop of the run now open on the slot:
+/// at the closed run's fence (3, the boundary) and inside its interval
+/// (2); the open run's first number (4) stays its own. The same after a
+/// restart, with the closed run's interval read back.
+#[test]
+fn a_dropped_record_of_a_closed_run_on_the_slot_is_that_runs() {
+    for restart in [false, true] {
+        let dir = tmpdir(if restart { "drop-restart" } else { "drop-open" });
+        let (mut c, mut src) = full_queue_after(&dir, restart);
+        let t = Instant::now();
+        src.put(1, 3);
+        src.put(1, 2);
+        assert_eq!(c.fill(&mut src, 100), 2);
+        assert_eq!(c.stats().queue_drops, 2);
+        assert_eq!(c.stats().late, 2);
+        c.process(&src, 100, t);
+        c.check(&src, t);
+        assert!(closed(&mut c, &mut src, 1, t).complete, "restart {restart}");
+        assert_clean(&c, 12, &[4]);
+        c.finish().expect("finish");
+        assert_eq!(
+            named(&dir, 11),
+            [format!("LATE-EVENT run={} kind=Event", RunId(11))],
+            "restart {restart}"
+        );
+        assert_eq!(named(&dir, 12), Vec::<String>::new());
+        assert_eq!(class_of(&dir, 11), Class::Incomplete);
+        assert_eq!(class_of(&dir, 12), Class::Clean);
+    }
+}
+
+/// A dropped record numbered in the open run's own range is the open run's
+/// drop, and the closed run of the slot is not marked.
+#[test]
+fn a_dropped_record_in_the_open_runs_range_stays_its_own() {
+    let dir = tmpdir("drop-own");
+    let (mut c, mut src) = full_queue_after(&dir, false);
+    let t = Instant::now();
+    assert_eq!(src.writes(1, 1), [5]);
+    assert_eq!(c.fill(&mut src, 100), 1);
+    assert_eq!(c.stats().queue_drops, 1);
+    assert_eq!(c.stats().late, 0);
+    c.process(&src, 100, t);
+    c.check(&src, t);
+    assert!(!closed(&mut c, &mut src, 1, t).complete);
+    let j = read(&c, 12);
+    // The dropped number is also a hole at the fence.
+    assert_eq!(
+        gaps(&j),
+        [(gap::QUEUE_DROP.0, 1), (gap::SEQ_HOLE.0, 1)],
+        "{:?}",
+        gaps(&j)
+    );
+    c.finish().expect("finish");
+    assert_eq!(named(&dir, 11), Vec::<String>::new());
+    assert_eq!(class_of(&dir, 11), Class::Clean);
+    assert_eq!(class_of(&dir, 12), Class::Incomplete);
+}
+
+/// A dropped record numbered where no known run's interval holds it
+/// (between the closed run's fence and the open run's start) fails closed:
+/// the closed run gets it as late and the open run a drop.
+#[test]
+fn a_dropped_record_no_interval_holds_fails_closed() {
+    let dir = tmpdir("drop-gap");
+    let cfg = Config {
+        queue: 1,
+        ..Config::default()
+    };
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, cfg, &mut src, 1, 11);
+    let t = Instant::now();
+    src.writes(1, 3);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    // Numbers 4 and 5 were issued to nobody the collector knows.
+    register(&mut c, &mut src, 1, 12, 5);
+    let w = src.writes(1, 1);
+    assert_eq!(c.fill(&mut src, 1), 1);
+    src.put(1, 4);
+    assert_eq!(c.fill(&mut src, 100), 1);
+    assert_eq!(c.stats().late, 1);
+    c.process(&src, 100, t);
+    c.check(&src, t);
+    assert!(!closed(&mut c, &mut src, 1, t).complete);
+    let j = read(&c, 12);
+    assert_eq!(events(&j), w);
+    assert_eq!(gaps(&j), [(gap::QUEUE_DROP.0, 1)], "{:?}", gaps(&j));
+    c.finish().expect("finish");
+    assert_eq!(named(&dir, 11).len(), 1, "{:?}", named(&dir, 11));
+    assert_eq!(class_of(&dir, 11), Class::Incomplete);
+    assert_eq!(class_of(&dir, 12), Class::Incomplete);
 }

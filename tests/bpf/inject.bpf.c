@@ -13,6 +13,10 @@
 // A busy record (review th-2eobun): getpid(2) from the same thread group reserves 152 bytes in the
 // ring, spins `inj_cfg[2]` rounds of bpf_loop with the reservation held, then discards it and counts
 // it in `inj_cfg[3]`. Until then the record's header has the busy bit, so a reader stops at it.
+//
+// A held-back record (bn-2g38): with `inj_cfg[4]` nonzero, the spin is 64 times as long, and the
+// busy record is not discarded: the 152 bytes in `inj` are copied into it and it is committed after
+// the spin, so a record reserved before a run's closure reaches the reader after it.
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -40,7 +44,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 4);
+	__uint(max_entries, 5);
 	__type(key, u32);
 	__type(value, u64);
 } inj_cfg SEC(".maps");
@@ -52,15 +56,28 @@ static long spin(u32 i, void *ctx)
 
 static int busy(void)
 {
-	u32 k2 = 2, k3 = 3;
+	u32 k0 = 0, k2 = 2, k3 = 3, k4 = 4;
 	u64 *rounds = bpf_map_lookup_elem(&inj_cfg, &k2);
-	if (!rounds)
+	u64 *commit = bpf_map_lookup_elem(&inj_cfg, &k4);
+	struct inj_rec *e = bpf_map_lookup_elem(&inj, &k0);
+	if (!rounds || !commit || !e)
 		return 0;
 	void *r = bpf_ringbuf_reserve(&rb, REC, 0);
 	if (!r)
 		return 0;
-	bpf_loop(*rounds > (1 << 23) ? (1 << 23) : (u32)*rounds, spin, NULL, 0);
-	bpf_ringbuf_discard(r, 0);
+	u32 per = *rounds > (1 << 23) ? (1 << 23) : (u32)*rounds;
+	u32 reps = *commit ? 64 : 1;
+	for (u32 i = 0; i < 64; i++) {
+		if (i >= reps)
+			break;
+		bpf_loop(per, spin, NULL, 0);
+	}
+	if (*commit) {
+		__builtin_memcpy(r, e->bytes, REC);
+		bpf_ringbuf_submit(r, 0);
+	} else {
+		bpf_ringbuf_discard(r, 0);
+	}
 	u64 *n = bpf_map_lookup_elem(&inj_cfg, &k3);
 	if (n)
 		__sync_fetch_and_add(n, 1);

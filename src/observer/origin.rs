@@ -599,6 +599,18 @@ impl Origins {
         self.closure_between(enrolled, || {})
     }
 
+    /// [`Origins::closure`] of slot `run` whose claim is held by the root
+    /// with pidfs inode `holder`, for a closer that keeps the claim from a
+    /// registration rather than the [`Enrolled`] (the collector after a
+    /// restart, bn-2g38).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Origins::closure`].
+    pub fn closure_of(&self, run: u64, holder: u64) -> Result<Option<RunCounters>, OriginsError> {
+        self.fence(run, holder, || {})
+    }
+
     /// [`Origins::closure`], running `between` after the read that showed a
     /// live count of 0 and before the second read, with the handle's mutex
     /// held: a test seam, so a guest test can show which read is returned,
@@ -614,9 +626,17 @@ impl Origins {
         enrolled: &Enrolled,
         between: impl FnOnce(),
     ) -> Result<Option<RunCounters>, OriginsError> {
+        self.fence(enrolled.origin.run, enrolled.origin.pidfs, between)
+    }
+
+    fn fence(
+        &self,
+        run: u64,
+        holder_pidfs: u64,
+        between: impl FnOnce(),
+    ) -> Result<Option<RunCounters>, OriginsError> {
         self.in_own_process()?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
-        let run = enrolled.origin.run;
         if self.counters(run).map_err(OriginsError::Map)?.live != 0 {
             return Ok(None);
         }
@@ -628,7 +648,7 @@ impl Origins {
         let key = run_key(run).map_err(OriginsError::Map)?;
         let mut holder = 0_u64;
         match map_lookup(self.runs.as_fd(), &key, &mut holder) {
-            Ok(()) if holder == enrolled.origin.pidfs => Ok(Some(second)),
+            Ok(()) if holder == holder_pidfs => Ok(Some(second)),
             Ok(()) => Ok(None),
             Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(None),
             Err(e) => Err(OriginsError::Map(e)),

@@ -17,7 +17,15 @@
 //! record with the expected reason, an `ISOLATE` request, and a `CLOSE`
 //! with complete 0. The evaluator (bn-lc3j) is being written in parallel;
 //! once it merges, its verdict should replace these marker checks (a
-//! follow-up). Green does not prove closure or recovery: bn-2g38 does.
+//! follow-up).
+//!
+//! bn-2g38 adds closure and recovery: an empty cgroup is not closure and a
+//! run closes at its fence; a record held back past CLOSE is a late event;
+//! S08's `collkill` (the collector killed, the maps kept: `RESUME`), and
+//! `restart` and `stale` (the loader and collector killed and the maps
+//! lost: `EPOCHLOST`, nothing closed, a survivor's writes in no new run, a
+//! stale record never routed by its slot). Green does not prove a crash of
+//! the whole host: install-lifecycle covers reboot.
 //!
 //! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
 //! lists them as ignored. The tests take turns, each with a sensor of its
@@ -41,7 +49,8 @@ use aya::programs::BtfTracePoint;
 use aya::{Btf, Ebpf, EbpfLoader};
 use playpen::approval::Approval;
 use playpen::observer::collect::{
-    self, Collector, Config, Live, Reject, Role, SensorRecord, Source as _, decode_reject,
+    self, CollectError, Collector, Config, Live, Reject, Role, SensorRecord, Source as _,
+    decode_reject,
 };
 use playpen::observer::evaluate::{Class, evaluate};
 use playpen::observer::journal::{self, Closure, Journals, Kind, Record, RunId, Scan};
@@ -363,13 +372,18 @@ fn park(name: &str, work: impl FnOnce(Ctx) -> !) -> Root {
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
     if pid == 0 {
-        // SAFETY: descriptor operations in the child; every end is above 4.
+        // SAFETY: descriptor operations in the child. Each end is first
+        // copied above 4, so no dup2 below overwrites one not yet placed
+        // (the file is descriptor 3 in a process with nothing else open).
         unsafe {
-            libc::dup2(go_r, 0);
-            libc::dup2(rep_w, 1);
-            libc::dup2(hold_r, 2);
-            libc::dup2(late_r, 3);
-            libc::dup2(file_fd, 4);
+            let ends =
+                [go_r, rep_w, hold_r, late_r, file_fd].map(|fd| libc::fcntl(fd, libc::F_DUPFD, 5));
+            if ends.iter().any(|&fd| fd < 5) {
+                exit(6);
+            }
+            for (to, from) in (0..).zip(ends) {
+                libc::dup2(from, to);
+            }
             libc::syscall(libc::SYS_close_range, 5_u32, u32::MAX, 0_u32);
         }
         let c = Ctx {
@@ -485,18 +499,44 @@ fn start(
     src: &mut Live<'_>,
     work: impl FnOnce(Ctx) -> !,
 ) -> Run {
+    start_in(label, slot, None, sensor, origins, c, src, work)
+}
+
+/// The run's id: its number (A2 is 2) as well as its slot, under the
+/// load's epoch, since a slot is reused by a later run, which needs its
+/// own journal.
+fn run_id(epoch: u64, label: &str, slot: u64) -> RunId {
+    let n: u64 = label[1..].parse().expect("a label A<n>");
+    let series = u64::from(label.as_bytes()[0]) << 32;
+    RunId((epoch & 0xffff_0000_0000_0000) | series | (n << 8) | slot)
+}
+
+/// [`start`], with the root moved into cgroup `cg` (when given) while it
+/// is parked, before its enrollment.
+#[expect(clippy::too_many_arguments, reason = "start's, and the cgroup")]
+fn start_in(
+    label: &'static str,
+    slot: u64,
+    cg: Option<&Cgroup>,
+    sensor: &Sensor,
+    origins: &Origins,
+    c: &mut Collector,
+    src: &mut Live<'_>,
+    work: impl FnOnce(Ctx) -> !,
+) -> Run {
     let root = park(label, work);
+    if let Some(cg) = cg {
+        cg.admit(root.pid);
+    }
     let enrolled = origins
         .enroll(slot, root.pidfd.as_fd())
         .unwrap_or_else(|e| panic!("enroll {label}: {e}"));
-    // The run's number (A2 is 2) as well as its slot: a slot is reused by
-    // a later run, which needs its own journal.
-    let n: u64 = label[1..].parse().expect("a label A<n>");
-    let id = RunId((sensor.epoch() & 0xffff_0000) | (n << 8) | slot);
+    let id = run_id(sensor.epoch(), label, slot);
     c.register(
         slot,
         id,
         Role::Run,
+        enrolled.origin().pidfs,
         enrolled.counters(),
         src,
         Instant::now(),
@@ -541,35 +581,47 @@ fn pump_until(
     }
 }
 
-/// Ends the run's hold, waits (polling) for its root to exit, takes the
-/// closure fence once its live count is 0, and closes it.
+/// Ends the run's hold, waits (polling) for its root to exit, ends the
+/// run, and closes it once the collector reads its live count 0.
 fn finish(c: &mut Collector, src: &mut Live<'_>, origins: &Origins, run: &mut Run) {
     drop(run.root.hold.take());
     drop(run.root.late.take());
     pump_until(c, src, "the root exits", Duration::from_secs(60), |_| {
         run.root.exited()
     });
-    let enrolled = run.enrolled.take().expect("enrolled once");
+    c.end(run.slot)
+        .unwrap_or_else(|e| panic!("end {}: {e}", run.label));
+    close_when_live_0(c, src, run);
+    if let Some(enrolled) = run.enrolled.take() {
+        origins
+            .release(enrolled)
+            .unwrap_or_else(|e| panic!("release {}: {e}", run.label));
+    }
+}
+
+/// Closes the ended run, polling while the collector refuses for a live
+/// task, within 20 s.
+fn close_when_live_0(c: &mut Collector, src: &mut Live<'_>, run: &mut Run) {
     let end = Instant::now() + Duration::from_secs(20);
-    let fence = loop {
-        c.poll(src, Instant::now());
-        if let Some(f) = origins.closure(&enrolled).expect("closure") {
-            break f;
+    let closure = loop {
+        match c.close(run.slot, src, Instant::now()) {
+            Ok(closure) => break closure,
+            Err(CollectError::Live { .. }) => {}
+            Err(e) => panic!("close {}: {e}", run.label),
         }
         assert!(Instant::now() < end, "{}: live count not 0", run.label);
+        c.poll(src, Instant::now());
         std::thread::sleep(Duration::from_millis(1));
     };
-    let closure = c
-        .close(run.slot, &fence, src, Instant::now())
-        .unwrap_or_else(|e| panic!("close {}: {e}", run.label));
     show(&format!(
-        "{}: root status {:?}; fence {fence:?}; {closure:?}",
-        run.label, run.root.status
+        "{}: root status {:?}; {closure:?}; close detail {:?}",
+        run.label,
+        run.root.status,
+        read(c, run)
+            .close
+            .map(|x| String::from_utf8_lossy(&x.detail).into_owned())
     ));
     run.closure = Some(closure);
-    origins
-        .release(enrolled)
-        .unwrap_or_else(|e| panic!("release {}: {e}", run.label));
 }
 
 // ---- reading the journals ----
@@ -1462,13 +1514,14 @@ fn a_busy_record_holds_closure_until_what_is_behind_it_is_read() {
         |_| a1.root.exited(),
     );
     let enrolled = a1.enrolled.take().expect("enrolled once");
-    let fence = loop {
+    c.end(a1.slot).expect("end A1");
+    loop {
         c.poll(&mut src, Instant::now());
-        if let Some(f) = origins.closure(&enrolled).expect("closure") {
-            break f;
+        if origins.closure(&enrolled).expect("closure").is_some() {
+            break;
         }
         std::thread::sleep(Duration::from_millis(1));
-    };
+    }
     c.poll(&mut src, Instant::now());
     let before = src.positions();
     assert!(before.empty(), "{before:?}");
@@ -1504,7 +1557,7 @@ fn a_busy_record_holds_closure_until_what_is_behind_it_is_read() {
     let behind = src.positions();
     let t0 = Instant::now();
     let closure = c
-        .close(a1.slot, &fence, &mut src, Instant::now())
+        .close(a1.slot, &mut src, Instant::now())
         .expect("close A1");
     let took = t0.elapsed();
     let spun = spinner.join().expect("the spinner");
@@ -1528,5 +1581,989 @@ fn a_busy_record_holds_closure_until_what_is_behind_it_is_read() {
         c.stats().busy > 0,
         "the collector never met the busy record"
     );
+    finish_and_judge(c, &status);
+}
+
+// ---- closure, late events and recovery (bn-2g38) ----
+
+/// Cgroups the tests make under the guest's cgroup2 root, removed on drop
+/// (once empty).
+struct Cgroup(PathBuf);
+
+impl Cgroup {
+    fn new(name: &str) -> Self {
+        let p = PathBuf::from(format!("/sys/fs/cgroup/collect-{name}"));
+        std::fs::create_dir(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        Self(p)
+    }
+
+    /// Moves process `pid` into the cgroup.
+    fn admit(&self, pid: libc::pid_t) {
+        std::fs::write(self.0.join("cgroup.procs"), pid.to_string())
+            .unwrap_or_else(|e| panic!("move {pid} into {}: {e}", self.0.display()));
+    }
+
+    /// Whether a task is in the cgroup, as the kernel says.
+    fn populated(&self) -> bool {
+        let ev = std::fs::read_to_string(self.0.join("cgroup.events")).expect("cgroup.events");
+        ev.lines().any(|l| l == "populated 1")
+    }
+}
+
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// The test process adopts orphans, so it can reap a survivor whose root
+/// has exited: a task leaves its run's live count only once reaped.
+fn subreaper() {
+    // SAFETY: prctl with integer arguments.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1_u64, 0_u64, 0_u64, 0_u64) },
+        0
+    );
+}
+
+/// The tag of a survivor's first report, its PID.
+const SURVIVOR: u64 = 1 << 63;
+
+/// A root whose child outlives it. The child says its PID (tagged
+/// [`SURVIVOR`]) and then writes the run's file every 5 ms, saying its
+/// count after each write, until the run's hold ends. The root writes `n`
+/// times and exits when its late pipe ends.
+fn with_survivor(n: u64) -> impl FnOnce(Ctx) -> ! {
+    move |x| {
+        // SAFETY: fork in the root, which runs no other thread.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            exit(4);
+        }
+        if pid == 0 {
+            say(x, SURVIVOR | u64::from(std::process::id()));
+            let mut k = 0_u64;
+            loop {
+                let mut p = libc::pollfd {
+                    fd: x.hold,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: polling one live pollfd for 5 ms.
+                if unsafe { libc::poll(&raw mut p, 1, 5) } < 0 {
+                    exit(3);
+                }
+                if p.revents & libc::POLLHUP != 0 {
+                    exit(0);
+                }
+                // SAFETY: writing one byte from a live array.
+                if unsafe { libc::write(x.file, b"s".as_ptr().cast(), 1) } != 1 {
+                    // The exit status names the error: 100 + errno.
+                    exit(100 + std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+                }
+                k += 1;
+                say(x, k);
+            }
+        }
+        write_n(x, n, Duration::ZERO);
+        wait_eof(x.late);
+        exit(0)
+    }
+}
+
+/// A root that writes every 2 ms until its hold ends, then says how many
+/// times it wrote and exits: the ground truth of a run the collector
+/// loses records of.
+fn steady() -> impl FnOnce(Ctx) -> ! {
+    |x| {
+        let mut k = 0_u64;
+        loop {
+            let mut p = libc::pollfd {
+                fd: x.hold,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: polling one live pollfd for 2 ms.
+            if unsafe { libc::poll(&raw mut p, 1, 2) } < 0 {
+                exit(3);
+            }
+            if p.revents & libc::POLLHUP != 0 {
+                say(x, k);
+                exit(0);
+            }
+            // SAFETY: writing one byte from a live array.
+            if unsafe { libc::write(x.file, b"x".as_ptr().cast(), 1) } != 1 {
+                exit(1);
+            }
+            k += 1;
+        }
+    }
+}
+
+/// A survivor's identity and the writes it has said it made.
+struct Survivor {
+    pid: libc::pid_t,
+    pidfs: u64,
+    writes: u64,
+    _pidfd: OwnedFd,
+}
+
+impl Survivor {
+    /// Waits, calling `tick` between looks, for the survivor of `root` to
+    /// say its PID.
+    fn of(root: &Root, mut tick: impl FnMut()) -> Self {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(v) = root.report()
+                && v & SURVIVOR != 0
+            {
+                let pid = libc::pid_t::try_from(v & !SURVIVOR).expect("a PID");
+                let handle = pidfd_open(pid);
+                let pidfs = nix::sys::stat::fstat(handle.as_fd())
+                    .expect("fstat the pidfd")
+                    .st_ino;
+                return Self {
+                    pid,
+                    pidfs,
+                    writes: 0,
+                    _pidfd: handle,
+                };
+            }
+            assert!(Instant::now() < end, "the survivor never said its PID");
+            tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Reads the reports the survivor made since the last look.
+    fn update(&mut self, root: &Root) -> u64 {
+        while let Some(v) = root.report() {
+            if v & SURVIVOR == 0 {
+                self.writes = v;
+            }
+        }
+        self.writes
+    }
+
+    /// Reaps it once its hold has ended.
+    fn reap(&self) {
+        let mut st = 0;
+        // SAFETY: reaping a child this subreaper adopted.
+        let r = unsafe { libc::waitpid(self.pid, &raw mut st, 0) };
+        assert_eq!(r, self.pid, "reap the survivor");
+    }
+}
+
+/// The journals of an earlier collector of the test, started again on
+/// the same directories (a restarted service).
+fn reopen(name: &str) -> (Journals, PathBuf) {
+    let dir = PathBuf::from(format!("/out/collect-{name}"));
+    let status = PathBuf::from(format!("/tiny/collect-{name}/status.log"));
+    let cfg = journal::Config::new(dir, status.clone());
+    (
+        Journals::start(cfg).unwrap_or_else(|e| panic!("restart the journals: {e}")),
+        status,
+    )
+}
+
+/// Reads 8 bytes from `fd` within 30 s; `None` at end of file.
+fn read_u64(fd: &OwnedFd) -> Option<u64> {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polling one live pollfd.
+    let n = unsafe { libc::poll(&raw mut p, 1, 30_000) };
+    assert_eq!(n, 1, "nothing within 30 s");
+    let mut b = [0_u8; 8];
+    (nix::unistd::read(fd, &mut b).expect("read") == 8).then(|| u64::from_ne_bytes(b))
+}
+
+/// A child process the test runs, killed and reaped on drop unless
+/// [`kill`] did it: a test that fails leaves no collector holding files on
+/// the results disk.
+struct Child(libc::pid_t);
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            // SAFETY: signalling and reaping our own child.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
+/// A child process: `body`, which never returns; a panic in it ends the
+/// child with status 9.
+fn fork_child(body: impl FnOnce() -> std::convert::Infallible) -> Child {
+    // SAFETY: the child runs body and ends with _exit; the test holds
+    // ONE_AT_A_TIME, so no other test's thread works meanwhile.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        exit(9);
+    }
+    Child(pid)
+}
+
+/// In a forked child: closes its copies of `root`'s pipe ends, so that the
+/// test's closing its own ends still ends the root's waits. The pidfd is
+/// kept.
+fn close_ends(root: &Root) {
+    let fds = [
+        Some(root.go.as_raw_fd()),
+        Some(root.report.as_raw_fd()),
+        root.hold.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+        root.late.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+    ];
+    for fd in fds.into_iter().flatten() {
+        // SAFETY: closing this process's copy; the struct is never used
+        // for these ends here again.
+        unsafe { libc::close(fd) };
+    }
+}
+
+/// SIGKILLs the child and reaps it.
+fn kill(mut child: Child) {
+    let pid = std::mem::replace(&mut child.0, 0);
+    // SAFETY: signalling and reaping our own child.
+    unsafe {
+        assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+        let mut st = 0;
+        assert_eq!(libc::waitpid(pid, &raw mut st, 0), pid);
+        assert!(libc::WIFSIGNALED(st) && libc::WTERMSIG(st) == libc::SIGKILL);
+    }
+}
+
+/// The close detail of the run's journal, and its last counters snapshot.
+fn fence_of(j: &Journal) -> (String, collect::Snapshot) {
+    let detail = String::from_utf8(j.close.as_ref().expect("a CLOSE").detail.clone())
+        .expect("an ASCII detail");
+    let snap = j
+        .scan
+        .records
+        .iter()
+        .rev()
+        .find_map(|r| {
+            (r.kind == Kind::Counters)
+                .then(|| collect::Snapshot::decode(&r.payload))
+                .flatten()
+        })
+        .expect("a counters snapshot");
+    (detail, snap)
+}
+
+/// S08 closure: a run whose root exited and whose child left its cgroup
+/// has an empty cgroup and a live task. The collector refuses to close it
+/// for as long as the child lives, and closes it once the child is gone
+/// and reaped, with the child's writes in it; the fence is the sequence
+/// counter read then, and the last snapshot is that fence with live 0. A
+/// run with no child closes clean at its fence. (A1's verdict is
+/// incomplete: its journal holds the child's cgroup departure, which the
+/// evaluator does not judge yet.)
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn an_empty_cgroup_is_not_closure_and_a_run_closes_at_its_fence() {
+    in_guest();
+    let _turn = turn();
+    subreaper();
+    let (sensor, _pins) = load(SENSOR_OBJECT, "emptycg");
+    let origins = Origins::of(&sensor).expect("origin maps");
+    let (mut c, status) = collector("emptycg", &sensor, Config::default());
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let cg = Cgroup::new("emptycg-A1");
+    let out = Cgroup::new("emptycg-out");
+    let mut a1 = start_in(
+        "A1",
+        1,
+        Some(&cg),
+        &sensor,
+        &origins,
+        &mut c,
+        &mut src,
+        with_survivor(5),
+    );
+    let mut a2 = start("A2", 2, &sensor, &origins, &mut c, &mut src, |x| {
+        write_n(x, 10, Duration::ZERO);
+        exit(0)
+    });
+    let mut s = Survivor::of(&a1.root, || {
+        c.poll(&mut src, Instant::now());
+    });
+    out.admit(s.pid);
+    pump_until(
+        &mut c,
+        &mut src,
+        "the survivor writes",
+        Duration::from_secs(20),
+        |_| s.update(&a1.root) >= 3,
+    );
+    drop(a1.root.late.take());
+    pump_until(
+        &mut c,
+        &mut src,
+        "A1's root exits",
+        Duration::from_secs(20),
+        |_| a1.root.exited(),
+    );
+    assert!(!cg.populated(), "A1's cgroup is empty");
+    c.end(a1.slot).expect("end A1");
+    let until = Instant::now() + Duration::from_millis(500);
+    let mut refused = 0;
+    while Instant::now() < until {
+        match c.close(a1.slot, &mut src, Instant::now()) {
+            Err(CollectError::Live { slot: 1, live }) if live >= 1 => refused += 1,
+            other => panic!("A1 closed while its survivor lives, its cgroup empty: {other:?}"),
+        }
+        c.poll(&mut src, Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!cg.populated(), "A1's cgroup stayed empty");
+    let alive = s.update(&a1.root);
+    drop(a1.root.hold.take());
+    s.reap();
+    let writes = s.update(&a1.root);
+    show(&format!(
+        "A1: closure refused {refused} times over 500 ms with its cgroup empty; the survivor \
+         wrote {alive} times by then and {writes} in all"
+    ));
+    assert!(refused > 0);
+    close_when_live_0(&mut c, &mut src, &mut a1);
+    origins
+        .release(a1.enrolled.take().expect("enrolled"))
+        .expect("release A1");
+    finish(&mut c, &mut src, &origins, &mut a2);
+    // A1: every write of root and survivor, the survivor's after the
+    // root's exit among them, and a CLOSE complete at its fence.
+    let j1 = read(&c, &a1);
+    assert_eq!(j1.incomplete(), Vec::<String>::new(), "A1");
+    let w = j1.writes_to(a1.root.ino);
+    assert_eq!(
+        w.len() as u64,
+        5 + writes,
+        "A1: root's and survivor's writes"
+    );
+    assert_eq!(
+        w.iter().filter(|e| e.pidfs == s.pidfs).count() as u64,
+        writes,
+        "A1: the survivor's writes"
+    );
+    let (detail, snap) = fence_of(&j1);
+    assert_eq!(snap.counters.live, 0, "A1's last snapshot has no live task");
+    assert!(
+        detail.starts_with(&format!(
+            "basis=live-zero epoch={:016x} seq={} ",
+            sensor.epoch(),
+            snap.counters.seq
+        )),
+        "{detail}"
+    );
+    expect_class(&a1, Class::Incomplete);
+    // A2: clean, closed at its fence.
+    assert_clean(&c, &a2, 10);
+    let (detail, snap) = fence_of(&read(&c, &a2));
+    assert_eq!(snap.counters.live, 0);
+    assert!(
+        detail.starts_with(&format!(
+            "basis=live-zero epoch={:016x} seq={} ",
+            sensor.epoch(),
+            snap.counters.seq
+        )),
+        "{detail}"
+    );
+    finish_and_judge(c, &status);
+}
+
+/// S08 `collkill`: the collector, in a process of its own, is killed
+/// (`SIGKILL`) while its runs write, the sensor's maps kept. A new collector on the
+/// same journals recovers: each run's journal gets `RESUME`, the runs are
+/// open again, take their writes after the restart, close at their fence
+/// and are incomplete for good. A run registered after recovery is clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn a_collector_killed_with_the_maps_kept_resumes_and_its_runs_are_incomplete() {
+    in_guest();
+    let _turn = turn();
+    let (sensor, _pins) = load(SENSOR_OBJECT, "collkill");
+    let origins = Origins::of(&sensor).expect("origin maps");
+    let roots: Vec<(&'static str, u64, Root)> = [("A1", 1), ("A2", 2)]
+        .into_iter()
+        .map(|(l, slot)| (l, slot, park(l, steady())))
+        .collect();
+    let enrolled: Vec<Enrolled> = roots
+        .iter()
+        .map(|(l, slot, r)| {
+            origins
+                .enroll(*slot, r.pidfd.as_fd())
+                .unwrap_or_else(|e| panic!("enroll {l}: {e}"))
+        })
+        .collect();
+    let ids: Vec<RunId> = roots
+        .iter()
+        .map(|(l, slot, _)| run_id(sensor.epoch(), l, *slot))
+        .collect();
+    let (ready_r, ready_w) = pipe();
+    let (ready_r, ready_w) = (owned(ready_r), owned(ready_w));
+    let collector_pid = fork_child(|| {
+        for (_, _, r) in &roots {
+            close_ends(r);
+        }
+        let (mut c, _) = collector("collkill", &sensor, Config::default());
+        let mut src = Live::open(&sensor, &origins).expect("the ring");
+        for (((_, slot, _), e), id) in roots.iter().zip(&enrolled).zip(&ids) {
+            c.register(
+                *slot,
+                *id,
+                Role::Run,
+                e.origin().pidfs,
+                e.counters(),
+                &mut src,
+                Instant::now(),
+            )
+            .expect("register");
+        }
+        assert_eq!(nix::unistd::write(&ready_w, b"r").expect("ready"), 1);
+        loop {
+            c.poll(&mut src, Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    drop(ready_w);
+    let mut b = [0_u8; 1];
+    assert_eq!(
+        nix::unistd::read(&ready_r, &mut b).expect("the collector's ready byte"),
+        1,
+        "the collector child failed before its runs were registered"
+    );
+    for (_, _, r) in &roots {
+        r.release();
+    }
+    std::thread::sleep(Duration::from_millis(700));
+    kill(collector_pid);
+    let killed_at = Instant::now();
+    // The restarted collector, same load, same journals.
+    let (j, status) = reopen("collkill");
+    let misses = sensor.recursion_misses().unwrap_or_else(|e| panic!("{e}"));
+    let mut c = Collector::new(sensor.epoch(), j, Config::default(), &misses).expect("collector");
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let rec = c.recover(&src, Instant::now()).expect("recover");
+    show(&format!("collkill: recovered {rec:?}"));
+    let mut want = ids.clone();
+    want.sort_unstable();
+    assert_eq!(rec.resumed, want);
+    assert_eq!(c.take_isolations().len(), 2, "an isolation request each");
+    let mut runs: Vec<Run> = roots
+        .into_iter()
+        .zip(enrolled)
+        .zip(ids)
+        .map(|(((label, slot, root), e), id)| Run {
+            label,
+            slot,
+            id,
+            root,
+            enrolled: Some(e),
+            closure: None,
+        })
+        .collect();
+    pump_for(&mut c, &mut src, Duration::from_millis(300));
+    let mut a3 = start("A3", 3, &sensor, &origins, &mut c, &mut src, |x| {
+        write_n(x, 10, Duration::ZERO);
+        exit(0)
+    });
+    for r in &mut runs {
+        finish(&mut c, &mut src, &origins, r);
+    }
+    finish(&mut c, &mut src, &origins, &mut a3);
+    for r in &runs {
+        let truth = r.root.report().expect("the root's count");
+        let j = read(&c, r);
+        let resume = j
+            .scan
+            .records
+            .iter()
+            .find_map(Record::resume)
+            .unwrap_or_else(|| panic!("{}: no RESUME", r.label));
+        let after = j
+            .scan
+            .records
+            .iter()
+            .skip_while(|x| x.kind != Kind::Resume)
+            .filter(|x| {
+                x.kind == Kind::Event
+                    && SensorRecord::decode(&x.payload).is_ok_and(|e| e.kind == K_VFS_WRITE)
+            })
+            .count();
+        show(&format!(
+            "{}: wrote {truth}, {} journaled ({after} after the restart, {:?} after the kill); \
+             RESUME {resume:?}",
+            r.label,
+            j.writes_to(r.root.ino).len(),
+            killed_at.elapsed()
+        ));
+        assert!(
+            after > 0,
+            "{}: nothing journaled after the restart",
+            r.label
+        );
+        assert!(j.writes_to(r.root.ino).len() as u64 <= truth);
+        assert!(
+            j.close.as_ref().is_some_and(|x| !x.complete),
+            "{}: CLOSE complete",
+            r.label
+        );
+        expect_class(r, Class::Incomplete);
+    }
+    assert_clean(&c, &a3, 10);
+    finish_and_judge(c, &status);
+}
+
+/// S08 `restart` and `stale`: the loader and collector, one process,
+/// killed (`SIGKILL`) and the sensor's pins removed, so its maps are lost. A1's
+/// root had exited with its cgroup empty and its child, moved out of the
+/// cgroup, still writing. On a new load, recovery gives A1 and A2
+/// `RESUME` and `EPOCHLOST` and closes neither, empty cgroup or not. B1,
+/// on A1's slot in the new load, gets none of the survivor's writes, and a
+/// stale record of A1's epoch put in the new ring before B1's own is
+/// rejected, not routed to B1 by its slot. B2, on A2's slot, is clean
+/// while the survivor writes on.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn a_lost_epoch_closes_nothing_and_its_survivor_never_reaches_a_new_run() {
+    in_guest();
+    let _turn = turn();
+    subreaper();
+    let cg = Cgroup::new("epochlost-A1");
+    let out = Cgroup::new("epochlost-out");
+    let a1_root = park("A1", with_survivor(5));
+    cg.admit(a1_root.pid);
+    let a2_root = park("A2", steady());
+    let (ready_r, ready_w) = pipe();
+    let (ready_r, ready_w) = (owned(ready_r), owned(ready_w));
+    // The loader and collector of the first load: it loads the sensor,
+    // enrolls and registers A1 and A2, says its epoch and collects.
+    let first = fork_child(|| {
+        close_ends(&a1_root);
+        close_ends(&a2_root);
+        let (sensor, pins) = load(SENSOR_OBJECT, "epochlost");
+        std::mem::forget(pins);
+        let origins = Origins::of(&sensor).expect("origin maps");
+        let (mut c, _) = collector("epochlost", &sensor, Config::default());
+        let mut src = Live::open(&sensor, &origins).expect("the ring");
+        for (label, slot, root) in [("A1", 1, &a1_root), ("A2", 2, &a2_root)] {
+            // The claim is never released: this process is killed.
+            let e = origins.enroll(slot, root.pidfd.as_fd()).expect("enroll");
+            c.register(
+                slot,
+                run_id(sensor.epoch(), label, slot),
+                Role::Run,
+                e.origin().pidfs,
+                e.counters(),
+                &mut src,
+                Instant::now(),
+            )
+            .expect("register");
+        }
+        let epoch = sensor.epoch().to_ne_bytes();
+        assert_eq!(nix::unistd::write(&ready_w, &epoch).expect("ready"), 8);
+        loop {
+            c.poll(&mut src, Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    drop(ready_w);
+    let e1 = read_u64(&ready_r).expect("the first load's epoch");
+    let mut a1 = Run {
+        label: "A1",
+        slot: 1,
+        id: run_id(e1, "A1", 1),
+        root: a1_root,
+        enrolled: None,
+        closure: None,
+    };
+    let mut a2 = Run {
+        label: "A2",
+        slot: 2,
+        id: run_id(e1, "A2", 2),
+        root: a2_root,
+        enrolled: None,
+        closure: None,
+    };
+    a1.root.release();
+    a2.root.release();
+    let mut s = Survivor::of(&a1.root, || {});
+    out.admit(s.pid);
+    let end = Instant::now() + Duration::from_secs(20);
+    while s.update(&a1.root) < 5 {
+        if Instant::now() >= end {
+            let proc = |what: &str| {
+                std::fs::read_to_string(format!("/proc/{}/{what}", s.pid))
+                    .unwrap_or_else(|e| format!("({e})"))
+            };
+            panic!(
+                "the survivor does not write: {} writes; stat {}; status {}; wchan {}; stack {}",
+                s.writes,
+                proc("stat"),
+                proc("status"),
+                proc("wchan"),
+                proc("stack")
+            );
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(a1.root.late.take());
+    while !a1.root.exited() {
+        assert!(Instant::now() < end, "A1's root does not exit");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!cg.populated(), "A1's cgroup is empty");
+    std::thread::sleep(Duration::from_millis(200));
+    // The loader is killed and its pins removed: nothing holds the first
+    // load's maps any more.
+    kill(first);
+    drop(Pins(PathBuf::from("/sys/fs/bpf/playpen-collect-epochlost")));
+    let before_load = s.update(&a1.root);
+    let (sensor, _pins) = load(SENSOR_OBJECT, "epochlost2");
+    assert_ne!(sensor.epoch(), e1);
+    let origins = Origins::of(&sensor).expect("origin maps");
+    let (j, status) = reopen("epochlost");
+    let misses = sensor.recursion_misses().unwrap_or_else(|e| panic!("{e}"));
+    let mut c = Collector::new(sensor.epoch(), j, Config::default(), &misses).expect("collector");
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let rec = c.recover(&src, Instant::now()).expect("recover");
+    show(&format!("epochlost: recovered {rec:?}"));
+    let mut want = vec![a1.id, a2.id];
+    want.sort_unstable();
+    assert_eq!(rec.epoch_lost, want, "both runs of the lost epoch");
+    assert!(rec.resumed.is_empty() && c.open_runs().is_empty());
+    assert!(!cg.populated(), "A1's cgroup is still empty");
+    assert_eq!(
+        c.close(a1.slot, &mut src, Instant::now()),
+        Err(CollectError::Slot(1)),
+        "nothing of the lost epoch can be closed"
+    );
+    // A stale record of A1's epoch, numbered as B1's first: A1's genuine
+    // first write.
+    let stale = *read(&c, &a1)
+        .events
+        .iter()
+        .find(|e| e.kind == K_VFS_WRITE)
+        .expect("a write of A1");
+    // B1 on A1's slot: released, it waits for its late pipe; the stale
+    // record goes into the new ring first, then B1 writes, and only then
+    // does the collector read.
+    let mut b1 = start("B1", 1, &sensor, &origins, &mut c, &mut src, |x| {
+        wait_eof(x.late);
+        write_n(x, 10, Duration::from_millis(2));
+        say(x, 10);
+        wait_eof(x.hold);
+        exit(0)
+    });
+    let mut stale_bytes = stale;
+    stale_bytes.seq = 1;
+    let mut inj = injector(&sensor);
+    inject(&mut inj, &stale_bytes.encode());
+    let during_b1 = s.update(&a1.root);
+    drop(b1.root.late.take());
+    let end = Instant::now() + Duration::from_secs(20);
+    while b1.root.report().is_none() {
+        assert!(Instant::now() < end, "B1 does not write");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    finish(&mut c, &mut src, &origins, &mut b1);
+    let mut b2 = start("B2", 2, &sensor, &origins, &mut c, &mut src, |x| {
+        write_n(x, 10, Duration::from_millis(5));
+        exit(0)
+    });
+    finish(&mut c, &mut src, &origins, &mut b2);
+    let after_b2 = s.update(&a1.root);
+    drop(a1.root.hold.take());
+    drop(a2.root.hold.take());
+    s.reap();
+    let total = s.update(&a1.root);
+    let mut a2_exit = false;
+    while !a2_exit {
+        a2_exit = a2.root.exited();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    show(&format!(
+        "survivor: {before_load} writes before the new load, {during_b1} when B1 started, \
+         {after_b2} after B2, {total} in all; collector {:?}",
+        c.stats()
+    ));
+    assert!(
+        after_b2 > during_b1,
+        "the survivor wrote while B1 and B2 ran"
+    );
+    for r in [&a1, &a2] {
+        let j = read(&c, r);
+        let kinds: Vec<Kind> = j.scan.records.iter().map(|x| x.kind).collect();
+        assert!(kinds.contains(&Kind::Resume), "{}: {kinds:?}", r.label);
+        assert!(kinds.contains(&Kind::EpochLost), "{}: {kinds:?}", r.label);
+        assert!(j.close.is_none(), "{}: closed", r.label);
+        expect_class(r, Class::Incomplete);
+    }
+    let jb1 = read(&c, &b1);
+    assert!(
+        jb1.events.iter().all(|e| e.epoch == sensor.epoch()),
+        "B1 holds an event of the lost epoch"
+    );
+    assert!(
+        jb1.rejects
+            .iter()
+            .any(|(why, r)| *why == Reject::Epoch && r.epoch == e1),
+        "B1: the stale record is not rejected: {:?}",
+        jb1.rejects
+    );
+    expect_class(&b1, Class::Incomplete);
+    for (r, j) in [(&b1, jb1), (&b2, read(&c, &b2))] {
+        assert!(
+            j.events
+                .iter()
+                .all(|e| e.pidfs != s.pidfs && e.pid != u32::try_from(s.pid).unwrap_or(0)),
+            "{}: a write of the survivor",
+            r.label
+        );
+        assert_eq!(j.writes_to(r.root.ino).len(), 10, "{}", r.label);
+    }
+    assert_clean(&c, &b2, 10);
+    finish_and_judge(c, &status);
+}
+
+/// A record reserved before a run's closure and committed after it (the
+/// injector holds its reservation for a test's delay, longer than the
+/// close drain): the run closes incomplete, the record arrives late, the
+/// journal refuses it, and the status log and a marker name the run. A run
+/// that closed complete and then gets a late record is incomplete to the
+/// evaluator.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn a_record_held_back_past_close_is_a_late_event() {
+    in_guest();
+    let _turn = turn();
+    let (sensor, _pins) = load(SENSOR_OBJECT, "late");
+    let origins = Origins::of(&sensor).expect("origin maps");
+    let cfg = Config {
+        close_drain: Duration::from_millis(1),
+        ..Config::default()
+    };
+    let (mut c, status) = collector("late", &sensor, cfg);
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let mut inj = injector(&sensor);
+    let mut a1 = start("A1", 1, &sensor, &origins, &mut c, &mut src, |x| {
+        write_n(x, 3, Duration::ZERO);
+        exit(0)
+    });
+    let mut a2 = start("A2", 2, &sensor, &origins, &mut c, &mut src, |x| {
+        write_n(x, 3, Duration::ZERO);
+        say(x, 3);
+        wait_eof(x.hold);
+        exit(0)
+    });
+    pump_until(
+        &mut c,
+        &mut src,
+        "A1 exits",
+        Duration::from_secs(20),
+        |_| a1.root.exited(),
+    );
+    pump_for(&mut c, &mut src, Duration::from_millis(50));
+    // The held record: A1's own first write again.
+    let held = genuine(&c, &a1).encode();
+    {
+        let mut v = [0_u8; 160];
+        v[..152].copy_from_slice(&held);
+        v[152..].copy_from_slice(&152_u64.to_ne_bytes());
+        let mut m: Array<&mut MapData, [u8; 160]> =
+            Array::try_from(inj.map_mut("inj").expect("inj")).expect("inj array");
+        m.set(0, &v, 0).expect("write inj");
+        let mut cfg: Array<&mut MapData, u64> =
+            Array::try_from(inj.map_mut("inj_cfg").expect("inj_cfg")).expect("inj_cfg array");
+        // 64 loops of 2^21 rounds: far longer than the close below.
+        cfg.set(2, &(1_u64 << 21), 0).expect("the spin rounds");
+        cfg.set(4, &1, 0).expect("commit after the spin");
+        cfg.set(0, &u64::from(std::process::id()), 0)
+            .expect("set the injector's thread group");
+    }
+    c.end(a1.slot).expect("end A1");
+    let before = src.positions();
+    let spinner = std::thread::spawn(|| {
+        let t = Instant::now();
+        // SAFETY: getpid has no arguments; the injector holds a reservation
+        // at its entry.
+        unsafe { libc::syscall(libc::SYS_getpid) };
+        t.elapsed()
+    });
+    let wait = Instant::now();
+    while src.positions().producer == before.producer {
+        assert!(wait.elapsed() < Duration::from_secs(5), "no reservation");
+        std::hint::spin_loop();
+    }
+    {
+        let mut cfg: Array<&mut MapData, u64> =
+            Array::try_from(inj.map_mut("inj_cfg").expect("inj_cfg")).expect("inj_cfg array");
+        cfg.set(0, &0, 0)
+            .expect("clear the injector's thread group");
+    }
+    close_when_live_0(&mut c, &mut src, &mut a1);
+    let spun = spinner.join().expect("the spinner");
+    let late_before = c.stats().late;
+    pump_until(
+        &mut c,
+        &mut src,
+        "the held record",
+        Duration::from_secs(5),
+        |c| c.stats().late > late_before,
+    );
+    origins
+        .release(a1.enrolled.take().expect("enrolled"))
+        .expect("release A1");
+    show(&format!(
+        "A1: the reservation was held {spun:?}; {:?}",
+        c.stats()
+    ));
+    let j1 = read(&c, &a1);
+    assert!(j1.close.as_ref().is_some_and(|x| !x.complete));
+    assert!(j1.has_gap(collect::gap::CLOSE_UNDRAINED), "{:?}", j1.gaps);
+    // A2 closes complete, then a copy of its own record arrives.
+    finish(&mut c, &mut src, &origins, &mut a2);
+    assert_clean(&c, &a2, 3);
+    let copy = genuine(&c, &a2).encode();
+    inject(&mut inj, &copy);
+    let late_before = c.stats().late;
+    pump_until(
+        &mut c,
+        &mut src,
+        "A2's late record",
+        Duration::from_secs(5),
+        |c| c.stats().late > late_before,
+    );
+    let log = std::fs::read_to_string(&status).expect("the status log");
+    for r in [&a1, &a2] {
+        assert!(
+            log.lines()
+                .any(|l| l == format!("LATE-EVENT run={} kind=Event", r.id)),
+            "{}: no LATE-EVENT line in {log}",
+            r.label
+        );
+        assert!(
+            c.journals().late_path(r.id).exists(),
+            "{}: no late marker",
+            r.label
+        );
+        // Replace what assert_clean expected: the late record makes A2
+        // incomplete to the evaluator.
+        EXPECTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(_, id, _)| *id != r.id);
+        expect_class(r, Class::Incomplete);
+    }
+    finish_and_judge(c, &status);
+}
+
+/// The class the evaluator must give `run`, replacing what an earlier
+/// assertion set.
+fn expect_instead(run: &Run, class: Class) {
+    EXPECTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(_, id, _)| *id != run.id);
+    expect_class(run, class);
+}
+
+/// Review th-v2c9s9: runs A1, A3, A4 and A5 take slot 1 in turn in one
+/// epoch, each closing clean. A copy of a closed run's record arrives (1)
+/// while the next run of the slot is open, (2) after a later run closed,
+/// (3) after the collector restarts: each time it is a late event of the
+/// run whose sequence interval holds it, and no other run of the slot is
+/// blamed. A5, never sent a late record, stays clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn a_late_record_goes_to_the_run_of_its_slot_whose_interval_holds_it() {
+    in_guest();
+    let _turn = turn();
+    let (sensor, _pins) = load(SENSOR_OBJECT, "gens");
+    let origins = Origins::of(&sensor).expect("origin maps");
+    let (mut c, status) = collector("gens", &sensor, Config::default());
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let mut inj = injector(&sensor);
+    let three = |x: Ctx| -> ! {
+        write_n(x, 3, Duration::ZERO);
+        exit(0)
+    };
+    let late_to = |c: &mut Collector, src: &mut Live<'_>, inj: &mut Ebpf, rec: SensorRecord| {
+        let before = c.stats().late;
+        inject(inj, &rec.encode());
+        pump_until(c, src, "the late record", Duration::from_secs(5), |c| {
+            c.stats().late > before
+        });
+        assert_eq!(c.stats().late, before + 1, "one owner");
+    };
+    let mut a1 = start("A1", 1, &sensor, &origins, &mut c, &mut src, three);
+    finish(&mut c, &mut src, &origins, &mut a1);
+    assert_clean(&c, &a1, 3);
+    let rec1 = genuine(&c, &a1);
+    // (1) A3 open on the slot.
+    let mut a3 = start("A3", 1, &sensor, &origins, &mut c, &mut src, holder(3));
+    pump_until(
+        &mut c,
+        &mut src,
+        "A3 writes",
+        Duration::from_secs(20),
+        |_| a3.root.report().is_some(),
+    );
+    late_to(&mut c, &mut src, &mut inj, rec1);
+    finish(&mut c, &mut src, &origins, &mut a3);
+    assert_clean(&c, &a3, 3);
+    // (2) A3's record after A4, a later run of the slot, closed.
+    let mut a4 = start("A4", 1, &sensor, &origins, &mut c, &mut src, three);
+    finish(&mut c, &mut src, &origins, &mut a4);
+    assert_clean(&c, &a4, 3);
+    let rec3 = genuine(&c, &a3);
+    late_to(&mut c, &mut src, &mut inj, rec3);
+    let mut a5 = start("A5", 1, &sensor, &origins, &mut c, &mut src, three);
+    finish(&mut c, &mut src, &origins, &mut a5);
+    assert_clean(&c, &a5, 3);
+    let rec4 = genuine(&c, &a4);
+    // (3) A4's record after a restart of the collector, the maps kept.
+    drop(src);
+    c.finish().expect("finish");
+    let (j, _) = reopen("gens");
+    let misses = sensor.recursion_misses().unwrap_or_else(|e| panic!("{e}"));
+    let mut c = Collector::new(sensor.epoch(), j, Config::default(), &misses).expect("collector");
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let rec = c.recover(&src, Instant::now()).expect("recover");
+    assert_eq!(rec.closed.len(), 4, "{rec:?}");
+    late_to(&mut c, &mut src, &mut inj, rec4);
+    let log = std::fs::read_to_string(&status).expect("the status log");
+    for (r, late) in [(&a1, true), (&a3, true), (&a4, true), (&a5, false)] {
+        let word = format!("run={}", r.id);
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.split(' ').any(|w| w == word))
+            .collect();
+        show(&format!("{}: {lines:?}", r.label));
+        if late {
+            assert_eq!(
+                lines,
+                [format!("LATE-EVENT run={} kind=Event", r.id)],
+                "{}",
+                r.label
+            );
+            expect_instead(r, Class::Incomplete);
+        } else {
+            assert_eq!(lines, Vec::<&str>::new(), "{}", r.label);
+        }
+    }
     finish_and_judge(c, &status);
 }

@@ -28,7 +28,9 @@
 //!   reservations, failed lineage insertions, refused task storage, missed
 //!   second stages), sequence holes, any counter lower than before (a reset,
 //!   or a wrap of the sequence counter), its counters unreadable, and
-//!   records of the run the collector's own queue dropped;
+//!   records of the run the collector's own queue dropped (a dropped record
+//!   numbered at or below the open run's start is charged by the routing
+//!   rule below, as if it had been queued);
 //! - to every open run: a rise in any tracing program's recursion misses
 //!   (or misses that cannot be read), records that do not decode (a wrong
 //!   magic, size or kind, or a partial record), and queue drops of records
@@ -39,13 +41,39 @@
 //! [`Isolation`]) and queues it for the response, which takes it with
 //! [`Collector::take_isolations`]. The collector itself freezes nothing.
 //!
-//! **Closure** ([`Collector::close`]) takes the run's closure fence (the
-//! counters [`super::origin::Origins::closure`] returns once the live count
-//! is 0), drains the ring after it, checks every loss counter against the
-//! fence, calls every unseen number up to the fence's counter a hole, and
-//! closes the journal, complete only if the run lost nothing. A record for
-//! a run that is closed goes to the journal as a late event, which the
-//! journal refuses and logs ([`Journals::append`]).
+//! **Registration** (S08, bn-2g38). [`Collector::register`] writes the
+//! run's registration ([`super::registry`]) durably in the journal
+//! directory before its journal, and returns only then: the run's root is
+//! released after it. [`Collector::end`], the supervisor's end of the run,
+//! rewrites it as ended.
+//!
+//! **Closure** ([`Collector::close`]) waits for the supervisor's end, then
+//! for the sensor's live count of the run to be 0 in the run's own epoch,
+//! under the run's claim ([`Source::closure`]); it drains the ring after
+//! that, reads the counters again as the fence, checks every loss counter
+//! against it, calls every unseen number up to the fence's counter a hole,
+//! and closes the journal, complete only if the run lost nothing. An empty
+//! cgroup is never closure: a task that left the run's cgroup is still
+//! live. Records carry no run id, only the epoch, slot and number, and a
+//! slot holds one run after another in an epoch: so the collector keeps
+//! every run of the slot that is not open with its interval of numbers
+//! (enrollment counter to fence), and rebuilds them on recovery from the
+//! registrations and the `CLOSE` details. A record of the epoch at or below
+//! the open run's start, or of a slot with no open run, is a late event of
+//! the run whose interval holds its number, which the journal refuses and
+//! logs ([`Journals::append`]): a `LATE-EVENT` status-log line and a late
+//! marker, which make the run incomplete to the evaluator; the open run is
+//! not blamed. A number no interval holds, or one a run with an unknown
+//! bound may own, fails closed: every possible owner is marked
+//! (`LATE-UNROUTED` for a run with no journal to refuse it). A record the
+//! full queue drops is charged by the same rule: the open run's drop only
+//! above its start.
+//!
+//! **Recovery** ([`Collector::recover`], on the service's start) appends
+//! and closes nothing it cannot fence: `RESUME` for each journal left open,
+//! the run open again when it is of this load's epoch, `EPOCHLOST` (and no
+//! `CLOSE`, ever) when it is not; a registered run with no journal is named
+//! in the status log. A resumed or lost run is incomplete for good.
 //!
 //! The collector reads the sensor through a [`Source`]: [`Live`] for a
 //! loaded sensor, or a test's own.
@@ -61,8 +89,10 @@
 //! | `Open` | epoch u64, slot u64, role u32, 0 u32, recursion misses u64, the enrollment counters ([`RunCounters`], 6 × u64) |
 //! | `Counters` | epoch u64, recursion misses u64, decoder errors u64, queue drops u64, the counters (6 × u64) |
 //! | `Reject` | reason u32 ([`Reject`]), 0 u32, the record's bytes (at most [`RECORD_LEN`]) |
-//! | `Isolate` | action u32 ([`Isolation`]), state u32 (1: requested), cause u32 (the gap reason, or 0x100 + the reject reason), 0 u32 |
-//! | `Close` detail | ASCII words: `basis=live-zero epoch=… seq=… admitted=… rejected=… gaps=…` |
+//! | `Isolate` | action u32 ([`Isolation`]), state u32 (1: requested), cause u32 (the gap reason, 0x100 + the reject reason, or a [`cause`]), 0 u32 |
+//! | `End` | empty |
+//! | `EpochLost` | the run's epoch u64 (0 if unknown), the epoch of the load that found it lost u64 |
+//! | `Close` detail | ASCII words: `basis=live-zero epoch=… seq=… admitted=… rejected=… gaps=… drained=0\|1` |
 //!
 //! The counters are, in order: `seq`, `live`, `loss_reserve`,
 //! `loss_insert`, `stage2_missed`, `refuse_storage`.
@@ -74,9 +104,10 @@ use std::time::{Duration, Instant};
 
 use aya::maps::{Map, MapData, RingBuf};
 
-use super::journal::{Closure, Error, Failure, Gap, GapReason, Journals, Kind, RunId};
+use super::journal::{self, Closure, Error, Failure, Gap, GapReason, Journals, Kind, RunId, Scan};
 use super::load::{Misses, Sensor};
 use super::origin::{MAX_RUN, Origins, RunCounters};
+use super::registry::{Registration, State};
 
 /// The length of a sensor record (`struct ev`).
 pub const RECORD_LEN: usize = 152;
@@ -506,6 +537,18 @@ pub trait Source {
     /// `false` is not an empty ring: a busy record (reserved, not yet
     /// committed) at the consumer position stops it too.
     fn positions(&self) -> RingPositions;
+    /// The epoch of the sensor load this source reads.
+    fn epoch(&self) -> u64;
+    /// The closure fence of slot `slot`, whose claim `holder` (the root's
+    /// pidfs inode) must still hold: its counters read twice under the
+    /// enrollment lock, the second returned when both show a live count of
+    /// 0 ([`super::origin::Origins::closure_of`]); `None` while a task of
+    /// the run lives or the claim is another's.
+    ///
+    /// # Errors
+    ///
+    /// When the counters or the claim cannot be read.
+    fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>>;
 }
 
 /// A ring buffer's consumer and producer positions, in bytes since the
@@ -603,6 +646,16 @@ impl Source for Live<'_> {
     fn misses(&self) -> io::Result<Vec<Misses>> {
         self.sensor
             .recursion_misses()
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn epoch(&self) -> u64 {
+        self.sensor.epoch()
+    }
+
+    fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>> {
+        self.origins
+            .closure_of(slot, holder)
             .map_err(|e| io::Error::other(e.to_string()))
     }
 
@@ -817,6 +870,34 @@ pub fn decode_reject(p: &[u8]) -> Option<(Reject, &[u8])> {
     Some((Reject::from_code(le_u32(p, 0))?, &p[8..]))
 }
 
+/// The causes of an isolation request that are neither a gap reason nor
+/// `0x100` + a reject reason.
+pub mod cause {
+    /// The run's journal was resumed after the collector stopped
+    /// ([`super::Collector::recover`]).
+    pub const RESUMED: u32 = 0x200;
+    /// The run's epoch is lost ([`super::Collector::recover`]).
+    pub const EPOCH_LOST: u32 = 0x201;
+}
+
+/// The payload of a [`Kind::EpochLost`]: the run's epoch (0 when neither
+/// its registration nor its `OPEN` could be read) and the epoch of the
+/// load that found it lost.
+#[must_use]
+pub fn encode_epoch_lost(lost: u64, now: u64) -> Vec<u8> {
+    let mut p = Vec::with_capacity(16);
+    p.extend_from_slice(&lost.to_le_bytes());
+    p.extend_from_slice(&now.to_le_bytes());
+    p
+}
+
+/// The two epochs of a [`Kind::EpochLost`] payload, if it is a
+/// well-formed one.
+#[must_use]
+pub fn decode_epoch_lost(p: &[u8]) -> Option<(u64, u64)> {
+    (p.len() == 16).then(|| (le_u64(p, 0), le_u64(p, 8)))
+}
+
 /// The payload of a [`Kind::Isolate`] request.
 #[must_use]
 pub fn encode_isolate(action: Isolation, cause: u32) -> Vec<u8> {
@@ -934,6 +1015,11 @@ impl SeqSet {
 #[derive(Debug)]
 struct Slot {
     id: RunId,
+    role: Role,
+    /// The root's pidfs inode: the slot's claim, checked at closure.
+    holder: u64,
+    /// The supervisor ended the run.
+    ended: bool,
     start: u64,
     seq: SeqSet,
     /// The counters last checked (at registration, the enrollment's).
@@ -948,6 +1034,67 @@ struct Slot {
     gaps: u64,
     /// The isolation request was made.
     isolated: bool,
+}
+
+/// What [`Collector::recover`] found on disk and did, by run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Runs of this load's epoch whose journal was not closed: resumed
+    /// (`RESUME`) and open again in this collector, to close at their
+    /// fence. None of them closes complete.
+    pub resumed: Vec<RunId>,
+    /// Runs whose journal was not closed and that cannot be fenced through
+    /// this load (another epoch, or no registration to hold the claim):
+    /// resumed, marked `EPOCHLOST` and left without `CLOSE`.
+    pub epoch_lost: Vec<RunId>,
+    /// Registered runs with no journal, or whose journal cannot be read: a
+    /// status-log line names each (`NO-JOURNAL`, `RECOVER-UNREADABLE`).
+    pub unjournaled: Vec<RunId>,
+    /// Runs whose journal is closed: nothing is written.
+    pub closed: Vec<RunId>,
+    /// Runs an earlier recovery marked `EPOCHLOST`: nothing is written.
+    pub settled: Vec<RunId>,
+}
+
+/// A run of a slot in this epoch that is not open in this collector: its
+/// numbers are (`start`, `fence`]. `fence` is `None` when it cannot be
+/// known (a run registered with no journal, a lost run, a close detail
+/// that does not read): such a run may own any number above its start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Generation {
+    id: RunId,
+    start: u64,
+    fence: Option<u64>,
+}
+
+impl Generation {
+    fn may_own(&self, seq: u64) -> bool {
+        seq > self.start && self.fence.is_none_or(|f| seq <= f)
+    }
+}
+
+/// Who may own a record that is not the open run's on its slot
+/// ([`Collector::owners`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Owners {
+    /// The runs of the slot whose interval may hold its number.
+    Held(Vec<RunId>),
+    /// No interval holds it: every run of the slot that is not open (and
+    /// the open run too) may.
+    Unbound(Vec<RunId>),
+    /// No run of the slot is known, open or not.
+    Unknown,
+}
+
+/// The fence's sequence counter in a collector `CLOSE` detail
+/// ([`close_detail`]), if it reads as one.
+fn detail_seq(detail: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(detail).ok()?;
+    let mut words = text.split(' ');
+    if words.next()? != "basis=live-zero" {
+        return None;
+    }
+    words.find_map(|w| w.strip_prefix("seq=")?.parse().ok())
 }
 
 /// What the collector counted, for the service's status.
@@ -999,6 +1146,22 @@ pub enum CollectError {
     Config(&'static str),
     /// The recursion misses could not be read at registration.
     MissesRead,
+    /// The supervisor has not ended the run: it does not close yet.
+    NotEnded(u64),
+    /// The source reads another load than the collector's: no fence of
+    /// the run's own epoch can be read through it.
+    Epoch {
+        /// The collector's epoch.
+        ours: u64,
+        /// The source's.
+        source: u64,
+    },
+    /// The closure fence could not be read.
+    Fence(String),
+    /// [`Collector::recover`] was called with runs already open.
+    Recovered,
+    /// The journal directory could not be listed at recovery.
+    Listing(String),
 }
 
 impl From<Error> for CollectError {
@@ -1019,6 +1182,14 @@ impl std::fmt::Display for CollectError {
             Self::Journal(e) => write!(f, "{e}"),
             Self::Config(name) => write!(f, "collector setting {name} is out of range"),
             Self::MissesRead => write!(f, "the recursion misses could not be read"),
+            Self::NotEnded(s) => write!(f, "slot {s}: the supervisor has not ended the run"),
+            Self::Epoch { ours, source } => write!(
+                f,
+                "the collector is of epoch {ours:016x} and the source of {source:016x}"
+            ),
+            Self::Fence(e) => write!(f, "the closure fence could not be read: {e}"),
+            Self::Recovered => write!(f, "recovery runs before any run is registered"),
+            Self::Listing(e) => write!(f, "the journal directory cannot be listed: {e}"),
         }
     }
 }
@@ -1032,9 +1203,13 @@ pub struct Collector {
     cfg: Config,
     journals: Journals,
     open: BTreeMap<u64, Slot>,
-    /// Slots of runs closed in this load, until the slot is registered
-    /// again.
-    closed: BTreeMap<u64, RunId>,
+    /// Every run of this epoch the collector knows that is not open here,
+    /// by slot: closed ones with their sequence interval, and those whose
+    /// interval is uncertain (see [`Generation`]). Records are routed to
+    /// them by sequence number ([`Collector::route_closed`]).
+    closed: BTreeMap<u64, Vec<Generation>>,
+    /// Runs named by a `LATE-UNROUTED` status line already.
+    late_unrouted: BTreeSet<RunId>,
     queue: VecDeque<Vec<u8>>,
     misses: BTreeMap<String, u64>,
     pending_decoder: u64,
@@ -1071,6 +1246,7 @@ impl Collector {
             journals,
             open: BTreeMap::new(),
             closed: BTreeMap::new(),
+            late_unrouted: BTreeSet::new(),
             queue: VecDeque::new(),
             misses: misses.iter().map(|m| (m.name.clone(), m.misses)).collect(),
             pending_decoder: 0,
@@ -1106,9 +1282,12 @@ impl Collector {
     }
 
     /// Registers run `id` on sensor slot `slot`, enrolled with `enrolled`
-    /// (the counters [`super::origin::Enrolled::counters`] returned), and
-    /// creates its journal with an [`Open`] record. Call it before the
-    /// run's root is released.
+    /// (the counters [`super::origin::Enrolled::counters`] returned) and
+    /// claimed by the root with pidfs inode `holder`
+    /// ([`super::origin::Origin::pidfs`]): writes its registration
+    /// ([`super::registry`]) durably, then creates its journal with an
+    /// [`Open`] record. Call it before the run's root is released: when it
+    /// returns, the run is on disk.
     ///
     /// First it ends the interval before the run: one [`Collector::poll`]
     /// turn drains the ring, so undecodable, partial and unknown-run
@@ -1126,12 +1305,18 @@ impl Collector {
     /// [`CollectError::SlotOpen`] when the slot holds an open run,
     /// [`CollectError::MissesRead`] when the recursion misses cannot be
     /// read, [`CollectError::Journal`] with the journal's error
-    /// ([`Error::RunOpen`] or [`Error::Exists`] when `id` has a journal).
+    /// ([`Error::RunOpen`] or [`Error::Exists`] when `id` has a journal or
+    /// a registration).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the run's identity, claim and enrollment, and the source"
+    )]
     pub fn register(
         &mut self,
         slot: u64,
         id: RunId,
         role: Role,
+        holder: u64,
         enrolled: &RunCounters,
         src: &mut dyn Source,
         now: Instant,
@@ -1142,6 +1327,9 @@ impl Collector {
         if self.open.contains_key(&slot) {
             return Err(CollectError::SlotOpen(slot));
         }
+        if let Some(f) = self.journals.failure() {
+            return Err(CollectError::Journal(Error::Failed(f)));
+        }
         // Ring loss and misses up to now are charged to the runs open
         // before this one, and the misses baseline moves to them: neither
         // is the new run's.
@@ -1150,6 +1338,26 @@ impl Collector {
         }
         let misses = src.misses().map_err(|_| CollectError::MissesRead)?;
         self.check_misses(&misses);
+        // The registration is on disk before the journal: a run whose
+        // journal never got made is still known, and reported incomplete.
+        let reg = Registration {
+            run: id,
+            epoch: self.epoch,
+            slot,
+            role,
+            holder,
+            start: enrolled.seq,
+            state: State::Open,
+        };
+        // A run id is used once: an earlier run's registration is never
+        // overwritten (one that cannot be read counts as there).
+        if !matches!(
+            (self.journals.registration(id), self.journals.read_run(id)),
+            (Ok(None), Ok(None))
+        ) {
+            return Err(CollectError::Journal(Error::Exists(id)));
+        }
+        self.journals.put_registration(id, &reg.encode())?;
         self.journals.create(id)?;
         let open = Open {
             epoch: self.epoch,
@@ -1159,11 +1367,13 @@ impl Collector {
             counters: *enrolled,
         };
         self.journals.append(id, Kind::Open, &open.encode())?;
-        self.closed.remove(&slot);
         self.open.insert(
             slot,
             Slot {
                 id,
+                role,
+                holder,
+                ended: false,
                 start: enrolled.seq,
                 seq: SeqSet::new(enrolled.seq),
                 last: *enrolled,
@@ -1182,7 +1392,7 @@ impl Collector {
     /// Moves records from the ring into the queue until the ring is empty
     /// or `max` were read. A record that does not decode is counted for
     /// every open run; one that finds the queue full is dropped and
-    /// counted for its run (every open run when the run is unknown).
+    /// charged by the rule that routes records ([`Self::drop_record`]).
     /// Returns the records read.
     pub fn fill(&mut self, src: &mut dyn Source, max: usize) -> usize {
         let mut n = 0;
@@ -1210,15 +1420,49 @@ impl Collector {
             };
             if self.queue.len() >= self.cfg.queue {
                 self.stats.queue_drops += 1;
-                match self.open.get_mut(&rec.run) {
-                    Some(r) if rec.epoch == self.epoch => r.drops += 1,
-                    _ => self.pending_drops += 1,
-                }
+                self.drop_record(&rec, &bytes);
                 continue;
             }
             self.queue.push_back(bytes);
         }
         n
+    }
+
+    /// Charges a record the full queue dropped by the rule [`Self::admit`]
+    /// routes by. A number above the open run's start is that run's drop.
+    /// Otherwise the runs of the slot that may own it get it as a late
+    /// event (the record is known, so the run's journal refuses it and
+    /// logs it as it would after the queue); when no known run may own it,
+    /// every run of the slot gets it and the open run a drop. A record of
+    /// another epoch, or of a slot with no run known, is a drop for every
+    /// open run.
+    fn drop_record(&mut self, rec: &SensorRecord, bytes: &[u8]) {
+        if rec.epoch != self.epoch {
+            self.pending_drops += 1;
+            return;
+        }
+        if let Some(r) = self.open.get_mut(&rec.run)
+            && rec.seq > r.start
+        {
+            r.drops += 1;
+            return;
+        }
+        match self.owners(rec) {
+            Owners::Held(ids) => {
+                for id in ids {
+                    self.late(id, bytes);
+                }
+            }
+            Owners::Unbound(ids) => {
+                for id in ids {
+                    self.late(id, bytes);
+                }
+                if let Some(r) = self.open.get_mut(&rec.run) {
+                    r.drops += 1;
+                }
+            }
+            Owners::Unknown => self.pending_drops += 1,
+        }
     }
 
     /// Admits or rejects up to `max` queued records. Returns how many were
@@ -1245,14 +1489,11 @@ impl Collector {
             self.reject_all(Reject::Epoch, bytes);
             return;
         }
-        if !self.open.contains_key(&rec.run) {
-            if let Some(&id) = self.closed.get(&rec.run) {
-                self.stats.late += 1;
-                // Refused by the journal: a LATE-EVENT line and a marker.
-                let _ = self.journals.append(id, Kind::Event, bytes);
-                return;
-            }
-            self.reject_all(Reject::UnknownRun, bytes);
+        // A number at or below the open run's start is not that run's: it
+        // is routed to the slot's other runs of this epoch by number.
+        let open_start = self.open.get(&rec.run).map(|r| r.start);
+        if open_start.is_none_or(|start| rec.seq <= start) {
+            self.route_closed(&rec, bytes);
             return;
         }
         let Ok(counter) = src.counters(rec.run).map(|c| c.seq) else {
@@ -1281,6 +1522,71 @@ impl Collector {
         let id = r.id;
         self.stats.admitted += 1;
         let _ = self.journals.append(id, Kind::Event, bytes);
+    }
+
+    /// The runs that may own a record of this epoch whose number is not
+    /// the open run's (if any) on its slot: the runs of the slot whose
+    /// interval may hold the number; or, when none may, every run of the
+    /// slot (the binding is not known, so all fail); or, with no run of
+    /// the slot known and none open, nobody known.
+    fn owners(&self, rec: &SensorRecord) -> Owners {
+        let gens = self.closed.get(&rec.run).map_or(&[][..], Vec::as_slice);
+        let held: Vec<RunId> = gens
+            .iter()
+            .filter(|g| g.may_own(rec.seq))
+            .map(|g| g.id)
+            .collect();
+        if !held.is_empty() {
+            Owners::Held(held)
+        } else if gens.is_empty() && !self.open.contains_key(&rec.run) {
+            Owners::Unknown
+        } else {
+            Owners::Unbound(gens.iter().map(|g| g.id).collect())
+        }
+    }
+
+    /// Routes a record of this epoch that is not the open run's (if any)
+    /// on its slot, by [`Self::owners`]. The runs that may own its number
+    /// get it as a late event: the journal refuses it and logs `LATE-EVENT`
+    /// with a marker, and a run whose journal cannot take that (none, or
+    /// let go) gets a `LATE-UNROUTED` status line. When no known run may
+    /// own it (a number in a gap between runs, or below them all), it fails
+    /// closed: every run of the slot gets it as late, and the open run, if
+    /// any, a rejection. With no run known on the slot at all, it is a
+    /// record of an unknown run, rejected in every open run.
+    fn route_closed(&mut self, rec: &SensorRecord, bytes: &[u8]) {
+        match self.owners(rec) {
+            Owners::Held(ids) => {
+                for id in ids {
+                    self.late(id, bytes);
+                }
+            }
+            Owners::Unbound(ids) => {
+                for id in ids {
+                    self.late(id, bytes);
+                }
+                if self.open.contains_key(&rec.run) {
+                    self.reject(rec.run, Reject::BeforeStart, bytes);
+                }
+            }
+            Owners::Unknown => self.reject_all(Reject::UnknownRun, bytes),
+        }
+    }
+
+    /// A record for run `id`, which is not open here: a late event.
+    fn late(&mut self, id: RunId, bytes: &[u8]) {
+        self.stats.late += 1;
+        match self.journals.append(id, Kind::Event, bytes) {
+            // Refused by the journal: a LATE-EVENT line and a marker; or
+            // the journals failed, which no run survives complete.
+            Err(Error::LateEvent(_) | Error::Failed(_)) => {}
+            _ => {
+                if self.late_unrouted.insert(id) {
+                    self.journals
+                        .status_line(&format!("LATE-UNROUTED run={id}"));
+                }
+            }
+        }
     }
 
     fn reject(&mut self, slot: u64, reason: Reject, bytes: &[u8]) {
@@ -1546,51 +1852,122 @@ impl Collector {
         }
     }
 
-    /// Closes the run on `slot` at its closure fence `fence` (the
-    /// counters [`super::origin::Origins::closure`] returned, live 0):
-    /// drains the ring, checks every loss counter against the fence, calls
-    /// each number up to the fence's counter that was not seen a hole, and
-    /// closes the journal. The run closes complete only when nothing of it
-    /// was lost or rejected.
+    /// The supervisor's end of the run on `slot`: its root has exited.
+    /// The registration is rewritten with `state=ended` (durably) and the
+    /// journal gets [`Kind::End`]. A run closes only after it.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Slot`] when no run is open on `slot`;
+    /// [`CollectError::Journal`] when the registration cannot be written.
+    pub fn end(&mut self, slot: u64) -> Result<(), CollectError> {
+        let epoch = self.epoch;
+        let Some(r) = self.open.get_mut(&slot) else {
+            return Err(CollectError::Slot(slot));
+        };
+        if r.ended {
+            return Ok(());
+        }
+        let reg = Registration {
+            run: r.id,
+            epoch,
+            slot,
+            role: r.role,
+            holder: r.holder,
+            start: r.start,
+            state: State::Ended,
+        };
+        let id = r.id;
+        self.journals.put_registration(id, &reg.encode())?;
+        if let Some(r) = self.open.get_mut(&slot) {
+            r.ended = true;
+        }
+        let _ = self.journals.append(id, Kind::End, &[]);
+        Ok(())
+    }
+
+    /// Closes the run on `slot` (S08's closure, §14.14): only after the
+    /// supervisor's end ([`Collector::end`]), and only when the sensor's
+    /// live count for the run is 0 in the run's own epoch, read through
+    /// `src` ([`Source::closure`], with the run's claim). Then it drains
+    /// the ring, reads the counters again as the fence (the sequence
+    /// counter there is the run's last number), checks every loss counter
+    /// against it, calls each number up to the fence's counter that was not
+    /// seen a hole, and closes the journal. The run closes complete only
+    /// when nothing of it was lost or rejected. An empty cgroup is never
+    /// closure: a task that left the run's cgroup still counts as live.
+    ///
+    /// Until the live count is 0 it returns [`CollectError::Live`] and
+    /// changes nothing but what the drain read; the caller polls and tries
+    /// again.
     ///
     /// # Errors
     ///
     /// [`CollectError::Slot`] when no run is open on `slot`,
-    /// [`CollectError::Live`] when the fence's live count is not 0 (nothing
-    /// is done then), or [`CollectError::Journal`] with the journal's error.
+    /// [`CollectError::NotEnded`] before the supervisor's end,
+    /// [`CollectError::Epoch`] when `src` reads another load,
+    /// [`CollectError::Live`] while a task of the run lives (or the claim
+    /// is another's), [`CollectError::Fence`] when the fence cannot be
+    /// read, or [`CollectError::Journal`] with the journal's error.
     pub fn close(
         &mut self,
         slot: u64,
-        fence: &RunCounters,
         src: &mut dyn Source,
         now: Instant,
     ) -> Result<Closure, CollectError> {
-        if !self.open.contains_key(&slot) {
+        let Some(r) = self.open.get(&slot) else {
             return Err(CollectError::Slot(slot));
+        };
+        if !r.ended {
+            return Err(CollectError::NotEnded(slot));
         }
-        if fence.live != 0 {
-            return Err(CollectError::Live {
-                slot,
-                live: fence.live,
+        let holder = r.holder;
+        if src.epoch() != self.epoch {
+            return Err(CollectError::Epoch {
+                ours: self.epoch,
+                source: src.epoch(),
             });
         }
-        // The run's records, and every global loss raised before the fence
-        // (undecodable, partial and unknown-run records, queue drops,
-        // recursion misses), were in the ring or the counters when the fence
-        // was read, so they lie before the producer position read now.
-        // Drain until the consumer reaches that position (each turn ends
-        // with a check, which charges the pending global losses and the
-        // misses), within the close drain. Neither seeing every number of
-        // the run nor the ring giving no record is enough: global loss may
-        // sit behind the run's last record or behind a busy one. What
-        // other runs write after the snapshot does not hold closure up.
-        // When the drain runs out first, the run is incomplete.
+        let live = |src: &dyn Source| src.counters(slot).map_or(u64::MAX, |c| c.live);
+        match src.closure(slot, holder) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(CollectError::Live {
+                    slot,
+                    live: live(src),
+                });
+            }
+            Err(e) => return Err(CollectError::Fence(e.to_string())),
+        }
+        // The run's records, and every global loss raised before the live
+        // count reached 0 (undecodable, partial and unknown-run records,
+        // queue drops, recursion misses), were in the ring or the counters
+        // then, so they lie before the producer position read now. Drain
+        // until the consumer reaches that position (each turn ends with a
+        // check, which charges the pending global losses and the misses),
+        // within the close drain. Neither seeing every number of the run
+        // nor the ring giving no record is enough: global loss may sit
+        // behind the run's last record or behind a busy one. What other
+        // runs write after does not hold closure up. When the drain runs
+        // out first, the run is incomplete.
         let drained = self.drain_to(src, now, self.cfg.close_drain);
+        // The fence: read after the drain, live still 0, the claim still
+        // the run's.
+        let fence = match src.closure(slot, holder) {
+            Ok(Some(f)) => f,
+            Ok(None) => {
+                return Err(CollectError::Live {
+                    slot,
+                    live: live(src),
+                });
+            }
+            Err(e) => return Err(CollectError::Fence(e.to_string())),
+        };
         if !drained {
             self.stats.close_undrained += 1;
             self.gap(slot, gap::CLOSE_UNDRAINED, 1);
         }
-        self.check_counters(slot, fence);
+        self.check_counters(slot, &fence);
         let holes = self
             .open
             .get_mut(&slot)
@@ -1606,8 +1983,251 @@ impl Collector {
         let detail = close_detail(
             self.epoch, fence.seq, r.admitted, r.rejected, r.gaps, drained,
         );
-        self.closed.insert(slot, id);
+        self.closed.entry(slot).or_default().push(Generation {
+            id,
+            start: r.start,
+            fence: Some(fence.seq),
+        });
         Ok(self.journals.close(id, complete, detail.as_bytes())?)
+    }
+
+    /// Recovery on the service's start, before any run is registered
+    /// (S08's recovery rule, §14.14). It closes nothing and repairs
+    /// nothing; it appends. For each run with a registration or a journal
+    /// in the journal directory:
+    ///
+    /// - no journal (or one that cannot be read): a `NO-JOURNAL` (or
+    ///   `RECOVER-UNREADABLE`) status-log line names it, so the evaluator
+    ///   reports it incomplete;
+    /// - a journal ending in `CLOSE`: nothing. A run of this epoch is
+    ///   remembered by slot, so a record of it still in the ring is a late
+    ///   event, not a rejection in every open run;
+    /// - a journal with `EPOCHLOST` (an earlier recovery's): nothing;
+    /// - any other journal is resumed: the torn tail cut and `RESUME`
+    ///   appended ([`Journals::resume`]). A run of this load's epoch with a
+    ///   registration, read through a source of the same epoch, is open
+    ///   again: its numbers seen are read back from its journal, so the
+    ///   records the stopped collector had read and not written become
+    ///   holes, and it closes at its fence, incomplete. Any other run
+    ///   cannot be fenced: it gets `EPOCHLOST` and stays without `CLOSE`.
+    ///
+    /// Each resumed or lost run gets an isolation request (cause
+    /// [`cause::RESUMED`] or [`cause::EPOCH_LOST`]), as for a first loss.
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Recovered`] when a run is open already,
+    /// [`CollectError::Listing`] when the directory cannot be listed,
+    /// [`CollectError::Journal`] when a journal cannot be resumed or
+    /// written (the journals' sticky failure).
+    pub fn recover(&mut self, src: &dyn Source, now: Instant) -> Result<Recovery, CollectError> {
+        if !self.open.is_empty() {
+            return Err(CollectError::Recovered);
+        }
+        let disk = self
+            .journals
+            .on_disk()
+            .map_err(|e| CollectError::Listing(e.to_string()))?;
+        let mut out = Recovery::default();
+        let runs: BTreeSet<RunId> = disk.registered.union(&disk.journaled).copied().collect();
+        for run in runs {
+            let reg = self.registration_of(run);
+            let scan = match self.journals.read_run(run) {
+                Ok(Some(s)) => s,
+                Ok(None) => {
+                    self.journals.status_line(&format!("NO-JOURNAL run={run}"));
+                    out.unjournaled.push(run);
+                    self.remember(run, reg, None, None);
+                    continue;
+                }
+                Err(e) => {
+                    self.journals.status_line(&format!(
+                        "RECOVER-UNREADABLE run={run} errno={}",
+                        e.raw_os_error().unwrap_or(libc::EIO)
+                    ));
+                    out.unjournaled.push(run);
+                    self.remember(run, reg, None, None);
+                    continue;
+                }
+            };
+            let open = scan
+                .records
+                .first()
+                .filter(|r| r.kind == Kind::Open)
+                .and_then(|r| Open::decode(&r.payload));
+            if let Some(close) = scan.records.last().and_then(journal::Record::close) {
+                let fence = detail_seq(&close.detail);
+                self.remember(run, reg, open, fence);
+                out.closed.push(run);
+                continue;
+            }
+            if scan.records.iter().any(|r| r.kind == Kind::EpochLost) {
+                self.remember(run, reg, open, None);
+                out.settled.push(run);
+                continue;
+            }
+            self.journals.resume(run)?;
+            let fenceable = reg.filter(|r| {
+                r.epoch == self.epoch
+                    && src.epoch() == self.epoch
+                    && r.slot != 0
+                    && r.slot < MAX_RUN
+                    && !self.open.contains_key(&r.slot)
+                    && open.is_none_or(|o| o.epoch == r.epoch && o.slot == r.slot)
+            });
+            if let Some(r) = fenceable {
+                self.adopt(&r, open.as_ref(), &scan, now);
+                self.isolate(r.slot, cause::RESUMED);
+                out.resumed.push(run);
+            } else {
+                let lost = reg
+                    .map(|r| r.epoch)
+                    .or_else(|| open.map(|o| o.epoch))
+                    .unwrap_or(0);
+                self.lose(run, lost)?;
+                self.remember(run, reg, open, None);
+                out.epoch_lost.push(run);
+            }
+        }
+        self.journals.flush_all();
+        if let Some(f) = self.journals.failure() {
+            return Err(CollectError::Journal(Error::Failed(f)));
+        }
+        Ok(out)
+    }
+
+    /// Keeps `run`, not open here, as a run of its slot when it is of this
+    /// epoch by its registration or else its `OPEN`, with its numbers from
+    /// its start to `fence` (`None`: not known). A run neither names is
+    /// incomplete already (a status-log line or its journal says so).
+    fn remember(
+        &mut self,
+        run: RunId,
+        reg: Option<Registration>,
+        open: Option<Open>,
+        fence: Option<u64>,
+    ) {
+        let (epoch, slot, start) = match (reg, open) {
+            (Some(r), _) => (r.epoch, r.slot, r.start),
+            (None, Some(o)) => (o.epoch, o.slot, o.counters.seq),
+            (None, None) => return,
+        };
+        // The registration and the OPEN must agree; if not, the bound
+        // above is not known.
+        let fence = fence.filter(|_| {
+            open.is_none_or(|o| o.epoch == epoch && o.slot == slot && o.counters.seq == start)
+        });
+        if epoch != self.epoch {
+            return;
+        }
+        self.closed.entry(slot).or_default().push(Generation {
+            id: run,
+            start,
+            fence,
+        });
+    }
+
+    /// `run`'s registration, if it has one that reads whole; a status-log
+    /// line names a run whose registration is there and does not.
+    fn registration_of(&mut self, run: RunId) -> Option<Registration> {
+        match self.journals.registration(run) {
+            Ok(None) => None,
+            Ok(Some(b)) => {
+                let r = Registration::decode(&b).filter(|r| r.run == run);
+                if r.is_none() {
+                    self.journals
+                        .status_line(&format!("REGISTRATION-BAD run={run}"));
+                }
+                r
+            }
+            Err(e) => {
+                self.journals.status_line(&format!(
+                    "REGISTRATION-UNREADABLE run={run} errno={}",
+                    e.raw_os_error().unwrap_or(libc::EIO)
+                ));
+                None
+            }
+        }
+    }
+
+    /// Marks the resumed `run`, of epoch `lost`, as lost: `EPOCHLOST`, a
+    /// status-log line, the isolation request, and its journal let go
+    /// without `CLOSE`.
+    fn lose(&mut self, run: RunId, lost: u64) -> Result<(), CollectError> {
+        self.journals
+            .append(run, Kind::EpochLost, &encode_epoch_lost(lost, self.epoch))?;
+        self.journals.status_line(&format!(
+            "EPOCHLOST run={run} epoch={lost:016x} now={:016x}",
+            self.epoch
+        ));
+        if self.cfg.isolation != Isolation::None {
+            self.journals.append(
+                run,
+                Kind::Isolate,
+                &encode_isolate(self.cfg.isolation, cause::EPOCH_LOST),
+            )?;
+            self.isolations.push(run);
+        }
+        self.journals.release(run)?;
+        Ok(())
+    }
+
+    /// Opens the run of registration `r` again from its resumed journal:
+    /// the numbers its events hold are seen, its counters are the last
+    /// snapshot's (or its enrollment's), and its markers are counted.
+    fn adopt(&mut self, r: &Registration, open: Option<&Open>, scan: &Scan, now: Instant) {
+        let mut last = open.map_or_else(
+            || {
+                let mut c = RunCounters::default();
+                c.seq = r.start;
+                c
+            },
+            |o| o.counters,
+        );
+        let mut seq = SeqSet::new(r.start);
+        let (mut admitted, mut rejected, mut gaps) = (0, 0, 0);
+        let mut ended = r.state == State::Ended;
+        for rec in &scan.records {
+            match rec.kind {
+                Kind::Event => {
+                    if let Ok(e) = SensorRecord::decode(&rec.payload)
+                        && e.epoch == self.epoch
+                        && e.run == r.slot
+                        && seq.take(e.seq, now) == Taken::New
+                    {
+                        admitted += 1;
+                    }
+                }
+                Kind::Reject => rejected += 1,
+                Kind::Gap => gaps += 1,
+                Kind::End => ended = true,
+                Kind::Counters => {
+                    if let Some(snap) = Snapshot::decode(&rec.payload) {
+                        last = snap.counters;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.open.insert(
+            r.slot,
+            Slot {
+                id: r.run,
+                role: r.role,
+                holder: r.holder,
+                ended,
+                start: r.start,
+                seq,
+                last,
+                journaled: None,
+                drops: 0,
+                drops_gapped: 0,
+                admitted,
+                rejected,
+                gaps,
+                isolated: false,
+            },
+        );
     }
 
     /// Ends the collector: a [`Kind::Stop`] in every run still open, then
