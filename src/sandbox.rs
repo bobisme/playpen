@@ -2566,9 +2566,10 @@ pub(crate) fn close_fds_except(keep: &[RawFd]) -> Result<(), String> {
         .filter(|fd| !keep.contains(fd))
         .collect();
     for fd in fds {
-        // SAFETY: only called in W and in the DNS stub, which never again
-        // use, or drop, any of the objects they inherited that own these
-        // descriptors: both end with `_exit`. The listing's own descriptor
+        // SAFETY: only called in W, in the DNS stub, and in K and V of the
+        // VMM's jail (crate::vmm_jail), which never again use, or drop, any
+        // of the objects they inherited that own these descriptors: each
+        // ends with `_exit` (V with `exec` or `_exit`). The listing's own descriptor
         // is closed already; closing its number again fails with EBADF.
         unsafe { libc::close(fd) };
     }

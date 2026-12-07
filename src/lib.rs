@@ -56,5 +56,6 @@ mod suggest;
 mod terminal_relay;
 pub mod tools;
 pub mod tripwire;
+pub mod vmm_jail;
 pub mod vsock;
 pub mod workspace;

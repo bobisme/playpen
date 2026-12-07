@@ -236,6 +236,72 @@ pub fn program() -> Result<Vec<Insn>, String> {
     ))
 }
 
+/// `TUNSETPERSIST` as the kernel reads the request: its low 32 bits.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the request number fits in 32 bits on every libc"
+)]
+const TUNSETPERSIST: u32 = libc::TUNSETPERSIST as u32;
+
+/// `PR_SET_PDEATHSIG` as the kernel reads `prctl`'s option: an `int`.
+const PR_SET_PDEATHSIG: u32 = libc::PR_SET_PDEATHSIG as u32;
+
+/// The VMM's own filter (docs/sandbox-plan.md 11.1; bn-1svk).
+///
+/// Another architecture is killed, the x32 call range gets `ENOSYS`,
+/// `ioctl(TUNSETPERSIST)` and `prctl(PR_SET_PDEATHSIG)` get `EPERM`,
+/// everything else is allowed and left to the VMM's own filters.
+///
+/// The jail arms the VMM's parent-death signal (`SIGKILL`) before this
+/// filter; with `PR_SET_PDEATHSIG` refused, whatever its signal, the VMM
+/// can neither clear it nor swap it for one it ignores, and dies with its
+/// keeper (review cr-i38723). Reading the setting (`PR_GET_PDEATHSIG`)
+/// stays allowed.
+///
+/// x32 shares `AUDIT_ARCH_X86_64` and has an `ioctl` of its own (512 + 2
+/// with the x32 bit), which reaches the TUN driver's compat ioctl: without
+/// the range check it would pass (review cr-i38723).
+///
+/// A process that may attach to a persistent TAP may also clear its
+/// persistence, with no capability check, and the device goes when the
+/// descriptor closes (plan 14.5). The filter does not depend on the VMM's
+/// own list naming the call.
+///
+/// # Errors
+/// On an architecture this module has no table for.
+#[cfg(target_arch = "x86_64")]
+pub fn tunsetpersist_program() -> Result<Vec<Insn>, String> {
+    Ok(vec![
+        ins(LD_W_ABS, 0, 0, OFF_ARCH),
+        ins(JMP_JEQ_K, 1, 0, AUDIT_ARCH),
+        ins(RET_K, 0, 0, RET_KILL_PROCESS),
+        ins(LD_W_ABS, 0, 0, OFF_NR),
+        ins(JMP_JGE_K, 0, 1, X32_BIT),
+        ins(RET_K, 0, 0, errno(libc::ENOSYS)),
+        ins(JMP_JEQ_K, 0, 3, nr(libc::SYS_ioctl)),
+        ins(LD_W_ABS, 0, 0, off_arg_lo(1)),
+        ins(JMP_JEQ_K, 0, 5, TUNSETPERSIST),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
+        ins(JMP_JEQ_K, 0, 3, nr(libc::SYS_prctl)),
+        ins(LD_W_ABS, 0, 0, off_arg_lo(0)),
+        ins(JMP_JEQ_K, 0, 1, PR_SET_PDEATHSIG),
+        ins(RET_K, 0, 0, errno(libc::EPERM)),
+        ins(RET_K, 0, 0, RET_ALLOW),
+    ])
+}
+
+/// The VMM's own filter for this architecture.
+///
+/// # Errors
+/// Always here: the VMM's jail runs only on x86_64.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn tunsetpersist_program() -> Result<Vec<Insn>, String> {
+    Err(format!(
+        "the VMM's jail has no system call filter for {}; it runs only on x86_64",
+        std::env::consts::ARCH
+    ))
+}
+
 /// Installs `program` on every thread of this process.
 ///
 /// `no_new_privs` must be set already (it is, in X).
@@ -369,6 +435,97 @@ mod tests {
             std::mem::size_of::<Insn>(),
             std::mem::size_of::<libc::sock_filter>()
         );
+    }
+
+    /// The VMM's filter: only `ioctl(TUNSETPERSIST)` is refused, read on
+    /// the low 32 bits as the kernel does; other ioctls (`TUNSETIFF`,
+    /// KVM's) and calls pass; another architecture is killed.
+    #[test]
+    fn the_vmm_filter_refuses_only_tunsetpersist() {
+        let p = tunsetpersist_program().unwrap_or_else(|e| panic!("{e}"));
+        let ioctl = |req: u64| {
+            decide(
+                &p,
+                AUDIT_ARCH,
+                super::nr(libc::SYS_ioctl),
+                [3, req, 0, 0, 0, 0],
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        // _IOW('T', 203, int), from linux/if_tun.h.
+        assert_eq!(TUNSETPERSIST, 0x4004_54CB);
+        assert_eq!(ioctl(u64::from(TUNSETPERSIST)), err(libc::EPERM));
+        assert_eq!(
+            ioctl(u64::from(TUNSETPERSIST) | 0xffff_ffff_0000_0000),
+            err(libc::EPERM)
+        );
+        // TUNSETIFF and TUNSETOWNER.
+        assert_eq!(ioctl(0x4004_54CA), ALLOW);
+        assert_eq!(ioctl(0x4004_54CC), ALLOW);
+        // KVM_GET_API_VERSION.
+        assert_eq!(ioctl(0xAE00), ALLOW);
+        for call in [
+            libc::SYS_read,
+            libc::SYS_openat,
+            libc::SYS_mount,
+            libc::SYS_execve,
+        ] {
+            assert_eq!(
+                decide(
+                    &p,
+                    AUDIT_ARCH,
+                    super::nr(call),
+                    [3, u64::from(TUNSETPERSIST), 0, 0, 0, 0]
+                ),
+                Ok(ALLOW),
+                "call {call}"
+            );
+        }
+        assert_eq!(decide(&p, 0x4000_0003, 0, [0; 6]), Ok(RET_KILL_PROCESS));
+        // prctl(PR_SET_PDEATHSIG) with any signal, 0 (clear) included, and
+        // with high bits the kernel drops from the int option; other
+        // prctl options pass, PR_GET_PDEATHSIG (2) and an ioctl of the
+        // same number included.
+        let prctl = |option: u64, arg: u64| {
+            decide(
+                &p,
+                AUDIT_ARCH,
+                super::nr(libc::SYS_prctl),
+                [option, arg, 0, 0, 0, 0],
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        for arg in [0, 9, 17] {
+            assert_eq!(prctl(1, arg), err(libc::EPERM), "signal {arg}");
+            assert_eq!(prctl(1 | 0xffff_ffff_0000_0000, arg), err(libc::EPERM));
+        }
+        assert_eq!(prctl(2, 0), ALLOW);
+        assert_eq!(prctl(15, 0), ALLOW);
+        assert_eq!(ioctl(1), ALLOW);
+        assert_eq!(
+            decide(
+                &p,
+                AUDIT_ARCH,
+                X32_BIT | super::nr(libc::SYS_prctl),
+                [1, 0, 0, 0, 0, 0]
+            ),
+            Ok(err(libc::ENOSYS))
+        );
+        // x32's ioctl (0x202), with TUNSETPERSIST or anything else, and
+        // every other x32 call.
+        for req in [u64::from(TUNSETPERSIST), 0x4004_54CA] {
+            assert_eq!(
+                decide(&p, AUDIT_ARCH, X32_BIT | 0x202, [3, req, 0, 0, 0, 0]),
+                Ok(err(libc::ENOSYS))
+            );
+        }
+        for call in [libc::SYS_read, libc::SYS_ioctl] {
+            assert_eq!(
+                decide(&p, AUDIT_ARCH, X32_BIT | super::nr(call), [0; 6]),
+                Ok(err(libc::ENOSYS)),
+                "x32 call {call}"
+            );
+        }
     }
 
     #[test]

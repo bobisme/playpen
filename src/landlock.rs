@@ -30,6 +30,11 @@
 //!
 //! `deny_all` is for the DNS stub, which needs no file and no new
 //! connection once its sockets are bound.
+//!
+//! [`restrict_vmm`] is for the VMM's jail (`crate::vmm_jail`, bn-1svk): every
+//! file system right of ABI 9 handled and granted only on the jail's
+//! entries, TCP and UDP handled with no port granted (so it needs ABI
+//! 10), and abstract sockets and signals scoped.
 
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -400,6 +405,96 @@ pub fn restrict_native(
     Ok(installed)
 }
 
+// The VMM's rights (docs/sandbox-plan.md 11.1; bn-1svk), as S16's jail
+// granted them.
+const FS_REMOVE_FILE: u64 = 1 << 5;
+const FS_MAKE_SOCK: u64 = 1 << 9;
+/// The VMM's program: execute and read.
+pub const VMM_EXEC: u64 = FS_EXECUTE | FS_READ_FILE | FS_READ_DIR;
+/// The kernel, the images and the VM config: read.
+pub const VMM_READ: u64 = FS_READ_FILE | FS_READ_DIR;
+/// A device node (`/dev/kvm`, `/dev/net/tun`): read, write and device
+/// ioctl. Also a writable image.
+pub const VMM_DEVICE: u64 = FS_READ_FILE | FS_WRITE_FILE | FS_IOCTL_DEV;
+/// The vsock directory: make, connect to and remove sockets, and list it.
+/// No regular file, directory or other node can be made there.
+pub const VMM_SOCKETS: u64 = FS_MAKE_SOCK | FS_REMOVE_FILE | FS_READ_DIR | ACCESS_FS_RESOLVE_UNIX;
+/// `LANDLOCK_ACCESS_NET_BIND_UDP | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`
+/// (ABI 10).
+const ACCESS_NET_UDP: u64 = 0b1100;
+/// The ABI that added the UDP rights, and so the least the VMM's jail
+/// takes: below it the domain could not refuse UDP (review cr-i38723).
+pub const VMM_ABI: u32 = 10;
+
+/// What [`restrict_vmm`] handles: every file system right of ABI 9, TCP
+/// and UDP bind and connect or send; abstract Unix sockets and signals
+/// scoped.
+pub const VMM_HANDLED: (u64, u64, u64) = (
+    ACCESS_FS_ALL,
+    ACCESS_NET_ALL | ACCESS_NET_UDP,
+    SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL,
+);
+
+/// Restricts this process and what it runs to `rules` (paths and
+/// rights; a file's rule keeps only the rights a file can have), with no
+/// TCP or UDP port granted. Returns the ABI it used.
+///
+/// Requires `no_new_privs` and ABI [`VMM_ABI`] (Linux 7.2).
+///
+/// # Errors
+/// On an older ABI, or when the kernel refuses any step; the caller must
+/// not run the VMM.
+pub fn restrict_vmm(rules: &[(PathBuf, u64)]) -> Result<u32, String> {
+    let abi = abi().unwrap_or(0);
+    if abi < VMM_ABI {
+        return Err(format!(
+            "the VMM's jail needs Landlock ABI {VMM_ABI} (Linux 7.2), which can refuse UDP; this kernel has {abi}"
+        ));
+    }
+    let (fs, net, scoped) = VMM_HANDLED;
+    let attr = RulesetAttr {
+        handled_access_fs: fs,
+        handled_access_net: net,
+        scoped,
+    };
+    // SAFETY: as in `create_ruleset`.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &raw const attr,
+            std::mem::size_of::<RulesetAttr>(),
+            0u32,
+        )
+    };
+    let fd = i32::try_from(rc).map_err(|_| "landlock_create_ruleset: bad return".to_owned())?;
+    if fd < 0 {
+        return Err(format!("landlock_create_ruleset: {}", Errno::last()));
+    }
+    // SAFETY: the kernel just returned this descriptor to us; nothing else
+    // owns it.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(fd) };
+    for (path, access) in rules {
+        let dir = std::fs::metadata(path)
+            .map_err(|e| format!("cannot add a Landlock rule for {}: {e}", path.display()))?
+            .is_dir();
+        add_rule(
+            &ruleset,
+            path,
+            if dir {
+                *access
+            } else {
+                access & FS_FILE_RIGHTS
+            },
+        )?;
+    }
+    // SAFETY: plain syscall on a descriptor we own, flags 0.
+    let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) };
+    if rc != 0 {
+        return Err(format!("landlock_restrict_self: {}", Errno::last()));
+    }
+    Ok(abi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +624,30 @@ mod tests {
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(status, Ok(WaitStatus::Exited(_, 0))), "{status:?}");
+    }
+
+    /// The VMM's domain handles TCP everywhere and UDP from ABI 10, and
+    /// scopes abstract sockets and signals; its rights make no regular
+    /// file, directory or device node anywhere.
+    #[test]
+    fn the_vmm_domain_handles_the_network_and_grants_no_new_files() {
+        // TCP and UDP (LANDLOCK_ACCESS_NET_* bits 0 to 3).
+        assert_eq!(
+            VMM_HANDLED,
+            (
+                ACCESS_FS_ALL,
+                0b1111,
+                SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+            )
+        );
+        assert_eq!(VMM_ABI, 10);
+        let make_other = (1 << 7) | (1 << 8) | (1 << 10) | (1 << 12) | FS_MAKE_CHAR | FS_MAKE_BLOCK;
+        for rights in [VMM_EXEC, VMM_READ, VMM_DEVICE, VMM_SOCKETS] {
+            assert_eq!(rights & make_other, 0, "{:?}", right_names(rights));
+            assert_eq!(rights & ACCESS_FS_REFER, 0);
+        }
+        assert_eq!(VMM_READ & (FS_WRITE_FILE | FS_EXECUTE), 0);
+        assert_eq!(VMM_SOCKETS & FS_WRITE_FILE, 0);
     }
 
     #[test]

@@ -44,3 +44,10 @@ sha2 = "0.11.1"
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+# The VMM's jail must be started from a single-threaded process, and
+# libtest runs every test on a thread of its own: this target runs its
+# cases from its own main (tests/vmm_jail.rs).
+[[test]]
+name = "vmm_jail"
+harness = false

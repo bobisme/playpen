@@ -143,7 +143,7 @@ fn tmpfs(target: &str, options: &str) -> Result<(), String> {
 
 /// The flags a bind remount must keep: in a user namespace the kernel
 /// refuses to clear the ones the original mount was locked with.
-fn kept_flags(path: &str) -> Result<MsFlags, String> {
+pub(crate) fn kept_flags(path: &str) -> Result<MsFlags, String> {
     // The kernel's ST_* bits from statfs(2). nix leaves ST_RELATIME out
     // for musl and drops bits it does not name, so read them raw.
     const ST_NOSUID: libc::c_ulong = 0x2;
