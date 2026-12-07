@@ -1981,4 +1981,4 @@ impl Journals {
 
 #[cfg(test)]
 #[path = "journal_tests.rs"]
-mod tests;
+pub(super) mod tests;

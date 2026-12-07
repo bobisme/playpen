@@ -152,7 +152,7 @@ fn a_bad_header_field_or_a_short_record_stops_the_scan() {
 /// on two devices: `path` in /var/tmp, for journals, and `logs` in
 /// [`LOGS_BASE`] under the build's target directory (on /home here), for
 /// status logs. Both are removed on drop, a panic included.
-struct TestDir {
+pub(in crate::observer) struct TestDir {
     path: PathBuf,
     logs: PathBuf,
 }
@@ -203,7 +203,7 @@ fn path_fs_type(p: &Path) -> i64 {
     i64::from(st.filesystem_type().0)
 }
 
-fn tmpdir(name: &str) -> TestDir {
+pub(in crate::observer) fn tmpdir(name: &str) -> TestDir {
     use std::os::unix::fs::MetadataExt as _;
     let base = format!("playpen-journal-{name}-{}", std::process::id());
     let dir = TestDir {
@@ -236,7 +236,7 @@ fn tmpdir(name: &str) -> TestDir {
 
 /// A configuration with the journals in `dir/j` and the status log in
 /// `dir.logs`.
-fn config(dir: &TestDir) -> Config {
+pub(in crate::observer) fn config(dir: &TestDir) -> Config {
     let j = dir.join("j");
     mkdir_private(&j);
     let mut cfg = Config::new(j, dir.logs.join("status.log"));
@@ -254,7 +254,7 @@ fn mkdir_private(p: &Path) {
         .unwrap_or_else(|e| panic!("{e}"));
 }
 
-fn start(cfg: &Config) -> Journals {
+pub(in crate::observer) fn start(cfg: &Config) -> Journals {
     Journals::start(cfg.clone()).unwrap_or_else(|e| panic!("start: {e}"))
 }
 
@@ -262,7 +262,7 @@ fn read(j: &Journals, run: RunId) -> Scan {
     read_journal(&j.path(run), run).unwrap_or_else(|e| panic!("read {run}: {e}"))
 }
 
-fn status_lines(cfg: &Config) -> Vec<String> {
+pub(in crate::observer) fn status_lines(cfg: &Config) -> Vec<String> {
     std::fs::read_to_string(&cfg.status_log)
         .unwrap_or_else(|e| panic!("status log: {e}"))
         .lines()

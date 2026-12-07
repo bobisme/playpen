@@ -1,0 +1,1396 @@
+//! The evaluator: a verdict for each run from what reached the disk, its
+//! journal, its late marker and the status log (docs/sandbox-plan.md 9.2,
+//! 14.14, 14.16; bn-lc3j).
+//!
+//! The evaluator is separate from the collector. It reads the journal
+//! files the journal writer ([`super::journal`]) left, never the
+//! collector's memory, and it gives each run one of three verdicts:
+//!
+//! - `clean`: the journal proves complete observation, and the judge found
+//!   no violation in it;
+//! - `violated`: complete observation, and at least one violation (the
+//!   findings);
+//! - `incomplete`: anything short of proof, with every reason found. The
+//!   findings in an incomplete run's journal are still listed: missing
+//!   observation never hides a violation that was seen.
+//!
+//! A run is incomplete when any of these holds (S08's rules, §14.14, and
+//! the journal writer's and the collector's contracts):
+//!
+//! - a record that is not whole and right (magic, version, kind, length,
+//!   CRC, journal sequence number, run id), or any byte after the last good
+//!   record, unless that record is `CLOSE` (then the bytes are reported
+//!   too: the writer never writes after a close). A record kind this
+//!   version does not define stops the scan there, so an unknown kind is a
+//!   torn journal, never skipped;
+//! - no `OPEN` first, a second `OPEN`, no `CLOSE`, or a record after
+//!   `CLOSE`; a collector payload that does not decode, or a sensor record
+//!   of a kind the sensor does not write;
+//! - an event of another epoch or another sensor run; event sequence
+//!   numbers that are not each of (start, highest] exactly once, checked as
+//!   a set, since a run's records reach the ring out of order;
+//! - an incident event (a task refused for want of lineage or storage, a
+//!   task freed without its second stage);
+//! - any `GAP`, whatever its reason: the journal's own (`COALESCED` and
+//!   `REFUSED` included), the collector's (16 to 27), or one no version
+//!   names; any `RESUME`, `EPOCHLOST`, `STOP`, `REJECT`, `ISOLATE`,
+//!   `HELPER-UNREADABLE` or `JOURNAL-FAIL`. The sequence numbers inside a
+//!   `REJECT`'s record are never counted as seen;
+//! - a counter snapshot with a loss counter above 0, a counter lower than
+//!   in the snapshot before or than in `OPEN` (every per-run counter, not
+//!   only the sequence counter), a snapshot of another epoch, more
+//!   recursion misses than at enrollment, or more decoder errors than in
+//!   the run's first snapshot;
+//! - a closed journal whose last counter snapshot is missing, is not at
+//!   the close's sequence counter, or has live tasks: the collector
+//!   journals the fence's counters before it closes, so that snapshot is
+//!   the terminal evidence. No `END` is required: neither the journal
+//!   writer nor the collector (bn-iei2 at db762bd) writes one; an `END`
+//!   that is there is kept and not judged;
+//! - a `CLOSE` the writer did not mark complete, with records dropped, with
+//!   a detail cut short (`… [detail truncated from N bytes]`), or whose
+//!   detail is not the collector's closure on the sensor's live count
+//!   reaching 0 in the run's own epoch at the highest event sequence
+//!   number, with as many events admitted as the journal holds and none
+//!   rejected or lost;
+//! - a status-log line naming the run (`run=<16 hex digits>`): `GAP`,
+//!   `OVERFLOW`, `GAP-COALESCED`, `LATE-EVENT`, `LATE-LOOKUP-FAIL`,
+//!   `RECORD-REFUSED`, `RECORD-REFUSED-COALESCED`, `CLOSE-DETAIL-TRUNCATED`,
+//!   `JOURNAL-FAIL`, whatever the word; a status log that cannot be read,
+//!   has no `START` line, or has a line with a `run=` word that does not
+//!   parse or no final newline makes every run incomplete;
+//! - a late marker `run-<id>.late` in the journal directory;
+//! - a registered run, or a run a status line or marker names, with no
+//!   journal, or a journal that cannot be read;
+//! - an effect record the evaluator cannot turn into a judged effect, an
+//!   effect the judge could not decide (unknown), or effects and no policy
+//!   to judge them by.
+//!
+//! # The collector's payloads
+//!
+//! The collector (bn-iei2, `src/observer/collect.rs`) defines its payloads;
+//! this module reads them as its documentation gives them, all
+//! little-endian:
+//!
+//! | Kind | Payload |
+//! |---|---|
+//! | `Open` | epoch u64, slot u64, role u32, 0 u32, recursion misses u64, the enrollment counters (6 × u64) |
+//! | `Event` | the sensor's record (`struct ev`, [`RECORD_LEN`] bytes) |
+//! | `Counters` | epoch u64, recursion misses u64, decoder errors u64, queue drops u64, the counters (6 × u64) |
+//! | `Close` detail | ASCII words: `basis=live-zero epoch=<16 hex> seq=… admitted=… rejected=… gaps=…` |
+//!
+//! The counters are, in order: `seq`, `live`, `loss_reserve`,
+//! `loss_insert`, `stage2_missed`, `refuse_storage`. `Reject`, `Isolate`
+//! and the gaps are not decoded: their presence is enough.
+//!
+//! NOTE: the record layouts, [`RECORD_LEN`], [`EV_MAGIC`], [`SENSOR_KINDS`]
+//! and the collector's gap reasons are stated here and in collect.rs. Once
+//! both bones are on main, they belong in one module both use, so that the
+//! writer and this reader cannot drift apart.
+//!
+//! # Judging
+//!
+//! An event is judged by [`effect_of`]: content writes, truncations and
+//! allocations (`vfs_write`, `vfs_writev`, `do_truncate`,
+//! `vfs_fallocate`) become [`Effect::Write`] on the record's superblock
+//! and inode. Records that are not effects (fsync, the UDP entry, a new
+//! task) are kept and not judged. Every other effect kind has no
+//! translation yet, and a run that holds one is incomplete until the bone
+//! that reports that effect family adds it.
+//!
+//! The rendered report ([`Verdict::render`]) escapes every byte a record or
+//! the status log brought in (a task's `comm`, a status word): only
+//! printable ASCII other than `\` and `"` is written as is, and everything
+//! else as `\xNN`, so no record can add a line, a field or a terminal
+//! control sequence to the report.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::Path;
+
+use super::journal::{self, Defect, Kind, RunId};
+use super::judge::{Decision, Effect, FileRef, Judge, ObjectId, Outcome, Record, Unknown, WriteOp};
+
+// ---- the collector's payloads ----
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    let mut a = [0_u8; 8];
+    a.copy_from_slice(&b[at..at + 8]);
+    u64::from_le_bytes(a)
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    let mut a = [0_u8; 4];
+    a.copy_from_slice(&b[at..at + 4]);
+    u32::from_le_bytes(a)
+}
+
+/// A run's counters in the sensor (`struct rcnt`, without its padding).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Counters {
+    /// The last sequence number given to a record of the run.
+    pub seq: u64,
+    /// Live tasks.
+    pub live: u64,
+    /// Records the ring had no room for.
+    pub loss_reserve: u64,
+    /// Tasks refused for want of a lineage entry.
+    pub loss_insert: u64,
+    /// Tasks freed without their second stage.
+    pub stage2_missed: u64,
+    /// Tasks refused for want of task storage.
+    pub refuse_storage: u64,
+}
+
+impl Counters {
+    /// Their length in a payload.
+    pub const LEN: usize = 48;
+
+    fn read(p: &[u8], at: usize) -> Self {
+        Self {
+            seq: le_u64(p, at),
+            live: le_u64(p, at + 8),
+            loss_reserve: le_u64(p, at + 16),
+            loss_insert: le_u64(p, at + 24),
+            stage2_missed: le_u64(p, at + 32),
+            refuse_storage: le_u64(p, at + 40),
+        }
+    }
+}
+
+/// The payload of `OPEN`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenRecord {
+    /// The sensor load's epoch; every event of the run carries it.
+    pub epoch: u64,
+    /// The sensor's run slot; every event of the run carries it.
+    pub slot: u64,
+    /// What the slot is: 1 a run, 2 a trusted helper.
+    pub role: u32,
+    /// Every tracing program's recursion misses, summed, at enrollment.
+    pub misses: u64,
+    /// The run's counters at enrollment; its events are numbered from
+    /// `counters.seq + 1`.
+    pub counters: Counters,
+}
+
+impl OpenRecord {
+    /// The payload's length.
+    pub const LEN: usize = 32 + Counters::LEN;
+
+    /// Decodes a payload of exactly [`OpenRecord::LEN`] bytes.
+    #[must_use]
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        let role = le_u32(p.get(..Self::LEN)?, 16);
+        if p.len() != Self::LEN || p[20..24] != [0; 4] || !matches!(role, 1 | 2) {
+            return None;
+        }
+        Some(Self {
+            epoch: le_u64(p, 0),
+            slot: le_u64(p, 8),
+            role,
+            misses: le_u64(p, 24),
+            counters: Counters::read(p, 32),
+        })
+    }
+}
+
+/// The payload of `COUNTERS`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The epoch of the sensor load the counters were read from.
+    pub epoch: u64,
+    /// Every tracing program's recursion misses, summed (global).
+    pub misses: u64,
+    /// Records that did not decode since the collector started (global).
+    pub decoder_errors: u64,
+    /// The run's records the collector's queue dropped.
+    pub queue_drops: u64,
+    /// The run's counters.
+    pub counters: Counters,
+}
+
+impl Snapshot {
+    /// The payload's length.
+    pub const LEN: usize = 32 + Counters::LEN;
+
+    /// Decodes a payload of exactly [`Snapshot::LEN`] bytes.
+    #[must_use]
+    pub fn decode(p: &[u8]) -> Option<Self> {
+        (p.len() == Self::LEN).then(|| Self {
+            epoch: le_u64(p, 0),
+            misses: le_u64(p, 8),
+            decoder_errors: le_u64(p, 16),
+            queue_drops: le_u64(p, 24),
+            counters: Counters::read(p, 32),
+        })
+    }
+
+    /// The loss counters by name; each must be 0.
+    const fn losses(&self) -> [(&'static str, u64); 5] {
+        [
+            ("loss_reserve", self.counters.loss_reserve),
+            ("loss_insert", self.counters.loss_insert),
+            ("stage2_missed", self.counters.stage2_missed),
+            ("refuse_storage", self.counters.refuse_storage),
+            ("queue_drops", self.queue_drops),
+        ]
+    }
+
+    /// The counters that never go down, by name.
+    const fn monotonic(&self) -> [(&'static str, u64); 8] {
+        [
+            ("seq", self.counters.seq),
+            ("loss_reserve", self.counters.loss_reserve),
+            ("loss_insert", self.counters.loss_insert),
+            ("stage2_missed", self.counters.stage2_missed),
+            ("refuse_storage", self.counters.refuse_storage),
+            ("misses", self.misses),
+            ("decoder_errors", self.decoder_errors),
+            ("queue_drops", self.queue_drops),
+        ]
+    }
+}
+
+/// The detail of `CLOSE` the collector writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloseDetail {
+    /// What the closure is based on; only `live-zero` is closure.
+    pub basis: Vec<u8>,
+    /// The epoch of the fence.
+    pub epoch: u64,
+    /// The run's sequence counter at the fence.
+    pub seq: u64,
+    /// Events the collector journaled for the run.
+    pub admitted: u64,
+    /// Records of the run it rejected.
+    pub rejected: u64,
+    /// Gaps it recorded for the run.
+    pub gaps: u64,
+}
+
+impl CloseDetail {
+    /// The basis of a closure: the sensor's live count for the run reached
+    /// 0 in its own epoch, the ring was drained after that, and the
+    /// sequence counter was read as the fence (§14.14).
+    pub const LIVE_ZERO: &'static [u8] = b"live-zero";
+
+    /// Decodes the detail: exactly the words `basis=`, `epoch=` (16 hex
+    /// digits), `seq=`, `admitted=`, `rejected=` and `gaps=` (decimal), in
+    /// that order, one space apart.
+    #[must_use]
+    pub fn decode(d: &[u8]) -> Option<Self> {
+        let mut words = d.split(|&b| b == b' ');
+        let mut field = |key: &[u8]| words.next()?.strip_prefix(key);
+        let basis = field(b"basis=")?.to_vec();
+        let epoch = field(b"epoch=")?;
+        let dec = |w: &[u8]| -> Option<u64> {
+            if w.is_empty() || !w.iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            std::str::from_utf8(w).ok()?.parse().ok()
+        };
+        if epoch.len() != 16 || !epoch.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let epoch = u64::from_str_radix(std::str::from_utf8(epoch).ok()?, 16).ok()?;
+        let seq = dec(field(b"seq=")?)?;
+        let admitted = dec(field(b"admitted=")?)?;
+        let rejected = dec(field(b"rejected=")?)?;
+        let gaps = dec(field(b"gaps=")?)?;
+        if words.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            basis,
+            epoch,
+            seq,
+            admitted,
+            rejected,
+            gaps,
+        })
+    }
+}
+
+/// The length of a sensor record (`struct ev`).
+pub const RECORD_LEN: usize = 152;
+
+/// The magic of a sensor record (`EV_MAGIC`, "ESPP").
+pub const EV_MAGIC: u32 = 0x5050_5345;
+
+/// The record kinds the sensor writes (`K_*` in the sensor).
+pub const SENSOR_KINDS: &[u16] = &[
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // file content
+    20, 21, 22, 23, 24, 25, 26, 27, 28, // file metadata
+    40, 41, // reads
+    50, 51, // exec
+    60, 61, 62, 63, 64, 65, // datagrams and streams
+    70, // cgroup departure
+    80, 81, 82, // tasks
+];
+
+/// Sensor record kinds the evaluator gives meaning to (`K_*`).
+mod k {
+    pub const VFS_WRITE: u16 = 1;
+    pub const VFS_WRITEV: u16 = 2;
+    pub const DO_TRUNCATE: u16 = 6;
+    pub const VFS_FALLOCATE: u16 = 7;
+    pub const FSYNC_ENTRY: u16 = 8;
+    pub const FSYNC: u16 = 9;
+    pub const FDATASYNC_ENTRY: u16 = 10;
+    pub const FDATASYNC: u16 = 11;
+    pub const UDP_ENTRY: u16 = 60;
+    pub const TASK_NEW: u16 = 80;
+    pub const TASK_REFUSED: u16 = 81;
+    pub const TASK_UNSTAGED: u16 = 82;
+}
+
+/// One sensor record, the payload of `EVENT`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorRecord {
+    /// The record kind.
+    pub kind: u16,
+    /// The epoch of the load that wrote it.
+    pub epoch: u64,
+    /// The run slot.
+    pub run: u64,
+    /// The run's sequence number.
+    pub seq: u64,
+    /// `bpf_ktime_get_ns` at the event.
+    pub ts: u64,
+    /// The task's birth.
+    pub birth: u64,
+    /// Its creator's birth.
+    pub pbirth: u64,
+    /// The task's pidfs inode.
+    pub pidfs: u64,
+    /// The object's superblock (`s_dev`).
+    pub dev: u64,
+    /// The object's inode.
+    pub ino: u64,
+    /// The operation's result.
+    pub ret: i64,
+    /// Kind-specific arguments.
+    pub a1: u64,
+    /// Kind-specific arguments.
+    pub a2: u64,
+    /// Kind-specific arguments.
+    pub a3: u64,
+    /// The task's cgroup ID.
+    pub cgid: u64,
+    /// Its PID.
+    pub pid: u32,
+    /// Its thread group.
+    pub tgid: u32,
+    /// Its origin flags.
+    pub flags: u32,
+    /// Its command name, as the kernel had it: any bytes.
+    pub comm: [u8; 16],
+}
+
+impl SensorRecord {
+    /// Decodes a record of exactly [`RECORD_LEN`] bytes with the sensor's
+    /// magic and size and a kind it writes.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        if b.len() != RECORD_LEN || le_u32(b, 0) != EV_MAGIC {
+            return None;
+        }
+        let kind = u16::from_le_bytes([b[4], b[5]]);
+        let size = u16::from_le_bytes([b[6], b[7]]);
+        if usize::from(size) != RECORD_LEN || !SENSOR_KINDS.contains(&kind) {
+            return None;
+        }
+        let mut comm = [0_u8; 16];
+        comm.copy_from_slice(&b[136..152]);
+        Some(Self {
+            kind,
+            epoch: le_u64(b, 8),
+            run: le_u64(b, 16),
+            seq: le_u64(b, 24),
+            ts: le_u64(b, 32),
+            birth: le_u64(b, 40),
+            pbirth: le_u64(b, 48),
+            pidfs: le_u64(b, 56),
+            dev: le_u64(b, 64),
+            ino: le_u64(b, 72),
+            ret: le_u64(b, 80).cast_signed(),
+            a1: le_u64(b, 88),
+            a2: le_u64(b, 96),
+            a3: le_u64(b, 104),
+            cgid: le_u64(b, 112),
+            pid: le_u32(b, 120),
+            tgid: le_u32(b, 124),
+            flags: le_u32(b, 128),
+            comm,
+        })
+    }
+}
+
+/// What an event record means to the evaluator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Meaning {
+    /// A completed effect, for the judge.
+    Effect(Effect),
+    /// The sensor could not do its part for a task: the run is incomplete.
+    Incident,
+    /// Kept as evidence and not judged.
+    Note,
+    /// An effect this evaluator cannot yet turn into a judged one.
+    Untranslated,
+}
+
+/// What `r` means: see the module documentation, "Judging".
+#[must_use]
+pub fn effect_of(r: &SensorRecord) -> Meaning {
+    let object = Some(FileRef {
+        object: ObjectId {
+            sb: r.dev,
+            ino: r.ino,
+        },
+        mount: None,
+        rdev: None,
+        instance: None,
+    });
+    let write = |op| {
+        Meaning::Effect(Effect::Write {
+            object,
+            op,
+            result: r.ret,
+        })
+    };
+    match r.kind {
+        k::VFS_WRITE | k::VFS_WRITEV => write(WriteOp::Write),
+        k::DO_TRUNCATE => write(WriteOp::Truncate),
+        k::VFS_FALLOCATE => write(WriteOp::Fallocate),
+        k::FSYNC_ENTRY
+        | k::FSYNC
+        | k::FDATASYNC_ENTRY
+        | k::FDATASYNC
+        | k::UDP_ENTRY
+        | k::TASK_NEW => Meaning::Note,
+        k::TASK_REFUSED | k::TASK_UNSTAGED => Meaning::Incident,
+        _ => Meaning::Untranslated,
+    }
+}
+
+/// The collector's gap reasons (16 to 27), by name.
+const fn collector_gap_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        16 => "seq-hole",
+        17 => "ring-reserve",
+        18 => "lineage-insert",
+        19 => "stage2-missed",
+        20 => "storage-refused",
+        21 => "counter-regress",
+        22 => "recursion",
+        23 => "decoder",
+        24 => "partial",
+        25 => "queue-drop",
+        26 => "counter-read",
+        27 => "misses-read",
+        _ => return None,
+    })
+}
+
+// ---- the status log ----
+
+/// What the status log says, by run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    /// The words of the lines naming each run, in order, once each.
+    named: BTreeMap<RunId, Vec<Vec<u8>>>,
+    /// Why no run can be trusted, if the log itself is in doubt.
+    doubt: Vec<Reason>,
+}
+
+impl Status {
+    /// Parses a status log's bytes.
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Self {
+        let mut s = Self::default();
+        let mut started = false;
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            s.doubt.push(Reason::StatusTorn);
+        }
+        for (k, line) in bytes.split(|&b| b == b'\n').enumerate() {
+            let mut words = line.split(|&b| b == b' ').filter(|w| !w.is_empty());
+            let Some(word) = words.next() else { continue };
+            started |= word == b"START";
+            for w in words {
+                let Some(id) = w.strip_prefix(b"run=") else {
+                    continue;
+                };
+                if let Some(run) = parse_run_id(id) {
+                    let words = s.named.entry(run).or_default();
+                    if !words.iter().any(|x| x == word) {
+                        words.push(word.to_vec());
+                    }
+                } else {
+                    let r = Reason::StatusUnparsed(k as u64 + 1);
+                    if !s.doubt.contains(&r) && s.doubt.len() < MAX_REASONS {
+                        s.doubt.push(r);
+                    }
+                }
+            }
+        }
+        if !started {
+            s.doubt.push(Reason::StatusNoStart);
+        }
+        s
+    }
+
+    /// Reads and parses the status log at `path`.
+    #[must_use]
+    pub fn read(path: &Path) -> Self {
+        match read_file(path) {
+            Ok(b) => Self::parse(&b),
+            Err(errno) => Self {
+                named: BTreeMap::new(),
+                doubt: vec![Reason::Unreadable {
+                    what: "status log",
+                    errno,
+                }],
+            },
+        }
+    }
+
+    /// The runs the log names.
+    pub fn runs(&self) -> impl Iterator<Item = RunId> + '_ {
+        self.named.keys().copied()
+    }
+}
+
+/// A run id in the journal's form: exactly 16 lowercase hex digits.
+fn parse_run_id(s: &[u8]) -> Option<RunId> {
+    if s.len() != 16 || !s.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    u64::from_str_radix(std::str::from_utf8(s).ok()?, 16)
+        .ok()
+        .map(RunId)
+}
+
+// ---- verdicts ----
+
+/// The verdict's class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Complete observation, no violation.
+    Clean,
+    /// Complete observation, with findings.
+    Violated,
+    /// Observation not proven complete; findings are still listed.
+    Incomplete,
+}
+
+impl Class {
+    /// Its name in the report.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Violated => "violated",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// Why a run is incomplete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// A file could not be read (`errno`).
+    Unreadable {
+        /// Which.
+        what: &'static str,
+        /// The error number.
+        errno: i32,
+    },
+    /// The run has no journal.
+    NoJournal,
+    /// The journal is larger than [`MAX_JOURNAL_BYTES`].
+    TooLarge,
+    /// Bytes after the last good record, which is not `CLOSE`.
+    Torn {
+        /// Why the scan stopped, if a record was bad.
+        defect: Option<Defect>,
+        /// The bytes after the last good record.
+        tail: u64,
+    },
+    /// Bytes after a `CLOSE`.
+    BytesAfterClose(u64),
+    /// The first record is not `OPEN`.
+    NoOpen,
+    /// A second `OPEN`.
+    ExtraOpen,
+    /// No `CLOSE`.
+    NoClose,
+    /// A record after `CLOSE`.
+    AfterClose(Kind),
+    /// A collector payload that does not decode.
+    BadPayload(Kind),
+    /// An event of another epoch or sensor run.
+    ForeignEvent,
+    /// An event number at or below the start, or twice.
+    SeqRegress,
+    /// A number in (start, highest] that no event has.
+    SeqHole,
+    /// An incident event, with its sensor kind.
+    Incident(u16),
+    /// An effect record of this sensor kind that the evaluator cannot
+    /// judge yet.
+    Untranslated(u16),
+    /// A `GAP`, with its reason when it decodes.
+    Gap(Option<u32>),
+    /// An `ISOLATE` request.
+    Isolate,
+    /// A `RESUME`.
+    Resume,
+    /// An `EPOCHLOST`.
+    EpochLost,
+    /// A `STOP`.
+    Stop,
+    /// A `REJECT`.
+    Reject,
+    /// A `HELPER-UNREADABLE`.
+    HelperUnreadable,
+    /// A `JOURNAL-FAIL`.
+    JournalFail,
+    /// A loss counter above 0.
+    Loss(&'static str),
+    /// A counter lower than before or than at enrollment.
+    CounterRegress(&'static str),
+    /// A snapshot of another epoch.
+    OtherEpoch,
+    /// More recursion misses than at enrollment.
+    RecursionMisses,
+    /// More decoder errors than at enrollment.
+    DecoderErrors,
+    /// The writer did not mark the close complete.
+    CloseNotComplete,
+    /// The close counts dropped records.
+    CloseDropped(u64),
+    /// The close's detail was cut short.
+    CloseDetailTruncated,
+    /// The close is not based on the live count reaching 0; its basis.
+    CloseBasis(Vec<u8>),
+    /// The close counts records the collector rejected or gaps it
+    /// recorded.
+    CloseCount(&'static str, u64),
+    /// The close's count of admitted events is not the journal's.
+    CloseAdmitted,
+    /// A closed journal with no counter snapshot: no fence reached the
+    /// disk.
+    NoFinalCounters,
+    /// The last counter snapshot's sequence counter is not the close's.
+    FinalNotFence,
+    /// The last counter snapshot has live tasks.
+    FinalLive(u64),
+    /// The close's sequence counter is not the highest event's.
+    CloseNotAtTop,
+    /// A status-log line names the run; its first word.
+    Status(Vec<u8>),
+    /// The status log's last line has no newline.
+    StatusTorn,
+    /// The status log has no `START` line.
+    StatusNoStart,
+    /// A status-log line (number) with a `run=` word that does not parse.
+    StatusUnparsed(u64),
+    /// A late marker names the run.
+    LateMarker,
+    /// The judge could not decide an effect.
+    Unjudged(Unknown),
+    /// Effects, and no policy to judge them by.
+    NoPolicy,
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreadable { what, errno } => {
+                write!(f, "unreadable-{}-errno-{errno}", what.replace(' ', "-"))
+            }
+            Self::NoJournal => f.write_str("no-journal"),
+            Self::TooLarge => f.write_str("journal-too-large"),
+            Self::Torn { defect, tail } => match defect {
+                Some(d) => write!(f, "torn-{}-{tail}", defect_name(*d)),
+                None => write!(f, "torn-{tail}"),
+            },
+            Self::BytesAfterClose(n) => write!(f, "bytes-after-close-{n}"),
+            Self::NoOpen => f.write_str("no-open"),
+            Self::ExtraOpen => f.write_str("second-open"),
+            Self::NoClose => f.write_str("no-close"),
+            Self::AfterClose(k) => write!(f, "after-close-{k:?}"),
+            Self::BadPayload(k) => write!(f, "bad-payload-{k:?}"),
+            Self::ForeignEvent => f.write_str("foreign-event"),
+            Self::SeqRegress => f.write_str("seq-regress"),
+            Self::SeqHole => f.write_str("seq-hole"),
+            Self::Incident(c) => write!(f, "incident-kind-{c}"),
+            Self::Untranslated(c) => write!(f, "untranslated-kind-{c}"),
+            Self::Isolate => f.write_str("isolate"),
+            Self::Gap(r) => match r.map(journal::GapReason) {
+                Some(journal::GapReason::ENOSPC) => f.write_str("gap-enospc"),
+                Some(journal::GapReason::SIZE_BOUND) => f.write_str("gap-size-bound"),
+                Some(journal::GapReason::JOURNAL_FAILED) => f.write_str("gap-journal-failed"),
+                Some(journal::GapReason::COALESCED) => f.write_str("gap-coalesced"),
+                Some(journal::GapReason::REFUSED) => f.write_str("gap-refused"),
+                Some(journal::GapReason(n)) => match collector_gap_name(n) {
+                    Some(name) => write!(f, "gap-{name}"),
+                    None => write!(f, "gap-{n}"),
+                },
+                None => f.write_str("gap-undecoded"),
+            },
+            Self::Resume => f.write_str("resume"),
+            Self::EpochLost => f.write_str("epoch-lost"),
+            Self::Stop => f.write_str("stopped-open"),
+            Self::Reject => f.write_str("reject"),
+            Self::HelperUnreadable => f.write_str("helper-unreadable"),
+            Self::JournalFail => f.write_str("journal-fail"),
+            Self::Loss(n) => write!(f, "loss-{n}"),
+            Self::CounterRegress(n) => write!(f, "counter-regress-{n}"),
+            Self::OtherEpoch => f.write_str("counters-other-epoch"),
+            Self::RecursionMisses => f.write_str("recursion-misses"),
+            Self::DecoderErrors => f.write_str("decoder-errors"),
+            Self::CloseNotComplete => f.write_str("close-not-complete"),
+            Self::CloseDropped(n) => write!(f, "close-dropped-{n}"),
+            Self::CloseDetailTruncated => f.write_str("close-detail-truncated"),
+            Self::CloseBasis(b) => write!(f, "close-basis-{}", escape(b)),
+            Self::CloseCount(what, n) => write!(f, "close-{what}-{n}"),
+            Self::CloseAdmitted => f.write_str("close-admitted-mismatch"),
+            Self::NoFinalCounters => f.write_str("no-final-counters"),
+            Self::FinalNotFence => f.write_str("final-counters-not-fence"),
+            Self::FinalLive(n) => write!(f, "final-counters-live-{n}"),
+            Self::CloseNotAtTop => f.write_str("close-not-at-top"),
+            Self::Status(w) => write!(f, "status-{}", escape(w)),
+            Self::StatusTorn => f.write_str("status-log-torn"),
+            Self::StatusNoStart => f.write_str("status-log-no-start"),
+            Self::StatusUnparsed(n) => write!(f, "status-line-{n}-unparsed"),
+            Self::LateMarker => f.write_str("late-marker"),
+            Self::Unjudged(u) => write!(f, "unjudged-{u:?}"),
+            Self::NoPolicy => f.write_str("no-policy"),
+        }
+    }
+}
+
+const fn defect_name(d: Defect) -> &'static str {
+    match d {
+        Defect::Short => "short",
+        Defect::Magic => "magic",
+        Defect::Version(_) => "version",
+        Defect::Kind(_) => "kind",
+        Defect::Reserved => "reserved",
+        Defect::Length(_) => "length",
+        Defect::Crc => "crc",
+        Defect::Sequence { .. } => "jseq",
+        Defect::ForeignRun(_) => "foreign-run",
+    }
+}
+
+/// One violation the judge found in a run's journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The journal sequence number of the event.
+    pub jseq: u64,
+    /// The event.
+    pub event: SensorRecord,
+    /// The judgement.
+    pub decision: Decision,
+}
+
+/// A run's verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verdict {
+    /// The run.
+    pub run: RunId,
+    /// Its class.
+    pub class: Class,
+    /// The violations found, whatever the class.
+    pub findings: Vec<Finding>,
+    /// Why the run is incomplete; empty unless it is.
+    pub reasons: Vec<Reason>,
+    /// Reasons not kept past [`MAX_REASONS`].
+    pub more_reasons: u64,
+}
+
+/// The most distinct reasons kept per run; the rest are counted.
+pub const MAX_REASONS: usize = 64;
+
+/// The largest journal the evaluator reads; a larger one is incomplete.
+/// The writer's default bound is 64 MiB.
+pub const MAX_JOURNAL_BYTES: u64 = 1 << 30;
+
+/// Writes `bytes` for a report: printable ASCII but `\` and `"` as is,
+/// every other byte as `\xNN`.
+#[must_use]
+pub fn escape(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x21..=0x7e).contains(&b) && b != b'\\' && b != b'"' {
+            s.push(char::from(b));
+        } else {
+            let _ = write!(s, "\\x{b:02x}");
+        }
+    }
+    s
+}
+
+impl Verdict {
+    /// The report: one `VERDICT` line, then one `FINDING` line per finding.
+    /// Every byte from a record is escaped ([`escape`]).
+    #[must_use]
+    pub fn render(&self) -> String {
+        use std::fmt::Write as _;
+        let reasons: Vec<String> = self.reasons.iter().map(ToString::to_string).collect();
+        let mut out = format!(
+            "VERDICT run={} class={} findings={} reasons={}",
+            self.run,
+            self.class.name(),
+            self.findings.len(),
+            if reasons.is_empty() {
+                "-".to_owned()
+            } else {
+                reasons.join(",")
+            }
+        );
+        if self.more_reasons > 0 {
+            let _ = write!(out, " more_reasons={}", self.more_reasons);
+        }
+        out.push('\n');
+        for f in &self.findings {
+            let e = &f.event;
+            let comm = e.comm.split(|&b| b == 0).next().unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "FINDING run={} jseq={} seq={} time={} kind={} rule={} generation={} dev={} ino={} result={} pidfs={} pid={} comm=\"{}\"",
+                self.run,
+                f.jseq,
+                e.seq,
+                e.ts,
+                e.kind,
+                f.decision.rule.name(),
+                f.decision
+                    .generation
+                    .map_or_else(|| "-".to_owned(), |g| g.to_string()),
+                e.dev,
+                e.ino,
+                e.ret,
+                e.pidfs,
+                e.pid,
+                escape(comm),
+            );
+        }
+        out
+    }
+}
+
+/// Collects reasons, once each, up to [`MAX_REASONS`].
+#[derive(Default)]
+struct Reasons {
+    list: Vec<Reason>,
+    more: u64,
+}
+
+impl Reasons {
+    fn why(&mut self, r: Reason) {
+        if self.list.contains(&r) {
+            return;
+        }
+        if self.list.len() < MAX_REASONS {
+            self.list.push(r);
+        } else {
+            self.more += 1;
+        }
+    }
+}
+
+/// Checks one counter snapshot against the run's enrollment, its first
+/// snapshot and the snapshot before it.
+fn check_snapshot(
+    c: &Snapshot,
+    first: Option<&Snapshot>,
+    last: Option<&Snapshot>,
+    open: &OpenRecord,
+    why: &mut Reasons,
+) {
+    if c.epoch != open.epoch {
+        why.why(Reason::OtherEpoch);
+    }
+    for (name, v) in c.losses() {
+        if v > 0 {
+            why.why(Reason::Loss(name));
+        }
+    }
+    // Every per-run counter at or above its value at enrollment: one
+    // below is a reset or a wrap across enrollment.
+    for (name, now, at_open) in [
+        ("seq", c.counters.seq, open.counters.seq),
+        (
+            "loss_reserve",
+            c.counters.loss_reserve,
+            open.counters.loss_reserve,
+        ),
+        (
+            "loss_insert",
+            c.counters.loss_insert,
+            open.counters.loss_insert,
+        ),
+        (
+            "stage2_missed",
+            c.counters.stage2_missed,
+            open.counters.stage2_missed,
+        ),
+        (
+            "refuse_storage",
+            c.counters.refuse_storage,
+            open.counters.refuse_storage,
+        ),
+    ] {
+        if now < at_open {
+            why.why(Reason::CounterRegress(name));
+        }
+    }
+    if c.misses > open.misses {
+        why.why(Reason::RecursionMisses);
+    }
+    if c.misses < open.misses {
+        why.why(Reason::CounterRegress("misses"));
+    }
+    if let Some(first) = first
+        && c.decoder_errors > first.decoder_errors
+    {
+        why.why(Reason::DecoderErrors);
+    }
+    if let Some(last) = last {
+        for ((name, now), (_, before)) in c.monotonic().into_iter().zip(last.monotonic()) {
+            if now < before {
+                why.why(Reason::CounterRegress(name));
+            }
+        }
+    }
+}
+
+/// Whether `detail` ends as the writer ends a detail it cut:
+/// ` [detail truncated from N bytes]`.
+fn truncated_detail(detail: &[u8]) -> bool {
+    const HEAD: &[u8] = b" [detail truncated from ";
+    const TAIL: &[u8] = b" bytes]";
+    let Some(rest) = detail.strip_suffix(TAIL) else {
+        return false;
+    };
+    let digits = rest.iter().rev().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && rest[..rest.len() - digits].ends_with(HEAD)
+}
+
+/// The verdict for `run` from what was read for it: its journal's bytes
+/// (or why there are none), whether a late marker names it (or why that
+/// could not be told), the status log, and its judge.
+#[must_use]
+pub fn evaluate_journal(
+    run: RunId,
+    journal: Result<&[u8], Reason>,
+    late_marker: Result<bool, Reason>,
+    status: &Status,
+    mut judge: Option<&mut Judge>,
+) -> Verdict {
+    let mut why = Reasons::default();
+    let mut findings = Vec::new();
+    match journal {
+        Ok(bytes) => {
+            check_journal(run, bytes, &mut judge, &mut why, &mut findings);
+        }
+        Err(r) => why.why(r),
+    }
+    match late_marker {
+        Ok(true) => why.why(Reason::LateMarker),
+        Ok(false) => {}
+        Err(r) => why.why(r),
+    }
+    for r in &status.doubt {
+        why.why(r.clone());
+    }
+    for w in status.named.get(&run).into_iter().flatten() {
+        why.why(Reason::Status(w.clone()));
+    }
+    let class = if !why.list.is_empty() {
+        Class::Incomplete
+    } else if findings.is_empty() {
+        Class::Clean
+    } else {
+        Class::Violated
+    };
+    Verdict {
+        run,
+        class,
+        findings,
+        reasons: why.list,
+        more_reasons: why.more,
+    }
+}
+
+/// Judges one effect: a violation is a finding, whatever else the run
+/// shows; an undecided effect makes the run incomplete.
+fn judge_event(
+    jseq: u64,
+    e: &SensorRecord,
+    effect: Effect,
+    judge: &mut Judge,
+    why: &mut Reasons,
+    findings: &mut Vec<Finding>,
+) {
+    let decisions = judge.judge(&Record { time: e.ts, effect });
+    for d in decisions {
+        match d.outcome {
+            Outcome::Violation => findings.push(Finding {
+                jseq,
+                event: *e,
+                decision: d,
+            }),
+            Outcome::Unknown(u) => why.why(Reason::Unjudged(u)),
+            Outcome::Permitted | Outcome::NoEffect => {}
+        }
+    }
+}
+
+/// What a `CLOSE` says the fence is: its sequence counter and the events
+/// admitted, when its detail decodes.
+struct Fence {
+    seq: u64,
+    admitted: u64,
+}
+
+/// Checks a `CLOSE` record.
+fn check_close(r: &journal::Record, open: Option<&OpenRecord>, why: &mut Reasons) -> Option<Fence> {
+    let Some(c) = r.close() else {
+        why.why(Reason::BadPayload(Kind::Close));
+        return None;
+    };
+    if !c.complete {
+        why.why(Reason::CloseNotComplete);
+    }
+    if c.dropped > 0 {
+        why.why(Reason::CloseDropped(c.dropped));
+    }
+    if truncated_detail(&c.detail) {
+        why.why(Reason::CloseDetailTruncated);
+    }
+    let Some(d) = CloseDetail::decode(&c.detail) else {
+        why.why(Reason::BadPayload(Kind::Close));
+        return None;
+    };
+    if d.basis != CloseDetail::LIVE_ZERO {
+        why.why(Reason::CloseBasis(d.basis.clone()));
+    }
+    if open.is_some_and(|o| o.epoch != d.epoch) {
+        why.why(Reason::OtherEpoch);
+    }
+    if d.rejected > 0 {
+        why.why(Reason::CloseCount("rejected", d.rejected));
+    }
+    if d.gaps > 0 {
+        why.why(Reason::CloseCount("gaps", d.gaps));
+    }
+    Some(Fence {
+        seq: d.seq,
+        admitted: d.admitted,
+    })
+}
+
+/// Checks the event sequence numbers as a set, not a stream: records of
+/// one run reach the ring out of order (§14.14). Each of (start, highest]
+/// exactly once, the fence at the highest, and as many events admitted as
+/// the journal holds.
+fn check_sequence(
+    open: &OpenRecord,
+    seqs: &[u64],
+    fence: Option<&Fence>,
+    last: Option<&Snapshot>,
+    why: &mut Reasons,
+) {
+    let start = open.counters.seq;
+    let top = seqs.iter().copied().max().unwrap_or(start);
+    let distinct: BTreeSet<u64> = seqs.iter().copied().collect();
+    if seqs.iter().any(|&q| q <= start) || distinct.len() != seqs.len() {
+        why.why(Reason::SeqRegress);
+    }
+    let above = distinct.iter().filter(|&&q| q > start).count() as u64;
+    if above != top.saturating_sub(start) {
+        why.why(Reason::SeqHole);
+    }
+    if let Some(f) = fence {
+        if f.seq != top {
+            why.why(Reason::CloseNotAtTop);
+        }
+        if f.admitted != seqs.len() as u64 {
+            why.why(Reason::CloseAdmitted);
+        }
+        // The collector journals the fence's counters before it closes
+        // (a snapshot equal to the last one journaled is not written
+        // again): the last snapshot is the fence, with no task alive.
+        match last {
+            None => why.why(Reason::NoFinalCounters),
+            Some(c) => {
+                if c.counters.seq != f.seq {
+                    why.why(Reason::FinalNotFence);
+                }
+                if c.counters.live != 0 {
+                    why.why(Reason::FinalLive(c.counters.live));
+                }
+            }
+        }
+    }
+}
+
+/// The `OPEN` the journal starts with, if it does and it decodes.
+fn first_open(records: &[journal::Record], why: &mut Reasons) -> Option<OpenRecord> {
+    match records.first() {
+        Some(r) if r.kind == Kind::Open => {
+            let o = OpenRecord::decode(&r.payload);
+            if o.is_none() {
+                why.why(Reason::BadPayload(Kind::Open));
+            }
+            o
+        }
+        _ => {
+            why.why(Reason::NoOpen);
+            None
+        }
+    }
+}
+
+/// One event record: its run and number, and its meaning.
+fn check_event(
+    r: &journal::Record,
+    open: Option<&OpenRecord>,
+    judge: &mut Option<&mut Judge>,
+    seqs: &mut Vec<u64>,
+    effects: &mut bool,
+    why: &mut Reasons,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(e) = SensorRecord::decode(&r.payload) else {
+        why.why(Reason::BadPayload(Kind::Event));
+        return;
+    };
+    if open.is_some_and(|o| (e.epoch, e.run) != (o.epoch, o.slot)) {
+        why.why(Reason::ForeignEvent);
+    }
+    seqs.push(e.seq);
+    match effect_of(&e) {
+        Meaning::Effect(effect) => {
+            *effects = true;
+            if let Some(j) = judge.as_deref_mut() {
+                judge_event(r.jseq, &e, effect, j, why, findings);
+            }
+        }
+        Meaning::Incident => why.why(Reason::Incident(e.kind)),
+        Meaning::Untranslated => why.why(Reason::Untranslated(e.kind)),
+        Meaning::Note => {}
+    }
+}
+
+/// The rules on the journal's own bytes.
+fn check_journal(
+    run: RunId,
+    bytes: &[u8],
+    judge: &mut Option<&mut Judge>,
+    why: &mut Reasons,
+    findings: &mut Vec<Finding>,
+) {
+    let scan = journal::scan(bytes, run);
+    let ends_closed = scan.records.last().is_some_and(|r| r.kind == Kind::Close);
+    if scan.tail_len > 0 {
+        why.why(if ends_closed {
+            Reason::BytesAfterClose(scan.tail_len)
+        } else {
+            Reason::Torn {
+                defect: scan.defect,
+                tail: scan.tail_len,
+            }
+        });
+    }
+    let open = first_open(&scan.records, why);
+    let mut seqs = Vec::new();
+    let mut first: Option<Snapshot> = None;
+    let mut last: Option<Snapshot> = None;
+    let mut fence = None;
+    let mut closed = false;
+    let mut effects = false;
+    for (k, r) in scan.records.iter().enumerate() {
+        if closed {
+            why.why(Reason::AfterClose(r.kind));
+        }
+        match r.kind {
+            Kind::Open if k > 0 => why.why(Reason::ExtraOpen),
+            Kind::Open | Kind::End => {}
+            Kind::Event => check_event(
+                r,
+                open.as_ref(),
+                judge,
+                &mut seqs,
+                &mut effects,
+                why,
+                findings,
+            ),
+            Kind::Counters => {
+                let Some(c) = Snapshot::decode(&r.payload) else {
+                    why.why(Reason::BadPayload(Kind::Counters));
+                    continue;
+                };
+                if let Some(o) = &open {
+                    check_snapshot(&c, first.as_ref(), last.as_ref(), o, why);
+                }
+                first.get_or_insert(c);
+                last = Some(c);
+            }
+            Kind::Gap => why.why(Reason::Gap(r.gap().map(|g| g.reason.0))),
+            Kind::Isolate => why.why(Reason::Isolate),
+            Kind::Resume => why.why(Reason::Resume),
+            Kind::EpochLost => why.why(Reason::EpochLost),
+            Kind::Stop => why.why(Reason::Stop),
+            Kind::Reject => why.why(Reason::Reject),
+            Kind::HelperUnreadable => why.why(Reason::HelperUnreadable),
+            Kind::JournalFail => why.why(Reason::JournalFail),
+            Kind::Close => {
+                closed = true;
+                fence = check_close(r, open.as_ref(), why);
+            }
+        }
+    }
+    if !closed {
+        why.why(Reason::NoClose);
+    }
+    if effects && judge.is_none() {
+        why.why(Reason::NoPolicy);
+    }
+    if let Some(o) = &open {
+        check_sequence(o, &seqs, fence.as_ref(), last.as_ref(), why);
+    }
+}
+
+// ---- reading the disk ----
+
+/// The error number of `e` (`EIO` when it has none).
+fn errno(e: &io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(libc::EIO)
+}
+
+/// Reads a regular file without following a link or blocking on a FIFO,
+/// up to [`MAX_JOURNAL_BYTES`]; `EFBIG` past that, `EINVAL` for anything
+/// but a regular file.
+fn read_file(path: &Path) -> Result<Vec<u8>, i32> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| errno(&e))?;
+    let m = f.metadata().map_err(|e| errno(&e))?;
+    if !m.file_type().is_file() {
+        return Err(libc::EINVAL);
+    }
+    let mut bytes = Vec::new();
+    f.take(MAX_JOURNAL_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| errno(&e))?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(libc::EFBIG);
+    }
+    Ok(bytes)
+}
+
+fn journal_name(run: RunId) -> String {
+    format!("run-{run}.journal")
+}
+
+fn late_name(run: RunId) -> String {
+    format!("run-{run}.late")
+}
+
+/// The run a journal directory entry belongs to, if it is a journal or a
+/// late marker by name.
+fn run_of_entry(name: &[u8]) -> Option<RunId> {
+    let rest = name.strip_prefix(b"run-")?;
+    let id = rest
+        .strip_suffix(b".journal")
+        .or_else(|| rest.strip_suffix(b".late"))?;
+    parse_run_id(id)
+}
+
+/// The verdict for `run` from the journal directory `dir` and the parsed
+/// status log, judged by `judge`.
+#[must_use]
+pub fn evaluate_run(dir: &Path, run: RunId, status: &Status, judge: Option<&mut Judge>) -> Verdict {
+    let bytes = match read_file(&dir.join(journal_name(run))) {
+        Ok(b) => Ok(b),
+        Err(libc::ENOENT) => Err(Reason::NoJournal),
+        Err(libc::EFBIG) => Err(Reason::TooLarge),
+        Err(errno) => Err(Reason::Unreadable {
+            what: "journal",
+            errno,
+        }),
+    };
+    let late = match std::fs::symlink_metadata(dir.join(late_name(run))) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Reason::Unreadable {
+            what: "late marker",
+            errno: errno(&e),
+        }),
+    };
+    evaluate_journal(
+        run,
+        bytes.as_deref().map_err(Clone::clone),
+        late,
+        status,
+        judge,
+    )
+}
+
+/// A verdict for every run of the journal directory `dir`.
+///
+/// The runs are each one `registered` names, each with a journal or a
+/// late marker in `dir`, and each the status log at `status_log` names.
+/// `judge_for` gives each run's judge, or `None` when there is no policy
+/// for it.
+///
+/// A directory that cannot be listed leaves every run incomplete.
+#[must_use]
+pub fn evaluate(
+    dir: &Path,
+    status_log: &Path,
+    registered: &[RunId],
+    mut judge_for: impl FnMut(RunId) -> Option<Judge>,
+) -> Vec<Verdict> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut status = Status::read(status_log);
+    let mut runs: BTreeSet<RunId> = registered.iter().copied().collect();
+    runs.extend(status.runs());
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for e in entries {
+                match e {
+                    Ok(e) => runs.extend(run_of_entry(e.file_name().as_bytes())),
+                    Err(e) => status.doubt.push(Reason::Unreadable {
+                        what: "journal directory",
+                        errno: errno(&e),
+                    }),
+                }
+            }
+        }
+        Err(e) => status.doubt.push(Reason::Unreadable {
+            what: "journal directory",
+            errno: errno(&e),
+        }),
+    }
+    runs.into_iter()
+        .map(|run| {
+            let mut judge = judge_for(run);
+            evaluate_run(dir, run, &status, judge.as_mut())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "evaluate_tests.rs"]
+mod tests;

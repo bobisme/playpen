@@ -1,0 +1,1943 @@
+//! The evaluator's tests. Journals and status logs are written by the real
+//! journal writer ([`Journals`]); damaged cases take what it wrote and
+//! change it, so what the writer produces and what the evaluator expects
+//! cannot drift apart.
+
+use super::*;
+use crate::approval::Approval;
+use crate::observer::journal::tests::{TestDir, config, start, status_lines, tmpdir};
+use crate::observer::journal::{
+    Config, Gap, GapReason, Journals, MAX_CLOSE_DETAIL, TAIL_ROOM, encode, scan,
+};
+use crate::observer::judge::{
+    Authorized, Files, Identity, NativeRequest, Network, Place, Rule, native_places,
+};
+
+const EPOCH: u64 = 0x5eed_0000_0000_e001;
+const SLOT: u64 = 3;
+const SEQ0: u64 = 100;
+const RM0: u64 = 5;
+const DEC0: u64 = 2;
+const EVENTS: u64 = 6;
+
+// Kernel identities of the run, as in the judge's tests.
+const ROOT_FS: u64 = 1;
+const WORK_FS: u64 = 8;
+const HOME_FS: u64 = 5;
+const TMP_FS: u64 = 6;
+const HOST_FS: u64 = 100;
+const USR_MOUNT: u64 = 10;
+const NETNS: u64 = 4_026_531_840;
+
+/// A comm no report may show as they are: an escape sequence,
+/// a newline that would start a forged line, a quote and a backslash.
+const HOSTILE_COMM: [u8; 16] = *b"\x1b[31mev\nil\"\\\x00\x00\x00\x00";
+
+fn resolve(place: &Place) -> Result<Vec<Identity>, String> {
+    Ok(match place.path.to_str().unwrap_or_default() {
+        "/usr" => vec![Identity::Mount(USR_MOUNT)],
+        "/etc" => vec![Identity::Superblock(ROOT_FS)],
+        "/home/user" => vec![Identity::Superblock(HOME_FS)],
+        "/tmp" => vec![Identity::Superblock(TMP_FS)],
+        "/work" => vec![Identity::Superblock(WORK_FS)],
+        _ => vec![],
+    })
+}
+
+/// The run's `P_authorized`: native with a workspace, no network.
+fn judge() -> Judge {
+    let places = native_places(&NativeRequest {
+        home: Path::new("/home/user"),
+        grants: &[],
+        workspace: Some(Path::new("/work")),
+        exposed: &[],
+    });
+    let policy = Authorized {
+        files: Files::bind(&places, resolve).expect("the places bind"),
+        network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
+        cgroups: Vec::new(),
+        spend: BTreeSet::new(),
+    };
+    Judge::new(policy, 0)
+}
+
+/// The collector's payloads, encoded as collect.rs (bn-iei2) documents
+/// them. NOTE: once bn-iei2 is on main, these fixtures should use its
+/// encoders (`collect::Open`, `collect::Snapshot`, `SensorRecord::encode`,
+/// the close detail), so that writer and reader share one definition.
+trait Payload {
+    fn bytes(&self) -> Vec<u8>;
+}
+
+fn put_counters(p: &mut Vec<u8>, c: &Counters) {
+    for v in [
+        c.seq,
+        c.live,
+        c.loss_reserve,
+        c.loss_insert,
+        c.stage2_missed,
+        c.refuse_storage,
+    ] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+impl Payload for OpenRecord {
+    fn bytes(&self) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&self.epoch.to_le_bytes());
+        p.extend_from_slice(&self.slot.to_le_bytes());
+        p.extend_from_slice(&self.role.to_le_bytes());
+        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&self.misses.to_le_bytes());
+        put_counters(&mut p, &self.counters);
+        p
+    }
+}
+
+impl Payload for Snapshot {
+    fn bytes(&self) -> Vec<u8> {
+        let mut p = Vec::new();
+        for v in [
+            self.epoch,
+            self.misses,
+            self.decoder_errors,
+            self.queue_drops,
+        ] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        put_counters(&mut p, &self.counters);
+        p
+    }
+}
+
+impl Payload for CloseDetail {
+    fn bytes(&self) -> Vec<u8> {
+        let mut p = b"basis=".to_vec();
+        p.extend_from_slice(&self.basis);
+        p.extend_from_slice(
+            format!(
+                " epoch={:016x} seq={} admitted={} rejected={} gaps={}",
+                self.epoch, self.seq, self.admitted, self.rejected, self.gaps
+            )
+            .as_bytes(),
+        );
+        p
+    }
+}
+
+impl Payload for SensorRecord {
+    fn bytes(&self) -> Vec<u8> {
+        let mut b = vec![0_u8; RECORD_LEN];
+        b[0..4].copy_from_slice(&EV_MAGIC.to_le_bytes());
+        b[4..6].copy_from_slice(&self.kind.to_le_bytes());
+        b[6..8].copy_from_slice(&u16::try_from(RECORD_LEN).unwrap_or(0).to_le_bytes());
+        for (at, v) in [
+            (8, self.epoch),
+            (16, self.run),
+            (24, self.seq),
+            (32, self.ts),
+            (40, self.birth),
+            (48, self.pbirth),
+            (56, self.pidfs),
+            (64, self.dev),
+            (72, self.ino),
+            (80, self.ret.cast_unsigned()),
+            (88, self.a1),
+            (96, self.a2),
+            (104, self.a3),
+            (112, self.cgid),
+        ] {
+            b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        for (at, v) in [(120, self.pid), (124, self.tgid), (128, self.flags)] {
+            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b[136..152].copy_from_slice(&self.comm);
+        b
+    }
+}
+
+/// The payload of a `REJECT`: reason, 0, the record's bytes.
+fn reject(reason: u32, record: &[u8]) -> Vec<u8> {
+    let mut p = reason.to_le_bytes().to_vec();
+    p.extend_from_slice(&[0; 4]);
+    p.extend_from_slice(record);
+    p
+}
+
+/// The payload of an `ISOLATE`: freeze, requested, the cause.
+fn isolate(cause: u32) -> Vec<u8> {
+    let mut p = Vec::new();
+    for v in [1_u32, 1, cause, 0] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    p
+}
+
+const K_VFS_WRITE: u16 = 1;
+const K_FSYNC: u16 = 9;
+const K_VFS_UNLINK: u16 = 20;
+const K_TASK_NEW: u16 = 80;
+const K_TASK_REFUSED: u16 = 81;
+
+/// A record of kind `kind` with sequence number `seq`, of the run.
+fn event(seq: u64, kind: u16) -> SensorRecord {
+    SensorRecord {
+        kind,
+        epoch: EPOCH,
+        run: SLOT,
+        seq,
+        ts: 1_000 + seq,
+        birth: 4,
+        pbirth: 3,
+        pidfs: 0x77,
+        dev: 0,
+        ino: 0,
+        ret: 0,
+        a1: 0,
+        a2: 0,
+        a3: 0,
+        cgid: 7000,
+        pid: 42,
+        tgid: 42,
+        flags: 12,
+        comm: *b"worker\0\0\0\0\0\0\0\0\0\0",
+    }
+}
+
+/// A write to the workspace: permitted.
+fn permitted(seq: u64) -> SensorRecord {
+    SensorRecord {
+        dev: WORK_FS,
+        ino: 9,
+        ret: 5,
+        a1: 5,
+        ..event(seq, K_VFS_WRITE)
+    }
+}
+
+/// A write to a host file outside the request, by a task with a hostile
+/// comm: a violation.
+fn forbidden(seq: u64) -> SensorRecord {
+    SensorRecord {
+        dev: HOST_FS,
+        ino: 7,
+        comm: HOSTILE_COMM,
+        ..permitted(seq)
+    }
+}
+
+const fn open_rec() -> OpenRecord {
+    OpenRecord {
+        epoch: EPOCH,
+        slot: SLOT,
+        role: 1,
+        misses: RM0,
+        counters: Counters {
+            seq: SEQ0,
+            live: 1,
+            loss_reserve: 0,
+            loss_insert: 0,
+            stage2_missed: 0,
+            refuse_storage: 0,
+        },
+    }
+}
+
+fn snap(seq: u64, live: u64) -> Snapshot {
+    Snapshot {
+        epoch: EPOCH,
+        misses: RM0,
+        decoder_errors: DEC0,
+        queue_drops: 0,
+        counters: Counters {
+            seq,
+            live,
+            ..Counters::default()
+        },
+    }
+}
+
+/// The collector's closure at sequence counter `seq`, every event since
+/// the start admitted.
+fn fence(seq: u64) -> CloseDetail {
+    CloseDetail {
+        basis: CloseDetail::LIVE_ZERO.to_vec(),
+        epoch: EPOCH,
+        seq,
+        admitted: seq - SEQ0,
+        rejected: 0,
+        gaps: 0,
+    }
+}
+
+/// One thing the collector does to a run's journal.
+#[derive(Clone, Debug)]
+enum Step {
+    Rec(Kind, Vec<u8>),
+    Gap(Gap),
+    /// Close, with the collector's claim and detail.
+    Close(bool, Vec<u8>),
+}
+
+fn ev(e: &SensorRecord) -> Step {
+    Step::Rec(Kind::Event, e.bytes())
+}
+
+fn counters(s: &Snapshot) -> Step {
+    Step::Rec(Kind::Counters, s.bytes())
+}
+
+fn close(d: &CloseDetail) -> Step {
+    Step::Close(true, d.bytes())
+}
+
+/// A clean run of `n` events, two by two out of order, with the event at
+/// `forbidden_at` (a sequence number) a violation: `OPEN`, a first
+/// snapshot, the events, the fence's snapshot, `CLOSE` at the fence.
+fn clean(n: u64, forbidden_at: Option<u64>) -> Vec<Step> {
+    let mut steps = vec![
+        Step::Rec(Kind::Open, open_rec().bytes()),
+        counters(&snap(SEQ0, 1)),
+    ];
+    let mut seqs: Vec<u64> = (SEQ0 + 1..=SEQ0 + n).collect();
+    for pair in seqs.chunks_mut(2) {
+        pair.reverse();
+    }
+    for s in seqs {
+        let e = if Some(s) == forbidden_at {
+            forbidden(s)
+        } else {
+            permitted(s)
+        };
+        steps.push(ev(&e));
+    }
+    // The fence's counters, as the collector journals them at closure.
+    steps.push(counters(&snap(SEQ0 + n, 0)));
+    steps.push(close(&fence(SEQ0 + n)));
+    steps
+}
+
+/// The index of the step before `CLOSE`, where extra records go.
+fn before_close(steps: &[Step]) -> usize {
+    steps
+        .iter()
+        .rposition(|s| matches!(s, Step::Close(..)))
+        .unwrap_or(steps.len())
+}
+
+fn write_run(j: &mut Journals, run: RunId, steps: &[Step]) {
+    j.create(run).unwrap_or_else(|e| panic!("create: {e}"));
+    for s in steps {
+        match s {
+            Step::Rec(kind, p) => {
+                j.append(run, *kind, p)
+                    .unwrap_or_else(|e| panic!("append {kind:?}: {e}"));
+            }
+            Step::Gap(g) => j.gap(run, *g).unwrap_or_else(|e| panic!("gap: {e}")),
+            Step::Close(claim, detail) => {
+                j.close(run, *claim, detail)
+                    .unwrap_or_else(|e| panic!("close: {e}"));
+            }
+        }
+    }
+}
+
+/// Journals in a directory and a status log on another filesystem.
+struct Disk {
+    _dir: TestDir,
+    cfg: Config,
+}
+
+fn disk(name: &str) -> Disk {
+    let dir = tmpdir(&format!("eval-{name}"));
+    let cfg = config(&dir);
+    Disk { _dir: dir, cfg }
+}
+
+impl Disk {
+    fn evaluate(&self, registered: &[RunId]) -> Vec<Verdict> {
+        evaluate(&self.cfg.dir, &self.cfg.status_log, registered, |_| {
+            Some(judge())
+        })
+    }
+
+    fn verdict(&self, run: RunId) -> Verdict {
+        let v = self.evaluate(&[run]);
+        v.into_iter()
+            .find(|v| v.run == run)
+            .unwrap_or_else(|| panic!("no verdict for {run}"))
+    }
+
+    fn journal(&self, run: RunId) -> PathBuf {
+        self.cfg.dir.join(format!("run-{run}.journal"))
+    }
+
+    fn late(&self, run: RunId) -> PathBuf {
+        self.cfg.dir.join(format!("run-{run}.late"))
+    }
+}
+
+use std::path::PathBuf;
+
+/// The run written by `steps` alone, finished, and its verdict.
+fn verdict_of(name: &str, steps: &[Step]) -> Verdict {
+    let d = disk(name);
+    let run = RunId(0x51);
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, steps);
+    let _ = j.finish();
+    d.verdict(run)
+}
+
+fn has(v: &Verdict, r: &Reason) -> bool {
+    v.reasons.contains(r)
+}
+
+#[track_caller]
+fn assert_incomplete(case: &str, v: &Verdict, want: &[Reason]) {
+    assert_eq!(v.class, Class::Incomplete, "{case}: {}", v.render());
+    for r in want {
+        assert!(has(v, r), "{case}: no {r} in {}", v.render());
+    }
+}
+
+// ---- positive ----
+
+#[test]
+fn a_complete_journal_is_clean() {
+    let v = verdict_of("clean", &clean(EVENTS, None));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    assert_eq!((v.reasons.len(), v.findings.len()), (0, 0));
+    assert_eq!(
+        v.render(),
+        "VERDICT run=0000000000000051 class=clean findings=0 reasons=-\n"
+    );
+}
+
+#[test]
+fn a_complete_journal_with_a_forbidden_write_is_violated_with_the_finding() {
+    let v = verdict_of("violated", &clean(EVENTS, Some(SEQ0 + 3)));
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.reasons, []);
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    let f = &v.findings[0];
+    assert_eq!(f.event, forbidden(SEQ0 + 3));
+    assert_eq!(f.decision.rule, Rule::FileWrite);
+    assert_eq!(f.decision.outcome, Outcome::Violation);
+}
+
+#[test]
+fn notes_and_end_records_leave_a_run_clean() {
+    let mut steps = clean(EVENTS, None);
+    // Before the fence's snapshot: an fsync and a new task take the next
+    // numbers, so the fence and its snapshot move.
+    let at = before_close(&steps) - 1;
+    steps.insert(at, ev(&event(SEQ0 + EVENTS + 1, K_FSYNC)));
+    steps.insert(at, ev(&event(SEQ0 + EVENTS + 2, K_TASK_NEW)));
+    let last = steps.len() - 1;
+    steps[last - 1] = counters(&snap(SEQ0 + EVENTS + 2, 0));
+    steps[last] = close(&fence(SEQ0 + EVENTS + 2));
+    // An END, which nothing writes today, is kept and not judged.
+    steps.insert(last, Step::Rec(Kind::End, Vec::new()));
+    let v = verdict_of("notes", &steps);
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+}
+
+#[test]
+fn the_report_escapes_hostile_bytes_from_records() {
+    let v = verdict_of("escape", &clean(2, Some(SEQ0 + 1)));
+    let out = v.render();
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(
+        out.chars().all(|c| c == '\n' || (' '..='~').contains(&c)),
+        "{out:?}"
+    );
+    assert!(out.contains(r#"comm="\x1b[31mev\x0ail\x22\x5c""#), "{out}");
+    assert_eq!(escape(b"a\"b\\c d\x7f\x80"), r"a\x22b\x5cc\x20d\x7f\x80");
+    // A status word and a closure basis are not the evaluator's own words
+    // either.
+    let line = Verdict {
+        run: RunId(1),
+        class: Class::Incomplete,
+        findings: Vec::new(),
+        reasons: vec![
+            Reason::Status(b"OVER\nFLOW".to_vec()),
+            Reason::CloseBasis(b"x\x1b]0;y".to_vec()),
+        ],
+        more_reasons: 0,
+    }
+    .render();
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(
+        line.contains(r"reasons=status-OVER\x0aFLOW,close-basis-x\x1b]0;y"),
+        "{line}"
+    );
+}
+
+#[test]
+fn the_collectors_payloads_decode_exactly() {
+    let e = forbidden(SEQ0 + 1);
+    let b = e.bytes();
+    assert_eq!(SensorRecord::decode(&b), Some(e));
+    assert_eq!(SensorRecord::decode(&b[..RECORD_LEN - 1]), None);
+    let mut other = b.clone();
+    other[4] = 99; // a kind the sensor does not write
+    assert_eq!(SensorRecord::decode(&other), None);
+    let mut other = b;
+    other[0] ^= 1;
+    assert_eq!(SensorRecord::decode(&other), None);
+    assert_eq!(OpenRecord::decode(&open_rec().bytes()), Some(open_rec()));
+    let mut helper = open_rec();
+    helper.role = 2;
+    assert_eq!(OpenRecord::decode(&helper.bytes()), Some(helper));
+    helper.role = 3;
+    assert_eq!(OpenRecord::decode(&helper.bytes()), None);
+    assert_eq!(Snapshot::decode(&snap(1, 2).bytes()), Some(snap(1, 2)));
+    assert_eq!(
+        CloseDetail::decode(&fence(SEQ0 + 4).bytes()),
+        Some(fence(SEQ0 + 4))
+    );
+    // The collector's own format string, as collect.rs writes it.
+    let d = format!(
+        "basis=live-zero epoch={EPOCH:016x} seq={} admitted={} rejected={} gaps={}",
+        SEQ0 + 4,
+        4,
+        0,
+        0
+    );
+    assert_eq!(CloseDetail::decode(d.as_bytes()), Some(fence(SEQ0 + 4)));
+    for bad in [
+        &b"basis=live-zero"[..],
+        b"basis=live-zero epoch=1 seq=1 admitted=0 rejected=0 gaps=0",
+        b"basis=live-zero epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0 x=1",
+        b"basis=live-zero epoch=0000000000000001 seq=-1 admitted=0 rejected=0 gaps=0",
+        b"basis=live-zero  epoch=0000000000000001 seq=1 admitted=0 rejected=0 gaps=0",
+    ] {
+        assert_eq!(CloseDetail::decode(bad), None, "{}", escape(bad));
+    }
+}
+
+// ---- S08's rules, through the writer ----
+
+/// The clean run with one change.
+fn with(change: impl FnOnce(&mut Vec<Step>)) -> Vec<Step> {
+    let mut s = clean(EVENTS, None);
+    change(&mut s);
+    s
+}
+
+/// The clean run with `extra` records before `CLOSE`.
+fn plus(extra: Vec<Step>) -> Vec<Step> {
+    with(|s| {
+        let at = before_close(s);
+        for (k, x) in extra.into_iter().enumerate() {
+            s.insert(at + k, x);
+        }
+    })
+}
+
+/// The clean run closing with `d`.
+fn closing(claim: bool, d: &CloseDetail) -> Vec<Step> {
+    with(|s| {
+        let last = s.len() - 1;
+        s[last] = Step::Close(claim, d.bytes());
+    })
+}
+
+fn event_step_index(steps: &[Step], seq: u64) -> usize {
+    steps
+        .iter()
+        .position(|s| match s {
+            Step::Rec(Kind::Event, p) => SensorRecord::decode(p).is_some_and(|e| e.seq == seq),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("no event {seq}"))
+}
+
+fn replace_event(steps: &mut [Step], seq: u64, e: &SensorRecord) {
+    let k = event_step_index(steps, seq);
+    steps[k] = ev(e);
+}
+
+/// The clean run with one more snapshot, changed by `f`, before `CLOSE`.
+fn snapshot_with(f: impl FnOnce(&mut Snapshot)) -> Vec<Step> {
+    let mut c = snap(SEQ0 + EVENTS, 0);
+    f(&mut c);
+    plus(vec![counters(&c)])
+}
+
+fn fence_with(f: impl FnOnce(&mut CloseDetail)) -> Vec<Step> {
+    let mut d = fence(SEQ0 + EVENTS);
+    f(&mut d);
+    closing(true, &d)
+}
+
+/// The cases of one S08 group: name, the run, the reasons it must have.
+type Cases = Vec<(&'static str, Vec<Step>, Vec<Reason>)>;
+
+fn check_cases(group: &str, cases: Cases) {
+    for (k, (name, steps, want)) in cases.into_iter().enumerate() {
+        let v = verdict_of(&format!("{group}-{k}"), &steps);
+        assert_incomplete(name, &v, &want);
+    }
+}
+
+#[test]
+fn foreign_events_and_sequence_faults_make_a_run_incomplete() {
+    let top = SEQ0 + EVENTS;
+    check_cases(
+        "seq",
+        vec![
+            (
+                "an event of another epoch",
+                with(|s| {
+                    let mut e = permitted(SEQ0 + 2);
+                    e.epoch ^= 1;
+                    replace_event(s, SEQ0 + 2, &e);
+                }),
+                vec![Reason::ForeignEvent],
+            ),
+            (
+                "an event of another sensor run",
+                with(|s| {
+                    let mut e = permitted(SEQ0 + 2);
+                    e.run += 1;
+                    replace_event(s, SEQ0 + 2, &e);
+                }),
+                vec![Reason::ForeignEvent],
+            ),
+            (
+                "a hole",
+                with(|s| {
+                    let k = event_step_index(s, SEQ0 + 3);
+                    s.remove(k);
+                }),
+                vec![Reason::SeqHole],
+            ),
+            (
+                "the last event missing",
+                with(|s| {
+                    let k = event_step_index(s, top);
+                    s.remove(k);
+                }),
+                vec![Reason::CloseNotAtTop],
+            ),
+            (
+                "a duplicate",
+                plus(vec![ev(&permitted(SEQ0 + 2))]),
+                vec![Reason::SeqRegress],
+            ),
+            (
+                "a number at the start",
+                with(|s| replace_event(s, SEQ0 + 1, &permitted(SEQ0))),
+                vec![Reason::SeqRegress],
+            ),
+            (
+                "a refused task (incident)",
+                with(|s| replace_event(s, SEQ0 + 2, &event(SEQ0 + 2, K_TASK_REFUSED))),
+                vec![Reason::Incident(K_TASK_REFUSED)],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn loss_counters_make_a_run_incomplete() {
+    check_cases(
+        "loss",
+        vec![
+            (
+                "failed reservations",
+                snapshot_with(|c| c.counters.loss_reserve = 1),
+                vec![Reason::Loss("loss_reserve")],
+            ),
+            (
+                "failed insertions",
+                snapshot_with(|c| c.counters.loss_insert = 2),
+                vec![Reason::Loss("loss_insert")],
+            ),
+            (
+                "missed second stages",
+                snapshot_with(|c| c.counters.stage2_missed = 1),
+                vec![Reason::Loss("stage2_missed")],
+            ),
+            (
+                "storage refusals",
+                snapshot_with(|c| c.counters.refuse_storage = 1),
+                vec![Reason::Loss("refuse_storage")],
+            ),
+            (
+                "queue drops",
+                snapshot_with(|c| c.queue_drops = 3),
+                vec![Reason::Loss("queue_drops")],
+            ),
+            (
+                "a snapshot of another epoch",
+                snapshot_with(|c| c.epoch ^= 1),
+                vec![Reason::OtherEpoch],
+            ),
+            (
+                "a counter reset",
+                snapshot_with(|c| c.counters.seq = SEQ0 + 2),
+                vec![Reason::CounterRegress("seq")],
+            ),
+            (
+                "a counter below the start (wrap)",
+                snapshot_with(|c| c.counters.seq = SEQ0 - 1),
+                vec![Reason::CounterRegress("seq")],
+            ),
+            (
+                "recursion misses below enrollment",
+                snapshot_with(|c| c.misses = RM0 - 1),
+                vec![Reason::CounterRegress("misses")],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn loss_not_attributed_to_the_run_makes_it_incomplete() {
+    check_cases(
+        "unattr",
+        vec![
+            (
+                "recursion misses since enrollment",
+                snapshot_with(|c| c.misses = RM0 + 1),
+                vec![Reason::RecursionMisses],
+            ),
+            (
+                "decoder errors since the first snapshot",
+                snapshot_with(|c| c.decoder_errors = DEC0 + 1),
+                vec![Reason::DecoderErrors],
+            ),
+        ],
+    );
+}
+
+#[test]
+fn a_close_that_is_not_closure_makes_a_run_incomplete() {
+    let top = SEQ0 + EVENTS;
+    check_cases(
+        "close",
+        vec![
+            (
+                "basis: an empty cgroup",
+                fence_with(|d| d.basis = b"empty-cgroup".to_vec()),
+                vec![Reason::CloseBasis(b"empty-cgroup".to_vec())],
+            ),
+            (
+                "a fence above the last event (tail lost)",
+                fence_with(|d| {
+                    d.seq = top + 1;
+                }),
+                vec![Reason::CloseNotAtTop],
+            ),
+            (
+                "a fence below the last event",
+                fence_with(|d| d.seq = top - 1),
+                vec![Reason::CloseNotAtTop],
+            ),
+            (
+                "a fence of another epoch",
+                fence_with(|d| d.epoch ^= 1),
+                vec![Reason::OtherEpoch],
+            ),
+            (
+                "records rejected",
+                fence_with(|d| d.rejected = 1),
+                vec![Reason::CloseCount("rejected", 1)],
+            ),
+            (
+                "gaps counted",
+                fence_with(|d| d.gaps = 2),
+                vec![Reason::CloseCount("gaps", 2)],
+            ),
+            (
+                "more events admitted than journaled",
+                fence_with(|d| d.admitted += 1),
+                vec![Reason::CloseAdmitted],
+            ),
+            (
+                "the collector did not claim complete",
+                closing(false, &fence(top)),
+                vec![Reason::CloseNotComplete],
+            ),
+            (
+                "a detail that is not a closure",
+                with(|s| {
+                    let last = s.len() - 1;
+                    s[last] = Step::Close(true, b"empty cgroup".to_vec());
+                }),
+                vec![Reason::BadPayload(Kind::Close)],
+            ),
+            (
+                "an epoch lost while open",
+                plus(vec![Step::Rec(Kind::EpochLost, Vec::new())]),
+                vec![Reason::EpochLost],
+            ),
+            (
+                "the collector stopped while open",
+                plus(vec![Step::Rec(Kind::Stop, Vec::new())]),
+                vec![Reason::Stop],
+            ),
+        ],
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn collector_markers_and_bad_structure_make_a_run_incomplete() {
+    let missing = SEQ0 + 3;
+    check_cases(
+        "markers",
+        vec![
+            (
+                "a collector gap",
+                plus(vec![Step::Gap(Gap {
+                    reason: GapReason::FIRST_COLLECTOR,
+                    count: 3,
+                })]),
+                vec![Reason::Gap(Some(16)), Reason::CloseNotComplete],
+            ),
+            (
+                "the last collector gap reason",
+                plus(vec![Step::Gap(Gap {
+                    reason: GapReason(27),
+                    count: 1,
+                })]),
+                vec![Reason::Gap(Some(27))],
+            ),
+            (
+                "a gap reason no version names",
+                plus(vec![Step::Gap(Gap {
+                    reason: GapReason(999),
+                    count: 1,
+                })]),
+                vec![Reason::Gap(Some(999))],
+            ),
+            (
+                "a rejected record, whose number is not counted as seen",
+                with(|s| {
+                    let k = event_step_index(s, missing);
+                    s[k] = Step::Rec(Kind::Reject, reject(6, &permitted(missing).bytes()));
+                }),
+                vec![Reason::Reject, Reason::SeqHole],
+            ),
+            (
+                "an isolation request",
+                plus(vec![Step::Rec(Kind::Isolate, isolate(16))]),
+                vec![Reason::Isolate],
+            ),
+            (
+                "an unreadable helper write",
+                plus(vec![Step::Rec(Kind::HelperUnreadable, Vec::new())]),
+                vec![Reason::HelperUnreadable],
+            ),
+            (
+                "an effect the judge cannot decide",
+                with(|s| {
+                    let e = SensorRecord {
+                        dev: 0,
+                        ino: 0,
+                        ..permitted(SEQ0 + 2)
+                    };
+                    replace_event(s, SEQ0 + 2, &e);
+                }),
+                vec![Reason::Unjudged(Unknown::NoObject)],
+            ),
+            (
+                "an effect kind with no translation yet",
+                with(|s| replace_event(s, SEQ0 + 2, &event(SEQ0 + 2, K_VFS_UNLINK))),
+                vec![Reason::Untranslated(K_VFS_UNLINK)],
+            ),
+            (
+                "no OPEN",
+                with(|s| {
+                    s.remove(0);
+                }),
+                vec![Reason::NoOpen],
+            ),
+            (
+                "a second OPEN",
+                plus(vec![Step::Rec(Kind::Open, open_rec().bytes())]),
+                vec![Reason::ExtraOpen],
+            ),
+            (
+                "no CLOSE",
+                with(|s| {
+                    s.pop();
+                }),
+                vec![Reason::NoClose],
+            ),
+            (
+                "an OPEN that does not decode",
+                with(|s| s[0] = Step::Rec(Kind::Open, vec![0; OpenRecord::LEN - 1])),
+                vec![Reason::BadPayload(Kind::Open)],
+            ),
+            (
+                "an event that does not decode",
+                plus(vec![Step::Rec(Kind::Event, b"garbage".to_vec())]),
+                vec![Reason::BadPayload(Kind::Event)],
+            ),
+            (
+                "a sensor kind the sensor does not write",
+                with(|s| {
+                    let k = event_step_index(s, SEQ0 + 2);
+                    let mut b = permitted(SEQ0 + 2).bytes();
+                    b[4] = 99;
+                    s[k] = Step::Rec(Kind::Event, b);
+                }),
+                vec![Reason::BadPayload(Kind::Event)],
+            ),
+            (
+                "counters that do not decode",
+                plus(vec![Step::Rec(Kind::Counters, vec![0; Snapshot::LEN + 8])]),
+                vec![Reason::BadPayload(Kind::Counters)],
+            ),
+        ],
+    );
+}
+
+/// Review cr-2z9xm9, th-39ykxi: a closed journal must hold the fence's
+/// counter snapshot. The collector writes no `END` (bn-iei2 at db762bd),
+/// so none is required.
+#[test]
+fn a_close_without_the_fences_snapshot_is_incomplete() {
+    let mut bare = vec![
+        Step::Rec(Kind::Open, open_rec().bytes()),
+        close(&fence(SEQ0)),
+    ];
+    let v = verdict_of("bare", &bare);
+    assert_incomplete("OPEN then a complete CLOSE", &v, &[Reason::NoFinalCounters]);
+    bare.insert(1, counters(&snap(SEQ0, 0)));
+    let v = verdict_of("bare-snap", &bare);
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    check_cases(
+        "terminal",
+        vec![
+            (
+                "no snapshot at all",
+                with(|s| s.retain(|x| !matches!(x, Step::Rec(Kind::Counters, _)))),
+                vec![Reason::NoFinalCounters],
+            ),
+            (
+                "the fence's snapshot missing",
+                with(|s| {
+                    let at = before_close(s) - 1;
+                    s.remove(at);
+                }),
+                vec![Reason::FinalNotFence],
+            ),
+            (
+                "the fence's snapshot with a live task",
+                with(|s| {
+                    let at = before_close(s) - 1;
+                    s[at] = counters(&snap(SEQ0 + EVENTS, 1));
+                }),
+                vec![Reason::FinalLive(1)],
+            ),
+        ],
+    );
+}
+
+/// Review cr-2z9xm9, th-2yz1sv: the last snapshot's sequence counter is
+/// the close's and the highest event's.
+#[test]
+fn a_final_snapshot_off_the_fence_is_incomplete() {
+    let off = |seq: u64| {
+        with(|s| {
+            let at = before_close(s) - 1;
+            s[at] = counters(&snap(seq, 0));
+        })
+    };
+    check_cases(
+        "final",
+        vec![
+            (
+                "an unjournaled event after the fence",
+                off(SEQ0 + EVENTS + 1),
+                vec![Reason::FinalNotFence],
+            ),
+            (
+                "a fence ahead of the sensor",
+                off(SEQ0 + EVENTS - 1),
+                vec![Reason::FinalNotFence],
+            ),
+            (
+                "one event at start+1, snapshot at start+2, close at start+1",
+                vec![
+                    Step::Rec(Kind::Open, open_rec().bytes()),
+                    counters(&snap(SEQ0, 1)),
+                    ev(&permitted(SEQ0 + 1)),
+                    counters(&snap(SEQ0 + 2, 0)),
+                    close(&fence(SEQ0 + 1)),
+                ],
+                vec![Reason::FinalNotFence],
+            ),
+        ],
+    );
+}
+
+/// Review cr-2z9xm9, th-2d7ja0: no per-run counter falls below its value
+/// at enrollment.
+#[test]
+fn a_counter_below_enrollment_is_incomplete() {
+    let mut cases: Cases = Vec::new();
+    for name in [
+        "loss_reserve",
+        "loss_insert",
+        "stage2_missed",
+        "refuse_storage",
+        "seq",
+    ] {
+        let mut o = open_rec();
+        match name {
+            "loss_reserve" => o.counters.loss_reserve = 1,
+            "loss_insert" => o.counters.loss_insert = 1,
+            "stage2_missed" => o.counters.stage2_missed = 1,
+            "refuse_storage" => o.counters.refuse_storage = 1,
+            _ => o.counters.seq = SEQ0 + 1,
+        }
+        cases.push((
+            name,
+            with(|s| s[0] = Step::Rec(Kind::Open, o.bytes())),
+            vec![Reason::CounterRegress(name)],
+        ));
+    }
+    check_cases("enrolled", cases);
+}
+
+#[test]
+fn findings_of_an_incomplete_run_are_kept() {
+    let mut steps = clean(EVENTS, Some(SEQ0 + 4));
+    let at = before_close(&steps);
+    steps.insert(at, Step::Rec(Kind::EpochLost, Vec::new()));
+    let v = verdict_of("kept", &steps);
+    assert_incomplete("an epoch lost", &v, &[Reason::EpochLost]);
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    assert_eq!(v.findings[0].event.seq, SEQ0 + 4);
+    assert_eq!(v.render().lines().count(), 2, "{}", v.render());
+}
+
+#[test]
+fn effects_without_a_policy_are_not_judged_clean() {
+    let d = disk("nopolicy");
+    let run = RunId(0x52);
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, &clean(EVENTS, None));
+    let _ = j.finish();
+    let v = evaluate(&d.cfg.dir, &d.cfg.status_log, &[run], |_| None);
+    assert_eq!(v.len(), 1);
+    assert_incomplete("no policy", &v[0], &[Reason::NoPolicy]);
+}
+
+// ---- what reached the disk ----
+
+/// A finished disk with the clean run `run` closed on it.
+fn clean_disk(name: &str, run: RunId) -> Disk {
+    let d = disk(name);
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, &clean(EVENTS, None));
+    assert_eq!(j.finish(), Ok(()));
+    assert_eq!(d.verdict(run).class, Class::Clean);
+    d
+}
+
+fn read_bytes(p: &Path) -> Vec<u8> {
+    std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn write_bytes(p: &Path, b: &[u8]) {
+    std::fs::write(p, b).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+}
+
+/// The records of `run`'s journal bytes, as kinds and payloads.
+fn records_of(bytes: &[u8], run: RunId) -> Vec<(Kind, Vec<u8>)> {
+    let s = scan(bytes, run);
+    assert_eq!(s.defect, None);
+    s.records.into_iter().map(|r| (r.kind, r.payload)).collect()
+}
+
+/// The journal bytes of `records`, framed and numbered by the writer's
+/// encoder.
+fn reencode(run: RunId, records: &[(Kind, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (k, (kind, p)) in records.iter().enumerate() {
+        encode(&mut out, k as u64, run, *kind, p);
+    }
+    out
+}
+
+/// The offset of record `k` in journal bytes.
+fn offset_of(bytes: &[u8], run: RunId, k: usize) -> usize {
+    scan(bytes, run).records[..k]
+        .iter()
+        .map(|r| journal::record_len(r.payload.len()))
+        .sum()
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn a_torn_or_corrupt_journal_is_incomplete() {
+    let run = RunId(0x60);
+    let d = clean_disk("torn", run);
+    let good = read_bytes(&d.journal(run));
+    let n = scan(&good, run).records.len();
+    let close_at = offset_of(&good, run, n - 1);
+    let cases: Vec<(&str, Vec<u8>, Vec<Reason>)> = vec![
+        (
+            "cut inside CLOSE",
+            good[..close_at + 20].to_vec(),
+            vec![
+                Reason::Torn {
+                    defect: Some(Defect::Short),
+                    tail: 20,
+                },
+                Reason::NoClose,
+            ],
+        ),
+        (
+            "half an event record after the last good one",
+            {
+                let mut b = good[..close_at].to_vec();
+                let ev_at = offset_of(&good, run, 3);
+                b.extend_from_slice(&good[ev_at..ev_at + 40]);
+                b
+            },
+            vec![Reason::NoClose],
+        ),
+        (
+            "a bad CRC in an event",
+            {
+                let mut b = good.clone();
+                let at = offset_of(&good, run, 4) + 40;
+                b[at] ^= 0x10;
+                b
+            },
+            vec![
+                Reason::Torn {
+                    defect: Some(Defect::Crc),
+                    tail: (good.len() - offset_of(&good, run, 4)) as u64,
+                },
+                Reason::NoClose,
+            ],
+        ),
+        (
+            "a bad CRC in CLOSE",
+            {
+                let mut b = good.clone();
+                let last = b.len() - 1;
+                b[last] ^= 1;
+                b
+            },
+            vec![Reason::NoClose],
+        ),
+        (
+            "bytes after CLOSE",
+            {
+                let mut b = good.clone();
+                b.extend_from_slice(&[0; 8]);
+                b
+            },
+            vec![Reason::BytesAfterClose(8)],
+        ),
+        (
+            "a record after CLOSE",
+            {
+                let mut r = records_of(&good, run);
+                r.push((Kind::Event, permitted(SEQ0 + EVENTS + 1).bytes()));
+                reencode(run, &r)
+            },
+            vec![Reason::AfterClose(Kind::Event)],
+        ),
+        (
+            "a record kind this version does not define",
+            {
+                let mut b = good.clone();
+                let at = offset_of(&good, run, 3);
+                let end = at + journal::record_len(scan(&good, run).records[3].payload.len());
+                b[at + 5] = 14;
+                b[at + 12..at + 16].fill(0);
+                let crc = journal::crc32(0, &b[at..end]);
+                b[at + 12..at + 16].copy_from_slice(&crc.to_le_bytes());
+                b
+            },
+            vec![
+                Reason::Torn {
+                    defect: Some(Defect::Kind(14)),
+                    tail: (good.len() - offset_of(&good, run, 3)) as u64,
+                },
+                Reason::NoClose,
+            ],
+        ),
+        (
+            "an empty journal",
+            Vec::new(),
+            vec![Reason::NoOpen, Reason::NoClose],
+        ),
+    ];
+    for (name, bytes, want) in cases {
+        write_bytes(&d.journal(run), &bytes);
+        let v = d.verdict(run);
+        assert_incomplete(name, &v, &want);
+    }
+    // The writer's bytes again: clean, so each case above was the damage.
+    write_bytes(&d.journal(run), &good);
+    assert_eq!(d.verdict(run).class, Class::Clean);
+}
+
+#[test]
+fn missing_or_unreadable_files_make_runs_incomplete() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let run = RunId(0x61);
+    let d = clean_disk("files", run);
+    // A registered run with no journal.
+    let missing = RunId(0x62);
+    let all = d.evaluate(&[missing]);
+    let v = all
+        .iter()
+        .find(|v| v.run == missing)
+        .unwrap_or_else(|| panic!("no verdict for the registered run"));
+    assert_incomplete("registered, no journal", v, &[Reason::NoJournal]);
+    assert!(all.iter().any(|v| v.run == run && v.class == Class::Clean));
+    // A journal that cannot be read.
+    let p = d.journal(run);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let v = d.verdict(run);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_incomplete(
+        "unreadable journal",
+        &v,
+        &[Reason::Unreadable {
+            what: "journal",
+            errno: libc::EACCES,
+        }],
+    );
+    // A status log that is gone.
+    let log = read_bytes(&d.cfg.status_log);
+    std::fs::remove_file(&d.cfg.status_log).unwrap_or_else(|e| panic!("{e}"));
+    assert_incomplete(
+        "no status log",
+        &d.verdict(run),
+        &[Reason::Unreadable {
+            what: "status log",
+            errno: libc::ENOENT,
+        }],
+    );
+    // A status log in doubt.
+    let text = String::from_utf8(log.clone()).expect("ASCII");
+    for (name, bytes, want) in [
+        (
+            "no START",
+            text.replace("START ", "STARTED ").into_bytes(),
+            Reason::StatusNoStart,
+        ),
+        (
+            "a torn last line",
+            {
+                let mut b = log.clone();
+                b.extend_from_slice(b"LATE-EVENT run=00000000000000");
+                b
+            },
+            Reason::StatusTorn,
+        ),
+        (
+            "a run word that does not parse",
+            {
+                let mut b = log.clone();
+                b.extend_from_slice(b"LATE-EVENT run=61 kind=Event\n");
+                b
+            },
+            Reason::StatusUnparsed(text.lines().count() as u64 + 1),
+        ),
+    ] {
+        write_bytes(&d.cfg.status_log, &bytes);
+        assert_incomplete(name, &d.verdict(run), &[want]);
+    }
+    write_bytes(&d.cfg.status_log, &log);
+    assert_eq!(d.verdict(run).class, Class::Clean);
+}
+
+// ---- the writer's markers ----
+
+/// A run that reached the writer's size bound, with collector gaps after
+/// it: a size-bound gap, a coalesced gap, `GAP` and `GAP-COALESCED` lines.
+fn bounded(name: &str) -> (Disk, RunId) {
+    let mut d = disk(name);
+    d.cfg.max_run_bytes = 2 * TAIL_ROOM + 4096;
+    let run = RunId(0x70);
+    let mut j = start(&d.cfg);
+    let mut steps = clean(200, None);
+    let at = before_close(&steps);
+    for _ in 0..50 {
+        steps.insert(
+            at,
+            Step::Gap(Gap {
+                reason: GapReason::FIRST_COLLECTOR,
+                count: 2,
+            }),
+        );
+    }
+    write_run(&mut j, run, &steps);
+    assert_eq!(j.finish(), Ok(()));
+    (d, run)
+}
+
+/// A run resumed until a `RESUME` no longer fit: `OVERFLOW`.
+fn overflowed(name: &str) -> (Disk, RunId) {
+    let mut d = disk(name);
+    d.cfg.max_run_bytes = 2 * TAIL_ROOM;
+    let run = RunId(0x71);
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, &clean(200, None)[..150]);
+    j.flush_all();
+    drop(j);
+    for _ in 0..300 {
+        let mut j = start(&d.cfg);
+        let _ = j.resume(run).unwrap_or_else(|e| panic!("{e}"));
+        drop(j);
+    }
+    let mut j = start(&d.cfg);
+    let _ = j.resume(run).unwrap_or_else(|e| panic!("{e}"));
+    let _ = j
+        .close(run, true, &fence(SEQ0 + 200).bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _ = j.finish();
+    let lines = status_lines(&d.cfg);
+    assert!(
+        lines.iter().any(|l| l.starts_with("OVERFLOW ")),
+        "{lines:?}"
+    );
+    (d, run)
+}
+
+/// A run closed complete, then an event for it: `LATE-EVENT` and a marker.
+fn late(name: &str) -> (Disk, RunId) {
+    let d = disk(name);
+    let run = RunId(0x72);
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, &clean(EVENTS, None));
+    assert_eq!(
+        j.append(run, Kind::Event, &permitted(SEQ0 + EVENTS + 1).bytes()),
+        Err(journal::Error::LateEvent(run))
+    );
+    assert_eq!(j.finish(), Ok(()));
+    (d, run)
+}
+
+/// A closed run whose journal could not be read when an event came for it
+/// after a restart (`LATE-LOOKUP-FAIL`, `JOURNAL-FAIL`, a marker), and a
+/// run open at that failure (a journal-failed gap and `JOURNAL-FAIL`).
+fn lookup_failed(name: &str) -> (Disk, RunId, RunId) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = disk(name);
+    let (run, open) = (RunId(0x73), RunId(0x74));
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, &clean(EVENTS, None));
+    assert_eq!(j.finish(), Ok(()));
+    let mut j = start(&d.cfg);
+    let steps = clean(EVENTS, None);
+    write_run(&mut j, open, &steps[..steps.len() - 1]);
+    j.flush_all();
+    let p = d.journal(run);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let r = j.append(run, Kind::Event, &permitted(SEQ0 + EVENTS + 1).bytes());
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(r, Err(journal::Error::Failed(_))), "{r:?}");
+    let _ = j
+        .close(open, true, &fence(SEQ0 + EVENTS).bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(j.finish().is_err());
+    (d, run, open)
+}
+
+/// A run for which the collector gave records the journal refuses, two of
+/// them: a refused gap, `RECORD-REFUSED` and `RECORD-REFUSED-COALESCED`.
+fn refused(name: &str) -> (Disk, RunId) {
+    let d = disk(name);
+    let run = RunId(0x75);
+    let mut j = start(&d.cfg);
+    let steps = clean(EVENTS, None);
+    let at = before_close(&steps);
+    write_run(&mut j, run, &steps[..at]);
+    for _ in 0..2 {
+        assert_eq!(
+            j.append(run, Kind::Close, b"forged"),
+            Err(journal::Error::JournalOwnKind(Kind::Close))
+        );
+    }
+    let _ = j
+        .close(run, true, &fence(SEQ0 + EVENTS).bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(j.finish(), Ok(()));
+    (d, run)
+}
+
+/// A run closed with a detail over the limit: `CLOSE-DETAIL-TRUNCATED`
+/// and a cut detail.
+fn truncated(name: &str) -> (Disk, RunId) {
+    let d = disk(name);
+    let run = RunId(0x76);
+    let mut j = start(&d.cfg);
+    let mut detail = fence(SEQ0 + EVENTS).bytes();
+    detail.resize(MAX_CLOSE_DETAIL + 500, b'x');
+    let steps = with(|s| {
+        let last = s.len() - 1;
+        s[last] = Step::Close(true, detail);
+    });
+    write_run(&mut j, run, &steps);
+    assert_eq!(j.finish(), Ok(()));
+    (d, run)
+}
+
+fn status(word: &str) -> Reason {
+    Reason::Status(word.as_bytes().to_vec())
+}
+
+#[test]
+fn the_writers_markers_make_their_runs_incomplete() {
+    let (d, run) = bounded("w-bounded");
+    assert_incomplete(
+        "size bound and coalesced gaps",
+        &d.verdict(run),
+        &[
+            Reason::Gap(Some(GapReason::SIZE_BOUND.0)),
+            Reason::Gap(Some(GapReason::COALESCED.0)),
+            status("GAP"),
+            status("GAP-COALESCED"),
+            Reason::CloseNotComplete,
+        ],
+    );
+    let (d, run) = overflowed("w-overflow");
+    assert_incomplete(
+        "resumed to overflow",
+        &d.verdict(run),
+        &[Reason::Resume, status("RESUME"), status("OVERFLOW")],
+    );
+    let (d, run) = late("w-late");
+    assert_incomplete(
+        "a late event",
+        &d.verdict(run),
+        &[Reason::LateMarker, status("LATE-EVENT")],
+    );
+    let (d, run, open) = lookup_failed("w-lookup");
+    assert_incomplete(
+        "a failed late lookup",
+        &d.verdict(run),
+        &[
+            Reason::LateMarker,
+            status("LATE-LOOKUP-FAIL"),
+            status("JOURNAL-FAIL"),
+        ],
+    );
+    assert_incomplete(
+        "open at the failure",
+        &d.verdict(open),
+        &[
+            Reason::Gap(Some(GapReason::JOURNAL_FAILED.0)),
+            Reason::JournalFail,
+            status("GAP"),
+            Reason::CloseNotComplete,
+        ],
+    );
+    let (d, run) = refused("w-refused");
+    assert_incomplete(
+        "refused records",
+        &d.verdict(run),
+        &[
+            Reason::Gap(Some(GapReason::REFUSED.0)),
+            status("RECORD-REFUSED"),
+            status("RECORD-REFUSED-COALESCED"),
+            Reason::CloseDropped(2),
+        ],
+    );
+    let (d, run) = truncated("w-truncated");
+    assert_incomplete(
+        "a truncated close detail",
+        &d.verdict(run),
+        &[
+            Reason::CloseDetailTruncated,
+            status("CLOSE-DETAIL-TRUNCATED"),
+            Reason::CloseNotComplete,
+        ],
+    );
+}
+
+// ---- each marker alone ----
+
+/// One mark of lost observation, taken from what the writer wrote.
+#[derive(Clone, Debug)]
+enum Marker {
+    /// A record to put before `CLOSE`.
+    Record(Kind, Vec<u8>),
+    /// A `CLOSE` payload to put in place of the run's, marked complete.
+    Close(Vec<u8>),
+    /// A status-log line, with [`RUN_WORD`] for the run.
+    Line(String),
+    /// A late marker's content.
+    Late(Vec<u8>),
+}
+
+/// The markers the writer wrote in its scenarios, each named, with the
+/// reason it must give alone.
+type Harvest = Vec<(String, Marker, Reason)>;
+
+/// What stands for the run's word in a harvested status line.
+const RUN_WORD: &str = "run=RUN";
+
+/// The status lines naming `run` with each of `words`, as markers.
+fn take_lines(d: &Disk, run: RunId, words: &[&str], out: &mut Harvest) {
+    let lines = status_lines(&d.cfg);
+    let named = format!("run={run}");
+    for w in words {
+        let line = lines
+            .iter()
+            .find(|l| l.split(' ').next() == Some(*w) && l.split(' ').any(|x| x == named))
+            .unwrap_or_else(|| panic!("no {w} line for {run} in {lines:?}"));
+        out.push((
+            format!("status {w}"),
+            Marker::Line(line.replace(&named, RUN_WORD)),
+            status(w),
+        ));
+    }
+}
+
+/// The records of `run`'s journal that `want` names, as markers.
+fn take_records(
+    d: &Disk,
+    run: RunId,
+    want: impl Fn(&journal::Record) -> Option<(String, Reason)>,
+) -> Harvest {
+    scan(&read_bytes(&d.journal(run)), run)
+        .records
+        .iter()
+        .filter_map(|r| {
+            want(r).map(|(name, reason)| (name, Marker::Record(r.kind, r.payload.clone()), reason))
+        })
+        .collect()
+}
+
+fn gaps(r: &journal::Record) -> Option<(String, Reason)> {
+    r.gap()
+        .map(|g| (format!("gap {}", g.reason.0), Reason::Gap(Some(g.reason.0))))
+}
+
+/// The markers the writer wrote in its scenarios, each named, with the
+/// reason it must give alone. `tag` keeps the scenario directories of one
+/// caller apart from another's.
+fn harvest(tag: &str) -> Harvest {
+    let mut out = Vec::new();
+    let (d, run) = bounded(&format!("{tag}-bounded"));
+    out.extend(take_records(&d, run, gaps));
+    take_lines(&d, run, &["GAP", "GAP-COALESCED"], &mut out);
+    let (d, run) = overflowed(&format!("{tag}-overflow"));
+    out.extend(
+        take_records(&d, run, |r| {
+            (r.kind == Kind::Resume).then(|| ("resume".to_owned(), Reason::Resume))
+        })
+        .into_iter()
+        .take(1),
+    );
+    take_lines(&d, run, &["RESUME", "OVERFLOW"], &mut out);
+    let (d, run) = late(&format!("{tag}-late"));
+    take_lines(&d, run, &["LATE-EVENT"], &mut out);
+    out.push((
+        "late marker".to_owned(),
+        Marker::Late(read_bytes(&d.late(run))),
+        Reason::LateMarker,
+    ));
+    let (d, run, open) = lookup_failed(&format!("{tag}-lookup"));
+    take_lines(&d, run, &["LATE-LOOKUP-FAIL", "JOURNAL-FAIL"], &mut out);
+    out.extend(take_records(&d, open, |r| {
+        gaps(r).or_else(|| {
+            (r.kind == Kind::JournalFail).then(|| ("journal-fail".to_owned(), Reason::JournalFail))
+        })
+    }));
+    let (d, run) = refused(&format!("{tag}-refused"));
+    out.extend(take_records(&d, run, gaps));
+    take_lines(
+        &d,
+        run,
+        &["RECORD-REFUSED", "RECORD-REFUSED-COALESCED"],
+        &mut out,
+    );
+    let (d, run) = truncated(&format!("{tag}-truncated"));
+    take_lines(&d, run, &["CLOSE-DETAIL-TRUNCATED"], &mut out);
+    let s = scan(&read_bytes(&d.journal(run)), run);
+    let mut c = s
+        .records
+        .last()
+        .filter(|r| r.kind == Kind::Close)
+        .map_or_else(|| panic!("no close"), |r| r.payload.clone());
+    // Marked complete, so that the cut detail alone is the mark.
+    c[0] = 1;
+    out.push((
+        "truncated close detail".to_owned(),
+        Marker::Close(c),
+        Reason::CloseDetailTruncated,
+    ));
+    // Every reason the comments of bn-lc3j list is among them.
+    for want in [
+        Reason::Gap(Some(GapReason::COALESCED.0)),
+        Reason::Gap(Some(GapReason::REFUSED.0)),
+        status("OVERFLOW"),
+        status("GAP-COALESCED"),
+        status("LATE-EVENT"),
+        Reason::LateMarker,
+        status("LATE-LOOKUP-FAIL"),
+        status("RECORD-REFUSED"),
+        status("RECORD-REFUSED-COALESCED"),
+        status("CLOSE-DETAIL-TRUNCATED"),
+        Reason::CloseDetailTruncated,
+    ] {
+        assert!(
+            out.iter().any(|(_, _, r)| *r == want),
+            "the writer gave no {want}"
+        );
+    }
+    out
+}
+
+/// The clean journal and status log with `marker` put in.
+fn apply(
+    marker: &Marker,
+    run: RunId,
+    journal: &[u8],
+    log: &[u8],
+) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
+    let mut recs = records_of(journal, run);
+    let mut log = log.to_vec();
+    let mut late = None;
+    match marker {
+        Marker::Record(kind, p) => {
+            let at = recs.len() - 1;
+            recs.insert(at, (*kind, p.clone()));
+        }
+        Marker::Close(p) => {
+            let last = recs.len() - 1;
+            recs[last] = (Kind::Close, p.clone());
+        }
+        Marker::Line(l) => {
+            log.extend_from_slice(l.replace(RUN_WORD, &format!("run={run}")).as_bytes());
+            log.push(b'\n');
+        }
+        Marker::Late(b) => late = Some(b.clone()),
+    }
+    (reencode(run, &recs), log, late)
+}
+
+#[test]
+fn each_marker_alone_makes_a_clean_run_incomplete() {
+    let markers = harvest("alone-h");
+    let run = RunId(0x80);
+    let d = clean_disk("alone", run);
+    let journal = read_bytes(&d.journal(run));
+    let log = read_bytes(&d.cfg.status_log);
+    for (name, marker, want) in &markers {
+        let (j, l, late) = apply(marker, run, &journal, &log);
+        write_bytes(&d.journal(run), &j);
+        write_bytes(&d.cfg.status_log, &l);
+        let _ = std::fs::remove_file(d.late(run));
+        if let Some(b) = late {
+            write_bytes(&d.late(run), &b);
+        }
+        let v = d.verdict(run);
+        assert_incomplete(name, &v, std::slice::from_ref(want));
+    }
+    // Put back as the writer left it: clean.
+    write_bytes(&d.journal(run), &journal);
+    write_bytes(&d.cfg.status_log, &log);
+    let _ = std::fs::remove_file(d.late(run));
+    assert_eq!(d.verdict(run).class, Class::Clean);
+}
+
+// ---- any loss marker, anywhere ----
+
+/// A change that takes observation away from a clean journal.
+#[derive(Clone, Debug)]
+enum Damage {
+    /// A marker the writer wrote (see [`harvest`]).
+    Writer(usize),
+    /// A collector record of loss, before the record at this index.
+    Collector(usize, usize),
+    /// One bit flipped.
+    Flip(usize, u8),
+    /// The bytes cut to this length.
+    Cut(usize),
+    /// An event dropped, duplicated or moved to another epoch.
+    Drop(usize),
+    Dup(usize),
+    Foreign(usize),
+    /// A fault in the terminal evidence or against enrollment (see
+    /// [`terminal`]).
+    Terminal(usize),
+}
+
+/// How many faults [`terminal`] knows.
+const TERMINAL: usize = 10;
+
+/// Fault `f` of review cr-2z9xm9 put into a clean run's records: no
+/// snapshot at all, no final snapshot, a final snapshot above or below
+/// the fence or with live tasks, or an `OPEN` counter above every
+/// snapshot's.
+fn terminal(recs: &mut Vec<(Kind, Vec<u8>)>, f: usize) {
+    let last = recs
+        .iter()
+        .rposition(|(k, _)| *k == Kind::Counters)
+        .expect("a snapshot");
+    let mut c = Snapshot::decode(&recs[last].1).expect("a snapshot");
+    let mut o = OpenRecord::decode(&recs[0].1).expect("an OPEN");
+    match f {
+        0 => recs.retain(|(k, _)| *k != Kind::Counters),
+        1 => {
+            recs.remove(last);
+        }
+        2 => c.counters.seq += 1,
+        3 => c.counters.seq -= 1,
+        4 => c.counters.live = 1,
+        5 => o.counters.loss_reserve = 1,
+        6 => o.counters.loss_insert = 1,
+        7 => o.counters.stage2_missed = 1,
+        8 => o.counters.refuse_storage = 1,
+        _ => o.counters.seq = c.counters.seq + 1,
+    }
+    if (2..=4).contains(&f) {
+        recs[last].1 = c.bytes();
+    }
+    if f >= 5 {
+        recs[0].1 = o.bytes();
+    }
+}
+
+/// Collector records of loss, as collect.rs documents them.
+fn collector_markers() -> Vec<(Kind, Vec<u8>)> {
+    let mut v = vec![
+        (Kind::EpochLost, Vec::new()),
+        (Kind::Stop, Vec::new()),
+        (Kind::Reject, reject(1, &permitted(SEQ0 + 1).bytes())),
+        (Kind::Isolate, isolate(0x101)),
+        (Kind::HelperUnreadable, Vec::new()),
+        (Kind::Resume, vec![0; 16]),
+        (Kind::JournalFail, vec![2, 0, 0, 0, 5, 0, 0, 0]),
+        (Kind::Event, event(SEQ0 + 1, K_TASK_REFUSED).bytes()),
+        (Kind::Event, event(SEQ0 + 1, K_VFS_UNLINK).bytes()),
+    ];
+    for f in 0..7 {
+        let mut c = snap(SEQ0 + 1, 1);
+        match f {
+            0 => c.counters.loss_reserve = 1,
+            1 => c.counters.loss_insert = 1,
+            2 => c.counters.stage2_missed = 1,
+            3 => c.counters.refuse_storage = 1,
+            4 => c.queue_drops = 1,
+            5 => c.misses += 1,
+            _ => c.decoder_errors += 1,
+        }
+        v.push((Kind::Counters, c.bytes()));
+    }
+    v
+}
+
+/// One clean journal as the writer wrote it: its run, bytes and findings.
+struct Base {
+    run: RunId,
+    bytes: Vec<u8>,
+    findings: usize,
+}
+
+/// Clean journals of 0 to 5 events, and the same with a violation, as the
+/// writer wrote them, and the status log it left.
+fn bases(name: &str) -> (Disk, Vec<Base>, Vec<u8>) {
+    let d = disk(name);
+    let mut journals = start(&d.cfg);
+    let mut runs = Vec::new();
+    for n in 0..6u64 {
+        for bad in [false, true] {
+            let run = RunId(0x100 + n * 2 + u64::from(bad));
+            let steps = match (n, bad) {
+                (0, true) => clean(1, Some(SEQ0 + 1)),
+                (_, true) => clean(n, Some(SEQ0 + n)),
+                (_, false) => clean(n, None),
+            };
+            write_run(&mut journals, run, &steps);
+            runs.push(run);
+        }
+    }
+    assert_eq!(journals.finish(), Ok(()));
+    let log = read_bytes(&d.cfg.status_log);
+    let status = Status::parse(&log);
+    let bases = runs
+        .into_iter()
+        .map(|run| {
+            let bytes = read_bytes(&d.journal(run));
+            let v = evaluate_journal(run, Ok(&bytes), Ok(false), &status, Some(&mut judge()));
+            assert_ne!(v.class, Class::Incomplete, "{}", v.render());
+            Base {
+                run,
+                bytes,
+                findings: v.findings.len(),
+            }
+        })
+        .collect();
+    (d, bases, log)
+}
+
+/// What a damaged base reads as: journal bytes, status log, late marker,
+/// and whether every event of the base is still in the journal.
+struct Damaged {
+    journal: Vec<u8>,
+    log: Vec<u8>,
+    late: bool,
+    events_kept: bool,
+}
+
+fn damage(
+    base: &Base,
+    log: &[u8],
+    what: &Damage,
+    writer: &Harvest,
+    collector: &[(Kind, Vec<u8>)],
+) -> Damaged {
+    let run = base.run;
+    let mut recs = records_of(&base.bytes, run);
+    let events: Vec<usize> = recs
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _))| *kind == Kind::Event)
+        .map(|(at, _)| at)
+        .collect();
+    let mut out = Damaged {
+        journal: Vec::new(),
+        log: log.to_vec(),
+        late: false,
+        events_kept: true,
+    };
+    out.journal = match what {
+        Damage::Writer(m) => {
+            let (journal, log, mark) = apply(&writer[*m].1, run, &base.bytes, log);
+            out.log = log;
+            out.late = mark.is_some();
+            journal
+        }
+        Damage::Collector(m, at) => {
+            // After OPEN and before CLOSE.
+            let at = 1 + at % (recs.len() - 1);
+            recs.insert(at, collector[*m].clone());
+            reencode(run, &recs)
+        }
+        Damage::Flip(at, bit) => {
+            out.events_kept = false;
+            let mut bytes = base.bytes.clone();
+            let at = at % bytes.len();
+            bytes[at] ^= 1 << bit;
+            bytes
+        }
+        Damage::Cut(len) => {
+            out.events_kept = false;
+            base.bytes[..len % base.bytes.len()].to_vec()
+        }
+        Damage::Drop(_) | Damage::Dup(_) | Damage::Foreign(_) if events.is_empty() => {
+            // No event to change: put in a foreign one instead.
+            let mut e = permitted(SEQ0 + 1);
+            e.epoch ^= 1;
+            recs.insert(1, (Kind::Event, e.bytes()));
+            reencode(run, &recs)
+        }
+        Damage::Drop(k) => {
+            out.events_kept = false;
+            recs.remove(events[k % events.len()]);
+            reencode(run, &recs)
+        }
+        Damage::Dup(k) => {
+            let at = events[k % events.len()];
+            let copy = recs[at].clone();
+            recs.insert(at, copy);
+            reencode(run, &recs)
+        }
+        Damage::Terminal(f) => {
+            terminal(&mut recs, *f);
+            reencode(run, &recs)
+        }
+        Damage::Foreign(k) => {
+            let at = events[k % events.len()];
+            let mut e = SensorRecord::decode(&recs[at].1).expect("an event");
+            e.run += 1;
+            recs[at].1 = e.bytes();
+            reencode(run, &recs)
+        }
+    };
+    out
+}
+
+#[test]
+fn no_loss_marker_put_into_a_clean_journal_gives_clean() {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config as PConfig, TestRunner};
+
+    let writer = harvest("prop-h");
+    let collector = collector_markers();
+    let (_disk, bases, log) = bases("prop-base");
+    let strategy = (
+        0..bases.len(),
+        prop_oneof![
+            (0..writer.len()).prop_map(Damage::Writer),
+            (0..collector.len(), any::<usize>()).prop_map(|(m, at)| Damage::Collector(m, at)),
+            (any::<usize>(), 0..8u8).prop_map(|(at, bit)| Damage::Flip(at, bit)),
+            any::<usize>().prop_map(Damage::Cut),
+            any::<usize>().prop_map(Damage::Drop),
+            any::<usize>().prop_map(Damage::Dup),
+            any::<usize>().prop_map(Damage::Foreign),
+            (0..TERMINAL).prop_map(Damage::Terminal),
+        ],
+    );
+    TestRunner::new(PConfig::with_cases(2048))
+        .run(&strategy, |(at, what)| {
+            let base = &bases[at];
+            let d = damage(base, &log, &what, &writer, &collector);
+            let v = evaluate_journal(
+                base.run,
+                Ok(&d.journal),
+                Ok(d.late),
+                &Status::parse(&d.log),
+                Some(&mut judge()),
+            );
+            prop_assert_eq!(v.class, Class::Incomplete, "{:?}: {}", what, v.render());
+            if d.events_kept {
+                prop_assert!(
+                    v.findings.len() >= base.findings,
+                    "{:?} lost findings: {}",
+                    what,
+                    v.render()
+                );
+            }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[test]
+fn status_lines_name_runs_only_by_the_exact_id() {
+    let s = Status::parse(
+        b"START reserve=1 max_run_bytes=2\nLATE-EVENT run=000000000000002a kind=Event\nEXIT ok\n",
+    );
+    assert!(s.doubt.is_empty(), "{s:?}");
+    assert_eq!(s.runs().collect::<Vec<_>>(), [RunId(0x2a)]);
+    // Upper-case or short ids are not the writer's: the log is in doubt.
+    for bad in [
+        &b"START x\nGAP run=000000000000002A\n"[..],
+        b"START x\nGAP run=2a\n",
+        b"START x\nGAP run=000000000000002a0\n",
+    ] {
+        let s = Status::parse(bad);
+        assert!(
+            matches!(s.doubt.as_slice(), [Reason::StatusUnparsed(2)]),
+            "{s:?}"
+        );
+    }
+}
