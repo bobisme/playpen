@@ -1824,11 +1824,29 @@ the run's network namespace not learned) is a problem, never a count of
 0. Any problem is named in `hostile.teardown.problems`, and the
 run fails with "the run was not cleaned up".
 
-**Report.** `hostile` holds `kvm`, `vmm_host_ids`, `firecracker`,
-`images` (name, path, pin, before, after), `channel` (counts, the guest's
-claims, the streams, exports and serial log as the host measured them),
-`exit_claimed`, `failures`, `vmm_exit`, `cut_at`, `cut_packets`,
-`late_packets`, `grant_packets` and `timings`:
+**Report.** The host's measurements and the guest's claims are kept
+apart (bn-1sn2). Host sensors see the VMM, the receiver, the forward gate
+and the teardown, not the guest's processes, and what the guest says is
+untrusted. `hostile` holds `profile` (`"hostile-preview"`), `label`
+(`"experimental"`), `observation` (`"outer boundary"`: every measurement in
+the record is the host's), `not_assessed` (`["guest_process_attribution",
+"ipv6", "inbound"]`), `kvm` (the `/dev/kvm` mode and why),
+`vmm_host_ids`, `firecracker`, `images` (name, path, pin, and the SHA-256
+before and after: the kernel, the root image, Firecracker, the input and
+request images), `channel` (the receiver's counts, the guest's claims in
+`guest`, the streams, exports and serial log's counters as the host
+measured them), `exports`, `exit_claimed` (the guest's claim; the host
+cannot see the command end), `failures`, `vmm_exit`, `cut_at`,
+`cut_packets`, `late_packets` (with an end), `grant_packets` (per grant,
+in the order of `allowed`; null for a withheld IPv6 grant), `teardown`
+and `timings`. Each entry of `exports` is one export connection, in
+arrival order, then each declared export that had none: `index`,
+`declared` (the `--export` path), `claimed` (the size and SHA-256 the
+guest's header gave), `measured` (the size the host received and the
+SHA-256 it computed of those bytes) and `result`: `match`, `mismatch`
+(kept, but the measurement is not the claim), `refused` or
+`not_received`. Anything but `match` fails the run, and `failures` names
+both values of a mismatch. The timings:
 - `scope_to_exec_s`: from the run's scope to the VMM's start (when the
   jail has started it);
 - `cold_start_s`: from the VMM's start to the guest init's `playpen-init:
@@ -2795,6 +2813,33 @@ comparison is indeterminate, policy differs without a new observation, or
 input is invalid. When new observations and a policy change coexist, exit
 1 reports them and the output still marks the policy change.
 
+A hostile-preview report (it has a `hostile` record) is read too. Before
+anything else of it is read, `compare` and `suggest` hold it to what the
+preview can write (`src/hostile_record.rs`), and refuse anything else as
+`invalid-report`, naming the field: `profile` `hostile-preview`, `label`
+`experimental`, `observation` `outer boundary`, `not_assessed` its three
+entries; no `contacted`, `contacted_error`, `grant_use`, `on_drop`,
+`egress_cut`, `stopped_by_drop`, `drop_assertion` or `native`; `lookups`
+null, `hosts` and `exposed` empty, `display` false, `network` `pasta`,
+`socket_guard` `landlock`, `pass` null or an object; each of `allowed` a
+grant; `grant_packets` one count per grant (or none, in a run that did not
+run), each null or an unsigned integer, and null for an IPv6 grant;
+`cut_packets` and `late_packets` unsigned integers when present; each
+export's `result` one of the four. In a run that ran: every export
+`match`, `failures` and `teardown.problems` empty, `channel` present,
+`exit_claimed` `exit N` (0 to 255) or `signal N` (1 to 64), and
+`playpen_exit_status` the status it gives. Its
+`hostile_preview` (true when the report has the record, whose `profile`
+must be `hostile-preview`) is a policy field, with `before` and `after`,
+so a run moved into the guest is a policy change. Its drops are the
+forward gate's and are compared as any other's. It has no lookup record,
+since the guest resolves names itself, so its evidence is `incomplete`,
+and so is that of any comparison with it;
+JSON then has an advice of type `not-assessed`, text the lines
+`not-assessed  lookups` and `not-assessed  guest-process-attribution`.
+Nothing the guest claimed (`exit_claimed`, `channel.guest`, an export's
+`claimed`) is compared.
+
 ### Suggesting a narrower allow list
 
 ```text
@@ -2849,6 +2894,28 @@ would list. It prints the `--host` lines as above. stderr says so and
 names `--only LABEL`, which narrows the pass you have to some of its
 destinations. With nothing contacted under a pass, stdout is empty. The
 pass id is not printed.
+
+From a hostile-preview report, which has no `contacted` record (its
+forward gate counts packets per grant, not per destination), `suggest`
+prints each of the run's own grants whose `hostile.grant_packets` count is
+above 0, whole, as written in `allowed`; a grant with 0 is left out. A
+withheld IPv6 grant (null) is left out. The output is never wider than
+what the run enforced: the network and broadcast addresses of every IPv4
+network of /30 or broader among the run's grants are excluded from the
+other network grants (section 6.1), so leaving out an unused grant can
+remove an exclusion from a used one. An unused grant whose network or
+broadcast address the run excluded from a printed grant is printed too;
+stderr says `playpen: N of the grants above took no packet and are kept
+because ...` and lists them, and JSON lists them in `kept_for_edges` with
+an advice of type `kept-for-edges`. Under a pass the run's exclusions came
+from every destination of the pass, which the report does not record, so
+a used IPv4 network grant (not a single address) is refused as
+`edges-not-recorded`. stderr says the lines are whole grants. The report is first held to what the preview can write, as for
+`compare`; a null count for an IPv4 grant (the counter could not be read)
+is refused as `incomplete-record`. No `--host` line is printed, and with no grant used nothing is
+printed: the preview does not take `--no-network`. Nothing the guest
+claimed is read. JSON has `"granularity": "grant"` and an advice of type
+`per-grant`; for any other report it has `"granularity": "destination"`.
 
 JSON: `{"source": "allow" or "pass", "allow": [SPEC...], "hosts":
 ["NAME=ADDR"...], "no_network": bool, "unanswered": [{"destination": SPEC,

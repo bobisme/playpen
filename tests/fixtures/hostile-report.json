@@ -1,0 +1,224 @@
+{
+  "advice": [
+    {
+      "level": "warn",
+      "message": "Check for side effects before retrying this command.",
+      "type": "uncertain-startup"
+    }
+  ],
+  "allowed": [
+    "198.51.100.7:80/tcp",
+    "[2001:db8::1]:443/tcp",
+    "203.0.113.0/24:53/udp"
+  ],
+  "capture": null,
+  "command": [
+    "python3",
+    "-c",
+    "open('/tmp/a.txt','w').write('hi\\n')"
+  ],
+  "display": false,
+  "dropped": {
+    "addresses": [],
+    "addresses_truncated": false,
+    "addresses_unlisted": 0,
+    "destinations": [],
+    "destinations_truncated": false,
+    "destinations_unlisted": 0,
+    "full": [],
+    "packets": 0
+  },
+  "dropped_error": null,
+  "ended_at": "2026-12-08T18:50:34.522585176Z",
+  "exit_code": null,
+  "exposed": [],
+  "hostile": {
+    "artifacts": "/tmp/run/art1",
+    "channel": {
+      "counts": {
+        "accepted": 2,
+        "bad_frames": 0,
+        "bad_headers": 0,
+        "export_incomplete": 0,
+        "export_overflow": 0,
+        "max_active": 2,
+        "open_at_end": 0,
+        "read_errors": 0,
+        "refused_exports": 0,
+        "refused_extra_control": 0,
+        "refused_over_active": 0,
+        "refused_over_total": 0,
+        "stream_overflow": 0,
+        "timeouts": 0
+      },
+      "declared": 1,
+      "exports": [
+        {
+          "claim": {
+            "sha256": "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4",
+            "size": 3
+          },
+          "host": {
+            "file": "/tmp/run/art1/exports/0.bin",
+            "sha256": "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4",
+            "size": 3
+          },
+          "index": 0,
+          "refused": null
+        }
+      ],
+      "guest": {
+        "done": true,
+        "errors": [],
+        "exit": "exit 0",
+        "missing": [],
+        "ready": "playpen-agent 1"
+      },
+      "host_error_count": 0,
+      "host_errors": [],
+      "ready_received_at": "1796755833.417463",
+      "serial": {
+        "closed": true,
+        "file": "/tmp/run/art1/serial.log",
+        "line_discarded": 0,
+        "lines": 163,
+        "over_total": false,
+        "received": 9798,
+        "total_cap": 262144
+      },
+      "stderr": {
+        "bytes": 0,
+        "file": "/tmp/run/art1/stderr"
+      },
+      "stdout": {
+        "bytes": 0,
+        "file": "/tmp/run/art1/stdout"
+      },
+      "vmhwm_kib_end": 13472,
+      "vmhwm_kib_start": 9772
+    },
+    "cut_packets": 0,
+    "cut_timed_out": false,
+    "exit_claimed": "exit 0",
+    "exports": [
+      {
+        "claimed": {
+          "sha256": "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4",
+          "size": 3
+        },
+        "declared": "/tmp/a.txt",
+        "index": 0,
+        "measured": {
+          "sha256": "98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4",
+          "size": 3
+        },
+        "result": "match"
+      }
+    ],
+    "failures": [],
+    "firecracker": "v1.18.0",
+    "grant_packets": [
+      4,
+      null,
+      0
+    ],
+    "images": [
+      {
+        "after": "9fd986001b0cb623591bd40152e9d28c0f263ff15c83aec5c6bf18228f58b3d9",
+        "before": "9fd986001b0cb623591bd40152e9d28c0f263ff15c83aec5c6bf18228f58b3d9",
+        "name": "vmlinux",
+        "path": "/home/user/.cache/playpen/guest/vmlinux",
+        "pinned": "9fd986001b0cb623591bd40152e9d28c0f263ff15c83aec5c6bf18228f58b3d9"
+      },
+      {
+        "after": "62b5c7cebafc0fd29a3621722381033fd613412039fc3d96c023228d86783880",
+        "before": "62b5c7cebafc0fd29a3621722381033fd613412039fc3d96c023228d86783880",
+        "name": "rootfs.ext4",
+        "path": "/home/user/.cache/playpen/guest/rootfs.ext4",
+        "pinned": "62b5c7cebafc0fd29a3621722381033fd613412039fc3d96c023228d86783880"
+      },
+      {
+        "after": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
+        "before": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba",
+        "name": "firecracker",
+        "path": "/home/user/.cache/playpen/hostile/3734909-164093260/firecracker",
+        "pinned": "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
+      },
+      {
+        "after": "7ceca02e9773d71af11eedf717f3da7cebddcf8bcad2dcabab1e2ef471edecf6",
+        "before": "7ceca02e9773d71af11eedf717f3da7cebddcf8bcad2dcabab1e2ef471edecf6",
+        "name": "request",
+        "path": "/home/user/.cache/playpen/hostile/3734909-164093260/request.img"
+      }
+    ],
+    "kvm": {
+      "device": "/dev/kvm 0666 root:kvm (0:992), no ACL",
+      "label": "separate identity: subordinate ID",
+      "mode": "subordinate",
+      "why": "/dev/kvm 0666 root:kvm (0:992), no ACL: others rw- grants the VMM's ID 165534, and its open as that ID opened it"
+    },
+    "label": "experimental",
+    "not_assessed": [
+      "guest_process_attribution",
+      "ipv6",
+      "inbound"
+    ],
+    "observation": "outer boundary",
+    "profile": "hostile-preview",
+    "teardown": {
+      "host_mounts_naming_run": 0,
+      "images_unchanged": true,
+      "netns_holders": 0,
+      "problems": [],
+      "rcv_leaf_removed": true,
+      "tap_removed": true,
+      "uplink_gone": true,
+      "vmm_id_processes": 0,
+      "vmm_id_seen_running": true,
+      "vmm_leaf_removed": true,
+      "vsock_dir_removed": true
+    },
+    "timings": {
+      "cold_start_s": 0.14079523086547852,
+      "exit_to_cleanup_s": 2.3754003047943115,
+      "readiness_s": 0.14159536361694336,
+      "scope_to_exec_s": 0.044971466064453125
+    },
+    "vmm_exit": 0,
+    "vmm_host_ids": [
+      165534,
+      165534
+    ]
+  },
+  "hosts": [],
+  "live_drops": false,
+  "lookups": null,
+  "lookups_error": null,
+  "message": null,
+  "network": "pasta",
+  "new_session": false,
+  "outcome": "ran",
+  "pass": null,
+  "playpen_exit_status": 0,
+  "playpen_version": "0.2.1",
+  "private_tty": false,
+  "refused_after_end": 0,
+  "signal": null,
+  "socket_guard": "landlock",
+  "started_at": "2026-12-08T18:50:33.275901951Z",
+  "startup_evidence": "unknown",
+  "stop_reason": null,
+  "stopped_by_pass": false,
+  "stopped_by_until": false,
+  "uncounted": null,
+  "until": null,
+  "vsock": null,
+  "workload_ids": {
+    "busy": 1,
+    "gid": 165534,
+    "in_use_elsewhere": [],
+    "others_in_range": 6,
+    "quarantined": [],
+    "uid": 165534
+  }
+}

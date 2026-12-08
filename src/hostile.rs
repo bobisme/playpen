@@ -572,11 +572,107 @@ impl Teardown {
     }
 }
 
+/// [`HostileReport::observation`]: what the host saw, and from where.
+pub const OBSERVATION: &str = "outer boundary";
+
+/// [`HostileReport::not_assessed`]: what the preview does not establish.
+///
+/// The guest's processes are not host tasks, so nothing is attributed to
+/// one; the guest has no IPv6, so none is observed; and traffic towards
+/// the guest is not reported.
+pub const NOT_ASSESSED: [&str; 3] = ["guest_process_attribution", "ipv6", "inbound"];
+
+/// One export: what the guest's header claimed, beside what the host
+/// measured from the bytes it received, and whether they agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExportCheck {
+    /// The declared index the guest gave.
+    pub index: usize,
+    /// The guest path declared with `--export` at that index; null for an
+    /// index that was not declared.
+    pub declared: Option<String>,
+    /// The guest's claim; null when nothing arrived for the index.
+    pub claimed: Option<guest_channel::Claim>,
+    /// What the host measured; null when nothing arrived for the index.
+    pub measured: Option<MeasuredExport>,
+    /// `"match"` (kept, and the size and SHA-256 the host measured are
+    /// the claim's), `"mismatch"` (kept, but they differ), `"refused"`
+    /// (not kept; `channel.exports` says why) or `"not_received"`. Any but
+    /// `"match"` fails the run.
+    pub result: &'static str,
+}
+
+/// The host's measurement of an export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeasuredExport {
+    /// Bytes received.
+    pub size: u64,
+    /// SHA-256 of those bytes, as the host computed it; null when they
+    /// did not all arrive.
+    pub sha256: Option<String>,
+}
+
+/// Each export connection of `channel` in arrival order, then each
+/// declared export with none: the guest's claim beside the host's
+/// measurement. `declared` is the `--export` paths in order.
+#[must_use]
+pub fn export_checks(channel: &guest_channel::Report, declared: &[Vec<u8>]) -> Vec<ExportCheck> {
+    let path = |i: usize| {
+        declared
+            .get(i)
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+    };
+    let mut out: Vec<ExportCheck> = channel
+        .exports
+        .iter()
+        .map(|x| ExportCheck {
+            index: x.index,
+            declared: path(x.index),
+            claimed: Some(x.claim.clone()),
+            measured: Some(MeasuredExport {
+                size: x.host.size,
+                sha256: x.host.sha256.clone(),
+            }),
+            result: if x.refused.is_some() {
+                "refused"
+            } else if x.verified() {
+                "match"
+            } else {
+                "mismatch"
+            },
+        })
+        .collect();
+    for i in 0..declared.len() {
+        if !channel.exports.iter().any(|x| x.index == i) {
+            out.push(ExportCheck {
+                index: i,
+                declared: path(i),
+                claimed: None,
+                measured: None,
+                result: "not_received",
+            });
+        }
+    }
+    out
+}
+
 /// The report's `hostile` record.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct HostileReport {
+    /// [`PROFILE`].
+    pub profile: &'static str,
     /// [`LABEL`].
     pub label: &'static str,
+    /// [`OBSERVATION`]: every measurement here is the host's, of the VMM,
+    /// the receiver, the forward gate and the teardown. The guest's own
+    /// statements are claims, kept apart: `exit_claimed`, `channel.guest`
+    /// and each export's `claimed`.
+    pub observation: &'static str,
+    /// [`NOT_ASSESSED`].
+    pub not_assessed: Vec<&'static str>,
+    /// Each export's claim beside the host's measurement
+    /// ([`export_checks`]).
+    pub exports: Vec<ExportCheck>,
     /// The VMM's `/dev/kvm` mode, once selected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kvm: Option<KvmReport>,
@@ -1594,7 +1690,10 @@ const fn refuse(report: HostileReport, message: String) -> Outcome {
 #[must_use]
 pub fn run(plan: &Plan) -> Outcome {
     let mut report = HostileReport {
+        profile: PROFILE,
         label: LABEL,
+        observation: OBSERVATION,
+        not_assessed: NOT_ASSESSED.to_vec(),
         firecracker: crate::firecracker::FIRECRACKER.version(),
         ..HostileReport::default()
     };
@@ -2566,6 +2665,7 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
             errors.extend(ch.failures());
         }
         report.exit_claimed.clone_from(&ch.guest.exit);
+        report.exports = export_checks(ch, &s.plan.exports);
     } else if l.started {
         errors.push("the receiver sent no report".into());
     }
@@ -2891,5 +2991,159 @@ mod tests {
         let e = find_images(&dir).expect_err("changed");
         assert!(e.contains("not the pinned"), "{e}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A receiver's record of a run: export 0 kept as claimed, export 1
+    /// kept with one byte changed (so the host's SHA-256 is not the
+    /// claim's), then sent again and refused, and export 2 never sent.
+    fn fixture_channel() -> (guest_channel::Report, [String; 3]) {
+        let sha = |b: &[u8]| hex(&Sha256::digest(b));
+        let data = b"made in the guest\n".to_vec();
+        let mut bad = data.clone();
+        bad[0] ^= 1;
+        let claim = guest_channel::Claim {
+            size: data.len() as u64,
+            sha256: sha(&data),
+        };
+        let kept = |bytes: &[u8], file: &str| guest_channel::Measured {
+            size: bytes.len() as u64,
+            sha256: Some(sha(bytes)),
+            file: Some(PathBuf::from(file)),
+        };
+        let report = guest_channel::Report {
+            declared: 3,
+            guest: guest_channel::Guest {
+                ready: Some("playpen-agent 1".into()),
+                exit: Some("exit 0".into()),
+                done: true,
+                ..guest_channel::Guest::default()
+            },
+            exports: vec![
+                guest_channel::Export {
+                    index: 0,
+                    claim: claim.clone(),
+                    host: kept(&data, "exports/0.bin"),
+                    refused: None,
+                },
+                guest_channel::Export {
+                    index: 1,
+                    claim: claim.clone(),
+                    host: kept(&bad, "exports/1.bin"),
+                    refused: None,
+                },
+                guest_channel::Export {
+                    index: 1,
+                    claim: claim.clone(),
+                    host: guest_channel::Measured::default(),
+                    refused: Some("a repeat of export 1".into()),
+                },
+            ],
+            ..guest_channel::Report::default()
+        };
+        (report, [sha(&data), sha(&bad), claim.sha256])
+    }
+
+    #[test]
+    fn each_export_shows_the_claim_beside_the_host_measurement_and_a_mismatch_fails() {
+        let (channel, [good, changed, claimed]) = fixture_channel();
+        let declared: Vec<Vec<u8>> = ["/tmp/a", "/tmp/b", "/tmp/c"]
+            .iter()
+            .map(|p| p.as_bytes().to_vec())
+            .collect();
+        let checks = export_checks(&channel, &declared);
+        let got: Vec<(usize, Option<&str>, &str)> = checks
+            .iter()
+            .map(|c| (c.index, c.declared.as_deref(), c.result))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (0, Some("/tmp/a"), "match"),
+                (1, Some("/tmp/b"), "mismatch"),
+                (1, Some("/tmp/b"), "refused"),
+                (2, Some("/tmp/c"), "not_received"),
+            ]
+        );
+        // The measured field is the host's own SHA-256 of what it kept,
+        // never the claim: for export 1 they differ.
+        let sha_of = |c: &ExportCheck| c.measured.as_ref().and_then(|m| m.sha256.clone());
+        assert_eq!(sha_of(&checks[0]).as_deref(), Some(good.as_str()));
+        assert_eq!(sha_of(&checks[1]).as_deref(), Some(changed.as_str()));
+        assert_ne!(changed, claimed);
+        assert_eq!(
+            checks[1].claimed.as_ref().map(|c| c.sha256.as_str()),
+            Some(claimed.as_str())
+        );
+        assert_eq!(sha_of(&checks[2]), None);
+        assert!(checks[3].claimed.is_none() && checks[3].measured.is_none());
+        // The mismatch fails the run, naming both values.
+        let failures = channel.failures();
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.starts_with("export 1: the host measured")
+                    && f.contains(&changed)
+                    && f.contains(&claimed)),
+            "{failures:?}"
+        );
+    }
+
+    #[test]
+    fn a_report_built_from_a_fixture_run_carries_each_field_with_claims_apart() {
+        let (channel, [_, changed, claimed]) = fixture_channel();
+        let mut report = HostileReport {
+            profile: PROFILE,
+            label: LABEL,
+            observation: OBSERVATION,
+            not_assessed: NOT_ASSESSED.to_vec(),
+            firecracker: crate::firecracker::FIRECRACKER.version(),
+            ..HostileReport::default()
+        };
+        report.exports = export_checks(&channel, &[b"/tmp/a".to_vec(), b"/tmp/b".to_vec()]);
+        report.exit_claimed.clone_from(&channel.guest.exit);
+        report.failures = channel.failures();
+        report.channel = Some(channel);
+        report.teardown = Some(Teardown::default());
+        report.cut_packets = Some(0);
+        report.late_packets = Some(0);
+        report.grant_packets = vec![Some(3), None];
+        let v = serde_json::to_value(&report).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(v["profile"], "hostile-preview");
+        assert_eq!(v["label"], "experimental");
+        assert_eq!(v["observation"], "outer boundary");
+        assert_eq!(
+            v["not_assessed"],
+            serde_json::json!(["guest_process_attribution", "ipv6", "inbound"])
+        );
+        for key in [
+            "firecracker",
+            "images",
+            "channel",
+            "exit_claimed",
+            "failures",
+            "cut_packets",
+            "late_packets",
+            "grant_packets",
+            "timings",
+            "teardown",
+            "exports",
+        ] {
+            assert!(v.get(key).is_some(), "{key}: {v}");
+        }
+        // The receiver's and the serial reader's counters, and the
+        // guest's claims in a record of their own.
+        for key in ["counts", "guest", "serial", "stdout", "stderr", "exports"] {
+            assert!(v["channel"].get(key).is_some(), "channel.{key}: {v}");
+        }
+        let x = &v["exports"][1];
+        assert_eq!(x["result"], "mismatch", "{x}");
+        assert_eq!(x["claimed"]["sha256"], claimed.as_str(), "{x}");
+        assert_eq!(x["measured"]["sha256"], changed.as_str(), "{x}");
+        assert!(
+            v["failures"].as_array().is_some_and(|f| f.iter().any(|f| f
+                .as_str()
+                .is_some_and(|f| f.starts_with("export 1: the host measured")))),
+            "{v}"
+        );
     }
 }

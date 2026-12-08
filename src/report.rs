@@ -265,10 +265,14 @@ pub struct Report {
     /// in the shareable report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeReport>,
-    /// Under `--profile hostile-preview` (experimental): the VMM's
-    /// `/dev/kvm` mode, the images, what the guest claimed apart from what
-    /// the host measured, the gate's counters, the timings and the checked
-    /// teardown (bn-372v). Absent otherwise. Never in the shareable report.
+    /// Under `--profile hostile-preview` (experimental): the profile and
+    /// its label, what the host observed at the outer boundary and what is
+    /// not assessed, the VMM's `/dev/kvm` mode, the images' digests, what
+    /// the guest claimed apart from what the host measured (each export's
+    /// claim beside the host's size and SHA-256, and whether they agree),
+    /// the receiver's, serial reader's and gate's counters, the timings
+    /// and the checked teardown (bn-372v, bn-1sn2). Absent otherwise. Never
+    /// in the shareable report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hostile: Option<crate::hostile::HostileReport>,
     /// Under `--profile native`: the run's memory and task ceilings, the

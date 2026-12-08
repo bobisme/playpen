@@ -26,6 +26,8 @@ struct PolicyChange {
 }
 struct Comparison {
     policy: &'static str,
+    /// Either report is of `--profile hostile-preview`.
+    hostile: bool,
     policy_changes: Vec<PolicyChange>,
     evidence: &'static str,
     new_denials: Vec<Endpoint>,
@@ -40,6 +42,8 @@ struct Input {
     /// Names looked up without a `--host` mapping.
     unmapped: BTreeSet<String>,
     lookups_complete: bool,
+    /// The report has a `hostile` record (`--profile hostile-preview`).
+    hostile: bool,
 }
 
 /// One entry of a report's `hosts`. An entry from `--pass-hosts` ends in
@@ -189,6 +193,9 @@ pub fn read_report(path: &Path) -> Result<Value, String> {
 
 fn read(path: &Path) -> Result<Input, String> {
     let v = read_report(path)?;
+    // Before anything else is read: a hostile-preview report holds only
+    // what the preview can write.
+    let hostile = crate::hostile_record::check(&v)?.is_some();
     let mut policy = Vec::new();
     for key in [
         "allowed",
@@ -221,14 +228,20 @@ fn read(path: &Path) -> Result<Input, String> {
         }
         policy.push((key, field));
     }
+    // The hostile preview is policy too: the command ran in a guest
+    // behind the forward gate, not on the host.
+    policy.push(("hostile_preview", Value::Bool(hostile)));
     let (endpoints, complete) = dropped_endpoints(&v);
+    // A guest resolves names itself, so a hostile report's lookup evidence
+    // is incomplete ([`crate::hostile_record`] refuses one with a record).
     let (unmapped, lookups_complete) = unmapped_lookups(&v["lookups"]);
     Ok(Input {
+        hostile,
         policy,
         endpoints,
         complete,
         unmapped,
-        lookups_complete: lookups_complete && v["outcome"] == "ran",
+        lookups_complete: !hostile && lookups_complete && v["outcome"] == "ran",
     })
 }
 
@@ -350,6 +363,7 @@ pub fn run_formatted(before: &Path, after: &Path, format: Format) -> i32 {
     };
     let result = Comparison {
         policy,
+        hostile: a.hostile || b.hostile,
         policy_changes,
         evidence,
         new_denials,
@@ -403,15 +417,20 @@ fn change_lines(changes: &[PolicyChange], sep: &str) -> Vec<String> {
     lines
 }
 
+/// What a comparison with a hostile-preview report cannot show.
+const HOSTILE_NOT_ASSESSED: &str = "a hostile-preview report has no lookup record (the guest resolves names itself) and does not attribute the guest's processes; its drops are the forward gate's, compared as any other's. The guest's claims in it are not compared.";
+
 /// Prints the comparison in `format`. Names are shown names: they hold no
 /// terminal control bytes.
 fn print(result: &Comparison, format: Format) {
     if format == Format::Json {
-        let advice = if result.evidence == "incomplete" {
-            serde_json::json!([{"level":"warn","type":"incomplete-evidence","message":"Inspect both reports for missing or partial drop counters or lookup records before drawing conclusions."}])
-        } else {
-            serde_json::json!([])
-        };
+        let mut advice = Vec::new();
+        if result.evidence == "incomplete" {
+            advice.push(serde_json::json!({"level":"warn","type":"incomplete-evidence","message":"Inspect both reports for missing or partial drop counters or lookup records before drawing conclusions."}));
+        }
+        if result.hostile {
+            advice.push(serde_json::json!({"level":"info","type":"not-assessed","message":HOSTILE_NOT_ASSESSED}));
+        }
         outln!(
             "{}",
             serde_json::json!({
@@ -427,6 +446,9 @@ fn print(result: &Comparison, format: Format) {
         );
     } else if format == Format::Text {
         outln!("policy  {}\nevidence  {}", result.policy, result.evidence);
+        if result.hostile {
+            outln!("not-assessed  lookups\nnot-assessed  guest-process-attribution");
+        }
         for line in change_lines(&result.policy_changes, "  ") {
             outln!("policy-change  {line}");
         }
@@ -456,6 +478,9 @@ fn print(result: &Comparison, format: Format) {
         }
     } else {
         outln!("policy: {}; evidence: {}", result.policy, result.evidence);
+        if result.hostile {
+            outln!("not assessed: {HOSTILE_NOT_ASSESSED}");
+        }
         for line in change_lines(&result.policy_changes, " ") {
             outln!("policy change: {line}");
         }

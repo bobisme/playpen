@@ -401,6 +401,227 @@ sys.exit(7)
     // C14: the query that finds nothing after found the VMM while it ran.
     assert_eq!(h["teardown"]["vmm_id_seen_running"], true, "{h}");
     assert_cleaned(&r);
+    assert_reports_the_outer_boundary(h);
+    // Each export: the guest's claim beside the host's measurement, and
+    // the measurement is the SHA-256 of the file kept here, as this test
+    // computes it.
+    for (i, x) in h["exports"].as_array().expect("exports").iter().enumerate() {
+        let kept = sha256_of(&art.join(format!("exports/{i}.bin")));
+        assert_eq!(x["index"], i, "{x}");
+        assert_eq!(x["result"], "match", "{x}");
+        assert_eq!(x["measured"]["sha256"], kept.as_str(), "{x}");
+        assert_eq!(x["claimed"]["sha256"], kept.as_str(), "{x}");
+    }
+    assert_eq!(h["exports"][0]["declared"], "/tmp/artifact.txt", "{h}");
+    assert_eq!(h["exports"][1]["declared"], "/tmp/app.pyz", "{h}");
+    assert_eq!(h["exports"].as_array().map(Vec::len), Some(2), "{h}");
+    // suggest and compare read the report: the grant the guest used, and
+    // the same policy with the lookups not assessed.
+    let path = dir.join("r.json");
+    let suggest = Command::new(BIN)
+        .args(["suggest", "--format", "json"])
+        .arg(&path)
+        .output()
+        .expect("suggest");
+    assert_eq!(suggest.status.code(), Some(0), "{}", show(&suggest));
+    let s: Value = serde_json::from_slice(&suggest.stdout).expect("suggest JSON");
+    assert_eq!(s["allow"], serde_json::json!([allow]), "{s}");
+    assert_eq!(s["granularity"], "grant", "{s}");
+    let compare = Command::new(BIN)
+        .args(["compare", "--format", "json"])
+        .arg(&path)
+        .arg(&path)
+        .output()
+        .expect("compare");
+    assert_eq!(compare.status.code(), Some(2), "{}", show(&compare));
+    let c: Value = serde_json::from_slice(&compare.stdout).expect("compare JSON");
+    assert_eq!(c["policy"], "same", "{c}");
+    assert_eq!(c["new_denials"], serde_json::json!([]), "{c}");
+    assert!(c["advice"].to_string().contains("not-assessed"), "{c}");
+}
+
+/// SHA-256 of a file here, lowercase hex.
+fn sha256_of(path: &Path) -> String {
+    sha256_hex(&std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+/// SHA-256 of `bytes`, lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// The fields every report of a run that booted carries: the profile and
+/// its label, what was observed and what was not assessed, the `/dev/kvm`
+/// mode, the digests of what the guest read, the gate's counters, the
+/// receiver's and the serial reader's counters, and the teardown.
+fn assert_reports_the_outer_boundary(h: &Value) {
+    assert_eq!(h["profile"], "hostile-preview", "{h}");
+    assert_eq!(h["label"], "experimental", "{h}");
+    assert_eq!(h["observation"], "outer boundary", "{h}");
+    assert_eq!(
+        h["not_assessed"],
+        serde_json::json!(["guest_process_attribution", "ipv6", "inbound"]),
+        "{h}"
+    );
+    assert!(h["kvm"]["mode"].is_string(), "{h}");
+    let images = h["images"].as_array().expect("images");
+    for name in ["vmlinux", "rootfs.ext4", "firecracker", "request"] {
+        let i = images.iter().find(|i| i["name"] == name).expect(name);
+        assert!(i["before"].as_str().is_some_and(|d| d.len() == 64), "{i}");
+    }
+    // The gate's counters: the cut's, and the grants' in the approval's
+    // order (the end's `late_packets` only with an end, as in C07).
+    assert!(h["cut_packets"].is_u64(), "{h}");
+    assert!(h["grant_packets"].is_array(), "{h}");
+    let ch = &h["channel"];
+    for key in [
+        "accepted",
+        "refused_over_active",
+        "refused_over_total",
+        "timeouts",
+        "bad_headers",
+        "bad_frames",
+        "stream_overflow",
+        "refused_exports",
+        "export_overflow",
+        "export_incomplete",
+    ] {
+        assert!(ch["counts"][key].is_u64(), "counts.{key}: {ch}");
+    }
+    let serial = &ch["serial"];
+    assert!(serial["received"].as_u64().unwrap_or(0) > 0, "{serial}");
+    assert!(serial["lines"].as_u64().unwrap_or(0) > 0, "{serial}");
+    assert!(serial["over_total"].is_boolean(), "{serial}");
+    assert!(ch["guest"].is_object(), "{ch}");
+    assert!(h["teardown"]["problems"].is_array(), "{h}");
+}
+
+/// A guest that sends export 0 itself, with one byte changed and the
+/// claim of the original, is shown as a mismatch, and the run fails. The
+/// measured SHA-256 is the one of the file kept here, computed by this
+/// test; the claim is the original's.
+#[test]
+fn a_guest_claim_that_differs_from_the_host_measurement_is_a_mismatch_and_fails_the_run() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let dir = scratch("mismatch");
+    let r = dir.join("r.json");
+    let art = dir.join("art");
+    let job = "import hashlib, socket\n\
+               data = b'made in the guest\\n'\n\
+               open('/tmp/data.bin', 'wb').write(data)\n\
+               bad = bytearray(data)\n\
+               bad[0] ^= 1\n\
+               s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)\n\
+               s.connect((2, 5001))\n\
+               s.sendall(b'playpen-export 0 %d %s\\n' % (len(data), hashlib.sha256(data).hexdigest().encode()))\n\
+               s.sendall(bad)\n\
+               s.close()\n\
+               print('sent')\n";
+    let out = playpen(
+        &dir,
+        &[
+            "--experimental-hostile-preview",
+            "--allow",
+            "198.51.100.7:80/tcp",
+            "--export",
+            "/tmp/data.bin",
+            "--artifacts",
+            art.to_str().expect("utf-8"),
+            "--report",
+            r.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            job,
+        ],
+        None,
+    )
+    .output()
+    .expect("playpen");
+    assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("sent"));
+    let r = report(&r);
+    assert_eq!(r["outcome"], "error", "{r}");
+    let h = &r["hostile"];
+    assert_reports_the_outer_boundary(h);
+    assert_cleaned(&r);
+    let kept = sha256_of(&art.join("exports/0.bin"));
+    let claimed = sha256_hex(b"made in the guest\n");
+    assert_ne!(kept, claimed);
+    let x = &h["exports"][0];
+    assert_eq!(x["index"], 0, "{x}");
+    assert_eq!(x["result"], "mismatch", "{x}");
+    assert_eq!(x["measured"]["sha256"], kept.as_str(), "{x}");
+    assert_eq!(x["measured"]["size"], 18, "{x}");
+    assert_eq!(x["claimed"]["sha256"], claimed.as_str(), "{x}");
+    assert_eq!(
+        h["channel"]["exports"][0]["host"]["sha256"],
+        kept.as_str(),
+        "{h}"
+    );
+    // The agent's own export 0 came second and was refused as a repeat.
+    assert_eq!(h["exports"][1]["result"], "refused", "{h}");
+    let failures = h["failures"].to_string();
+    assert!(
+        failures.contains(&format!(
+            "export 0: the host measured 18 bytes with SHA-256 {kept}; the guest claimed 18 bytes with SHA-256 {claimed}"
+        )),
+        "{failures}"
+    );
+    let msg = r["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("export 0: the host measured"), "{msg}");
+}
+
+/// `--format json` without `--report`: the report is standard output,
+/// and only the report; the guest's standard output goes to standard
+/// error.
+#[test]
+fn with_format_json_the_report_is_stdout_and_the_guest_output_is_on_stderr() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let dir = scratch("json");
+    let out = playpen(
+        &dir,
+        &[
+            "--experimental-hostile-preview",
+            "--allow",
+            "198.51.100.7:80/tcp",
+            "--format",
+            "json",
+            "--",
+            "python3",
+            "-c",
+            // The words printed are not in the command, which the
+            // report holds.
+            "print('guest', 'says', 'hi'); raise SystemExit(3)",
+        ],
+        None,
+    )
+    .output()
+    .expect("playpen");
+    assert_eq!(out.status.code(), Some(3), "{}", show(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains("guest says hi"), "{}", show(&out));
+    assert!(stderr.contains("guest says hi"), "{}", show(&out));
+    let r: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}"));
+    assert_eq!(r["outcome"], "ran", "{r}");
+    assert_eq!(r["playpen_exit_status"], 3, "{r}");
+    assert_eq!(r["hostile"]["exit_claimed"], "exit 3", "{r}");
+    assert_reports_the_outer_boundary(&r["hostile"]);
+    assert_cleaned(&r);
 }
 
 /// A stream across the gate: the guest sends a line every 50 ms and
