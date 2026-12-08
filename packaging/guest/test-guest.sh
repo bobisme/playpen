@@ -15,8 +15,10 @@
 #      signature, of a Packages.xz, and of a package.
 #   3. Boots the first build under the pinned Firecracker v1.18.0 (from
 #      `playpen hostile fetch`'s cache, checked against its pin here): the
-#      serial console must show the static init coming up and finding no
-#      agent, Firecracker must exit 0, and the images must be unchanged.
+#      serial console must show the static init coming up and starting
+#      the guest agent, which finds no vsock device (this boot has none)
+#      and exits 1, Firecracker must exit 0, and the images must be
+#      unchanged. tests/guest_channel.rs runs the agent with its channel.
 #      Then a root image with a Python probe as the agent: Python 3 runs
 #      in the guest from the read-only root, and the init reports its exit.
 #      A planted negative: the same boot with init=/nonexistent must fail
@@ -164,13 +166,13 @@ boot_check() {
         }
     done
     say "boot $name: Firecracker exited 0; serial:"
-    grep -E '^(playpen-init|PROBE)' "$tmp/$name.lines" | sed 's/^/  /'
+    grep -E '^(playpen-init|playpen-agent|PROBE)' "$tmp/$name.lines" | sed 's/^/  /'
 }
 
 k=$tmp/a/vmlinux r=$tmp/a/rootfs.ext4
 before="$(digest_of "$k") $(digest_of "$r")"
 boot_check plain "$k" "$r" "" "playpen-init: up" \
-    "playpen-init: no agent at /usr/libexec/playpen/agent (No such file or directory); nothing to run" ||
+    "playpen-agent: cannot connect to the host's control port 5000" "playpen-init: agent exited 1" ||
     fail "the kernel did not boot to the static init"
 [ "$before" = "$(digest_of "$k") $(digest_of "$r")" ] || fail "an image changed during the boot"
 say "ok, the images are unchanged after the boot"

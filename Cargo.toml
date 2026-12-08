@@ -62,3 +62,9 @@ harness = false
 [[test]]
 name = "guest_kvm_access"
 harness = false
+
+# The host stage forks the receiver, so this target runs its cases from
+# its own main (tests/guest_channel.rs).
+[[test]]
+name = "guest_channel"
+harness = false

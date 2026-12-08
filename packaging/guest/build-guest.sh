@@ -42,15 +42,17 @@
 #      with the build time, user, host and version fixed;
 #   3. the root image: the packages of lock set `root` (Python 3 and dash)
 #      unpacked without maintainer scripts, documentation dropped, init.c
-#      built static as /sbin/init, the agent slot
-#      /usr/libexec/playpen/agent (empty unless --agent), every file owned
+#      built static as /sbin/init, agent.c built static as the guest
+#      agent /usr/libexec/playpen/agent (replaced by FILE with --agent),
+#      every file owned
 #      by root with the snapshot time, and a fixed-size ext4 made by mke2fs
 #      -d with a fixed UUID, hash seed and time, without a journal (the
 #      guest mounts it read-only).
 # OUT (new) receives vmlinux, rootfs.ext4, SHA256SUMS and BUILDINFO. When
 # no --agent is given, each output is compared with its `output` pin in
 # the lock and the build exits 1 if one differs. --only builds one of the
-# two; --agent puts FILE in the agent slot (a test image: no pin applies).
+# two; --agent puts FILE in the agent's place instead of agent.c (a test
+# image: no pin applies).
 #
 # resolve prints the `deb SET ...` lines for NAME... and their
 # dependencies from the verified indexes, for updating the lock.
@@ -306,6 +308,10 @@ build_rootfs() {
     install -m 0755 "$work/build/init" "$stage/usr/sbin/init"
     if [ -n "$agent" ]; then
         install -m 0755 "$agent" "$stage/usr/libexec/playpen/agent"
+    else
+        tool_sandbox gcc -static -O2 -Wall -Wextra -Werror -s -ffile-prefix-map=/src/= \
+            -o /build/agent /src/agent.c
+        install -m 0755 "$work/build/agent" "$stage/usr/libexec/playpen/agent"
     fi
     find "$stage" -depth -exec touch -h -d "@$epoch" {} +
     tool_sandbox env E2FSPROGS_FAKE_TIME="$epoch" mke2fs -q -F -t ext4 -b 4096 -I 256 -m 0 \
@@ -351,7 +357,11 @@ cmd_build() {
         echo "lock $(sha256sum < "$lock" | cut -d' ' -f1)"
         echo "gcc $(tool_sandbox gcc -dumpfullversion)"
         echo "e2fsprogs $(tool_sandbox mke2fs -V 2>&1 | head -1)"
-        echo "agent ${agent:+$(sha256sum < "$agent" | cut -d' ' -f1)}"
+        if [ -n "$agent" ]; then
+            echo "agent $(sha256sum < "$agent" | cut -d' ' -f1)"
+        else
+            echo "agent agent.c $(sha256sum < "$here/agent.c" | cut -d' ' -f1)"
+        fi
     } > "$out/BUILDINFO"
     (cd "$out" && sha256sum $(ls vmlinux rootfs.ext4 2>/dev/null) > SHA256SUMS)
     cat "$out/SHA256SUMS"

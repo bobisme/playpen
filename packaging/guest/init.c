@@ -21,6 +21,7 @@
 #include <sys/reboot.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define AGENT "/usr/libexec/playpen/agent"
@@ -44,6 +45,9 @@ static void mnt(const char *src, const char *dst, const char *type, unsigned lon
 }
 
 __attribute__((noreturn)) static void end(void) {
+	/* The console is a serial port: let what was written reach the host
+	 * before the reboot's own message, which would cut into it. */
+	tcdrain(1);
 	sync();
 	reboot(RB_AUTOBOOT);
 	say("reboot failed: %s", strerror(errno));
