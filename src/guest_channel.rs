@@ -2304,7 +2304,22 @@ mod tests {
         conn.sock.write_all(b"unread").expect("unread");
         drop(guest);
         assert!(matches!(rx.on_readable(&mut conn), Next::Keep));
-        assert!(matches!(rx.on_readable(&mut conn), Next::Close));
+        // A test running beside this one may fork while the guest's end is
+        // open; the child then holds it and the reset waits until the
+        // child execs or exits, so read until the connection ends.
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match rx.on_readable(&mut conn) {
+                Next::Close => break,
+                _ => {
+                    assert!(
+                        Instant::now() < until,
+                        "the connection did not end within 10 s"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
         let kept = &rx.report.exports[0];
         assert!(
             kept.refused
