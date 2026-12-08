@@ -1676,7 +1676,8 @@ impl Journals {
     }
 
     /// Flushes every journal and ends the service's journaling. Journals
-    /// still open stay unfinished, for [`Journals::resume`].
+    /// still open stay unfinished, for [`Journals::resume`]; the status
+    /// log then ends `EXIT open runs=N`, not `EXIT ok`.
     ///
     /// # Errors
     ///
@@ -1718,7 +1719,13 @@ impl Journals {
             let _ = self.remove_reserve();
             let _ = self.dir.sync_all();
         }
-        self.status("EXIT ok");
+        // `EXIT ok` only when no run is open (review th-zbpdd7): a run left
+        // open is named by its journal, which has no CLOSE.
+        if self.runs.is_empty() {
+            self.status("EXIT ok");
+        } else {
+            self.status(&format!("EXIT open runs={}", self.runs.len()));
+        }
         self.failure.map_or(Ok(()), Err)
     }
 

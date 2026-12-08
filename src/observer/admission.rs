@@ -1,0 +1,1661 @@
+//! Admission: the observer service's shared and operator sockets, and the
+//! decision on each request (docs/sandbox-plan.md 14.15, 14.17; S09;
+//! bn-j1by).
+//!
+//! **Sockets.** The service binds them as root, before its drop
+//! ([`Listeners::bind`]), since an operator's socket directory (mode 0700,
+//! the operator's) is out of the service UID's reach afterwards. It accepts
+//! nothing until it has told the service manager `READY=1`: until then a
+//! connection waits in the listen backlog, unanswered.
+//!
+//! - The shared socket, `shared/admit.sock` in the runtime directory (the
+//!   service's, mode 0666): a pool of 16 connections, at most 4 for one peer
+//!   UID. The peer UID is `SO_PEERCRED` at accept: a resource hint, never
+//!   authority.
+//! - One operator socket per configured operator,
+//!   `operator/<uid>/admit.sock` (the operator's, mode 0600, in the
+//!   operator's 0700 directory): a pool of 8 with no per-UID cap, since a
+//!   connection an operator passes on keeps the operator's `SO_PEERCRED`.
+//!   When the pool is full, the service first reads what each connection
+//!   has sent (deciding every complete frame), then evicts the oldest
+//!   connection without a complete frame.
+//!
+//! A connection that has not delivered its frame 1 s after accept
+//! ([`DEADLINE`], by the monotonic clock) is closed with a status-log line.
+//!
+//! **One frame per connection.** A request is one message: the bytes
+//! `ADMIT <label>\n` ([`parse_frame`]) with exactly one descriptor passed by
+//! `SCM_RIGHTS`, a pidfd of the run's root, parked by its launcher. A
+//! malformed or partial frame (the first message on the connection not
+//! being one whole frame), a truncated control message or a second
+//! descriptor closes the connection; so does the reply to a frame, so no
+//! second frame is ever read.
+//!
+//! **Identity, per message.** The sender is who the `recvmsg` that carried
+//! the frame says: its `SCM_CREDENTIALS` and its `SCM_PIDFD`, both of which
+//! the kernel attaches (`SO_PASSCRED`, `SO_PASSPIDFD`); nothing from an
+//! earlier message or from the connection is kept. The decision, at once
+//! (no delay):
+//!
+//! 1. the journals have not failed ([`super::journal::Journals::failure`]):
+//!    once they have, every new run is refused, and the service ends;
+//! 2. the credentials' UID is a configured operator's;
+//! 3. no thread of the sender's process has an origin in the sensor
+//!    ([`group_origin`]: `SCM_PIDFD` names the thread-group leader, whichever
+//!    thread sent): a lookup error other than `ENOENT` refuses, and
+//!    `ENOENT` counts as "no run" only when the pidfd still shows a live
+//!    task after the lookup (an exited task has no origin either);
+//! 4. the root is a pidfd of a live task whose real, effective, saved and
+//!    filesystem UIDs are all the sender's (an operator enrolls only a
+//!    process that it already controls), and that leads its thread group
+//!    and has no other thread, so that every task of it carries the run;
+//! 5. the root is enrolled on a free slot ([`Origins::enroll`], which also
+//!    refuses a root that has an origin already), is checked to be alone
+//!    once more, and the run is registered durably
+//!    ([`Collector::register`]) and its `ADMIT` status line synced before
+//!    the reply `OK`; a journal failure at any point before the reply
+//!    makes it `NO journal-failed`.
+//!
+//! The reply is `OK run=<16 hex> slot=<n>\n` or `NO <reason>\n`. The run
+//! ends when its root exits ([`Collector::end`]), and closes when the
+//! sensor's live count of the run is 0 ([`Collector::close`]); its slot is
+//! released after that.
+//!
+//! The rules are [`Rules::SERVICE`]: nothing in the service's
+//! configuration, command line or environment changes them. The other
+//! values a [`Rules`] can hold exist so that tests can build the planted
+//! services of S09 and show each check is needed.
+//!
+//! Status-log lines of admission never carry a `run=` word: the evaluator
+//! reads any line naming a run as a defect of that run.
+
+use std::collections::BTreeMap;
+use std::io::{self, Read as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use super::collect::{CollectError, Collector, Role, Source};
+use super::journal::{self, RunId};
+use super::origin::{EnrollError, Enrolled, MAX_RUN, Origin, Origins};
+use super::service::Config;
+
+/// The file name of each admission socket in its directory.
+pub const SOCKET: &str = "admit.sock";
+
+/// The longest frame, newline included.
+pub const MAX_FRAME: usize = 64;
+
+/// The longest label.
+pub const MAX_LABEL: usize = 32;
+
+/// How long a connection may take to deliver its frame after accept.
+pub const DEADLINE: Duration = Duration::from_secs(1);
+
+/// The listen backlog of each socket.
+pub const BACKLOG: i32 = 16;
+
+/// The first slot admission enrolls on: slot 1 is the service's probe
+/// ([`super::service::PROBE_SLOT`]).
+pub const FIRST_SLOT: u64 = 2;
+
+/// `SO_PASSPIDFD` (Linux 6.5).
+const SO_PASSPIDFD: libc::c_int = 76;
+/// `SO_PEERPIDFD` (Linux 6.5).
+const SO_PEERPIDFD: libc::c_int = 77;
+/// `SCM_PIDFD` (Linux 6.5).
+const SCM_PIDFD: libc::c_int = 4;
+
+/// Accepts tried on one socket in one turn.
+const ACCEPTS_PER_TURN: usize = 64;
+
+/// Status-log lines written per socket, kind and reason; past these the
+/// events are counted, and the counts written when the service stops.
+const LINES_PER_REASON: u32 = 5;
+
+/// Where a request's identity comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Identity {
+    /// The `recvmsg` that carried the frame: its `SCM_CREDENTIALS` and
+    /// `SCM_PIDFD`. The service's rule.
+    Message,
+    /// The first message on the connection, kept; a malformed frame does
+    /// not close the connection (S09's planted `stickycred`).
+    FirstMessage,
+    /// The connection's `SO_PEERCRED` and `SO_PEERPIDFD` at accept (S09's
+    /// planted `peercred`).
+    PeerCred,
+}
+
+/// One socket's connection pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolRules {
+    /// Connections held at once.
+    pub slots: usize,
+    /// The most connections one peer UID (`SO_PEERCRED`) may hold.
+    pub per_uid: Option<usize>,
+    /// When the pool is full, evict the oldest connection without a
+    /// complete frame, after reading what each has sent; otherwise a new
+    /// connection is closed at accept.
+    pub evict: bool,
+    /// A connection without its frame this long after accept is closed.
+    pub deadline: Option<Duration>,
+}
+
+/// The admission rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rules {
+    /// Where the identity comes from.
+    pub identity: Identity,
+    /// Refuse a sender with an origin, or whose origin cannot be looked up.
+    pub origin: bool,
+    /// Count `ENOENT` as "no run" only for a sender still live.
+    pub alive: bool,
+    /// Admit only a root that is a thread-group leader with no other
+    /// thread, before and after its enrollment.
+    pub leader: bool,
+    /// The shared socket's pool.
+    pub shared: PoolRules,
+    /// Each operator socket's pool; `None`: no operator sockets.
+    pub operator: Option<PoolRules>,
+}
+
+impl Rules {
+    /// The service's rules (plan 14.15).
+    pub const SERVICE: Self = Self {
+        identity: Identity::Message,
+        origin: true,
+        alive: true,
+        leader: true,
+        shared: PoolRules {
+            slots: 16,
+            per_uid: Some(4),
+            evict: false,
+            deadline: Some(DEADLINE),
+        },
+        operator: Some(PoolRules {
+            slots: 8,
+            per_uid: None,
+            evict: true,
+            deadline: Some(DEADLINE),
+        }),
+    };
+}
+
+// ---- frames and replies ----
+
+/// Why a message is not a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Malformed {
+    /// Longer than [`MAX_FRAME`].
+    Oversize,
+    /// Does not begin with `ADMIT `.
+    Verb,
+    /// Does not end with its only newline.
+    Newline,
+    /// The label is empty, longer than [`MAX_LABEL`], or has a byte other
+    /// than `A-Z a-z 0-9 _ . -`.
+    Label,
+    /// The control message was truncated.
+    Control,
+    /// No descriptor, or more than one, was passed with it.
+    Root,
+}
+
+impl Malformed {
+    /// The reason's word in replies and status lines.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Oversize => "malformed-oversize",
+            Self::Verb => "malformed-verb",
+            Self::Newline => "malformed-newline",
+            Self::Label => "malformed-label",
+            Self::Control => "malformed-control",
+            Self::Root => "malformed-root",
+        }
+    }
+}
+
+/// The label of a frame's bytes, `ADMIT <label>\n`.
+///
+/// # Errors
+///
+/// [`Malformed`] for anything else.
+pub fn parse_frame(b: &[u8]) -> Result<&str, Malformed> {
+    if b.len() > MAX_FRAME {
+        return Err(Malformed::Oversize);
+    }
+    let Some(rest) = b.strip_prefix(b"ADMIT ") else {
+        return Err(Malformed::Verb);
+    };
+    let Some(label) = rest.strip_suffix(b"\n") else {
+        return Err(Malformed::Newline);
+    };
+    if label.contains(&b'\n') {
+        return Err(Malformed::Newline);
+    }
+    if label.is_empty()
+        || label.len() > MAX_LABEL
+        || !label
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+    {
+        return Err(Malformed::Label);
+    }
+    std::str::from_utf8(label).map_err(|_| Malformed::Label)
+}
+
+/// A reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reply {
+    /// The run was registered.
+    Admitted {
+        /// Its id.
+        run: RunId,
+        /// Its sensor slot.
+        slot: u64,
+    },
+    /// Refused, with the reason.
+    Refused(String),
+}
+
+impl Reply {
+    /// The reply's bytes.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        match self {
+            Self::Admitted { run, slot } => format!("OK run={run} slot={slot}\n"),
+            Self::Refused(why) => format!("NO {why}\n"),
+        }
+    }
+
+    /// Parses a reply's bytes; `None` when they are not one.
+    #[must_use]
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(b.strip_suffix(b"\n")?).ok()?;
+        if s.contains('\n') {
+            return None;
+        }
+        if let Some(why) = s.strip_prefix("NO ") {
+            return (!why.is_empty()).then(|| Self::Refused(why.to_owned()));
+        }
+        let rest = s.strip_prefix("OK run=")?;
+        let (run, slot) = rest.split_once(" slot=")?;
+        if run.len() != 16 || !run.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let run = u64::from_str_radix(run, 16).ok()?;
+        if !slot.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let slot = slot.parse().ok()?;
+        Some(Self::Admitted {
+            run: RunId(run),
+            slot,
+        })
+    }
+}
+
+/// Sends one request on `stream`, `ADMIT <label>\n` with `root` passed by
+/// `SCM_RIGHTS` (the kernel adds the sender's credentials and pidfd), and
+/// reads the reply. The stream's read timeout bounds the wait.
+///
+/// # Errors
+///
+/// When the request cannot be sent, or no whole reply comes before the
+/// stream ends: [`io::ErrorKind::UnexpectedEof`] when the service closed
+/// it without one.
+pub fn request(stream: &UnixStream, label: &str, root: BorrowedFd<'_>) -> io::Result<Reply> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    let frame = format!("ADMIT {label}\n");
+    let fds = [root.as_raw_fd()];
+    let iov = [io::IoSlice::new(frame.as_bytes())];
+    let n = sendmsg::<()>(
+        stream.as_raw_fd(),
+        &iov,
+        &[ControlMessage::ScmRights(&fds)],
+        MsgFlags::MSG_NOSIGNAL,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    if n != frame.len() {
+        return Err(io::Error::other("a short send of the frame"));
+    }
+    read_reply(stream)
+}
+
+/// Reads one reply line from `stream`.
+///
+/// # Errors
+///
+/// When the stream ends or fails before a whole reply.
+pub fn read_reply(mut stream: &UnixStream) -> io::Result<Reply> {
+    let mut got = Vec::new();
+    let mut b = [0_u8; 128];
+    loop {
+        let n = stream.read(&mut b)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "the service closed the connection without a reply (got {:?})",
+                    String::from_utf8_lossy(&got)
+                ),
+            ));
+        }
+        got.extend_from_slice(&b[..n]);
+        if got.contains(&b'\n') || got.len() > 256 {
+            return Reply::parse(&got).ok_or_else(|| {
+                io::Error::other(format!("not a reply: {:?}", String::from_utf8_lossy(&got)))
+            });
+        }
+    }
+}
+
+// ---- the decision ----
+
+/// Why a request was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The journals have failed.
+    JournalFailed,
+    /// The service has been told to stop.
+    Stopping,
+    /// The message carried no credentials.
+    NoCredentials,
+    /// The credentials' UID is no operator's.
+    Uid(u32),
+    /// The message carried no pidfd of the sender.
+    NoPidfd,
+    /// The sender has an origin: it is a task of the run on this slot.
+    Enrolled(u64),
+    /// The sender's origin could not be looked up.
+    OriginLookup(i32),
+    /// The sender's task has exited.
+    SenderExited,
+    /// The root is not a pidfd of a live task of the sender's UID.
+    Root(String),
+    /// The root could not be enrolled.
+    Enroll(String),
+    /// The run could not be registered.
+    Register(String),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::JournalFailed => f.write_str("journal-failed"),
+            Self::Stopping => f.write_str("stopping"),
+            Self::NoCredentials => f.write_str("no-credentials"),
+            Self::Uid(u) => write!(f, "uid={u}"),
+            Self::NoPidfd => f.write_str("no-pidfd"),
+            Self::Enrolled(slot) => write!(f, "enrolled slot={slot}"),
+            Self::OriginLookup(e) => write!(f, "origin-lookup errno={e}"),
+            Self::SenderExited => f.write_str("sender-exited"),
+            Self::Root(why) => write!(f, "root {}", words(why)),
+            Self::Enroll(why) => write!(f, "enroll {}", words(why)),
+            Self::Register(why) => write!(f, "register {}", words(why)),
+        }
+    }
+}
+
+impl Refusal {
+    /// The reason's first word, for counting.
+    const fn key(&self) -> &'static str {
+        match self {
+            Self::JournalFailed => "journal-failed",
+            Self::Stopping => "stopping",
+            Self::NoCredentials => "no-credentials",
+            Self::Uid(_) => "uid",
+            Self::NoPidfd => "no-pidfd",
+            Self::Enrolled(_) => "enrolled",
+            Self::OriginLookup(_) => "origin-lookup",
+            Self::SenderExited => "sender-exited",
+            Self::Root(_) => "root",
+            Self::Enroll(_) => "enroll",
+            Self::Register(_) => "register",
+        }
+    }
+}
+
+/// `s` as one line of plain words: no control byte, and no `=` after
+/// `run` (a status-log line naming a run is read as that run's defect).
+fn words(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .replace("run=", "run:")
+}
+
+/// Who sent a request.
+#[derive(Debug, Default)]
+pub struct Sender {
+    /// The UID of its credentials, if it had any.
+    pub uid: Option<u32>,
+    /// The PID of its credentials (for display), 0 if none.
+    pub pid: i32,
+    /// Its pidfd, if it had one.
+    pub pidfd: Option<OwnedFd>,
+}
+
+/// Checks steps 1 to 3 of the decision (see the module documentation).
+///
+/// `sender` is checked under `rules`, with `failure` the journals' failure
+/// now. `lookup` is the sensor's origin lookup by pidfd
+/// ([`Origins::lookup`]), and `alive` whether a pidfd's task still lives.
+/// It returns the sender's UID.
+///
+/// # Errors
+///
+/// The [`Refusal`] of the first check that fails.
+pub fn check_sender(
+    rules: &Rules,
+    operators: &[u32],
+    failure: Option<journal::Failure>,
+    sender: &Sender,
+    lookup: &dyn Fn(BorrowedFd<'_>) -> io::Result<Option<Origin>>,
+    alive: &dyn Fn(BorrowedFd<'_>) -> io::Result<bool>,
+) -> Result<u32, Refusal> {
+    if failure.is_some() {
+        return Err(Refusal::JournalFailed);
+    }
+    let uid = sender.uid.ok_or(Refusal::NoCredentials)?;
+    if !operators.contains(&uid) {
+        return Err(Refusal::Uid(uid));
+    }
+    if !rules.origin {
+        return Ok(uid);
+    }
+    let pidfd = sender.pidfd.as_ref().ok_or(Refusal::NoPidfd)?.as_fd();
+    match lookup(pidfd) {
+        Ok(Some(o)) if o.run != 0 => return Err(Refusal::Enrolled(o.run)),
+        Ok(_) => {}
+        Err(e) => return Err(Refusal::OriginLookup(e.raw_os_error().unwrap_or(libc::EIO))),
+    }
+    // An exited task has no origin either: "no run" holds only for a task
+    // that still lives after the lookup.
+    if rules.alive && !alive(pidfd).unwrap_or(false) {
+        return Err(Refusal::SenderExited);
+    }
+    Ok(uid)
+}
+
+/// Whether the task of `pidfd` still lives: its pidfd is not readable
+/// (it becomes readable when the task exits).
+///
+/// # Errors
+///
+/// When it cannot be polled.
+pub fn alive(pidfd: BorrowedFd<'_>) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polling one live pollfd without waiting.
+    let n = unsafe { libc::poll(&raw mut p, 1, 0) };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if p.revents & libc::POLLNVAL != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    Ok(n == 0)
+}
+
+/// The value of `field` in a `/proc` text of `Name:\tvalue` lines.
+fn proc_field<'a>(text: &'a str, field: &str) -> Option<&'a str> {
+    text.lines().find_map(|l| {
+        l.strip_prefix(field)
+            .and_then(|r| r.strip_prefix(':'))
+            .map(str::trim)
+    })
+}
+
+/// What the pidfd `root` names, read from `/proc`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RootTask {
+    /// Its real, effective, saved and filesystem UID, which agree.
+    pub uid: u32,
+    /// Whether it is its thread group's leader (`Tgid` is its `Pid`): a
+    /// `PIDFD_THREAD` pidfd of any other thread is not.
+    pub leader: bool,
+    /// The threads of its group.
+    pub threads: u32,
+}
+
+/// The live task the pidfd `root` names: its UID, whether it leads its
+/// thread group, and the group's threads.
+///
+/// # Errors
+///
+/// When `root` is not a pidfd, its task has exited (before or while it was
+/// read), or its UIDs differ.
+pub fn root_task(root: BorrowedFd<'_>) -> Result<RootTask, String> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", root.as_raw_fd()))
+        .map_err(|e| format!("fdinfo: {e}"))?;
+    let pid: i64 = proc_field(&info, "Pid")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| "not-a-pidfd".to_owned())?;
+    if pid <= 0 {
+        return Err("exited".to_owned());
+    }
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("status: {e}"))?;
+    // The PID is the root's only while its pidfd shows it live: checked
+    // after the read, so a PID reused in between is not mistaken for it.
+    if !alive(root).map_err(|e| format!("poll: {e}"))? {
+        return Err("exited".to_owned());
+    }
+    let ids: Vec<u32> = proc_field(&status, "Uid").map_or_else(Vec::new, |v| {
+        v.split_whitespace()
+            .filter_map(|w| w.parse().ok())
+            .collect()
+    });
+    let uid = match ids.as_slice() {
+        [a, b, c, d] if a == b && b == c && c == d => *a,
+        _ => return Err(format!("uids={}", ids.len())),
+    };
+    let tgid: Option<i64> = proc_field(&status, "Tgid").and_then(|v| v.parse().ok());
+    let threads: Option<u32> = proc_field(&status, "Threads").and_then(|v| v.parse().ok());
+    let (Some(tgid), Some(threads)) = (tgid, threads) else {
+        return Err("status-unparsed".to_owned());
+    };
+    Ok(RootTask {
+        uid,
+        leader: tgid == pid,
+        threads,
+    })
+}
+
+/// Whether `t` may be a root under `rules`; why not.
+fn root_shape(rules: &Rules, t: &RootTask) -> Result<(), String> {
+    if !rules.leader {
+        return Ok(());
+    }
+    if !t.leader {
+        return Err("not-a-leader".to_owned());
+    }
+    if t.threads != 1 {
+        return Err(format!("threads={}", t.threads));
+    }
+    Ok(())
+}
+
+/// The origin of any thread of the process whose pidfd is `pidfd`.
+///
+/// It asks `lookup` for the leader first, then for each thread listed in
+/// `/proc/<pid>/task`, by a `PIDFD_THREAD` pidfd of its own. `SCM_PIDFD`
+/// names the thread-group leader whichever thread sent; a worker thread
+/// can carry an origin its leader does not (review th-18qxsq). A thread
+/// that exits between the listing and its pidfd is skipped: it can no
+/// longer act.
+///
+/// # Errors
+///
+/// A lookup's error, or `/proc` that cannot be read while the process
+/// lives.
+pub fn group_origin(
+    pidfd: BorrowedFd<'_>,
+    lookup: &dyn Fn(BorrowedFd<'_>) -> io::Result<Option<Origin>>,
+) -> io::Result<Option<Origin>> {
+    if let Some(o) = lookup(pidfd)?.filter(|o| o.run != 0) {
+        return Ok(Some(o));
+    }
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))?;
+    let pid: i32 = proc_field(&info, "Pid")
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EBADF))?;
+    if pid <= 0 {
+        return Ok(None);
+    }
+    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+        Ok(t) => t,
+        // Gone: the liveness check that follows refuses it.
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // The listing is of the sender's group only while its pidfd is live.
+    if !alive(pidfd)? {
+        return Ok(None);
+    }
+    for t in tasks {
+        let Some(tid) = t?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        if tid == pid {
+            continue;
+        }
+        // SAFETY: pidfd_open with PIDFD_THREAD (O_EXCL).
+        let r = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL) };
+        if r < 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
+            return Err(e);
+        }
+        // SAFETY: a new descriptor this process owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(i32::try_from(r).unwrap_or(-1)) };
+        // The thread is of this group only while the group lives: a TID
+        // reused by another process after it is not the sender's.
+        let mine = std::fs::read_to_string(format!("/proc/{tid}/status"))
+            .ok()
+            .and_then(|st| proc_field(&st, "Tgid").and_then(|v| v.parse::<i32>().ok()))
+            == Some(pid);
+        if !mine || !alive(pidfd)? {
+            continue;
+        }
+        if let Some(o) = lookup(fd.as_fd())?.filter(|o| o.run != 0) {
+            return Ok(Some(o));
+        }
+    }
+    Ok(None)
+}
+
+// ---- sockets ----
+
+/// One bound and listening socket.
+#[derive(Debug)]
+struct Listener {
+    fd: OwnedFd,
+    /// The socket's name in status lines: `shared` or `operator-<uid>`.
+    name: String,
+    rules: PoolRules,
+}
+
+/// The admission sockets, bound and listening, accepting nothing yet.
+#[derive(Debug)]
+pub struct Listeners {
+    list: Vec<Listener>,
+}
+
+/// The size of `T` as a `socklen_t`.
+fn socklen<T>() -> libc::socklen_t {
+    libc::socklen_t::try_from(std::mem::size_of::<T>()).unwrap_or(libc::socklen_t::MAX)
+}
+
+fn sockopt(fd: BorrowedFd<'_>, name: libc::c_int) -> io::Result<()> {
+    let one: libc::c_int = 1;
+    // SAFETY: setsockopt with a live descriptor and an int value.
+    let r = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            name,
+            (&raw const one).cast(),
+            socklen::<libc::c_int>(),
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Binds a listening socket at `path`, created by filesystem UID `uid` and
+/// GID `gid` with mode `mode`: the kernel makes the socket's inode with
+/// the binder's filesystem IDs and umask, so nothing is changed on the
+/// path afterwards, where its directory's owner could have put something
+/// else. Whatever was at `path` is unlinked first (never followed).
+fn bind_at(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", path.display());
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: a zeroed sockaddr_un is a valid empty address.
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if bytes.len() >= sa.sun_path.len() {
+        return Err(fail("bind", &"the path is too long for a socket"));
+    }
+    sa.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).unwrap_or(1);
+    for (d, &s) in sa.sun_path.iter_mut().zip(bytes) {
+        *d = s.cast_signed();
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => std::fs::remove_file(path).map_err(|e| fail("unlink", &e))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(fail("lstat", &e)),
+    }
+    // SAFETY: socket with constant arguments.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(fail("socket", &io::Error::last_os_error()));
+    }
+    // SAFETY: a new descriptor this process owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    sockopt(fd.as_fd(), libc::SO_PASSCRED).map_err(|e| fail("SO_PASSCRED", &e))?;
+    sockopt(fd.as_fd(), SO_PASSPIDFD).map_err(|e| fail("SO_PASSPIDFD", &e))?;
+    // SAFETY: umask, setfsgid and setfsuid change this (single-threaded)
+    // process's own creation mask and filesystem IDs, restored below.
+    let (old_mask, old_ids, bound) = unsafe {
+        let mask = libc::umask(!mode & 0o777);
+        let group_before = libc::setfsgid(gid);
+        let user_before = libc::setfsuid(uid);
+        let r = libc::bind(
+            fd.as_raw_fd(),
+            (&raw const sa).cast(),
+            socklen::<libc::sockaddr_un>(),
+        );
+        let e = io::Error::last_os_error();
+        libc::setfsuid(user_before.cast_unsigned());
+        libc::setfsgid(group_before.cast_unsigned());
+        (
+            mask,
+            (user_before, group_before),
+            if r == 0 { Ok(()) } else { Err(e) },
+        )
+    };
+    // SAFETY: restores the mask read above.
+    unsafe { libc::umask(old_mask) };
+    bound.map_err(|e| fail("bind", &e))?;
+    // SAFETY: setfsuid(-1) changes nothing and returns the current value.
+    let now_ids = unsafe { (libc::setfsuid(u32::MAX), libc::setfsgid(u32::MAX)) };
+    if now_ids != old_ids {
+        return Err(fail(
+            "setfsuid",
+            &format!("filesystem IDs left at {now_ids:?}, not {old_ids:?}"),
+        ));
+    }
+    let m = std::fs::symlink_metadata(path).map_err(|e| fail("lstat after bind", &e))?;
+    if !m.file_type().is_socket() || m.uid() != uid || m.gid() != gid || m.mode() & 0o7777 != mode {
+        return Err(fail(
+            "after bind",
+            &format!(
+                "UID {} GID {} mode {:04o}, not a socket of UID {uid} GID {gid} mode {mode:04o}",
+                m.uid(),
+                m.gid(),
+                m.mode() & 0o7777
+            ),
+        ));
+    }
+    // SAFETY: listen on a bound socket.
+    if unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) } != 0 {
+        return Err(fail("listen", &io::Error::last_os_error()));
+    }
+    Ok(fd)
+}
+
+impl Listeners {
+    /// Binds and listens on the shared socket (the service's, mode 0666)
+    /// and, when `rules` has operator sockets, one per operator (the
+    /// operator's, GID 0, mode 0600, in its own directory). Runs as root,
+    /// after the service tree is made and before the drop. Nothing is
+    /// accepted until [`Admission::turn`].
+    ///
+    /// # Errors
+    ///
+    /// The first socket that could not be made, named.
+    pub fn bind(cfg: &Config, rules: &Rules) -> Result<Self, String> {
+        let mut list = vec![Listener {
+            fd: bind_at(
+                &cfg.shared_dir().join(SOCKET),
+                cfg.service_uid,
+                cfg.service_gid,
+                0o666,
+            )?,
+            name: "shared".to_owned(),
+            rules: rules.shared,
+        }];
+        if let Some(op) = rules.operator {
+            for &uid in &cfg.operators {
+                list.push(Listener {
+                    fd: bind_at(&cfg.operator_dir(uid).join(SOCKET), uid, 0, 0o600)?,
+                    name: format!("operator-{uid}"),
+                    rules: op,
+                });
+            }
+        }
+        Ok(Self { list })
+    }
+}
+
+// ---- connections ----
+
+/// One accepted connection.
+#[derive(Debug)]
+struct Conn {
+    fd: OwnedFd,
+    /// `SO_PEERCRED` at accept: a resource hint, never authority (but
+    /// [`Identity::PeerCred`]).
+    peer_uid: u32,
+    peer_pid: i32,
+    /// `SO_PEERPIDFD` at accept, for [`Identity::PeerCred`] only.
+    peer_pidfd: Option<OwnedFd>,
+    accepted: Instant,
+    /// The first message's sender, for [`Identity::FirstMessage`] only.
+    first: Option<Sender>,
+}
+
+/// One message read from a connection.
+#[derive(Debug, Default)]
+struct Message {
+    bytes: Vec<u8>,
+    sender: Sender,
+    pidfds: usize,
+    rights: Vec<OwnedFd>,
+    truncated: bool,
+}
+
+enum Got {
+    Nothing,
+    Gone,
+    Message(Message),
+}
+
+/// Reads one message, taking every descriptor it carried.
+fn recv(fd: BorrowedFd<'_>) -> Got {
+    let mut buf = [0_u8; MAX_FRAME + 1];
+    // Room for one ucred, one pidfd and 4 descriptors passed, 8-aligned:
+    // the root and a few more, which make the frame malformed. More than
+    // fit truncate the control message, which does too.
+    let mut ctrl = [0_u64; 32];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: a zeroed msghdr is valid; its pointers are set below.
+    let mut mh: libc::msghdr = unsafe { std::mem::zeroed() };
+    mh.msg_iov = &raw mut iov;
+    mh.msg_iovlen = 1;
+    mh.msg_control = ctrl.as_mut_ptr().cast();
+    // SAFETY: CMSG_SPACE is arithmetic.
+    let int = socklen::<libc::c_int>();
+    let room = unsafe {
+        libc::CMSG_SPACE(socklen::<libc::ucred>())
+            + libc::CMSG_SPACE(int)
+            + libc::CMSG_SPACE(int * 4)
+    } as usize;
+    #[allow(
+        clippy::useless_conversion,
+        reason = "msg_controllen is a size_t on glibc and a socklen_t on musl"
+    )]
+    {
+        mh.msg_controllen = room
+            .min(std::mem::size_of_val(&ctrl))
+            .try_into()
+            .unwrap_or_default();
+    }
+    // SAFETY: recvmsg into the buffers mh points at, which outlive it.
+    let n = unsafe {
+        libc::recvmsg(
+            fd.as_raw_fd(),
+            &raw mut mh,
+            libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC,
+        )
+    };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted {
+            Got::Nothing
+        } else {
+            Got::Gone
+        };
+    }
+    let mut m = Message {
+        truncated: mh.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0,
+        ..Message::default()
+    };
+    // Every descriptor is owned at once, so each is closed unless kept.
+    // SAFETY: walking the control buffer recvmsg filled, within the length
+    // it set; each data read is unaligned-safe.
+    unsafe {
+        let mut h = libc::CMSG_FIRSTHDR(&raw const mh);
+        while !h.is_null() {
+            let hdr = &*h;
+            let data = libc::CMSG_DATA(h);
+            let len = (hdr.cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
+            if hdr.cmsg_level == libc::SOL_SOCKET {
+                match hdr.cmsg_type {
+                    libc::SCM_RIGHTS | SCM_PIDFD => {
+                        for i in 0..len / std::mem::size_of::<libc::c_int>() {
+                            let raw: RawFd = std::ptr::read_unaligned(
+                                data.add(i * std::mem::size_of::<libc::c_int>()).cast(),
+                            );
+                            if raw < 0 {
+                                continue;
+                            }
+                            let owned = OwnedFd::from_raw_fd(raw);
+                            if hdr.cmsg_type == SCM_PIDFD {
+                                m.pidfds += 1;
+                                if m.sender.pidfd.is_none() {
+                                    m.sender.pidfd = Some(owned);
+                                }
+                            } else {
+                                m.rights.push(owned);
+                            }
+                        }
+                    }
+                    libc::SCM_CREDENTIALS
+                        if len == std::mem::size_of::<libc::ucred>() && m.sender.uid.is_none() =>
+                    {
+                        let c: libc::ucred = std::ptr::read_unaligned(data.cast());
+                        m.sender.uid = Some(c.uid);
+                        m.sender.pid = c.pid;
+                    }
+                    _ => {}
+                }
+            }
+            h = libc::CMSG_NXTHDR(&raw const mh, h);
+        }
+    }
+    if n == 0 {
+        return Got::Gone;
+    }
+    m.bytes = buf[..usize::try_from(n).unwrap_or(0)].to_vec();
+    Got::Message(m)
+}
+
+/// `SO_PEERCRED` of a connection.
+fn peer_cred(fd: BorrowedFd<'_>) -> (u32, i32) {
+    let mut c = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = socklen::<libc::ucred>();
+    // SAFETY: getsockopt into a ucred of the right size.
+    let r = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut c).cast(),
+            &raw mut len,
+        )
+    };
+    if r == 0 {
+        (c.uid, c.pid)
+    } else {
+        (u32::MAX, 0)
+    }
+}
+
+/// `SO_PEERPIDFD` of a connection.
+fn peer_pidfd(fd: BorrowedFd<'_>) -> Option<OwnedFd> {
+    let mut p: libc::c_int = -1;
+    let mut len = socklen::<libc::c_int>();
+    // SAFETY: getsockopt into an int.
+    let r = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            SO_PEERPIDFD,
+            (&raw mut p).cast(),
+            &raw mut len,
+        )
+    };
+    // SAFETY: a new descriptor the kernel gave this process.
+    (r == 0 && p >= 0).then(|| unsafe { OwnedFd::from_raw_fd(p) })
+}
+
+fn send_reply(fd: BorrowedFd<'_>, reply: &Reply) {
+    let s = reply.encode();
+    // SAFETY: send from a live buffer; a peer that is gone or full is
+    // ignored (no SIGPIPE, no wait).
+    unsafe {
+        libc::send(
+            fd.as_raw_fd(),
+            s.as_ptr().cast(),
+            s.len(),
+            libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+        );
+    }
+}
+
+/// What an accept on a full or capped pool does.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OnAccept {
+    /// Take the connection.
+    Take,
+    /// Take it and close the connection at this index.
+    Evict(usize),
+    /// Close it: the pool is full.
+    Full,
+    /// Close it: its peer UID holds its share.
+    UidCap,
+}
+
+/// The pool's choice for a new connection from `peer_uid`.
+///
+/// `held` are the connections it holds (peer UID and accept time). None of them holds a
+/// complete frame: a frame is decided, and its connection closed, as soon
+/// as it is read, so the "every slot holds a frame" state of S09 (where a
+/// decision waited 200 ms) does not arise. Under eviction, the caller has
+/// read what each held connection sent before it asks.
+#[must_use]
+pub fn on_accept(rules: &PoolRules, held: &[(u32, Instant)], peer_uid: u32) -> OnAccept {
+    if held.len() >= rules.slots {
+        if !rules.evict {
+            return OnAccept::Full;
+        }
+        return held
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, at))| *at)
+            .map_or(OnAccept::Full, |(i, _)| OnAccept::Evict(i));
+    }
+    if let Some(cap) = rules.per_uid
+        && held.iter().filter(|(u, _)| *u == peer_uid).count() >= cap
+    {
+        return OnAccept::UidCap;
+    }
+    OnAccept::Take
+}
+
+// ---- the service's side ----
+
+/// A run admission registered.
+#[derive(Debug)]
+struct Admitted {
+    id: RunId,
+    enrolled: Enrolled,
+    root: OwnedFd,
+    ended: bool,
+    stuck: bool,
+}
+
+/// Counts of one socket.
+#[derive(Debug, Default)]
+struct Counts(BTreeMap<String, u64>);
+
+/// One socket and its connections.
+#[derive(Debug)]
+struct Pool {
+    l: Listener,
+    conns: Vec<Conn>,
+    counts: Counts,
+}
+
+/// The admission service: the listeners, their connections, and the runs
+/// admitted.
+#[derive(Debug)]
+pub struct Admission {
+    rules: Rules,
+    operators: Vec<u32>,
+    pools: Vec<Pool>,
+    runs: BTreeMap<u64, Admitted>,
+    /// Enrollments whose registration failed: released once their run has
+    /// no live task.
+    orphans: Vec<Enrolled>,
+    lines: BTreeMap<String, u32>,
+}
+
+/// What a turn needs of the service.
+pub struct Turn<'a, 'b> {
+    /// The collector.
+    pub c: &'a mut Collector,
+    /// Its source.
+    pub src: &'a mut dyn Source,
+    /// The enrollment handle.
+    pub origins: &'b Origins,
+    /// Whether a stop is pending (without taking it): asked before each
+    /// decision and before each `OK` (review th-zbpdd7).
+    pub stopping: &'b dyn Fn() -> bool,
+}
+
+impl Admission {
+    /// The admission service over `listeners`, for the operators
+    /// `operators`.
+    #[must_use]
+    pub fn new(listeners: Listeners, rules: Rules, operators: Vec<u32>) -> Self {
+        Self {
+            rules,
+            operators,
+            pools: listeners
+                .list
+                .into_iter()
+                .map(|l| Pool {
+                    l,
+                    conns: Vec::new(),
+                    counts: Counts::default(),
+                })
+                .collect(),
+            runs: BTreeMap::new(),
+            orphans: Vec::new(),
+            lines: BTreeMap::new(),
+        }
+    }
+
+    /// The runs admitted and not yet closed: slot and run.
+    #[must_use]
+    pub fn open(&self) -> Vec<(u64, RunId)> {
+        self.runs.iter().map(|(&s, r)| (s, r.id)).collect()
+    }
+
+    /// Writes `line` to the status log, unless `key` has had
+    /// [`LINES_PER_REASON`] lines already.
+    fn line(&mut self, c: &mut Collector, key: &str, line: &str) {
+        let n = self.lines.entry(key.to_owned()).or_insert(0);
+        if *n < LINES_PER_REASON {
+            *n += 1;
+            c.status_line(line);
+        }
+    }
+
+    fn count(&mut self, pool: usize, what: &str) {
+        if let Some(p) = self.pools.get_mut(pool) {
+            *p.counts.0.entry(what.to_owned()).or_insert(0) += 1;
+        }
+    }
+
+    /// One turn: waits up to `wait` for a socket to be ready, accepts and
+    /// reads, decides every complete frame, and ends and closes the runs
+    /// whose time has come.
+    pub fn turn(&mut self, t: &mut Turn<'_, '_>, wait: Duration) {
+        self.wait(wait);
+        // Once a stop is pending nothing more is accepted or read.
+        if (t.stopping)() {
+            self.lifecycle(t);
+            return;
+        }
+        for i in 0..self.pools.len() {
+            self.accept(t, i);
+            self.serve(t, i);
+        }
+        self.lifecycle(t);
+    }
+
+    /// Polls every listener and connection for up to `wait`.
+    fn wait(&self, wait: Duration) {
+        let mut fds: Vec<libc::pollfd> = Vec::new();
+        for p in &self.pools {
+            fds.push(libc::pollfd {
+                fd: p.l.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for c in &p.conns {
+                fds.push(libc::pollfd {
+                    fd: c.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+        }
+        for r in self.runs.values().filter(|r| !r.ended) {
+            fds.push(libc::pollfd {
+                fd: r.root.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
+        let ms = libc::c_int::try_from(wait.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: polling a vector of live pollfds; the result is not
+        // needed, each source is tried after.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
+    }
+
+    /// Accepts on pool `i` what its rules allow.
+    fn accept(&mut self, t: &mut Turn<'_, '_>, i: usize) {
+        for _ in 0..ACCEPTS_PER_TURN {
+            let rules = self.pools[i].l.rules;
+            if self.pools[i].conns.len() >= rules.slots && rules.evict {
+                // Read what each sent first: a frame already there is
+                // decided, not evicted.
+                self.serve(t, i);
+            }
+            let held: Vec<(u32, Instant)> = self.pools[i]
+                .conns
+                .iter()
+                .map(|c| (c.peer_uid, c.accepted))
+                .collect();
+            // The choice needs the new peer's UID, so it is accepted
+            // first, and closed when the choice is not to take it.
+            // SAFETY: accept4 on a live listening socket, no address.
+            let raw = unsafe {
+                libc::accept4(
+                    self.pools[i].l.fd.as_raw_fd(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                )
+            };
+            if raw < 0 {
+                return;
+            }
+            // SAFETY: a new descriptor this process owns.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            self.count(i, "accepted");
+            let (uid, pid) = peer_cred(fd.as_fd());
+            let name = self.pools[i].l.name.clone();
+            match on_accept(&rules, &held, uid) {
+                OnAccept::Take => {}
+                OnAccept::Evict(v) => {
+                    let gone = self.pools[i].conns.remove(v);
+                    self.count(i, "evicted");
+                    self.line(
+                        t.c,
+                        &format!("{name}-evicted"),
+                        &format!(
+                            "ADMIT-CONN-CLOSE socket={name} reason=evicted peer_uid={} peer_pid={} by_pid={pid}",
+                            gone.peer_uid, gone.peer_pid
+                        ),
+                    );
+                }
+                refuse @ (OnAccept::Full | OnAccept::UidCap) => {
+                    let why = if refuse == OnAccept::Full {
+                        "pool-full"
+                    } else {
+                        "uid-cap"
+                    };
+                    self.count(i, why);
+                    self.line(
+                        t.c,
+                        &format!("{name}-{why}"),
+                        &format!(
+                            "ADMIT-CONN-REFUSE socket={name} reason={why} peer_uid={uid} peer_pid={pid}"
+                        ),
+                    );
+                    continue;
+                }
+            }
+            let peer_pidfd = if self.rules.identity == Identity::PeerCred {
+                peer_pidfd(fd.as_fd())
+            } else {
+                None
+            };
+            self.pools[i].conns.push(Conn {
+                fd,
+                peer_uid: uid,
+                peer_pid: pid,
+                peer_pidfd,
+                accepted: Instant::now(),
+                first: None,
+            });
+            // Its frame may be there already: decide it now, before a later
+            // accept could evict it.
+            let last = self.pools[i].conns.len() - 1;
+            self.read_one(t, i, last);
+        }
+    }
+
+    /// Closes expired connections of pool `i` and reads the others.
+    fn serve(&mut self, t: &mut Turn<'_, '_>, i: usize) {
+        let now = Instant::now();
+        let mut k = 0;
+        while k < self.pools[i].conns.len() {
+            let deadline = self.pools[i].l.rules.deadline;
+            let c = &self.pools[i].conns[k];
+            if deadline.is_some_and(|d| now.saturating_duration_since(c.accepted) >= d) {
+                let gone = self.pools[i].conns.remove(k);
+                let name = self.pools[i].l.name.clone();
+                self.count(i, "deadline");
+                self.line(
+                    t.c,
+                    &format!("{name}-deadline"),
+                    &format!(
+                        "ADMIT-CONN-CLOSE socket={name} reason=deadline peer_uid={} peer_pid={}",
+                        gone.peer_uid, gone.peer_pid
+                    ),
+                );
+                continue;
+            }
+            if self.read_one(t, i, k) {
+                k += 1;
+            }
+        }
+    }
+
+    /// Reads connection `at` of pool `pool` once and acts on what came;
+    /// whether the connection is still held.
+    fn read_one(&mut self, turn: &mut Turn<'_, '_>, pool: usize, at: usize) -> bool {
+        let mut msg = match recv(self.pools[pool].conns[at].fd.as_fd()) {
+            Got::Nothing => return true,
+            Got::Gone => {
+                self.pools[pool].conns.remove(at);
+                self.count(pool, "closed-by-peer");
+                return false;
+            }
+            Got::Message(msg) => msg,
+        };
+        let name = self.pools[pool].l.name.clone();
+        let sticky = self.rules.identity == Identity::FirstMessage;
+        if sticky && self.pools[pool].conns[at].first.is_none() {
+            self.pools[pool].conns[at].first = Some(std::mem::take(&mut msg.sender));
+        }
+        let parsed = if msg.truncated || msg.pidfds > 1 {
+            Err(Malformed::Control)
+        } else {
+            parse_frame(&msg.bytes).and_then(|label| {
+                if msg.rights.len() == 1 {
+                    Ok(label.to_owned())
+                } else {
+                    Err(Malformed::Root)
+                }
+            })
+        };
+        let label = match parsed {
+            Ok(label) => label,
+            Err(why) => {
+                let conn = &self.pools[pool].conns[at];
+                send_reply(conn.fd.as_fd(), &Reply::Refused(why.word().to_owned()));
+                let (uid, pid) = (conn.peer_uid, conn.peer_pid);
+                self.count(pool, why.word());
+                self.line(
+                    turn.c,
+                    &format!("{name}-{}", why.word()),
+                    &format!(
+                        "ADMIT-CONN-CLOSE socket={name} reason={} bytes={} peer_uid={uid} peer_pid={pid}",
+                        why.word(),
+                        msg.bytes.len()
+                    ),
+                );
+                if sticky {
+                    return true;
+                }
+                self.pools[pool].conns.remove(at);
+                return false;
+            }
+        };
+        let conn = self.pools[pool].conns.remove(at);
+        let sender = match self.rules.identity {
+            Identity::Message => msg.sender,
+            Identity::FirstMessage => conn.first.unwrap_or_default(),
+            Identity::PeerCred => Sender {
+                uid: Some(conn.peer_uid),
+                pid: conn.peer_pid,
+                pidfd: conn.peer_pidfd,
+            },
+        };
+        let mut reply = msg.rights.pop().map_or_else(
+            || Reply::Refused(Malformed::Root.word().to_owned()),
+            |root| self.decide(turn, &name, &sender, root, &label),
+        );
+        // No OK leaves once the journals have failed, or once a stop is
+        // pending, on any path.
+        if matches!(reply, Reply::Admitted { .. }) {
+            if turn.c.journals().failure().is_some() {
+                reply = Reply::Refused(Refusal::JournalFailed.to_string());
+            } else if (turn.stopping)() {
+                reply = Reply::Refused(Refusal::Stopping.to_string());
+            }
+        }
+        match &reply {
+            Reply::Admitted { .. } => self.count(pool, "admitted"),
+            Reply::Refused(_) => self.count(pool, "refused"),
+        }
+        send_reply(conn.fd.as_fd(), &reply);
+        false
+    }
+
+    /// Decides one request; registers the run when it is admitted.
+    fn decide(
+        &mut self,
+        t: &mut Turn<'_, '_>,
+        socket: &str,
+        sender: &Sender,
+        root: OwnedFd,
+        label: &str,
+    ) -> Reply {
+        let pidfs = sender
+            .pidfd
+            .as_ref()
+            .and_then(|p| nix::sys::stat::fstat(p.as_fd()).ok())
+            .map_or(0, |s| s.st_ino);
+        let who = format!(
+            "socket={socket} uid={} pid={} pidfs={pidfs} label={label}",
+            sender
+                .uid
+                .map_or_else(|| "none".to_owned(), |u| u.to_string()),
+            sender.pid
+        );
+        match self.admit(t, sender, root) {
+            Ok((id, slot, root_pidfs)) => {
+                t.c.status_line(&format!(
+                    "ADMIT admitted={id} slot={slot} root_pidfs={root_pidfs} {who}"
+                ));
+                // The line is synced or the journals have failed (review
+                // th-3aveqe): then the run is refused. It stays registered
+                // and enrolled with no CLOSE, so it is never clean; the
+                // service ends with exit 3 at its next turn, and the root,
+                // never released, is the launcher's to end.
+                if t.c.journals().failure().is_some() {
+                    return Reply::Refused(Refusal::JournalFailed.to_string());
+                }
+                // A stop that came while it was decided: the run is
+                // refused, and the stop ends it with every other open run
+                // (review th-zbpdd7).
+                if (t.stopping)() {
+                    return Reply::Refused(Refusal::Stopping.to_string());
+                }
+                Reply::Admitted { run: id, slot }
+            }
+            Err(why) => {
+                self.line(
+                    t.c,
+                    &format!("{socket}-refuse-{}", why.key()),
+                    &format!(
+                        "ADMIT-REFUSE {who} reason={}",
+                        words(&why.to_string()).replace(' ', "-")
+                    ),
+                );
+                Reply::Refused(why.to_string())
+            }
+        }
+    }
+
+    fn admit(
+        &mut self,
+        t: &mut Turn<'_, '_>,
+        sender: &Sender,
+        root: OwnedFd,
+    ) -> Result<(RunId, u64, u64), Refusal> {
+        if (t.stopping)() {
+            return Err(Refusal::Stopping);
+        }
+        let origins = t.origins;
+        let uid = check_sender(
+            &self.rules,
+            &self.operators,
+            t.c.journals().failure(),
+            sender,
+            &|fd| group_origin(fd, &|f| origins.lookup(f)),
+            &alive,
+        )?;
+        let task = root_task(root.as_fd()).map_err(Refusal::Root)?;
+        if task.uid != uid {
+            return Err(Refusal::Root(format!("uid={}", task.uid)));
+        }
+        root_shape(&self.rules, &task).map_err(Refusal::Root)?;
+        let open: Vec<u64> = t.c.open_runs().iter().map(|&(s, _)| s).collect();
+        let mut enrolled = None;
+        for slot in FIRST_SLOT..MAX_RUN {
+            if open.contains(&slot) || self.runs.contains_key(&slot) {
+                continue;
+            }
+            match origins.enroll(slot, root.as_fd()) {
+                Ok(e) => {
+                    enrolled = Some((slot, e));
+                    break;
+                }
+                Err(EnrollError::RunClaimed(_) | EnrollError::RunLive { .. }) => {}
+                Err(EnrollError::Origin(e)) => {
+                    return Err(Refusal::Enroll(format!(
+                        "origin errno={}",
+                        e.raw_os_error().unwrap_or(libc::EIO)
+                    )));
+                }
+                Err(e) => return Err(Refusal::Enroll(e.to_string())),
+            }
+        }
+        let Some((slot, enrolled)) = enrolled else {
+            return Err(Refusal::Enroll("no-free-slot".to_owned()));
+        };
+        // A thread the root made between the check above and its
+        // enrollment carries no origin; one made after carries the run's.
+        // So the root must still be alone now.
+        if let Err(why) = root_task(root.as_fd()).and_then(|t| root_shape(&self.rules, &t)) {
+            self.orphans.push(enrolled);
+            return Err(Refusal::Root(why));
+        }
+        let holder = enrolled.origin().pidfs;
+        let mut last = None;
+        for _ in 0..4 {
+            let id = RunId(fresh_id());
+            match t.c.register(
+                slot,
+                id,
+                Role::Run,
+                holder,
+                enrolled.counters(),
+                &mut *t.src,
+                Instant::now(),
+            ) {
+                Ok(()) => {
+                    self.runs.insert(
+                        slot,
+                        Admitted {
+                            id,
+                            enrolled,
+                            root,
+                            ended: false,
+                            stuck: false,
+                        },
+                    );
+                    return Ok((id, slot, holder));
+                }
+                Err(CollectError::Journal(journal::Error::Exists(_))) => {}
+                Err(e) => {
+                    last = Some(e);
+                    break;
+                }
+            }
+        }
+        // Enrolled and not registered: its root is the launcher's to end;
+        // the slot is given back once the run has no live task.
+        self.orphans.push(enrolled);
+        Err(match last {
+            Some(CollectError::Journal(journal::Error::Failed(_))) => Refusal::JournalFailed,
+            Some(e) => Refusal::Register(e.to_string()),
+            None => Refusal::Register("no-fresh-id".to_owned()),
+        })
+    }
+
+    /// Ends each run whose root has exited, closes each ended run whose
+    /// live count is 0, and gives its slot back.
+    fn lifecycle(&mut self, t: &mut Turn<'_, '_>) {
+        let slots: Vec<u64> = self.runs.keys().copied().collect();
+        for slot in slots {
+            let Some(r) = self.runs.get_mut(&slot) else {
+                continue;
+            };
+            if !r.ended && !alive(r.root.as_fd()).unwrap_or(true) {
+                match t.c.end(slot) {
+                    Ok(()) => r.ended = true,
+                    Err(e) => {
+                        if !r.stuck {
+                            r.stuck = true;
+                            let id = r.id;
+                            t.c.status_line(&format!(
+                                "ADMIT-END-FAIL admitted={id} slot={slot} error={}",
+                                words(&e.to_string()).replace(' ', "-")
+                            ));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !r.ended {
+                continue;
+            }
+            match t.c.close(slot, &mut *t.src, Instant::now()) {
+                Ok(_) => {
+                    if let Some(r) = self.runs.remove(&slot)
+                        && let Err(u) = t.origins.release(r.enrolled)
+                    {
+                        self.orphans.push(u.enrolled);
+                    }
+                }
+                Err(CollectError::Live { .. }) => {}
+                Err(e) => {
+                    if !r.stuck {
+                        r.stuck = true;
+                        let id = r.id;
+                        t.c.status_line(&format!(
+                            "ADMIT-CLOSE-FAIL admitted={id} slot={slot} error={}",
+                            words(&e.to_string()).replace(' ', "-")
+                        ));
+                    }
+                }
+            }
+        }
+        let orphans = std::mem::take(&mut self.orphans);
+        for e in orphans {
+            if let Err(u) = t.origins.release(e) {
+                self.orphans.push(u.enrolled);
+            }
+        }
+    }
+
+    /// Stops admission: writes each socket's counts ([`Admission::finish`])
+    /// and closes every listener and connection, so nothing more is
+    /// accepted or answered. A connection still in a backlog is reset.
+    pub fn stop(&mut self, c: &mut Collector) {
+        self.finish(c);
+        self.pools.clear();
+    }
+
+    /// Ends and closes the admitted runs whose time has come, and releases
+    /// what can be released (one turn's lifecycle, with nothing accepted);
+    /// the runs admitted and not yet closed. An enrollment whose run was
+    /// never registered is no run: its root was refused, and is its
+    /// launcher's to end.
+    pub fn settle(&mut self, t: &mut Turn<'_, '_>) -> usize {
+        self.lifecycle(t);
+        self.runs.len()
+    }
+
+    /// Writes each socket's counts to the status log; the service is
+    /// stopping.
+    pub fn finish(&mut self, c: &mut Collector) {
+        use std::fmt::Write as _;
+        for p in &self.pools {
+            let mut line = format!("ADMIT-STATS socket={}", p.l.name);
+            for (k, v) in &p.counts.0 {
+                let _ = write!(line, " {k}={v}");
+            }
+            c.status_line(&line);
+        }
+    }
+}
+
+/// A random run id, not 0.
+fn fresh_id() -> u64 {
+    let mut b = [0_u8; 8];
+    loop {
+        // SAFETY: getrandom fills the 8-byte buffer.
+        let n = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+        if n == 8 {
+            let v = u64::from_ne_bytes(b);
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+}
+
+/// The path of the shared socket under `cfg`.
+#[must_use]
+pub fn shared_socket(cfg: &Config) -> PathBuf {
+    cfg.shared_dir().join(SOCKET)
+}
+
+/// The path of operator `uid`'s socket under `cfg`.
+#[must_use]
+pub fn operator_socket(cfg: &Config, uid: u32) -> PathBuf {
+    cfg.operator_dir(uid).join(SOCKET)
+}
+
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod tests;

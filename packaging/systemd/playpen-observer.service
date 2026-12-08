@@ -17,6 +17,21 @@ Type=notify
 NotifyAccess=main
 ExecStart=/usr/bin/playpen observer serve --config /etc/playpen/observer.conf
 KillSignal=SIGTERM
+# On SIGTERM the service stops admitting at once and keeps observing until
+# every run it admitted has ended, with no deadline (bn-j1by, the user's
+# stop policy of 2026-12-08); a second SIGTERM does not cut that short.
+# So a stop, a shutdown or a reboot waits until every admitted run has
+# ended, however long that takes: systemd must not kill the service while
+# a run it admitted still executes, unobserved (review th-zbpdd7). The
+# operator ends runs (playpen's launcher, or kill); ending them on a stop
+# comes with kill by origin (bn-1yt3). No RuntimeMaxSec and no WatchdogSec
+# here, for the same reason.
+TimeoutStopSec=infinity
+# The runs are not in this unit's cgroup: the service never starts a
+# process; an operator's launcher starts each run in its own session and
+# enrolls it by pidfd. So control-group, the default, kills only the
+# service's own process.
+KillMode=control-group
 
 [Install]
 WantedBy=multi-user.target

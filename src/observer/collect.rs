@@ -1282,6 +1282,13 @@ impl Collector {
         self.epoch
     }
 
+    /// Writes `line` to the status log, synced: a finding of the service
+    /// that no run's journal holds (admission's, bn-j1by). A line with a
+    /// `run=` word names that run as incomplete to the evaluator.
+    pub(crate) fn status_line(&mut self, line: &str) {
+        self.journals.status_line(line);
+    }
+
     /// What the collector counted.
     #[must_use]
     pub const fn stats(&self) -> Stats {

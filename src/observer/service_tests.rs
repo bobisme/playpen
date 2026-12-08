@@ -241,6 +241,35 @@ fn the_packaged_files_agree_with_the_service_layout() {
     );
 }
 
+/// The unit never kills the service while it waits for its admitted runs
+/// (`TimeoutStopSec=infinity`, and nothing else that bounds its life or
+/// stop), and kills only its own cgroup (bn-j1by, review th-zbpdd7).
+#[test]
+fn the_unit_waits_for_the_runs_and_kills_only_its_own_cgroup() {
+    let timeout: Vec<&str> = UNIT
+        .lines()
+        .filter_map(|l| l.strip_prefix("TimeoutStopSec="))
+        .collect();
+    assert_eq!(timeout, vec!["infinity"], "the stop waits for every run");
+    for key in [
+        "TimeoutSec=",
+        "RuntimeMaxSec=",
+        "WatchdogSec=",
+        "TimeoutAbortSec=",
+        "FinalKillSignal=",
+    ] {
+        assert!(
+            !UNIT.lines().any(|l| l.starts_with(key)),
+            "the unit sets {key}, which can end the wait"
+        );
+    }
+    let modes: Vec<&str> = UNIT
+        .lines()
+        .filter_map(|l| l.strip_prefix("KillMode="))
+        .collect();
+    assert_eq!(modes, vec!["control-group"]);
+}
+
 /// `/proc/PID/status` of a process dropped to 990/991, abridged.
 const DROPPED: &str = "\
 Name:\tplaypen

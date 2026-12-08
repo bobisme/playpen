@@ -27,9 +27,15 @@
 //!    starts the collector over the journal directory ([`Collector::recover`]).
 //! 7. It tells the service manager `READY=1` over `$NOTIFY_SOCKET`
 //!    (`Type=notify`; the socket is connected before the drop), prints
-//!    `ready` and polls the collector until `SIGTERM` or
-//!    `SIGINT`, then finishes the journals. A journal failure while it
-//!    serves ends it at once ([`collect_until`]). Its exit status is 0, or
+//!    `ready`, and only then accepts on the admission sockets, which it
+//!    bound and listened on as root, after step 3 ([`super::admission`]).
+//!    It admits runs and polls the collector until `SIGTERM` or `SIGINT`;
+//!    then it closes admission at once, goes on collecting, with no
+//!    deadline of its own, until every run it admitted has ended and
+//!    closed, and finishes the journals (`serve_ready`; the user's stop
+//!    policy, bn-j1by, 2026-12-08). A journal failure ends it at once
+//!    ([`collect_until`]), while serving or stopping. Its exit status is 0
+//!    only with no run open, [`OPEN_RUNS_EXIT_CODE`] with one open, and
 //!    [`super::journal::Failure::EXIT_CODE`] after a journal failure.
 //!
 //! **The probe.** Nothing it can see from the outside tells the service
@@ -42,8 +48,8 @@
 //! The probe directory is emptied at each start, so it holds the last
 //! start's probe only, apart from the run journals.
 //!
-//! Admission (the shared and operator sockets) is not here yet; this
-//! service makes their directories only.
+//! Admission follows [`super::admission::Rules::SERVICE`]; neither the
+//! configuration nor the command line nor the environment changes it.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -52,6 +58,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use super::admission::{Admission, Listeners, Rules, Turn};
 use super::collect::{self, CollectError, Collector, Live, Role, SensorRecord};
 use super::journal::{self, Journals, Kind, RunId};
 use super::load::{PIN_DIR, Sensor};
@@ -85,8 +92,8 @@ pub const PROBE_TARGET: &str = "target";
 /// `K_VFS_WRITE`, the sensor's record of a completed `vfs_write`.
 const K_VFS_WRITE: u16 = 1;
 
-/// How long the collector sleeps between turns while it waits for a
-/// signal.
+/// How long a turn of the serving loop waits for a socket or a root to be
+/// ready.
 const IDLE: Duration = Duration::from_millis(10);
 
 /// The service's configuration.
@@ -1073,11 +1080,27 @@ fn block_stop_signals() -> Result<libc::sigset_t, String> {
     Ok(set)
 }
 
-/// Waits up to [`IDLE`] for a blocked stop signal; whether one came.
+/// Whether a stop signal of `set` is pending, without taking it.
+fn stop_pending(set: &libc::sigset_t) -> bool {
+    // SAFETY: a zeroed sigset_t is valid storage for sigpending.
+    let mut pending: libc::sigset_t = unsafe { std::mem::zeroed() };
+    // SAFETY: sigpending fills the set; sigismember reads it and `set`.
+    unsafe {
+        if libc::sigpending(&raw mut pending) != 0 {
+            // Unknown: count it as a stop, so nothing is admitted.
+            return true;
+        }
+        [libc::SIGTERM, libc::SIGINT].iter().any(|&sig| {
+            libc::sigismember(set, sig) == 1 && libc::sigismember(&raw const pending, sig) == 1
+        })
+    }
+}
+
+/// Whether a blocked stop signal is pending (taking it), without waiting.
 fn stop_requested(set: &libc::sigset_t) -> bool {
     let t = libc::timespec {
         tv_sec: 0,
-        tv_nsec: libc::c_long::try_from(IDLE.as_nanos()).unwrap_or(10_000_000),
+        tv_nsec: 0,
     };
     // SAFETY: valid set and timeout; no siginfo is asked for.
     let r = unsafe { libc::sigtimedwait(set, std::ptr::null_mut(), &raw const t) };
@@ -1088,7 +1111,15 @@ fn stop_requested(set: &libc::sigset_t) -> bool {
 /// process's exit status.
 #[must_use]
 pub fn serve(config: &Path) -> i32 {
-    match run(config) {
+    serve_with(config, &Rules::SERVICE)
+}
+
+/// The service with admission rules `rules`. The service itself uses
+/// [`Rules::SERVICE`] only ([`serve`]); other rules are for tests that
+/// build S09's planted services.
+#[must_use]
+pub fn serve_with(config: &Path, rules: &Rules) -> i32 {
+    match run(config, rules) {
         Ok(status) => status,
         Err(e) => {
             sayln!("playpen observer: {}", e.message);
@@ -1097,7 +1128,7 @@ pub fn serve(config: &Path) -> i32 {
     }
 }
 
-fn run(config: &Path) -> Result<i32, ServeError> {
+fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
         return Err(refused(
             "the observer service starts as root: it loads the sensor, then drops to its own UID",
@@ -1111,6 +1142,10 @@ fn run(config: &Path) -> Result<i32, ServeError> {
     let _lock = take_lock()?;
     let stop = block_stop_signals().map_err(failed)?;
     make_tree(&cfg).map_err(|e| failed(format!("the service tree: {e}")))?;
+    // Bound now: an operator's directory is out of reach after the drop.
+    // Nothing is accepted before READY=1 (review cr-3qyvmx, th-38nm3d).
+    let listeners =
+        Listeners::bind(&cfg, rules).map_err(|e| failed(format!("the admission sockets: {e}")))?;
     let sensor = Sensor::load(Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
     let origins = match Origins::of(&sensor) {
         Ok(o) => o,
@@ -1184,18 +1219,68 @@ fn run(config: &Path) -> Result<i32, ServeError> {
         recovery.epoch_lost.len(),
         recovery.unjournaled.len()
     );
-    Ok(serve_ready(c, &mut src, &stop, notify.as_ref()))
+    let adm = Admission::new(listeners, *rules, cfg.operators.clone());
+    Ok(serve_ready(
+        c,
+        &mut src,
+        &origins,
+        &stop,
+        notify.as_ref(),
+        adm,
+    ))
 }
 
-/// Collects until a stop signal or a journal failure, then finishes the
-/// journals; the exit status.
+/// The exit status of a stop that left a run open: it was not seen to
+/// end, so the service cannot say it observed all of it.
+///
+/// Every run this service admitted is waited for, so only a run it resumed from an
+/// earlier start ([`Collector::recover`]) and did not admit can be open
+/// then.
+pub const OPEN_RUNS_EXIT_CODE: u8 = 4;
+
+/// Admits and collects until a stop signal or a journal failure, then
+/// finishes the journals; the exit status.
+///
+/// The stop is taken before each admission turn, and a turn asks again
+/// before each decision and each `OK`, so no run is admitted once a stop
+/// is pending (review th-zbpdd7). On a stop the listeners close, and the
+/// service keeps its whole collection loop running (`wind_down`) until
+/// every run it admitted has ended (its root exited) and closed (nothing
+/// of it live), however long that takes: the user's stop policy
+/// (bn-j1by, 2026-12-08). The service does not end runs itself (that is
+/// kill by origin, bn-1yt3). The packaged unit sets
+/// `TimeoutStopSec=infinity`, so systemd never kills it during the wait;
+/// a `SIGKILL` from elsewhere leaves the waited-for runs' journals with no
+/// `CLOSE` and no `STOP`, so they read incomplete. It exits 0 with
+/// `EXIT ok` when no run is open then; a run it resumed and did not admit
+/// gets a `STOP` record, the status log ends `EXIT open runs=N`, and it
+/// exits [`OPEN_RUNS_EXIT_CODE`].
 fn serve_ready(
     mut c: Collector,
     src: &mut Live<'_>,
+    origins: &Origins,
     stop: &libc::sigset_t,
     notify: Option<&Notify>,
+    mut adm: Admission,
 ) -> i32 {
-    if let Some(f) = collect_until(&mut c, src, || stop_requested(stop)) {
+    let pending = || stop_pending(stop);
+    let failed = collect_until(&mut c, src, |c, src| {
+        if stop_requested(stop) {
+            return true;
+        }
+        adm.turn(
+            &mut Turn {
+                c,
+                src,
+                origins,
+                stopping: &pending,
+            },
+            IDLE,
+        );
+        false
+    })
+    .or_else(|| wind_down(&mut c, src, origins, notify, &mut adm));
+    if let Some(f) = failed {
         // Fail closed at once (review cr-3qyvmx, th-y6cnbx): a journal
         // that cannot be written makes every open run incomplete, and no
         // new run may start; the unit is marked failed.
@@ -1209,8 +1294,24 @@ fn serve_ready(
         let _ = c.finish();
         return i32::from(journal::Failure::EXIT_CODE);
     }
-    if let Some(n) = notify {
-        let _ = n.send("STOPPING=1");
+    let open = c.open_runs();
+    if !open.is_empty() {
+        let ids: Vec<String> = open.iter().map(|(s, r)| format!("{r}@{s}")).collect();
+        sayln!(
+            "playpen observer: stopped with {} run(s) not seen to end: {}",
+            open.len(),
+            ids.join(" ")
+        );
+        if let Some(n) = notify {
+            let _ = n.send(&format!(
+                "STATUS=stopped with {} run(s) open, not seen to end",
+                open.len()
+            ));
+        }
+        return match c.finish() {
+            Ok(()) => i32::from(OPEN_RUNS_EXIT_CODE),
+            Err(_) => i32::from(journal::Failure::EXIT_CODE),
+        };
     }
     match c.finish() {
         Ok(()) => {
@@ -1224,22 +1325,74 @@ fn serve_ready(
     }
 }
 
-/// The service's collection loop: polls `c` until `stop` says so (`None`)
-/// or its journals fail (the failure).
+/// After a stop: closes admission, then collects until every admitted run
+/// has closed; a journal failure, if one ends it.
+///
+/// It has no deadline. A second `SIGTERM` or `SIGINT` does not cut the
+/// wait short: both stay blocked and are not taken again, so only
+/// `SIGKILL` (systemd's, at the unit's stop timeout) ends it early.
+/// `STATUS=` names how many admitted runs it is waiting for, each time
+/// that number changes. It sends no `EXTEND_TIMEOUT_USEC`: the unit's stop
+/// timeout is the operator's bound on the wait.
+fn wind_down(
+    c: &mut Collector,
+    src: &mut Live<'_>,
+    origins: &Origins,
+    notify: Option<&Notify>,
+    adm: &mut Admission,
+) -> Option<journal::Failure> {
+    if let Some(n) = notify {
+        let _ = n.send("STOPPING=1");
+    }
+    adm.stop(c);
+    let stopping = || true;
+    let mut told = None;
+    loop {
+        if let Some(f) = c.journals().failure() {
+            return Some(f);
+        }
+        let left = adm.settle(&mut Turn {
+            c,
+            src,
+            origins,
+            stopping: &stopping,
+        });
+        if left == 0 {
+            return None;
+        }
+        if told != Some(left) {
+            told = Some(left);
+            outln!("playpen observer: stopping: waiting for {left} admitted run(s) to end");
+            if let Some(n) = notify {
+                let _ = n.send(&format!(
+                    "STATUS=stopping: waiting for {left} admitted run(s) to end"
+                ));
+            }
+        }
+        c.poll(src, Instant::now());
+        std::thread::sleep(IDLE);
+    }
+}
+
+/// The service's serving loop, until `turn` or a journal failure ends it.
+///
+/// Each turn runs `turn` (the service's admission, then its stop check),
+/// which ends the loop when it returns `true` (`None`), then polls `c`; a
+/// journal failure ends it too (the failure).
 ///
 /// A journal failure is sticky ([`Journals`]): it ends the loop at the
 /// turn that set it, so the service exits non-zero then, not when it is
-/// next stopped.
+/// next stopped, and no turn after it admits a run.
 pub fn collect_until(
     c: &mut Collector,
     src: &mut dyn collect::Source,
-    mut stop: impl FnMut() -> bool,
+    mut turn: impl FnMut(&mut Collector, &mut dyn collect::Source) -> bool,
 ) -> Option<journal::Failure> {
     loop {
         if let Some(f) = c.journals().failure() {
             return Some(f);
         }
-        if stop() {
+        if turn(c, src) {
             return None;
         }
         c.poll(src, Instant::now());

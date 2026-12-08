@@ -2305,3 +2305,16 @@ fn refusals_not_named_one_by_one_are_counted_at_finish_for_an_open_run() {
         "{lines:?}"
     );
 }
+
+/// With a run still open, the status log does not end `EXIT ok`: it names
+/// how many runs were left open (review th-zbpdd7).
+#[test]
+fn a_finish_with_an_open_run_is_not_exit_ok() {
+    let dir = tmpdir("exit-open");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    j.create(RunId(7)).expect("create");
+    assert_eq!(j.finish(), Ok(()));
+    let lines = status_lines(&cfg);
+    assert_eq!(lines.last().map(String::as_str), Some("EXIT open runs=1"));
+}

@@ -63,6 +63,14 @@ harness = false
 name = "guest_kvm_access"
 harness = false
 
+# Runs as root in a disposable guest; its planted admission services are
+# this binary re-run as the service, which must start single-threaded, and
+# its parties are forked from main, so it has no libtest harness
+# (tests/guest_admission.rs).
+[[test]]
+name = "guest_admission"
+harness = false
+
 # The host stage forks the receiver, so this target runs its cases from
 # its own main (tests/guest_channel.rs).
 [[test]]

@@ -876,13 +876,13 @@ fn park_writer(
 /// th-y6cnbx: once the service is serving, a journal that cannot be
 /// written ends its collection loop at once, so it exits non-zero then.
 ///
-/// No run can reach the running service before admission (bn-j1by), and
-/// an idle service writes nothing, so this drives the service's own loop,
+/// This drives the service's own loop,
 /// [`collect_until`], in this process over a loaded sensor and a run whose
 /// journal is on `/tiny` (4 MiB of ext4): the run's writes fill the disk,
 /// and the loop must return the `ENOSPC` failure within 30 s of the run's
 /// release, long before its own stop at 90 s. The mapping of that return
-/// to the exit status is `serve_ready`'s.
+/// to the exit status is `serve_ready`'s; `tests/guest_admission.rs`
+/// checks it end to end, with a run admitted to the running service.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_service"]
 fn a_journal_failure_while_serving_ends_the_collection_loop() {
@@ -930,7 +930,10 @@ fn a_journal_failure_while_serving_ends_the_collection_loop() {
     assert_eq!(nix::unistd::write(&go, b"g"), Ok(1));
     let released = Instant::now();
     let stop_at = released + Duration::from_secs(90);
-    let failure = collect_until(&mut c, &mut src, || Instant::now() > stop_at);
+    let failure = collect_until(&mut c, &mut src, |_, _| {
+        std::thread::sleep(Duration::from_millis(10));
+        Instant::now() > stop_at
+    });
     let took = released.elapsed();
     show(&format!(
         "journal failure while serving: {failure:?} after {took:?}"
