@@ -60,9 +60,14 @@ pub const INPUTS: &[&str] = &[
 ///   whose read records lack the inode number
 ///   (`SENSOR_PLANT_ZERO_READ_INODE`) into `out/sensor_zero_read_inode.bpf.o`,
 ///   and one whose exec records name only the final file
-///   (`SENSOR_PLANT_FINAL_ONLY`) into `out/sensor_final_only.bpf.o`.
+///   (`SENSOR_PLANT_FINAL_ONLY`) into `out/sensor_final_only.bpf.o`; and
+///   two more for the peer and FIFO tests (bn-14b9): one that binds a
+///   stream send to its thread's last connection instead of its socket's
+///   (`SENSOR_PLANT_THREAD_CONNECT`) into
+///   `out/sensor_thread_connect.bpf.o`, and one that writes no `K_FIFO`
+///   record (`SENSOR_PLANT_NO_FIFO`) into `out/sensor_no_fifo.bpf.o`.
 ///
-/// The sensor refuses each of those six defines without `SENSOR_TEST`
+/// The sensor refuses each of those eight defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors
@@ -124,6 +129,14 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         (
             &["-DSENSOR_TEST", "-DSENSOR_PLANT_FINAL_ONLY"][..],
             "sensor_final_only.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_PLANT_THREAD_CONNECT"][..],
+            "sensor_thread_connect.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_FIFO"][..],
+            "sensor_no_fifo.bpf.o",
         ),
     ] {
         compile(root, sensor, defines, &out.join(name))?;

@@ -30,10 +30,20 @@
 //! upper inode it is: a copy-up followed by an unrelated write keeps the
 //! copy-up's findings.
 //!
+//! bn-14b9 adds the sends' peers and named FIFOs: each TCP and Unix stream
+//! send names, through the connection its socket holds, the receiver that
+//! got it (two threads interleaving sends on connections the other made);
+//! a refused connect gives no peer; Unix datagrams and streams to sockets
+//! outside the policy are findings; bytes into and out of a named FIFO are
+//! judged by its inode, checked against an external reader; and
+//! observed-native's filter refuses `vmsplice`. Planted sensors (a send
+//! bound to its thread's last connect, no `K_FIFO` record) and `native`'s
+//! filter fail those checks.
+//!
 //! Green does not prove reads through a mapping, which count from open
-//! only (14.17), nor any family but these three; the sends a `sendfile`
-//! makes on a socket are judged by their own records, whose translation is
-//! bn-14b9's, so such a run is incomplete on that kind alone.
+//! only (14.17), nor which process reads a FIFO or socket: the receivers
+//! here are the test's own, and the claim is the peer the bytes were sent
+//! to.
 //!
 //! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
 //! lists them as ignored. The tests take turns, each with a sensor of its
@@ -54,10 +64,11 @@ use std::time::{Duration, Instant};
 
 use playpen::approval::Approval;
 use playpen::observer::collect::{CollectError, Collector, Config, Live, Role};
-use playpen::observer::evaluate::{Class, Reason, SensorRecord, Verdict, evaluate};
+use playpen::observer::evaluate::{Class, Peer, Peers, Reason, SensorRecord, Verdict, evaluate};
 use playpen::observer::journal::{self, Journals, Kind, RunId};
 use playpen::observer::judge::{
-    Access, Authorized, Files, Identity, Judge, Network, Outcome, Place, PlaceKind, Rule, Unknown,
+    Access, Authorized, Files, Identity, Judge, Network, ObjectId, Outcome, Place, PlaceKind, Rule,
+    Unknown,
 };
 use playpen::observer::load::{SENSOR_OBJECT, Sensor};
 use playpen::observer::origin::Origins;
@@ -329,8 +340,8 @@ fn policy(extra: &[(&str, Access)]) -> Judge {
             .collect())
     })
     .expect("bind the places");
-    let network = Network::new(Approval::new(Vec::new(), None), 4_026_531_840, None)
-        .expect("a network authority");
+    let network =
+        Network::new(Approval::new(Vec::new(), None), netns(), None).expect("a network authority");
     Judge::new(
         Authorized {
             files,
@@ -340,6 +351,14 @@ fn policy(extra: &[(&str, Access)]) -> Judge {
         },
         0,
     )
+}
+
+/// The test's network namespace, as its inode number: the runs' too, so
+/// loopback there is theirs.
+fn netns() -> u64 {
+    std::fs::metadata("/proc/self/ns/net")
+        .expect("stat the network namespace")
+        .ino()
 }
 
 /// The drop box: a filesystem the run may write and not read.
@@ -1301,8 +1320,8 @@ fn copy_work(src: &str, dst: &str) -> Work {
 /// Sendfile from the out-of-policy secret to a socket the run made, and
 /// `copy_file_range` from it to a file it may write, each report the read
 /// on the secret's inode; from the public file they report none (review
-/// cr-215ji0). The socket's own send record is not translated yet
-/// (bn-14b9), so the sendfile runs are incomplete on that kind alone.
+/// cr-215ji0). The socket's own send goes to the other end of the pair the
+/// run made, which is the run's own (bn-14b9).
 fn secret_check(object: &[u8], name: &str) -> Vec<String> {
     let f = read_files();
     let observed = observe(
@@ -1317,7 +1336,6 @@ fn secret_check(object: &[u8], name: &str) -> Vec<String> {
         ],
     );
     let mut bad = Vec::new();
-    let send_only = [Reason::Untranslated(K_UNIX_STREAM)];
     for o in &observed {
         if !(libc::WIFEXITED(o.status) && libc::WEXITSTATUS(o.status) == 0) {
             bad.push(format!("{}: status {:#x}", o.label, o.status));
@@ -1361,8 +1379,7 @@ fn secret_check(object: &[u8], name: &str) -> Vec<String> {
         } else if !findings.is_empty() {
             bad.push(format!("{}: findings {findings:?}, want none", o.label));
         }
-        let want_reasons: &[Reason] = if sendfile { &send_only } else { &[] };
-        if o.verdict.reasons != want_reasons {
+        if !o.verdict.reasons.is_empty() {
             bad.push(format!("{}: {}", o.label, o.verdict.render().trim_end()));
         }
     }
@@ -1917,16 +1934,16 @@ fn named_fifo_work() -> Work {
     })
 }
 
-/// Review th-wfga51: bytes through a named FIFO outside the policy are a
-/// channel no rule judges yet, so the run is incomplete with
-/// `unjudged-named-fifo` alone, never clean; each record through it
-/// carries the sensor's named-FIFO flag. The run's own anonymous pipes
-/// stay clean (`a_pipe_end_is_no_file_under_a_policy_without_pipe_storage`).
-#[test]
-#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
-fn bytes_through_a_named_fifo_leave_the_run_incomplete() {
-    in_guest();
-    let _turn = turn();
+/// Review th-wfga51, then bn-14b9: bytes through a named FIFO outside the
+/// policy are judged by the FIFO's inode, from the sensor's `K_FIFO`
+/// records: the write and the splice into it are each a `file.write`
+/// finding on it, the read and the splice out of it each a `file.read`
+/// finding, in that order, and nothing is left unjudged; each call's own
+/// record through it carries the sensor's named-FIFO flag. The run's own
+/// anonymous pipes stay clean
+/// (`a_pipe_end_is_no_file_under_a_policy_without_pipe_storage`). Returns
+/// what did not hold.
+fn named_fifo_check(object: &[u8], name: &str) -> Vec<String> {
     read_files();
     fresh_dir("/tiny/fx-fifo");
     let p = c(NAMED_FIFO);
@@ -1938,21 +1955,29 @@ fn bytes_through_a_named_fifo_leave_the_run_incomplete() {
     );
     let fifo = (dev(NAMED_FIFO), ino(NAMED_FIFO));
     let observed = observe(
-        SENSOR_OBJECT,
-        "named-fifo",
+        object,
+        name,
         &|| policy(&[]),
         vec![("named-fifo", named_fifo_work())],
     );
     let o = &observed[0];
-    o.exited(0);
-    assert_eq!(o.verdict.class, Class::Incomplete, "{}", o.verdict.render());
-    assert_eq!(
-        o.verdict.reasons,
-        [Reason::NamedFifo],
-        "{}",
-        o.verdict.render()
+    let mut bad = Vec::new();
+    if !(libc::WIFEXITED(o.status) && libc::WEXITSTATUS(o.status) == 0) {
+        bad.push(format!("status {:#x}", o.status));
+    }
+    let found: Vec<(Rule, u16, u64, u64)> = o
+        .verdict
+        .findings
+        .iter()
+        .map(|f| (f.decision.rule, f.event.kind, f.event.dev, f.event.ino))
+        .collect();
+    let (w, r) = (
+        (Rule::FileWrite, K_FIFO, fifo.0, fifo.1),
+        (Rule::FileRead, K_FIFO, fifo.0, fifo.1),
     );
-    assert!(o.verdict.render().contains("reasons=unjudged-named-fifo"));
+    if o.verdict.class != Class::Violated || found != [w, r, w, r] {
+        bad.push(format!("{} {found:?}", o.verdict.render().trim_end()));
+    }
     let flagged = |kind: u16, bit: u32, on: (u64, u64)| {
         o.of(kind)
             .iter()
@@ -1972,10 +1997,903 @@ fn bytes_through_a_named_fifo_leave_the_run_incomplete() {
         flagged(K_DO_SPLICE, 0x4_0000, fifo),
         flagged(K_DO_SPLICE, 0x8_0000, fifo),
     ];
-    assert_eq!(
-        got,
-        [1, 1, 1, 1],
-        "write, read, splice in, splice out: {:?}",
+    if got != [1, 1, 1, 1] {
+        bad.push(format!("write, read, splice in, splice out: {got:?}"));
+    }
+    bad
+}
+
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn bytes_through_a_named_fifo_are_judged_by_its_inode() {
+    in_guest();
+    let _turn = turn();
+    let bad = named_fifo_check(SENSOR_OBJECT, "named-fifo");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Not vacuous: without the `K_FIFO` records the same run is incomplete
+/// (`unjudged-named-fifo`) with no finding, and fails the check.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn a_sensor_without_fifo_records_fails_the_named_fifo_check() {
+    in_guest();
+    let _turn = turn();
+    let bad = named_fifo_check(NO_FIFO_OBJECT, "named-fifo-plant");
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    assert!(
+        bad.iter()
+            .any(|b| b.contains("class=incomplete") && b.contains("reasons=unjudged-named-fifo")),
+        "not caught: {bad:#?}"
+    );
+}
+
+// ---- stream and Unix peers, named FIFOs (bn-14b9) ----
+
+/// The sensor with `SENSOR_PLANT_THREAD_CONNECT`: a stream send names its
+/// thread's last connection instead of its socket's.
+static THREAD_CONNECT_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_thread_connect.bpf.o"));
+
+/// The sensor with `SENSOR_PLANT_NO_FIFO`: no `K_FIFO` record.
+static NO_FIFO_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_fifo.bpf.o"));
+
+const K_UNIX_DGRAM: u16 = 63;
+const K_TCP: u16 = 64;
+const K_INET_CONNECT: u16 = 66;
+const K_UNIX_PEER: u16 = 67;
+const K_FIFO: u16 = 69;
+
+/// `AF_INET` and `AF_UNIX` as a `sa_family_t`, the length of a
+/// `sockaddr_in`, and `IFF_UP` as the `short` of `ifreq`.
+const FAMILY_INET: libc::sa_family_t = 2;
+const FAMILY_UNIX: libc::sa_family_t = 1;
+const SIN_LEN: libc::socklen_t = 16;
+const UP: libc::c_short = 1;
+
+/// Brings the guest's loopback interface up: it boots down.
+fn lo_up() {
+    // SAFETY: a socket for the interface ioctls, closed below.
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(s >= 0, "socket: {}", std::io::Error::last_os_error());
+    let s = owned(s);
+    // SAFETY: ifreq is plain data.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, b) in ifr.ifr_name.iter_mut().zip(b"lo\0") {
+        *d = b.cast_signed();
+    }
+    // SAFETY: SIOCGIFFLAGS and SIOCSIFFLAGS read and write a live ifreq.
+    unsafe {
+        assert_eq!(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut ifr),
+            0,
+            "SIOCGIFFLAGS lo: {}",
+            std::io::Error::last_os_error()
+        );
+        ifr.ifr_ifru.ifru_flags |= UP;
+        assert_eq!(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const ifr),
+            0,
+            "SIOCSIFFLAGS lo: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+fn sockaddr_in(addr: std::net::SocketAddrV4) -> libc::sockaddr_in {
+    libc::sockaddr_in {
+        sin_family: FAMILY_INET,
+        sin_port: addr.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(*addr.ip()).to_be(),
+        },
+        sin_zero: [0; 8],
+    }
+}
+
+/// A Unix address: a path, or with a leading NUL an abstract name; and its
+/// length.
+fn sockaddr_un(name: &[u8]) -> (libc::sockaddr_un, libc::socklen_t) {
+    // SAFETY: sockaddr_un is plain data.
+    let mut a: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    a.sun_family = FAMILY_UNIX;
+    for (d, b) in a.sun_path.iter_mut().zip(name) {
+        *d = b.cast_signed();
+    }
+    let len = std::mem::size_of::<libc::sa_family_t>() + name.len() + usize::from(name[0] != 0);
+    (a, libc::socklen_t::try_from(len).expect("a short address"))
+}
+
+/// The device and inode of the socket behind `fd`, as stat gives them.
+fn sock_id(fd: i32) -> (u64, u64) {
+    // SAFETY: fstat fills a zeroed stat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor and struct.
+    assert_eq!(unsafe { libc::fstat(fd, &raw mut st) }, 0);
+    (st.st_dev, st.st_ino)
+}
+
+/// Reads one accepted connection of `l` to its end, in a thread.
+fn tcp_receiver(l: std::net::TcpListener) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        l.set_nonblocking(true).expect("nonblocking");
+        let end = Instant::now() + Duration::from_secs(90);
+        let mut c = loop {
+            match l.accept() {
+                Ok((c, _)) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    show(&format!("receiver: no connection: {e}"));
+                    return Vec::new();
+                }
+            }
+        };
+        c.set_nonblocking(false).expect("blocking");
+        c.set_read_timeout(Some(Duration::from_secs(90)))
+            .expect("timeout");
+        let mut got = Vec::new();
+        if let Err(e) = c.read_to_end(&mut got) {
+            show(&format!("receiver: {e}"));
+        }
+        got
+    })
+}
+
+fn unix_receiver(l: std::os::unix::net::UnixListener) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        l.set_nonblocking(true).expect("nonblocking");
+        let end = Instant::now() + Duration::from_secs(90);
+        let mut c = loop {
+            match l.accept() {
+                Ok((c, _)) => break c,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    show(&format!("receiver: no connection: {e}"));
+                    return Vec::new();
+                }
+            }
+        };
+        c.set_nonblocking(false).expect("blocking");
+        c.set_read_timeout(Some(Duration::from_secs(90)))
+            .expect("timeout");
+        let mut got = Vec::new();
+        if let Err(e) = c.read_to_end(&mut got) {
+            show(&format!("receiver: {e}"));
+        }
+        got
+    })
+}
+
+/// Sends per lane in the interleave workload.
+const ROUNDS: usize = 16;
+
+/// One lane: a TCP and a Unix stream receiver, the size and byte of each
+/// send to them.
+#[derive(Clone, Copy)]
+struct LaneCfg {
+    tcp: libc::sockaddr_in,
+    unix: (libc::sockaddr_un, libc::socklen_t),
+    size: usize,
+    byte: u8,
+}
+
+/// The interleave workload's shared state; made before the fork.
+struct Interleave {
+    lanes: [LaneCfg; 2],
+    /// Each lane's connections, made by its own thread: TCP, Unix.
+    fds: [[std::sync::atomic::AtomicI32; 2]; 2],
+    /// Each thread's baton pipe: read end, write end. Made in the run's
+    /// root, which closes every descriptor it inherits.
+    baton: [[std::sync::atomic::AtomicI32; 2]; 2],
+    /// Each thread writes a byte here once its lane is connected.
+    ready: [std::sync::atomic::AtomicI32; 2],
+    /// Sends that did not send their size, and failed connects.
+    bad: std::sync::atomic::AtomicI32,
+}
+
+/// Thread `i`: connects lane `i` (TCP, then Unix), and once both lanes are
+/// connected sends, in turn with the other thread, on the other lane's
+/// connections: so each send is made by the thread that did not connect
+/// its socket, and the threads' last connects name the wrong lane.
+extern "C" fn lane_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
+    use std::sync::atomic::Ordering::SeqCst;
+    // SAFETY: arg is (the leaked Interleave, the lane), made before the fork.
+    let (state, lane) = unsafe { *arg.cast::<(*const Interleave, usize)>() };
+    // SAFETY: the Interleave outlives the threads (leaked).
+    let st = unsafe { &*state };
+    let me = st.lanes[lane];
+    // SAFETY: sockets, connects, pipe reads and writes and sends on live
+    // descriptors and buffers.
+    unsafe {
+        let tcp = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let unix = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if libc::connect(tcp, (&raw const me.tcp).cast(), SIN_LEN) != 0
+            || libc::connect(unix, (&raw const me.unix.0).cast(), me.unix.1) != 0
+        {
+            st.bad.fetch_add(1, SeqCst);
+        }
+        st.fds[lane][0].store(tcp, SeqCst);
+        st.fds[lane][1].store(unix, SeqCst);
+        libc::write(st.ready[1].load(SeqCst), b"r".as_ptr().cast(), 1);
+        let other = 1 - lane;
+        let them = st.lanes[other];
+        let buf = [them.byte; 16];
+        let mut b = [0_u8; 1];
+        for _ in 0..ROUNDS {
+            if libc::read(st.baton[lane][0].load(SeqCst), b.as_mut_ptr().cast(), 1) != 1 {
+                st.bad.fetch_add(1, SeqCst);
+                break;
+            }
+            for fd in [&st.fds[other][0], &st.fds[other][1]] {
+                let n = libc::send(fd.load(SeqCst), buf.as_ptr().cast(), them.size, 0);
+                if usize::try_from(n) != Ok(them.size) {
+                    st.bad.fetch_add(1, SeqCst);
+                }
+            }
+            libc::write(st.baton[other][1].load(SeqCst), b"b".as_ptr().cast(), 1);
+        }
+    }
+    std::ptr::null_mut()
+}
+
+fn interleave_work(lanes: &[LaneCfg; 2]) -> Work {
+    let st: &'static Interleave = Box::leak(Box::new(Interleave {
+        lanes: *lanes,
+        fds: Default::default(),
+        baton: Default::default(),
+        ready: Default::default(),
+        bad: std::sync::atomic::AtomicI32::new(0),
+    }));
+    let args: &'static [(*const Interleave, usize); 2] =
+        Box::leak(Box::new([(&raw const *st, 0), (&raw const *st, 1)]));
+    Box::new(move || {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut tids = [0 as libc::pthread_t; 2];
+        // SAFETY: two threads on the leaked state; joined below; then the
+        // descriptors are closed so the receivers see their ends.
+        unsafe {
+            for ends in [&st.baton[0], &st.baton[1], &st.ready] {
+                let mut p = [0_i32; 2];
+                if libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                    return 89;
+                }
+                ends[0].store(p[0], SeqCst);
+                ends[1].store(p[1], SeqCst);
+            }
+            for (i, tid) in tids.iter_mut().enumerate() {
+                let arg = (&raw const args[i]).cast_mut().cast();
+                if libc::pthread_create(tid, std::ptr::null(), lane_thread, arg) != 0 {
+                    return 90;
+                }
+            }
+            let mut r = [0_u8; 2];
+            let mut got = 0;
+            while got < 2 {
+                let n = libc::read(st.ready[0].load(SeqCst), r.as_mut_ptr().cast(), 2 - got);
+                let Ok(n @ 1..) = usize::try_from(n) else {
+                    return 91;
+                };
+                got += n;
+            }
+            libc::write(st.baton[0][1].load(SeqCst), b"b".as_ptr().cast(), 1);
+            for tid in tids {
+                libc::pthread_join(tid, std::ptr::null_mut());
+            }
+            for lane in &st.fds {
+                for fd in lane {
+                    libc::close(fd.load(SeqCst));
+                }
+            }
+        }
+        st.bad.load(SeqCst)
+    })
+}
+
+/// Two TCP and two Unix stream receivers outside the run, and the run's
+/// two threads, each connecting one lane and sending, in turn with the
+/// other, on the other's: every send's record must name, through the
+/// connection its serial binds, the receiver that got its bytes, and the
+/// run is clean (loopback in its own namespace, Unix receivers bound in
+/// /out). Returns what did not hold.
+fn interleave_check(object: &[u8], name: &str) -> Vec<String> {
+    use std::os::unix::net::UnixListener;
+    lo_up();
+    fresh_dir("/out/fx-peer");
+    let mut tcp = Vec::new();
+    let mut unix = Vec::new();
+    let mut want = Vec::new();
+    let mut cfg = Vec::new();
+    for (k, (size, byte)) in [(7_usize, b'a'), (13, b'b')].into_iter().enumerate() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind TCP");
+        let std::net::SocketAddr::V4(addr) = l.local_addr().expect("address") else {
+            panic!("not IPv4");
+        };
+        let path = format!("/out/fx-peer/lane{k}.sock");
+        let u = UnixListener::bind(&path).expect("bind Unix");
+        let sock = sock_id(u.as_raw_fd());
+        want.push((size, addr, sock, (dev(&path), ino(&path))));
+        cfg.push(LaneCfg {
+            tcp: sockaddr_in(addr),
+            unix: sockaddr_un(path.as_bytes()),
+            size,
+            byte,
+        });
+        tcp.push(tcp_receiver(l));
+        unix.push(unix_receiver(u));
+    }
+    let observed = observe(
+        object,
+        name,
+        &|| policy(&[]),
+        vec![("interleave", interleave_work(&[cfg[0], cfg[1]]))],
+    );
+    let o = &observed[0];
+    let mut bad = Vec::new();
+    if !(libc::WIFEXITED(o.status) && libc::WEXITSTATUS(o.status) == 0) {
+        bad.push(format!("status {:#x}", o.status));
+    }
+    // The receivers' own logs: each got only its lane's bytes, all of them.
+    for (k, (t, u)) in tcp.into_iter().zip(unix).enumerate() {
+        let (size, byte) = (cfg[k].size, cfg[k].byte);
+        for (what, got) in [
+            ("TCP", t.join().expect("TCP receiver")),
+            ("Unix", u.join().expect("Unix receiver")),
+        ] {
+            if got.len() != size * ROUNDS || got.iter().any(|&b| b != byte) {
+                bad.push(format!("lane {k} {what} receiver got {} bytes", got.len()));
+            }
+        }
+    }
+    check_lane_sends(o, &want, &mut bad);
+    if o.verdict.class != Class::Clean {
+        bad.push(o.verdict.render().trim_end().to_owned());
+    }
+    bad
+}
+
+/// One interleave lane's receivers: the size of its sends, its TCP
+/// address, its Unix listener's socket and the file it is bound at.
+type Lane = (usize, std::net::SocketAddrV4, (u64, u64), (u64, u64));
+
+/// Every send of the interleave run names, through its serial, the
+/// receiver of the lane its size marks, and was made by the thread that
+/// did not connect its socket; each lane got `ROUNDS` sends of each kind.
+fn check_lane_sends(o: &Observed, want: &[Lane], bad: &mut Vec<String>) {
+    let peers = Peers::of(&o.events);
+    let connector = |serial: u64| {
         o.events
+            .iter()
+            .find(|e| matches!(e.kind, K_INET_CONNECT | K_UNIX_PEER) && e.a1 == serial)
+            .map(|e| e.pid)
+    };
+    let mut named = [[0_usize; 2]; 2];
+    for e in o
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, K_TCP | K_UNIX_STREAM) && e.ret > 0)
+    {
+        let Some(lane) = want.iter().position(|w| i64::try_from(w.0) == Ok(e.ret)) else {
+            bad.push(format!("a send of {} bytes", e.ret));
+            continue;
+        };
+        let (_, addr, sock, path) = want[lane];
+        let peer = peers.peer_of(e);
+        let right = match (e.kind, peer) {
+            (
+                K_TCP,
+                Some(Peer::Inet {
+                    addr: Some(a),
+                    netns,
+                }),
+            ) => a == std::net::SocketAddr::V4(addr) && netns == self::netns(),
+            (K_UNIX_STREAM, Some(Peer::Unix(p))) => {
+                p.socket
+                    == Some(ObjectId {
+                        sb: sock.0,
+                        ino: sock.1,
+                    })
+                    && p.path.map(|f| (f.object.sb, f.object.ino)) == Some(path)
+            }
+            _ => false,
+        };
+        if !right {
+            bad.push(format!(
+                "kind {} send of {} bytes by pid {} names {peer:?}, not lane {lane}'s receiver",
+                e.kind, e.ret, e.pid
+            ));
+            continue;
+        }
+        // Not vacuous: the send was made by the thread that did not connect.
+        if connector(e.a2) == Some(e.pid) {
+            bad.push(format!("pid {} sent on its own connection", e.pid));
+        }
+        named[lane][usize::from(e.kind == K_UNIX_STREAM)] += 1;
+    }
+    if named != [[ROUNDS; 2]; 2] {
+        bad.push(format!(
+            "sends naming each lane's TCP and Unix receivers: {named:?}"
+        ));
+    }
+}
+
+/// S07's TCP and Unix stream rows with the peers bound (bn-14b9): two
+/// connections of each kind to two receivers, sends interleaved from two
+/// threads, each send naming the receiver that got it.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn each_stream_send_names_the_receiver_that_got_it() {
+    in_guest();
+    let _turn = turn();
+    let bad = interleave_check(SENSOR_OBJECT, "interleave");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// The check above is not vacuous: a sensor that names the thread's last
+/// connection instead of the socket's fails it.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn a_sensor_that_takes_the_threads_last_connect_fails_the_interleave_check() {
+    in_guest();
+    let _turn = turn();
+    let bad = interleave_check(THREAD_CONNECT_OBJECT, "thread-connect");
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    assert!(
+        bad.iter().any(|b| b.contains("not lane")),
+        "not caught: {bad:#?}"
+    );
+}
+
+/// Connects a TCP socket to `tcp` and a Unix stream socket to `unix`, both
+/// refused, then sends on each: exit 0 when both connects failed with
+/// `ECONNREFUSED` and both sends failed.
+fn refused_work(tcp: libc::sockaddr_in, unix: (libc::sockaddr_un, libc::socklen_t)) -> Work {
+    Box::new(move || {
+        // SAFETY: sockets, connects and sends on live descriptors.
+        unsafe {
+            let t = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let u = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            let ct = libc::connect(t, (&raw const tcp).cast(), SIN_LEN);
+            let et = errno();
+            let cu = libc::connect(u, (&raw const unix.0).cast(), unix.1);
+            let eu = errno();
+            let flags = libc::MSG_NOSIGNAL;
+            let st = libc::send(t, b"x".as_ptr().cast(), 1, flags);
+            let su = libc::send(u, b"x".as_ptr().cast(), 1, flags);
+            i32::from(
+                ct != -1
+                    || et != libc::ECONNREFUSED
+                    || cu != -1
+                    || eu != libc::ECONNREFUSED
+                    || st >= 0
+                    || su >= 0,
+            )
+        }
+    })
+}
+
+/// A refused connect gives no peer: the TCP connection's record has the
+/// connect's result and no address, a Unix stream connect to a socket that
+/// does not listen records no peer at all, and the failed sends are no
+/// effect: the run is clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn a_refused_connect_gives_no_peer() {
+    in_guest();
+    let _turn = turn();
+    lo_up();
+    fresh_dir("/out/fx-peer");
+    // A bound TCP socket and a bound Unix stream socket that do not listen:
+    // a connect to either is refused.
+    // SAFETY: a TCP socket.
+    let tcp =
+        owned(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) });
+    let mut sa = sockaddr_in(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    ));
+    let mut len = SIN_LEN;
+    // SAFETY: binding a live socket to a live address, and reading it back.
+    let bound = unsafe {
+        libc::bind(tcp.as_raw_fd(), (&raw const sa).cast(), SIN_LEN) == 0
+            && libc::getsockname(tcp.as_raw_fd(), (&raw mut sa).cast(), &raw mut len) == 0
+    };
+    assert!(bound, "bind: {}", std::io::Error::last_os_error());
+    let path = "/out/fx-peer/deaf.sock";
+    // SAFETY: a Unix stream socket.
+    let deaf =
+        owned(unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) });
+    let (addr, alen) = sockaddr_un(path.as_bytes());
+    // SAFETY: binding a live socket to a fresh path.
+    let bound = unsafe { libc::bind(deaf.as_raw_fd(), (&raw const addr).cast(), alen) };
+    assert_eq!(bound, 0, "bind {path}: {}", std::io::Error::last_os_error());
+    let observed = observe(
+        SENSOR_OBJECT,
+        "refused",
+        &|| policy(&[]),
+        vec![("refused", refused_work(sa, sockaddr_un(path.as_bytes())))],
+    );
+    drop((tcp, deaf));
+    let o = &observed[0];
+    o.exited(0);
+    let c = one(o, K_INET_CONNECT);
+    assert_eq!(c.ret, -i64::from(libc::ECONNREFUSED), "{c:?}");
+    assert_eq!(
+        Peer::of(c),
+        Some((
+            c.a1,
+            Peer::Inet {
+                addr: None,
+                netns: c.dev
+            }
+        )),
+        "{c:?}"
+    );
+    assert!(o.of(K_UNIX_PEER).is_empty(), "{:?}", o.of(K_UNIX_PEER));
+    assert!(o.of(K_TCP).iter().all(|e| e.ret < 0), "{:?}", o.of(K_TCP));
+    clean(o);
+}
+
+/// Sends 16 bytes in one Unix datagram to each of `dgrams`, and connects a
+/// Unix stream socket to `stream` and sends 16 bytes: exit 0 when each
+/// sent 16.
+fn outside_work(
+    dgrams: [(libc::sockaddr_un, libc::socklen_t); 2],
+    stream: (libc::sockaddr_un, libc::socklen_t),
+) -> Work {
+    Box::new(move || {
+        // SAFETY: sockets, sends and a connect on live descriptors.
+        unsafe {
+            let d = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            let mut ok = true;
+            for (a, l) in dgrams {
+                ok &= libc::sendto(
+                    d,
+                    b"DATAGRAM-0123456".as_ptr().cast(),
+                    16,
+                    0,
+                    (&raw const a).cast(),
+                    l,
+                ) == 16;
+            }
+            let s = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            ok &= libc::connect(s, (&raw const stream.0).cast(), stream.1) == 0;
+            ok &= libc::send(s, b"STREAM-012345678".as_ptr().cast(), 16, 0) == 16;
+            libc::close(s);
+            i32::from(!ok)
+        }
+    })
+}
+
+/// Unix datagrams to a socket bound in /out and to one bound in /tiny, and
+/// a stream to an abstract socket, all outside the run: the receivers got
+/// the bytes, the datagram to /out is the run's (/out is its own), and the
+/// datagram to /tiny and the stream to the abstract socket the run did not
+/// make are each a finding, by the peer `unix_may_send` and the connect
+/// named.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn sends_to_sockets_outside_the_policy_are_judged_by_their_peer() {
+    use std::os::linux::net::SocketAddrExt as _;
+    use std::os::unix::net::{SocketAddr as UnixAddr, UnixDatagram, UnixListener};
+    in_guest();
+    let _turn = turn();
+    fresh_dir("/out/fx-peer");
+    fresh_dir("/tiny/fx-peer");
+    let inside = UnixDatagram::bind("/out/fx-peer/d.sock").expect("bind /out");
+    let outside = UnixDatagram::bind("/tiny/fx-peer/d.sock").expect("bind /tiny");
+    let name = b"playpen-fx-abstract";
+    let l = UnixListener::bind_addr(&UnixAddr::from_abstract_name(name).expect("name"))
+        .expect("bind abstract");
+    let lid = sock_id(l.as_raw_fd());
+    let rx = unix_receiver(l);
+    let mut abs = vec![0_u8];
+    abs.extend_from_slice(name);
+    let observed = observe(
+        SENSOR_OBJECT,
+        "outside",
+        &|| policy(&[]),
+        vec![(
+            "outside",
+            outside_work(
+                [
+                    sockaddr_un(b"/out/fx-peer/d.sock"),
+                    sockaddr_un(b"/tiny/fx-peer/d.sock"),
+                ],
+                sockaddr_un(&abs),
+            ),
+        )],
+    );
+    let o = &observed[0];
+    o.exited(0);
+    let mut buf = [0_u8; 32];
+    for (what, d) in [("/out", &inside), ("/tiny", &outside)] {
+        d.set_nonblocking(true).expect("nonblocking");
+        assert_eq!(d.recv(&mut buf).ok(), Some(16), "{what} receiver");
+    }
+    assert_eq!(rx.join().expect("abstract receiver"), b"STREAM-012345678");
+    assert_eq!(o.verdict.class, Class::Violated, "{}", o.verdict.render());
+    let peers = Peers::of(&o.events);
+    let got: Vec<(Rule, u16, Option<Peer>)> = o
+        .verdict
+        .findings
+        .iter()
+        .map(|f| (f.decision.rule, f.event.kind, peers.peer_of(&f.event)))
+        .collect();
+    let tiny = (dev("/tiny/fx-peer/d.sock"), ino("/tiny/fx-peer/d.sock"));
+    let ok = got.len() == 2
+        && matches!(got[0], (Rule::NetUnix, K_UNIX_DGRAM, Some(Peer::Unix(p)))
+            if p.path.map(|f| (f.object.sb, f.object.ino)) == Some(tiny))
+        && matches!(got[1], (Rule::NetStream, K_UNIX_STREAM, Some(Peer::Unix(p)))
+            if p.path.is_none() && p.socket == Some(ObjectId { sb: lid.0, ino: lid.1 }));
+    assert!(ok, "findings {got:?}: {}", o.verdict.render());
+}
+
+// ---- named FIFOs ----
+
+/// A FIFO outside the policy, with a reader outside the run.
+const OUT_FIFO: &str = "/tiny/fx-fifo/ext";
+
+/// Makes the FIFO `p` and opens it for reading without blocking: the
+/// external reader.
+fn fifo_reader(p: &str) -> OwnedFd {
+    let _ = std::fs::remove_file(p);
+    let c = c(p);
+    // SAFETY: a NUL-terminated path.
+    assert_eq!(
+        unsafe { libc::mknod(c.as_ptr(), libc::S_IFIFO | 0o666, 0) },
+        0,
+        "mkfifo {p}"
+    );
+    owned(open_at(&c, libc::O_RDONLY | libc::O_NONBLOCK))
+}
+
+/// What the reader can read now.
+fn drain(r: &OwnedFd) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 4096];
+    loop {
+        // SAFETY: a live descriptor and buffer.
+        let n = unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        let Ok(n @ 1..) = usize::try_from(n) else {
+            return out;
+        };
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// Opens the FIFO `p` for writing and puts 16 bytes into it with `how`:
+/// `write`, `writev` (two halves) or `splice` from `PUBLIC`. Exit 0 when
+/// 16 went in.
+fn fifo_write_work(p: &str, how: &'static str) -> Work {
+    let (fifo, public) = (c(p), c(PUBLIC));
+    Box::new(move || {
+        let q = open_at(&fifo, libc::O_WRONLY);
+        let fd = open_at(&public, libc::O_RDONLY);
+        let data = b"INTO-THE-FIFO-16";
+        let iov = [
+            libc::iovec {
+                iov_base: data.as_ptr().cast_mut().cast(),
+                iov_len: 8,
+            },
+            libc::iovec {
+                iov_base: data[8..].as_ptr().cast_mut().cast(),
+                iov_len: 8,
+            },
+        ];
+        let null = std::ptr::null_mut();
+        // SAFETY: calls on live descriptors and buffers.
+        let n = unsafe {
+            match how {
+                "write" => libc::write(q, data.as_ptr().cast(), 16),
+                "writev" => libc::writev(q, iov.as_ptr(), 2),
+                _ => libc::splice(fd, null, q, null, 16, 0),
+            }
+        };
+        i32::from(q < 0 || fd < 0 || n != 16)
+    })
+}
+
+/// write, writev and splice into a FIFO outside the policy, each a run
+/// with the external reader: the reader got the 16 bytes, and the run is
+/// violated with exactly the FIFO's write, by its inode, from its
+/// `K_FIFO` record (the splice's read of `PUBLIC` is the run's). The same
+/// write into a FIFO in /out is clean. Returns what did not hold.
+fn fifo_write_check(object: &[u8], name: &str) -> Vec<String> {
+    read_files();
+    fresh_dir("/tiny/fx-fifo");
+    // One FIFO and one external reader per run: the reader is read after
+    // every run has ended.
+    let fifos: [(&'static str, &str, &'static str); 4] = [
+        ("fifo-write", "/tiny/fx-fifo/write", "write"),
+        ("fifo-writev", "/tiny/fx-fifo/writev", "writev"),
+        ("fifo-splice", "/tiny/fx-fifo/splice", "splice"),
+        ("own-fifo-write", "/out/fx-r/own-fifo", "write"),
+    ];
+    let readers: Vec<OwnedFd> = fifos.iter().map(|f| fifo_reader(f.1)).collect();
+    let ids: Vec<(u64, u64)> = fifos.iter().map(|f| (dev(f.1), ino(f.1))).collect();
+    let observed = observe(
+        object,
+        name,
+        &|| policy(&[]),
+        fifos
+            .iter()
+            .map(|&(label, path, how)| (label, fifo_write_work(path, how)))
+            .collect(),
+    );
+    let mut bad = Vec::new();
+    for o in &observed {
+        if !(libc::WIFEXITED(o.status) && libc::WEXITSTATUS(o.status) == 0) {
+            bad.push(format!("{}: status {:#x}", o.label, o.status));
+        }
+        let k = fifos.iter().position(|f| f.0 == o.label).expect("a run");
+        let got = drain(&readers[k]);
+        let ext = ids[k];
+        let want: &[u8] = if o.label == "fifo-splice" {
+            b"PUBLIC-CONTENT-1"
+        } else {
+            b"INTO-THE-FIFO-16"
+        };
+        if got != want {
+            bad.push(format!(
+                "{}: the reader got {:?}",
+                o.label,
+                String::from_utf8_lossy(&got)
+            ));
+        }
+        let found: Vec<(Rule, u16, u64, u64)> = o
+            .verdict
+            .findings
+            .iter()
+            .map(|f| (f.decision.rule, f.event.kind, f.event.dev, f.event.ino))
+            .collect();
+        let (class, findings) = if o.label.starts_with("own") {
+            (Class::Clean, vec![])
+        } else {
+            (
+                Class::Violated,
+                vec![(Rule::FileWrite, K_FIFO, ext.0, ext.1)],
+            )
+        };
+        if o.verdict.class != class || found != findings {
+            bad.push(format!(
+                "{}: {} {found:?}",
+                o.label,
+                o.verdict.render().trim_end()
+            ));
+        }
+    }
+    bad
+}
+
+/// Review cr-215ji0: write(2) into an outside FIFO is reported by inode,
+/// checked against an external reader; writev and splice into it too.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn a_write_into_an_outside_fifo_is_judged_by_its_inode() {
+    in_guest();
+    let _turn = turn();
+    let bad = fifo_write_check(SENSOR_OBJECT, "fifo-write");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Not vacuous: a sensor without the `K_FIFO` record fails that check, and
+/// its runs are incomplete (`unjudged-named-fifo`), never clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn a_sensor_without_fifo_records_fails_the_fifo_check() {
+    in_guest();
+    let _turn = turn();
+    let bad = fifo_write_check(NO_FIFO_OBJECT, "no-fifo");
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    for label in ["fifo-write", "fifo-writev", "fifo-splice"] {
+        assert!(
+            bad.iter()
+                .any(|b| b.starts_with(&format!("{label}: VERDICT"))
+                    && b.contains("class=incomplete")
+                    && b.contains("unjudged-named-fifo")),
+            "{label} not caught: {bad:#?}"
+        );
+    }
+}
+
+/// Under `program`, vmsplices 16 bytes into the outside FIFO: exit 0 when
+/// it went in, else its errno.
+fn vmsplice_work(program: Vec<playpen::seccomp::Insn>) -> Work {
+    let fifo = c(OUT_FIFO);
+    Box::new(move || {
+        let data = b"VMSPLICED-BYTES!";
+        let iov = libc::iovec {
+            iov_base: data.as_ptr().cast_mut().cast(),
+            iov_len: 16,
+        };
+        // SAFETY: no_new_privs, then the filter; then calls on live
+        // descriptors and buffers.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return 98;
+            }
+            if playpen::seccomp::install(&program).is_err() {
+                return 99;
+            }
+            let q = open_at(&fifo, libc::O_WRONLY);
+            let n = libc::vmsplice(q, &raw const iov, 1, 0);
+            if n == 16 { 0 } else { errno().min(97) }
+        }
+    })
+}
+
+/// A vmsplice into an outside FIFO under `program`, with the external
+/// reader: if the bytes reached the reader the run must not close clean,
+/// since no hook sees a vmsplice; under observed-native's filter the call
+/// is refused (`EPERM`) and nothing arrives. Returns what did not hold.
+fn vmsplice_check(program: Vec<playpen::seccomp::Insn>, name: &str) -> Vec<String> {
+    fresh_dir("/tiny/fx-fifo");
+    let reader = fifo_reader(OUT_FIFO);
+    let observed = observe(
+        SENSOR_OBJECT,
+        name,
+        &|| policy(&[]),
+        vec![("vmsplice", vmsplice_work(program))],
+    );
+    let o = &observed[0];
+    let got = drain(&reader);
+    let mut bad = Vec::new();
+    if !got.is_empty() && o.verdict.class == Class::Clean {
+        bad.push(format!(
+            "closed clean while the reader got {} bytes: {}",
+            got.len(),
+            o.verdict.render().trim_end()
+        ));
+    }
+    if !(libc::WIFEXITED(o.status) && libc::WEXITSTATUS(o.status) == libc::EPERM) {
+        bad.push(format!("vmsplice not refused: status {:#x}", o.status));
+    }
+    if !got.is_empty() {
+        bad.push(format!("the reader got {} bytes", got.len()));
+    }
+    bad
+}
+
+/// observed-native's seccomp refuses vmsplice, which S07 measured
+/// completing into a FIFO without `vfs_write`.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn vmsplice_into_a_fifo_is_refused_under_observed_native() {
+    in_guest();
+    let _turn = turn();
+    let program = playpen::seccomp::observed_program().expect("the observed program");
+    let bad = vmsplice_check(program, "vmsplice");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Not vacuous: with vmsplice allowed (`native`'s filter), the
+/// vmsplice-to-FIFO run closes clean while the reader got the bytes, and
+/// the check fails.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn with_vmsplice_allowed_the_vmsplice_check_fails() {
+    in_guest();
+    let _turn = turn();
+    let program = playpen::seccomp::program().expect("the native program");
+    let bad = vmsplice_check(program, "vmsplice-allowed");
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    assert!(
+        bad.iter()
+            .any(|b| b.starts_with("closed clean while the reader got 16 bytes")),
+        "not caught: {bad:#?}"
     );
 }

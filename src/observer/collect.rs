@@ -123,6 +123,7 @@ pub const KINDS: &[u16] = &[
     40, 41, // reads
     50, 51, // exec
     60, 61, 62, 63, 64, 65, // datagrams and streams
+    66, 67, 68, 69, // connections, Unix peers and sockets, named FIFOs
     70, // cgroup departure
     80, 81, 82, // tasks
 ];

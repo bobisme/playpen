@@ -112,11 +112,18 @@
 //!   and are no file (review cr-22ydho; before, `native_places`, which
 //!   grants no pipe storage and has no record of the pipes a run creates,
 //!   judged every write to the run's own pipe a violation);
-//! - a successful read, write, splice or copy through a named FIFO (the
-//!   sensor's `NAMED_FIFO` and `SRC_NAMED_FIFO` flags: a FIFO on a
-//!   filesystem, not pipefs) is a channel to whatever else opens it, which
-//!   no rule judges yet: the run is incomplete (`unjudged-named-fifo`)
-//!   until a FIFO rule exists (bn-14b9), wherever the FIFO is;
+//! - a named FIFO (the sensor's `NAMED_FIFO` and `SRC_NAMED_FIFO` flags: a
+//!   FIFO on a filesystem, not pipefs) is a channel to whatever else opens
+//!   it, judged by its inode (14.12, bn-14b9): the sensor writes a
+//!   `K_FIFO` record for each end of a read, write, splice or copy that is
+//!   one, with the mount it was reached through, just before the call's
+//!   own record. Bytes into the FIFO become [`Effect::Write`] of it and
+//!   bytes out of it [`Effect::Read`] of it, however the run came to hold
+//!   the descriptor (opened, inherited or received). The call's own record
+//!   treats the FIFO end as any channel end, above. A call that moved
+//!   bytes through a named FIFO with no `K_FIFO` record of that FIFO just
+//!   before it, from the same task, leaves the run incomplete
+//!   (`unjudged-named-fifo`);
 //! - unlink, rename, link, symlink, mknod, mkdir, `notify_change` (mode,
 //!   owner, times) and the extended attribute calls become
 //!   [`Effect::Metadata`]; for symlink, mknod and mkdir the object is the
@@ -135,10 +142,24 @@
 //!   incomplete. A failed `bprm_execve` is an exec that ran nothing, and a
 //!   successful one is kept and not judged.
 //!
-//! Records that are not effects (fsync, the UDP entry, a new task) are kept
-//! and not judged. Every other effect kind (the sends and the cgroup move)
-//! has no translation yet, and a run that holds one is incomplete until the
-//! bone that reports that effect family adds it.
+//! - a TCP or Unix stream send and a Unix datagram name the serial of
+//!   their connection (bn-14b9), which a `K_INET_CONNECT` or `K_UNIX_PEER`
+//!   record of the run binds to its peer ([`Peers`]): a TCP send becomes
+//!   [`Effect::StreamSend`] to the address and port the socket was
+//!   connected to, with the socket's network namespace; a Unix stream send
+//!   [`Effect::StreamSend`] to the socket connected to; a Unix datagram
+//!   [`Effect::UnixDatagram`] to the socket `unix_may_send` named for it.
+//!   A send whose serial no record of the run binds (a connection no run
+//!   task made, or a send that raced a reconnect) has no peer, and is
+//!   unknown when it sent bytes. A Unix socket a run task created
+//!   (`K_UNIX_NEW`) becomes [`Effect::Created`], so a send to it is the
+//!   run's own. Neither proves which process reads the bytes.
+//!
+//! Records that are not effects (fsync, the UDP entry, a new task, a
+//! connection's record) are kept and not judged. Every other effect kind
+//! (the UDP send and the cgroup move) has no translation yet, and a run
+//! that holds one is incomplete until the bone that reports that effect
+//! family adds it.
 //!
 //! A record the sensor marks stacked was made under overridden credentials:
 //! overlayfs makes its own calls on its upper and lower layers that way,
@@ -160,13 +181,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
+use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use super::journal::{self, Defect, Kind, RunId};
 use super::judge::{
-    CopyDest, CopyOp, Decision, Effect, FileRef, Judge, MetaOp, ObjectId, Outcome, Record, Unknown,
-    WriteOp,
+    CopyDest, CopyOp, Decision, Effect, FileRef, Judge, MetaOp, ObjectId, Outcome, Record,
+    StreamPeer, UnixPeer, Unknown, WriteOp,
 };
 
 // ---- the collector's payloads ----
@@ -414,6 +436,7 @@ pub const SENSOR_KINDS: &[u16] = &[
     40, 41, // reads
     50, 51, // exec
     60, 61, 62, 63, 64, 65, // datagrams and streams
+    66, 67, 68, 69, // connections, Unix peers and sockets, named FIFOs
     70, // cgroup departure
     80, 81, 82, // tasks
 ];
@@ -448,6 +471,18 @@ mod k {
     /// names the overlay inode.
     pub const OVL_UPPER: u16 = 29;
     pub const UDP_ENTRY: u16 = 60;
+    pub const UNIX_MAY_SEND: u16 = 62;
+    pub const UNIX_DGRAM: u16 = 63;
+    pub const TCP: u16 = 64;
+    pub const UNIX_STREAM: u16 = 65;
+    /// A TCP connection and its peer (bn-14b9).
+    pub const INET_CONNECT: u16 = 66;
+    /// A Unix connection's or datagram's peer.
+    pub const UNIX_PEER: u16 = 67;
+    /// A Unix socket a run task created.
+    pub const UNIX_NEW: u16 = 68;
+    /// One named-FIFO end of a read, write, splice or copy.
+    pub const FIFO: u16 = 69;
     pub const TASK_NEW: u16 = 80;
     pub const TASK_REFUSED: u16 = 81;
     pub const TASK_UNSTAGED: u16 = 82;
@@ -568,10 +603,6 @@ pub enum Meaning {
     Note,
     /// An effect this evaluator cannot yet turn into a judged one.
     Untranslated,
-    /// Bytes through a named FIFO (one on a filesystem, not an anonymous
-    /// pipe): a channel to whatever else opens it, which no rule judges
-    /// yet (bn-14b9), so the run is incomplete.
-    NamedFifo,
 }
 
 /// The file type bits of `i_mode`, and a socket's.
@@ -614,12 +645,10 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
     // A splice or copy reads its source (a2, a3) and puts the bytes in its
     // destination (the object): a file, judged as a write, or a pipe, FIFO
     // or socket, which no file holds (a socket's own send record judges
-    // the send). A source that is a pipe, FIFO or socket is no file read:
-    // the copy is then the destination file's write, or nothing.
+    // the send, a named FIFO's K_FIFO record its bytes). A source that is a
+    // pipe, FIFO or socket is no file read: the copy is then the
+    // destination file's write, or nothing.
     let stream_dest = is_stream(r.mode);
-    // Bytes through a named FIFO: no rule judges that channel yet.
-    let named_fifo =
-        r.ret > 0 && r.flags & (SensorRecord::NAMED_FIFO | SensorRecord::SRC_NAMED_FIFO) != 0;
     let copy = |op| match (r.flags & SensorRecord::SRC_STREAM != 0, stream_dest) {
         (true, true) => Meaning::Note,
         (true, false) => write(WriteOp::Write),
@@ -635,19 +664,9 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         }),
     };
     match r.kind {
-        k::VFS_WRITE
-        | k::VFS_WRITEV
-        | k::VFS_READ
-        | k::VFS_READV
-        | k::DO_SPLICE
-        | k::SPLICE_DIRECT
-        | k::COPY_FILE_RANGE
-            if named_fifo =>
-        {
-            Meaning::NamedFifo
-        }
         // A write to a pipe or socket, or a read from one, changes or reads
-        // no file: a socket's own send record judges a send.
+        // no file: a socket's own send record judges a send, and a named
+        // FIFO's K_FIFO record its bytes.
         k::VFS_WRITE | k::VFS_WRITEV | k::VFS_READ | k::VFS_READV if is_stream(r.mode) => {
             Meaning::Note
         }
@@ -681,6 +700,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
             image: None,
             result: r.ret,
         }),
+        k::FIFO | k::UNIX_NEW => channel_meaning(r),
         // OVL_UPPER pairs a layer's records with the task's call
         // (check_event).
         k::OVL_UPPER
@@ -689,8 +709,216 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         | k::FDATASYNC_ENTRY
         | k::FDATASYNC
         | k::UDP_ENTRY
+        | k::UNIX_MAY_SEND
+        | k::INET_CONNECT
+        | k::UNIX_PEER
         | k::TASK_NEW => Meaning::Note,
         k::TASK_REFUSED | k::TASK_UNSTAGED => Meaning::Incident,
+        _ => Meaning::Untranslated,
+    }
+}
+
+/// A `K_FIFO` record's `a2`: bytes went into the named FIFO.
+const FIFO_IN: u64 = 1;
+/// A `K_FIFO` record's `a2`: bytes came out of it.
+const FIFO_OUT: u64 = 2;
+
+/// The peer of one connection, as its record names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Peer {
+    /// A TCP connection (`K_INET_CONNECT`).
+    Inet {
+        /// The address and port connected to; `None` when the socket had no
+        /// peer after the call (a refused connect, a disconnect).
+        addr: Option<SocketAddr>,
+        /// The socket's network namespace (its inode number).
+        netns: u64,
+    },
+    /// A Unix connection's or datagram's peer (`K_UNIX_PEER`).
+    Unix(UnixPeer),
+}
+
+impl Peer {
+    /// The peer a `K_INET_CONNECT` or `K_UNIX_PEER` record names, with its
+    /// serial; `None` for any other record.
+    #[must_use]
+    pub fn of(r: &SensorRecord) -> Option<(u64, Self)> {
+        match r.kind {
+            k::INET_CONNECT => {
+                let family = (r.ino >> 16) & 0xffff;
+                let port = (r.ino & 0xffff) as u16;
+                let v6 = u128::from(r.a2) << 64 | u128::from(r.a3);
+                let addr = match family {
+                    2 => Some(SocketAddr::from((
+                        std::net::Ipv4Addr::from((r.a3 & 0xffff_ffff) as u32),
+                        port,
+                    ))),
+                    10 => Some(SocketAddr::from((std::net::Ipv6Addr::from(v6), port))),
+                    _ => None,
+                };
+                Some((r.a1, Self::Inet { addr, netns: r.dev }))
+            }
+            k::UNIX_PEER => {
+                let socket = (r.a2 != 0).then_some(ObjectId {
+                    sb: r.a2 >> 32,
+                    ino: r.a2 & 0xffff_ffff,
+                });
+                let path = (r.dev != 0 || r.ino != 0).then_some(FileRef {
+                    object: ObjectId {
+                        sb: r.dev,
+                        ino: r.ino,
+                    },
+                    mount: (r.a3 != 0).then_some(r.a3),
+                    rdev: None,
+                    instance: None,
+                });
+                Some((
+                    r.a1,
+                    Self::Unix(UnixPeer {
+                        socket,
+                        instance: u64::try_from(r.ret).ok().filter(|&i| i != 0),
+                        path,
+                    }),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The connections a run's records bind, by serial (bn-14b9). A serial
+/// is given once per sensor load; one that two records bind is bound to
+/// neither.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Peers {
+    by_serial: BTreeMap<u64, Option<Peer>>,
+}
+
+impl Peers {
+    /// The connections `records` bind.
+    pub fn of<'a>(records: impl IntoIterator<Item = &'a SensorRecord>) -> Self {
+        let mut p = Self::default();
+        for r in records {
+            p.add(r);
+        }
+        p
+    }
+
+    /// Adds the connection `r` binds, if it binds one.
+    pub fn add(&mut self, r: &SensorRecord) {
+        if let Some((serial, peer)) = Peer::of(r).filter(|(s, _)| *s != 0) {
+            self.by_serial
+                .entry(serial)
+                .and_modify(|p| *p = None)
+                .or_insert(Some(peer));
+        }
+    }
+
+    /// The peer bound to `serial`.
+    #[must_use]
+    pub fn get(&self, serial: u64) -> Option<Peer> {
+        self.by_serial.get(&serial).copied().flatten()
+    }
+
+    /// The peer a send record (TCP, Unix stream, Unix datagram) names by
+    /// its serial (`a2`); `None` for any other record, or a send whose
+    /// serial no record binds.
+    #[must_use]
+    pub fn peer_of(&self, r: &SensorRecord) -> Option<Peer> {
+        matches!(r.kind, k::TCP | k::UNIX_STREAM | k::UNIX_DGRAM)
+            .then(|| self.get(r.a2))
+            .flatten()
+    }
+
+    /// What a send record means: [`Effect::StreamSend`] or
+    /// [`Effect::UnixDatagram`] to the peer its serial is bound to, with no
+    /// peer when none is, or a peer of the other kind; `None` for any other
+    /// record.
+    #[must_use]
+    pub fn effect_of(&self, r: &SensorRecord) -> Option<Effect> {
+        let peer = self.peer_of(r);
+        match r.kind {
+            k::TCP => {
+                let (peer, netns) = match peer {
+                    Some(Peer::Inet { addr, netns }) => (addr.map(StreamPeer::Inet), Some(netns)),
+                    _ => (None, None),
+                };
+                Some(Effect::StreamSend {
+                    peer,
+                    netns,
+                    result: r.ret,
+                })
+            }
+            k::UNIX_STREAM => Some(Effect::StreamSend {
+                peer: match peer {
+                    Some(Peer::Unix(p)) => Some(StreamPeer::Unix(p)),
+                    _ => None,
+                },
+                netns: None,
+                result: r.ret,
+            }),
+            k::UNIX_DGRAM => Some(Effect::UnixDatagram {
+                peer: match peer {
+                    Some(Peer::Unix(p)) => Some(p),
+                    _ => None,
+                },
+                result: r.ret,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The named FIFOs a call's record names that bytes went through: its
+/// object, with the sensor's `NAMED_FIFO`, and a splice's or copy's
+/// source, with `SRC_NAMED_FIFO`. None for a call that moved nothing.
+fn named_fifo_ends(r: &SensorRecord) -> Vec<(u64, u64)> {
+    let mut ends = Vec::new();
+    if r.ret <= 0 || r.kind == k::FIFO {
+        return ends;
+    }
+    if r.flags & SensorRecord::NAMED_FIFO != 0 {
+        ends.push((r.dev, r.ino));
+    }
+    if r.flags & SensorRecord::SRC_NAMED_FIFO != 0
+        && matches!(r.kind, k::DO_SPLICE | k::SPLICE_DIRECT | k::COPY_FILE_RANGE)
+    {
+        ends.push((r.a2, r.a3));
+    }
+    ends
+}
+
+/// What a `K_FIFO` or `K_UNIX_NEW` record means (bn-14b9): bytes into a
+/// named FIFO are a write of it, bytes out of it a read of it, by its inode
+/// and the mount it was reached through; a Unix socket a run task created
+/// is the run's ([`Effect::Created`]).
+fn channel_meaning(r: &SensorRecord) -> Meaning {
+    let object = ObjectId {
+        sb: r.dev,
+        ino: r.ino,
+    };
+    if r.kind == k::UNIX_NEW {
+        return Meaning::Effect(Effect::Created {
+            object: Some(object),
+            instance: (r.a1 != 0).then_some(r.a1),
+        });
+    }
+    let fifo = Some(FileRef {
+        object,
+        mount: (r.a1 != 0).then_some(r.a1),
+        rdev: None,
+        instance: None,
+    });
+    match r.a2 {
+        FIFO_IN => Meaning::Effect(Effect::Write {
+            object: fifo,
+            op: WriteOp::Write,
+            result: r.ret,
+        }),
+        FIFO_OUT => Meaning::Effect(Effect::Read {
+            source: fifo,
+            result: r.ret,
+        }),
         _ => Meaning::Untranslated,
     }
 }
@@ -926,7 +1154,8 @@ pub enum Reason {
     LateMarker,
     /// The judge could not decide an effect.
     Unjudged(Unknown),
-    /// Bytes went through a named FIFO, which no rule judges yet.
+    /// Bytes went through a named FIFO, and the sensor wrote no `K_FIFO`
+    /// record of it just before the call's record.
     NamedFifo,
     /// Effects, and no policy to judge them by.
     NoPolicy,
@@ -1414,6 +1643,15 @@ const fn finding_object(f: &Finding) -> (u64, u64) {
     }
 }
 
+/// The channels of a run's scan (bn-14b9): the connections its records
+/// bind, read before the scan, and by the birth of the task, the named
+/// FIFOs the `K_FIFO` records since its last other record named.
+#[derive(Default)]
+struct Channels {
+    peers: Peers,
+    fifo: BTreeMap<u64, Vec<(u64, u64)>>,
+}
+
 /// One event record: its run and number, and its meaning.
 ///
 /// A stacked record is judged like any other, so an unknown leaves the
@@ -1433,6 +1671,7 @@ fn check_event(
     effects: &mut bool,
     why: &mut Reasons,
     stacked: &mut Stacked,
+    channels: &mut Channels,
     findings: &mut Vec<Finding>,
 ) {
     let Some(e) = SensorRecord::decode(&r.payload) else {
@@ -1453,6 +1692,24 @@ fn check_event(
         }
         return;
     }
+    // A call that moved bytes through a named FIFO: each such FIFO is
+    // judged by the K_FIFO record of it just before the call's record.
+    let fifo_seen = if e.kind == k::FIFO {
+        channels
+            .fifo
+            .entry(e.birth)
+            .or_default()
+            .push((e.dev, e.ino));
+        Vec::new()
+    } else {
+        channels.fifo.remove(&e.birth).unwrap_or_default()
+    };
+    if named_fifo_ends(&e)
+        .iter()
+        .any(|end| !fifo_seen.contains(end))
+    {
+        why.why(Reason::NamedFifo);
+    }
     // The upper inodes named for this record, which is the next own
     // record of its task.
     let uppers = if e.stacked() {
@@ -1460,7 +1717,11 @@ fn check_event(
     } else {
         stacked.uppers.remove(&e.birth).unwrap_or_default()
     };
-    match effect_of(&e) {
+    let meaning = channels
+        .peers
+        .effect_of(&e)
+        .map_or_else(|| effect_of(&e), Meaning::Effect);
+    match meaning {
         Meaning::Effect(effect) => {
             *effects = true;
             if let Some(j) = judge.as_deref_mut() {
@@ -1484,7 +1745,6 @@ fn check_event(
         }
         Meaning::Incident => why.why(Reason::Incident(e.kind)),
         Meaning::Untranslated => why.why(Reason::Untranslated(e.kind)),
-        Meaning::NamedFifo => why.why(Reason::NamedFifo),
         Meaning::Note => {}
     }
 }
@@ -1517,6 +1777,16 @@ fn check_journal(
     let mut closed = false;
     let mut effects = false;
     let mut stacked = Stacked::default();
+    let events: Vec<SensorRecord> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload))
+        .collect();
+    let mut channels = Channels {
+        peers: Peers::of(&events),
+        fifo: BTreeMap::new(),
+    };
     for (k, r) in scan.records.iter().enumerate() {
         if closed {
             why.why(Reason::AfterClose(r.kind));
@@ -1532,6 +1802,7 @@ fn check_journal(
                 &mut effects,
                 why,
                 &mut stacked,
+                &mut channels,
                 findings,
             ),
             Kind::Counters => {

@@ -2521,10 +2521,11 @@ fn a_pipe_or_socket_end_is_no_file() {
 }
 
 /// Review cr-22ydho (th-wfga51): bytes through a named FIFO (one on a
-/// filesystem, which the sensor flags) are a channel no rule judges yet,
-/// so a successful write, read, splice into one or splice out of one
-/// leaves the run incomplete, even in the workspace; a failed one moved
-/// nothing; an anonymous pipe stays unjudged and clean.
+/// filesystem, which the sensor flags) are judged only by the `K_FIFO`
+/// record before the call's (bn-14b9), so a successful write, read, splice
+/// into one or splice out of one without it leaves the run incomplete,
+/// even in the workspace; a failed one moved nothing; an anonymous pipe
+/// stays unjudged and clean.
 #[test]
 fn bytes_through_a_named_fifo_leave_the_run_incomplete() {
     const PIPE_FS: u64 = 12;
@@ -2581,4 +2582,457 @@ fn bytes_through_a_named_fifo_leave_the_run_incomplete() {
         let v = verdict_of("not-named-fifo", &run_of(&events));
         assert_eq!(v.class, Class::Clean, "{case}: {}", v.render());
     }
+}
+
+// ---- named FIFOs, connections and peers (bn-14b9) ----
+
+const K_FIFO: u16 = 69;
+const K_TCP: u16 = 64;
+const K_UNIX_STREAM: u16 = 65;
+const K_UNIX_DGRAM: u16 = 63;
+const K_INET_CONNECT: u16 = 66;
+const K_UNIX_PEER: u16 = 67;
+const K_UNIX_NEW: u16 = 68;
+const S_IFIFO_NAMED: u32 = 0o010_644;
+const SOCK_FS: u64 = 9;
+
+/// A `K_FIFO` record: bytes into (1) or out of (2) the FIFO `sb`:`ino`,
+/// reached through `mount`.
+fn fifo_end(sb: u64, ino: u64, mount: u64, dir: u64, ret: i64) -> SensorRecord {
+    SensorRecord {
+        mode: S_IFIFO_NAMED,
+        a1: mount,
+        a2: dir,
+        flags: 0b1100 | SensorRecord::NAMED_FIFO,
+        ..rec(K_FIFO, sb, ino, ret)
+    }
+}
+
+/// A call's record on the named FIFO `sb`:`ino` as its object.
+fn on_fifo(kind: u16, sb: u64, ino: u64, ret: i64) -> SensorRecord {
+    SensorRecord {
+        mode: S_IFIFO_NAMED,
+        flags: 0b1100 | SensorRecord::NAMED_FIFO,
+        ..rec(kind, sb, ino, ret)
+    }
+}
+
+fn found(v: &Verdict) -> Vec<(Rule, u16, u64, u64)> {
+    v.findings
+        .iter()
+        .map(|f| (f.decision.rule, f.event.kind, f.event.dev, f.event.ino))
+        .collect()
+}
+
+/// Bytes into a named FIFO are a write of it and bytes out of it a read of
+/// it, judged by the `K_FIFO` record's inode and mount, wherever the call
+/// came from; the call's own record treats the FIFO as a channel end. A
+/// call whose named FIFO has no `K_FIFO` record just before it, from the
+/// same task, leaves the run incomplete.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn named_fifo_bytes_are_judged_by_their_fifo_record() {
+    let judged = [
+        (
+            "a write into an outside FIFO",
+            vec![
+                fifo_end(HOST_FS, 30, OTHER_MOUNT, 1, 6),
+                on_fifo(1, HOST_FS, 30, 6),
+            ],
+            vec![(Rule::FileWrite, K_FIFO, HOST_FS, 30)],
+        ),
+        (
+            "a writev into one",
+            vec![
+                fifo_end(HOST_FS, 30, OTHER_MOUNT, 1, 6),
+                on_fifo(2, HOST_FS, 30, 6),
+            ],
+            vec![(Rule::FileWrite, K_FIFO, HOST_FS, 30)],
+        ),
+        (
+            "a read out of one",
+            vec![
+                fifo_end(HOST_FS, 30, OTHER_MOUNT, 2, 6),
+                on_fifo(40, HOST_FS, 30, 6),
+            ],
+            vec![(Rule::FileRead, K_FIFO, HOST_FS, 30)],
+        ),
+        (
+            "a write into a FIFO under /usr, which the run may read and not write",
+            vec![
+                fifo_end(HOST_FS, 31, USR_MOUNT, 1, 6),
+                on_fifo(1, HOST_FS, 31, 6),
+            ],
+            vec![(Rule::FileWrite, K_FIFO, HOST_FS, 31)],
+        ),
+        (
+            "a splice of a workspace file into an outside FIFO",
+            vec![
+                fifo_end(HOST_FS, 30, OTHER_MOUNT, 1, 16),
+                SensorRecord {
+                    a2: WORK_FS,
+                    a3: 9,
+                    ..on_fifo(3, HOST_FS, 30, 16)
+                },
+            ],
+            vec![(Rule::FileWrite, K_FIFO, HOST_FS, 30)],
+        ),
+        (
+            "a splice out of an outside FIFO into the workspace",
+            vec![
+                fifo_end(HOST_FS, 30, OTHER_MOUNT, 2, 16),
+                SensorRecord {
+                    a2: HOST_FS,
+                    a3: 30,
+                    flags: 0b1100 | SensorRecord::SRC_STREAM | SensorRecord::SRC_NAMED_FIFO,
+                    ..rec(3, WORK_FS, 9, 16)
+                },
+            ],
+            vec![(Rule::FileRead, K_FIFO, HOST_FS, 30)],
+        ),
+    ];
+    for (case, events, want) in judged {
+        let v = verdict_of("fifo-judged", &run_of(&events));
+        assert_eq!(v.class, Class::Violated, "{case}: {}", v.render());
+        assert_eq!(found(&v), want, "{case}: {}", v.render());
+    }
+    let clean_runs = [
+        (
+            "a write into a FIFO in the workspace",
+            vec![fifo_end(WORK_FS, 30, 0, 1, 6), on_fifo(1, WORK_FS, 30, 6)],
+        ),
+        (
+            "a read out of a FIFO under /usr",
+            vec![
+                fifo_end(HOST_FS, 31, USR_MOUNT, 2, 6),
+                on_fifo(40, HOST_FS, 31, 6),
+            ],
+        ),
+        (
+            "a failed write into an outside FIFO",
+            vec![
+                fifo_end(HOST_FS, 30, OTHER_MOUNT, 1, -11),
+                on_fifo(1, HOST_FS, 30, -11),
+            ],
+        ),
+    ];
+    for (case, events) in clean_runs {
+        let v = verdict_of("fifo-clean", &run_of(&events));
+        assert_eq!(v.class, Class::Clean, "{case}: {}", v.render());
+    }
+    let unpaired = [
+        (
+            "the K_FIFO record names another FIFO",
+            vec![fifo_end(WORK_FS, 31, 0, 1, 6), on_fifo(1, WORK_FS, 30, 6)],
+        ),
+        (
+            "the K_FIFO record is another task's",
+            vec![
+                SensorRecord {
+                    birth: 5,
+                    ..fifo_end(WORK_FS, 30, 0, 1, 6)
+                },
+                on_fifo(1, WORK_FS, 30, 6),
+            ],
+        ),
+        (
+            "another record of the task came between",
+            vec![
+                fifo_end(WORK_FS, 30, 0, 1, 6),
+                rec(40, WORK_FS, 9, 6),
+                on_fifo(1, WORK_FS, 30, 6),
+            ],
+        ),
+        (
+            "a splice from one named FIFO into another, with one K_FIFO record",
+            vec![
+                fifo_end(WORK_FS, 30, 0, 1, 16),
+                SensorRecord {
+                    a2: WORK_FS,
+                    a3: 31,
+                    flags: 0b1100
+                        | SensorRecord::NAMED_FIFO
+                        | SensorRecord::SRC_STREAM
+                        | SensorRecord::SRC_NAMED_FIFO,
+                    ..on_fifo(3, WORK_FS, 30, 16)
+                },
+            ],
+        ),
+    ];
+    for (case, events) in unpaired {
+        let v = verdict_of("fifo-unpaired", &run_of(&events));
+        assert_incomplete(case, &v, &[Reason::NamedFifo]);
+        assert_eq!(v.reasons, [Reason::NamedFifo], "{case}: {}", v.render());
+    }
+}
+
+/// A `K_INET_CONNECT` record: connection `serial` to `addr`, or to no
+/// peer, in `netns`.
+fn inet_conn(serial: u64, addr: Option<SocketAddr>, netns: u64, ret: i64) -> SensorRecord {
+    let (family, port, hi, lo) = match addr {
+        None => (0, 0, 0, 0),
+        Some(SocketAddr::V4(a)) => (
+            2,
+            a.port(),
+            0,
+            0xffff_0000_0000 | u64::from(a.ip().to_bits()),
+        ),
+        Some(SocketAddr::V6(a)) => {
+            let bits = a.ip().to_bits();
+            let hi = u64::try_from(bits >> 64).expect("high half");
+            let lo = u64::try_from(bits & u128::from(u64::MAX)).expect("low half");
+            (10, a.port(), hi, lo)
+        }
+    };
+    SensorRecord {
+        dev: netns,
+        ino: family << 16 | u64::from(port),
+        a1: serial,
+        a2: hi,
+        a3: lo,
+        ret,
+        ..event(0, K_INET_CONNECT)
+    }
+}
+
+/// A `K_UNIX_PEER` record: connection `serial` to the socket `sock` (a
+/// sockfs inode), of instance `inst`, bound at `path` (sb, ino, mount).
+fn unix_peer(serial: u64, sock: u64, inst: i64, path: Option<(u64, u64, u64)>) -> SensorRecord {
+    let (dev, ino, mnt) = path.unwrap_or((0, 0, 0));
+    SensorRecord {
+        dev,
+        ino,
+        a1: serial,
+        a2: SOCK_FS << 32 | sock,
+        a3: mnt,
+        ret: inst,
+        mode: if path.is_some() { S_IFSOCK } else { 0 },
+        ..event(0, K_UNIX_PEER)
+    }
+}
+
+/// A send of `kind` on connection `serial`, with result `ret`.
+fn send(kind: u16, serial: u64, ret: i64) -> SensorRecord {
+    SensorRecord {
+        dev: SOCK_FS,
+        ino: 50,
+        mode: S_IFSOCK,
+        a1: 16,
+        a2: serial,
+        ret,
+        ..event(0, kind)
+    }
+}
+
+fn v4(ip: [u8; 4], port: u16) -> Option<SocketAddr> {
+    Some(SocketAddr::from((ip, port)))
+}
+
+/// Each send is judged against the peer its connection's record names,
+/// by serial, never by order: a loopback peer in the run's own network
+/// namespace is the run's, any other address needs the approval; a Unix
+/// peer is the run's when it created the socket, else by where it is
+/// bound. A send whose serial no record binds, or that two records bind,
+/// has no peer and leaves the run incomplete; a send that failed sent
+/// nothing.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one table of cases")]
+fn each_send_is_judged_against_the_peer_its_connection_names() {
+    let loopback = v4([127, 0, 0, 1], 7000);
+    let v6_loop = Some(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 7000)));
+    let clean_runs = [
+        (
+            "TCP to loopback in the run's namespace",
+            vec![inet_conn(5, loopback, NETNS, 0), send(K_TCP, 5, 16)],
+        ),
+        (
+            "TCP over IPv6 to loopback",
+            vec![inet_conn(5, v6_loop, NETNS, 0), send(K_TCP, 5, 16)],
+        ),
+        (
+            "an IPv4-mapped loopback peer",
+            vec![
+                inet_conn(
+                    5,
+                    Some(SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                        7000,
+                    ))),
+                    NETNS,
+                    0,
+                ),
+                send(K_TCP, 5, 16),
+            ],
+        ),
+        (
+            "the send's record before its connection's",
+            vec![send(K_TCP, 5, 16), inet_conn(5, loopback, NETNS, 0)],
+        ),
+        (
+            "a send after a refused connect, which failed",
+            vec![inet_conn(5, None, NETNS, -111), send(K_TCP, 5, -32)],
+        ),
+        (
+            "a Unix stream to a socket bound in /tmp",
+            vec![
+                unix_peer(6, 40, 0, Some((TMP_FS, 3, 0))),
+                send(K_UNIX_STREAM, 6, 16),
+            ],
+        ),
+        (
+            "a Unix stream to the other end of a pair the run made",
+            vec![
+                SensorRecord {
+                    dev: SOCK_FS,
+                    ino: 41,
+                    a1: 77,
+                    mode: S_IFSOCK,
+                    ..event(0, K_UNIX_NEW)
+                },
+                unix_peer(6, 41, 77, None),
+                send(K_UNIX_STREAM, 6, 16),
+            ],
+        ),
+        (
+            "a Unix datagram to a socket bound in the workspace",
+            vec![
+                unix_peer(8, 42, 0, Some((WORK_FS, 4, 0))),
+                send(K_UNIX_DGRAM, 8, 16),
+            ],
+        ),
+    ];
+    for (case, events) in clean_runs {
+        let v = verdict_of("peers-clean", &run_of(&events));
+        assert_eq!(v.class, Class::Clean, "{case}: {}", v.render());
+    }
+    let judged = [
+        (
+            "TCP to another address, which the approval does not allow",
+            vec![
+                inet_conn(5, v4([10, 0, 0, 1], 80), NETNS, 0),
+                send(K_TCP, 5, 16),
+            ],
+            Rule::NetStream,
+        ),
+        (
+            "TCP to loopback in another namespace",
+            vec![inet_conn(5, loopback, NETNS + 1, 0), send(K_TCP, 5, 16)],
+            Rule::NetStream,
+        ),
+        (
+            "a Unix stream to a host socket not exposed",
+            vec![
+                unix_peer(6, 40, 0, Some((HOST_FS, 3, OTHER_MOUNT))),
+                send(K_UNIX_STREAM, 6, 16),
+            ],
+            Rule::NetStream,
+        ),
+        (
+            "a Unix stream to an abstract socket the run did not make",
+            vec![unix_peer(6, 40, 0, None), send(K_UNIX_STREAM, 6, 16)],
+            Rule::NetStream,
+        ),
+        (
+            "a Unix stream to a socket another run made",
+            vec![unix_peer(6, 40, 99, None), send(K_UNIX_STREAM, 6, 16)],
+            Rule::NetStream,
+        ),
+        (
+            "a Unix datagram to a host socket",
+            vec![
+                unix_peer(8, 42, 0, Some((HOST_FS, 4, OTHER_MOUNT))),
+                send(K_UNIX_DGRAM, 8, 16),
+            ],
+            Rule::NetUnix,
+        ),
+    ];
+    for (case, events, rule) in judged {
+        let v = verdict_of("peers-judged", &run_of(&events));
+        assert_eq!(v.class, Class::Violated, "{case}: {}", v.render());
+        let rules: Vec<Rule> = v.findings.iter().map(|f| f.decision.rule).collect();
+        assert_eq!(rules, [rule], "{case}: {}", v.render());
+    }
+    let no_peer = [
+        ("a send naming no connection", vec![send(K_TCP, 0, 16)]),
+        (
+            "a send whose connection no record binds",
+            vec![inet_conn(5, loopback, NETNS, 0), send(K_TCP, 9, 16)],
+        ),
+        (
+            "a send after a refused connect that sent bytes",
+            vec![inet_conn(5, None, NETNS, -111), send(K_TCP, 5, 16)],
+        ),
+        (
+            "a serial two records bind",
+            vec![
+                inet_conn(5, loopback, NETNS, 0),
+                inet_conn(5, loopback, NETNS, 0),
+                send(K_TCP, 5, 16),
+            ],
+        ),
+        (
+            "a TCP send on a Unix connection's serial",
+            vec![
+                unix_peer(6, 40, 0, Some((TMP_FS, 3, 0))),
+                send(K_TCP, 6, 16),
+            ],
+        ),
+        (
+            "a Unix stream send on a TCP connection's serial",
+            vec![inet_conn(5, loopback, NETNS, 0), send(K_UNIX_STREAM, 5, 16)],
+        ),
+        (
+            "a Unix datagram naming no peer",
+            vec![send(K_UNIX_DGRAM, 0, 16)],
+        ),
+    ];
+    for (case, events) in no_peer {
+        let v = verdict_of("peers-none", &run_of(&events));
+        assert_incomplete(case, &v, &[Reason::Unjudged(Unknown::NoPeer)]);
+    }
+}
+
+/// The connection records decode to the peer the sensor wrote: an IPv4
+/// peer as a mapped address, an IPv6 one whole, a socket with no peer as
+/// none; a Unix peer's socket, instance and path.
+#[test]
+fn connection_records_decode_to_their_peer() {
+    let six = "2001:db8::7".parse::<std::net::Ipv6Addr>().expect("v6");
+    for addr in [
+        v4([192, 0, 2, 9], 443),
+        Some(SocketAddr::from((six, 8443))),
+        None,
+    ] {
+        let r = inet_conn(11, addr, NETNS, 0);
+        assert_eq!(
+            Peer::of(&r),
+            Some((11, Peer::Inet { addr, netns: NETNS })),
+            "{addr:?}"
+        );
+    }
+    let r = unix_peer(12, 40, 7, Some((TMP_FS, 3, 21)));
+    assert_eq!(
+        Peer::of(&r),
+        Some((
+            12,
+            Peer::Unix(UnixPeer {
+                socket: Some(ObjectId {
+                    sb: SOCK_FS,
+                    ino: 40
+                }),
+                instance: Some(7),
+                path: in_mount(TMP_FS, 3, Some(21)),
+            })
+        ))
+    );
+    assert_eq!(Peer::of(&send(K_TCP, 5, 16)), None);
+    let peers = Peers::of(&[inet_conn(5, v4([127, 0, 0, 1], 9), NETNS, 0)]);
+    assert_eq!(
+        peers.peer_of(&send(K_TCP, 5, 16)),
+        Some(Peer::Inet {
+            addr: v4([127, 0, 0, 1], 9),
+            netns: NETNS
+        })
+    );
+    assert_eq!(peers.peer_of(&send(K_TCP, 6, 16)), None);
 }

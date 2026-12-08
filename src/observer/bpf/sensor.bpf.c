@@ -30,7 +30,9 @@
 // (SENSOR_SLOW_STAGE2), which the kernel's recursion guard then skips. The effect tests (bn-2ffy) add
 // three planted sensors: one that names a copy's destination as its source (SENSOR_PLANT_DEST_ONLY),
 // one whose read records lack the inode number (SENSOR_PLANT_ZERO_READ_INODE), and one whose exec
-// records name only the final file (SENSOR_PLANT_FINAL_ONLY). The released object is
+// records name only the final file (SENSOR_PLANT_FINAL_ONLY). The peer tests (bn-14b9) add two: one
+// that binds a stream send to the last connection its thread made instead of its socket's
+// (SENSOR_PLANT_THREAD_CONNECT), and one that writes no K_FIFO record (SENSOR_PLANT_NO_FIFO). The released object is
 // built without any of these: it has the 16 MiB ring, the full lineage map and no `tcfg` (unit tests in
 // load.rs check).
 #include "vmlinux.h"
@@ -53,6 +55,7 @@ enum {
 	K_VFS_READ = 40, K_VFS_READV,
 	K_BPRM_EXECVE = 50, K_SCHED_EXEC,
 	K_UDP_ENTRY = 60, K_UDP, K_UNIX_MAY_SEND, K_UNIX_DGRAM, K_TCP, K_UNIX_STREAM,
+	K_INET_CONNECT = 66, K_UNIX_PEER, K_UNIX_NEW, K_FIFO,
 	K_CGROUP_ATTACH = 70,
 	K_TASK_NEW = 80, K_TASK_REFUSED, K_TASK_UNSTAGED,
 };
@@ -232,7 +235,8 @@ struct {
 	__type(value, u64);
 } wire SEC(".maps");
 
-// The peer socket's inode seen by unix_may_send, for the unix_dgram_sendmsg exit that follows (S07).
+// The serial of the peer unix_may_send named (K_UNIX_PEER), for the unix_dgram_sendmsg exit that
+// follows (S07).
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
@@ -481,12 +485,57 @@ static __always_inline struct file *fd_file(unsigned int fd)
 	return f;
 }
 
+// ---- named FIFOs (bn-14b9) ----
+
+#if defined(SENSOR_PLANT_NO_FIFO) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_FIFO is for test builds"
+#endif
+
+#define FIFO_IN 1  // bytes went into the FIFO: a write, or a splice or copy into it
+#define FIFO_OUT 2 // bytes came out of it: a read, or a splice or copy from it
+
+// A named FIFO (one on a filesystem, not pipefs) is a channel to whatever else opens it, by its inode,
+// whoever opened it and however the descriptor came to the task (14.12: "a write to a FIFO is
+// claimed as sent to that FIFO, by the inode vfs_write records"). One K_FIFO record for each end of
+// a read, write, splice or copy that is a named FIFO, before the record of the call itself and from
+// the same task: the FIFO as its object, a1 the mount it was reached through, a2 FIFO_IN or FIFO_OUT,
+// ret the call's result. The evaluator judges bytes into the FIFO as a write of it and bytes out of it
+// as a read of it, and a call's record whose named FIFO has no K_FIFO record before it leaves the run
+// incomplete. With SENSOR_PLANT_NO_FIFO (test builds), none is written.
+static __always_inline void fifo_end(struct file *f, s64 ret, u64 dir)
+{
+#ifndef SENSOR_PLANT_NO_FIFO
+	struct inode *i = finode(f);
+	if (!i)
+		return;
+	u32 mode = BPF_CORE_READ(i, i_mode);
+	if ((mode & 0170000) != 0010000 || BPF_CORE_READ(i, i_sb, s_magic) == PIPEFS_MAGIC)
+		return;
+	struct origin *o = cur_origin();
+	if (!o)
+		return;
+	struct task_struct *t = bpf_get_current_task_btf();
+	struct ev *e = reserve(K_FIFO, o, t);
+	if (!e)
+		return;
+	e->ret = ret;
+	e->a1 = mnt_of(f);
+	e->a2 = dir;
+	e->dev = sb_dev(BPF_CORE_READ(i, i_sb));
+	e->ino = BPF_CORE_READ(i, i_ino);
+	e->mode = mode;
+	e->flags |= R_NAMED_FIFO;
+	bpf_ringbuf_submit(e, 0);
+#endif
+}
+
 // ---- file content (14.17: written, durable after fsync) ----
 
 // a2: the descriptor's flags, for O_SYNC and O_DSYNC.
 SEC("fexit/vfs_write")
 int BPF_PROG(x_vfs_write, struct file *file, const char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
+	fifo_end(file, ret, FIFO_IN);
 	emit(K_VFS_WRITE, ret, count, file ? BPF_CORE_READ(file, f_flags) : 0, 0, finode(file));
 	return 0;
 }
@@ -495,6 +544,7 @@ SEC("fexit/vfs_writev")
 int BPF_PROG(x_vfs_writev, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
+	fifo_end(file, ret, FIFO_IN);
 	emit(K_VFS_WRITEV, ret, vlen, file ? BPF_CORE_READ(file, f_flags) : 0, flags, finode(file));
 	return 0;
 }
@@ -502,13 +552,15 @@ int BPF_PROG(x_vfs_writev, struct file *file, const struct iovec *vec, unsigned 
 // Splice and copy: the object is the destination (its mode tells a pipe or socket from a file); a1,
 // a2 and a3 are the source's mount, device and inode, the file read (14.17: judged on the source),
 // and R_SRC_STREAM marks a source that is a pipe, FIFO or socket, which is no file read
-// (R_SRC_NAMED_FIFO as well for a named FIFO, a channel the evaluator cannot judge yet). With
+// (R_SRC_NAMED_FIFO as well for a named FIFO, whose K_FIFO record judges it). With
 // SENSOR_PLANT_DEST_ONLY (test builds), a sensor that names the destination as the source too.
 #if defined(SENSOR_PLANT_DEST_ONLY) && !defined(SENSOR_TEST)
 #error "SENSOR_PLANT_DEST_ONLY is for test builds"
 #endif
 static __always_inline void emit_copy(u32 kind, s64 ret, struct file *in, struct file *out)
 {
+	fifo_end(in, ret, FIFO_OUT);
+	fifo_end(out, ret, FIFO_IN);
 	struct obj dst = obj_of(finode(out));
 #ifdef SENSOR_PLANT_DEST_ONLY
 	struct obj src = dst;
@@ -738,6 +790,7 @@ int BPF_PROG(x_notify_change, struct mnt_idmap *idmap, struct dentry *dentry, st
 SEC("fexit/vfs_read")
 int BPF_PROG(x_vfs_read, struct file *file, char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
+	fifo_end(file, ret, FIFO_OUT);
 	struct obj o = obj_of(finode(file));
 #ifdef SENSOR_PLANT_ZERO_READ_INODE
 	o.ino = 0;
@@ -750,6 +803,7 @@ SEC("fexit/vfs_readv")
 int BPF_PROG(x_vfs_readv, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
+	fifo_end(file, ret, FIFO_OUT);
 	emit(K_VFS_READV, ret, vlen, flags, mnt_of(file), finode(file));
 	return 0;
 }
@@ -901,6 +955,278 @@ int BPF_PROG(x_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int
 	return 0;
 }
 
+// ---- stream and Unix peers (bn-14b9) ----
+
+// A send names its destination through the connection of the socket it was made on, never the
+// thread's last connect (14.12, the TCP and Unix stream rows): each connection a run task makes,
+// accepts or pairs gets a serial, a number this load gives once (`net_serial`), kept in the socket's
+// own storage (`sk_net`, freed with the socket). Its record, K_INET_CONNECT or K_UNIX_PEER, names
+// the serial and the peer, and is written before the socket holds the serial, so it is in the ring
+// before any send that read it. A send reads its socket's serial at entry and again at exit, and
+// names it only when the two agree: a send that raced a reconnect names none. A send on a socket
+// whose connection no run task made (inherited, received, or connected before the run) names none,
+// and the evaluator does not establish its peer. With SENSOR_PLANT_THREAD_CONNECT (test builds), a
+// send names its thread's last connection instead.
+#if defined(SENSOR_PLANT_THREAD_CONNECT) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_THREAD_CONNECT is for test builds"
+#endif
+
+#define AF_UNIX_ 1
+#define AF_INET_ 2
+#define AF_INET6_ 10
+#define SK_CLOSE 7 // TCP_CLOSE
+
+struct sk_net {
+	u64 conn; // the serial of the socket's connection; 0: none recorded
+	u64 inst; // a Unix socket a run task created: its instance (K_UNIX_NEW); 0 otherwise
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct sk_net);
+} sk_net SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, u64);
+} net_serial SEC(".maps");
+
+// The serial a send's thread read from its socket at entry, for the exit.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, u64);
+} send_conn SEC(".maps");
+
+#ifdef SENSOR_PLANT_THREAD_CONNECT
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, u64);
+} last_conn SEC(".maps");
+#endif
+
+static __always_inline u64 next_serial(void)
+{
+	u32 k = 0;
+	u64 *v = bpf_map_lookup_elem(&net_serial, &k);
+	return v ? __sync_fetch_and_add(v, 1) + 1 : 0;
+}
+
+// Gives `sk` the connection `serial`.
+static __always_inline void hold_conn(struct sock *sk, u64 serial)
+{
+	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+	if (n)
+		n->conn = serial;
+#ifdef SENSOR_PLANT_THREAD_CONNECT
+	u64 key = bpf_get_current_pid_tgid();
+	bpf_map_update_elem(&last_conn, &key, &serial, BPF_ANY);
+#endif
+}
+
+static __always_inline void emit_net(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, u64 dev, u64 ino, u32 mode)
+{
+	struct origin *o = cur_origin();
+	if (!o)
+		return;
+	struct ev *e = reserve(kind, o, bpf_get_current_task_btf());
+	if (!e)
+		return;
+	e->ret = ret;
+	e->a1 = a1;
+	e->a2 = a2;
+	e->a3 = a3;
+	e->dev = dev;
+	e->ino = ino;
+	e->mode = mode;
+	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline u64 be64(const u8 *b)
+{
+	u64 v = 0;
+	for (int i = 0; i < 8; i++)
+		v = v << 8 | b[i];
+	return v;
+}
+
+// A TCP connection of `sk`, at the exit of connect (ret: its result) or accept (accepted: 1). One
+// K_INET_CONNECT record: a1 the serial; a2 and a3 the peer's address as an IPv6 address, high and low
+// 64 bits (an IPv4 peer as ::ffff:a.b.c.d); dev the socket's network namespace (its inode number);
+// ino the address family << 16 | the peer's port, | 1 << 32 for an accepted connection. A socket that
+// is closed after the call (a refused connect, a disconnect with AF_UNSPEC) has no peer: family, port
+// and address 0. The peer is read from the socket after the call, so a connect that failed with
+// EISCONN or EALREADY names the connection the socket still has.
+static __always_inline void inet_conn(struct sock *sk, s64 ret, u64 accepted)
+{
+	if (!sk || !cur_origin())
+		return;
+	u64 serial = next_serial();
+	u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
+	u8 state = BPF_CORE_READ(sk, __sk_common.skc_state);
+	u16 port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+	u64 hi = 0, lo = 0;
+	if (state == SK_CLOSE || !port || (family != AF_INET_ && family != AF_INET6_)) {
+		family = 0;
+		port = 0;
+	} else if (family == AF_INET_) {
+		lo = 0xffff00000000ull | bpf_ntohl(BPF_CORE_READ(sk, __sk_common.skc_daddr));
+	} else {
+		u8 b[16] = {};
+		bpf_probe_read_kernel(b, sizeof(b), &sk->__sk_common.skc_v6_daddr);
+		hi = be64(b);
+		lo = be64(b + 8);
+	}
+	u64 netns = BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
+	emit_net(K_INET_CONNECT, ret, serial, hi, lo, netns, accepted << 32 | (u64)family << 16 | port, 0);
+	hold_conn(sk, serial);
+}
+
+SEC("fexit/inet_stream_connect")
+int BPF_PROG(x_inet_stream_connect, struct socket *sock, struct sockaddr_unsized *uaddr, int addr_len, int flags,
+	     int ret)
+{
+	inet_conn(sock->sk, ret, 0);
+	return 0;
+}
+
+SEC("fexit/inet_csk_accept")
+int BPF_PROG(x_inet_csk_accept, struct sock *sk, struct proto_accept_arg *arg, struct sock *ret)
+{
+	inet_conn(ret, 0, 1);
+	return 0;
+}
+
+// The peer of a Unix connection or datagram: one K_UNIX_PEER record, a1 its serial, a2 the peer
+// socket as its superblock's device << 32 | its inode number (sockfs numbers its inodes in 32 bits), ret
+// the peer's instance (0: no run task created it), and the file the peer is bound at, if it is bound
+// to a path, as the object (dev, ino, mode) with a3 its mount. A stream connection's peer is the
+// socket connected to: the listener for a connect, the other end of a pair, the connecting socket
+// for an accept. Returns the serial.
+static __always_inline u64 unix_peer_rec(struct sock *peer)
+{
+	u64 serial = next_serial();
+	u64 sid = 0, inst = 0, dev = 0, ino = 0, mnt = 0;
+	u32 mode = 0;
+	if (peer) {
+		struct socket *ps = BPF_CORE_READ(peer, sk_socket);
+		if (ps) {
+			struct inode *si = socket_inode(ps);
+			sid = sb_dev(BPF_CORE_READ(si, i_sb)) << 32 | (u32)BPF_CORE_READ(si, i_ino);
+		}
+		struct sk_net *n = bpf_sk_storage_get(&sk_net, peer, 0, 0);
+		inst = n ? n->inst : 0;
+		struct unix_sock *u = (struct unix_sock *)peer;
+		struct dentry *d = BPF_CORE_READ(u, path.dentry);
+		struct inode *pi = d ? BPF_CORE_READ(d, d_inode) : NULL;
+		if (pi) {
+			dev = sb_dev(BPF_CORE_READ(pi, i_sb));
+			ino = BPF_CORE_READ(pi, i_ino);
+			mode = BPF_CORE_READ(pi, i_mode);
+			struct vfsmount *v = BPF_CORE_READ(u, path.mnt);
+			if (v) {
+				struct mount *m = (void *)v - bpf_core_field_offset(struct mount, mnt);
+				mnt = BPF_CORE_READ(m, mnt_id_unique);
+			}
+		}
+	}
+	emit_net(K_UNIX_PEER, inst, serial, sid, mnt, dev, ino, mode);
+	return serial;
+}
+
+// A Unix socket a run task created: one K_UNIX_NEW record, the socket as its object, a1 its instance,
+// a number this load gives once. The evaluator holds the socket as one the run created, so a send to
+// it is the run's own. Sockets the kernel makes for itself (kern) are not counted.
+SEC("lsm/socket_post_create")
+int BPF_PROG(socket_post_create, struct socket *sock, int family, int type, int protocol, int kern, int ret)
+{
+	if (ret || kern || family != AF_UNIX_ || !cur_origin())
+		return ret;
+	struct sock *sk = sock->sk;
+	if (!sk)
+		return ret;
+	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+	if (!n)
+		return ret;
+	u64 inst = next_serial();
+	emit(K_UNIX_NEW, 0, inst, 0, 0, socket_inode(sock));
+	n->inst = inst;
+	return ret;
+}
+
+// Raised after every check of a Unix stream connect, with the peer's state locked: past it the
+// connect succeeds.
+SEC("lsm/unix_stream_connect")
+int BPF_PROG(unix_stream_connect, struct sock *sock, struct sock *other, struct sock *newsk, int ret)
+{
+	if (ret || !cur_origin())
+		return ret;
+	hold_conn(sock, unix_peer_rec(other));
+	return ret;
+}
+
+SEC("fexit/unix_socketpair")
+int BPF_PROG(x_unix_socketpair, struct socket *socka, struct socket *sockb, int ret)
+{
+	if (ret || !cur_origin())
+		return 0;
+	struct sock *a = socka->sk, *b = sockb->sk;
+	if (!a || !b)
+		return 0;
+	hold_conn(a, unix_peer_rec(b));
+	hold_conn(b, unix_peer_rec(a));
+	return 0;
+}
+
+SEC("fexit/unix_accept")
+int BPF_PROG(x_unix_accept, struct socket *sock, struct socket *newsock, struct proto_accept_arg *arg, int ret)
+{
+	if (ret || !cur_origin())
+		return 0;
+	struct sock *nsk = newsock->sk;
+	if (!nsk)
+		return 0;
+	struct unix_sock *u = bpf_skc_to_unix_sock(nsk);
+	if (!u)
+		return 0;
+	hold_conn(nsk, unix_peer_rec(u->peer));
+	return 0;
+}
+
+static __always_inline void send_enter(struct sock *sk)
+{
+	if (!sk || !cur_origin())
+		return;
+	u64 key = bpf_get_current_pid_tgid();
+	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, 0);
+	u64 c = n ? n->conn : 0;
+	bpf_map_update_elem(&send_conn, &key, &c, BPF_ANY);
+}
+
+// The serial a send names: its socket's at entry, if the socket still holds it at exit.
+static __always_inline u64 send_exit(struct sock *sk)
+{
+	u64 key = bpf_get_current_pid_tgid();
+	u64 *at = bpf_map_lookup_elem(&send_conn, &key);
+	u64 c = at ? *at : 0;
+	if (at)
+		bpf_map_delete_elem(&send_conn, &key);
+#ifdef SENSOR_PLANT_THREAD_CONNECT
+	(void)c;
+	u64 *last = bpf_map_lookup_elem(&last_conn, &key);
+	return last ? *last : 0;
+#else
+	struct sk_net *n = sk ? bpf_sk_storage_get(&sk_net, sk, 0, 0) : NULL;
+	return n && n->conn == c ? c : 0;
+#endif
+}
+
 // An LSM program on a hook that returns int gets the verdict of the BPF LSM programs before it as its
 // last argument, `ret`, and its own return value replaces it. Every such program here returns `ret`
 // unchanged on every path, except task_alloc's refusals, which return `ret ? ret : -ENOMEM`:
@@ -908,40 +1234,74 @@ int BPF_PROG(x_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int
 // hook (task_free) has no verdict to keep and returns 0, which the kernel ignores. The unit test
 // `every_lsm_program_returns_the_verdict_it_was_given` in src/observer/load.rs holds each lsm/
 // program of this file to that.
+//
+// A Unix datagram's peer (S07): unix_may_send is raised in unix_dgram_sendmsg for the socket the
+// datagram goes to, and also at a datagram connect. Each one that passed writes a K_UNIX_PEER record,
+// and its serial is kept for the thread; K_UNIX_MAY_SEND's a2 is the peer socket's inode, a3 the
+// serial. A send's entry drops a serial kept outside a send.
 SEC("lsm/unix_may_send")
 int BPF_PROG(unix_may_send, struct socket *sock, struct socket *other, int ret)
 {
 	if (!cur_origin())
 		return ret;
 	struct inode *peer = socket_inode(other);
-	u64 key = bpf_get_current_pid_tgid(), pino = inode_id(peer);
-	bpf_map_update_elem(&unix_peer, &key, &pino, BPF_ANY);
-	emit(K_UNIX_MAY_SEND, ret, BPF_CORE_READ(sock, type), pino, 0, peer);
+	u64 key = bpf_get_current_pid_tgid(), serial = 0;
+	if (!ret)
+		serial = unix_peer_rec(other->sk);
+	bpf_map_update_elem(&unix_peer, &key, &serial, BPF_ANY);
+	emit(K_UNIX_MAY_SEND, ret, BPF_CORE_READ(sock, type), inode_id(peer), serial, peer);
 	return ret;
 }
 
+SEC("fentry/unix_dgram_sendmsg")
+int BPF_PROG(n_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size_t len)
+{
+	u64 key = bpf_get_current_pid_tgid();
+	bpf_map_delete_elem(&unix_peer, &key);
+	return 0;
+}
+
+// a1 the length asked for, a2 the serial of the peer unix_may_send named in this call (0: none);
+// the object is the sending socket.
 SEC("fexit/unix_dgram_sendmsg")
 int BPF_PROG(x_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
-	u64 key = bpf_get_current_pid_tgid(), *pino = bpf_map_lookup_elem(&unix_peer, &key);
-	u64 p = pino ? *pino : 0;
-	if (pino)
+	u64 key = bpf_get_current_pid_tgid(), *s = bpf_map_lookup_elem(&unix_peer, &key);
+	u64 p = s ? *s : 0;
+	if (s)
 		bpf_map_delete_elem(&unix_peer, &key);
 	emit(K_UNIX_DGRAM, ret, len, p, 0, socket_inode(sock));
 	return 0;
 }
 
-SEC("fexit/tcp_sendmsg")
-int BPF_PROG(x_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size, int ret)
+SEC("fentry/tcp_sendmsg")
+int BPF_PROG(n_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
 {
-	emit(K_TCP, ret, size, sock_peer4(sk), BPF_CORE_READ(sk, __sk_common.skc_family), NULL);
+	send_enter(sk);
 	return 0;
 }
 
+// a1 the length asked for, a2 the connection's serial (0: not established), a3 the address family.
+SEC("fexit/tcp_sendmsg")
+int BPF_PROG(x_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size, int ret)
+{
+	emit(K_TCP, ret, size, send_exit(sk), BPF_CORE_READ(sk, __sk_common.skc_family), NULL);
+	return 0;
+}
+
+SEC("fentry/unix_stream_sendmsg")
+int BPF_PROG(n_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len)
+{
+	send_enter(sock->sk);
+	return 0;
+}
+
+// a1 the length asked for, a2 the connection's serial (0: not established); the object is the
+// sending socket.
 SEC("fexit/unix_stream_sendmsg")
 int BPF_PROG(x_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
-	emit(K_UNIX_STREAM, ret, len, 0, 0, socket_inode(sock));
+	emit(K_UNIX_STREAM, ret, len, send_exit(sock->sk), 0, socket_inode(sock));
 	return 0;
 }
 

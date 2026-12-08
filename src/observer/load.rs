@@ -730,6 +730,15 @@ mod tests {
             "fexit/unix_dgram_sendmsg",
             "fexit/tcp_sendmsg",
             "fexit/unix_stream_sendmsg",
+            "fentry/unix_dgram_sendmsg",
+            "fentry/tcp_sendmsg",
+            "fentry/unix_stream_sendmsg",
+            "fexit/inet_stream_connect",
+            "fexit/inet_csk_accept",
+            "lsm/socket_post_create",
+            "lsm/unix_stream_connect",
+            "fexit/unix_socketpair",
+            "fexit/unix_accept",
             "tp_btf/cgroup_attach_task",
             "lsm/task_alloc",
             "tp_btf/task_newtask",
@@ -741,7 +750,7 @@ mod tests {
                 "{want} missing from {sections:?}"
             );
         }
-        assert_eq!(specs.len(), 38, "{sections:?}");
+        assert_eq!(specs.len(), 47, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
