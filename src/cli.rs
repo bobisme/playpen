@@ -155,6 +155,12 @@ enum Cmd {
         #[command(subcommand)]
         what: HostileCmd,
     },
+    /// The installed observer service (plan 14.17); not public yet.
+    #[command(hide = true)]
+    Observer {
+        #[command(subcommand)]
+        what: ObserverCmd,
+    },
     /// Checks run inside the sandbox by doctor and the tests.
     #[command(hide = true)]
     Probe {
@@ -173,6 +179,18 @@ enum HostileCmd {
         /// downloading it (offline use).
         #[arg(long, value_name = "FILE")]
         tarball: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ObserverCmd {
+    /// Run the observer service: start as root, load and pin the sensor,
+    /// make the service tree, drop to the service UID with no capability,
+    /// and collect until SIGTERM.
+    Serve {
+        /// The service's configuration.
+        #[arg(long, value_name = "FILE", default_value = crate::observer::service::CONFIG)]
+        config: PathBuf,
     },
 }
 
@@ -582,6 +600,9 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Hostile {
             what: HostileCmd::Fetch { tarball },
         } => hostile_fetch(tarball.as_deref(), format),
+        Cmd::Observer {
+            what: ObserverCmd::Serve { config },
+        } => crate::observer::service::serve(&config),
         Cmd::Probe { what } => probe(what),
     }
 }

@@ -1,0 +1,19 @@
+# The observer service's tree for the paths of observer.conf (bn-2mgw).
+# Installed by the install lifecycle (bn-24co) as
+# /usr/lib/tmpfiles.d/playpen-observer.conf. The service makes the same
+# directories itself, with the same owners and modes, and refuses to start
+# when one differs; each operator's socket directory,
+# /run/playpen/observer/operator/UID (the operator's, 0700), is made by the
+# service only. src/observer/service_tests.rs checks this file against the
+# service's layout.
+d /var/lib/playpen 0755 root root -
+d /var/lib/playpen/observer 0755 root root -
+d /var/lib/playpen/observer/journal 0700 playpen-observer playpen-observer -
+d /var/lib/playpen/observer/probe 0700 playpen-observer playpen-observer -
+d /var/lib/playpen/observer/reports 0755 playpen-observer playpen-observer -
+d /var/log/playpen 0755 root root -
+d /var/log/playpen/observer 0700 playpen-observer playpen-observer -
+d /run/playpen 0755 root root -
+d /run/playpen/observer 0755 root root -
+d /run/playpen/observer/shared 0755 playpen-observer playpen-observer -
+d /run/playpen/observer/operator 0755 root root -

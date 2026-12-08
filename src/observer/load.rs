@@ -356,7 +356,7 @@ impl Sensor {
         }
         make_pin_dir(pin_dir)?;
         if let Err(e) = pin_all(&ebpf, &specs, links, pin_dir) {
-            unpin(pin_dir);
+            remove_pins(pin_dir);
             return Err(e);
         }
         Ok(Self {
@@ -554,7 +554,7 @@ fn make_pin_dir(dir: &Path) -> Result<(), LoadError> {
                 " (not a directory)"
             }
         );
-        unpin(dir);
+        remove_pins(dir);
         return Err(bad(why));
     }
     Ok(())
@@ -587,9 +587,10 @@ fn pin_map(map: &Map, path: &Path) -> Result<(), LoadError> {
     })
 }
 
-/// Removes the pins in `dir` and `dir` itself, after a failed load. Best
-/// effort: the load's error is what is reported.
-fn unpin(dir: &Path) {
+/// Removes the pins in `dir` and `dir` itself, after a failed load or a
+/// service start that failed before its drop. Best effort: the failure's
+/// error is what is reported.
+pub fn remove_pins(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let _ = std::fs::remove_file(entry.path());

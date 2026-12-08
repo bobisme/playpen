@@ -8,6 +8,7 @@ pub mod judge;
 pub mod load;
 pub mod origin;
 pub mod registry;
+pub mod service;
 
 #[cfg(test)]
 mod judge_differential_tests;

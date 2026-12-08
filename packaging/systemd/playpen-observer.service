@@ -1,0 +1,22 @@
+# The installed observer service (plan 14.17; bn-2mgw). Installed by the
+# install lifecycle (bn-24co) as /usr/lib/systemd/system/playpen-observer.service.
+#
+# It starts as root: playpen loads and pins the BPF sensor, makes the service
+# tree, then drops to the service UID named in its configuration, with every
+# capability set empty (the bounding set too) and no_new_privs. It takes a
+# host-wide lock, so a second start is refused while one runs.
+[Unit]
+Description=playpen observer service
+After=local-fs.target
+
+[Service]
+# Ready only once the sensor is loaded, the drop checked, the probe run
+# closed complete and recovery done: the service sends READY=1 then, from its
+# main process (the same PID before and after the drop).
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/playpen observer serve --config /etc/playpen/observer.conf
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target
