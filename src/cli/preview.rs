@@ -208,6 +208,14 @@ pub(super) fn match_pin(args: &RunArgs, checked: &Checked) -> Result<(), String>
 const NATIVE_LIMITS: &str = " Under --profile native the plan is playpen.plan.v2 and its native field binds the profile, the identity, the --ro paths and the files shown as readable copies, the workspace and its write bound, the ceilings, each --env name with whether its value is the caller's or given, and the tests' PLAYPEN_TEST_OPEN_DIR hook; it does not bind --env values, the subordinate ID a run takes, or what the granted paths hold.";
 
 pub(super) fn print(args: &RunArgs, format: Format) -> i32 {
+    if args.profile == super::Profile::HostilePreview {
+        return super::discovery::error(
+            format,
+            "refused",
+            "refused: playpen plan does not cover --profile hostile-preview yet",
+            EXIT_REFUSED,
+        );
+    }
     let scope = match check(args).and_then(|checked| {
         enforce_coverage(args, &checked)?;
         scope(args, &checked)

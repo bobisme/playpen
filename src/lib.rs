@@ -32,6 +32,7 @@ pub mod guest_channel;
 pub mod guest_net;
 pub mod hallpass_local;
 pub mod hold;
+pub mod hostile;
 pub mod identity;
 pub mod kvm_access;
 pub mod landlock;

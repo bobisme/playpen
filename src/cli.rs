@@ -2,6 +2,7 @@
 
 pub(crate) mod discovery;
 mod event_pipe;
+mod hostile;
 mod policy_test;
 mod preview;
 mod resolve;
@@ -512,6 +513,32 @@ struct RunArgs {
     /// why). The start line and the report say which.
     #[arg(help_heading = "Native profile", long, value_enum, default_value_t = Identity::Subordinate)]
     identity: Identity,
+    /// Admit --profile hostile-preview, which is experimental: the command
+    /// runs in a disposable Firecracker guest from the pinned read-only
+    /// images, reaches only the approved IPv4 destinations through the
+    /// host's gate, and returns its output, exit status (as the guest
+    /// claims it) and the --export artifacts over vsock.
+    #[arg(help_heading = "Hostile preview", long)]
+    experimental_hostile_preview: bool,
+    /// With --profile hostile-preview, where a subordinate ID cannot open
+    /// /dev/kvm: run the VMM with your own IDs and groups in the same jail
+    /// (weaker: its separation from your files rests on the jail alone).
+    #[arg(help_heading = "Hostile preview", long)]
+    accept_weaker_vmm: bool,
+    /// With --profile hostile-preview, an artifact to bring back: an
+    /// absolute path in the guest. Repeatable (at most 4). Needs
+    /// --artifacts.
+    #[arg(
+        help_heading = "Hostile preview",
+        long = "export",
+        value_name = "GUEST_PATH"
+    )]
+    export: Vec<PathBuf>,
+    /// With --profile hostile-preview, a new directory (on disk) where the
+    /// command's output, the guest's serial log and the artifacts
+    /// (exports/INDEX.bin, as the host measured them) are kept.
+    #[arg(help_heading = "Hostile preview", long, value_name = "DIR")]
+    artifacts: Option<PathBuf>,
     /// Test aid: re-read the pass every MS milliseconds (50 up to the
     /// default interval; never longer).
     #[arg(long = "pass-recheck-ms", hide = true, value_name = "MS")]
@@ -1056,8 +1083,8 @@ impl Checked {
 /// are checked; `None` for the default profile.
 fn native_workload(args: &RunArgs) -> Result<Option<crate::identity::Workload>, String> {
     match (args.profile, args.identity) {
-        (Profile::Default, Identity::Subordinate) => Ok(None),
-        (Profile::Default, Identity::Caller) => Err(
+        (Profile::Default | Profile::HostilePreview, Identity::Subordinate) => Ok(None),
+        (Profile::Default | Profile::HostilePreview, Identity::Caller) => Err(
             "--identity caller applies only to --profile native: the default profile already runs the command as you"
                 .into(),
         ),
@@ -1074,7 +1101,7 @@ fn native_workload(args: &RunArgs) -> Result<Option<crate::identity::Workload>, 
 /// The report's `identity` for a command known to have run.
 const fn ran_identity(args: &RunArgs) -> Option<&'static str> {
     match (args.profile, args.identity) {
-        (Profile::Default, _) => None,
+        (Profile::Default | Profile::HostilePreview, _) => None,
         (Profile::Native, Identity::Subordinate) => Some("subordinate"),
         (Profile::Native, Identity::Caller) => Some("caller"),
     }
@@ -1246,6 +1273,9 @@ enum Profile {
     Default,
     /// The command runs as a subordinate ID of the caller's.
     Native,
+    /// Experimental: the command runs in a disposable Firecracker guest
+    /// (needs --experimental-hostile-preview).
+    HostilePreview,
 }
 
 /// The options `--profile native` does not take yet, each with its reason:
@@ -2036,13 +2066,25 @@ fn check_workspace_dir(
     dir: &Path,
     kind: crate::workspace::Kind,
 ) -> Result<crate::grants::Object, String> {
-    use std::os::unix::fs::MetadataExt as _;
     if args.profile != Profile::Native {
         return Err(format!(
             "{} applies only to --profile native: the default profile works in the host's tree as it is",
             kind.flag()
         ));
     }
+    workspace_source(dir, grants)
+}
+
+/// A `--workspace-copy` or `--workspace-overlay` source, checked as every
+/// profile that copies one needs it: not your home or a directory holding
+/// it (through links, and the passwd home as well as `$HOME`), not `/` or
+/// a directory the private root makes or brings in, a directory, and
+/// holding no `--ro` grant.
+fn workspace_source(
+    dir: &Path,
+    grants: &[crate::grants::Object],
+) -> Result<crate::grants::Object, String> {
+    use std::os::unix::fs::MetadataExt as _;
     let env_home = std::env::var_os("HOME").map(PathBuf::from);
     let private = crate::root::home_for(env_home.as_deref().map(std::path::Path::as_os_str));
     let homes = crate::grants::homes(env_home.as_deref(), &private)?;
@@ -2138,40 +2180,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         );
     }
     let now = OffsetDateTime::now_utc();
-    let mut from_pass = None;
-    let approval = if let Some(path) = &args.pass {
-        let p = check_pass(args, path, now)?;
-        let approval = p.approval.clone();
-        from_pass = Some(p);
-        approval
-    } else {
-        if !args.only.is_empty() {
-            return Err(ONLY_WITHOUT_PASS.into());
-        }
-        let mut rules = Vec::new();
-        for spec in &args.allow {
-            rules.push(parse_allow(spec).map_err(|e| e.to_string())?);
-        }
-        if args.no_network && !rules.is_empty() {
-            return Err(
-                "--no-network and --allow contradict each other; give one or the other".into(),
-            );
-        }
-        if !args.no_network && rules.is_empty() {
-            return Err(
-                "no --allow or --pass was given. An empty allow list is almost always a mistake: give the approved destinations with --pass FILE or --allow ADDR:PORT/PROTO, or use --no-network to run with loopback only"
-                    .into(),
-            );
-        }
-        let ends_at = args
-            .until
-            .as_deref()
-            .map(EndsAt::parse)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-        Approval::new(rules, ends_at)
-    };
-    approval.check_active(now).map_err(|e| e.to_string())?;
+    let (approval, from_pass) = approval_of(args, now)?;
     let mut hosts = Vec::new();
     for h in &args.host {
         hosts.push(parse_host(h).map_err(|e| e.to_string())?);
@@ -2228,6 +2237,49 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         limits: inputs.limits,
         test_open_dir: sandbox::TestOpenDir::from_env(args.profile == Profile::Native)?,
     })
+}
+
+/// The run's approval: from `--pass`, or from `--allow` and `--until`;
+/// checked active at `now`.
+fn approval_of(
+    args: &RunArgs,
+    now: OffsetDateTime,
+) -> Result<(Approval, Option<FromPass>), String> {
+    let mut from_pass = None;
+    let approval = if let Some(path) = &args.pass {
+        let p = check_pass(args, path, now)?;
+        let approval = p.approval.clone();
+        from_pass = Some(p);
+        approval
+    } else {
+        if !args.only.is_empty() {
+            return Err(ONLY_WITHOUT_PASS.into());
+        }
+        let mut rules = Vec::new();
+        for spec in &args.allow {
+            rules.push(parse_allow(spec).map_err(|e| e.to_string())?);
+        }
+        if args.no_network && !rules.is_empty() {
+            return Err(
+                "--no-network and --allow contradict each other; give one or the other".into(),
+            );
+        }
+        if !args.no_network && rules.is_empty() {
+            return Err(
+                "no --allow or --pass was given. An empty allow list is almost always a mistake: give the approved destinations with --pass FILE or --allow ADDR:PORT/PROTO, or use --no-network to run with loopback only"
+                    .into(),
+            );
+        }
+        let ends_at = args
+            .until
+            .as_deref()
+            .map(EndsAt::parse)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        Approval::new(rules, ends_at)
+    };
+    approval.check_active(now).map_err(|e| e.to_string())?;
+    Ok((approval, from_pass))
 }
 
 /// How the command will see the pass's directory, or why the run is
@@ -3125,6 +3177,7 @@ fn base_report(args: &RunArgs) -> Report {
         vsock: None,
         launcher_death: None,
         native: None,
+        hostile: None,
         resources: None,
         without_limits: false,
         workload_ids: None,
@@ -3270,6 +3323,14 @@ fn own_files(from_pass: Option<&pass::FromPass>, report: Option<&ReportFile>) ->
     reason = "a linear sequence of steps, each mapping to a report field"
 )]
 fn run(args: &RunArgs, format: Format) -> i32 {
+    if args.profile == Profile::HostilePreview
+        || args.experimental_hostile_preview
+        || args.accept_weaker_vmm
+        || !args.export.is_empty()
+        || args.artifacts.is_some()
+    {
+        return hostile::run(args, format);
+    }
     let stdout_report = format == Format::Json && args.report.is_none();
     if (args.shareable_report || args.report_grant_use || args.report_contacts)
         && args.report.is_none()

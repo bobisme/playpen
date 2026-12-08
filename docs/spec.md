@@ -1711,6 +1711,147 @@ shortened):
 < {"op":"block-spend","command":"spend","result":"refused","seq":null,"refusal":{"code":"ceiling-reached","message":"..."},...}
 ```
 
+### The hostile preview (`--profile hostile-preview`)
+
+Experimental (bn-372v). `playpen run --profile hostile-preview
+--experimental-hostile-preview ... -- COMMAND` runs the command in a
+disposable Firecracker guest. Without `--experimental-hostile-preview` the
+profile is refused (exit 2), and the refusal names it; the opt-in,
+`--accept-weaker-vmm`, `--export` and `--artifacts` are refused with any
+other profile. Every report of the profile carries `hostile.label:
+"experimental"`. It claims no protection against a VMM or KVM exploit.
+
+**Images.** The guest kernel and root image are `vmlinux` and
+`rootfs.ext4` in `$XDG_CACHE_HOME/playpen/guest` (else
+`~/.cache/playpen/guest`). Their SHA-256 must equal the `output` pins of
+`packaging/guest/guest.lock`, which playpen compiles in. A missing or
+different image is refused with a message that names the directory, the
+pins and `packaging/guest/build-guest.sh`; no playpen command downloads
+them yet. Firecracker is the verified copy that `playpen doctor` fetches
+(`$XDG_CACHE_HOME/playpen/firecracker/v1.18.0`): each run copies it into
+its own directory from the verified file. The kernel, root image,
+Firecracker, the run's input image and its request image are hashed
+before the run and after it, and a change fails the run.
+
+**The VMM's identity.** The VMM runs in the VMM jail with an ID from the
+caller's subordinate range, taken from the same allocator as a native run's
+(`playpen cleanup` frees a killed run's ID), when that ID can open
+`/dev/kvm` (`kvm_access`). Otherwise the run is refused, with the cause and
+the fix, unless `--accept-weaker-vmm` admits the caller-mapped VMM, which
+runs with the caller's own IDs and groups in the same jail and is labelled
+`weaker: operator identity`. `hostile.kvm` reports the mode and why. The
+TAP and the vsock directory belong to the VMM's IDs in subordinate mode,
+and to the caller's (0 in the run's user namespace) in caller-mapped mode;
+the VMM is refused a TAP of the other mode. The jail limits core dumps to
+1 byte (`RLIMIT_CORE` 1, so a piped core handler never runs).
+
+**What the guest has.** 512 MiB and 2 vCPUs. The VMM's leaf has
+`memory.max` 768 MiB and `pids.max` 128. Every drive is read-only and bound read-only:
+the root image; the run's request (the command, its environment and
+directory, the exports); and, with `--workspace-copy DIR`, a per-run ext4
+image of `DIR`, mounted read-only at `/run/input`, which is then the
+command's directory. The source is checked as native checks a
+workspace source: not your home or a directory holding it (the account's
+home and `$HOME`, through links), not `/` or a directory the private root
+makes. It must also not overlap a directory the run writes into (the
+run directories under the cache, where the input image is built, and the
+runtime directory): the source is checked before anything of the run is
+made, and again on the directories as made, just before the copy.
+`--env NAME=VALUE` and `--env NAME` set the guest
+command's environment. Before boot, playpen reads back the VM config it
+wrote and refuses any key but the boot source, drives, machine config, one
+network interface (ID, MAC and TAP only) and vsock, so MMDS (VM-05),
+snapshots, a logger, metrics, balloon and entropy devices are off by
+construction. It also refuses a writable drive, a drive not bound
+read-only, any writable bind, and Firecracker arguments other than
+`--no-api --config-file /vm.json --level Warning`, so there is no API
+socket. A refused config ends the run before the VMM starts. The vsock
+socket paths must fit a socket address (107 bytes); the vsock directory is
+`$XDG_RUNTIME_DIR/playpen-hostile-*`.
+
+**Network.** The guest has `192.0.2.2/30` on `eth0`, the host side
+`tap0` `192.0.2.1`, in the run's own network namespace, with pasta as the
+uplink. The forward gate takes the approval's IPv4 grants. A packet to anything
+else is dropped and counted in `dropped`. At the approval's end (`--until`,
+the pass's window) the gate's own time rule ends the grants (`late`), and
+playpen cuts all egress (`cut`) as it does when it is stopped (SIGINT,
+SIGTERM, SIGHUP, SIGQUIT) or a selected grant is withdrawn from the pass;
+2 s later it kills the VMM. The cut fails closed: within 1.5 s nft must
+add the cut and a read-back of the cut set must show the cut mark itself
+(an nft that exits 0 without adding it is a failure). Each nft runs in a
+process group of its own, its output is read without blocking, one chunk
+per pass with the deadline checked every pass, and a stream is closed
+unread once it holds 64 KiB (a writer that goes on gets EPIPE or SIGPIPE;
+an error message carries at most 1024 characters of it, control characters
+escaped). Its group is killed when it exits or times out,
+so a descendant holding its pipes neither blocks the supervisor nor
+outlives the call. A cut that fails kills the VMM at once; if the supervisor has not answered the cut within 0.5 s, playpen
+kills the VMM's leaf itself. Without `--until` nothing else would stop
+the guest reaching its grants. `hostile.stop_asked_at`, `cut_error`,
+`cut_timed_out`, `stop_to_kill_s` and `stop_to_vmm_gone_s` record it, and
+such a run fails. If the supervisor stage has not finished 10 s after a
+stop, playpen kills it (and with it the run's PID namespace), reads its
+pipe for at most 2 s more, and reports the run failed and not cleaned. The stop signals are blocked and read from a
+signalfd made before anything of the guest starts; when it cannot be
+made, the run is refused and cleaned up, never run unstoppable. No IPv6: the guest kernel is built without it,
+the TAP has no IPv6 address, and the gate forwards no IPv6, so there is no
+neighbour discovery or router advertisement to filter; an IPv6 grant is
+withheld.
+
+**Output.** The guest's agent sends the command's stdout and stderr, its
+exit status and the declared exports over vsock (`src/guest_channel.rs`).
+playpen shows stdout and stderr after the run, not as it runs, and exits
+with the exit status the guest claims, only when nothing failed; any
+failure, refusal, overflow, timeout, a VMM exit other than 0, a missing
+DONE or an unclean teardown makes the exit status 1. `--export
+GUEST_PATH` (absolute, at most 4) declares an artifact; it needs
+`--artifacts DIR`, a new directory, which then holds `stdout`, `stderr`,
+`serial.log` and `exports/INDEX.bin`. The host keeps an export only when
+it got exactly the size the guest declared, and reports the guest's claim
+apart from the size and SHA-256 it measured (`hostile.channel`).
+
+**Teardown.** After the VMM exits, playpen checks that the VMM's leaf is
+empty, waiting at most 5 s, then kills what is left and waits again. Then the TAP, the receiver's leaf and
+the vsock directory are removed. Then it checks from the host, and reports
+in `hostile.teardown`: no process runs as the VMM's IDs (the same query
+must have found the VMM while it ran), no process holds the run's network
+namespace, pasta is gone, the TAP, the vsock directory and both leaves
+are gone, no host mount names the run's directories (a mount point in
+them, with mountinfo's escapes undone, or a bind of anything in them
+mounted anywhere, matched by device and inode), and the images are
+unchanged. A scan that cannot run (`/proc` or the mount table unreadable,
+the run's network namespace not learned) is a problem, never a count of
+0. Any problem is named in `hostile.teardown.problems`, and the
+run fails with "the run was not cleaned up".
+
+**Report.** `hostile` holds `kvm`, `vmm_host_ids`, `firecracker`,
+`images` (name, path, pin, before, after), `channel` (counts, the guest's
+claims, the streams, exports and serial log as the host measured them),
+`exit_claimed`, `failures`, `vmm_exit`, `cut_at`, `cut_packets`,
+`late_packets`, `grant_packets` and `timings`:
+- `scope_to_exec_s`: from the run's scope to the VMM's start (when the
+  jail has started it);
+- `cold_start_s`: from the VMM's start to the guest init's `playpen-init:
+  up` on the serial console, by the console's host-side stamps;
+- `readiness_s`: from the VMM's start to the host's receipt of the
+  agent's READY;
+- `exit_to_cleanup_s`: from the VMM's exit to the checked teardown.
+
+The top-level `dropped`, `stop_reason`, `stopped_by_until` and
+`stopped_by_pass` mean what they do for the other profiles.
+
+**Not taken yet**, each refused by name: `--host`, `--pass-hosts`,
+`--pass-dir-writable`, `--pass-broker`, `--no-network`, `--on-drop`,
+`--fixture`, `--hide`, `--expose`, `--display`, `--without-landlock`,
+`--new-session`, `--private-tty`, `--events-fd`, `--require-enforced`,
+`--expect-plan`, `--fail-on-drop`, `--live-drops`, `--report-grant-use`,
+`--report-contacts`, `--capture`, `--lo-addr`, `--ro`,
+`--workspace-overlay`, `--write-max`, `--memory-max`, `--tasks-max`,
+`--without-limits` and `--identity caller`. `playpen plan` refuses the
+profile. A killed playpen (SIGKILL) can leave its run directory under
+`$XDG_CACHE_HOME/playpen/hostile/` and its vsock directory, which the
+subordinate ID owns; `playpen cleanup` does not remove these yet.
+
 ### Previewing a run
 
 `playpen plan --no-network -- printf hello` describes the command and its
@@ -2814,6 +2955,18 @@ Not part of the stable interface, hidden from `--help`:
   prints one JSON line per attempt: `seq`, the wall-clock time `at_ns`
   just before the send, `sent`, and `error` when the send failed. Used by
   the tests of the end of egress.
+- `PLAYPEN_TEST_HOSTILE_PLANT` plants a fault in `--profile
+  hostile-preview` for the tests: `writable-input` configures and binds the
+  input drive writable (refused before boot), `keep-vsock-dir` leaves the
+  vsock directory (reported not cleaned), `kill-vmm` has playpen kill its
+  own run's VMM leaf 2 s after the VMM started (reported failed and
+  cleaned), `unreadable-proc` and `unreadable-mountinfo` point the
+  teardown's process and mount scans at a path that does not exist, and
+  `no-netns-link` keeps playpen from learning the run's network namespace
+  (each reported not cleaned), and `fail-signalfd` makes the signalfd for
+  the stop signals with the descriptor limit lowered so the call fails
+  (refused before anything starts, and cleaned), and `stall-supervisor`
+  makes the supervisor stage stop answering at the cut. Any other value is refused.
 - `run --pass-recheck-ms MS` re-reads the pass every `MS` milliseconds
   instead of every 2 seconds. Clamped to 50 ms .. 2 s, so it can only make
   the re-read more frequent. Used by the tests.

@@ -665,6 +665,7 @@ fn wait_attached(before: Option<u64>) -> Result<String, String> {
 fn spec() -> Result<TapSpec, String> {
     Ok(TapSpec {
         name: IfName::new("tap0").map_err(|e| e.to_string())?,
+        identity: playpen::vmm_jail::Identity::Subordinate,
         uid: VMM_ID,
         gid: VMM_ID,
         address: Ipv4Addr::new(192, 0, 2, 1),

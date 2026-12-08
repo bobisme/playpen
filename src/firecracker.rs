@@ -254,6 +254,12 @@ impl Cache {
             })
     }
 
+    /// The cache home: the directory that holds `playpen/`.
+    #[must_use]
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
     /// The cache under `home` instead of the environment's.
     #[must_use]
     pub const fn at(home: PathBuf) -> Self {

@@ -1396,10 +1396,10 @@ pub fn landlock_missing() -> String {
     )
 }
 
-struct Ids {
-    uid: Uid,
-    gid: Gid,
-    parent: Pid,
+pub(crate) struct Ids {
+    pub(crate) uid: Uid,
+    pub(crate) gid: Gid,
+    pub(crate) parent: Pid,
 }
 
 /// Generated contents bound over host files inside the sandbox.
@@ -2615,14 +2615,14 @@ pub(crate) fn limit_core_dumps() -> Result<(), String> {
 /// `newgidmap` must run. H waits until C has unshared, maps C's namespace
 /// (0 to the caller, [`crate::identity::INNER`] to the workload's ID), sends
 /// back `ok` or what the tools said, and exits.
-struct Mapper {
+pub(crate) struct Mapper {
     child: Pid,
     go: OwnedFd,
     result: OwnedFd,
 }
 
 impl Mapper {
-    fn start(w: &crate::identity::Workload, ids: &Ids) -> Result<Self, String> {
+    pub(crate) fn start(w: &crate::identity::Workload, ids: &Ids) -> Result<Self, String> {
         let (go_r, go_w) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("pipe: {e}"))?;
         let (res_r, res_w) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("pipe: {e}"))?;
         let c = getpid();
@@ -2681,7 +2681,7 @@ impl Mapper {
     }
 
     /// Called by C once it has unshared its user namespace.
-    fn map(self) -> Result<(), String> {
+    pub(crate) fn map(self) -> Result<(), String> {
         send_byte(&self.go, 1);
         drop(self.go);
         let mut line = Vec::new();
@@ -3038,18 +3038,8 @@ fn list_dropped_counter(nft: &Path) -> Result<String, String> {
 /// Adds the element [`ruleset::CUT_MARK`] to the [`ruleset::CUT_SET`]:
 /// from now on the ruleset refuses every packet that is not loopback, in
 /// both directions. Nothing else in the table changes.
-fn close_egress(nft: &Path) -> Result<(), String> {
-    let element = format!("{{ {} }}", ruleset::CUT_MARK);
-    let out = nft_command(nft)
-        .stdin(Stdio::null())
-        .args([
-            "add",
-            "element",
-            "inet",
-            ruleset::TABLE,
-            ruleset::CUT_SET,
-            &element,
-        ])
+pub(crate) fn close_egress(nft: &Path) -> Result<(), String> {
+    let out = cut_command(nft)
         .output()
         .map_err(|e| format!("cannot run {}: {e}", nft.display()))?;
     if !out.status.success() {
@@ -3060,6 +3050,329 @@ fn close_egress(nft: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// [`close_egress`] for the hostile preview, bounded and confirmed: nft
+/// must add the cut and a read-back of [`ruleset::CUT_SET`] must show it
+/// holding exactly [`ruleset::CUT_MARK`], both within `limit`. Each nft
+/// runs in its own process group, its output is read without blocking and
+/// capped ([`run_bounded`]), and past the deadline the group is killed and
+/// reaped. An nft that exits 0 without adding the element is a failure.
+///
+/// # Errors
+/// When nft cannot be run, fails, does not finish in time, or the read-back
+/// does not confirm the cut.
+pub(crate) fn close_egress_within(nft: &Path, limit: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + limit;
+    let added =
+        run_bounded(cut_command(nft), deadline).map_err(|e| format!("nft add element {e}"))?;
+    if !added.status.success() {
+        return Err(format!(
+            "nft add element failed ({}): {}",
+            added.status,
+            added.stderr_text()
+        ));
+    }
+    let mut list = nft_command(nft);
+    list.args([
+        "--json",
+        "list",
+        "set",
+        "inet",
+        ruleset::TABLE,
+        ruleset::CUT_SET,
+    ]);
+    let shown = run_bounded(list, deadline)
+        .map_err(|e| format!("the cut could not be confirmed: nft list set {e}"))?;
+    if !shown.status.success() {
+        return Err(format!(
+            "the cut could not be confirmed: nft list set failed ({}): {}",
+            shown.status,
+            shown.stderr_text()
+        ));
+    }
+    if shown.truncated {
+        return Err("the cut could not be confirmed: nft list set printed more than 64 KiB".into());
+    }
+    match cut_mark_present(&shown.stdout) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(
+            "the cut could not be confirmed: after nft add element exited 0, the cut set does not hold the cut mark"
+                .into(),
+        ),
+        Err(e) => Err(format!("the cut could not be confirmed: {e}")),
+    }
+}
+
+/// Whether `nft --json list set inet TABLE CUT_SET` output shows that set
+/// holding exactly [`ruleset::CUT_MARK`]: one set object, of this table and
+/// name, whose elements include that number itself (not a string, range
+/// or prefix of it).
+///
+/// # Errors
+/// When the output is not that listing.
+pub(crate) fn cut_mark_present(json: &[u8]) -> Result<bool, String> {
+    let value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|e| format!("nft printed no JSON listing: {e}"))?;
+    let sets: Vec<&serde_json::Value> = value["nftables"]
+        .as_array()
+        .ok_or("nft's listing has no nftables array")?
+        .iter()
+        .filter_map(|o| o.get("set"))
+        .collect();
+    let [set] = sets.as_slice() else {
+        return Err(format!("nft's listing has {} sets, not 1", sets.len()));
+    };
+    if set["family"] != "inet" || set["table"] != ruleset::TABLE || set["name"] != ruleset::CUT_SET
+    {
+        return Err(format!("nft listed another set: {set}"));
+    }
+    let Some(elements) = set.get("elem") else {
+        return Ok(false);
+    };
+    let elements = elements
+        .as_array()
+        .ok_or("the cut set's elements are not a list")?;
+    Ok(elements
+        .iter()
+        .any(|e| e.as_u64() == Some(u64::from(ruleset::CUT_MARK))))
+}
+
+/// Sets `O_NONBLOCK` on `fd`.
+fn nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> Result<(), Errno> {
+    let flags = fcntl(fd, FcntlArg::F_GETFL)?;
+    fcntl(
+        fd,
+        FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
+    )
+    .map(drop)
+}
+
+/// One read of at most one chunk from a pipe poll said was ready; false
+/// when the pipe is done with: at its end, on an error, or once `into`
+/// holds [`CAPTURE_MAX`] bytes (then the caller closes it, so a writer that
+/// goes on gets EPIPE or SIGPIPE instead of being read for ever).
+fn read_once(r: &mut dyn std::io::Read, into: &mut Vec<u8>, truncated: &mut bool) -> bool {
+    let mut chunk = [0u8; 4096];
+    match r.read(&mut chunk) {
+        Ok(0) => false,
+        Ok(n) => {
+            let room = CAPTURE_MAX.saturating_sub(into.len());
+            into.extend_from_slice(&chunk[..n.min(room)]);
+            if into.len() >= CAPTURE_MAX {
+                // What follows is not read: count it as cut short.
+                *truncated = true;
+                return false;
+            }
+            true
+        }
+        Err(e) => matches!(
+            e.kind(),
+            std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+        ),
+    }
+}
+
+/// Which of the open pipes `out` and `err` have something to read (or are
+/// at their end), waiting at most `wait`; with neither open, a 2 ms pause.
+fn pipes_ready(
+    out: Option<std::os::fd::BorrowedFd<'_>>,
+    err: Option<std::os::fd::BorrowedFd<'_>>,
+    wait: PollTimeout,
+) -> Result<(bool, bool), Errno> {
+    let mut fds: Vec<PollFd<'_>> = [out, err]
+        .into_iter()
+        .flatten()
+        .map(|fd| PollFd::new(fd, PollFlags::POLLIN))
+        .collect();
+    if fds.is_empty() {
+        std::thread::sleep(Duration::from_millis(2));
+        return Ok((false, false));
+    }
+    match poll(&mut fds, wait) {
+        Ok(n) if n > 0 => {
+            let ready = |f: &PollFd<'_>| f.revents().is_some_and(|r| !r.is_empty());
+            let mut it = fds.iter();
+            let o = out.is_some() && it.next().is_some_and(ready);
+            let e = err.is_some() && it.next().is_some_and(ready);
+            Ok((o, e))
+        }
+        Ok(_) | Err(Errno::EINTR) => Ok((false, false)),
+        Err(e) => Err(e),
+    }
+}
+
+/// The most characters of nft's stderr an error message carries.
+const MESSAGE_MAX: usize = 1024;
+/// The most of each of stdout and stderr [`run_bounded`] keeps.
+const CAPTURE_MAX: usize = 64 * 1024;
+/// After the process has exited, how long [`run_bounded`] still reads what
+/// its pipes hold; a descendant still holding them is then killed.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(50);
+
+/// What [`run_bounded`] got.
+pub(crate) struct Ran {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Whether either stream reached [`CAPTURE_MAX`]: it was then closed
+    /// unread, so anything after (if there was any) is not here.
+    pub truncated: bool,
+}
+
+impl Ran {
+    /// Stderr for a message: control characters escaped, at most
+    /// [`MESSAGE_MAX`] characters, and a note of what was left out.
+    fn stderr_text(&self) -> String {
+        use std::fmt::Write as _;
+        let all = String::from_utf8_lossy(&self.stderr);
+        let mut chars = all.trim().chars();
+        let mut text: String = chars
+            .by_ref()
+            .take(MESSAGE_MAX)
+            .flat_map(|c| {
+                let escape = c.is_control() && c != '\n';
+                let escaped: Vec<char> = if escape {
+                    c.escape_default().collect()
+                } else {
+                    vec![c]
+                };
+                escaped
+            })
+            .collect();
+        if chars.next().is_some() {
+            let _ = write!(text, " [first {MESSAGE_MAX} characters shown]");
+        }
+        if self.truncated {
+            text.push_str(" [output truncated at 64 KiB]");
+        }
+        text
+    }
+}
+
+/// Runs `cmd` in a process group of its own, reading its stdout and
+/// stderr without blocking (at most [`CAPTURE_MAX`] bytes of each), until
+/// it has exited and its pipes are closed, or [`DRAIN_AFTER_EXIT`] after
+/// its exit. Whatever is left of its group is then killed, so a background
+/// descendant holding a pipe neither blocks this nor outlives it. Past
+/// `deadline` the group is killed and reaped and this is an error.
+///
+/// # Errors
+/// When `cmd` cannot be started or waited for, or does not end in time.
+pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, String> {
+    use nix::sys::wait::{Id, waitid};
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot be run: {e}"))?;
+    let pid = Pid::from_raw(i32::try_from(child.id()).map_err(|e| e.to_string())?);
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    if let Err(e) = [
+        out_pipe.as_ref().map(AsFd::as_fd),
+        err_pipe.as_ref().map(AsFd::as_fd),
+    ]
+    .into_iter()
+    .flatten()
+    .try_for_each(nonblocking)
+    {
+        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+        let _ = child.wait();
+        return Err(format!("cannot read its output without blocking: {e}"));
+    }
+    let (mut stdout, mut stderr, mut truncated) = (Vec::new(), Vec::new(), false);
+    let mut exited: Option<Instant> = None;
+    // Each pass does a bounded amount of work (one poll of at most 5 ms and
+    // at most one read per pipe), so the deadline is checked at least every
+    // pass whatever the process writes.
+    loop {
+        if Instant::now() >= deadline {
+            // The leader is not reaped yet, so its ID still names the group.
+            let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+            let _ = child.wait();
+            return Err(format!(
+                "did not finish in time and was killed with its process group{}",
+                if exited.is_some() {
+                    " (it had exited, a descendant held its output)"
+                } else {
+                    ""
+                }
+            ));
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .clamp(1, 5);
+        let (out_ready, err_ready) = match pipes_ready(
+            out_pipe.as_ref().map(AsFd::as_fd),
+            err_pipe.as_ref().map(AsFd::as_fd),
+            PollTimeout::from(u16::try_from(wait_ms).unwrap_or(5)),
+        ) {
+            Ok(ready) => ready,
+            Err(e) => {
+                let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+                let _ = child.wait();
+                return Err(format!("cannot poll its output: {e}"));
+            }
+        };
+        if out_ready
+            && let Some(p) = out_pipe.as_mut()
+            && !read_once(p, &mut stdout, &mut truncated)
+        {
+            out_pipe = None;
+        }
+        if err_ready
+            && let Some(p) = err_pipe.as_mut()
+            && !read_once(p, &mut stderr, &mut truncated)
+        {
+            err_pipe = None;
+        }
+        if exited.is_none()
+            && !matches!(
+                waitid(
+                    Id::Pid(pid),
+                    WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT
+                ),
+                Ok(WaitStatus::StillAlive)
+            )
+        {
+            exited = Some(Instant::now());
+        }
+        let closed = out_pipe.is_none() && err_pipe.is_none();
+        if let Some(at) = exited
+            && (closed || at.elapsed() >= DRAIN_AFTER_EXIT)
+        {
+            break;
+        }
+    }
+    // The leader has exited but is not reaped: its group's ID is still its
+    // own. Anything left in the group is a descendant of nft's.
+    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    let status = child
+        .wait()
+        .map_err(|e| format!("cannot be waited for: {e}"))?;
+    Ok(Ran {
+        status,
+        stdout,
+        stderr,
+        truncated,
+    })
+}
+
+/// The nft call that adds the cut mark to the cut set.
+fn cut_command(nft: &Path) -> Command {
+    let element = format!("{{ {} }}", ruleset::CUT_MARK);
+    let mut cmd = nft_command(nft);
+    cmd.stdin(Stdio::null()).args([
+        "add",
+        "element",
+        "inet",
+        ruleset::TABLE,
+        ruleset::CUT_SET,
+        &element,
+    ]);
+    cmd
 }
 
 /// The addresses approved on their own that belong to an interface of this
@@ -5397,5 +5710,199 @@ mod tests {
         assert!(ended.is_some_and(|t| t >= before));
         st.receive(b"signal 9\n");
         assert_eq!(st.ended_at, ended, "the first status counts");
+    }
+
+    /// A cut set listing as `nft --json list set` prints it.
+    fn listing(elem: Option<serde_json::Value>, name: &str) -> Vec<u8> {
+        let mut set = serde_json::json!({
+            "family": "inet", "name": name, "table": ruleset::TABLE,
+            "type": "mark", "handle": 3, "flags": ["dynamic"]
+        });
+        if let Some(e) = elem {
+            set["elem"] = e;
+        }
+        serde_json::json!({"nftables": [{"metainfo": {"version": "1.1.7"}}, {"set": set}]})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn the_cut_is_confirmed_only_by_the_exact_mark_in_the_cut_set() {
+        use serde_json::json;
+        let cut = ruleset::CUT_SET;
+        assert_eq!(cut_mark_present(&listing(Some(json!([0])), cut)), Ok(true));
+        assert_eq!(
+            cut_mark_present(&listing(Some(json!([7, 0])), cut)),
+            Ok(true)
+        );
+        assert_eq!(cut_mark_present(&listing(None, cut)), Ok(false));
+        assert_eq!(cut_mark_present(&listing(Some(json!([])), cut)), Ok(false));
+        for other in [
+            json!([1]),
+            json!([10]),
+            json!(["0"]),
+            json!([{"range": [0, 5]}]),
+            json!([0.5]),
+        ] {
+            assert_eq!(
+                cut_mark_present(&listing(Some(other.clone()), cut)),
+                Ok(false),
+                "{other}"
+            );
+        }
+        assert!(cut_mark_present(&listing(Some(json!([0])), "seen4")).is_err());
+        assert!(cut_mark_present(&listing(Some(json!(0)), cut)).is_err());
+        assert!(cut_mark_present(b"not json").is_err());
+        assert!(cut_mark_present(br#"{"nftables": []}"#).is_err());
+        let mut two: serde_json::Value =
+            serde_json::from_slice(&listing(Some(json!([0])), cut)).unwrap_or_default();
+        let again = two["nftables"][1].clone();
+        if let Some(a) = two["nftables"].as_array_mut() {
+            a.push(again);
+        }
+        assert!(cut_mark_present(two.to_string().as_bytes()).is_err());
+    }
+
+    /// Processes whose command line is exactly `args`.
+    fn running(args: &[&str]) -> usize {
+        let want = args.join("\0") + "\0";
+        fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| fs::read(e.path().join("cmdline")).ok())
+            .filter(|c| c == want.as_bytes())
+            .count()
+    }
+
+    /// A process that exits but leaves a descendant holding its stderr does
+    /// not block the bounded run, and the descendant is killed; one that
+    /// does not end is killed with its group at the deadline; output is
+    /// capped.
+    #[test]
+    fn a_bounded_run_neither_blocks_on_a_held_pipe_nor_leaves_its_group() {
+        let started = Instant::now();
+        let mut held = Command::new("sh");
+        held.args(["-c", "sleep 30.71 & echo refused >&2; exit 1"]);
+        let ran = run_bounded(held, Instant::now() + Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(ran.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&ran.stderr).trim(), "refused");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            running(&["sleep", "30.71"]),
+            0,
+            "the background sleep was left"
+        );
+
+        let started = Instant::now();
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "sleep 30.72 & exec sleep 30.73"]);
+        let e = run_bounded(hung, Instant::now() + Duration::from_millis(300))
+            .err()
+            .unwrap_or_default();
+        assert!(e.contains("did not finish in time"), "{e}");
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            started.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            running(&["sleep", "30.72"]) + running(&["sleep", "30.73"]),
+            0
+        );
+
+        let mut loud = Command::new("head");
+        loud.args(["-c", "100000", "/dev/zero"]);
+        let ran = run_bounded(loud, Instant::now() + Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ran.status.success());
+        assert_eq!(ran.stdout.len(), CAPTURE_MAX);
+        assert!(ran.truncated);
+    }
+
+    /// th-17rvvk: a process that writes without end, as fast as it is read,
+    /// on stdout or on stderr, does not hold the bounded run: the stream is
+    /// closed at 64 KiB (the writer then dies of SIGPIPE), and one that
+    /// lives on after that is killed with its group at the deadline (300
+    /// ms). Bounds: each call returns within 1 s; the test itself gives up
+    /// after 10 s, so a regression fails it instead of hanging the suite.
+    #[test]
+    fn a_bounded_run_is_not_held_by_a_process_that_floods_its_output() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let flood = |args: &[&str]| {
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &args.join(" ")]);
+                let started = Instant::now();
+                let ran = run_bounded(cmd, Instant::now() + Duration::from_millis(300));
+                (ran, started.elapsed())
+            };
+            let dd = "dd if=/dev/zero bs=65536 status=none";
+            let out = flood(&["exec", dd, "count=999999931"]);
+            let err = flood(&["exec", dd, "count=999999932", ">&2"]);
+            let on = flood(&["trap '' PIPE;", dd, "count=999999933;", "exec sleep 30.84"]);
+            let _ = tx.send((out, err, on));
+        });
+        let (out, err, on) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("run_bounded was held for 10 s by a flood"));
+        for (name, (ran, took), stream) in [("stdout", out, 0), ("stderr", err, 1)] {
+            assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+            let ran = ran.unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!ran.status.success(), "{name}: {}", ran.status);
+            let got = if stream == 0 {
+                &ran.stdout
+            } else {
+                &ran.stderr
+            };
+            assert_eq!(got.len(), CAPTURE_MAX, "{name}");
+            assert!(ran.truncated, "{name}");
+            // What a message carries of it is short and printable.
+            let text = ran.stderr_text();
+            assert!(text.len() < 8192, "{name}: {} bytes", text.len());
+            assert!(!text.contains('\0'), "{name}");
+            assert!(
+                text.ends_with("[output truncated at 64 KiB]"),
+                "{name}: {text}"
+            );
+        }
+        let (ran, took) = on;
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let e = ran.err().unwrap_or_default();
+        assert!(e.contains("did not finish in time"), "{e}");
+        std::thread::sleep(Duration::from_millis(100));
+        for args in [
+            [
+                "dd",
+                "if=/dev/zero",
+                "bs=65536",
+                "status=none",
+                "count=999999931",
+            ],
+            [
+                "dd",
+                "if=/dev/zero",
+                "bs=65536",
+                "status=none",
+                "count=999999932",
+            ],
+            [
+                "dd",
+                "if=/dev/zero",
+                "bs=65536",
+                "status=none",
+                "count=999999933",
+            ],
+        ] {
+            assert_eq!(running(&args), 0, "{args:?} left");
+        }
+        assert_eq!(running(&["sleep", "30.84"]), 0, "sleep left");
     }
 }

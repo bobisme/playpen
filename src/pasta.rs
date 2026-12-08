@@ -142,6 +142,12 @@ pub fn start(pasta: &Path, target: Pid, capture: Option<&Capture>) -> Result<Pas
 }
 
 impl Pasta {
+    /// Its process ID, from its PID file.
+    #[must_use]
+    pub const fn pid(&self) -> Option<Pid> {
+        self.pid
+    }
+
     /// Stops pasta if it is still running and removes its files. Called
     /// once the namespace's process has been reaped; pasta then exits on
     /// its own within a second.
@@ -194,6 +200,11 @@ fn is_pasta(pid: Pid) -> bool {
 
 /// Waits up to `limit` for `pid` to stop being a live pasta. Returns
 /// whether it has.
+#[must_use]
+pub fn gone(pid: Pid, limit: Duration) -> bool {
+    wait_gone(pid, limit)
+}
+
 fn wait_gone(pid: Pid, limit: Duration) -> bool {
     let end = Instant::now() + limit;
     loop {

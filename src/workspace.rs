@@ -540,6 +540,18 @@ fn prepare_as(
     }
 }
 
+/// Refuses a copy whose `source` lies in `at` or holds it.
+///
+/// `at` is a directory playpen writes the run into (made or not yet), resolved
+/// through any links on its way as [`prepare`] resolves its run
+/// directories. The hostile preview checks its own directories with it.
+///
+/// # Errors
+/// When they overlap.
+pub fn refuse_source_overlap(at: &Path, source: &crate::grants::Object) -> Result<(), String> {
+    refuse_overlap(&resolved(at), source)
+}
+
 fn refuse_overlap(at: &Path, source: &crate::grants::Object) -> Result<(), String> {
     if at.starts_with(&source.path) || source.path.starts_with(at) {
         return Err(format!(

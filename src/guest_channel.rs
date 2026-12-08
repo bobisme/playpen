@@ -583,6 +583,10 @@ pub struct Report {
     pub host_errors: Vec<String>,
     /// How many there were in all.
     pub host_error_count: u64,
+    /// When the host received READY: wall-clock seconds, as the serial
+    /// log's lines are stamped. A host observation of when the claim came.
+    #[serde(default)]
+    pub ready_received_at: Option<String>,
 }
 
 impl Report {
@@ -1219,7 +1223,10 @@ impl<'a> Receiver<'a> {
             return Next::Close;
         }
         match kind {
-            b'R' => g.ready = Some(escape(payload)),
+            b'R' => {
+                g.ready = Some(escape(payload));
+                self.report.ready_received_at = Some(wall_clock());
+            }
             b'X' => g.exit = Some(escape(payload)),
             b'M' => g.missing.push(escape(payload)),
             b'A' => g.errors.push(escape(payload)),
@@ -1568,22 +1575,39 @@ fn parse_export_header(line: &[u8]) -> Option<(usize, Claim)> {
     ))
 }
 
-/// The lines of process `pid`'s mount table (`/proc/PID/mountinfo`) that
-/// name `out` or anything in it.
+/// The lines of process `pid`'s mount table that name `out` or anything in it.
 ///
-/// That is a mount point at or below `out`, or a
-/// mount whose root is `out` or a file or directory below it (a bind
-/// mount of an export), compared by device and inode through
-/// `/proc/PID/root`. The receiver writes exports there and nothing should
-/// ever mount them.
+/// [`mounts_naming_in`] finds them in `/proc/PID/mountinfo`, through
+/// `/proc/PID/root`. The receiver writes exports there and nothing
+/// should ever mount them.
 ///
 /// # Errors
-/// When the table or `out` cannot be read.
+/// As [`mounts_naming_in`].
 pub fn mounts_naming(pid: u32, out: &Path) -> Result<Vec<String>, String> {
-    let table = fs::read_to_string(format!("/proc/{pid}/mountinfo"))
-        .map_err(|e| format!("cannot read /proc/{pid}/mountinfo: {e}"))?;
+    mounts_naming_in(
+        Path::new(&format!("/proc/{pid}/mountinfo")),
+        Path::new(&format!("/proc/{pid}/root")),
+        &[out],
+    )
+}
+
+/// The lines of the mount table `table`, seen from `root` (a process's
+/// `/proc/PID/root`), that name any of `dirs` or anything in them.
+///
+/// That is a mount point at or below one of `dirs` (its canonical path,
+/// against the point with mountinfo's `\NNN` escapes undone), or a
+/// mount whose root is one of `dirs` or a file or directory below it (a
+/// bind mount of it, mounted anywhere), compared by device and inode with
+/// what is mounted at the point through `root`.
+///
+/// # Errors
+/// When the table, or one of `dirs` or anything in it, cannot be read:
+/// the check did not run.
+pub fn mounts_naming_in(table: &Path, root: &Path, dirs: &[&Path]) -> Result<Vec<String>, String> {
+    let text =
+        fs::read_to_string(table).map_err(|e| format!("cannot read {}: {e}", table.display()))?;
     let mut ids = BTreeSet::new();
-    let mut todo = vec![out.to_owned()];
+    let mut todo: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
     while let Some(p) = todo.pop() {
         let m = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         ids.insert((m.dev(), m.ino()));
@@ -1593,14 +1617,21 @@ pub fn mounts_naming(pid: u32, out: &Path) -> Result<Vec<String>, String> {
             }
         }
     }
-    let root = PathBuf::from(format!("/proc/{pid}/root"));
+    let canonical: Vec<PathBuf> = dirs
+        .iter()
+        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
+        .collect();
     let mut found = Vec::new();
-    for line in table.lines() {
+    for line in text.lines() {
         let Some(point) = line.split(' ').nth(4).map(unescape_mount) else {
             continue;
         };
         let point = PathBuf::from(std::ffi::OsStr::from_bytes(&point));
-        if point.starts_with(out) {
+        if canonical
+            .iter()
+            .zip(dirs)
+            .any(|(c, d)| point.starts_with(c) || point.starts_with(d))
+        {
             found.push(line.to_owned());
             continue;
         }

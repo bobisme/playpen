@@ -64,7 +64,7 @@ use nix::errno::Errno;
 use crate::approval::Approval;
 use crate::netlink::{self, Family, Link};
 use crate::ruleset::{ForwardLinks, ForwardReadback, IfName};
-use crate::vmm_jail::{JailError, Jailed, Spec};
+use crate::vmm_jail::{Identity, JailError, Jailed, Spec};
 
 /// `IFF_TAP`: an Ethernet device.
 const IFF_TAP: u16 = 0x0002;
@@ -94,10 +94,15 @@ const POLL: Duration = Duration::from_millis(10);
 pub struct TapSpec {
     /// Its name.
     pub name: IfName,
-    /// The VMM's user ID in the run's user namespace: the TAP's owner.
-    /// Not 0, which is the operator.
+    /// Whose identity the VMM attaches with ([`crate::kvm_access`]
+    /// chooses): the owner follows it.
+    pub identity: Identity,
+    /// The TAP's owner in the run's user namespace: the VMM's own ID, not
+    /// 0, for [`Identity::Subordinate`]; 0, the operator, for
+    /// [`Identity::CallerMapped`], whose VMM runs with the operator's host
+    /// IDs through a user namespace of its own.
     pub uid: u32,
-    /// The VMM's group ID there: the TAP's group. Not 0.
+    /// The TAP's group there, likewise.
     pub gid: u32,
     /// The host side's address on the guest's link (S16: 192.0.2.1).
     pub address: Ipv4Addr,
@@ -110,6 +115,7 @@ pub struct TapSpec {
 pub struct Tap {
     name: IfName,
     index: u32,
+    identity: Identity,
     uid: u32,
     gid: u32,
     /// How many times its carrier had come on when it was made.
@@ -156,6 +162,66 @@ fn ifreq(name: &str, flags: u16) -> [u8; 40] {
 fn ifreq_name(ifr: &[u8; 40]) -> &[u8] {
     let end = ifr[..16].iter().position(|&b| b == 0).unwrap_or(16);
     &ifr[..end]
+}
+
+/// Checks that the TAP's owner and group follow the VMM's mode.
+///
+/// The subordinate VMM's own IDs (never 0, the operator), or for the
+/// caller-mapped VMM the operator's, 0 here, which its own user namespace
+/// maps its IDs to.
+///
+/// # Errors
+/// When they do not.
+pub fn owner_follows_mode(identity: Identity, uid: u32, gid: u32) -> Result<(), String> {
+    match identity {
+        Identity::Subordinate if uid == 0 || gid == 0 => Err(err(
+            "owner",
+            "0 is the operator; the subordinate VMM's TAP belongs to the VMM's own ID",
+        )),
+        Identity::CallerMapped if uid != 0 || gid != 0 => Err(err(
+            "owner",
+            format!(
+                "the caller-mapped VMM attaches with the operator's IDs, 0:0 here, not {uid}:{gid}"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Checks that the VMM `spec` describes may attach to a TAP of `identity`.
+///
+/// The TAP is owned by `uid` and `gid`. The modes must be the same; for
+/// the subordinate VMM the IDs its own; for the caller-mapped VMM the TAP
+/// must be the operator's (0:0 here), as its IDs map to the operator's.
+///
+/// # Errors
+/// What differs.
+pub fn vmm_may_attach(
+    spec: &Spec<'_>,
+    identity: Identity,
+    uid: u32,
+    gid: u32,
+) -> Result<(), String> {
+    if spec.identity != identity {
+        return Err(err(
+            "VMM",
+            format!(
+                "the VMM's mode is {:?}, the TAP was made for {identity:?}",
+                spec.identity
+            ),
+        ));
+    }
+    owner_follows_mode(identity, uid, gid)?;
+    if identity == Identity::Subordinate && (spec.uid != uid || spec.gid != gid) {
+        return Err(err(
+            "VMM",
+            format!(
+                "the VMM runs as {}:{}, the TAP belongs to {uid}:{gid}",
+                spec.uid, spec.gid
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Checks what the kernel reports of the TAP `link` against the VMM's IDs:
@@ -252,12 +318,7 @@ impl Tap {
     /// asked. A device it made is then torn down as [`Tap::teardown`]
     /// does.
     pub fn create(spec: &TapSpec) -> Result<Self, String> {
-        if spec.uid == 0 || spec.gid == 0 {
-            return Err(err(
-                "owner",
-                "0 is the operator; the TAP belongs to the VMM's own ID",
-            ));
-        }
+        owner_follows_mode(spec.identity, spec.uid, spec.gid)?;
         let name = spec.name.as_str();
         if name == "lo" {
             return Err(err("name", "lo"));
@@ -281,6 +342,7 @@ impl Tap {
         let tap = Self {
             name: spec.name.clone(),
             index: link.index,
+            identity: spec.identity,
             uid: spec.uid,
             gid: spec.gid,
             ups: link.carrier_ups.unwrap_or(0),
@@ -586,8 +648,9 @@ impl Gated {
 
     /// Starts the VMM in its jail ([`crate::vmm_jail::spawn`]) after
     /// checking again that the TAP is the VMM's and unattached, that the
-    /// gate reads back as loaded, and that forwarding is on. `spec`'s IDs
-    /// must be the TAP's owner and group.
+    /// gate reads back as loaded, and that forwarding is on. `spec`'s mode
+    /// must be the TAP's, and the TAP's owner follow it
+    /// ([`vmm_may_attach`]).
     ///
     /// # Errors
     /// When a check fails (nothing is started), or as
@@ -598,15 +661,7 @@ impl Gated {
         program: &Path,
         args: &[OsString],
     ) -> Result<Jailed, JailError> {
-        if spec.uid != self.tap.uid || spec.gid != self.tap.gid {
-            return Err(JailError::Jail(err(
-                "VMM",
-                format!(
-                    "the VMM runs as {}:{}, the TAP belongs to {}:{}",
-                    spec.uid, spec.gid, self.tap.uid, self.tap.gid
-                ),
-            )));
-        }
+        vmm_may_attach(spec, self.tap.identity, self.tap.uid, self.tap.gid)?;
         self.tap.check_unattached()?;
         let again = verify_gate(&self.nft, &self.approval, &self.links)?;
         if again != self.readback {
@@ -731,6 +786,7 @@ mod tests {
     fn the_operator_cannot_own_the_tap() {
         let spec = TapSpec {
             name: IfName::new("tap0").expect("name"),
+            identity: Identity::Subordinate,
             uid: 0,
             gid: 65000,
             address: Ipv4Addr::new(192, 0, 2, 1),
@@ -738,5 +794,58 @@ mod tests {
         };
         let e = Tap::create(&spec).expect_err("refused");
         assert!(e.contains("operator"), "{e}");
+        // The caller-mapped VMM's TAP is the operator's, and nobody else's.
+        let spec = TapSpec {
+            identity: Identity::CallerMapped,
+            uid: 65000,
+            gid: 65000,
+            ..spec
+        };
+        let e = Tap::create(&spec).expect_err("refused");
+        assert!(e.contains("0:0 here"), "{e}");
+    }
+
+    fn jail(identity: Identity, uid: u32, gid: u32) -> Spec<'static> {
+        Spec {
+            leaf: Path::new("/sys/fs/cgroup"),
+            identity,
+            uid,
+            gid,
+            entries: &[],
+            test_pause: None,
+        }
+    }
+
+    /// The owner follows the VMM's mode: the subordinate VMM attaches to
+    /// its own TAP, the caller-mapped one to the operator's (0:0 in the
+    /// run's namespace), and neither to the other's.
+    #[test]
+    fn the_taps_owner_follows_the_vmms_mode() {
+        let sub = Identity::Subordinate;
+        let caller = Identity::CallerMapped;
+        assert_eq!(owner_follows_mode(sub, 1000, 1000), Ok(()));
+        assert_eq!(owner_follows_mode(caller, 0, 0), Ok(()));
+        assert!(owner_follows_mode(sub, 0, 0).is_err());
+        assert!(owner_follows_mode(sub, 1000, 0).is_err());
+        assert!(owner_follows_mode(caller, 1000, 1000).is_err());
+        assert!(owner_follows_mode(caller, 0, 1000).is_err());
+        // Subordinate: the VMM's IDs are the TAP's.
+        assert_eq!(
+            vmm_may_attach(&jail(sub, 1000, 1000), sub, 1000, 1000),
+            Ok(())
+        );
+        assert!(vmm_may_attach(&jail(sub, 1001, 1000), sub, 1000, 1000).is_err());
+        assert!(vmm_may_attach(&jail(sub, 1000, 1001), sub, 1000, 1000).is_err());
+        // Caller-mapped: the VMM's IDs are in its own namespace and map to
+        // the operator, whose TAP it is.
+        assert_eq!(
+            vmm_may_attach(&jail(caller, 1000, 1000), caller, 0, 0),
+            Ok(())
+        );
+        assert!(vmm_may_attach(&jail(caller, 1000, 1000), caller, 1000, 1000).is_err());
+        // A mode other than the TAP's.
+        let e = vmm_may_attach(&jail(caller, 1000, 1000), sub, 1000, 1000).expect_err("mode");
+        assert!(e.contains("made for"), "{e}");
+        assert!(vmm_may_attach(&jail(sub, 1000, 1000), caller, 0, 0).is_err());
     }
 }

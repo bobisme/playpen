@@ -265,6 +265,12 @@ pub struct Report {
     /// in the shareable report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeReport>,
+    /// Under `--profile hostile-preview` (experimental): the VMM's
+    /// `/dev/kvm` mode, the images, what the guest claimed apart from what
+    /// the host measured, the gate's counters, the timings and the checked
+    /// teardown (bn-372v). Absent otherwise. Never in the shareable report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hostile: Option<crate::hostile::HostileReport>,
     /// Under `--profile native`: the run's memory and task ceilings, the
     /// controllers the user manager delegated, and what the run's cgroup
     /// recorded (bn-3pl). Absent without the profile, and when the run did
@@ -856,6 +862,7 @@ mod tests {
             vsock: Some("local"),
             launcher_death: None,
             native: None,
+            hostile: None,
             resources: None,
             without_limits: false,
             workload_ids: None,
