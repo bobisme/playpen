@@ -2308,17 +2308,12 @@ mod tests {
         // open; the child then holds it and the reset waits until the
         // child execs or exits, so read until the connection ends.
         let until = Instant::now() + Duration::from_secs(10);
-        loop {
-            match rx.on_readable(&mut conn) {
-                Next::Close => break,
-                _ => {
-                    assert!(
-                        Instant::now() < until,
-                        "the connection did not end within 10 s"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            }
+        while !matches!(rx.on_readable(&mut conn), Next::Close) {
+            assert!(
+                Instant::now() < until,
+                "the connection did not end within 10 s"
+            );
+            std::thread::sleep(Duration::from_millis(5));
         }
         let kept = &rx.report.exports[0];
         assert!(
