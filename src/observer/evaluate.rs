@@ -98,7 +98,18 @@
 //! names by superblock and inode (14.17):
 //!
 //! - content writes, truncations and allocations (`vfs_write`,
-//!   `vfs_writev`, `do_truncate`, `vfs_fallocate`) become [`Effect::Write`];
+//!   `vfs_writev`, `do_truncate`, `vfs_fallocate`) become [`Effect::Write`]
+//!   of the file, with the mount it was reached through (`a3`; none for a
+//!   `truncate(2)` by path) and, for a write to a device node, its device
+//!   number (the high half of `a2`), by which a write to `/dev/null` is
+//!   granted (bn-28xt). A failed truncate or allocation may have changed
+//!   the file (S07's `fallocate` left it longer), and the judge decides it
+//!   as a change;
+//! - an asynchronous `O_DIRECT` completion the sensor bound to its request
+//!   (`DIO_COMPLETE`, wherever it ran) is the request's write, and a
+//!   read's (`DIO_READ_COMPLETE`) is [`Effect::Read`] of the file; a
+//!   request it could not track (`DIO_UNTRACKED`, at submission or at the
+//!   completion's handoff) makes the run incomplete;
 //! - `do_splice`, `do_splice_direct` (`sendfile`) and `vfs_copy_file_range`
 //!   become [`Effect::Copy`]: a read of the source (the record's `a1`, `a2`
 //!   and `a3`: its mount, superblock and inode) and a write of the
@@ -156,7 +167,12 @@
 //!   run's own. Neither proves which process reads the bytes.
 //!
 //! Records that are not effects (fsync, the UDP entry, a new task, a
-//! connection's record) are kept and not judged. Every other effect kind
+//! connection's record) are kept and not judged. A write is claimed as
+//! written, not as durable; an fsync or fdatasync exit record names a file
+//! (`dev`, `ino`) only when the descriptor's file at entry, the file the
+//! call wrote back and the descriptor's file at exit agree (bn-28xt), and
+//! only such a record, with result 0, is evidence that the file was synced
+//! (14.12). Every other effect kind
 //! (the UDP send and the cgroup move) has no translation yet, and a run
 //! that holds one is incomplete until the bone that reports that effect
 //! family adds it.
@@ -431,6 +447,8 @@ pub const EV_MAGIC: u32 = 0x5050_5345;
 /// The record kinds the sensor writes (`K_*` in the sensor).
 pub const SENSOR_KINDS: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // file content
+    12, 13, 14, // asynchronous direct I/O completions (bn-28xt)
+    19, // the fsync oracle of test builds (bn-28xt)
     20, 21, 22, 23, 24, 25, 26, 27, 28, // file metadata
     29, // an overlay inode's upper inode
     40, 41, // reads
@@ -454,6 +472,13 @@ mod k {
     pub const FSYNC: u16 = 9;
     pub const FDATASYNC_ENTRY: u16 = 10;
     pub const FDATASYNC: u16 = 11;
+    /// An asynchronous `O_DIRECT` request's completion, bound to its
+    /// request (bn-28xt).
+    pub const DIO_COMPLETE: u16 = 12;
+    /// An asynchronous `O_DIRECT` request the sensor could not track.
+    pub const DIO_UNTRACKED: u16 = 13;
+    /// An asynchronous `O_DIRECT` read's completion, bound to its request.
+    pub const DIO_READ_COMPLETE: u16 = 14;
     pub const VFS_UNLINK: u16 = 20;
     pub const VFS_RENAME: u16 = 21;
     pub const VFS_LINK: u16 = 22;
@@ -546,6 +571,9 @@ impl SensorRecord {
     pub const NAMED_FIFO: u32 = 0x4_0000;
     /// The `flags` bit of a splice or copy whose source is a named FIFO.
     pub const SRC_NAMED_FIFO: u32 = 0x8_0000;
+    /// The `flags` bit of a completion that ran in a task outside the
+    /// submitter's thread group (`R_OFF_TASK`).
+    pub const OFF_TASK: u32 = 0x10_0000;
 
     /// Whether the call was a stacked filesystem's own.
     #[must_use]
@@ -610,10 +638,30 @@ const S_IFMT: u32 = 0o170_000;
 const S_IFSOCK: u32 = 0o140_000;
 const S_IFIFO: u32 = 0o010_000;
 
+const S_IFCHR: u32 = 0o020_000;
+const S_IFBLK: u32 = 0o060_000;
+
 /// Whether `mode` is a pipe, FIFO or socket: an end of a channel, whose
 /// bytes change no file and are no file's content.
 const fn is_stream(mode: u32) -> bool {
     matches!(mode & S_IFMT, S_IFSOCK | S_IFIFO)
+}
+
+/// The file a content write names (bn-28xt): its object, the mount it was
+/// reached through (`a3`), and for a write through a descriptor to a
+/// device node, the device number in the high 32 bits of `a2`.
+fn written(r: &SensorRecord) -> Option<FileRef> {
+    let through_descriptor = matches!(r.kind, k::VFS_WRITE | k::VFS_WRITEV | k::DIO_COMPLETE);
+    let device = matches!(r.mode & S_IFMT, S_IFCHR | S_IFBLK);
+    Some(FileRef {
+        object: ObjectId {
+            sb: r.dev,
+            ino: r.ino,
+        },
+        mount: (r.a3 != 0).then_some(r.a3),
+        rdev: (through_descriptor && device).then_some(r.a2 >> 32),
+        instance: None,
+    })
 }
 
 /// What `r` means: see the module documentation, "Judging".
@@ -630,7 +678,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
     let object = file(r.dev, r.ino, 0);
     let write = |op| {
         Meaning::Effect(Effect::Write {
-            object,
+            object: written(r),
             op,
             result: r.ret,
         })
@@ -651,7 +699,11 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
     let stream_dest = is_stream(r.mode);
     let copy = |op| match (r.flags & SensorRecord::SRC_STREAM != 0, stream_dest) {
         (true, true) => Meaning::Note,
-        (true, false) => write(WriteOp::Write),
+        (true, false) => Meaning::Effect(Effect::Write {
+            object,
+            op: WriteOp::Write,
+            result: r.ret,
+        }),
         (false, _) => Meaning::Effect(Effect::Copy {
             op,
             source: file(r.a2, r.a3, r.a1),
@@ -670,7 +722,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         k::VFS_WRITE | k::VFS_WRITEV | k::VFS_READ | k::VFS_READV if is_stream(r.mode) => {
             Meaning::Note
         }
-        k::VFS_WRITE | k::VFS_WRITEV => write(WriteOp::Write),
+        k::VFS_WRITE | k::VFS_WRITEV | k::DIO_COMPLETE => write(WriteOp::Write),
         k::DO_TRUNCATE => write(WriteOp::Truncate),
         k::VFS_FALLOCATE => write(WriteOp::Fallocate),
         k::DO_SPLICE => copy(CopyOp::Splice),
@@ -684,7 +736,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         k::VFS_MKDIR => meta(MetaOp::Mkdir),
         k::VFS_SETXATTR | k::VFS_REMOVEXATTR => meta(MetaOp::Xattr),
         k::NOTIFY_CHANGE => meta(MetaOp::Attributes),
-        k::VFS_READ | k::VFS_READV => Meaning::Effect(Effect::Read {
+        k::VFS_READ | k::VFS_READV | k::DIO_READ_COMPLETE => Meaning::Effect(Effect::Read {
             source: file(r.dev, r.ino, r.a3),
             result: r.ret,
         }),
@@ -713,7 +765,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         | k::INET_CONNECT
         | k::UNIX_PEER
         | k::TASK_NEW => Meaning::Note,
-        k::TASK_REFUSED | k::TASK_UNSTAGED => Meaning::Incident,
+        k::TASK_REFUSED | k::TASK_UNSTAGED | k::DIO_UNTRACKED => Meaning::Incident,
         _ => Meaning::Untranslated,
     }
 }

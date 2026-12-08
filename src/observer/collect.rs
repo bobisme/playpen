@@ -118,6 +118,8 @@ pub const EV_MAGIC: u32 = 0x5050_5345;
 /// The record kinds the sensor writes (`K_*` in the sensor).
 pub const KINDS: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, // file content
+    12, 13, 14, // asynchronous direct I/O completions (bn-28xt)
+    19, // the fsync oracle of test builds (bn-28xt)
     20, 21, 22, 23, 24, 25, 26, 27, 28, // file metadata
     29, // an overlay inode's upper inode
     40, 41, // reads

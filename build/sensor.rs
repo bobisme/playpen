@@ -60,14 +60,25 @@ pub const INPUTS: &[&str] = &[
 ///   whose read records lack the inode number
 ///   (`SENSOR_PLANT_ZERO_READ_INODE`) into `out/sensor_zero_read_inode.bpf.o`,
 ///   and one whose exec records name only the final file
-///   (`SENSOR_PLANT_FINAL_ONLY`) into `out/sensor_final_only.bpf.o`; and
+///   (`SENSOR_PLANT_FINAL_ONLY`) into `out/sensor_final_only.bpf.o`;
 ///   two more for the peer and FIFO tests (bn-14b9): one that binds a
 ///   stream send to its thread's last connection instead of its socket's
 ///   (`SENSOR_PLANT_THREAD_CONNECT`) into
 ///   `out/sensor_thread_connect.bpf.o`, and one that writes no `K_FIFO`
-///   record (`SENSOR_PLANT_NO_FIFO`) into `out/sensor_no_fifo.bpf.o`.
+///   record (`SENSOR_PLANT_NO_FIFO`) into `out/sensor_no_fifo.bpf.o`;
+/// - for `tests/guest_writes.rs` (bn-28xt): the sensor with the fsync
+///   oracle, which records the file ext4's fsync was called on and holds
+///   each fsync after its entry read (`SENSOR_FSYNC_ORACLE`), into
+///   `out/sensor_fsync_oracle.bpf.o`, and with it a sensor whose fsync
+///   exit names the entry's file whatever the call synced
+///   (`SENSOR_PLANT_FSYNC_ENTRY_ONLY`) into
+///   `out/sensor_fsync_entry_only.bpf.o`; a sensor that can track one
+///   asynchronous direct I/O request at a time (`DIO_ENTRIES=1`) into
+///   `out/sensor_dio1.bpf.o`; and one that can hand over one completion
+///   at a time and holds each (`DIO_DONE_ENTRIES=1`, `SENSOR_DIO_HOLD`)
+///   into `out/sensor_dio_done1.bpf.o`.
 ///
-/// The sensor refuses each of those eight defines without `SENSOR_TEST`
+/// The sensor refuses each of those thirteen defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors
@@ -137,6 +148,26 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         (
             &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_FIFO"][..],
             "sensor_no_fifo.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DSENSOR_FSYNC_ORACLE"][..],
+            "sensor_fsync_oracle.bpf.o",
+        ),
+        (
+            &[
+                "-DSENSOR_TEST",
+                "-DSENSOR_FSYNC_ORACLE",
+                "-DSENSOR_PLANT_FSYNC_ENTRY_ONLY",
+            ][..],
+            "sensor_fsync_entry_only.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DDIO_ENTRIES=1"][..],
+            "sensor_dio1.bpf.o",
+        ),
+        (
+            &["-DSENSOR_TEST", "-DDIO_DONE_ENTRIES=1", "-DSENSOR_DIO_HOLD"][..],
+            "sensor_dio_done1.bpf.o",
         ),
     ] {
         compile(root, sensor, defines, &out.join(name))?;

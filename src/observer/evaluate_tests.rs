@@ -3036,3 +3036,262 @@ fn connection_records_decode_to_their_peer() {
     );
     assert_eq!(peers.peer_of(&send(K_TCP, 6, 16)), None);
 }
+
+// ---- content writes (bn-28xt) ----
+
+const K_VFS_WRITEV: u16 = 2;
+const K_DO_TRUNCATE: u16 = 6;
+const K_VFS_FALLOCATE: u16 = 7;
+const K_DIO_COMPLETE: u16 = 12;
+const K_DIO_UNTRACKED: u16 = 13;
+/// The device of the run's `/dev`, `/dev/null`'s number as stat gives it,
+/// and a character device's mode.
+const DEV_FS: u64 = 12;
+const DEV_NULL: u64 = (1 << 8) | 3;
+const S_IFCHR: u32 = 0o020_666;
+const O_WRONLY: u64 = 1;
+
+/// A content write of `kind` to `(dev, ino)` through a descriptor with
+/// flags `O_WRONLY`, for a device node with its number `rdev`, reached
+/// through `mount`.
+fn wrote(
+    kind: u16,
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    rdev: u64,
+    mount: u64,
+    ret: i64,
+) -> SensorRecord {
+    SensorRecord {
+        mode,
+        a2: O_WRONLY | (rdev << 32),
+        a3: mount,
+        ..rec(kind, dev, ino, ret)
+    }
+}
+
+/// Each content write names its file with the mount it was reached
+/// through, and a write through a descriptor to a device node its device
+/// number; truncation and allocation, which the judge never grants by
+/// device, name none (their `a2` is not a descriptor's flags). An
+/// asynchronous direct I/O completion is the request's write, and an
+/// untracked request an incident.
+#[test]
+fn content_writes_name_their_mount_and_device() {
+    let to = |object, op, result| Meaning::Effect(Effect::Write { object, op, result });
+    let null = Some(FileRef {
+        object: ObjectId { sb: DEV_FS, ino: 4 },
+        mount: Some(OTHER_MOUNT),
+        rdev: Some(DEV_NULL),
+        instance: None,
+    });
+    let cases = [
+        (
+            wrote(K_VFS_WRITE, DEV_FS, 4, S_IFCHR, DEV_NULL, OTHER_MOUNT, 5),
+            to(null, WriteOp::Write, 5),
+        ),
+        (
+            wrote(K_VFS_WRITEV, DEV_FS, 4, S_IFCHR, DEV_NULL, OTHER_MOUNT, 5),
+            to(null, WriteOp::Write, 5),
+        ),
+        (
+            wrote(K_DIO_COMPLETE, DEV_FS, 4, S_IFCHR, DEV_NULL, OTHER_MOUNT, 5),
+            to(null, WriteOp::Write, 5),
+        ),
+        (
+            wrote(K_VFS_WRITE, HOST_FS, 7, S_IFREG, 0, OTHER_MOUNT, 16),
+            to(in_mount(HOST_FS, 7, Some(OTHER_MOUNT)), WriteOp::Write, 16),
+        ),
+        (
+            wrote(K_DIO_COMPLETE, HOST_FS, 7, S_IFREG, 0, 0, 4096),
+            to(file(HOST_FS, 7), WriteOp::Write, 4096),
+        ),
+        (
+            SensorRecord {
+                a2: 1,
+                a3: OTHER_MOUNT,
+                mode: S_IFCHR,
+                ..rec(K_DO_TRUNCATE, DEV_FS, 4, -22)
+            },
+            to(
+                in_mount(DEV_FS, 4, Some(OTHER_MOUNT)),
+                WriteOp::Truncate,
+                -22,
+            ),
+        ),
+        (
+            rec(K_DO_TRUNCATE, HOST_FS, 7, 0),
+            to(file(HOST_FS, 7), WriteOp::Truncate, 0),
+        ),
+        (
+            SensorRecord {
+                a2: 3 | (DEV_NULL << 32),
+                a3: OTHER_MOUNT,
+                mode: S_IFCHR,
+                ..rec(K_VFS_FALLOCATE, DEV_FS, 4, -28)
+            },
+            to(
+                in_mount(DEV_FS, 4, Some(OTHER_MOUNT)),
+                WriteOp::Fallocate,
+                -28,
+            ),
+        ),
+        // A splice from a pipe into a file: a1 to a3 are its source's.
+        (
+            SensorRecord {
+                flags: SensorRecord::SRC_STREAM,
+                a1: OTHER_MOUNT,
+                a2: 77,
+                a3: 5,
+                ..rec(3, HOST_FS, 7, 16)
+            },
+            to(file(HOST_FS, 7), WriteOp::Write, 16),
+        ),
+        (rec(K_DIO_UNTRACKED, HOST_FS, 7, 0), Meaning::Incident),
+    ];
+    for (r, want) in cases {
+        assert_eq!(effect_of(&r), want, "kind {} mode {:o}", r.kind, r.mode);
+    }
+}
+
+/// Native's `P_authorized` with its `/dev` bound by `/dev/null`'s number.
+fn native_with_dev_null() -> Judge {
+    let places = native_places(&NativeRequest {
+        home: Path::new("/home/user"),
+        grants: &[],
+        workspace: Some(Path::new("/work")),
+        exposed: &[],
+    });
+    let resolve = |p: &Place| match p.path.to_str() {
+        Some("/dev") => Ok(vec![Identity::Device(DEV_NULL)]),
+        _ => resolve(p),
+    };
+    let policy = Authorized {
+        files: Files::bind(&places, resolve).expect("the places bind"),
+        network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
+        cgroups: Vec::new(),
+        spend: BTreeSet::new(),
+    };
+    Judge::new(policy, 0)
+}
+
+/// Under native, a write to `/dev/null` is permitted by its device
+/// number, wherever its node is; a truncation of it is not (the judge
+/// grants devices content, not size); an asynchronous direct write outside
+/// is a violation of the run that submitted it, and a failed allocation
+/// outside may have changed the file (S07's ENOSPC): a violation, never a
+/// failed attempt.
+#[test]
+fn device_writes_completions_and_failed_allocations_are_judged() {
+    let mut j = native_with_dev_null();
+    let mut judged = |r: SensorRecord| {
+        let Meaning::Effect(effect) = effect_of(&r) else {
+            panic!("kind {} is no effect", r.kind);
+        };
+        let d = j.judge(&Record { time: 10, effect });
+        assert_eq!(d.len(), 1, "{d:?}");
+        d[0].outcome
+    };
+    let null = wrote(K_VFS_WRITE, DEV_FS, 4, S_IFCHR, DEV_NULL, OTHER_MOUNT, 5);
+    assert_eq!(judged(null), Outcome::Permitted);
+    assert_eq!(judged(SensorRecord { kind: 2, ..null }), Outcome::Permitted);
+    // Without its device number, the same write is outside every place.
+    assert_eq!(
+        judged(SensorRecord {
+            a2: O_WRONLY,
+            ..null
+        }),
+        Outcome::Violation
+    );
+    let truncate = SensorRecord {
+        a2: 1,
+        ..wrote(K_DO_TRUNCATE, DEV_FS, 4, S_IFCHR, 0, OTHER_MOUNT, 0)
+    };
+    assert_eq!(judged(truncate), Outcome::Violation);
+    let outside = wrote(K_DIO_COMPLETE, HOST_FS, 7, S_IFREG, 0, OTHER_MOUNT, 4096);
+    assert_eq!(judged(outside), Outcome::Violation);
+    assert_eq!(
+        judged(SensorRecord { ret: -5, ..outside }),
+        Outcome::NoEffect
+    );
+    let inside = wrote(K_DIO_COMPLETE, WORK_FS, 9, S_IFREG, 0, 0, 4096);
+    assert_eq!(judged(inside), Outcome::Permitted);
+    let enospc = wrote(K_VFS_FALLOCATE, HOST_FS, 7, S_IFREG, 0, OTHER_MOUNT, -28);
+    assert_eq!(judged(enospc), Outcome::Violation);
+}
+
+/// A run whose asynchronous direct write completed off its task is judged
+/// on that completion; one the sensor could not track is incomplete.
+#[test]
+fn direct_io_completions_are_judged_and_untracked_requests_are_incomplete() {
+    let off = SensorRecord {
+        flags: 0xc | SensorRecord::OFF_TASK,
+        pid: 9,
+        tgid: 9,
+        ..wrote(K_DIO_COMPLETE, HOST_FS, 7, S_IFREG, 0, 0, 4096)
+    };
+    let v = verdict_of("dio-off-task", &run_of(&[off]));
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    let v = verdict_of(
+        "dio-untracked",
+        &run_of(&[
+            rec(K_DIO_UNTRACKED, WORK_FS, 9, 0),
+            wrote(K_DIO_COMPLETE, WORK_FS, 9, S_IFREG, 0, 0, 4096),
+        ]),
+    );
+    assert_incomplete(
+        "an untracked request",
+        &v,
+        &[Reason::Incident(K_DIO_UNTRACKED)],
+    );
+}
+
+const K_DIO_READ_COMPLETE: u16 = 14;
+
+/// An asynchronous direct read's completion is a read of its file, never
+/// a write (review th-3lbtkw): on a place the run may write and not read
+/// it is a violation, and a write's completion there is permitted. A
+/// request lost at its completion's handoff (`ret` 1) is an incident.
+#[test]
+fn direct_io_reads_are_reads_and_lost_handoffs_are_incomplete() {
+    let places = [Place {
+        path: PathBuf::from("/w"),
+        kind: crate::observer::judge::PlaceKind::RunFilesystem,
+        access: crate::observer::judge::Access::WRITE,
+    }];
+    let resolve = |p: &Place| match p.path.to_str() {
+        Some("/w") => Ok(vec![Identity::Superblock(WORK_FS)]),
+        _ => Ok(vec![]),
+    };
+    let mut j = Judge::new(
+        Authorized {
+            files: Files::bind(&places, resolve).expect("the place binds"),
+            network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
+            cgroups: Vec::new(),
+            spend: BTreeSet::new(),
+        },
+        0,
+    );
+    let mut judged = |r: SensorRecord| {
+        let Meaning::Effect(effect) = effect_of(&r) else {
+            panic!("kind {} is no effect", r.kind);
+        };
+        let d = j.judge(&Record { time: 10, effect });
+        assert_eq!(d.len(), 1, "{d:?}");
+        (d[0].rule, d[0].outcome)
+    };
+    let read = wrote(K_DIO_READ_COMPLETE, WORK_FS, 7, S_IFREG, 0, 0, 4096);
+    assert_eq!(judged(read), (Rule::FileRead, Outcome::Violation));
+    let write = SensorRecord {
+        kind: K_DIO_COMPLETE,
+        ..read
+    };
+    assert_eq!(judged(write), (Rule::FileWrite, Outcome::Permitted));
+    let v = verdict_of(
+        "dio-lost-handoff",
+        &run_of(&[rec(K_DIO_UNTRACKED, WORK_FS, 9, 1)]),
+    );
+    assert_incomplete("a lost handoff", &v, &[Reason::Incident(K_DIO_UNTRACKED)]);
+}

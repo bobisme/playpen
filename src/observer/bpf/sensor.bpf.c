@@ -50,6 +50,7 @@ char LICENSE[] SEC("license") = "GPL";
 enum {
 	K_VFS_WRITE = 1, K_VFS_WRITEV, K_DO_SPLICE, K_SPLICE_DIRECT, K_COPY_FILE_RANGE, K_DO_TRUNCATE,
 	K_VFS_FALLOCATE, K_FSYNC_ENTRY, K_FSYNC, K_FDATASYNC_ENTRY, K_FDATASYNC,
+	K_DIO_COMPLETE = 12, K_DIO_UNTRACKED, K_DIO_READ_COMPLETE, K_TEST_SYNCED = 19, // bn-28xt; 19 only in test builds
 	K_VFS_UNLINK = 20, K_VFS_RENAME, K_VFS_LINK, K_VFS_SYMLINK, K_VFS_MKNOD, K_VFS_MKDIR, K_VFS_SETXATTR,
 	K_VFS_REMOVEXATTR, K_NOTIFY_CHANGE, K_OVL_UPPER,
 	K_VFS_READ = 40, K_VFS_READV,
@@ -82,6 +83,7 @@ struct ev {
 #define R_SRC_STREAM 0x20000 // a splice or copy whose source is a pipe, FIFO or socket, not a file
 #define R_NAMED_FIFO 0x40000 // the object is a named FIFO: on a filesystem, not pipefs
 #define R_SRC_NAMED_FIFO 0x80000 // a splice or copy whose source is a named FIFO
+#define R_OFF_TASK 0x100000 // a completion that ran in a task outside the submitter's thread group
 
 // Per-run counters outside the ring (S08): index = run.
 struct rcnt {
@@ -244,9 +246,12 @@ struct {
 	__type(value, u64);
 } unix_peer SEC(".maps");
 
-// The file an fsync or fdatasync names, read from the descriptor table at entry (S07).
+// The file an fsync or fdatasync names, read from the descriptor table at entry (S07), and the
+// first file the call wrote back (the witness, bn-28xt): see fsync_exit.
 struct fsync_obj {
-	u64 dev, ino;
+	u64 file, dev, ino;
+	u64 wfile, wdev, wino;
+	u32 mode, witnessed;
 };
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -531,21 +536,49 @@ static __always_inline void fifo_end(struct file *f, s64 ret, u64 dir)
 
 // ---- file content (14.17: written, durable after fsync) ----
 
-// a2: the descriptor's flags, for O_SYNC and O_DSYNC.
+// A device number as stat(2) gives it (new_encode_dev), from the kernel's dev_t.
+static __always_inline u64 dev_enc(u32 d)
+{
+	u32 major = d >> 20, minor = d & 0xfffff;
+	return (minor & 0xff) | (major << 8) | ((u64)(minor & ~0xffu) << 12);
+}
+
+// A written file's descriptor flags (O_SYNC, O_DSYNC, O_DIRECT) in the low 32 bits, and for a device
+// node its device number (i_rdev, as stat gives it) in the high 32: the judge grants a device's
+// content by its number (/dev/null), not by the filesystem the node is on (bn-28xt).
+static __always_inline u64 wflags(struct file *f)
+{
+	if (!f)
+		return 0;
+	u64 v = (u32)BPF_CORE_READ(f, f_flags);
+	struct inode *i = finode(f);
+	u32 fmt = i ? BPF_CORE_READ(i, i_mode) & 0170000 : 0;
+	if (fmt == 0020000 /* S_IFCHR */ || fmt == 0060000 /* S_IFBLK */)
+		v |= dev_enc(BPF_CORE_READ(i, i_rdev)) << 32;
+	return v;
+}
+
+// Content writes name their file (dev, ino, mode), the result, and in a3 the mount the file was
+// reached through (bn-28xt). a1: the length asked for; a2: wflags.
 SEC("fexit/vfs_write")
 int BPF_PROG(x_vfs_write, struct file *file, const char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
+	if (!cur_origin()) // the reads below only for a run task
+		return 0;
 	fifo_end(file, ret, FIFO_IN);
-	emit(K_VFS_WRITE, ret, count, file ? BPF_CORE_READ(file, f_flags) : 0, 0, finode(file));
+	emit(K_VFS_WRITE, ret, count, wflags(file), mnt_of(file), finode(file));
 	return 0;
 }
 
+// a1: the vector count in the low 32 bits, the call's RWF_* flags in the high 32.
 SEC("fexit/vfs_writev")
 int BPF_PROG(x_vfs_writev, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
+	if (!cur_origin())
+		return 0;
 	fifo_end(file, ret, FIFO_IN);
-	emit(K_VFS_WRITEV, ret, vlen, file ? BPF_CORE_READ(file, f_flags) : 0, flags, finode(file));
+	emit(K_VFS_WRITEV, ret, (u32)vlen | ((u64)(u32)flags << 32), wflags(file), mnt_of(file), finode(file));
 	return 0;
 }
 
@@ -604,45 +637,126 @@ SEC("fexit/do_truncate")
 int BPF_PROG(x_do_truncate, struct mnt_idmap *idmap, struct dentry *dentry, loff_t length,
 	     unsigned int time_attrs, struct file *filp, int ret)
 {
-	emit(K_DO_TRUNCATE, ret, length, filp ? 1 : 0, 0, BPF_CORE_READ(dentry, d_inode));
+	emit(K_DO_TRUNCATE, ret, length, filp ? 1 : 0, mnt_of(filp), BPF_CORE_READ(dentry, d_inode));
 	return 0;
 }
 
+// a1: the length asked for, a2: the mode.
 SEC("fexit/vfs_fallocate")
 int BPF_PROG(x_vfs_fallocate, struct file *file, int mode, loff_t offset, loff_t len, int ret)
 {
-	emit(K_VFS_FALLOCATE, ret, len, mode, offset, finode(file));
+	emit(K_VFS_FALLOCATE, ret, len, mode, mnt_of(file), finode(file));
 	return 0;
 }
 
 // fsync(2) reaches neither vfs_fsync nor vfs_fsync_range as a function on 7.3.6 (S07): the syscall
-// wrappers, with the file read from the descriptor table at entry.
+// wrappers, which have only the descriptor number. Another thread can close that descriptor and put
+// another file at its number while the call runs (S07, "Not covered"), so the file is read three times
+// (bn-28xt): from the descriptor table at entry; as the witness, the first file the call writes back
+// (fentry/file_write_and_wait_range, which ext4, xfs, f2fs and the generic fsync call on the file
+// they sync before anything else); and from the descriptor table again at exit. The exit record names
+// a file (dev, ino, mode) only when all three agree; that is the only record a durability claim may
+// rest on (14.12). A swap before the call took the file shows at the witness; a swap and a swap back
+// can show the entry's file again at exit, but not at the witness, which is the file synced. A
+// filesystem that writes nothing back for fsync (tmpfs) has no witness, and no durability to claim.
+// The exit record's a1 is the descriptor, a2 what disagreed (FS_*). The entry record names no
+// object: a2 and a3 are the entry read's device and inode.
+#define FS_NO_ENTRY 1        // no entry read: a full map, or the entry program skipped
+#define FS_NO_WITNESS 2      // the call wrote back no file
+#define FS_WITNESS_DIFFERS 4 // it wrote back another file than the entry read named
+#define FS_EXIT_DIFFERS 8    // the descriptor named another file at exit
+#if defined(SENSOR_PLANT_FSYNC_ENTRY_ONLY) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_FSYNC_ENTRY_ONLY is for test builds"
+#endif
 static __always_inline void fsync_entry(u32 kind, struct pt_regs *regs)
 {
 	if (!cur_origin())
 		return;
 	u64 key = bpf_get_current_pid_tgid();
-	struct inode *i = finode(fd_file(BPF_CORE_READ(regs, di)));
-	struct fsync_obj v = {};
+	struct file *f = fd_file(BPF_CORE_READ(regs, di));
+	struct inode *i = finode(f);
+	struct fsync_obj v = {.file = (u64)f};
 	if (i) {
 		v.dev = sb_dev(BPF_CORE_READ(i, i_sb));
 		v.ino = BPF_CORE_READ(i, i_ino);
+		v.mode = BPF_CORE_READ(i, i_mode);
 	}
 	bpf_map_update_elem(&fsync_file, &key, &v, BPF_ANY);
 	emit(kind, 0, BPF_CORE_READ(regs, di), v.dev, v.ino, NULL);
+#ifdef SENSOR_FSYNC_ORACLE
+	// The race test's builds hold the call here, between the entry read and the call's own
+	// descriptor lookup, so a swap of the descriptor lands in that window too.
+	bpf_loop(1 << 16, test_spin, NULL, 0);
+#endif
 }
 
+// The witness: only inside an fsync or fdatasync of a run task (an entry read is stashed for the
+// thread), and only the call's first.
+SEC("fentry/file_write_and_wait_range")
+int BPF_PROG(n_file_write_and_wait_range, struct file *file, loff_t start, loff_t end)
+{
+	u64 key = bpf_get_current_pid_tgid();
+	struct fsync_obj *v = bpf_map_lookup_elem(&fsync_file, &key);
+	if (!v || v->witnessed)
+		return 0;
+	struct inode *i = finode(file);
+	v->wfile = (u64)file;
+	v->wdev = i ? sb_dev(BPF_CORE_READ(i, i_sb)) : 0;
+	v->wino = inode_id(i);
+	v->witnessed = 1;
+	return 0;
+}
+
+// With SENSOR_PLANT_FSYNC_ENTRY_ONLY (test builds), the exit names the entry read's file whatever
+// the witness and the exit read say, as before bn-28xt.
 static __always_inline void fsync_exit(u32 kind, struct pt_regs *regs, long ret)
 {
 	u64 key = bpf_get_current_pid_tgid();
 	struct fsync_obj *v = bpf_map_lookup_elem(&fsync_file, &key);
-	struct fsync_obj o = {};
+	struct fsync_obj s = {};
+	u64 why = 0;
 	if (v) {
-		o = *v;
+		s = *v;
 		bpf_map_delete_elem(&fsync_file, &key);
+	} else {
+		why |= FS_NO_ENTRY;
 	}
-	emit(kind, ret, BPF_CORE_READ(regs, di), o.dev, o.ino, NULL);
+	struct file *f = fd_file(BPF_CORE_READ(regs, di));
+	struct inode *i = finode(f);
+	u64 xdev = i ? sb_dev(BPF_CORE_READ(i, i_sb)) : 0, xino = inode_id(i);
+	if (!s.witnessed)
+		why |= FS_NO_WITNESS;
+	else if (s.wfile != s.file || s.wdev != s.dev || s.wino != s.ino)
+		why |= FS_WITNESS_DIFFERS;
+	if ((u64)f != s.file || xdev != s.dev || xino != s.ino)
+		why |= FS_EXIT_DIFFERS;
+	struct obj o = {};
+#ifdef SENSOR_PLANT_FSYNC_ENTRY_ONLY
+	if (v) {
+#else
+	if (!why) {
+#endif
+		o.dev = s.dev;
+		o.ino = s.ino;
+		o.mode = s.mode;
+	}
+	emit_obj(kind, ret, BPF_CORE_READ(regs, di), why, 0, o);
 }
+
+// With SENSOR_FSYNC_ORACLE (test builds), the file ext4's fsync was called on, as a K_TEST_SYNCED
+// record of the task: the ground truth the fsync race test checks each named file against. Those
+// builds also hold each fsync after its entry read (fsync_entry).
+#if defined(SENSOR_FSYNC_ORACLE) && !defined(SENSOR_TEST)
+#error "SENSOR_FSYNC_ORACLE is for test builds"
+#endif
+#ifdef SENSOR_FSYNC_ORACLE
+SEC("fentry/ext4_sync_file")
+int BPF_PROG(t_ext4_sync_file, struct file *file, loff_t start, loff_t end, int datasync)
+{
+	emit(K_TEST_SYNCED, 0, datasync, 0, 0, finode(file));
+	return 0;
+}
+#endif
 
 SEC("fentry/__x64_sys_fsync")
 int BPF_PROG(n_sys_fsync, struct pt_regs *regs)
@@ -669,6 +783,171 @@ SEC("fexit/__x64_sys_fdatasync")
 int BPF_PROG(x_sys_fdatasync, struct pt_regs *regs, long ret)
 {
 	fsync_exit(K_FDATASYNC, regs, ret);
+	return 0;
+}
+
+// ---- asynchronous O_DIRECT completions (bn-28xt) ----
+
+// An asynchronous O_DIRECT request (a kiocb with ki_complete: kernel AIO, io_uring) can complete
+// outside the task that submitted it: in a workqueue's kworker, or in an interrupt over whatever task
+// ran. S07 produced none such, and observed-native refuses both interfaces (14.17); this binds one by
+// its request if one reaches the sensor anyway. A run task's request is tracked from its submission
+// to iomap's direct I/O (__iomap_dio_rw, which iomap_dio_rw calls and btrfs calls itself; hooking
+// both would track each request twice), keyed by its kiocb,
+// with the submitter's origin, the file and the direction (iomap serves reads too). Wherever
+// iomap_dio_complete then runs, it emits one record into the submitter's run: K_DIO_COMPLETE for a
+// write, K_DIO_READ_COMPLETE for a read; the file, the result, a1 the submitter's thread, a2 and a3
+// as for vfs_write, and R_OFF_TASK when the completing task is not of the submitter's thread group.
+// A request the sensor cannot track is a K_DIO_UNTRACKED record of the submitter's run, an
+// incident: its completion could not be tied to it, and the run is incomplete. That is a full
+// request map at submission (result 0), or a full completion map at iomap_dio_complete's entry
+// (result 1), where the request is dropped. A synchronous O_DIRECT write or read is not tracked: it
+// completes before its own vfs_write, vfs_writev, vfs_read or vfs_readv returns, which records it.
+// On Linux 7.3 an asynchronous read of at most one block within the file takes iomap's simple path
+// (__iomap_dio_read_simple), which none of these hooks sees and older kernels lack: such a read is
+// not recorded; observed-native refuses kernel AIO and io_uring, its only submitters. Test builds
+// may name smaller maps (DIO_ENTRIES, DIO_DONE_ENTRIES) and hold each completion after its handoff
+// (SENSOR_DIO_HOLD), with SENSOR_TEST only.
+#if (defined(DIO_ENTRIES) || defined(DIO_DONE_ENTRIES) || defined(SENSOR_DIO_HOLD)) &&                 \
+	!defined(SENSOR_TEST)
+#error "DIO_ENTRIES, DIO_DONE_ENTRIES and SENSOR_DIO_HOLD are for test builds"
+#endif
+#ifndef DIO_ENTRIES
+#define DIO_ENTRIES 4096
+#endif
+#ifndef DIO_DONE_ENTRIES
+#define DIO_DONE_ENTRIES DIO_ENTRIES
+#endif
+#define EIOCBQUEUED 529
+
+struct dio_req {
+	struct origin o;
+	u64 tgid, tid, dev, ino, mnt, wflags;
+	u32 mode, read;
+};
+
+// Requests in flight: kiocb -> the request.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, DIO_ENTRIES);
+	__type(key, u64);
+	__type(value, struct dio_req);
+} dio_req SEC(".maps");
+
+// Requests being completed, from iomap_dio_complete's entry (the dio is freed by its exit): dio ->
+// the request.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, DIO_DONE_ENTRIES);
+	__type(key, u64);
+	__type(value, struct dio_req);
+} dio_done SEC(".maps");
+
+static __always_inline void dio_submit(struct kiocb *iocb, struct iov_iter *iter)
+{
+	struct origin *o = cur_origin();
+	if (!o || !iocb || !BPF_CORE_READ(iocb, ki_complete))
+		return;
+	struct file *f = BPF_CORE_READ(iocb, ki_filp);
+	struct inode *i = finode(f);
+	u64 id = bpf_get_current_pid_tgid();
+	struct dio_req r = {.o = *o, .tgid = id >> 32, .tid = (u32)id, .mnt = mnt_of(f), .wflags = wflags(f)};
+	// The iterator is the data's source for a write (ITER_SOURCE), its destination for a read.
+	r.read = !BPF_CORE_READ(iter, data_source);
+	if (i) {
+		r.dev = sb_dev(BPF_CORE_READ(i, i_sb));
+		r.ino = BPF_CORE_READ(i, i_ino);
+		r.mode = BPF_CORE_READ(i, i_mode);
+	}
+	u64 k = (u64)iocb;
+	if (bpf_map_update_elem(&dio_req, &k, &r, BPF_ANY))
+		emit(K_DIO_UNTRACKED, 0, r.tid, r.wflags, r.mnt, i);
+}
+
+// A request that did not queue (it completed in the call, failed, or fell back to buffered I/O) is not
+// in flight: a completion in the call has taken it already.
+static __always_inline void dio_submitted(struct kiocb *iocb, long ret)
+{
+	if (ret == -EIOCBQUEUED)
+		return;
+	u64 k = (u64)iocb;
+	bpf_map_delete_elem(&dio_req, &k);
+}
+
+SEC("fentry/__iomap_dio_rw")
+int BPF_PROG(n___iomap_dio_rw, struct kiocb *iocb, struct iov_iter *iter)
+{
+	dio_submit(iocb, iter);
+	return 0;
+}
+
+// __iomap_dio_rw returns the dio for its caller to complete, an error pointer, or NULL.
+SEC("fexit/__iomap_dio_rw")
+int BPF_PROG(x___iomap_dio_rw, struct kiocb *iocb, struct iov_iter *iter, const struct iomap_ops *ops,
+	     const struct iomap_dio_ops *dops, unsigned int dio_flags, void *private, size_t done_before,
+	     struct iomap_dio *ret)
+{
+	long r = (long)ret;
+	if (!ret || (r < 0 && r > -4096))
+		dio_submitted(iocb, ret ? r : 0);
+	return 0;
+}
+
+SEC("fentry/iomap_dio_complete")
+int BPF_PROG(n_iomap_dio_complete, struct iomap_dio *dio)
+{
+	u64 k = (u64)BPF_CORE_READ(dio, iocb);
+	struct dio_req *r = bpf_map_lookup_elem(&dio_req, &k);
+	if (!r)
+		return 0;
+	u64 d = (u64)dio;
+	if (bpf_map_update_elem(&dio_done, &d, r, BPF_ANY)) {
+		// The completion cannot be handed to the exit: the request is lost, and says so.
+		struct dio_req q = *r;
+		bpf_map_delete_elem(&dio_req, &k);
+		struct ev *e = reserve(K_DIO_UNTRACKED, &q.o, bpf_get_current_task_btf());
+		if (!e)
+			return 0;
+		e->ret = 1;
+		e->a1 = q.tid;
+		e->a2 = q.wflags;
+		e->a3 = q.mnt;
+		e->dev = q.dev;
+		e->ino = q.ino;
+		e->mode = q.mode;
+		bpf_ringbuf_submit(e, 0);
+		return 0;
+	}
+	bpf_map_delete_elem(&dio_req, &k);
+#ifdef SENSOR_DIO_HOLD
+	bpf_loop(1 << 18, test_spin, NULL, 0);
+#endif
+	return 0;
+}
+
+SEC("fexit/iomap_dio_complete")
+int BPF_PROG(x_iomap_dio_complete, struct iomap_dio *dio, ssize_t ret)
+{
+	u64 d = (u64)dio;
+	struct dio_req *p = bpf_map_lookup_elem(&dio_done, &d);
+	if (!p)
+		return 0;
+	struct dio_req q = *p;
+	bpf_map_delete_elem(&dio_done, &d);
+	struct task_struct *t = bpf_get_current_task_btf();
+	struct ev *e = reserve(q.read ? K_DIO_READ_COMPLETE : K_DIO_COMPLETE, &q.o, t);
+	if (!e)
+		return 0;
+	e->ret = ret;
+	e->a1 = q.tid;
+	e->a2 = q.wflags;
+	e->a3 = q.mnt;
+	e->dev = q.dev;
+	e->ino = q.ino;
+	e->mode = q.mode;
+	if ((u64)BPF_CORE_READ(t, tgid) != q.tgid)
+		e->flags |= R_OFF_TASK;
+	bpf_ringbuf_submit(e, 0);
 	return 0;
 }
 
