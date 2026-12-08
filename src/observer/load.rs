@@ -753,13 +753,35 @@ mod tests {
             "tp_btf/task_newtask",
             "lsm/task_free",
             "tp_btf/sched_process_exit",
+            "lsm/bpf",
+            "lsm/task_kill",
+            "lsm/ptrace_access_check",
+            "lsm/file_open",
+            "lsm/path_unlink",
+            "lsm/path_rename",
+            "lsm/path_truncate",
+            "lsm/path_link",
+            "lsm/path_mknod",
+            "lsm/path_mkdir",
+            "lsm/path_symlink",
+            "lsm/path_rmdir",
+            "lsm/file_set_fowner",
+            "lsm/file_free_security",
+            "lsm/file_send_sigiotask",
+            "lsm/file_fcntl",
+            "lsm/file_ioctl",
+            "lsm/file_ioctl_compat",
+            "lsm/file_truncate",
+            "lsm/file_permission",
+            "lsm/mmap_file",
+            "lsm/task_setpgid",
         ] {
             assert!(
                 sections.iter().any(|s| s == want),
                 "{want} missing from {sections:?}"
             );
         }
-        assert_eq!(specs.len(), 55, "{sections:?}");
+        assert_eq!(specs.len(), 77, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
@@ -773,13 +795,85 @@ mod tests {
     /// (`include/linux/lsm_hook_defs.h` on 7.3.6:
     /// `LSM_HOOK(void, LSM_RET_VOID, task_free, struct task_struct *task)`):
     /// no verdict reaches the program, and the kernel ignores its return.
-    const VOID_LSM_HOOKS: &[&str] = &["task_free"];
+    const VOID_LSM_HOOKS: &[&str] = &["task_free", "file_set_fowner", "file_free_security"];
 
     /// The LSM programs that may refuse, and the one form their refusal
     /// may take: it keeps an earlier denial (`ret`), and refuses with
     /// `-ENOMEM` only when there was none. `task_alloc` refuses a task
-    /// whose origin storage or lineage entry cannot be had (S06).
-    const REFUSING_LSM_PROGRAMS: &[(&str, &str)] = &[("task_alloc", "return ret ? ret : -ENOMEM")];
+    /// whose origin storage or lineage entry cannot be had (S06); each
+    /// guard program refuses with its counted `deny` (14.15, bn-37h7).
+    const REFUSING_LSM_PROGRAMS: &[(&str, &str)] = &[
+        ("task_alloc", "return ret ? ret : -ENOMEM"),
+        ("guard_bpf", "return ret ? ret : deny(GD_BPF)"),
+        ("guard_task_kill", "return ret ? ret : deny(GD_KILL)"),
+        ("guard_ptrace", "return ret ? ret : deny(GD_PTRACE)"),
+        ("guard_file_open", "return ret ? ret : deny(GD_OPEN)"),
+        ("guard_path_unlink", "return ret ? ret : deny(GD_UNLINK)"),
+        ("guard_path_rename", "return ret ? ret : deny(GD_RENAME)"),
+        (
+            "guard_path_truncate",
+            "return ret ? ret : deny(GD_TRUNCATE)",
+        ),
+        ("guard_path_link", "return ret ? ret : deny(GD_LINK)"),
+        ("guard_path_mknod", "return ret ? ret : deny(GD_MKNOD)"),
+        ("guard_path_mkdir", "return ret ? ret : deny(GD_MKDIR)"),
+        ("guard_path_symlink", "return ret ? ret : deny(GD_SYMLINK)"),
+        ("guard_path_rmdir", "return ret ? ret : deny(GD_RMDIR)"),
+        (
+            "guard_file_send_sigiotask",
+            "return ret ? ret : deny(GD_SIGIO)",
+        ),
+        ("guard_file_fcntl", "return ret ? ret : deny(GD_FCNTL)"),
+        ("guard_file_ioctl", "return ret ? ret : deny(GD_IOCTL)"),
+        (
+            "guard_file_ioctl_compat",
+            "return ret ? ret : deny(GD_IOCTL_COMPAT)",
+        ),
+        (
+            "guard_file_truncate",
+            "return ret ? ret : deny(GD_FILE_TRUNCATE)",
+        ),
+        (
+            "guard_file_permission",
+            "return ret ? ret : deny(GD_FILE_PERMISSION)",
+        ),
+        ("guard_mmap_file", "return ret ? ret : deny(GD_MMAP)"),
+        ("guard_task_setpgid", "return ret ? ret : deny(GD_SETPGID)"),
+    ];
+
+    /// `guard::COUNTERS` names the guard's programs in the order of the
+    /// sensor's `GD_*` slots, and each program counts in its own slot.
+    #[test]
+    fn the_guard_counters_name_each_program_by_its_slot() {
+        let start = SENSOR_SOURCE.find("\tGD_BPF,").expect("the GD_ enum");
+        let end = start + SENSOR_SOURCE[start..].find("GD_N").expect("GD_N");
+        let line = &SENSOR_SOURCE[start..end];
+        let slots: Vec<&str> = line
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(
+            slots.len(),
+            crate::observer::guard::COUNTERS.len(),
+            "{line}"
+        );
+        for (slot, name) in slots.iter().zip(crate::observer::guard::COUNTERS) {
+            let form = REFUSING_LSM_PROGRAMS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or_else(|| panic!("{name} has no refusal form"))
+                .1;
+            assert_eq!(form, format!("return ret ? ret : deny({slot})"), "{name}");
+        }
+        let specs = programs(SENSOR_OBJECT).expect("parse the sensor object");
+        for name in crate::observer::guard::COUNTERS {
+            assert!(
+                specs.iter().any(|s| s.name == name && s.kind == Kind::Lsm),
+                "{name} is not an lsm/ program of the object"
+            );
+        }
+    }
 
     /// A BPF LSM program on an int hook receives the verdict of the BPF
     /// programs before it as its last argument and replaces it with its

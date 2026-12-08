@@ -758,7 +758,12 @@ fn map_call<K, V>(
     Ok(())
 }
 
-fn map_update<K, V>(map: BorrowedFd<'_>, key: &K, value: &V, flags: u64) -> io::Result<()> {
+pub(super) fn map_update<K, V>(
+    map: BorrowedFd<'_>,
+    key: &K,
+    value: &V,
+    flags: u64,
+) -> io::Result<()> {
     map_call(
         BPF_MAP_UPDATE_ELEM,
         map,
@@ -768,7 +773,7 @@ fn map_update<K, V>(map: BorrowedFd<'_>, key: &K, value: &V, flags: u64) -> io::
     )
 }
 
-fn map_delete<K>(map: BorrowedFd<'_>, key: &K) -> io::Result<()> {
+pub(super) fn map_delete<K>(map: BorrowedFd<'_>, key: &K) -> io::Result<()> {
     map_call::<K, u8>(BPF_MAP_DELETE_ELEM, map, key, std::ptr::null(), 0)
 }
 

@@ -1,0 +1,404 @@
+//! The guard's registry: the inodes the sensor's guard protects from
+//! enrolled tasks (docs/sandbox-plan.md 14.15; bn-37h7).
+//!
+//! The guard is a set of BPF LSM programs in the sensor
+//! (`src/observer/bpf/sensor.bpf.c`, "the guard"). For a task with an
+//! origin, they refuse every `bpf()` command; a signal, a ptrace access
+//! or a signal through a file's owner (`F_SETOWN`, `F_SETOWN_EX`,
+//! `F_SETSIG`: `SIGIO`, `SIGURG`) toward a task outside the run of the
+//! task that set it, or of one that changed its signal or `O_ASYNC` (kept
+//! in `guard_fown`: the owner's run written only after the kernel set the
+//! owner, the signal's runs joined with a compare-and-swap, room made by
+//! the `fcntl` and `ioctl` programs, which refuse the command when the map
+//! has none; a record lost anyway is [`fown_lost`], which makes every run
+//! open meanwhile incomplete); an open, unlink, rename, truncate, link,
+//! mknod (and open with `O_CREAT`), mkdir, symlink or rmdir of a protected
+//! inode or of anything below a protected directory; and an `ftruncate`,
+//! read, write (also `fallocate`) or `mmap` of one through a descriptor
+//! the task already held, except a file the service handed to its run
+//! ([`allow`]: the probe's target). They also refuse what makes the kernel
+//! itself signal a task outside the run (see the inventory below). Each
+//! refusal is counted per program in the `guard_counts` map ([`COUNTERS`]
+//! names the slots).
+//!
+//! The protected inodes are in the `guard_inodes` map, keyed by the
+//! device as `stat(2)` gives it and the inode number. The service
+//! registers its own at start, before any run is enrolled
+//! ([`protect_service`]): its configuration file, its state, journal,
+//! probe, reports, status and runtime directories, the pin directory and
+//! the directory of its own cgroup. A directory protects everything below
+//! it, to 16 levels and within its own mount, so the socket directories
+//! in the runtime directory are covered with it. Run cgroups are not registered here: the
+//! service makes none yet, and whoever makes one registers it with
+//! [`protect`] before the run's root is released.
+//!
+//! # Signals the kernel sends for an enrolled task
+//!
+//! Some signals are sent by the kernel itself on a task's behalf
+//! (`SEND_SIG_PRIV` or no permission check), so they pass neither
+//! `task_kill` nor `file_send_sigiotask`. Below is the inventory against
+//! Linux v7.3. "Read" means checked in the v7.3 source; "recalled" means
+//! not checked there.
+//!
+//! Refused (counted, tested in `tests/guest_guard.rs` unless marked):
+//! - `TIOCSWINSZ` (`tty_do_resize`, `pty_resize`: `SIGWINCH` to the
+//!   foreground group of the terminal and its pty peer), `TIOCSIG` (pty
+//!   master: `SIGINT`, `SIGQUIT`, `SIGTSTP` to the slave's group), and
+//!   `TCXONC` `TCION`/`TCIOFF` (`tty_send_xchar` writes the START or STOP
+//!   character into the peer's input, where ISIG can turn it into a
+//!   signal). Read. These are refused in `file_ioctl` and
+//!   `file_ioctl_compat` when the terminal's session or foreground group,
+//!   or its peer's, has a process outside the run. The compat path is the
+//!   same check, untested: there is no 32-bit task in the guest.
+//! - `TIOCSTI` (`receive_buf`: ISIG characters into the terminal's own
+//!   input). Read. Refused by the same rule, untested: on 7.3 with
+//!   `legacy_tiocsti` 0, the default here, it already needs
+//!   `CAP_SYS_ADMIN`.
+//! - `TIOCVHANGUP` (`CAP_SYS_ADMIN`), `TIOCNOTTY` by a session leader
+//!   (`SIGHUP`, `SIGCONT` to the foreground group), `TIOCSPGRP` and
+//!   `TIOCSCTTY` (job control, no signal of their own). Read. Refused by
+//!   the same rule, untested.
+//! - A write to a terminal whose pty peer's session or foreground group
+//!   has a process outside the run (a pty master: the slave's `VINTR`,
+//!   `VQUIT` or `VSUSP` characters under ISIG). Read. Refused in
+//!   `file_permission`. Any such write is refused, whatever its bytes:
+//!   ISIG and the characters are the slave's termios, which the outside
+//!   holder can change at any time, so reading the data would race.
+//! - A write to a cgroup file: `cgroup.kill` (`send_sig(SIGKILL)` to every
+//!   task of the cgroup, read), and also `cgroup.freeze`, the limits (an
+//!   OOM kill) and `cgroup.procs`. Refused in `file_permission` for every
+//!   cgroup. Which tasks a cgroup holds cannot be walked here, and no run
+//!   has a cgroup of its own yet.
+//! - `setpgid` into a process group that has a process outside the run
+//!   (`lsm/task_setpgid`, read). Without this, the run could put itself in
+//!   reach of the `SIGTTIN`, `SIGTTOU` and orphaned-group `SIGHUP` signals
+//!   below by joining another job of its session.
+//!
+//! Membership is read by walking the session's or group's processes, at
+//! most 64. Past that, or when a process cannot be looked up again by its
+//! PID, the answer is outside, so the command is refused. A terminal with
+//! no session and no group passes. So does everything on a pty the run
+//! made itself, with its own session and foreground group (tested).
+//! `TIOCGWINSZ`, `TCGETS`, `TCSETS` and ordinary reads and writes of the
+//! run's own terminal still work. A run cannot resize, job-control or feed
+//! input into a terminal it shares with processes outside it, such as the
+//! caller's terminal in playpen's attached mode.
+//!
+//! Out of reach, or inherent:
+//! - The run root's `SIGCHLD` to its parent, on exit and on stop or
+//!   continue (`do_notify_parent`, `do_notify_parent_cldstop`). This is
+//!   inherent: the parent is the launcher, which started the run.
+//!   `CLONE_PARENT` cannot pick another signal: the child takes the group
+//!   leader's `exit_signal`, and `clone3` refuses an `exit_signal` with
+//!   `CLONE_PARENT` (fork.c, read). So it only adds more `SIGCHLD` to the
+//!   same parent.
+//! - `PR_SET_PDEATHSIG`: the signal goes to the caller itself (sys.c,
+//!   read).
+//! - POSIX timers: `SIGEV_THREAD_ID` must name a thread of the caller's
+//!   own group (`good_sigevent`, read).
+//! - `SIGIO` and `SIGURG`, lease breaks and dnotify all go through
+//!   `send_sigio` and `file_send_sigiotask`, the guard above (recalled for
+//!   leases and dnotify).
+//! - `SIGTTIN` and `SIGTTOU` from `__tty_check_change` go to the caller's
+//!   own process group (read). Processes outside the run share it only if
+//!   the launcher put them there: in playpen's attached mode that is
+//!   playpen's own process, by design, so the job stops as one. The
+//!   `setpgid` check keeps a run from joining any other group.
+//! - `vhangup(2)` needs `CAP_SYS_ADMIN`, and workloads have none
+//!   (recalled).
+//!
+//! Not covered (stated limits):
+//! - The orphaned-group `SIGHUP` and `SIGCONT` when a run task's exit
+//!   orphans a stopped group (`kill_orphaned_pgrp`, read). An exit cannot
+//!   be refused. It reaches outside processes only in a group the run
+//!   shares from its enrollment, which in playpen means its launcher's.
+//! - The hangup on the last close of a pty master (`pty_close`, then
+//!   `tty_vhangup` of the slave: `SIGHUP` and `SIGCONT`). A close cannot
+//!   be refused. It needs the run to hold the last master of a pty whose
+//!   slave is an outside session's terminal, which only an outside process
+//!   can bring about.
+//! - `mq_notify`: the first message sent to an empty queue signals the
+//!   registered process, bypassing `check_kill_permission`
+//!   (`__do_notify`, read). `mq_timedsend` has no LSM hook. The target
+//!   registered itself, on a queue the run may write to.
+//! - The VT switch signals of `VT_SETMODE` `VT_PROCESS` (`relsig`,
+//!   `acqsig`, set by the registering process) and `KDSIGACCEPT`
+//!   (recalled). These need a virtual console as the terminal, or
+//!   `CAP_SYS_TTY_CONFIG`. `VT_ACTIVATE` is not refused.
+//! - A global OOM kill. The run's memory limit, which the launcher sets,
+//!   bounds it; this is not the guard's to refuse.
+
+use std::fmt;
+use std::io;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use aya::maps::{Array, HashMap, Map, MapData};
+
+use super::load::{PIN_DIR, Sensor};
+use super::service::Config;
+
+/// The guard's programs, in the order of their counter slots (`GD_*` in
+/// the sensor).
+pub const COUNTERS: [&str; 20] = [
+    "guard_bpf",
+    "guard_task_kill",
+    "guard_ptrace",
+    "guard_file_open",
+    "guard_path_unlink",
+    "guard_path_rename",
+    "guard_path_truncate",
+    "guard_path_link",
+    "guard_path_mknod",
+    "guard_path_mkdir",
+    "guard_path_symlink",
+    "guard_path_rmdir",
+    "guard_file_send_sigiotask",
+    "guard_file_fcntl",
+    "guard_file_ioctl",
+    "guard_file_ioctl_compat",
+    "guard_file_truncate",
+    "guard_file_permission",
+    "guard_mmap_file",
+    "guard_task_setpgid",
+];
+
+/// A protected file the service hands to one run through a descriptor.
+///
+/// The guard's descriptor programs (`file_permission`, `file_truncate`,
+/// `mmap_file`) let that run's tasks use it: an entry in the sensor's
+/// `guard_allow`, removed when this drops.
+#[derive(Debug)]
+pub struct Allowed {
+    map: std::os::fd::OwnedFd,
+    key: [u64; 2],
+}
+
+/// Lets the tasks of run `run` use `file` through a descriptor they hold,
+/// until the [`Allowed`] drops. Works through the loaded sensor's own map
+/// descriptor, so after the service's privilege drop too.
+///
+/// # Errors
+///
+/// When `file` cannot be read, or the sensor has no `guard_allow` map, or
+/// the map refuses the entry.
+pub fn allow(sensor: &Sensor, file: &std::fs::File, run: u64) -> io::Result<Allowed> {
+    use std::os::fd::AsFd as _;
+    let m = file.metadata()?;
+    let map = match sensor.ebpf().map("guard_allow") {
+        Some(Map::HashMap(d)) => d.fd().as_fd().try_clone_to_owned()?,
+        _ => return Err(io::Error::other("the sensor has no guard_allow map")),
+    };
+    let key = [m.dev(), m.ino()];
+    super::origin::map_update(map.as_fd(), &key, &run, 0)?;
+    Ok(Allowed { map, key })
+}
+
+impl Drop for Allowed {
+    fn drop(&mut self) {
+        use std::os::fd::AsFd as _;
+        let _ = super::origin::map_delete(self.map.as_fd(), &self.key);
+    }
+}
+
+/// The `gc` slot that counts a run task's file owner the sensor could not
+/// record (`G_FOWN_LOST` in the sensor).
+pub const G_FOWN_LOST: u32 = 3;
+
+/// The run tasks' file owners the guard could not record (`gc`
+/// [`G_FOWN_LOST`]), read through the loaded sensor's own map descriptor.
+///
+/// # Errors
+///
+/// When the sensor has no `gc` map or the slot cannot be read.
+pub fn fown_lost(sensor: &Sensor) -> io::Result<u64> {
+    let map = sensor
+        .ebpf()
+        .map("gc")
+        .ok_or_else(|| io::Error::other("the sensor has no gc map"))?;
+    let a: Array<&MapData, u64> =
+        Array::try_from(map).map_err(|e| io::Error::other(format!("the gc map: {e}")))?;
+    a.get(&G_FOWN_LOST, 0)
+        .map_err(|e| io::Error::other(format!("gc slot {G_FOWN_LOST}: {e}")))
+}
+
+/// The cgroup2 mount the service finds its own cgroup under.
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// What a protected inode is: the value of its `guard_inodes` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum What {
+    /// A regular file: the inode itself is protected.
+    File = 1,
+    /// A directory: the inode and every entry in it.
+    Dir = 2,
+}
+
+/// One registered inode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Protected {
+    /// The path it was registered by.
+    pub path: PathBuf,
+    /// Its device, as `stat(2)` gives it.
+    pub dev: u64,
+    /// Its inode number.
+    pub ino: u64,
+    /// A file or a directory.
+    pub what: What,
+}
+
+/// A registration that failed.
+#[derive(Debug)]
+pub struct GuardError(pub String);
+
+impl fmt::Display for GuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GuardError {}
+
+fn guard_inodes(sensor: &mut Sensor) -> Result<HashMap<&mut MapData, [u64; 2], u32>, GuardError> {
+    let map = sensor
+        .ebpf_mut()
+        .map_mut("guard_inodes")
+        .ok_or_else(|| GuardError("the sensor has no guard_inodes map".to_owned()))?;
+    HashMap::try_from(map).map_err(|e| GuardError(format!("the guard_inodes map: {e}")))
+}
+
+/// Registers `path` in the sensor's `guard_inodes`: a regular file or a
+/// directory, not followed if it is a symbolic link.
+///
+/// # Errors
+///
+/// When `path` cannot be read, is neither a regular file nor a directory,
+/// or the map refuses the entry.
+pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError> {
+    let m = std::fs::symlink_metadata(path)
+        .map_err(|e| GuardError(format!("{}: {e}", path.display())))?;
+    let what = if m.file_type().is_dir() {
+        What::Dir
+    } else if m.file_type().is_file() {
+        What::File
+    } else {
+        return Err(GuardError(format!(
+            "{} is neither a regular file nor a directory",
+            path.display()
+        )));
+    };
+    let p = Protected {
+        path: path.to_owned(),
+        dev: m.dev(),
+        ino: m.ino(),
+        what,
+    };
+    guard_inodes(sensor)?
+        .insert(&[p.dev, p.ino], &(what as u32), 0)
+        .map_err(|e| GuardError(format!("register {}: {e}", path.display())))?;
+    Ok(p)
+}
+
+/// The directory of the calling process's own cgroup: its cgroup2 path
+/// from `/proc/self/cgroup`, below [`CGROUP_ROOT`], which must be a
+/// cgroup2 mount.
+///
+/// # Errors
+///
+/// When either cannot be read, [`CGROUP_ROOT`] is not cgroup2, or the
+/// path is not a plain absolute path.
+pub fn own_cgroup() -> Result<PathBuf, GuardError> {
+    let st = nix::sys::statfs::statfs(CGROUP_ROOT)
+        .map_err(|e| GuardError(format!("{CGROUP_ROOT}: {e}")))?;
+    if st.filesystem_type() != nix::sys::statfs::CGROUP2_SUPER_MAGIC {
+        return Err(GuardError(format!(
+            "{CGROUP_ROOT} is not a cgroup2 mount (filesystem type {:?})",
+            st.filesystem_type()
+        )));
+    }
+    let text = std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|e| GuardError(format!("/proc/self/cgroup: {e}")))?;
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or_else(|| GuardError("/proc/self/cgroup has no cgroup2 line (0::)".to_owned()))?;
+    if path == "/" {
+        return Ok(PathBuf::from(CGROUP_ROOT));
+    }
+    let plain = path.strip_prefix('/').is_some_and(|rest| {
+        rest.split('/')
+            .all(|c| !c.is_empty() && c != "." && c != "..")
+    });
+    if !plain {
+        return Err(GuardError(format!(
+            "/proc/self/cgroup names {path:?}, not a plain absolute path"
+        )));
+    }
+    Ok(Path::new(CGROUP_ROOT).join(&path[1..]))
+}
+
+/// The paths [`protect_service`] registers.
+///
+/// For the service of `cfg`, configured by the file `config`, in the
+/// cgroup `cgroup`: the configuration, the state, journal, probe, reports,
+/// status and runtime directories, [`PIN_DIR`] and the cgroup's directory.
+/// The sensor protects what is below a registered directory as well (to
+/// 16 levels, within its mount), so the runtime directory covers the shared
+/// and operators' socket directories and the sockets in them.
+#[must_use]
+pub fn service_paths(cfg: &Config, config: &Path, cgroup: &Path) -> Vec<PathBuf> {
+    vec![
+        config.to_owned(),
+        cfg.state_dir.clone(),
+        cfg.journal_dir(),
+        cfg.probe_dir(),
+        cfg.reports_dir(),
+        cfg.status_dir.clone(),
+        cfg.runtime_dir.clone(),
+        PathBuf::from(PIN_DIR),
+        cgroup.to_owned(),
+    ]
+}
+
+/// Registers the service's own inodes ([`service_paths`], in the cgroup
+/// [`own_cgroup`] names). The service calls it after the sensor's load,
+/// before any run is enrolled.
+///
+/// # Errors
+///
+/// The first registration that failed.
+pub fn protect_service(
+    sensor: &mut Sensor,
+    cfg: &Config,
+    config: &Path,
+) -> Result<Vec<Protected>, GuardError> {
+    let cgroup = own_cgroup()?;
+    service_paths(cfg, config, &cgroup)
+        .iter()
+        .map(|p| protect(sensor, p))
+        .collect()
+}
+
+/// The guard's refusal counts, in [`COUNTERS`] order, read from the
+/// `guard_counts` map pinned in `pin_dir`.
+///
+/// # Errors
+///
+/// When the pin cannot be opened or a slot read.
+pub fn counts(pin_dir: &Path) -> io::Result<[u64; COUNTERS.len()]> {
+    let pin = pin_dir.join("map-guard_counts");
+    let data =
+        MapData::from_pin(&pin).map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+    let map = Map::from_map_data(data)
+        .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+    let a: Array<MapData, u64> =
+        Array::try_from(map).map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+    let mut out = [0; COUNTERS.len()];
+    for (i, v) in (0_u32..).zip(out.iter_mut()) {
+        *v = a
+            .get(&i, 0)
+            .map_err(|e| io::Error::other(format!("{} slot {i}: {e}", pin.display())))?;
+    }
+    Ok(out)
+}

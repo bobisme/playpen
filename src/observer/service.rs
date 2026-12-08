@@ -15,8 +15,11 @@
 //!    directory above it must be root's and writable by no one else (or
 //!    root's and sticky). A directory that differs is refused, not fixed.
 //! 4. It loads the sensor and pins it in [`PIN_DIR`], a directory only
-//!    root can enter ([`Sensor::load`]), and takes the descriptors it keeps:
-//!    the enrollment handle ([`Origins::of`]) and the ring ([`Live::open`]).
+//!    root can enter ([`Sensor::load`]), registers the inodes the sensor's
+//!    guard protects from enrolled tasks ([`super::guard::protect_service`]:
+//!    its configuration, its state directories, the pins and its own
+//!    cgroup), and takes the descriptors it keeps: the enrollment handle
+//!    ([`Origins::of`]) and the ring ([`Live::open`]).
 //! 5. It drops: the bounding set and the ambient set emptied, supplementary
 //!    groups cleared, `setresgid` and `setresuid` to the service IDs, the
 //!    inheritable set cleared, `no_new_privs` set and the process made
@@ -910,6 +913,10 @@ fn probe(
         .metadata()
         .map_err(|e| format!("{}: {e}", target_path.display()))?
         .ino();
+    // The probe's workload writes its target through the descriptor it
+    // inherits, inside the guard's protected probe directory.
+    let _allowed = super::guard::allow(sensor, &target, PROBE_SLOT)
+        .map_err(|e| format!("allow the probe its target: {e}"))?;
     let mut child = fork_probe(&target)?;
     drop(target);
     let enrolled = origins
@@ -1146,7 +1153,12 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
     // Nothing is accepted before READY=1 (review cr-3qyvmx, th-38nm3d).
     let listeners =
         Listeners::bind(&cfg, rules).map_err(|e| failed(format!("the admission sockets: {e}")))?;
-    let sensor = Sensor::load(Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
+    let mut sensor = Sensor::load(Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
+    if let Err(e) = super::guard::protect_service(&mut sensor, &cfg, config) {
+        drop(sensor);
+        super::load::remove_pins(Path::new(PIN_DIR));
+        return Err(failed(format!("the guard's protected inodes: {e}")));
+    }
     let origins = match Origins::of(&sensor) {
         Ok(o) => o,
         Err(e) => {

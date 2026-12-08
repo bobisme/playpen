@@ -93,6 +93,10 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
     ),
     (&["-DSENSOR_TEST", "-DDIO_ENTRIES=1"], "sensor_dio1.bpf.o"),
     (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_GUARD"],
+        "sensor_no_guard.bpf.o",
+    ),
+    (
         &["-DSENSOR_TEST", "-DDIO_DONE_ENTRIES=1", "-DSENSOR_DIO_HOLD"],
         "sensor_dio_done1.bpf.o",
     ),
@@ -145,9 +149,12 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   asynchronous direct I/O request at a time (`DIO_ENTRIES=1`) into
 ///   `out/sensor_dio1.bpf.o`; and one that can hand over one completion
 ///   at a time and holds each (`DIO_DONE_ENTRIES=1`, `SENSOR_DIO_HOLD`)
-///   into `out/sensor_dio_done1.bpf.o`.
+///   into `out/sensor_dio_done1.bpf.o`;
+/// - for `tests/guest_guard.rs` (bn-37h7): a sensor whose guard programs
+///   attach and refuse nothing (`SENSOR_PLANT_NO_GUARD`) into
+///   `out/sensor_no_guard.bpf.o`.
 ///
-/// The sensor refuses each of those sixteen defines without `SENSOR_TEST`
+/// The sensor refuses each of those seventeen defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors

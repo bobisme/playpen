@@ -99,6 +99,10 @@ struct Fake {
     /// Each slot's claim, when the test set one: the closure fence is
     /// read only for that holder.
     holders: BTreeMap<u64, u64>,
+    /// The guard's lost file-owner records.
+    fown_lost: u64,
+    /// The lost file-owner records cannot be read.
+    fown_lost_fails: bool,
 }
 
 impl Source for Fake {
@@ -136,6 +140,13 @@ impl Source for Fake {
 
     fn misses(&self) -> io::Result<Vec<Misses>> {
         Ok(self.misses.clone())
+    }
+
+    fn fown_lost(&self) -> io::Result<u64> {
+        if self.fown_lost_fails {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(self.fown_lost)
     }
 
     fn positions(&self) -> RingPositions {
@@ -1008,6 +1019,9 @@ fn a_turn_stops_at_its_time_bound() {
         }
         fn misses(&self) -> io::Result<Vec<Misses>> {
             self.0.misses()
+        }
+        fn fown_lost(&self) -> io::Result<u64> {
+            self.0.fown_lost()
         }
         fn positions(&self) -> RingPositions {
             self.0.positions()
@@ -2134,4 +2148,53 @@ fn a_dropped_record_no_interval_holds_fails_closed() {
     assert_eq!(named(&dir, 11).len(), 1, "{:?}", named(&dir, 11));
     assert_eq!(class_of(&dir, 11), Class::Incomplete);
     assert_eq!(class_of(&dir, 12), Class::Incomplete);
+}
+
+/// The guard's lost file-owner records (bn-37h7): a rise is a gap for
+/// every open run, a run registered while they are above 0 gets one too,
+/// and so does every run when they cannot be read; the evaluator then
+/// reports each incomplete with that gap. A run that closed before any
+/// loss stays clean.
+#[test]
+fn lost_file_owner_records_make_every_run_open_while_above_0_incomplete() {
+    use crate::observer::evaluate::Reason;
+    let dir = tmpdir("fownlost");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 10);
+    let t = Instant::now();
+    let w = src.writes(1, 2);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    register(&mut c, &mut src, 4, 11, 0);
+    src.writes(4, 2);
+    c.poll(&mut src, t);
+    src.fown_lost = 2;
+    c.poll(&mut src, t);
+    register(&mut c, &mut src, 2, 22, 0);
+    src.writes(2, 2);
+    c.poll(&mut src, t);
+    assert!(!closed(&mut c, &mut src, 4, t).complete);
+    assert!(!closed(&mut c, &mut src, 2, t).complete);
+    src.fown_lost_fails = true;
+    register(&mut c, &mut src, 3, 33, 0);
+    assert!(!closed(&mut c, &mut src, 3, t).complete);
+    assert_clean(&c, 10, &w);
+    assert_eq!(gaps(&read(&c, 11)), [(gap::FOWN_LOST.0, 2)]);
+    assert_eq!(gaps(&read(&c, 22)), [(gap::FOWN_LOST.0, 2)]);
+    assert!(
+        gaps(&read(&c, 33)).contains(&(gap::FOWN_LOST.0, 1)),
+        "{:?}",
+        gaps(&read(&c, 33))
+    );
+    c.finish().expect("finish");
+    assert_eq!(verdict(&dir, 10).class, Class::Clean);
+    for id in [11, 22, 33] {
+        let v = verdict(&dir, id);
+        assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+        assert!(
+            v.reasons.contains(&Reason::Gap(Some(gap::FOWN_LOST.0))),
+            "{}",
+            v.render()
+        );
+    }
 }

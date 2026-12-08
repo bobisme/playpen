@@ -140,7 +140,8 @@ struct lineage_entry {
 enum { C_EPOCH, C_N = 8 };
 // gc (array, u64): counters no run owns. G_BIRTHS: the last birth given. G_LINEAGE_KEPT: lineage
 // entries task_free failed to remove (the map's capacity shrinks by each).
-enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_N = 8 };
+// G_FOWN_LOST: file owners set by a run task that guard_fown could not record (the guard).
+enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_FOWN_LOST, G_N = 8 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -1948,4 +1949,626 @@ int BPF_PROG(task_free, struct task_struct *task)
 	if (counted && c)
 		__sync_fetch_and_add(&c->live, -1);
 	return 0;
+}
+
+// ---- the guard (14.15, bn-37h7) ----
+//
+// BPF LSM programs that refuse, with -EPERM, what an enrolled task (one with an origin) could use to
+// control the service, its sensor or tasks outside its run. A task without an origin is never refused
+// here: the service, operators and the rest of the host are not changed. Each refusal is counted in
+// guard_counts, one slot per program (GD_*), which the service and the tests read through the pin.
+//
+// - lsm/bpf: every bpf() command. Getting a pinned map or link (BPF_OBJ_GET), a map or program by ID,
+//   or loading a program all start there.
+// - lsm/task_kill: a signal to a task outside the sender's run (a task with no origin or another
+//   run's): kill, tgkill, pidfd_send_signal, sigqueue.
+// - lsm/ptrace_access_check: ptrace access to a task outside the run, in every mode (attach or read,
+//   real or file-system credentials): ptrace, process_vm_readv and writev, /proc/PID/mem, a reopen
+//   through /proc/PID/fd, /proc/PID/environ, pidfd_getfd, process_madvise, kcmp (S07). A task of the
+//   same thread group never reaches the hook.
+// - lsm/file_open, path_unlink, path_rename, path_truncate, path_link, path_mknod, path_mkdir,
+//   path_symlink, path_rmdir: an open, unlink, rename, truncate or link of a protected inode or of
+//   anything below a protected directory, and a new entry (a file made by open with O_CREAT or
+//   mknod, a directory, a symbolic link) or an rmdir there. The service registers the inodes in
+//   guard_inodes at start, by device (as stat gives it) and number: its configuration, its state,
+//   journal, probe, reports, status and runtime directories, the pin directory and its own
+//   cgroup's directory (src/observer/guard.rs). A dentry is protected when it or one of its first
+//   GUARD_DEPTH ancestors, up to its mount's root, is registered.
+// - lsm/file_truncate, file_permission, mmap_file: an ftruncate, a read or write (also fallocate,
+//   copy_file_range, splice and sendfile, which check MAY_WRITE or MAY_READ through
+//   file_permission) or an mmap through a descriptor of a protected inode, or of anything below a
+//   protected directory, that the task holds from before its enrollment: file_open refuses only new
+//   opens. A mapping made before enrollment is not refused. A file the service hands to a run (its
+//   probe's target, in guard_allow with that run) is that run's to use.
+// - Signals the kernel sends for the task without task_kill (SEND_SIG_PRIV), to a process group or
+//   session that can hold tasks outside the run (the inventory is in src/observer/guard.rs):
+//   lsm/file_ioctl and file_ioctl_compat refuse, on a terminal whose session or foreground process
+//   group, or its pty peer's, has a process outside the task's run, the commands that signal them or
+//   feed its input: TIOCSWINSZ (SIGWINCH), TIOCSIG, TIOCSTI and TCXONC (a character into the input,
+//   which ISIG turns into SIGINT, SIGQUIT or SIGTSTP), TIOCVHANGUP and TIOCNOTTY (SIGHUP, SIGCONT),
+//   TIOCSPGRP and TIOCSCTTY (job control). lsm/file_permission refuses a write to a terminal whose
+//   pty peer is such a terminal (a pty master: the slave's ISIG characters), and any write to a
+//   cgroup file (cgroup.kill sends SIGKILL to every task in the cgroup; cgroup.freeze, the limits
+//   and cgroup.procs control them too). lsm/task_setpgid refuses joining a process group that has a
+//   process outside the run, which would put outside tasks in reach of the SIGTTIN, SIGTTOU and
+//   orphaned-group SIGHUP the kernel sends to the task's own group. Membership is read by walking
+//   the group's or session's processes, at most PID_WALK; past that, or when a process cannot be
+//   looked up, the answer is outside (refused).
+// - lsm/file_send_sigiotask: SIGIO, SIGURG or an F_SETSIG signal sent through a file's owner to a
+//   task outside the run of the task with an origin that set the owner, or outside the run of one
+//   that changed the file's signal or turned on its O_ASYNC. The signal is sent by whoever triggers
+//   the I/O, often a task with no origin, so the file's record in guard_fown keeps both: owner, the
+//   run of the task that last set the owner (0: a task with no origin), written only by
+//   lsm/file_set_fowner, which runs when the kernel has set it; and sig, the run of the task that
+//   changed the signal or O_ASYNC, or FOWN_RUNS when tasks of two runs did (joined with a
+//   compare-and-swap, so two runs racing from 0 always end at FOWN_RUNS). sig is written before
+//   the command (F_SETSIG, F_SETFL turning on O_ASYNC, FIOASYNC), which has no hook after it, so a
+//   command that then fails leaves only a further restriction. A failed owner command changes
+//   nothing: the kernel's owner and its credentials stay as they were, and so does owner. Only a
+//   task with an origin makes a record, so nothing outside the runs uses the map's capacity. Room is
+//   made before the command, in a hook that can refuse: lsm/file_fcntl for F_SETOWN, F_SETOWN_EX,
+//   F_SETSIG, F_SETFL turning on O_ASYNC (a tty's fasync sets the owner), F_NOTIFY and F_SETLEASE
+//   (which set it to the caller), and lsm/file_ioctl and file_ioctl_compat for FIOSETOWN,
+//   SIOCSPGRP and FIOASYNC, which are every path to __f_setown and to a file's signal number. The
+//   room is a record that keeps what the file had (owner 0, sig 0 for a new one); when the map has
+//   none, the command is refused and counted. lsm/file_set_fowner then writes in place and cannot
+//   fail. A run task's owner change with no room made before it, which it cannot record, is counted
+//   in gc[G_FOWN_LOST], and the collector makes every run open while that is above 0 incomplete. A
+//   record whose owner and sig are 0 means what no record means. lsm/file_free_security removes a
+//   freed file's record, so room made for a command that failed lasts no longer than its file. A
+//   file whose owner was set by a task with no origin (or before the load) is also judged by the run
+//   of the task that sends the signal.
+//
+// With SENSOR_PLANT_NO_GUARD (test builds), the programs attach and refuse nothing, and count nothing.
+#if defined(SENSOR_PLANT_NO_GUARD) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_GUARD is for test builds"
+#endif
+
+#define EPERM 1
+
+enum {
+	GD_BPF, GD_KILL, GD_PTRACE, GD_OPEN, GD_UNLINK, GD_RENAME, GD_TRUNCATE, GD_LINK, GD_MKNOD, GD_MKDIR,
+	GD_SYMLINK, GD_RMDIR, GD_SIGIO, GD_FCNTL, GD_IOCTL, GD_IOCTL_COMPAT, GD_FILE_TRUNCATE,
+	GD_FILE_PERMISSION, GD_MMAP, GD_SETPGID, GD_N = 20
+};
+
+#define GUARD_DEPTH 16 // ancestors of a dentry looked up in guard_inodes
+
+struct guard_key {
+	u64 dev, ino; // dev as stat(2) gives it (sb_dev)
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct guard_key);
+	__type(value, u32);
+} guard_inodes SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, GD_N);
+	__type(key, u32);
+	__type(value, u64);
+} guard_counts SEC(".maps");
+
+// A file's record, keyed by its address (see file_send_sigiotask): owner, the run of the task that
+// last set its owner (0: a task with no origin), and sig, the run of the task that changed its signal
+// or O_ASYNC (FOWN_RUNS: tasks of more than one run did). Both are written in place, so a record,
+// once made, takes no new room.
+#define GUARD_FOWN_MAX 65536
+#define FOWN_RUNS (~0ULL) // no task's run: every target is outside it
+struct fown {
+	u64 owner, sig;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, GUARD_FOWN_MAX);
+	__type(key, u64);
+	__type(value, struct fown);
+} guard_fown SEC(".maps");
+
+// The run of the current task, 0 when it has no origin.
+static __always_inline u64 guarded(void)
+{
+	struct origin *o = cur_origin();
+	return o ? o->run : 0;
+}
+
+// Whether `t` is outside run `run` (`run` nonzero): it has no origin or another run's.
+static __always_inline int outside(struct task_struct *t, u64 run)
+{
+	struct origin *o = t ? origin_of(t) : NULL;
+	return !o || o->run != run;
+}
+
+// The refusal of program slot k: counted, then -EPERM.
+static __always_inline int deny(u32 k)
+{
+#ifdef SENSOR_PLANT_NO_GUARD
+	return 0;
+#else
+	bump(&guard_counts, k);
+	return -EPERM;
+#endif
+}
+
+static __always_inline int prot_inode(struct inode *i)
+{
+	if (!i)
+		return 0;
+	struct guard_key k = {.dev = sb_dev(BPF_CORE_READ(i, i_sb)), .ino = BPF_CORE_READ(i, i_ino)};
+	return bpf_map_lookup_elem(&guard_inodes, &k) != NULL;
+}
+
+// The dentry's inode or one of its first GUARD_DEPTH ancestors' is protected. A mount's root is its
+// own parent, so the walk stops there.
+static __always_inline int prot_dentry(struct dentry *d)
+{
+	for (int i = 0; i <= GUARD_DEPTH && d; i++) {
+		if (prot_inode(BPF_CORE_READ(d, d_inode)))
+			return 1;
+		struct dentry *up = BPF_CORE_READ(d, d_parent);
+		if (up == d)
+			return 0;
+		d = up;
+	}
+	return 0;
+}
+
+static __always_inline int prot_dir(const struct path *p)
+{
+	return p && prot_dentry(BPF_CORE_READ(p, dentry));
+}
+
+SEC("lsm/bpf")
+int BPF_PROG(guard_bpf, int cmd, union bpf_attr *attr, unsigned int size, bool kernel, int ret)
+{
+	if (ret || !guarded())
+		return ret;
+	return ret ? ret : deny(GD_BPF);
+}
+
+SEC("lsm/task_kill")
+int BPF_PROG(guard_task_kill, struct task_struct *p, struct kernel_siginfo *info, int sig, const struct cred *cred,
+	     int ret)
+{
+	u64 run = guarded();
+	if (ret || !run || !outside(p, run))
+		return ret;
+	return ret ? ret : deny(GD_KILL);
+}
+
+SEC("lsm/ptrace_access_check")
+int BPF_PROG(guard_ptrace, struct task_struct *child, unsigned int mode, int ret)
+{
+	u64 run = guarded();
+	if (ret || !run || !outside(child, run))
+		return ret;
+	return ret ? ret : deny(GD_PTRACE);
+}
+
+SEC("lsm/file_open")
+int BPF_PROG(guard_file_open, struct file *file, int ret)
+{
+	if (ret || !guarded() || !prot_dentry(BPF_CORE_READ(file, f_path.dentry)))
+		return ret;
+	return ret ? ret : deny(GD_OPEN);
+}
+
+SEC("lsm/path_unlink")
+int BPF_PROG(guard_path_unlink, const struct path *dir, struct dentry *dentry, int ret)
+{
+	if (ret || !guarded() || !(prot_dentry(dentry) || prot_dir(dir)))
+		return ret;
+	return ret ? ret : deny(GD_UNLINK);
+}
+
+SEC("lsm/path_rename")
+int BPF_PROG(guard_path_rename, const struct path *old_dir, struct dentry *old_dentry, const struct path *new_dir,
+	     struct dentry *new_dentry, unsigned int flags, int ret)
+{
+	if (ret || !guarded() ||
+	    !(prot_dentry(old_dentry) || prot_dentry(new_dentry) || prot_dir(old_dir) || prot_dir(new_dir)))
+		return ret;
+	return ret ? ret : deny(GD_RENAME);
+}
+
+SEC("lsm/path_truncate")
+int BPF_PROG(guard_path_truncate, const struct path *path, int ret)
+{
+	if (ret || !guarded() || !prot_dentry(BPF_CORE_READ(path, dentry)))
+		return ret;
+	return ret ? ret : deny(GD_TRUNCATE);
+}
+
+SEC("lsm/path_link")
+int BPF_PROG(guard_path_link, struct dentry *old_dentry, const struct path *new_dir, struct dentry *new_dentry,
+	     int ret)
+{
+	if (ret || !guarded() || !(prot_dentry(old_dentry) || prot_dir(new_dir)))
+		return ret;
+	return ret ? ret : deny(GD_LINK);
+}
+
+SEC("lsm/path_mknod")
+int BPF_PROG(guard_path_mknod, const struct path *dir, struct dentry *dentry, umode_t mode, unsigned int dev, int ret)
+{
+	if (ret || !guarded() || !prot_dir(dir))
+		return ret;
+	return ret ? ret : deny(GD_MKNOD);
+}
+
+SEC("lsm/path_mkdir")
+int BPF_PROG(guard_path_mkdir, const struct path *dir, struct dentry *dentry, umode_t mode, int ret)
+{
+	if (ret || !guarded() || !prot_dir(dir))
+		return ret;
+	return ret ? ret : deny(GD_MKDIR);
+}
+
+SEC("lsm/path_symlink")
+int BPF_PROG(guard_path_symlink, const struct path *dir, struct dentry *dentry, const char *old_name, int ret)
+{
+	if (ret || !guarded() || !prot_dir(dir))
+		return ret;
+	return ret ? ret : deny(GD_SYMLINK);
+}
+
+SEC("lsm/path_rmdir")
+int BPF_PROG(guard_path_rmdir, const struct path *dir, struct dentry *dentry, int ret)
+{
+	if (ret || !guarded() || !(prot_dentry(dentry) || prot_dir(dir)))
+		return ret;
+	return ret ? ret : deny(GD_RMDIR);
+}
+
+// fcntl commands that set a file's owner or signal, or turn on O_ASYNC (asm-generic/fcntl.h).
+#define F_SETFL_ 4
+#define F_SETOWN_ 8
+#define F_SETSIG_ 10
+#define F_SETOWN_EX_ 15
+#define F_SETLEASE_ 1024
+#define F_NOTIFY_ 1026
+#define FASYNC_ 020000
+// ioctl commands that set a file's owner or turn on O_ASYNC.
+#define FIOSETOWN_ 0x8901
+#define SIOCSPGRP_ 0x8902
+#define FIOASYNC_ 0x5452
+
+static __always_inline int fown_fcntl(unsigned int cmd, unsigned long arg)
+{
+	switch (cmd) {
+	case F_SETOWN_:
+	case F_SETOWN_EX_:
+	case F_SETSIG_:
+	case F_SETLEASE_:
+	case F_NOTIFY_:
+		return 1;
+	case F_SETFL_:
+		return (arg & FASYNC_) != 0;
+	}
+	return 0;
+}
+
+static __always_inline int fown_ioctl(unsigned int cmd)
+{
+	return cmd == FIOSETOWN_ || cmd == SIOCSPGRP_ || cmd == FIOASYNC_;
+}
+
+// The commands that change a file's signal or turn on its O_ASYNC, with no hook after them.
+static __always_inline int fown_sig_fcntl(unsigned int cmd, unsigned long arg)
+{
+	return cmd == F_SETSIG_ || (cmd == F_SETFL_ && (arg & FASYNC_));
+}
+
+// Joins run to *sig, atomically: 0 becomes run, another run becomes FOWN_RUNS, and FOWN_RUNS stays.
+// The value only moves up that order, so a compare-and-swap that fails means another task moved it,
+// at most twice (0 to a run, a run to FOWN_RUNS); three tries suffice, and FOWN_RUNS, the top, is
+// stored if they ever do not.
+static __always_inline void fown_join(u64 *sig, u64 run)
+{
+	for (int i = 0; i < 3; i++) {
+		u64 was = *(volatile u64 *)sig;
+		u64 next = (!was || was == run) ? run : FOWN_RUNS;
+		if (was == next || __sync_val_compare_and_swap(sig, was, next) == was)
+			return;
+	}
+	__sync_lock_test_and_set(sig, FOWN_RUNS);
+}
+
+// Makes room for the file's record before a command of the current task, without changing owner:
+// a new record keeps what the file had (owner 0, sig 0). For a command that changes the signal or
+// O_ASYNC (sig_cmd), the task's run joins sig. 1 when the map has no room.
+static __always_inline int fown_unreserved(struct file *file, int sig_cmd)
+{
+	u64 key = (u64)file;
+	struct fown *r = bpf_map_lookup_elem(&guard_fown, &key);
+	if (!r) {
+		struct fown none = {};
+		bpf_map_update_elem(&guard_fown, &key, &none, BPF_NOEXIST);
+		r = bpf_map_lookup_elem(&guard_fown, &key);
+		if (!r)
+			return 1;
+	}
+	if (sig_cmd)
+		fown_join(&r->sig, guarded());
+	return 0;
+}
+
+SEC("lsm/file_fcntl")
+int BPF_PROG(guard_file_fcntl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret || !guarded() || !fown_fcntl(cmd, arg) || !fown_unreserved(file, fown_sig_fcntl(cmd, arg)))
+		return ret;
+	return ret ? ret : deny(GD_FCNTL);
+}
+
+// ---- Signals the kernel sends on the task's behalf (bn-37h7, th-egn9yq) ----
+
+extern struct task_struct *bpf_task_from_pid(s32 pid) __ksym;
+extern struct task_struct *bpf_task_from_vpid(s32 vpid) __ksym;
+extern void bpf_task_release(struct task_struct *p) __ksym;
+
+#define PID_WALK 64
+#define S_IFMT_ 0170000
+#define S_IFCHR_ 0020000
+#define MAY_WRITE_ 2
+#define CGROUP_SUPER_MAGIC_ 0x27e0eb
+#define CGROUP2_SUPER_MAGIC_ 0x63677270
+
+// 1 when the hlist of a struct pid's processes of one type, from its first node n, whose nodes sit
+// off bytes into their task_struct, has a process outside run, has more than PID_WALK, or has one
+// that the global PID table does not give back as the same task (exiting, or the walk read a node
+// being changed): outside, so refused. 0 for an empty list.
+static __always_inline int members_outside(struct hlist_node *n, u64 off, u64 run)
+{
+	for (int i = 0; i < PID_WALK; i++) {
+		if (!n)
+			return 0;
+		struct task_struct *t = (void *)n - off;
+		struct task_struct *live = bpf_task_from_pid(BPF_CORE_READ(t, pid));
+		if (!live)
+			return 1;
+		int out = (u64)live != (u64)t || outside(live, run);
+		bpf_task_release(live);
+		if (out)
+			return 1;
+		n = BPF_CORE_READ(n, next);
+	}
+	return 1;
+}
+
+static __always_inline u64 links_at(int type)
+{
+	return bpf_core_field_offset(struct task_struct, pid_links) + type * sizeof(struct hlist_node);
+}
+
+static __always_inline int group_outside(struct pid *g, u64 run)
+{
+	return g && members_outside(BPF_CORE_READ(g, tasks[PIDTYPE_PGID].first), links_at(PIDTYPE_PGID), run);
+}
+
+static __always_inline int session_outside(struct pid *s, u64 run)
+{
+	return s && members_outside(BPF_CORE_READ(s, tasks[PIDTYPE_SID].first), links_at(PIDTYPE_SID), run);
+}
+
+// The terminal of a character-device file: a tty's file keeps a tty_file_private whose file is the
+// file itself. NULL for any other file.
+static __always_inline struct tty_struct *tty_of(struct file *file)
+{
+	struct inode *i = BPF_CORE_READ(file, f_inode);
+	if (!i || (BPF_CORE_READ(i, i_mode) & S_IFMT_) != S_IFCHR_)
+		return NULL;
+	struct tty_file_private *priv = BPF_CORE_READ(file, private_data);
+	if (!priv || BPF_CORE_READ(priv, file) != file)
+		return NULL;
+	return BPF_CORE_READ(priv, tty);
+}
+
+// The terminal's session or foreground process group has a process outside run.
+static __always_inline int tty_outside(struct tty_struct *tty, u64 run)
+{
+	return tty && (session_outside(BPF_CORE_READ(tty, ctrl.session), run) ||
+		       group_outside(BPF_CORE_READ(tty, ctrl.pgrp), run));
+}
+
+// The terminal commands that make the kernel signal a terminal's session or foreground group, or
+// put a character into its input (which ISIG may turn into a signal), or move its job control.
+static __always_inline int tty_signal_cmd(unsigned int cmd)
+{
+	switch (cmd) {
+	case 0x5412:     // TIOCSTI
+	case 0x5414:     // TIOCSWINSZ
+	case 0x40045436: // TIOCSIG
+	case 0x540A:     // TCXONC (TCIOFF, TCION send a STOP or START character to the peer)
+	case 0x5437:     // TIOCVHANGUP
+	case 0x5422:     // TIOCNOTTY
+	case 0x5410:     // TIOCSPGRP
+	case 0x540E:     // TIOCSCTTY
+		return 1;
+	}
+	return 0;
+}
+
+// A terminal command of the current task that could signal a process outside its run: the command
+// acts on the file's terminal and, for a pty, its peer.
+static __always_inline int tty_refused(struct file *file, unsigned int cmd, u64 run)
+{
+	if (!tty_signal_cmd(cmd))
+		return 0;
+	struct tty_struct *tty = tty_of(file);
+	return tty && (tty_outside(tty, run) || tty_outside(BPF_CORE_READ(tty, link), run));
+}
+
+// A write of the current task that could signal a process outside its run: a write to a terminal
+// whose pty peer's session or foreground group has one (its input, with ISIG), or a write to a
+// cgroup file.
+static __always_inline int write_refused(struct file *file, u64 run)
+{
+	unsigned long magic = BPF_CORE_READ(file, f_inode, i_sb, s_magic);
+	if (magic == CGROUP_SUPER_MAGIC_ || magic == CGROUP2_SUPER_MAGIC_)
+		return 1;
+	struct tty_struct *tty = tty_of(file);
+	return tty && tty_outside(BPF_CORE_READ(tty, link), run);
+}
+
+SEC("lsm/task_setpgid")
+int BPF_PROG(guard_task_setpgid, struct task_struct *p, pid_t pgid, int ret)
+{
+	u64 run = guarded();
+	if (ret || !run)
+		return ret;
+	// The kernel checked that a group pgid exists in the caller's session (or that pgid is p's own
+	// PID: a new group). Its leader may have exited: then the group cannot be named here, and the
+	// join is refused.
+	struct task_struct *g = bpf_task_from_vpid(pgid);
+	int out = 1;
+	if (g) {
+		out = (u64)g != (u64)p &&
+		      group_outside(BPF_CORE_READ(g, thread_pid), run);
+		bpf_task_release(g);
+	}
+	if (!out)
+		return ret;
+	return ret ? ret : deny(GD_SETPGID);
+}
+
+// An ioctl of the current task refused: an owner command with no room for its record, or a
+// terminal command that could signal a process outside its run.
+static __always_inline int ioctl_refused(struct file *file, unsigned int cmd)
+{
+	if (fown_ioctl(cmd) && fown_unreserved(file, cmd == FIOASYNC_))
+		return 1;
+	return tty_refused(file, cmd, guarded());
+}
+
+SEC("lsm/file_ioctl")
+int BPF_PROG(guard_file_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret || !guarded() || !ioctl_refused(file, cmd))
+		return ret;
+	return ret ? ret : deny(GD_IOCTL);
+}
+
+SEC("lsm/file_ioctl_compat")
+int BPF_PROG(guard_file_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg, int ret)
+{
+	if (ret || !guarded() || !ioctl_refused(file, cmd))
+		return ret;
+	return ret ? ret : deny(GD_IOCTL_COMPAT);
+}
+
+// A void hook, after the kernel set the file's owner: owner becomes the current task's run, in place
+// (room was made before the command); a task with no origin sets owner 0. The record is not removed
+// here, even when owner and sig are 0: a run's sig join may be in flight on it, and would be lost
+// with it. It goes when the file is freed. A run task's change with no record, whose record cannot
+// be made, is counted. owner is one store of a whole value, never a read and a write, so it is always
+// some setter's run; that two racing setters' stores land in the kernel's order rests on the kernel
+// calling this hook under the owner's lock (f_modown), which is not verified here.
+SEC("lsm/file_set_fowner")
+int BPF_PROG(guard_file_set_fowner, struct file *file)
+{
+	u64 key = (u64)file;
+	u64 run = guarded();
+	struct fown *r = bpf_map_lookup_elem(&guard_fown, &key);
+	if (r) {
+		r->owner = run;
+		return 0;
+	}
+	if (!run)
+		return 0;
+	struct fown rec = { .owner = run };
+	if (bpf_map_update_elem(&guard_fown, &key, &rec, BPF_NOEXIST)) {
+		r = bpf_map_lookup_elem(&guard_fown, &key);
+		if (r)
+			r->owner = run;
+		else
+			bump(&gc, G_FOWN_LOST);
+	}
+	return 0;
+}
+
+// A void hook: a freed file's record goes with it.
+SEC("lsm/file_free_security")
+int BPF_PROG(guard_file_free_security, struct file *file)
+{
+	u64 key = (u64)file;
+	if (bpf_map_lookup_elem(&guard_fown, &key))
+		bpf_map_delete_elem(&guard_fown, &key);
+	return 0;
+}
+
+// Whether a signal to t breaks the record r, or, where r has no owner, the sending task's run.
+static __always_inline int fown_breaks(struct task_struct *t, struct fown *r)
+{
+	u64 owner = r ? r->owner : 0;
+	u64 sig = r ? r->sig : 0;
+	u64 sender = owner ? 0 : guarded();
+	return (owner && outside(t, owner)) || (sig && outside(t, sig)) || (sender && outside(t, sender));
+}
+
+// A signal through a file's owner: refused when the target is outside the run that set the owner,
+// outside the run (or runs) that changed the signal or O_ASYNC, or, when no run set the owner,
+// outside the sending task's run.
+SEC("lsm/file_send_sigiotask")
+int BPF_PROG(guard_file_send_sigiotask, struct task_struct *tsk, struct fown_struct *fown, int sig, int ret)
+{
+	if (ret)
+		return ret;
+	u64 key = (u64)BPF_CORE_READ(fown, file);
+	if (!fown_breaks(tsk, bpf_map_lookup_elem(&guard_fown, &key)))
+		return ret;
+	return ret ? ret : deny(GD_SIGIO);
+}
+
+// Files the service hands to one run through a descriptor (the probe's target), by device and
+// inode number, with that run: the descriptor hooks let that run's tasks use them.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, struct guard_key);
+	__type(value, u64);
+} guard_allow SEC(".maps");
+
+// The file of a descriptor the task already holds (one opened before its enrollment, or inherited)
+// is protected, unless the service handed it to the task's run.
+static __always_inline int prot_file(struct file *file)
+{
+	if (!file)
+		return 0;
+	struct inode *i = BPF_CORE_READ(file, f_inode);
+	if (i) {
+		struct guard_key k = {.dev = sb_dev(BPF_CORE_READ(i, i_sb)), .ino = BPF_CORE_READ(i, i_ino)};
+		u64 *run = bpf_map_lookup_elem(&guard_allow, &k);
+		if (run && *run == guarded())
+			return 0;
+	}
+	return prot_dentry(BPF_CORE_READ(file, f_path.dentry));
+}
+
+SEC("lsm/file_truncate")
+int BPF_PROG(guard_file_truncate, struct file *file, int ret)
+{
+	if (ret || !guarded() || !prot_file(file))
+		return ret;
+	return ret ? ret : deny(GD_FILE_TRUNCATE);
+}
+
+SEC("lsm/file_permission")
+int BPF_PROG(guard_file_permission, struct file *file, int mask, int ret)
+{
+	u64 run = guarded();
+	if (ret || !run || !(prot_file(file) || ((mask & MAY_WRITE_) && write_refused(file, run))))
+		return ret;
+	return ret ? ret : deny(GD_FILE_PERMISSION);
+}
+
+SEC("lsm/mmap_file")
+int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)
+{
+	if (ret || !guarded() || !prot_file(file))
+		return ret;
+	return ret ? ret : deny(GD_MMAP);
 }

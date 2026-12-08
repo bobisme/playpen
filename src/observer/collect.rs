@@ -34,7 +34,11 @@
 //! - to every open run: a rise in any tracing program's recursion misses
 //!   (or misses that cannot be read), records that do not decode (a wrong
 //!   magic, size or kind, or a partial record), and queue drops of records
-//!   whose run is unknown.
+//!   whose run is unknown;
+//! - to every run open while the guard's lost file-owner records
+//!   ([`Source::fown_lost`]) are above 0, or while they cannot be read: a
+//!   lost record can let a signal through a file's owner leave its run
+//!   (bn-37h7), and which run's it was is not known.
 //!
 //! A run that got a gap or a rejection never closes complete. The first one
 //! also journals the configured isolation request ([`Kind::Isolate`],
@@ -340,6 +344,9 @@ pub mod gap {
     /// [`super::Config::close_drain`]: loss raised before the fence may be
     /// unread, so the run cannot be complete. Attributable.
     pub const CLOSE_UNDRAINED: GapReason = GapReason(28);
+    /// The guard's lost file-owner records are above 0 (or rose, or cannot
+    /// be read). Every open run, and each run registered while above 0.
+    pub const FOWN_LOST: GapReason = GapReason(29);
 }
 
 /// Why a record was rejected (the [`Kind::Reject`] payload's reason).
@@ -544,6 +551,13 @@ pub trait Source {
     ///
     /// When they cannot be read.
     fn misses(&self) -> io::Result<Vec<Misses>>;
+    /// The guard's lost file-owner records now (`gc` slot
+    /// [`super::guard::G_FOWN_LOST`]).
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    fn fown_lost(&self) -> io::Result<u64>;
     /// The ring's positions now, consumer and producer, as the kernel
     /// keeps them: every record reserved before the producer position was
     /// read lies before it, committed or not. `next_record` returning
@@ -660,6 +674,10 @@ impl Source for Live<'_> {
         self.sensor
             .recursion_misses()
             .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn fown_lost(&self) -> io::Result<u64> {
+        super::guard::fown_lost(self.sensor)
     }
 
     fn epoch(&self) -> u64 {
@@ -1225,6 +1243,8 @@ pub struct Collector {
     late_unrouted: BTreeSet<RunId>,
     queue: VecDeque<Vec<u8>>,
     misses: BTreeMap<String, u64>,
+    /// The guard's lost file-owner records last read.
+    fown_lost: u64,
     pending_decoder: u64,
     pending_partial: u64,
     pending_drops: u64,
@@ -1262,6 +1282,7 @@ impl Collector {
             late_unrouted: BTreeSet::new(),
             queue: VecDeque::new(),
             misses: misses.iter().map(|m| (m.name.clone(), m.misses)).collect(),
+            fown_lost: 0,
             pending_decoder: 0,
             pending_partial: 0,
             pending_drops: 0,
@@ -1358,6 +1379,8 @@ impl Collector {
         }
         let misses = src.misses().map_err(|_| CollectError::MissesRead)?;
         self.check_misses(&misses);
+        let lost = src.fown_lost();
+        self.check_fown(lost.as_ref().ok().copied());
         // The registration is on disk before the journal: a run whose
         // journal never got made is still known, and reported incomplete.
         let reg = Registration {
@@ -1406,6 +1429,13 @@ impl Collector {
                 isolated: false,
             },
         );
+        // A lost record is no run's in particular: one lost before this
+        // run can still let a signal out during it.
+        match lost {
+            Ok(0) => {}
+            Ok(n) => self.gap(slot, gap::FOWN_LOST, n),
+            Err(_) => self.gap(slot, gap::FOWN_LOST, 1),
+        }
         Ok(())
     }
 
@@ -1696,6 +1726,7 @@ impl Collector {
             Ok(m) => self.check_misses(&m),
             Err(_) => self.gap_all(gap::MISSES_READ, 1),
         }
+        self.check_fown(src.fown_lost().ok());
         let slots: Vec<u64> = self.open.keys().copied().collect();
         for slot in slots {
             self.check_drops(slot);
@@ -1735,6 +1766,20 @@ impl Collector {
         r.drops_gapped = r.drops;
         if new > 0 {
             self.gap(slot, gap::QUEUE_DROP, new);
+        }
+    }
+
+    /// A rise (or fall) in the guard's lost file-owner records, or a read
+    /// that failed (`None`): a gap for every open run.
+    fn check_fown(&mut self, now: Option<u64>) {
+        match now {
+            Some(n) if n == self.fown_lost => {}
+            Some(n) => {
+                let d = n.abs_diff(self.fown_lost).max(1);
+                self.fown_lost = n;
+                self.gap_all(gap::FOWN_LOST, d);
+            }
+            None => self.gap_all(gap::FOWN_LOST, 1),
         }
     }
 
