@@ -32,6 +32,7 @@ pub mod guest_net;
 pub mod hallpass_local;
 pub mod hold;
 pub mod identity;
+pub mod kvm_access;
 pub mod landlock;
 pub mod live_drops;
 pub mod netlink;

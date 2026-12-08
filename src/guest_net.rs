@@ -64,7 +64,7 @@ use nix::errno::Errno;
 use crate::approval::Approval;
 use crate::netlink::{self, Family, Link};
 use crate::ruleset::{ForwardLinks, ForwardReadback, IfName};
-use crate::vmm_jail::{Jailed, Spec};
+use crate::vmm_jail::{JailError, Jailed, Spec};
 
 /// `IFF_TAP`: an Ethernet device.
 const IFF_TAP: u16 = 0x0002;
@@ -597,26 +597,26 @@ impl Gated {
         spec: &Spec<'_>,
         program: &Path,
         args: &[OsString],
-    ) -> Result<Jailed, String> {
+    ) -> Result<Jailed, JailError> {
         if spec.uid != self.tap.uid || spec.gid != self.tap.gid {
-            return Err(err(
+            return Err(JailError::Jail(err(
                 "VMM",
                 format!(
                     "the VMM runs as {}:{}, the TAP belongs to {}:{}",
                     spec.uid, spec.gid, self.tap.uid, self.tap.gid
                 ),
-            ));
+            )));
         }
         self.tap.check_unattached()?;
         let again = verify_gate(&self.nft, &self.approval, &self.links)?;
         if again != self.readback {
-            return Err(err(
+            return Err(JailError::Jail(err(
                 "forward gate",
                 "the gate changed since it was read back",
-            ));
+            )));
         }
         if !forwarding()? {
-            return Err(err(IP_FORWARD, "forwarding is off"));
+            return Err(JailError::Jail(err(IP_FORWARD, "forwarding is off")));
         }
         crate::vmm_jail::spawn(spec, program, args)
     }

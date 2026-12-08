@@ -781,6 +781,57 @@ fn identity_caller_needs_the_native_profile() {
     );
 }
 
+/// bn-200y: doctor's `hostile: /dev/kvm access` row names the mode a
+/// hostile run would select here. On a host whose `/dev/kvm` its
+/// subordinate ID may open (the reference host's `0666`), the subordinate
+/// VMM. With a `newuidmap` that maps nothing, the VMM's open cannot be
+/// tried, so the permissions alone do not select it: only the weaker
+/// caller-mapped VMM, with the opt-in, and the row says why.
+#[test]
+fn doctor_shows_which_mode_the_vmm_would_open_dev_kvm_with() {
+    if let Some(why) = skip_reason() {
+        eprintln!("skipped: {why}");
+        return;
+    }
+    let world = std::fs::metadata("/dev/kvm")
+        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o006 == 0o006);
+    if !world {
+        eprintln!("skipped: /dev/kvm is missing or not world-accessible here");
+        return;
+    }
+    let row = |envs: &[(&str, &str)]| {
+        let out = Command::new(bin())
+            .args(["doctor", "--json"])
+            .envs(envs.iter().copied())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run doctor: {e}"));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("doctor --json: {e}: {}", text(&out.stdout)));
+        let rows = v["hostile"].as_array().cloned().unwrap_or_default();
+        assert_eq!(rows.len(), 1, "{v}");
+        assert_eq!(rows[0]["name"], "hostile: /dev/kvm access", "{v}");
+        rows[0].clone()
+    };
+    let r = row(&[]);
+    let detail = r["detail"].as_str().unwrap_or_default();
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(
+        detail.starts_with("subordinate VMM (separate identity: subordinate ID): /dev/kvm 0666"),
+        "{r}"
+    );
+    assert!(detail.contains("its open as that ID opened it"), "{r}");
+    let r = row(&[("PLAYPEN_NEWUIDMAP", "/bin/false")]);
+    let detail = r["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.starts_with(
+            "caller-mapped VMM only, with --accept-weaker-vmm (weaker: operator identity)"
+        ),
+        "{r}"
+    );
+    assert!(detail.contains("could not be tried"), "{r}");
+}
+
 #[test]
 fn doctor_shows_each_condition_of_the_separate_id() {
     let out = Command::new(bin())

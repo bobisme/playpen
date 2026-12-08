@@ -27,9 +27,13 @@
 //!   `nosuid`, and `nodev` unless a device; enters it with `pivot_root`,
 //!   detaches the old root and makes `/` read-only;
 //! - closes every descriptor but standard input, output and error;
-//! - empties its bounding set, drops its supplementary groups, sets its
-//!   real, effective and saved IDs to the VMM's, empties every capability
-//!   set, and checks each of these;
+//! - takes the VMM's identity ([`Identity`]). A subordinate VMM empties its
+//!   bounding set, drops its supplementary groups, sets its real, effective
+//!   and saved IDs to the VMM's and empties every capability set. A
+//!   caller-mapped VMM (bn-200y, for a host whose `/dev/kvm` only a group
+//!   may open) first enters a user namespace of its own that maps only the
+//!   VMM's IDs, to the caller's, and keeps the caller's groups; then the
+//!   same drops. Each of these is checked;
 //! - sets `SIGKILL` as its parent-death signal and then checks that K is
 //!   still there, as K may have ended before the signal was armed (review
 //!   cr-i38723); sets `no_new_privs`. V is PID 1 of its PID namespace, so
@@ -44,6 +48,9 @@
 //!   un-persist a TAP nor clear or change its parent-death signal, and
 //!   refuses the x32 call range ([`crate::seccomp::tunsetpersist_program`]); the VMM adds its own
 //!   filters after it;
+//! - opens each [`Access::Device`] entry for reading and writing and closes
+//!   it again: a VMM that cannot open `/dev/kvm` under its identity fails
+//!   here with the errno ([`JailError::Device`]), before the program runs;
 //! - runs the program with an empty environment.
 //!
 //! Any step that fails stops V before the program runs, and [`spawn`]
@@ -166,14 +173,32 @@ pub struct Entry {
     pub access: Access,
 }
 
+/// Whose identity the VMM runs with (docs/sandbox-plan.md 14.18;
+/// [`crate::kvm_access`] chooses).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Identity {
+    /// A subordinate ID of its own, mapped in the run's user namespace,
+    /// with no supplementary groups.
+    Subordinate,
+    /// The caller's host IDs and supplementary groups, through a user
+    /// namespace of the VMM's own that maps only them. Weaker: its
+    /// separation from the caller's files and processes rests on the jail
+    /// alone, not on its identity.
+    CallerMapped,
+}
+
 /// The jail of one VMM.
 #[derive(Debug, Clone)]
 pub struct Spec<'a> {
     /// The VMM's cgroup leaf, a directory under `/sys/fs/cgroup`.
     pub leaf: &'a Path,
-    /// The VMM's user ID in the run's user namespace; not 0.
+    /// Whose identity the VMM takes.
+    pub identity: Identity,
+    /// The VMM's user ID: for [`Identity::Subordinate`] in the run's user
+    /// namespace, for [`Identity::CallerMapped`] in the VMM's own, where it
+    /// maps the caller's ID. Not 0.
     pub uid: u32,
-    /// The VMM's group ID there; not 0.
+    /// The VMM's group ID, likewise; not 0.
     pub gid: u32,
     /// Everything the VMM's root holds.
     pub entries: &'a [Entry],
@@ -203,6 +228,49 @@ const FAILED: i32 = 120;
 
 fn err(what: &str, e: impl std::fmt::Display) -> String {
     format!("the VMM's jail: {what}: {e}")
+}
+
+/// Why [`spawn`] did not start the program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JailError {
+    /// The VMM, under its identity and in its jail, could not open this
+    /// device entry (its path in the VMM's root) for reading and writing.
+    Device {
+        /// The entry's target.
+        path: PathBuf,
+        /// What `open` returned.
+        errno: Errno,
+    },
+    /// Any other step failed, or the jail was not well formed.
+    Jail(String),
+}
+
+impl std::fmt::Display for JailError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Device { path, errno } => write!(
+                f,
+                "the VMM's jail: the VMM cannot open {} under its identity: {}",
+                path.display(),
+                errno.desc()
+            ),
+            Self::Jail(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for JailError {}
+
+impl From<JailError> for String {
+    fn from(e: JailError) -> Self {
+        e.to_string()
+    }
+}
+
+impl From<String> for JailError {
+    fn from(why: String) -> Self {
+        Self::Jail(why)
+    }
 }
 
 /// Checks a jail before anything runs; returns the program as a C string.
@@ -267,9 +335,11 @@ fn check(spec: &Spec<'_>, program: &Path) -> Result<CString, String> {
 /// join the leaf and the new namespaces. K and V die with the caller.
 ///
 /// # Errors
-/// When the jail is not well formed, or any step failed before the
-/// program ran; the program then never ran, and K is reaped.
-pub fn spawn(spec: &Spec<'_>, program: &Path, args: &[OsString]) -> Result<Jailed, String> {
+/// [`JailError::Device`] when the VMM could not open a device entry;
+/// [`JailError::Jail`] when the jail is not well formed, or any other step
+/// failed before the program ran. The program then never ran, and K is
+/// reaped.
+pub fn spawn(spec: &Spec<'_>, program: &Path, args: &[OsString]) -> Result<Jailed, JailError> {
     let program_c = check(spec, program)?;
     let args_c = args
         .iter()
@@ -277,10 +347,10 @@ pub fn spawn(spec: &Spec<'_>, program: &Path, args: &[OsString]) -> Result<Jaile
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| err("arguments", e))?;
     if thread_count()? != 1 {
-        return Err(err(
+        return Err(JailError::Jail(err(
             "start",
             "the jail must be started from a single-threaded process",
-        ));
+        )));
     }
     let procs = open(
         &spec.leaf.join("cgroup.procs"),
@@ -318,7 +388,7 @@ pub fn spawn(spec: &Spec<'_>, program: &Path, args: &[OsString]) -> Result<Jaile
 
 /// The caller's side of [`spawn`]: K's and V's status lines until V runs
 /// the program (the pipe closes) or a step failed.
-fn started(keeper: Pid, status: &OwnedFd) -> Result<Jailed, String> {
+fn started(keeper: Pid, status: &OwnedFd) -> Result<Jailed, JailError> {
     let mut text = Vec::new();
     let mut buf = [0u8; 1024];
     loop {
@@ -337,20 +407,36 @@ fn started(keeper: Pid, status: &OwnedFd) -> Result<Jailed, String> {
     let text = String::from_utf8_lossy(&text);
     let mut vmm = None;
     let mut failed = None;
+    let mut device = None;
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("vmm ") {
             vmm = p.trim().parse().ok().map(Pid::from_raw);
         } else if let Some(why) = line.strip_prefix("error ") {
             failed.get_or_insert_with(|| why.to_owned());
+        } else if let Some(d) = line.strip_prefix("device ") {
+            device = device.or_else(|| device_line(d));
         }
     }
-    match (vmm, failed) {
-        (Some(vmm), None) => Ok(Jailed { keeper, vmm }),
-        (_, failed) => {
+    match (vmm, failed, device) {
+        (Some(vmm), None, None) => Ok(Jailed { keeper, vmm }),
+        (_, failed, device) => {
             while waitpid(keeper, None) == Err(Errno::EINTR) {}
-            Err(failed.unwrap_or_else(|| err("start", "the jail ended before the program ran")))
+            Err(device.unwrap_or_else(|| {
+                JailError::Jail(
+                    failed.unwrap_or_else(|| err("start", "the jail ended before the program ran")),
+                )
+            }))
         }
     }
+}
+
+/// V's `device ERRNO PATH` line.
+fn device_line(rest: &str) -> Option<JailError> {
+    let (errno, path) = rest.split_once(' ')?;
+    Some(JailError::Device {
+        path: PathBuf::from(path),
+        errno: Errno::from_raw(errno.parse().ok()?),
+    })
 }
 
 impl Jailed {
@@ -464,8 +550,25 @@ fn vmm(
     // ends in `exec` or `_exit`, and never again uses or drops what owned
     // these descriptors.
     close_fds_except(&[0, 1, 2, status.as_raw_fd(), alive.as_raw_fd()])?;
+    // The caller-mapped VMM writes its maps after the pivot, where /proc
+    // is gone: it keeps its /proc directory open until then, and closes it
+    // before anything else runs.
+    let proc_self = match spec.identity {
+        Identity::Subordinate => None,
+        Identity::CallerMapped => Some(
+            open(
+                "/proc/self",
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| err("open /proc/self", e))?,
+        ),
+    };
     enter_root()?;
-    drop_identity(spec.uid, spec.gid)?;
+    match proc_self {
+        None => drop_identity(spec.uid, spec.gid)?,
+        Some(dir) => caller_identity(spec.uid, spec.gid, dir)?,
+    }
     if let Some(pause) = spec.test_pause {
         std::thread::sleep(pause);
     }
@@ -484,9 +587,33 @@ fn vmm(
     crate::landlock::restrict_vmm(&rules).map_err(|e| err("Landlock", e))?;
     let filter = crate::seccomp::tunsetpersist_program()?;
     crate::seccomp::install(&filter).map_err(|e| err("seccomp", e))?;
+    open_devices(spec.entries, status)?;
     let env: [CString; 0] = [];
     let e = nix::unistd::execve(program, args, &env).unwrap_err();
     Err(err(&format!("exec {}", program.to_string_lossy()), e))
+}
+
+/// Opens each device entry for reading and writing, as the VMM will, and
+/// closes it again; for the first that fails, writes `device ERRNO PATH`
+/// for [`started`] and returns what failed.
+fn open_devices(entries: &[Entry], status: &OwnedFd) -> Result<(), String> {
+    for e in entries.iter().filter(|e| e.access == Access::Device) {
+        match open(
+            &e.target,
+            OFlag::O_RDWR | OFlag::O_CLOEXEC | OFlag::O_NOCTTY,
+            Mode::empty(),
+        ) {
+            Ok(fd) => drop(fd),
+            Err(errno) => {
+                write_line(
+                    status,
+                    &format!("device {} {}", errno as i32, e.target.display()),
+                );
+                return Err(err(&format!("open {}", e.target.display()), errno));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether K is still there, from V. V is PID 1 of its namespace, so
@@ -704,8 +831,8 @@ fn capabilities_left() -> Result<Vec<String>, String> {
     Ok(left)
 }
 
-/// Drops to the VMM's IDs with no groups and no capability, and checks it.
-fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
+/// Empties the bounding set.
+fn drop_bounding() -> Result<(), String> {
     for cap in 0..64 {
         // SAFETY: a plain prctl call with integer arguments.
         if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } != 0 {
@@ -716,7 +843,13 @@ fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
             }
         }
     }
-    nix::unistd::setgroups(&[]).map_err(|e| err("setgroups", e))?;
+    Ok(())
+}
+
+/// Sets the real, effective and saved IDs, clears the ambient set and then
+/// every other capability set, and checks the IDs and that no capability
+/// is left.
+fn set_ids_and_clear(uid: u32, gid: u32) -> Result<(), String> {
     let (u, g) = (Uid::from_raw(uid), Gid::from_raw(gid));
     nix::unistd::setresgid(g, g, g).map_err(|e| err("setresgid", e))?;
     nix::unistd::setresuid(u, u, u).map_err(|e| err("setresuid", e))?;
@@ -739,6 +872,18 @@ fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
     if [r.real, r.effective, r.saved] != [u; 3] || [s.real, s.effective, s.saved] != [g; 3] {
         return Err(err("the identity check", format!("{r:?} {s:?}")));
     }
+    let left = capabilities_left()?;
+    if !left.is_empty() {
+        return Err(err("the identity check", left.join(", ")));
+    }
+    Ok(())
+}
+
+/// Drops to the VMM's IDs with no groups and no capability, and checks it.
+fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
+    drop_bounding()?;
+    nix::unistd::setgroups(&[]).map_err(|e| err("setgroups", e))?;
+    set_ids_and_clear(uid, gid)?;
     let groups = nix::unistd::getgroups().map_err(|e| err("getgroups", e))?;
     if !groups.is_empty() {
         return Err(err(
@@ -746,9 +891,47 @@ fn drop_identity(uid: u32, gid: u32) -> Result<(), String> {
             format!("groups {groups:?} remain"),
         ));
     }
-    let left = capabilities_left()?;
-    if !left.is_empty() {
-        return Err(err("the identity check", left.join(", ")));
+    Ok(())
+}
+
+/// The caller-mapped VMM: enters a user namespace of its own whose only
+/// IDs, `uid` and `gid`, map to its present effective IDs (the caller's,
+/// as root of the run's user namespace), with `setgroups` denied there so
+/// the caller's supplementary groups stay; then empties the bounding set,
+/// takes those IDs and clears every capability, and checks that it kept
+/// as many groups as it had. Its host IDs are the caller's by the map;
+/// the tests read them from outside.
+fn caller_identity(uid: u32, gid: u32, proc_self: OwnedFd) -> Result<(), String> {
+    let outer = (nix::unistd::geteuid(), nix::unistd::getegid());
+    let before = nix::unistd::getgroups().map_err(|e| err("getgroups", e))?;
+    unshare(CloneFlags::CLONE_NEWUSER).map_err(|e| err("unshare a user namespace", e))?;
+    for (file, text) in [
+        ("setgroups", "deny".to_owned()),
+        ("uid_map", format!("{uid} {} 1", outer.0)),
+        ("gid_map", format!("{gid} {} 1", outer.1)),
+    ] {
+        let what = || format!("write {text:?} to /proc/self/{file}");
+        let fd = nix::fcntl::openat(
+            &proc_self,
+            file,
+            OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| err(&what(), e))?;
+        let n = nix::unistd::write(&fd, text.as_bytes()).map_err(|e| err(&what(), e))?;
+        if n != text.len() {
+            return Err(err(&what(), "a short write"));
+        }
+    }
+    drop(proc_self);
+    drop_bounding()?;
+    set_ids_and_clear(uid, gid)?;
+    let after = nix::unistd::getgroups().map_err(|e| err("getgroups", e))?;
+    if after.len() != before.len() {
+        return Err(err(
+            "the identity check",
+            format!("{} groups before, {} after", before.len(), after.len()),
+        ));
     }
     Ok(())
 }
@@ -770,6 +953,7 @@ mod tests {
             leaf: Path::new("/sys/fs/cgroup"),
             uid: 65000,
             gid: 65000,
+            identity: Identity::Subordinate,
             entries,
             test_pause: None,
         }

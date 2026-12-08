@@ -11,7 +11,9 @@
 # (apparmor before bpf with PLAYPEN_GUEST_APPARMOR=1; the list PLAYPEN_GUEST_LSM names instead). Read
 # the results disk back with debugfs, print the test binary's output, and exit with verify.sh's
 # decision, failed as well by the target's host-side check (tests/guest/host/TARGET.sh) when it has one.
-# The running kernel's overlay module is staged at /etc/guest/overlay.ko when the host has it.
+# The running kernel's overlay module is staged at /etc/guest/overlay.ko when the host has it. A target
+# with a staging script of its own, tests/guest/stage/TARGET.sh, has it sourced here before the root disk
+# is made, with put, copy, die, $R (the root), $D and $kernel; no other target is changed by it.
 #
 # Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until no qemu process runs and
 # `free -g` shows more than 40 GiB available, then boot, or refuse with exit 1. Runners sharing a
@@ -178,6 +180,11 @@ chmod 755 "$R/init"
 ovl=/usr/lib/modules/$(uname -r)/kernel/fs/overlayfs/overlay.ko.zst
 if [ -r "$ovl" ] && command -v zstd > /dev/null; then
 	zstd -dq -o "$R/etc/guest/overlay.ko" -- "$ovl" || die "cannot decompress $ovl"
+fi
+stage=$HERE/stage/${name%-*}.sh
+if [ -f "$stage" ]; then
+	# shellcheck source=/dev/null
+	. "$stage"
 fi
 printf '%s\n' "$bin" > "$R/etc/guest/bin"
 if [ ${#args[@]} -gt 0 ]; then printf '%s\n' "${args[@]}" > "$R/etc/guest/args"; else : > "$R/etc/guest/args"; fi

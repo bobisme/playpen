@@ -789,6 +789,7 @@ fn full(probe: &Path, nft: &Path) -> Result<(), String> {
     let entries = entries(probe);
     let jail = Spec {
         leaf: &leaf,
+        identity: playpen::vmm_jail::Identity::Subordinate,
         uid: VMM_ID,
         gid: VMM_ID,
         entries: &entries,
@@ -844,6 +845,7 @@ fn vmmfirst(probe: &Path, nft: &Path) -> Result<(), String> {
     let entries = entries(probe);
     let jail = Spec {
         leaf: &leaf,
+        identity: playpen::vmm_jail::Identity::Subordinate,
         uid: VMM_ID,
         gid: VMM_ID,
         entries: &entries,

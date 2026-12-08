@@ -937,6 +937,19 @@ fn native_checks() -> Vec<Check> {
     checks
 }
 
+/// The hostile preview's conditions (plan 14.18): which identity its VMM
+/// would open `/dev/kvm` with here (bn-200y). Informational, as the native
+/// rows are: it does not change whether the mode doctor checks is
+/// available.
+fn hostile_checks() -> Vec<Check> {
+    let r = crate::kvm_access::doctor_line();
+    vec![Check {
+        name: "hostile: /dev/kvm access",
+        ok: r.is_ok(),
+        detail: r.unwrap_or_else(|e| e),
+    }]
+}
+
 /// The probes a mode runs, by name, for the report when none could.
 const fn skipped_probes(mode: Mode) -> &'static [&'static str] {
     match mode {
@@ -1053,6 +1066,7 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
     let ok = checks.iter().all(|c| c.ok);
     let capability = capability(mode, prereqs_ok, prereq_detail, &probes);
     let native = native_checks();
+    let hostile = hostile_checks();
     let warnings = host_warnings();
     print_result(
         mode,
@@ -1060,7 +1074,7 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
         &capability,
         &checks,
         &probes,
-        &native,
+        &[&native, &hostile],
         &warnings,
         format,
     );
@@ -1116,7 +1130,7 @@ fn print_result(
     capability: &Capability,
     checks: &[Check],
     probes: &[ProbeResult],
-    native: &[Check],
+    [native, hostile]: &[&[Check]; 2],
     warnings: &[Warning],
     format: Format,
 ) {
@@ -1128,7 +1142,7 @@ fn print_result(
                 "mode": mode,
                 "capability": capability,
                 "probes": probes,
-                "checks": checks, "native": native, "warnings": warnings, "advice": [],
+                "checks": checks, "native": native, "hostile": hostile, "warnings": warnings, "advice": [],
             })
         );
     } else if format == Format::Text {
@@ -1144,7 +1158,7 @@ fn print_result(
         for p in probes.iter().filter(|p| p.status == "untested") {
             outln!("{}  untested  {}", p.name, p.detail);
         }
-        for c in native {
+        for c in native.iter().chain(hostile.iter()) {
             outln!(
                 "{}  {}  {}",
                 c.name,
@@ -1169,7 +1183,7 @@ fn print_result(
                 outln!("untested {}: {}", probe.name, probe.detail);
             }
         }
-        for c in native {
+        for c in native.iter().chain(hostile.iter()) {
             outln!(
                 "{} {}: {}",
                 if c.ok { "ok  " } else { "no  " },

@@ -60,10 +60,14 @@ fn main() {
     if args.first().map(String::as_str) == Some("supervisor") {
         std::process::exit(supervisor(&args[1..]));
     }
-    let cases: [(&str, Case); 8] = [
+    let cases: [(&str, Case); 9] = [
         (
             "the_vmm_has_its_id_no_groups_no_capabilities_its_root_its_leaf_and_pid_1",
             identity_root_leaf_and_pid,
+        ),
+        (
+            "a_caller_mapped_vmm_has_the_callers_ids_and_groups_and_no_capability_in_the_same_jail",
+            caller_mapped_identity,
         ),
         (
             "landlock_refuses_a_file_in_the_vsock_directory_and_allows_a_socket",
@@ -512,6 +516,9 @@ struct Shape {
     /// else at least.
     filters: u32,
     exact: bool,
+    /// The host IDs and the `Groups:` line every thread must show: the
+    /// VMM's IDs and none when `None`.
+    caller: Option<(u32, u32, String)>,
 }
 
 fn set(items: &[&str]) -> BTreeSet<String> {
@@ -553,6 +560,7 @@ impl Shape {
             threads: 3,
             filters: 1,
             exact: true,
+            caller: None,
         }
     }
 
@@ -581,6 +589,7 @@ impl Shape {
             threads: 3,
             filters: 2,
             exact: false,
+            caller: None,
         }
     }
 }
@@ -628,10 +637,15 @@ fn outside_checks(host: &Host, run: &Run, shape: &Shape) -> Result<(), String> {
             get("Seccomp:"),
             get("Seccomp_filters:")
         );
+        let (uid, gid, groups) =
+            shape
+                .caller
+                .clone()
+                .unwrap_or((host.vmm_uid, host.vmm_gid, String::new()));
         for (key, want) in [
-            ("Uid:", ids(host.vmm_uid)),
-            ("Gid:", ids(host.vmm_gid)),
-            ("Groups:", String::new()),
+            ("Uid:", ids(uid)),
+            ("Gid:", ids(gid)),
+            ("Groups:", groups),
             ("CapInh:", "0000000000000000".into()),
             ("CapPrm:", "0000000000000000".into()),
             ("CapEff:", "0000000000000000".into()),
@@ -734,6 +748,53 @@ fn identity_root_leaf_and_pid(host: &Host) -> Result<(), String> {
         ("PROBE seccomp ", "2"),
         ("PROBE pid ", "1"),
         // Landlock grants nothing on `/` itself.
+        ("PROBE root ", "refused errno=13"),
+        ("SUP exit ", "0"),
+        ("SUP leaf_procs_after ", "0"),
+    ] {
+        expect(line(key) == want, || {
+            format!("{key}{:?}, expected {want:?}\n{all}", line(key))
+        })?;
+    }
+    Ok(())
+}
+
+/// bn-200y: the caller-mapped VMM, for a host whose `/dev/kvm` only a group
+/// may open. Read from outside, every thread has the caller's host IDs and
+/// the caller's groups, as the test itself has them, and otherwise the
+/// same jail: no capability in any set, `no_new_privs`, the jail's filter,
+/// PID 1, its root and leaf. Inside, the probe sees the VMM's ID of its own
+/// user namespace and as many groups as the caller has.
+fn caller_mapped_identity(host: &Host) -> Result<(), String> {
+    let own = std::fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    let groups = field(&own, "Groups:").unwrap_or("").to_owned();
+    let count = groups.split_whitespace().count();
+    let mut shape = Shape::probe();
+    shape.caller = Some((host.uid, host.gid, groups));
+    let run = Run::start(host, "callermapped", "callermapped", &["threads=2", "id"])?;
+    let outside = outside_checks(host, &run, &shape);
+    let lines = run.finish()?;
+    let all = lines.join("\n");
+    outside.map_err(|e| format!("{e}\n{all}"))?;
+    let line = |p: &str| {
+        lines
+            .iter()
+            .find_map(|l| l.strip_prefix(p))
+            .unwrap_or("missing")
+    };
+    let id = format!("{VMM_ID} {VMM_ID} {VMM_ID}");
+    let count = count.to_string();
+    for (key, want) in [
+        ("PROBE uids ", id.as_str()),
+        ("PROBE gids ", id.as_str()),
+        ("PROBE groups ", count.as_str()),
+        (
+            "PROBE caps ",
+            "capget=0 effective=000000000 permitted=000000000 inheritable=000000000 bounding=0 ambient=0",
+        ),
+        ("PROBE nnp ", "1"),
+        ("PROBE seccomp ", "2"),
+        ("PROBE pid ", "1"),
         ("PROBE root ", "refused errno=13"),
         ("SUP exit ", "0"),
         ("SUP leaf_procs_after ", "0"),
@@ -1217,6 +1278,9 @@ fn firecracker_threads(host: &Host) -> Result<(), String> {
     if !image.exists() || !Path::new("/dev/kvm").exists() {
         return without_firecracker("no /boot/vmlinuz-linux or /dev/kvm to boot Firecracker with");
     }
+    // The reference host's /dev/kvm is world-accessible: the selector
+    // (bn-200y) chooses the subordinate VMM, and the jail below runs it so.
+    kvm_mode_is_subordinate(host)?;
     let bytes = std::fs::read(&cached).map_err(|e| format!("read {}: {e}", cached.display()))?;
     let digest = sha2::Sha256::digest(&bytes)
         .iter()
@@ -1286,6 +1350,32 @@ fn firecracker_threads(host: &Host) -> Result<(), String> {
     let left = processes_of(host.vmm_uid);
     expect(left.is_empty(), || {
         format!("OUTSIDE processes of the VMM's ID left: {left:?}")
+    })
+}
+
+/// What the `/dev/kvm` selector chooses for the VMM's host IDs on this
+/// host, from the device's permissions and an open as those IDs in a user
+/// namespace that `newuidmap` maps: the subordinate mode.
+fn kvm_mode_is_subordinate(host: &Host) -> Result<(), String> {
+    use playpen::kvm_access::{KVM, Mappers, Mode, Request, detect, select};
+    let w = playpen::identity::resolve()?;
+    let mappers = Mappers {
+        newuidmap: w.newuidmap,
+        newgidmap: w.newgidmap,
+    };
+    let d = detect(Path::new(KVM), (host.vmm_uid, host.vmm_gid), &mappers)?;
+    let choice = select(&d, Request::default()).map_err(|r| format!("OUTSIDE /dev/kvm: {r}"))?;
+    println!(
+        "KVM {} ({}): {}",
+        choice.mode.name(),
+        choice.mode.label(),
+        choice.why
+    );
+    expect(choice.mode == Mode::Subordinate, || {
+        format!(
+            "OUTSIDE /dev/kvm mode {:?}, expected subordinate",
+            choice.mode
+        )
     })
 }
 
@@ -1570,6 +1660,11 @@ fn supervise(args: &[String]) -> Result<(), String> {
     let leaf = cg.join("vmm");
     let spec = Spec {
         leaf: &leaf,
+        identity: if mode == "callermapped" {
+            playpen::vmm_jail::Identity::CallerMapped
+        } else {
+            playpen::vmm_jail::Identity::Subordinate
+        },
         uid: VMM_ID,
         gid: VMM_ID,
         entries: &entries,
@@ -1589,7 +1684,7 @@ fn supervise(args: &[String]) -> Result<(), String> {
     };
     match playpen::vmm_jail::spawn(&spec, Path::new(program), &command) {
         Err(e) if mode == "killkeeper" => println!("SUP spawn_error {e}"),
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
         Ok(jailed) => {
             println!("SUP vmm {}", jailed.vmm);
             let _ = std::io::stdout().flush();
