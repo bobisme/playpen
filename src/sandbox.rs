@@ -5822,7 +5822,16 @@ mod tests {
         loud.args(["-c", "100000", "/dev/zero"]);
         let ran = run_bounded(loud, Instant::now() + Duration::from_secs(5))
             .unwrap_or_else(|e| panic!("{e}"));
-        assert!(ran.status.success());
+        // The stream is closed unread at CAPTURE_MAX, so head ends either
+        // by writing its last byte first or by SIGPIPE; the order depends
+        // on scheduling.
+        assert!(
+            ran.status.success()
+                || std::os::unix::process::ExitStatusExt::signal(&ran.status)
+                    == Some(libc::SIGPIPE),
+            "{:?}",
+            ran.status
+        );
         assert_eq!(ran.stdout.len(), CAPTURE_MAX);
         assert!(ran.truncated);
     }
