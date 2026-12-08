@@ -36,6 +36,68 @@ pub const INPUTS: &[&str] = &[
     "tests/bpf/inject.bpf.c",
 ];
 
+/// The test-only sensors: their defines and object names (see [`build`]).
+const TEST_SENSORS: &[(&[&str], &str)] = &[
+    (&["-DSENSOR_TEST", "-DRB_BYTES=4096"], "sensor_ring4k.bpf.o"),
+    (
+        &["-DSENSOR_TEST", "-DLINEAGE_ENTRIES=16"],
+        "sensor_lineage16.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_SLOW_STAGE2=20000"],
+        "sensor_slow_stage2.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_DEST_ONLY"],
+        "sensor_dest_only.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_ZERO_READ_INODE"],
+        "sensor_zero_read_inode.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_FINAL_ONLY"],
+        "sensor_final_only.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_THREAD_CONNECT"],
+        "sensor_thread_connect.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_FIFO"],
+        "sensor_no_fifo.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_UDP_PEER"],
+        "sensor_udp_peer.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_GSO"],
+        "sensor_no_gso.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_UDP_ANY_HEADER"],
+        "sensor_udp_any_header.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_FSYNC_ORACLE"],
+        "sensor_fsync_oracle.bpf.o",
+    ),
+    (
+        &[
+            "-DSENSOR_TEST",
+            "-DSENSOR_FSYNC_ORACLE",
+            "-DSENSOR_PLANT_FSYNC_ENTRY_ONLY",
+        ],
+        "sensor_fsync_entry_only.bpf.o",
+    ),
+    (&["-DSENSOR_TEST", "-DDIO_ENTRIES=1"], "sensor_dio1.bpf.o"),
+    (
+        &["-DSENSOR_TEST", "-DDIO_DONE_ENTRIES=1", "-DSENSOR_DIO_HOLD"],
+        "sensor_dio_done1.bpf.o",
+    ),
+];
+
 /// Compiles the sensor into `out/sensor.bpf.o`, and these test-only
 /// objects, which only the guest tests embed:
 ///
@@ -66,6 +128,13 @@ pub const INPUTS: &[&str] = &[
 ///   (`SENSOR_PLANT_THREAD_CONNECT`) into
 ///   `out/sensor_thread_connect.bpf.o`, and one that writes no `K_FIFO`
 ///   record (`SENSOR_PLANT_NO_FIFO`) into `out/sensor_no_fifo.bpf.o`;
+///   and two for the UDP tests (bn-2f2p): one that names a send's
+///   destination from its socket's peer at exit (`SENSOR_PLANT_UDP_PEER`)
+///   into `out/sensor_udp_peer.bpf.o`, and one that ignores every GSO
+///   segment size (`SENSOR_PLANT_NO_GSO`) into `out/sensor_no_gso.bpf.o`,
+///   and one that takes a destination from a header with IPv4 options or an
+///   IPv6 extension header (`SENSOR_PLANT_UDP_ANY_HEADER`) into
+///   `out/sensor_udp_any_header.bpf.o`;
 /// - for `tests/guest_writes.rs` (bn-28xt): the sensor with the fsync
 ///   oracle, which records the file ext4's fsync was called on and holds
 ///   each fsync after its entry read (`SENSOR_FSYNC_ORACLE`), into
@@ -78,7 +147,7 @@ pub const INPUTS: &[&str] = &[
 ///   at a time and holds each (`DIO_DONE_ENTRIES=1`, `SENSOR_DIO_HOLD`)
 ///   into `out/sensor_dio_done1.bpf.o`.
 ///
-/// The sensor refuses each of those thirteen defines without `SENSOR_TEST`
+/// The sensor refuses each of those sixteen defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors
@@ -116,60 +185,7 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_SKIP_THREADS"],
         &out.join("sensor_skip_threads.bpf.o"),
     )?;
-    for (defines, name) in [
-        (
-            &["-DSENSOR_TEST", "-DRB_BYTES=4096"][..],
-            "sensor_ring4k.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DLINEAGE_ENTRIES=16"][..],
-            "sensor_lineage16.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_SLOW_STAGE2=20000"][..],
-            "sensor_slow_stage2.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_PLANT_DEST_ONLY"][..],
-            "sensor_dest_only.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_PLANT_ZERO_READ_INODE"][..],
-            "sensor_zero_read_inode.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_PLANT_FINAL_ONLY"][..],
-            "sensor_final_only.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_PLANT_THREAD_CONNECT"][..],
-            "sensor_thread_connect.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_FIFO"][..],
-            "sensor_no_fifo.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DSENSOR_FSYNC_ORACLE"][..],
-            "sensor_fsync_oracle.bpf.o",
-        ),
-        (
-            &[
-                "-DSENSOR_TEST",
-                "-DSENSOR_FSYNC_ORACLE",
-                "-DSENSOR_PLANT_FSYNC_ENTRY_ONLY",
-            ][..],
-            "sensor_fsync_entry_only.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DDIO_ENTRIES=1"][..],
-            "sensor_dio1.bpf.o",
-        ),
-        (
-            &["-DSENSOR_TEST", "-DDIO_DONE_ENTRIES=1", "-DSENSOR_DIO_HOLD"][..],
-            "sensor_dio_done1.bpf.o",
-        ),
-    ] {
+    for (defines, name) in TEST_SENSORS {
         compile(root, sensor, defines, &out.join(name))?;
     }
     compile(

@@ -731,6 +731,9 @@ mod tests {
             "fentry/udp_sendmsg",
             "fentry/ip_send_skb",
             "fexit/udp_sendmsg",
+            "fentry/udpv6_sendmsg",
+            "fentry/ip6_send_skb",
+            "fexit/udpv6_sendmsg",
             "lsm/unix_may_send",
             "fexit/unix_dgram_sendmsg",
             "fexit/tcp_sendmsg",
@@ -755,7 +758,7 @@ mod tests {
                 "{want} missing from {sections:?}"
             );
         }
-        assert_eq!(specs.len(), 52, "{sections:?}");
+        assert_eq!(specs.len(), 55, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();

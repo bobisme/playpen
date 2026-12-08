@@ -32,9 +32,11 @@
 // one whose read records lack the inode number (SENSOR_PLANT_ZERO_READ_INODE), and one whose exec
 // records name only the final file (SENSOR_PLANT_FINAL_ONLY). The peer tests (bn-14b9) add two: one
 // that binds a stream send to the last connection its thread made instead of its socket's
-// (SENSOR_PLANT_THREAD_CONNECT), and one that writes no K_FIFO record (SENSOR_PLANT_NO_FIFO). The released object is
-// built without any of these: it has the 16 MiB ring, the full lineage map and no `tcfg` (unit tests in
-// load.rs check).
+// (SENSOR_PLANT_THREAD_CONNECT), and one that writes no K_FIFO record (SENSOR_PLANT_NO_FIFO). The UDP
+// tests (bn-2f2p) add two: one that names a send's destination from its socket's peer at exit
+// (SENSOR_PLANT_UDP_PEER), and one that ignores every GSO segment size (SENSOR_PLANT_NO_GSO). The
+// released object is built without any of these: it has the 16 MiB ring, the full lineage map and
+// no `tcfg` (unit tests in load.rs check).
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -59,6 +61,7 @@ enum {
 	K_INET_CONNECT = 66, K_UNIX_PEER, K_UNIX_NEW, K_FIFO,
 	K_CGROUP_ATTACH = 70,
 	K_TASK_NEW = 80, K_TASK_REFUSED, K_TASK_UNSTAGED,
+	K_UDP6_ENTRY = 90, K_UDP6, // bn-2f2p
 };
 
 struct ev {
@@ -227,15 +230,6 @@ struct {
 	__type(key, u32);
 	__type(value, u64);
 } gc SEC(".maps");
-
-// The destination in the headers of the datagram a thread is sending (fentry/ip_send_skb), for the
-// udp_sendmsg exit that follows (S05).
-struct {
-	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 4096);
-	__type(key, u64);
-	__type(value, u64);
-} wire SEC(".maps");
 
 // The serial of the peer unix_may_send named (K_UNIX_PEER), for the unix_dgram_sendmsg exit that
 // follows (S07).
@@ -452,24 +446,6 @@ static __always_inline void emit_obj(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, 
 static __always_inline void emit(u32 kind, s64 ret, u64 a1, u64 a2, u64 a3, struct inode *i)
 {
 	emit_obj(kind, ret, a1, a2, a3, obj_of(i));
-}
-
-// IPv4 destination as (address in host order << 16) | port in host order; 0 when not IPv4 (S07).
-static __always_inline u64 inet_dest(struct sockaddr *name, int namelen)
-{
-	struct sockaddr_in sin = {};
-	if (!name || namelen < (int)sizeof(sin))
-		return 0;
-	bpf_probe_read_kernel(&sin, sizeof(sin), name);
-	if (sin.sin_family != 2 /* AF_INET */)
-		return 0;
-	return ((u64)bpf_ntohl(sin.sin_addr.s_addr) << 16) | bpf_ntohs(sin.sin_port);
-}
-
-static __always_inline u64 sock_peer4(struct sock *sk)
-{
-	return ((u64)bpf_ntohl(BPF_CORE_READ(sk, __sk_common.skc_daddr)) << 16) |
-	       bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
 }
 
 static __always_inline struct inode *socket_inode(struct socket *sock)
@@ -1186,54 +1162,6 @@ int BPF_PROG(sched_process_exec, struct task_struct *p, pid_t old_pid, struct li
 	return 0;
 }
 
-// ---- datagrams and streams ----
-
-// A destination stashed outside a udp_sendmsg call must not be read as the destination of the next
-// call (S05). a1: the socket's corked state, a2: its GSO segment size, which 14.17 makes incomplete.
-SEC("fentry/udp_sendmsg")
-int BPF_PROG(n_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
-{
-	u64 k = bpf_get_current_pid_tgid();
-	bpf_map_delete_elem(&wire, &k);
-	struct udp_sock *up = (struct udp_sock *)sk;
-	emit(K_UDP_ENTRY, 0, BPF_CORE_READ(up, pending), BPF_CORE_READ(up, gso_size), len, NULL);
-	return 0;
-}
-
-SEC("fentry/ip_send_skb")
-int BPF_PROG(ip_send_skb, struct net *net, struct sk_buff *skb)
-{
-	if (!cur_origin())
-		return 0;
-	unsigned char *head = BPF_CORE_READ(skb, head);
-	u16 nh = BPF_CORE_READ(skb, network_header), th = BPF_CORE_READ(skb, transport_header);
-	struct iphdr ip = {};
-	struct udphdr uh = {};
-	if (bpf_probe_read_kernel(&ip, sizeof(ip), head + nh) || ip.protocol != 17 /* UDP */)
-		return 0;
-	if (bpf_probe_read_kernel(&uh, sizeof(uh), head + th))
-		return 0;
-	u64 k = bpf_get_current_pid_tgid();
-	u64 d = ((u64)bpf_ntohl(ip.daddr) << 16) | bpf_ntohs(uh.dest);
-	bpf_map_update_elem(&wire, &k, &d, BPF_ANY);
-	return 0;
-}
-
-// a1: the call's own destination, a2: the socket's peer at exit, a3: the destination in the
-// datagram's headers (fentry/ip_send_skb); dev: the length asked for.
-SEC("fexit/udp_sendmsg")
-int BPF_PROG(x_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret)
-{
-	u64 k = bpf_get_current_pid_tgid();
-	u64 *w = bpf_map_lookup_elem(&wire, &k);
-	u64 wd = w ? *w : 0;
-	if (w)
-		bpf_map_delete_elem(&wire, &k);
-	emit(K_UDP, ret, inet_dest(BPF_CORE_READ(msg, msg_name), BPF_CORE_READ(msg, msg_namelen)), sock_peer4(sk),
-	     wd, NULL);
-	return 0;
-}
-
 // ---- stream and Unix peers (bn-14b9) ----
 
 // A send names its destination through the connection of the socket it was made on, never the
@@ -1581,6 +1509,244 @@ SEC("fexit/unix_stream_sendmsg")
 int BPF_PROG(x_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
 	emit(K_UNIX_STREAM, ret, len, send_exit(sock->sk), 0, socket_inode(sock));
+	return 0;
+}
+
+// ---- UDP sends (S05, bn-2f2p) ----
+
+// A UDP send names the destination in the headers of the datagram it built, read at
+// fentry/ip_send_skb or fentry/ip6_send_skb in the same thread during the call, never the socket's
+// peer at exit, which another thread can change by reconnecting (14.16). The per-thread state
+// (`udp_tx`) is made at the outermost fentry/udp_sendmsg or fentry/udpv6_sendmsg, so a header
+// seen outside a send is never read as the next send's. udpv6_sendmsg calls udp_sendmsg for a
+// destination mapped from IPv4 on the same socket: that inner call adds to the outer call's state
+// and its exit writes nothing; the outer exit writes the one record.
+//
+// The modes S05 did not qualify make the run incomplete (14.17): a send on a corked socket (data
+// pending, UDP_CORK, or MSG_MORE in the call's flags; splice and sendfile to a UDP socket set
+// MSG_MORE, and seccomp sees neither) is marked R_UDP_CORKED, and a send with a GSO segment size (the
+// socket's UDP_SEGMENT option at entry, or a segment size on the datagram built, which a UDP_SEGMENT
+// control message sets) R_UDP_GSO. A destination is established only from exactly one UDP header in
+// the call with neither IPv4 options (a source route names the first hop) nor an IPv6 extension
+// header (a routing header names the next segment); any other header seen marks the record
+// R_UDP_HDR_UNUSABLE, with no destination, and the evaluator makes the run incomplete whatever the
+// call returned, since the datagram reached IP output. An exit that finds no state of its own call
+// (the map was full, or another socket's) cannot tell whether a header was built: it is marked
+// R_UDP_UNTRACKED, which also makes the run incomplete. With SENSOR_PLANT_UDP_ANY_HEADER (test
+// builds), a header with IPv4 options or an IPv6 extension header names its destination as any
+// other. With SENSOR_PLANT_UDP_PEER (test builds), the record names
+// the socket's peer at exit instead; with SENSOR_PLANT_NO_GSO, it ignores every segment size.
+#if defined(SENSOR_PLANT_UDP_PEER) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_UDP_PEER is for test builds"
+#endif
+#if defined(SENSOR_PLANT_UDP_ANY_HEADER) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_UDP_ANY_HEADER is for test builds"
+#endif
+#if defined(SENSOR_PLANT_NO_GSO) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_GSO is for test builds"
+#endif
+
+#define R_UDP_CORKED 0x200000       // the send was corked: its datagram may leave later, or with others
+#define R_UDP_GSO 0x400000          // the send had a GSO segment size: one call, several datagrams
+#define R_UDP_HDR_UNUSABLE 0x800000 // a header in the call did not establish one destination
+#define R_UDP_UNTRACKED 0x1000000   // the exit found no state of its call: headers unknown
+#define MSG_MORE_ 0x8000
+#define UDP_FLAGS_CORK_ 1 // bit UDP_FLAGS_CORK of udp_flags
+#define IPPROTO_UDP_ 17
+#define IPPROTO_ICMPV6_ 58
+
+struct udp_tx {
+	u64 sk;
+	u64 hi, lo;   // the header's destination address as IPv6 (IPv4 as ::ffff:a.b.c.d)
+	u32 fport;    // family << 16 | port; 0 when none
+	u32 headers;  // UDP headers seen in the call
+	u32 flags;    // R_UDP_*
+	u16 outer_v6; // made by udpv6_sendmsg
+	u16 inner;    // inside it, a udp_sendmsg on the same socket
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, struct udp_tx);
+} udp_tx SEC(".maps");
+
+// The send's mode at entry, as R_UDP_* flags.
+static __always_inline u32 udp_mode(struct sock *sk, struct msghdr *msg)
+{
+	struct udp_sock *up = (struct udp_sock *)sk;
+	u32 f = 0;
+	if (BPF_CORE_READ(up, pending) || (BPF_CORE_READ(up, udp_flags) & UDP_FLAGS_CORK_) ||
+	    (BPF_CORE_READ(msg, msg_flags) & MSG_MORE_))
+		f |= R_UDP_CORKED;
+#ifndef SENSOR_PLANT_NO_GSO
+	if (BPF_CORE_READ(up, gso_size))
+		f |= R_UDP_GSO;
+#endif
+	return f;
+}
+
+// One K_UDP_ENTRY or K_UDP6_ENTRY record at the outermost entry: a1 the socket's pending family
+// (corked data), a2 its UDP_SEGMENT size, a3 the length asked for, flags the mode.
+static __always_inline void udp_enter(u32 kind, struct sock *sk, struct msghdr *msg, size_t len, int v6)
+{
+	if (!cur_origin())
+		return;
+	u64 k = bpf_get_current_pid_tgid();
+	u32 f = udp_mode(sk, msg);
+	struct udp_tx *s = bpf_map_lookup_elem(&udp_tx, &k);
+	if (!v6 && s && s->outer_v6 && !s->inner && s->sk == (u64)sk) {
+		s->inner = 1;
+		s->flags |= f;
+		return;
+	}
+	struct udp_tx n = {.sk = (u64)sk, .flags = f, .outer_v6 = v6};
+	bpf_map_update_elem(&udp_tx, &k, &n, BPF_ANY);
+	struct udp_sock *up = (struct udp_sock *)sk;
+	struct obj none = {};
+	emit_obj_f(kind, 0, BPF_CORE_READ(up, pending), BPF_CORE_READ(up, gso_size), len, none, f);
+}
+
+// The headers of the datagram the thread's send built (v6: ip6_send_skb).
+static __always_inline void udp_headers(struct sk_buff *skb, int v6)
+{
+	if (!cur_origin())
+		return;
+	u64 k = bpf_get_current_pid_tgid();
+	struct udp_tx *s = bpf_map_lookup_elem(&udp_tx, &k);
+	if (!s)
+		return;
+	unsigned char *head = BPF_CORE_READ(skb, head);
+	u16 nh = BPF_CORE_READ(skb, network_header), th = BPF_CORE_READ(skb, transport_header);
+	u64 hi = 0, lo = 0;
+	u32 family;
+	int usable;
+	if (v6) {
+		struct ipv6hdr ip = {};
+		usable = !bpf_probe_read_kernel(&ip, sizeof(ip), head + nh);
+		if (usable && ip.nexthdr == IPPROTO_ICMPV6_)
+			return; // an ICMPv6 message (an error raised during the call), not the datagram
+#ifdef SENSOR_PLANT_UDP_ANY_HEADER
+		usable = usable && ip.version == 6;
+#else
+		usable = usable && ip.version == 6 && ip.nexthdr == IPPROTO_UDP_;
+#endif
+		hi = be64(ip.daddr.in6_u.u6_addr8);
+		lo = be64(ip.daddr.in6_u.u6_addr8 + 8);
+		family = AF_INET6_;
+	} else {
+		struct iphdr ip = {};
+		usable = !bpf_probe_read_kernel(&ip, sizeof(ip), head + nh);
+		if (usable && ip.protocol != IPPROTO_UDP_)
+			return; // not a UDP datagram (an ICMP message raised during the call)
+#ifdef SENSOR_PLANT_UDP_ANY_HEADER
+		usable = usable && ip.version == 4;
+#else
+		usable = usable && ip.version == 4 && ip.ihl == 5;
+#endif
+		lo = 0xffff00000000ull | bpf_ntohl(ip.daddr);
+		family = AF_INET_;
+	}
+	struct udphdr uh = {};
+	if (bpf_probe_read_kernel(&uh, sizeof(uh), head + th))
+		usable = 0;
+#ifndef SENSOR_PLANT_NO_GSO
+	struct skb_shared_info *si = (void *)(head + BPF_CORE_READ(skb, end));
+	if (BPF_CORE_READ(si, gso_size))
+		s->flags |= R_UDP_GSO;
+#endif
+	s->headers++;
+	if (!usable || s->headers > 1) {
+		s->flags |= R_UDP_HDR_UNUSABLE;
+		s->fport = 0;
+		s->hi = 0;
+		s->lo = 0;
+		return;
+	}
+	s->hi = hi;
+	s->lo = lo;
+	s->fport = family << 16 | bpf_ntohs(uh.dest);
+}
+
+// One K_UDP or K_UDP6 record at the outermost exit: a1 and a2 the destination in the datagram's
+// headers as an IPv6 address (IPv4 as ::ffff:a.b.c.d), ino its family << 16 | its port (0: not
+// established), dev the socket's network namespace (its inode number), a3 the length asked for,
+// flags the mode (R_UDP_*), ret the call's result.
+static __always_inline void udp_exit(u32 kind, struct sock *sk, size_t len, int ret, int v6)
+{
+	if (!cur_origin())
+		return;
+	u64 k = bpf_get_current_pid_tgid();
+	struct udp_tx *s = bpf_map_lookup_elem(&udp_tx, &k);
+	if (!v6 && s && s->inner && s->sk == (u64)sk) {
+		s->inner = 0; // the outer udpv6_sendmsg writes the record
+		return;
+	}
+	struct udp_tx t = {.flags = R_UDP_UNTRACKED};
+	if (s) {
+		if (s->sk == (u64)sk)
+			t = *s;
+		bpf_map_delete_elem(&udp_tx, &k);
+	}
+	u64 hi = t.headers == 1 ? t.hi : 0, lo = t.headers == 1 ? t.lo : 0;
+	u32 fport = t.headers == 1 ? t.fport : 0;
+#ifdef SENSOR_PLANT_UDP_PEER
+	u16 fam = BPF_CORE_READ(sk, __sk_common.skc_family);
+	u16 port = bpf_ntohs(BPF_CORE_READ(sk, __sk_common.skc_dport));
+	hi = 0;
+	lo = 0xffff00000000ull | bpf_ntohl(BPF_CORE_READ(sk, __sk_common.skc_daddr));
+	fport = (u32)AF_INET_ << 16 | port;
+	if (fam == AF_INET6_) {
+		u8 b[16] = {};
+		bpf_probe_read_kernel(b, sizeof(b), &sk->__sk_common.skc_v6_daddr);
+		hi = be64(b);
+		lo = be64(b + 8);
+		fport = (u32)AF_INET6_ << 16 | port;
+	}
+#endif
+	struct obj ob = {.dev = BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum), .ino = fport};
+	emit_obj_f(kind, ret, hi, lo, len, ob, t.flags);
+}
+
+SEC("fentry/udp_sendmsg")
+int BPF_PROG(n_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
+{
+	udp_enter(K_UDP_ENTRY, sk, msg, len, 0);
+	return 0;
+}
+
+SEC("fentry/ip_send_skb")
+int BPF_PROG(ip_send_skb, struct net *net, struct sk_buff *skb)
+{
+	udp_headers(skb, 0);
+	return 0;
+}
+
+SEC("fexit/udp_sendmsg")
+int BPF_PROG(x_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret)
+{
+	udp_exit(K_UDP, sk, len, ret, 0);
+	return 0;
+}
+
+SEC("fentry/udpv6_sendmsg")
+int BPF_PROG(n_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
+{
+	udp_enter(K_UDP6_ENTRY, sk, msg, len, 1);
+	return 0;
+}
+
+SEC("fentry/ip6_send_skb")
+int BPF_PROG(ip6_send_skb, struct sk_buff *skb)
+{
+	udp_headers(skb, 1);
+	return 0;
+}
+
+SEC("fexit/udpv6_sendmsg")
+int BPF_PROG(x_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret)
+{
+	udp_exit(K_UDP6, sk, len, ret, 1);
 	return 0;
 }
 

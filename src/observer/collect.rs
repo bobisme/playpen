@@ -128,6 +128,7 @@ pub const KINDS: &[u16] = &[
     66, 67, 68, 69, // connections, Unix peers and sockets, named FIFOs
     70, // cgroup departure
     80, 81, 82, // tasks
+    90, 91, // UDP over IPv6 sockets (bn-2f2p)
 ];
 
 /// One sensor record, decoded.

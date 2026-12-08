@@ -257,11 +257,16 @@ pub enum Effect {
     /// One UDP datagram.
     Udp {
         /// The destination in the datagram's own headers; `None` when
-        /// not established (corked, say).
+        /// not established (corked, say). A send whose headers were built
+        /// reached IP output, so it may have left even when the call then
+        /// failed (a congested queue reports `ENOBUFS` for a datagram it
+        /// kept): it is judged as sent whatever its result. A header that
+        /// established no destination is the evaluator's to make
+        /// incomplete (bn-2f2p): the judge sees only `None` here.
         dest: Option<SocketAddr>,
         /// The sender's network namespace.
         netns: Option<u64>,
-        /// The return of `udp_sendmsg`.
+        /// The return of `udp_sendmsg` or `udpv6_sendmsg`.
         result: i64,
     },
     /// One Unix datagram.
@@ -1172,7 +1177,7 @@ fn judgements(effect: &Effect, scope: Option<&Scope<'_>>) -> Vec<(Rule, Judged)>
             result,
         } => vec![(
             Rule::NetUdp,
-            on(*result >= 0, scope, |s| {
+            on(*result >= 0 || dest.is_some(), scope, |s| {
                 s.sends(dest.ok_or(Unknown::NoDestination)?, Proto::Udp, *netns)
             }),
         )],

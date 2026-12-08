@@ -36,7 +36,7 @@ const MAPS: &[&str] = &[
     "rc",
     "cfg",
     "gc",
-    "wire",
+    "udp_tx",
     "unix_peer",
     "fsync_file",
     "unlink_obj",
@@ -81,7 +81,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         show(&format!("attached {} {}", spec.section(), spec.name));
     }
     assert_eq!(sensor.programs(), specs.as_slice());
-    assert_eq!(specs.len(), 52);
+    assert_eq!(specs.len(), 55);
     assert_ne!(sensor.epoch(), 0);
 
     let active = std::fs::read_to_string(load::LSM_LIST).expect("read the LSM list");
@@ -164,7 +164,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         .collect();
     let read: Vec<&str> = misses.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(read, tracing);
-    assert_eq!(tracing.len(), 47);
+    assert_eq!(tracing.len(), 50);
 
     // A second load into the same directory is refused; another load draws
     // another epoch.

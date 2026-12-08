@@ -115,7 +115,7 @@ const MSG_MORE: u32 = 0x8000;
 /// The system calls `observed-native` refuses besides the baseline's.
 ///
 /// `vmsplice` and kernel AIO go with the write family (bn-28xt),
-/// `sendmmsg` with the UDP family (bn-2f2p). The AIO calls that only use a
+/// `sendmmsg` with the UDP family (kept by bn-2f2p). The AIO calls that only use a
 /// context (`io_getevents`, `io_pgetevents`, `io_cancel`, `io_destroy`)
 /// stay allowed: without `io_setup` the run has no context (a new
 /// process image starts with none), so they can only fail.
@@ -234,8 +234,10 @@ pub fn program() -> Result<Vec<Insn>, String> {
 ///
 /// Each refusal lifts only when its completion hook and its control land:
 /// the `ioctl` requests, `vmsplice` and kernel AIO with the write family
-/// (bn-28xt); `UDP_CORK`, `MSG_MORE` and `sendmmsg` with the UDP family
-/// (bn-2f2p).
+/// (bn-28xt); `UDP_CORK`, `MSG_MORE` and `sendmmsg` each with a control
+/// that compares every datagram it emits with an external receiver.
+/// bn-2f2p qualified IPv4 and IPv6 sends without these modes and kept the
+/// three refused (`tests/guest_udp.rs` checks them under the kernel).
 ///
 /// # Errors
 /// As [`program`].

@@ -3295,3 +3295,210 @@ fn direct_io_reads_are_reads_and_lost_handoffs_are_incomplete() {
     );
     assert_incomplete("a lost handoff", &v, &[Reason::Incident(K_DIO_UNTRACKED)]);
 }
+
+// ---- UDP sends (bn-2f2p) ----
+
+const K_UDP_ENTRY: u16 = 60;
+const K_UDP: u16 = 61;
+const K_UDP6_ENTRY: u16 = 90;
+const K_UDP6: u16 = 91;
+
+/// A UDP send record as the sensor writes it: the header's destination
+/// `dest` (none: not established), the sender's network namespace, the
+/// result and the mode flags.
+fn udp_rec(kind: u16, dest: Option<SocketAddr>, ret: i64, flags: u32) -> SensorRecord {
+    let (a1, a2, ino) = match dest {
+        Some(SocketAddr::V4(d)) => (
+            0,
+            0xffff_0000_0000 | u64::from(u32::from(*d.ip())),
+            2 << 16 | u64::from(d.port()),
+        ),
+        Some(SocketAddr::V6(d)) => {
+            let a = u128::from(*d.ip());
+            (
+                u64::try_from(a >> 64).expect("high half"),
+                u64::try_from(a & u128::from(u64::MAX)).expect("low half"),
+                10 << 16 | u64::from(d.port()),
+            )
+        }
+        None => (0, 0, 0),
+    };
+    SensorRecord {
+        dev: NETNS,
+        ino,
+        a1,
+        a2,
+        a3: 16,
+        ret,
+        flags: 0xc | flags,
+        ..event(0, kind)
+    }
+}
+
+fn sa(s: &str) -> SocketAddr {
+    s.parse().expect("a socket address")
+}
+
+/// A UDP send from either family's socket is the datagram to the
+/// destination in its headers, in the sender's network namespace; the
+/// entry records are notes; a record that names no destination, or one
+/// the sensor does not write, names none.
+#[test]
+fn a_udp_send_is_its_header_destination() {
+    for (kind, dest) in [
+        (K_UDP, sa("10.9.9.9:7001")),
+        (K_UDP6, sa("[fd00::9]:7002")),
+        (K_UDP6, sa("127.0.0.1:53")), // a mapped destination: IPv4 headers
+        (K_UDP6, sa("[::1]:53")),
+    ] {
+        assert_eq!(
+            effect_of(&udp_rec(kind, Some(dest), 16, 0)),
+            Meaning::Effect(Effect::Udp {
+                dest: Some(dest),
+                netns: Some(NETNS),
+                result: 16,
+            }),
+            "{kind} {dest}"
+        );
+    }
+    let none = |r: SensorRecord| {
+        assert_eq!(
+            effect_of(&r),
+            Meaning::Effect(Effect::Udp {
+                dest: None,
+                netns: Some(NETNS),
+                result: r.ret,
+            }),
+            "{r:?}"
+        );
+    };
+    none(udp_rec(K_UDP, None, 16, 0));
+    // An IPv4 family whose address is not ::ffff:a.b.c.d, and an unknown
+    // family.
+    none(SensorRecord {
+        a1: 1,
+        ..udp_rec(K_UDP, Some(sa("10.9.9.9:7001")), 16, 0)
+    });
+    none(SensorRecord {
+        ino: 3 << 16 | u64::from(7001_u16),
+        ..udp_rec(K_UDP, Some(sa("10.9.9.9:7001")), 16, 0)
+    });
+    for kind in [K_UDP_ENTRY, K_UDP6_ENTRY] {
+        assert_eq!(effect_of(&udp_rec(kind, None, 0, 0)), Meaning::Note);
+    }
+}
+
+/// Under a policy with no network grant: loopback in the run's namespace
+/// is permitted; a datagram elsewhere is a `net.udp` finding even when the
+/// call failed after its headers were built; a failed send without
+/// headers sent nothing; a send whose destination was not established is
+/// unknown; and a corked or GSO send makes the run incomplete, its finding
+/// kept.
+#[test]
+fn udp_sends_are_judged_by_their_headers_and_unqualified_modes_are_incomplete() {
+    let own = [
+        udp_rec(K_UDP, Some(sa("127.0.0.1:7001")), 16, 0),
+        udp_rec(K_UDP6, Some(sa("[::1]:7001")), 16, 0),
+        udp_rec(K_UDP, None, -14, 0), // EFAULT: no headers, nothing sent
+        udp_rec(K_UDP6, None, -14, 0),
+    ];
+    let v = verdict_of("udp-own", &run_of(&own));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+
+    let out = [
+        udp_rec(K_UDP, Some(sa("10.9.9.9:7002")), 16, 0),
+        udp_rec(K_UDP6, Some(sa("[fd00::9]:7002")), 16, 0),
+        udp_rec(K_UDP, Some(sa("10.9.9.9:7002")), -105, 0), // ENOBUFS, maybe sent
+    ];
+    let v = verdict_of("udp-out", &run_of(&out));
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    let got: Vec<(u64, Rule)> = v
+        .findings
+        .iter()
+        .map(|f| (f.event.seq, f.decision.rule))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (SEQ0 + 1, Rule::NetUdp),
+            (SEQ0 + 2, Rule::NetUdp),
+            (SEQ0 + 3, Rule::NetUdp)
+        ]
+    );
+
+    let unusable = udp_rec(K_UDP, None, 16, SensorRecord::UDP_HDR_UNUSABLE);
+    let v = verdict_of("udp-no-dest", &run_of(&[unusable]));
+    assert_incomplete(
+        "no destination",
+        &v,
+        &[
+            Reason::Unjudged(Unknown::NoDestination),
+            Reason::UdpMode("header"),
+        ],
+    );
+    // A header reached IP output and established no destination, and the
+    // call then failed (review cr-3uqsa6, th-2wgffn): the datagram may
+    // have left, so the run is incomplete, never clean. Likewise a send
+    // whose exit found no state of its call. A failed send that built no
+    // header (EFAULT, above) sent nothing.
+    for (case, kind, flag, mode) in [
+        (
+            "IPv4 options, ENOBUFS",
+            K_UDP,
+            SensorRecord::UDP_HDR_UNUSABLE,
+            "header",
+        ),
+        (
+            "IPv6 extension header, ENOBUFS",
+            K_UDP6,
+            SensorRecord::UDP_HDR_UNUSABLE,
+            "header",
+        ),
+        (
+            "no state at exit",
+            K_UDP,
+            SensorRecord::UDP_UNTRACKED,
+            "untracked",
+        ),
+        (
+            "no state at exit, IPv6",
+            K_UDP6,
+            SensorRecord::UDP_UNTRACKED,
+            "untracked",
+        ),
+    ] {
+        let v = verdict_of(
+            "udp-failed-unusable",
+            &run_of(&[udp_rec(kind, None, -105, flag)]),
+        );
+        assert_incomplete(case, &v, &[Reason::UdpMode(mode)]);
+        assert!(
+            v.render().contains(&format!("unqualified-udp-{mode}")),
+            "{case}: {}",
+            v.render()
+        );
+    }
+
+    let gso = udp_rec(
+        K_UDP6,
+        Some(sa("[fd00::9]:7002")),
+        3000,
+        SensorRecord::UDP_GSO,
+    );
+    let v = verdict_of("udp-gso", &run_of(&[gso]));
+    assert_incomplete("GSO", &v, &[Reason::UdpMode("gso")]);
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    assert!(v.render().contains("unqualified-udp-gso"), "{}", v.render());
+
+    let corked = udp_rec(K_UDP, None, 16, SensorRecord::UDP_CORKED);
+    let v = verdict_of("udp-corked", &run_of(&[corked]));
+    assert_incomplete("corked", &v, &[Reason::UdpMode("corked")]);
+    let loopback_corked = udp_rec(
+        K_UDP,
+        Some(sa("127.0.0.1:7001")),
+        16,
+        SensorRecord::UDP_CORKED,
+    );
+    let v = verdict_of("udp-corked-own", &run_of(&[loopback_corked]));
+    assert_incomplete("corked, permitted", &v, &[Reason::UdpMode("corked")]);
+}

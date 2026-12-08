@@ -165,15 +165,28 @@
 //!   unknown when it sent bytes. A Unix socket a run task created
 //!   (`K_UNIX_NEW`) becomes [`Effect::Created`], so a send to it is the
 //!   run's own. Neither proves which process reads the bytes.
+//! - a UDP send from an IPv4 or IPv6 socket (`K_UDP`, `K_UDP6`; bn-2f2p)
+//!   becomes [`Effect::Udp`] to the destination the sensor read from the
+//!   headers of the datagram the call built (`ino` the family and port,
+//!   `a1` and `a2` the address as IPv6), in the socket's network namespace
+//!   (`dev`); a send with no destination established is unknown when it
+//!   may have sent. A corked send or one with a GSO segment size (the
+//!   sensor's `UDP_CORKED` and `UDP_GSO` flags) is a mode S05 did not
+//!   qualify, and makes the run incomplete (`unqualified-udp-corked`,
+//!   `unqualified-udp-gso`); so does a send whose header reached IP output
+//!   without establishing one destination (`UDP_HDR_UNUSABLE`:
+//!   `unqualified-udp-header`) or whose exit found no state of its call
+//!   (`UDP_UNTRACKED`: `unqualified-udp-untracked`), whatever it returned,
+//!   since its datagram may have left. Its effect is still judged.
 //!
-//! Records that are not effects (fsync, the UDP entry, a new task, a
+//! Records that are not effects (fsync, the UDP entries, a new task, a
 //! connection's record) are kept and not judged. A write is claimed as
 //! written, not as durable; an fsync or fdatasync exit record names a file
 //! (`dev`, `ino`) only when the descriptor's file at entry, the file the
 //! call wrote back and the descriptor's file at exit agree (bn-28xt), and
 //! only such a record, with result 0, is evidence that the file was synced
 //! (14.12). Every other effect kind
-//! (the UDP send and the cgroup move) has no translation yet, and a run
+//! (the cgroup move) has no translation yet, and a run
 //! that holds one is incomplete until the bone that reports that effect
 //! family adds it.
 //!
@@ -457,6 +470,7 @@ pub const SENSOR_KINDS: &[u16] = &[
     66, 67, 68, 69, // connections, Unix peers and sockets, named FIFOs
     70, // cgroup departure
     80, 81, 82, // tasks
+    90, 91, // UDP over IPv6 sockets (bn-2f2p)
 ];
 
 /// Sensor record kinds the evaluator gives meaning to (`K_*`).
@@ -496,6 +510,13 @@ mod k {
     /// names the overlay inode.
     pub const OVL_UPPER: u16 = 29;
     pub const UDP_ENTRY: u16 = 60;
+    /// A UDP send from an IPv4 socket, with the destination in its
+    /// datagram's headers (bn-2f2p).
+    pub const UDP: u16 = 61;
+    /// The entry of a send from an IPv6 UDP socket.
+    pub const UDP6_ENTRY: u16 = 90;
+    /// A UDP send from an IPv6 socket, laid out as [`UDP`].
+    pub const UDP6: u16 = 91;
     pub const UNIX_MAY_SEND: u16 = 62;
     pub const UNIX_DGRAM: u16 = 63;
     pub const TCP: u16 = 64;
@@ -574,6 +595,19 @@ impl SensorRecord {
     /// The `flags` bit of a completion that ran in a task outside the
     /// submitter's thread group (`R_OFF_TASK`).
     pub const OFF_TASK: u32 = 0x10_0000;
+    /// The `flags` bit of a UDP send on a corked socket (`R_UDP_CORKED`:
+    /// data pending, `UDP_CORK`, or `MSG_MORE` in the call's flags).
+    pub const UDP_CORKED: u32 = 0x20_0000;
+    /// The `flags` bit of a UDP send with a GSO segment size
+    /// (`R_UDP_GSO`).
+    pub const UDP_GSO: u32 = 0x40_0000;
+    /// The `flags` bit of a UDP send with a header that did not establish
+    /// one destination (`R_UDP_HDR_UNUSABLE`: IPv4 options, an IPv6
+    /// extension header, or a second UDP header in the call).
+    pub const UDP_HDR_UNUSABLE: u32 = 0x80_0000;
+    /// The `flags` bit of a UDP send whose exit found no state of its call
+    /// (`R_UDP_UNTRACKED`): whether a header was built is unknown.
+    pub const UDP_UNTRACKED: u32 = 0x100_0000;
 
     /// Whether the call was a stacked filesystem's own.
     #[must_use]
@@ -753,6 +787,11 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
             result: r.ret,
         }),
         k::FIFO | k::UNIX_NEW => channel_meaning(r),
+        k::UDP | k::UDP6 => Meaning::Effect(Effect::Udp {
+            dest: udp_dest(r),
+            netns: Some(r.dev),
+            result: r.ret,
+        }),
         // OVL_UPPER pairs a layer's records with the task's call
         // (check_event).
         k::OVL_UPPER
@@ -761,12 +800,53 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         | k::FDATASYNC_ENTRY
         | k::FDATASYNC
         | k::UDP_ENTRY
+        | k::UDP6_ENTRY
         | k::UNIX_MAY_SEND
         | k::INET_CONNECT
         | k::UNIX_PEER
         | k::TASK_NEW => Meaning::Note,
         k::TASK_REFUSED | k::TASK_UNSTAGED | k::DIO_UNTRACKED => Meaning::Incident,
         _ => Meaning::Untranslated,
+    }
+}
+
+/// The destination a `K_UDP` or `K_UDP6` record names from its datagram's
+/// headers (bn-2f2p): `ino` the family << 16 | the port, `a1` and `a2` the
+/// address as an IPv6 address (an IPv4 address as `::ffff:a.b.c.d`).
+/// `None` when the sensor established none (family 0), or for a family or
+/// an IPv4 address it does not write.
+fn udp_dest(r: &SensorRecord) -> Option<SocketAddr> {
+    let port = (r.ino & 0xffff) as u16;
+    let v6 = std::net::Ipv6Addr::from(u128::from(r.a1) << 64 | u128::from(r.a2));
+    match r.ino >> 16 {
+        2 => v6.to_ipv4_mapped().map(|v4| SocketAddr::from((v4, port))),
+        10 => Some(SocketAddr::from((v6, port))),
+        _ => None,
+    }
+}
+
+/// The UDP sends that make their run incomplete whatever they returned
+/// (14.17, bn-2f2p): a corked send, whose datagram may leave in a later
+/// call or with others; a send with a GSO segment size, one call that
+/// emits several datagrams; a send whose header reached IP output and did
+/// not establish one destination (IPv4 options, an IPv6 extension header,
+/// a second header), which may have left even when the call then failed;
+/// and a send whose exit found no state of its call, so that whether a
+/// header was built is unknown.
+const fn udp_unqualified(r: &SensorRecord) -> Option<&'static str> {
+    if !matches!(r.kind, k::UDP | k::UDP6) {
+        return None;
+    }
+    if r.flags & SensorRecord::UDP_GSO != 0 {
+        Some("gso")
+    } else if r.flags & SensorRecord::UDP_CORKED != 0 {
+        Some("corked")
+    } else if r.flags & SensorRecord::UDP_HDR_UNUSABLE != 0 {
+        Some("header")
+    } else if r.flags & SensorRecord::UDP_UNTRACKED != 0 {
+        Some("untracked")
+    } else {
+        None
     }
 }
 
@@ -1209,6 +1289,8 @@ pub enum Reason {
     /// Bytes went through a named FIFO, and the sensor wrote no `K_FIFO`
     /// record of it just before the call's record.
     NamedFifo,
+    /// A UDP send in a mode not qualified (bn-2f2p): `corked` or `gso`.
+    UdpMode(&'static str),
     /// Effects, and no policy to judge them by.
     NoPolicy,
 }
@@ -1278,6 +1360,7 @@ impl std::fmt::Display for Reason {
             Self::LateMarker => f.write_str("late-marker"),
             Self::Unjudged(u) => write!(f, "unjudged-{u:?}"),
             Self::NamedFifo => f.write_str("unjudged-named-fifo"),
+            Self::UdpMode(m) => write!(f, "unqualified-udp-{m}"),
             Self::NoPolicy => f.write_str("no-policy"),
         }
     }
@@ -1761,6 +1844,9 @@ fn check_event(
         .any(|end| !fifo_seen.contains(end))
     {
         why.why(Reason::NamedFifo);
+    }
+    if let Some(mode) = udp_unqualified(&e) {
+        why.why(Reason::UdpMode(mode));
     }
     // The upper inodes named for this record, which is the next own
     // record of its task.
