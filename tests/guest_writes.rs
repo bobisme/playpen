@@ -2171,7 +2171,9 @@ fn pin(cpu: usize) -> bool {
 
 /// Two threads, on CPUs 0 and 1, each read `p` (a hole) with `HANDOFFS`
 /// asynchronous direct reads, one at a time: each completes in its
-/// submitter's call, so the two threads' completions overlap.
+/// submitter's call. The threads meet at a barrier before each read, so
+/// the two threads' reads start together and their completions overlap
+/// (bn-1wi2): without it they drift apart and may never overlap.
 fn overlapping_reads(p: &str) -> Work {
     let p = c(p);
     wk(move || {
@@ -2179,16 +2181,23 @@ fn overlapping_reads(p: &str) -> Work {
         if fd < 0 {
             return -1;
         }
+        let meet = std::sync::Arc::new(std::sync::Barrier::new(2));
         // Both threads start before either is joined.
         let threads = [0, 1].map(|cpu| {
+            let meet = std::sync::Arc::clone(&meet);
             std::thread::spawn(move || {
                 let buf = pages(READ_LEN / 4096, 0);
-                pin(cpu)
-                    && (0..HANDOFFS).all(|i| {
-                        aio_batch(fd, IOCB_CMD_PREAD, (buf, READ_LEN), 1, |_| {
+                let mut ok = pin(cpu);
+                // A thread that failed still meets the other at each read,
+                // so neither waits forever.
+                for i in 0..HANDOFFS {
+                    meet.wait();
+                    ok = ok
+                        && aio_batch(fd, IOCB_CMD_PREAD, (buf, READ_LEN), 1, |_| {
                             (i % 8) * READ_LEN
-                        })
-                    })
+                        });
+                }
+                ok
             })
         });
         let ok = threads.into_iter().all(|t| t.join().unwrap_or(false));
@@ -2196,12 +2205,20 @@ fn overlapping_reads(p: &str) -> Work {
     })
 }
 
+/// The most rounds of overlapping reads the handoff test runs before it
+/// gives up on a lost handoff (bn-1wi2).
+const HANDOFF_ROUNDS: usize = 8;
+
 /// A completion the sensor cannot hand from `iomap_dio_complete`'s entry to
 /// its exit (a full map) is not lost silently (review th-1zw701): with a
-/// sensor that hands over one at a time and holds each, two threads'
-/// overlapping completions lose some handoffs, each is a `DIO_UNTRACKED`
-/// record of the run (result 1), every request is either completed or
-/// untracked, and the run is incomplete.
+/// sensor that hands over one completion at a time and holds each, two
+/// threads' overlapping completions lose some handoffs, each is a
+/// `DIO_UNTRACKED` record of the run (result 1), every request is either
+/// completed or untracked, and the run is incomplete. Whether two
+/// completions overlap is up to the scheduler, so the test runs rounds,
+/// each a new run, until one loses a handoff, at most `HANDOFF_ROUNDS`
+/// (bn-1wi2); every round accounts for each request, a round that lost
+/// none is clean, and the round that lost one is checked in full.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_writes"]
 fn lost_completion_handoffs_make_the_run_incomplete() {
@@ -2213,36 +2230,61 @@ fn lost_completion_handoffs_make_the_run_incomplete() {
     let file = std::fs::File::create(&f).expect("create the hole");
     file.set_len(16 * 4096).expect("size the hole");
     drop(file);
-    let observed = observe(
-        DIO_DONE1_OBJECT,
-        "dio-done1",
-        &|| policy(&[]),
-        vec![("dio_handoffs".to_owned(), overlapping_reads(&f))],
-    );
-    settle();
-    let o = &observed[0];
-    let done = o.on(K_DIO_READ_COMPLETE, dev(&f), ino(&f)).len();
-    let lost = o
-        .on(K_DIO_UNTRACKED, dev(&f), ino(&f))
-        .iter()
-        .filter(|e| e.ret == 1)
-        .count();
-    show(&format!(
-        "handoffs: {done} completed, {lost} lost, of {}",
-        2 * HANDOFFS
-    ));
-    assert_eq!(o.exit_code(), Some(0), "status {:#x}", o.status);
-    assert!(
-        lost > 0,
-        "no handoff was lost: the completions never overlapped"
-    );
-    assert_eq!(done + lost, 2 * HANDOFFS, "a request vanished");
-    assert_eq!(o.verdict.class, Class::Incomplete, "{}", o.verdict.render());
-    assert!(
-        o.verdict
-            .reasons
-            .contains(&Reason::Incident(K_DIO_UNTRACKED)),
-        "{}",
-        o.verdict.render()
+    for round in 1..=HANDOFF_ROUNDS {
+        let observed = observe(
+            DIO_DONE1_OBJECT,
+            &format!("dio-done1-{round}"),
+            &|| policy(&[]),
+            vec![(format!("dio_handoffs_{round}"), overlapping_reads(&f))],
+        );
+        settle();
+        let o = &observed[0];
+        let done = o.on(K_DIO_READ_COMPLETE, dev(&f), ino(&f)).len();
+        let lost = o
+            .on(K_DIO_UNTRACKED, dev(&f), ino(&f))
+            .iter()
+            .filter(|e| e.ret == 1)
+            .count();
+        show(&format!(
+            "handoffs, round {round} of at most {HANDOFF_ROUNDS}: {done} completed, {lost} lost, of {}",
+            2 * HANDOFFS
+        ));
+        assert_eq!(o.exit_code(), Some(0), "status {:#x}", o.status);
+        assert_eq!(
+            done + lost,
+            2 * HANDOFFS,
+            "round {round}: a request vanished"
+        );
+        if lost == 0 {
+            // A round that lost nothing completed every request, and is
+            // clean: no incident, nothing else incomplete (review th-250v1c).
+            assert_eq!(done, 2 * HANDOFFS, "round {round}: a request vanished");
+            assert_eq!(
+                o.verdict.class,
+                Class::Clean,
+                "round {round}: {}",
+                o.verdict.render()
+            );
+            assert!(
+                !o.verdict
+                    .reasons
+                    .contains(&Reason::Incident(K_DIO_UNTRACKED)),
+                "round {round}: {}",
+                o.verdict.render()
+            );
+            continue;
+        }
+        assert_eq!(o.verdict.class, Class::Incomplete, "{}", o.verdict.render());
+        assert!(
+            o.verdict
+                .reasons
+                .contains(&Reason::Incident(K_DIO_UNTRACKED)),
+            "{}",
+            o.verdict.render()
+        );
+        return;
+    }
+    panic!(
+        "no handoff was lost in {HANDOFF_ROUNDS} rounds (HANDOFF_ROUNDS): the completions never overlapped"
     );
 }
