@@ -76,3 +76,10 @@ harness = false
 [[test]]
 name = "guest_channel"
 harness = false
+
+# A benchmark run as root in a disposable guest; it starts the release
+# service and forks the workloads' processes from its own main, so it has
+# no libtest harness (tests/guest_sensor_bench.rs).
+[[test]]
+name = "guest_sensor_bench"
+harness = false

@@ -1046,6 +1046,8 @@ int BPF_PROG(x_notify_change, struct mnt_idmap *idmap, struct dentry *dentry, st
 SEC("fexit/vfs_read")
 int BPF_PROG(x_vfs_read, struct file *file, char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
+	if (!cur_origin()) // every read on the host comes here; the reads below only for a run task (bn-30fg)
+		return 0;
 	fifo_end(file, ret, FIFO_OUT);
 	struct obj o = obj_of(finode(file));
 #ifdef SENSOR_PLANT_ZERO_READ_INODE
@@ -1059,6 +1061,8 @@ SEC("fexit/vfs_readv")
 int BPF_PROG(x_vfs_readv, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
+	if (!cur_origin())
+		return 0;
 	fifo_end(file, ret, FIFO_OUT);
 	emit(K_VFS_READV, ret, vlen, flags, mnt_of(file), finode(file));
 	return 0;
