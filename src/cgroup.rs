@@ -147,6 +147,10 @@ pub struct RunGroup {
     /// ([`join`]). Opened by P, so the write is checked against P's
     /// credentials.
     pub procs: OwnedFd,
+    /// Whether the scope is a delegated cgroup this process held before
+    /// the run ([`setup_observed`]), which [`RunGroup::finish`] leaves as
+    /// it found it, rather than the user manager's transient scope.
+    pub delegated: bool,
 }
 
 /// Parses a size: a number of bytes, or with a `K`, `M`, `G` or `T`
@@ -390,6 +394,18 @@ pub fn setup(limits: Limits) -> Result<RunGroup, String> {
         std::thread::sleep(Duration::from_millis(5));
     };
     let scope = PathBuf::from(format!("/sys/fs/cgroup{path}"));
+    configure(scope, unit, limits, false)
+}
+
+/// Makes the `sup` and `run` groups in `scope`, which holds this process
+/// alone, moves this process into `sup`, and sets the ceilings on `run`.
+fn configure(
+    scope: PathBuf,
+    unit: String,
+    limits: Limits,
+    delegated: bool,
+) -> Result<RunGroup, String> {
+    let pid = std::process::id();
     let controllers: Vec<String> = fs::read_to_string(scope.join("cgroup.controllers"))
         .map_err(|e| format!("cannot read the scope's controllers: {e}"))?
         .split_whitespace()
@@ -425,7 +441,53 @@ pub fn setup(limits: Limits) -> Result<RunGroup, String> {
         controllers,
         limits,
         procs: procs.into(),
+        delegated,
     })
+}
+
+/// Under `--profile observed-native` (bn-1szh): the run's group, in a
+/// delegated cgroup this process holds alone, or else from the manager.
+///
+/// Either way the launcher makes and configures the group from outside
+/// the run, and passes its `cgroup.freeze` and `cgroup.kill` to the
+/// observer service; [`setup`] asks the user manager.
+///
+/// The delegated cgroup is this process's own, when its directory,
+/// `cgroup.procs` and `cgroup.subtree_control` are the caller's, it has no
+/// child group, and this process is the only one in it: what a system
+/// manager's delegation to the caller gives (systemd's `Delegate=yes`, or
+/// a test host's root). A login session's scope holds other processes, so
+/// there the user manager is asked, as under `native`.
+///
+/// # Errors
+/// As [`setup`].
+pub fn setup_observed(limits: Limits) -> Result<RunGroup, String> {
+    delegated_own()?.map_or_else(
+        || setup(limits),
+        |scope| configure(scope, String::new(), limits, true),
+    )
+}
+
+/// This process's own cgroup, if it is delegated to the caller and holds
+/// this process alone (see [`setup_observed`]).
+fn delegated_own() -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let scope = PathBuf::from(format!("/sys/fs/cgroup{}", own_cgroup()?));
+    let uid = nix::unistd::getuid().as_raw();
+    let ours = |name: &str| fs::symlink_metadata(scope.join(name)).is_ok_and(|m| m.uid() == uid);
+    if !(ours("") && ours("cgroup.procs") && ours("cgroup.subtree_control")) {
+        return Ok(None);
+    }
+    let procs = fs::read_to_string(scope.join("cgroup.procs"))
+        .map_err(|e| format!("cannot read {}: {e}", scope.display()))?;
+    let alone = procs
+        .split_whitespace()
+        .eq([std::process::id().to_string()]);
+    let childless = fs::read_dir(&scope)
+        .map_err(|e| format!("cannot read {}: {e}", scope.display()))?
+        .flatten()
+        .all(|e| !e.file_type().is_ok_and(|t| t.is_dir()));
+    Ok((alone && childless).then_some(scope))
 }
 
 /// Moves the calling process (C) into the run's group through `procs`.
@@ -473,6 +535,17 @@ impl RunGroup {
         };
         drop(self.procs);
         usage.cleanup = remove(&run).err();
+        if self.delegated && usage.cleanup.is_none() {
+            // Back to the delegated cgroup, with no group left in it.
+            let scope = &self.scope;
+            usage.cleanup = write(&scope.join("cgroup.subtree_control"), "-memory -pids")
+                .and_then(|()| write(&scope.join("cgroup.procs"), &std::process::id().to_string()))
+                .and_then(|()| {
+                    fs::remove_dir(scope.join("sup"))
+                        .map_err(|e| format!("cannot remove {}/sup: {e}", scope.display()))
+                })
+                .err();
+        }
         usage
     }
 }

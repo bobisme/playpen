@@ -44,16 +44,21 @@ pub enum DropAssertion {
     Unknown,
 }
 
-/// What confined a native run, as the launcher set it up (bn-1ze). It is
-/// what playpen did, not what anything outside saw: `observation` is
-/// always `"self diagnostics"` and `effect_coverage` `"not_assessed"`.
+/// What confined a native run, as the launcher set it up (bn-1ze).
+///
+/// It is what playpen did, not what anything outside saw: under `native`,
+/// `observation` is `"self diagnostics"` and `effect_coverage`
+/// `"not_assessed"`. Under `observed-native` the installed service's
+/// account is in `observer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NativeReport {
-    /// `"native"`.
+    /// `"native"` or `"observed-native"`.
     pub profile: &'static str,
-    /// `"self diagnostics"`: playpen reports its own setup.
+    /// `"self diagnostics"`: playpen reports its own setup; or
+    /// `"protected host observer"` under `observed-native`.
     pub observation: &'static str,
-    /// `"not_assessed"`: no independent check of the command's effects.
+    /// `"not_assessed"`: no independent check of the command's effects;
+    /// under `observed-native`, the observer's coverage.
     pub effect_coverage: &'static str,
     /// `"subordinate"` or `"caller"` (`--identity`), once the command's
     /// stage reported its IDs.
@@ -82,7 +87,107 @@ pub struct NativeReport {
     /// Why `limits_reached` is null.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limits_error: Option<String>,
+    /// Under `--profile observed-native`: what the installed observer
+    /// service saw and judged (bn-1szh). Absent under `native`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observer: Option<ObserverReport>,
 }
+
+/// The installed observer's account of an `observed-native` run (plan
+/// 14.17; bn-1szh). The verdict and coverage are those the service wrote
+/// from the run's journal; the launcher adds nothing it saw itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObserverReport {
+    /// The service's run id.
+    pub run: String,
+    /// The sensor's epoch at enrollment.
+    pub epoch: String,
+    /// The SHA-256 of the policy the run was judged against.
+    pub policy_digest: String,
+    /// `clean`, `violated` or `incomplete`; null when no verdict came.
+    pub verdict: Option<String>,
+    /// `qualified_scope` for a complete journal, `incomplete`, or
+    /// `not_assessed` when no verdict came.
+    pub coverage: &'static str,
+    /// Why coverage is incomplete, as the service named it.
+    pub reasons: Vec<String>,
+    /// The violations the service found.
+    pub findings: u64,
+    /// The service's lines, `VERDICT` and one `FINDING` per finding.
+    pub lines: Vec<String>,
+    /// Why there is no verdict.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verdict_error: Option<String>,
+    /// What the verdict covers: `qualified_effect_paths`.
+    pub claim_scope: &'static str,
+    /// The effect families claimed (plan 14.17).
+    pub claimed: &'static [&'static str],
+    /// What is not claimed (plan 14.17).
+    pub not_claimed: &'static [&'static str],
+    /// What the claim rests on.
+    pub trust_assumptions: &'static [&'static str],
+}
+
+/// The effect families `observed-native` claims (plan 14.17).
+pub const OBSERVED_CLAIMED: &[&str] = &[
+    "file content written, truncated or allocated",
+    "file metadata changed",
+    "out-of-policy read by a system call",
+    "exec",
+    "udp send over ipv4 and ipv6 (as sent)",
+    "unix datagram and fifo send",
+    "tcp and unix stream send on a recorded connection",
+    "cgroup departure",
+    "registered broker ledger write",
+];
+
+/// What `observed-native` does not claim (plan 14.17).
+pub const OBSERVED_NOT_CLAIMED: &[&str] = &[
+    "loads and stores through a mapping",
+    "delivery to a peer",
+    "durability without fsync or O_SYNC",
+    "attempts refused by landlock, yama or seccomp",
+    "regular-file creation",
+    "ipv6 tcp sends",
+    "host root or a compromised kernel",
+];
+
+/// What an `observed-native` verdict rests on (plan 14.17; th-27gcfn).
+///
+/// Nothing the operator controls. Besides the host's kernel, its root
+/// (who installs and runs the service) and the service as built, the
+/// launcher's anchors, each checked before release:
+///
+/// - `root_owned_config`: the configuration (`/etc/playpen/observer.conf`)
+///   is a regular file of root's, and `/` and every directory down to it
+///   are root's; none is writable by group or others or is a symbolic
+///   link (each component opened with `O_NOFOLLOW`);
+/// - `service_ids_outside_operator_control`: the configured service UID
+///   and GID are not root's, the operator's (or one of its groups), the
+///   command's (checked again once the command's IDs are chosen), or in
+///   the operator's `/etc/subuid` and `/etc/subgid` ranges;
+/// - `service_owned_socket_and_reports_dirs`: the shared socket's
+///   directory and the reports directory are the service UID's with mode
+///   0755, in directories of root's, and the socket is the service UID's;
+/// - `root_listened_socket_with_service_ids`: root made the socket listen
+///   (`SO_PEERCRED`), and that process (`SO_PEERPIDFD`, the same PID) now
+///   runs with the service's four UIDs and four GIDs;
+/// - `verdict_opened_beneath_reports_dir`: the verdict is read through a
+///   descriptor opened beneath the checked reports directory without
+///   following a symbolic link, a regular file of the service UID's.
+///
+/// The `lsm=N` count of the `ENROLL` reply and the root-owned pin
+/// directory on the BPF filesystem are consistency checks, not anchors.
+pub const OBSERVED_TRUST: &[&str] = &[
+    "host_kernel",
+    "host_root",
+    "observer_service",
+    "root_owned_config",
+    "service_ids_outside_operator_control",
+    "service_owned_socket_and_reports_dirs",
+    "root_listened_socket_with_service_ids",
+    "verdict_opened_beneath_reports_dir",
+];
 
 /// The private root of a native run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

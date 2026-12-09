@@ -500,3 +500,124 @@ fn an_origin_on_a_worker_thread_is_the_senders() {
     stop_tx.send(()).expect("stop");
     t.join().expect("join");
 }
+
+/// bn-1szh: `ENROLL <label> <policy digest>\n` names a label as `ADMIT`
+/// does and a lowercase SHA-256; `ADMIT` frames still parse as before.
+#[test]
+fn an_enroll_frame_carries_a_label_and_a_policy_digest() {
+    let d = "0123456789abcdef".repeat(4);
+    let frame = format!("ENROLL run-1 {d}\n");
+    assert_eq!(
+        parse_request(frame.as_bytes()),
+        Ok(Frame::Enroll {
+            label: "run-1",
+            policy: &d
+        })
+    );
+    assert_eq!(
+        parse_request(b"ADMIT run-1\n"),
+        Ok(Frame::Admit { label: "run-1" })
+    );
+    assert_eq!(
+        Frame::Enroll {
+            label: "a",
+            policy: &d
+        }
+        .rights(),
+        ENROLL_RIGHTS
+    );
+    assert_eq!(Frame::Admit { label: "a" }.rights(), 1);
+    for (bytes, why) in [
+        (format!("ENROLL run-1 {d}"), Malformed::Newline),
+        (format!("ENROLL run-1 {}\n", &d[1..]), Malformed::Policy),
+        (
+            format!("ENROLL run-1 {}\n", d.to_uppercase()),
+            Malformed::Policy,
+        ),
+        ("ENROLL run-1\n".to_owned(), Malformed::Policy),
+        (format!("ENROLL run 1 {d}\n"), Malformed::Label),
+        (format!("ENROLL  {d}\n"), Malformed::Label),
+        (format!("enroll run-1 {d}\n"), Malformed::Verb),
+        (
+            format!("ENROLL {} {d}\n", "x".repeat(MAX_LABEL + 1)),
+            Malformed::Label,
+        ),
+    ] {
+        assert_eq!(parse_request(bytes.as_bytes()), Err(why), "{bytes:?}");
+    }
+}
+
+/// bn-1szh: the `ENROLL` reply names the run, slot, epoch and attached
+/// LSM programs, and round-trips; a short epoch does not parse.
+#[test]
+fn an_enrolled_reply_round_trips() {
+    let r = Reply::Enrolled {
+        run: RunId(0xab),
+        slot: 3,
+        epoch: 0x1234,
+        lsm: 41,
+    };
+    assert_eq!(
+        r.encode(),
+        "OK run=00000000000000ab slot=3 epoch=0000000000001234 lsm=41\n"
+    );
+    assert_eq!(Reply::parse(r.encode().as_bytes()), Some(r));
+    for bad in [
+        &b"OK run=00000000000000ab slot=3 epoch=1234 lsm=41\n"[..],
+        b"OK run=00000000000000ab slot=3 epoch=0000000000001234 lsm=x\n",
+        b"OK run=00000000000000ab slot=3 epoch=0000000000001234\n",
+    ] {
+        assert_eq!(Reply::parse(bad), None, "{bad:?}");
+    }
+}
+
+fn memfd(bytes: &[u8], seals: libc::c_int) -> OwnedFd {
+    use std::os::fd::FromRawFd as _;
+    // SAFETY: a NUL-terminated name; the result is checked.
+    let fd = unsafe { libc::memfd_create(c"t".as_ptr(), libc::MFD_ALLOW_SEALING) };
+    assert!(fd >= 0, "{}", io::Error::last_os_error());
+    // SAFETY: a new descriptor.
+    let mut f = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    io::Write::write_all(&mut f, bytes).expect("write");
+    // SAFETY: F_ADD_SEALS on a live memfd.
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) }, 0);
+    OwnedFd::from(f)
+}
+
+/// bn-1szh: the policy is read only from a memfd sealed against change,
+/// and must match the frame's digest; the cgroup descriptors must be a
+/// cgroup v2 directory and its own `cgroup.freeze` and `cgroup.kill`,
+/// writable.
+#[test]
+fn an_enrollment_takes_a_sealed_policy_of_its_digest_and_a_cgroup() {
+    let all = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    let text = b"playpen-policy 1\nnetns 7\nends -\n";
+    assert_eq!(
+        read_policy(memfd(text, all).as_fd()).as_deref(),
+        Ok(&text[..])
+    );
+    let open = read_policy(memfd(text, libc::F_SEAL_GROW).as_fd()).expect_err("unsealed");
+    assert!(open.starts_with("not-sealed"), "{open}");
+    let file = std::fs::File::open("/proc/self/status").expect("open");
+    let plain = read_policy(file.as_fd()).expect_err("a file");
+    assert!(plain.starts_with("not-a-memfd"), "{plain}");
+    let dir = |p: &str| OwnedFd::from(std::fs::File::open(p).expect("open"));
+    let wrong = crate::observer::policy::digest(b"other");
+    let fds = vec![dir("/tmp"), dir("/tmp"), dir("/tmp"), memfd(text, all)];
+    assert!(matches!(
+        observed_of(&wrong, fds),
+        Err(Refusal::Policy(w)) if w == "digest-differs"
+    ));
+    let right = crate::observer::policy::digest(text);
+    let fds = vec![dir("/tmp"), dir("/tmp"), dir("/tmp"), memfd(text, all)];
+    assert!(matches!(
+        observed_of(&right, fds),
+        Err(Refusal::Cgroup(w)) if w == "not-a-cgroup-directory"
+    ));
+    let cg = dir("/sys/fs/cgroup");
+    let procs = dir("/proc/self/status");
+    assert_eq!(
+        check_cgroup(cg.as_fd(), procs.as_fd(), procs.as_fd()),
+        Err("cgroup.freeze-not-writable".to_owned())
+    );
+}

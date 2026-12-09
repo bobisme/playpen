@@ -9,6 +9,7 @@ pub mod journal;
 pub mod judge;
 pub mod load;
 pub mod origin;
+pub mod policy;
 pub mod registry;
 pub mod service;
 

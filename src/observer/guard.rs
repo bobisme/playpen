@@ -28,9 +28,12 @@
 //! probe, reports, status and runtime directories, the pin directory and
 //! the directory of its own cgroup. A directory protects everything below
 //! it, to 16 levels and within its own mount, so the socket directories
-//! in the runtime directory are covered with it. Run cgroups are not registered here: the
-//! service makes none yet, and whoever makes one registers it with
-//! [`protect`] before the run's root is released.
+//! in the runtime directory are covered with it. A run's cgroup is
+//! registered by the service when it enrolls the run, through the cgroup
+//! directory the launcher passed with the `ENROLL` request and the map
+//! descriptor the service kept from before its drop ([`Registry`]), before
+//! it answers and so before the launcher releases the root (bn-1szh). It is
+//! removed again once the run has closed.
 //!
 //! # Signals the kernel sends for an enrolled task
 //!
@@ -130,6 +133,7 @@
 
 use std::fmt;
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -298,6 +302,66 @@ pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError
         .insert(&[p.dev, p.ino], &(what as u32), 0)
         .map_err(|e| GuardError(format!("register {}: {e}", path.display())))?;
     Ok(p)
+}
+
+/// The `guard_inodes` map, taken from the loaded sensor by the service
+/// before its drop, so that it can register and remove run cgroups after
+/// it, through the descriptor it holds (bn-1szh).
+pub struct Registry {
+    map: HashMap<MapData, [u64; 2], u32>,
+}
+
+impl fmt::Debug for Registry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Registry")
+    }
+}
+
+impl Registry {
+    /// Takes `guard_inodes` out of `sensor`; [`protect`] on that sensor
+    /// fails afterwards.
+    ///
+    /// # Errors
+    ///
+    /// When the sensor has no such map, or it was taken already.
+    pub fn take(sensor: &mut Sensor) -> Result<Self, GuardError> {
+        let map = sensor
+            .ebpf_mut()
+            .take_map("guard_inodes")
+            .ok_or_else(|| GuardError("the sensor has no guard_inodes map".to_owned()))?;
+        let map =
+            HashMap::try_from(map).map_err(|e| GuardError(format!("the guard_inodes map: {e}")))?;
+        Ok(Self { map })
+    }
+
+    /// Registers the directory open at `dir` ([`What::Dir`]): itself and
+    /// everything below it. Returns its device and inode.
+    ///
+    /// # Errors
+    ///
+    /// When `dir` is not a directory or the map refuses the entry.
+    pub fn protect_dir(&mut self, dir: BorrowedFd<'_>) -> Result<(u64, u64), GuardError> {
+        let st = nix::sys::stat::fstat(dir).map_err(|e| GuardError(format!("fstat: {e}")))?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            return Err(GuardError("not a directory".to_owned()));
+        }
+        let key = [st.st_dev, st.st_ino];
+        self.map
+            .insert(&key, &(What::Dir as u32), 0)
+            .map_err(|e| GuardError(format!("register: {e}")))?;
+        Ok((st.st_dev, st.st_ino))
+    }
+
+    /// Removes the entry of device `dev` and inode `ino`.
+    ///
+    /// # Errors
+    ///
+    /// When the map refuses the removal.
+    pub fn unprotect(&mut self, dev: u64, ino: u64) -> Result<(), GuardError> {
+        self.map
+            .remove(&[dev, ino])
+            .map_err(|e| GuardError(format!("remove: {e}")))
+    }
 }
 
 /// The directory of the calling process's own cgroup: its cgroup2 path

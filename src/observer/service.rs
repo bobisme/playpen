@@ -61,7 +61,7 @@ use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::admission::{Admission, Listeners, Rules, Turn};
+use super::admission::{Admission, Listeners, Observing, Rules, Turn};
 use super::collect::{self, CollectError, Collector, Live, Role, SensorRecord};
 use super::journal::{self, Journals, Kind, RunId};
 use super::load::{PIN_DIR, Sensor};
@@ -1135,6 +1135,33 @@ pub fn serve_with(config: &Path, rules: &Rules) -> i32 {
     }
 }
 
+/// The handles kept for after the drop: the guard's registry, through
+/// which each enrolled run's cgroup is registered (bn-1szh), and the
+/// enrollment handle.
+fn handles(sensor: &mut Sensor) -> Result<(super::guard::Registry, Origins), String> {
+    let registry =
+        super::guard::Registry::take(sensor).map_err(|e| format!("the guard's registry: {e}"))?;
+    let origins = Origins::of(sensor).map_err(|e| format!("the enrollment handle: {e}"))?;
+    Ok((registry, origins))
+}
+
+/// What admission needs to enroll runs (bn-1szh): the guard's registry,
+/// the epoch, and how many LSM programs this sensor has attached.
+fn observing(cfg: &Config, sensor: &Sensor, guard: super::guard::Registry) -> Observing {
+    Observing {
+        guard,
+        epoch: sensor.epoch(),
+        lsm: sensor
+            .programs()
+            .iter()
+            .filter(|p| p.kind == super::load::Kind::Lsm)
+            .count(),
+        journal_dir: cfg.journal_dir(),
+        status_log: cfg.status_dir.join("status.log"),
+        reports_dir: cfg.reports_dir(),
+    }
+}
+
 fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
         return Err(refused(
@@ -1159,12 +1186,12 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         super::load::remove_pins(Path::new(PIN_DIR));
         return Err(failed(format!("the guard's protected inodes: {e}")));
     }
-    let origins = match Origins::of(&sensor) {
-        Ok(o) => o,
+    let (registry, origins) = match handles(&mut sensor) {
+        Ok(t) => t,
         Err(e) => {
             drop(sensor);
             super::load::remove_pins(Path::new(PIN_DIR));
-            return Err(failed(format!("the enrollment handle: {e}")));
+            return Err(failed(e));
         }
     };
     let mut src = match Live::open(&sensor, &origins) {
@@ -1231,7 +1258,8 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         recovery.epoch_lost.len(),
         recovery.unjournaled.len()
     );
-    let adm = Admission::new(listeners, *rules, cfg.operators.clone());
+    let adm = Admission::new(listeners, *rules, cfg.operators.clone())
+        .observing(observing(&cfg, &sensor, registry));
     Ok(serve_ready(
         c,
         &mut src,

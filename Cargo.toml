@@ -71,6 +71,12 @@ harness = false
 name = "guest_admission"
 harness = false
 
+# The service starts single-threaded and the parties are forked from main,
+# so it has no libtest harness (tests/guest_observed.rs).
+[[test]]
+name = "guest_observed"
+harness = false
+
 # The host stage forks the receiver, so this target runs its cases from
 # its own main (tests/guest_channel.rs).
 [[test]]

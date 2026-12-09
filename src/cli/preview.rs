@@ -393,6 +393,7 @@ mod tests {
             } else {
                 crate::sandbox::TestOpenDir::Absent
             },
+            observe: None,
         }
     }
 

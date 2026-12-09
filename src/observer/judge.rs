@@ -407,6 +407,11 @@ pub struct Domain {
     pub objects: Instances,
     /// Device nodes by device number.
     pub devices: BTreeSet<u64>,
+    /// Open objects the launcher holds for the run's whole life (its
+    /// standard streams, say), by identity alone (bn-1szh): an inode held
+    /// open cannot be freed, so its identity names no other object while
+    /// the run is judged.
+    pub held: BTreeSet<ObjectId>,
 }
 
 impl Domain {
@@ -425,6 +430,7 @@ impl Domain {
             return Err(Unknown::NoObject);
         };
         if self.superblocks.contains(&file.object.sb)
+            || self.held.contains(&file.object)
             || (devices && file.rdev.is_some_and(|r| self.devices.contains(&r)))
         {
             return Ok(true);
@@ -486,6 +492,23 @@ impl Access {
     pub const fn has(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// The set as bits, as a policy document writes it
+    /// ([`super::policy`]).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// The set of `bits`; `None` when a bit is no right.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !Self::OWN.0 == 0 {
+            Some(Self(bits))
+        } else {
+            None
+        }
+    }
 }
 
 /// What a place is, which decides how it is bound to kernel identities.
@@ -500,6 +523,10 @@ pub enum PlaceKind {
     Devices,
     /// Host Unix sockets exposed to the run: bound by mount or object.
     HostSockets,
+    /// An open object the launcher holds for the run's whole life, such
+    /// as a standard stream that is a regular file: bound by identity
+    /// alone ([`Identity::Held`]).
+    Held,
 }
 
 /// A place in the run's root and what the run may do there.
@@ -597,6 +624,10 @@ pub enum Identity {
     },
     /// A device node.
     Device(u64),
+    /// An open object by identity alone, without an instance: only for an
+    /// object its launcher holds open for the run's whole life
+    /// ([`PlaceKind::Held`]; comment 1 of bn-1szh).
+    Held(ObjectId),
 }
 
 /// The run's file authority by kernel identity.
@@ -645,6 +676,7 @@ impl Files {
                         Identity::Object { .. },
                     )
                     | (PlaceKind::Devices, Identity::Device(_)) => true,
+                    (PlaceKind::Held, Identity::Held(object)) => object.known(),
                     _ => false,
                 };
                 if !fits {
@@ -692,6 +724,9 @@ impl Domain {
             Identity::Object { instance: None, .. } => {}
             Identity::Device(d) => {
                 self.devices.insert(d);
+            }
+            Identity::Held(o) => {
+                self.held.insert(o);
             }
         }
     }

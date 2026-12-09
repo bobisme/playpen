@@ -73,6 +73,30 @@ pub fn range(text: &str, name: &str, uid: u32) -> Option<(u32, u32)> {
         })
 }
 
+/// Every range `text` (an `/etc/subuid` or `/etc/subgid`) gives the user
+/// `name` or `uid`, not only the first [`range`] takes: an ID in any of
+/// them can be taken by that user's user namespace (bn-1szh).
+#[must_use]
+pub fn all_ranges(text: &str, name: &str, uid: u32) -> Vec<(u32, u32)> {
+    text.lines().filter_map(|l| range(l, name, uid)).collect()
+}
+
+/// The caller's subordinate ranges, every entry: user IDs, then group IDs.
+/// A file that cannot be read gives none.
+#[must_use]
+pub fn caller_all_ranges() -> crate::observed::Ranges {
+    let uid = nix::unistd::getuid();
+    let name = nix::unistd::User::from_uid(uid)
+        .ok()
+        .flatten()
+        .map_or_else(String::new, |u| u.name);
+    let of = |path: &str| {
+        std::fs::read_to_string(path)
+            .map_or_else(|_| Vec::new(), |t| all_ranges(&t, &name, uid.as_raw()))
+    };
+    (of("/etc/subuid"), of("/etc/subgid"))
+}
+
 /// The ID a native run uses from a range: the last one, which is the least
 /// likely to be in use by a rootless container engine started from the same
 /// range (they hand IDs out from the start).
@@ -454,6 +478,18 @@ mod tests {
     fn the_first_usable_line_wins_and_bad_lines_are_skipped() {
         let text = "bob:x:10\nbob:5:0\nbob:1:2:3\nbob:4294967295:2\nbob:200000:5\nbob:300000:5\n";
         assert_eq!(range(text, "bob", 1000), Some((200_000, 5)));
+    }
+
+    /// Every entry for the user counts, by name or by number; others and
+    /// malformed lines do not.
+    #[test]
+    fn all_of_a_users_ranges_are_found() {
+        let text = "op:100000:65536\nother:200000:65536\n1000:300000:10\nop:400000:0\nop:x:1\n# op:500000:1\nop:600000:5\n";
+        assert_eq!(
+            all_ranges(text, "op", 1000),
+            vec![(100_000, 65_536), (300_000, 10), (600_000, 5)]
+        );
+        assert_eq!(all_ranges(text, "nobody", 7), Vec::new());
     }
 
     #[test]

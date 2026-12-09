@@ -230,6 +230,25 @@ pub struct Plan {
     /// Under `--profile native`: the memory and task ceilings of the run's
     /// cgroup ([`crate::cgroup`]).
     pub limits: Option<crate::cgroup::Limits>,
+    /// Under `--profile observed-native`: the service and what the
+    /// launcher grants itself ([`ObservePlan`]).
+    pub observe: Option<ObservePlan>,
+}
+
+/// What `--profile observed-native` adds to the plan (bn-1szh).
+#[derive(Debug, Clone)]
+pub struct ObservePlan {
+    /// The installed service, checked ([`crate::observed::preflight`]).
+    pub service: crate::observed::Service,
+    /// The grants of the objects the launcher holds open for the run
+    /// ([`crate::observed::Held`]).
+    pub held: Vec<crate::observer::policy::Grant>,
+    /// The run's label in the service's status log.
+    pub label: String,
+    /// For the tests only (`PLAYPEN_TEST_STOP_BEFORE_ENROLL`): P stops
+    /// itself with `SIGSTOP` just before it sends `ENROLL`, so a test can
+    /// see that nothing of the command runs before (ADM-02).
+    pub stop_before_enroll: bool,
 }
 
 /// For the tests only (`PLAYPEN_TEST_OPEN_DIR=on`, bn-cwk): a
@@ -451,6 +470,8 @@ pub struct RunResult {
     /// Under `--profile native`: what the sandbox's stages reported setting
     /// up (bn-1ze).
     pub reported: Reported,
+    /// Under `--profile observed-native`: the run the service enrolled.
+    pub observed: Option<crate::observed::Enrolled>,
 }
 
 /// What the sandbox's stages reported setting up for a native run, each
@@ -795,6 +816,10 @@ const FREEZE: u8 = b'f';
 const THAW: u8 = b't';
 /// Byte P sends C: build the PID namespace and start the command.
 const GO: u8 = b'g';
+/// Under `--profile observed-native`, the byte P sends I once the observer
+/// service enrolled the run: start the command. Until then I, parked after
+/// building the root, starts nothing (bn-1szh).
+const RELEASE: u8 = b'r';
 /// Byte P sends I every [`BEAT_INTERVAL`] while the command runs: P is
 /// running, so the end time and the pass are being watched.
 const BEAT: u8 = b'b';
@@ -1108,6 +1133,24 @@ pub fn with_apparmor_hint(message: String, restricted: bool) -> String {
     )
 }
 
+/// The run's cgroup, with its ceilings: from the user manager, or under
+/// `--profile observed-native` also a delegated cgroup playpen holds
+/// alone; `None` with `--without-limits`.
+fn run_group(plan: &Plan) -> Result<Option<crate::cgroup::RunGroup>, String> {
+    let Some(limits) = plan.limits else {
+        return Ok(None);
+    };
+    if plan.observe.is_some() {
+        crate::cgroup::setup_observed(limits).map(Some).map_err(|e| {
+            format!("{e}; --profile observed-native needs a cgroup of its own for the run, from your user manager or a cgroup delegated to you that holds playpen alone")
+        })
+    } else {
+        crate::cgroup::setup(limits)
+            .map(Some)
+            .map_err(|e| format!("{e}; --without-limits runs without them"))
+    }
+}
+
 fn run_sandbox(
     plan: &Plan,
     events: &mut dyn Events,
@@ -1119,11 +1162,7 @@ fn run_sandbox(
     // Before anything is forked, so that P alone moves into the scope and
     // what P starts after this (the broker, the witness) runs in its
     // group, outside the command's ceilings (bn-3pl).
-    let group = plan
-        .limits
-        .map(crate::cgroup::setup)
-        .transpose()
-        .map_err(|e| not_started(format!("{e}; --without-limits runs without them")))?;
+    let group = run_group(plan).map_err(not_started)?;
     // B is forked first, while P is single-threaded and holds no pipe to
     // the sandbox; B's threads never fork.
     let broker = crate::broker::start_for(plan).map_err(not_started)?;
@@ -1213,6 +1252,7 @@ fn run_sandbox(
                 control_w,
                 broker,
                 hold: hold_p,
+                cgroup: group.as_ref().map(|g| g.scope.join("run")),
             };
             let result = parent(plan, child, &sigfd, channels, events, job, private_tty);
             with_usage(result, group.map(crate::cgroup::RunGroup::finish))
@@ -1364,6 +1404,8 @@ struct Channels {
     broker: Option<crate::broker::Link>,
     /// Native: where S sends I's autokill pidfd ([`crate::hold`]).
     hold: Option<OwnedFd>,
+    /// Native: the run's cgroup directory, which P made ([`crate::cgroup`]).
+    cgroup: Option<PathBuf>,
 }
 
 /// Why this kernel's Landlock cannot run `plan`, if it cannot. Under
@@ -1495,6 +1537,19 @@ struct ParentState {
     vsock: Option<crate::vsock::Mode>,
     /// Under `--profile native`: what the stages reported setting up.
     reported: Reported,
+    /// Under `--profile observed-native`: what I reported before it parked.
+    parked: Parked,
+}
+
+/// What I reports under `--profile observed-native` before it parks: the
+/// places it bound in the run's mount namespace, the run's network
+/// namespace, and that it has parked (bn-1szh).
+#[derive(Default)]
+struct Parked {
+    grants: Vec<crate::observer::policy::Grant>,
+    grant_error: Option<String>,
+    netns: Option<u64>,
+    done: bool,
 }
 
 impl ParentState {
@@ -1542,6 +1597,14 @@ impl ParentState {
                 }
             }
             "init" => self.init = rest.parse::<i32>().ok().map(Pid::from_raw),
+            "grant" => match crate::observer::policy::Grant::decode(rest) {
+                Ok(g) => self.parked.grants.push(g),
+                Err(e) => {
+                    self.parked.grant_error.get_or_insert(e);
+                }
+            },
+            "netns" => self.parked.netns = rest.parse().ok(),
+            "parked" => self.parked.done = true,
             "statuserr" => self.status_error = Some(rest.to_owned()),
             "private-tstp" => self.private_tstp = Some(rest == "outer"),
             "own" => self.own = rest.split(' ').filter_map(|a| a.parse().ok()).collect(),
@@ -1727,6 +1790,7 @@ fn parent(
         control_w,
         broker: link,
         hold,
+        cgroup,
     } = channels;
     let broker = link.as_ref();
     let up_r = &up_r;
@@ -1819,7 +1883,9 @@ fn parent(
     // Under --no-network C has said it before "ready".
     st.report_uncounted(events);
     send_byte(&down_w, GO);
-    events.released(time::OffsetDateTime::now_utc());
+    if plan.observe.is_none() {
+        events.released(time::OffsetDateTime::now_utc());
+    }
     // Native: C makes S, and S makes I, only after "go"; P takes the pidfd
     // that holds the run and keeps it until C has ended (bn-2dm). Until
     // then S holds it, and a pidfd still in the socket when P dies is
@@ -1845,6 +1911,40 @@ fn parent(
                     p.stop();
                 }
                 return Err(RunError::Failed(e));
+            }
+        }
+    }
+
+    // Observed: I has built the root and parked; the service enrolls it,
+    // and only then is it released (bn-1szh).
+    let mut observed = None;
+    if let Some(obs) = &plan.observe {
+        match enroll_parked(
+            obs,
+            plan,
+            &mut st,
+            up_r,
+            held_init.as_ref(),
+            cgroup.as_deref(),
+        ) {
+            Ok(e) => {
+                send_byte(&down_w, RELEASE);
+                events.released(time::OffsetDateTime::now_utc());
+                observed = Some(e);
+            }
+            Err(why) => {
+                // Never released: I is killed by its pidfd, and the rest of
+                // the run with it.
+                if let Some(fd) = held_init.take() {
+                    let _ = crate::hold::kill_and_wait(&fd, crate::hold::KILL_WAIT, false);
+                }
+                let _ = kill(child, Signal::SIGKILL);
+                drop(down_w);
+                let _ = waitpid(child, None);
+                if let Some(p) = pasta {
+                    p.stop();
+                }
+                return Err(RunError::NotStarted(why));
             }
         }
     }
@@ -2162,7 +2262,56 @@ fn parent(
         uncounted: st.uncounted,
         resources: None,
         reported: st.reported,
+        observed,
     })
+}
+
+/// Under `--profile observed-native`: waits until I has parked, with the
+/// places it bound, and has the service enroll it (bn-1szh). The run's
+/// policy is those places, the objects the launcher holds, the run's
+/// network namespace and the approval.
+fn enroll_parked(
+    obs: &ObservePlan,
+    plan: &Plan,
+    st: &mut ParentState,
+    up_r: &OwnedFd,
+    root: Option<&OwnedFd>,
+    cgroup: Option<&Path>,
+) -> Result<crate::observed::Enrolled, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !st.parked.done && st.failure.is_none() && !st.eof {
+        if !wait_readable(up_r, deadline) {
+            return Err("the run's setup did not park within 30 seconds".into());
+        }
+        st.pump(up_r);
+    }
+    if let Some(f) = &st.failure {
+        return Err(f.clone());
+    }
+    if !st.parked.done {
+        return Err("the run's setup ended before it parked".into());
+    }
+    if let Some(e) = &st.parked.grant_error {
+        return Err(format!(
+            "the run's setup reported a place it could not bind: {e}"
+        ));
+    }
+    let root = root.ok_or(
+        "this kernel gave the launcher no pidfd of the run's init, so the observer cannot enroll it",
+    )?;
+    let cgroup = cgroup.ok_or("the run has no cgroup of its own for the observer")?;
+    let netns = st
+        .parked
+        .netns
+        .ok_or("the run's setup did not report its network namespace")?;
+    let mut grants = std::mem::take(&mut st.parked.grants);
+    grants.extend(obs.held.iter().copied());
+    grants.push(crate::observed::anonymous_grant()?);
+    let doc = crate::observer::policy::PolicyDoc::new(grants, netns, &plan.approval);
+    if obs.stop_before_enroll {
+        let _ = nix::sys::signal::raise(Signal::SIGSTOP);
+    }
+    crate::observed::enroll(&obs.service, &obs.label, root.as_fd(), cgroup, &doc)
 }
 
 /// Tells the broker, if there is one, that P is stopping the command.
@@ -3831,6 +3980,127 @@ fn stage_i(
     result
 }
 
+/// Under `--profile observed-native`, in I once the root is built: binds
+/// each place `native` grants ([`crate::observer::judge::native_places`])
+/// to its kernel identities in this mount namespace and reports them, with
+/// the run's network namespace, then parks: it reads one byte from P and
+/// goes on to start the command only if it is [`RELEASE`], which P sends
+/// once the service has enrolled I (bn-1szh). Nothing here runs the
+/// command, and P is the only process holding the other end.
+fn park(plan: &Plan, up_w: &OwnedFd, down_r: &OwnedFd) -> Result<(), String> {
+    let home = plan
+        .home
+        .as_deref()
+        .unwrap_or_else(|| Path::new(crate::root::FALLBACK_HOME));
+    let grants: Vec<PathBuf> = plan.grants.iter().map(|g| g.path.clone()).collect();
+    let places = crate::observer::judge::native_places(&crate::observer::judge::NativeRequest {
+        home,
+        grants: &grants,
+        workspace: None,
+        exposed: &[],
+    });
+    for place in &places {
+        for g in bind_place(place)? {
+            write_line(up_w, &format!("grant {}", g.encode()));
+        }
+    }
+    let netns = fs::metadata("/proc/self/ns/net")
+        .map_err(|e| format!("cannot read the run's network namespace: {e}"))?;
+    write_line(
+        up_w,
+        &format!("netns {}", std::os::unix::fs::MetadataExt::ino(&netns)),
+    );
+    write_line(up_w, "parked");
+    let mut b = [0_u8; 1];
+    loop {
+        match read(down_r, &mut b) {
+            Ok(1) if b[0] == RELEASE => return Ok(()),
+            Err(Errno::EINTR) => {}
+            _ => return Err("the launcher did not release the run".into()),
+        }
+    }
+}
+
+/// `STATX_ATTR_MOUNT_ROOT`: the path is the root of a mount.
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x2000;
+
+/// The kernel identities of `place` in this mount namespace, as grants. A
+/// place that is not there grants nothing; a host tree is bound by its
+/// mount only where one is mounted at it (following links), never by the
+/// filesystem it lies on; a run filesystem by its superblock; `/dev` by
+/// the device number of each node in it and in `/dev/pts`.
+fn bind_place(
+    place: &crate::observer::judge::Place,
+) -> Result<Vec<crate::observer::policy::Grant>, String> {
+    use crate::observer::judge::{Identity, PlaceKind};
+    use crate::observer::policy::Grant;
+    let grant = |identity| Grant {
+        kind: place.kind,
+        access: place.access,
+        identity,
+    };
+    let path = &place.path;
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| format!("{} holds a NUL byte", path.display()))?;
+    // SAFETY: statx fills a zeroed struct statx.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a live struct.
+    let r = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            0,
+            libc::STATX_BASIC_STATS | libc::STATX_MNT_ID_UNIQUE,
+            &raw mut st,
+        )
+    };
+    if r != 0 {
+        let e = Errno::last();
+        if e == Errno::ENOENT {
+            return Ok(Vec::new());
+        }
+        return Err(format!("cannot read {}: {e}", path.display()));
+    }
+    let dev = libc::makedev(st.stx_dev_major, st.stx_dev_minor);
+    Ok(match place.kind {
+        PlaceKind::RunFilesystem => vec![grant(Identity::Superblock(dev))],
+        PlaceKind::HostTree | PlaceKind::HostSockets => {
+            if st.stx_attributes_mask & STATX_ATTR_MOUNT_ROOT != 0
+                && st.stx_attributes & STATX_ATTR_MOUNT_ROOT != 0
+            {
+                vec![grant(Identity::Mount(st.stx_mnt_id))]
+            } else {
+                Vec::new()
+            }
+        }
+        PlaceKind::Devices => {
+            let mut out = Vec::new();
+            for dir in [path.clone(), path.join("pts")] {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for e in entries.flatten() {
+                    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+                    let Ok(m) = fs::symlink_metadata(e.path()) else {
+                        continue;
+                    };
+                    let t = m.file_type();
+                    if t.is_char_device() || t.is_block_device() {
+                        out.push(grant(Identity::Device(m.rdev())));
+                    }
+                }
+            }
+            out.sort_by_key(|g| match g.identity {
+                Identity::Device(d) => d,
+                _ => 0,
+            });
+            out.dedup();
+            out
+        }
+        PlaceKind::Held => Vec::new(),
+    })
+}
+
 /// Kills every process left in the run's PID namespace and reaps them. I is
 /// its process 1, which the signal skips.
 fn end_the_rest() {
@@ -3909,6 +4179,9 @@ fn stage_i_run(
         enter_native_root(plan, files, held.as_ref(), private_fds.map(|f| f.slave))?;
         // What is at / now, for the report (bn-1ze, review cr-d15j48).
         write_line(up_w, &root_entries_line()?);
+        if plan.observe.is_some() {
+            park(plan, up_w, down_r)?;
+        }
     } else {
         setup_files(plan, files)?;
     }
@@ -4886,7 +5159,9 @@ fn exec_command(
     let (program, args) = plan.command.split_first().ok_or("no command was given")?;
     // --profile native: the system call filter, built now and installed
     // last, just before exec (bn-7vr).
-    let filter = if plan.native {
+    let filter = if plan.observe.is_some() {
+        Some(crate::seccomp::observed_program()?)
+    } else if plan.native {
         Some(crate::seccomp::program()?)
     } else {
         None

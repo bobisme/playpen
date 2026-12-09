@@ -133,6 +133,8 @@ fn resolve(place: &Place) -> Result<Vec<Identity>, String> {
             .filter(|m| Path::new(m.at).starts_with(&place.path))
             .filter_map(|m| m.rdev.map(Identity::Device))
             .collect(),
+        // native_places lists no held object.
+        PlaceKind::Held => return Err(format!("{} is a held object", place.path.display())),
     })
 }
 

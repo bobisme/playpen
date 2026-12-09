@@ -513,6 +513,15 @@ struct RunArgs {
     /// why). The start line and the report say which.
     #[arg(help_heading = "Native profile", long, value_enum, default_value_t = Identity::Subordinate)]
     identity: Identity,
+    /// With --profile observed-native, the observer service's configuration (default and installed:
+    /// /etc/playpen/observer.conf). Another path is for tests; it must pass the same checks: a regular file of
+    /// root's, in directories of root's, none writable by group or others and none a symbolic link.
+    #[arg(
+        help_heading = "Native profile",
+        long = "observer-config",
+        value_name = "FILE"
+    )]
+    observer_config: Option<PathBuf>,
     /// Admit --profile hostile-preview, which is experimental: the command
     /// runs in a disposable Firecracker guest from the pinned read-only
     /// images, reaches only the approved IPv4 destinations through the
@@ -546,6 +555,18 @@ struct RunArgs {
     /// The command to run, after `--`.
     #[arg(last = true, required = true, value_name = "COMMAND")]
     command: Vec<OsString>,
+}
+
+impl RunArgs {
+    /// `--profile native` or `observed-native`: the native launch.
+    const fn native(&self) -> bool {
+        matches!(self.profile, Profile::Native | Profile::ObservedNative)
+    }
+
+    /// `--profile observed-native`.
+    const fn observed(&self) -> bool {
+        matches!(self.profile, Profile::ObservedNative)
+    }
 }
 
 /// Entry point; returns the process exit status.
@@ -950,6 +971,8 @@ struct Checked {
     /// `PLAYPEN_TEST_OPEN_DIR`, for the tests: it changes the private root,
     /// so the plan binds it (review bn-1gw F3).
     test_open_dir: sandbox::TestOpenDir,
+    /// With `--profile observed-native`: the installed service, checked.
+    observe: Option<crate::observed::Service>,
 }
 
 /// With `--pass-broker`: the hallpass state directory the broker writes
@@ -1088,7 +1111,11 @@ fn native_workload(args: &RunArgs) -> Result<Option<crate::identity::Workload>, 
             "--identity caller applies only to --profile native: the default profile already runs the command as you"
                 .into(),
         ),
-        (Profile::Native, identity) => {
+        (Profile::ObservedNative, Identity::Caller) => Err(
+            "--profile observed-native does not take --identity caller: the observer protects itself only from a workload under another UID than yours (plan 14.15)"
+                .into(),
+        ),
+        (Profile::Native | Profile::ObservedNative, identity) => {
             sandbox::check_native_stdio()?;
             match identity {
                 Identity::Subordinate => crate::identity::resolve().map(Some),
@@ -1102,9 +1129,48 @@ fn native_workload(args: &RunArgs) -> Result<Option<crate::identity::Workload>, 
 const fn ran_identity(args: &RunArgs) -> Option<&'static str> {
     match (args.profile, args.identity) {
         (Profile::Default | Profile::HostilePreview, _) => None,
-        (Profile::Native, Identity::Subordinate) => Some("subordinate"),
-        (Profile::Native, Identity::Caller) => Some("caller"),
+        (Profile::Native | Profile::ObservedNative, Identity::Subordinate) => Some("subordinate"),
+        (Profile::Native | Profile::ObservedNative, Identity::Caller) => Some("caller"),
     }
+}
+
+/// Under `--profile observed-native`: the service's verdict on the run,
+/// read from what it wrote from the journal (EVD-02); `None` otherwise.
+fn observer_report(
+    service: Option<&crate::observed::Service>,
+    enrolled: Option<&crate::observed::Enrolled>,
+) -> Option<crate::report::ObserverReport> {
+    let (service, e) = service.zip(enrolled)?;
+    if std::env::var_os(STOP_BEFORE_VERDICT).is_some() {
+        let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
+    }
+    let verdict = crate::observed::read_verdict(service, e, crate::observed::VERDICT_WAIT);
+    if let Err(why) = &verdict {
+        sayln!("playpen: {why}");
+    }
+    let (verdict, verdict_error) = match verdict {
+        Ok(v) => (Some(v), None),
+        Err(why) => (None, Some(why)),
+    };
+    Some(crate::report::ObserverReport {
+        run: e.run.to_string(),
+        epoch: format!("{:016x}", e.epoch),
+        policy_digest: format!("sha256:{}", e.policy),
+        coverage: match verdict.as_ref().map(|v| v.class.as_str()) {
+            None => "not_assessed",
+            Some("incomplete") => "incomplete",
+            Some(_) => "qualified_scope",
+        },
+        reasons: verdict.as_ref().map_or_default(|v| v.reasons.clone()),
+        findings: verdict.as_ref().map_or(0, |v| v.findings),
+        lines: verdict.as_ref().map_or_default(|v| v.lines.clone()),
+        verdict: verdict.map(|v| v.class),
+        verdict_error,
+        claim_scope: "qualified_effect_paths",
+        claimed: crate::report::OBSERVED_CLAIMED,
+        not_claimed: crate::report::OBSERVED_NOT_CLAIMED,
+        trust_assumptions: crate::report::OBSERVED_TRUST,
+    })
 }
 
 /// Under `--profile native`: what confined the command (bn-1ze). The
@@ -1117,6 +1183,7 @@ fn native_report(
     workspace: Option<&crate::report::WorkspaceReport>,
     reported: &crate::sandbox::Reported,
     ran: bool,
+    observer: Option<crate::report::ObserverReport>,
 ) -> Option<crate::report::NativeReport> {
     if !plan.native {
         return None;
@@ -1132,10 +1199,15 @@ fn native_report(
     );
     let (limits_reached, limits_error) = limits_reached(resources);
     let (ids, identity_error) = claimed_ids(reported.ids, ran);
+    let (profile, observation, effect_coverage) = observer
+        .as_ref()
+        .map_or(("native", "self diagnostics", "not_assessed"), |o| {
+            ("observed-native", "protected host observer", o.coverage)
+        });
     Some(crate::report::NativeReport {
-        profile: "native",
-        observation: "self diagnostics",
-        effect_coverage: "not_assessed",
+        profile,
+        observation,
+        effect_coverage,
         // As the command's stage reported them once its privilege drop was
         // verified (review cr-d15j48).
         identity: ids.and_then(|_| ran_identity(args)),
@@ -1190,6 +1262,7 @@ fn native_report(
             .map(|w| workspace_disposition(w.kind, workspace.map(|w| w.removed))),
         limits_reached,
         limits_error,
+        observer,
     })
 }
 
@@ -1273,6 +1346,10 @@ enum Profile {
     Default,
     /// The command runs as a subordinate ID of the caller's.
     Native,
+    /// `native`, observed by the installed observer service: the run is
+    /// enrolled before it is released, and its verdict comes from the
+    /// service's journal (needs the service; plan 14.17).
+    ObservedNative,
     /// Experimental: the command runs in a disposable Firecracker guest
     /// (needs --experimental-hostile-preview).
     HostilePreview,
@@ -1312,6 +1389,29 @@ fn native_refusals(args: &RunArgs) -> Result<(), String> {
                 "--profile native does not take {option} yet: {other_user}, and {why}"
             ));
         }
+    }
+    if args.observed() {
+        // bn-1szh: the observer judges every effect of the run against what
+        // was granted, by kernel identity; these are not bound yet.
+        for (given, option, why) in [
+            (
+                args.without_limits,
+                "--without-limits",
+                "the observer needs the run's own cgroup, for the guard and to freeze and end the run",
+            ),
+            (
+                args.workspace_copy.is_some() || args.workspace_overlay.is_some(),
+                "a workspace",
+                "the observer cannot yet tell the workspace's filesystem from the host's",
+            ),
+        ] {
+            if given {
+                return Err(format!(
+                    "--profile observed-native does not take {option} yet: {why}"
+                ));
+            }
+        }
+        crate::seccomp::observed_program()?;
     }
     if args.without_landlock {
         // The root brings in the host's /usr. Read-only stops writes, not
@@ -1485,7 +1585,7 @@ fn native_inputs(args: &RunArgs, subordinate: bool) -> Result<NativeInputs, Stri
     let (grants, substitutes) = check_grants(args, subordinate)?;
     // Under the native profile only: the default profile has no private
     // root, and with --identity caller the command runs with your groups.
-    let own_copy = (args.profile == Profile::Native && subordinate)
+    let own_copy = (args.native() && subordinate)
         .then(|| crate::grants::own_copy(&grants, &substitutes))
         .flatten();
     let (workspace, workspace_kind) = check_workspace(args, &grants)?;
@@ -1553,7 +1653,7 @@ fn check_write_max(
 /// `--memory-max` and `--tasks-max`: the native profile's ceilings, its
 /// defaults where not given; refused without the profile (bn-3pl).
 fn check_limits(args: &RunArgs) -> Result<Option<crate::cgroup::Limits>, String> {
-    if args.profile != Profile::Native {
+    if !args.native() {
         if args.memory_max.is_some() || args.tasks_max.is_some() || args.without_limits {
             return Err(
                 "--memory-max, --tasks-max and --without-limits are for --profile native: the default profile runs in no cgroup of its own"
@@ -2066,7 +2166,7 @@ fn check_workspace_dir(
     dir: &Path,
     kind: crate::workspace::Kind,
 ) -> Result<crate::grants::Object, String> {
-    if args.profile != Profile::Native {
+    if !args.native() {
         return Err(format!(
             "{} applies only to --profile native: the default profile works in the host's tree as it is",
             kind.flag()
@@ -2130,7 +2230,7 @@ fn check_grants(args: &RunArgs, subordinate: bool) -> Result<Granted, String> {
     if args.ro.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
-    if args.profile != Profile::Native {
+    if !args.native() {
         return Err(
             "--ro applies only to --profile native: the default profile shows the host's tree as it is"
                 .into(),
@@ -2170,7 +2270,7 @@ fn pass_views(
 }
 
 fn check(args: &RunArgs) -> Result<Checked, String> {
-    if args.profile == Profile::Native {
+    if args.native() {
         native_refusals(args)?;
     }
     if args.capture.is_some() && args.no_network {
@@ -2209,6 +2309,18 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
     sandbox::check_stdio(!args.without_landlock)?;
     let workload = native_workload(args)?;
     let inputs = native_inputs(args, workload.is_some())?;
+    // Last of the checks, before anything is built: the installed service
+    // and its guard (bn-1szh).
+    let observe = if args.observed() {
+        Some(crate::observed::preflight(
+            args.observer_config
+                .as_deref()
+                .unwrap_or_else(|| Path::new(crate::observer::service::CONFIG)),
+            workload.as_ref().map(|w| (w.uid, w.gid)),
+        )?)
+    } else {
+        None
+    };
     Ok(Checked {
         fixture: args
             .fixture
@@ -2225,7 +2337,7 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         broker,
         exposed,
         display,
-        native: args.profile == Profile::Native,
+        native: args.native(),
         grants: inputs.grants,
         substitutes: inputs.substitutes,
         own_copy: inputs.own_copy,
@@ -2235,7 +2347,8 @@ fn check(args: &RunArgs) -> Result<Checked, String> {
         workload,
         env: inputs.env,
         limits: inputs.limits,
-        test_open_dir: sandbox::TestOpenDir::from_env(args.profile == Profile::Native)?,
+        test_open_dir: sandbox::TestOpenDir::from_env(args.native())?,
+        observe,
     })
 }
 
@@ -3213,9 +3326,7 @@ fn new_session(args: &RunArgs) -> bool {
 fn private_tty(args: &RunArgs) -> bool {
     static INTERACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     args.private_tty
-        || (args.profile == Profile::Native
-            && !args.new_session
-            && *INTERACTIVE.get_or_init(sandbox::interactive))
+        || (args.native() && !args.new_session && *INTERACTIVE.get_or_init(sandbox::interactive))
 }
 
 /// For the tests only: playpen stops itself just before it launches the
@@ -3223,6 +3334,18 @@ fn private_tty(args: &RunArgs) -> bool {
 /// the background in between (review cr-22ycmn). It gives no one more than
 /// a SIGSTOP to playpen would.
 const STOP_BEFORE_LAUNCH: &str = "PLAYPEN_TEST_STOP_BEFORE_LAUNCH";
+
+/// For the tests only: under `--profile observed-native`, playpen stops
+/// itself just before it sends `ENROLL`, with the run's init parked, so a
+/// test can check that nothing of the command has run (ADM-02, bn-1szh).
+/// It gives no one more than a SIGSTOP to playpen would.
+const STOP_BEFORE_ENROLL: &str = "PLAYPEN_TEST_STOP_BEFORE_ENROLL";
+
+/// For the tests only: the launcher stops itself (`SIGSTOP`) before it
+/// reads an `observed-native` run's verdict, so that a test can change
+/// the reports directory under it (bn-1szh). It changes nothing the
+/// launcher trusts.
+const STOP_BEFORE_VERDICT: &str = "PLAYPEN_TEST_STOP_BEFORE_VERDICT";
 
 /// The report as written to the file or stdout: pretty JSON and a newline.
 fn render_report(report: &Report, shareable: bool) -> std::io::Result<Vec<u8>> {
@@ -3547,6 +3670,20 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             Ok((s, seen)) => {
                 w.uid = s.uid;
                 w.gid = s.gid;
+                // The service's IDs again, against the IDs now chosen
+                // (bn-1szh): the command must not run as its observer.
+                if let Some(service) = checked.observe.as_ref()
+                    && let Err(e) = crate::observed::recheck_workload(service, w.uid, w.gid)
+                {
+                    drop(s);
+                    discard();
+                    return fail(
+                        &mut report,
+                        report_file.as_mut(),
+                        Outcome::NotStarted,
+                        format!("{e}; nothing was run"),
+                    );
+                }
                 if seen.others_in_range > 0 {
                     sayln!(
                         "playpen: {} process(es) run as IDs of your subordinate range outside playpen's, as a rootless container engine's do; the command's IDs are not among them, and a range reserved for playpen keeps it so",
@@ -3654,6 +3791,26 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             );
         }
     };
+    // Observed: the launcher's standard streams, held open until the
+    // verdict is read, since a regular file among them is granted by its
+    // identity alone (bn-1szh, comment 1).
+    let held = match checked
+        .observe
+        .as_ref()
+        .map(|_| crate::observed::Held::stdio())
+        .transpose()
+    {
+        Ok(h) => h,
+        Err(e) => {
+            discard();
+            return fail(
+                &mut report,
+                report_file.as_mut(),
+                Outcome::NotStarted,
+                format!("{e}; nothing was run"),
+            );
+        }
+    };
     let plan = Plan {
         fixture: checked.fixture,
         approval: checked.approval,
@@ -3695,11 +3852,22 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         // As checked, and bound by the plan: the variable is not read again.
         test_open_dir: checked.test_open_dir,
         limits: checked.limits,
+        observe: checked
+            .observe
+            .clone()
+            .zip(held.as_ref())
+            .map(|(service, held)| sandbox::ObservePlan {
+                service,
+                held: held.grants().to_vec(),
+                label: "playpen-run".to_owned(),
+                stop_before_enroll: std::env::var_os(STOP_BEFORE_ENROLL).is_some(),
+            }),
     };
     if std::env::var_os(STOP_BEFORE_LAUNCH).is_some() {
         let _ = nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP);
     }
     let private = private_tty(args);
+    let checked_observe = plan.observe.as_ref().map(|o| o.service.clone());
     let outcome = sandbox::run_with_output(&plan, &mut events, stdout_report, private);
     if let Some((run, mut seen)) = workspace.take() {
         if let Err(e) = remove_workspace(run, &mut seen) {
@@ -3822,6 +3990,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             report.workspace.as_ref(),
             &result.reported,
             report.startup_evidence == StartupEvidence::ExecAndExit,
+            observer_report(checked_observe.as_ref(), result.observed.as_ref()),
         );
     }
     if let Some(line) = report

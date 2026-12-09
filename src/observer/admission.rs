@@ -79,14 +79,21 @@ use std::time::{Duration, Instant};
 
 use super::collect::{CollectError, Collector, Role, Source};
 use super::journal::{self, RunId};
+use super::judge::{Clocks, Judge};
 use super::origin::{EnrollError, Enrolled, MAX_RUN, Origin, Origins};
 use super::service::Config;
 
 /// The file name of each admission socket in its directory.
 pub const SOCKET: &str = "admit.sock";
 
-/// The longest frame, newline included.
-pub const MAX_FRAME: usize = 64;
+/// The longest frame, newline included: room for `ENROLL`, the longest
+/// label and a policy digest.
+pub const MAX_FRAME: usize = 128;
+
+/// The descriptors an `ENROLL` frame carries, in order: the root's pidfd,
+/// the run's cgroup directory, its `cgroup.freeze`, its `cgroup.kill`, and
+/// the sealed policy document ([`super::policy`]).
+pub const ENROLL_RIGHTS: usize = 5;
 
 /// The longest label.
 pub const MAX_LABEL: usize = 32;
@@ -200,8 +207,11 @@ pub enum Malformed {
     Label,
     /// The control message was truncated.
     Control,
-    /// No descriptor, or more than one, was passed with it.
+    /// No descriptor, or more than one, was passed with it (`ENROLL`:
+    /// not exactly [`ENROLL_RIGHTS`]).
     Root,
+    /// An `ENROLL` frame's policy digest is not 64 lower-case hex digits.
+    Policy,
 }
 
 impl Malformed {
@@ -215,6 +225,7 @@ impl Malformed {
             Self::Label => "malformed-label",
             Self::Control => "malformed-control",
             Self::Root => "malformed-root",
+            Self::Policy => "malformed-policy",
         }
     }
 }
@@ -248,6 +259,82 @@ pub fn parse_frame(b: &[u8]) -> Result<&str, Malformed> {
     std::str::from_utf8(label).map_err(|_| Malformed::Label)
 }
 
+/// A request's frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Frame<'a> {
+    /// `ADMIT <label>\n`: the root's pidfd alone.
+    Admit {
+        /// The label.
+        label: &'a str,
+    },
+    /// `ENROLL <label> <policy digest>\n` (bn-1szh): the root's pidfd,
+    /// the run's cgroup directory, its `cgroup.freeze` and `cgroup.kill`,
+    /// and the policy document, sealed ([`ENROLL_RIGHTS`]).
+    Enroll {
+        /// The label.
+        label: &'a str,
+        /// The policy document's SHA-256 ([`super::policy::digest`]).
+        policy: &'a str,
+    },
+}
+
+impl Frame<'_> {
+    /// The label.
+    #[must_use]
+    pub const fn label(&self) -> &str {
+        match self {
+            Self::Admit { label } | Self::Enroll { label, .. } => label,
+        }
+    }
+
+    /// The descriptors the frame must carry.
+    #[must_use]
+    pub const fn rights(&self) -> usize {
+        match self {
+            Self::Admit { .. } => 1,
+            Self::Enroll { .. } => ENROLL_RIGHTS,
+        }
+    }
+}
+
+/// The frame in `b`: `ADMIT <label>\n` ([`parse_frame`]) or
+/// `ENROLL <label> <digest>\n`.
+///
+/// # Errors
+///
+/// [`Malformed`] for anything else.
+pub fn parse_request(b: &[u8]) -> Result<Frame<'_>, Malformed> {
+    if b.len() > MAX_FRAME {
+        return Err(Malformed::Oversize);
+    }
+    if b.starts_with(b"ADMIT ") {
+        return parse_frame(b).map(|label| Frame::Admit { label });
+    }
+    let Some(rest) = b.strip_prefix(b"ENROLL ") else {
+        return Err(Malformed::Verb);
+    };
+    let Some(rest) = rest.strip_suffix(b"\n") else {
+        return Err(Malformed::Newline);
+    };
+    if rest.contains(&b'\n') {
+        return Err(Malformed::Newline);
+    }
+    let text = std::str::from_utf8(rest).map_err(|_| Malformed::Label)?;
+    let (label, policy) = text.rsplit_once(' ').ok_or(Malformed::Policy)?;
+    if !super::policy::is_digest(policy) {
+        return Err(Malformed::Policy);
+    }
+    if label.is_empty()
+        || label.len() > MAX_LABEL
+        || !label
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+    {
+        return Err(Malformed::Label);
+    }
+    Ok(Frame::Enroll { label, policy })
+}
+
 /// A reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
@@ -257,6 +344,19 @@ pub enum Reply {
         run: RunId,
         /// Its sensor slot.
         slot: u64,
+    },
+    /// An `ENROLL` request's run was registered (bn-1szh).
+    Enrolled {
+        /// Its id.
+        run: RunId,
+        /// Its sensor slot.
+        slot: u64,
+        /// The sensor load's epoch, which every record of the run carries.
+        epoch: u64,
+        /// The LSM programs of the sensor the service loaded and attached:
+        /// the guard's among them. A launcher compares it with the count in
+        /// its own copy of the sensor ([`super::load::programs`]).
+        lsm: usize,
     },
     /// Refused, with the reason.
     Refused(String),
@@ -268,6 +368,12 @@ impl Reply {
     pub fn encode(&self) -> String {
         match self {
             Self::Admitted { run, slot } => format!("OK run={run} slot={slot}\n"),
+            Self::Enrolled {
+                run,
+                slot,
+                epoch,
+                lsm,
+            } => format!("OK run={run} slot={slot} epoch={epoch:016x} lsm={lsm}\n"),
             Self::Refused(why) => format!("NO {why}\n"),
         }
     }
@@ -282,20 +388,34 @@ impl Reply {
         if let Some(why) = s.strip_prefix("NO ") {
             return (!why.is_empty()).then(|| Self::Refused(why.to_owned()));
         }
+        let hex16 = |w: &str| {
+            (w.len() == 16 && w.bytes().all(|c| c.is_ascii_hexdigit()))
+                .then(|| u64::from_str_radix(w, 16).ok())
+                .flatten()
+        };
+        let digits = |w: &str| {
+            (!w.is_empty() && w.bytes().all(|c| c.is_ascii_digit()))
+                .then(|| w.parse::<u64>().ok())
+                .flatten()
+        };
         let rest = s.strip_prefix("OK run=")?;
-        let (run, slot) = rest.split_once(" slot=")?;
-        if run.len() != 16 || !run.bytes().all(|c| c.is_ascii_hexdigit()) {
-            return None;
+        let (run, rest) = rest.split_once(" slot=")?;
+        let run = RunId(hex16(run)?);
+        match rest.split_once(" epoch=") {
+            None => Some(Self::Admitted {
+                run,
+                slot: digits(rest)?,
+            }),
+            Some((slot, rest)) => {
+                let (epoch, lsm) = rest.split_once(" lsm=")?;
+                Some(Self::Enrolled {
+                    run,
+                    slot: digits(slot)?,
+                    epoch: hex16(epoch)?,
+                    lsm: usize::try_from(digits(lsm)?).ok()?,
+                })
+            }
         }
-        let run = u64::from_str_radix(run, 16).ok()?;
-        if !slot.bytes().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        let slot = slot.parse().ok()?;
-        Some(Self::Admitted {
-            run: RunId(run),
-            slot,
-        })
     }
 }
 
@@ -317,6 +437,58 @@ pub fn request(stream: &UnixStream, label: &str, root: BorrowedFd<'_>) -> io::Re
         stream.as_raw_fd(),
         &iov,
         &[ControlMessage::ScmRights(&fds)],
+        MsgFlags::MSG_NOSIGNAL,
+        None,
+    )
+    .map_err(io::Error::from)?;
+    if n != frame.len() {
+        return Err(io::Error::other("a short send of the frame"));
+    }
+    read_reply(stream)
+}
+
+/// The descriptors of an `ENROLL` request ([`ENROLL_RIGHTS`]).
+#[derive(Clone, Copy, Debug)]
+pub struct EnrollFds<'a> {
+    /// The root's pidfd, parked by its launcher.
+    pub root: BorrowedFd<'a>,
+    /// The run's cgroup directory.
+    pub cgroup: BorrowedFd<'a>,
+    /// Its `cgroup.freeze`, open for writing.
+    pub freeze: BorrowedFd<'a>,
+    /// Its `cgroup.kill`, open for writing.
+    pub kill: BorrowedFd<'a>,
+    /// The policy document, a sealed memfd.
+    pub policy: BorrowedFd<'a>,
+}
+
+/// Sends one `ENROLL <label> <policy>` request on `stream` with `fds`
+/// (the kernel adds the sender's credentials and pidfd), and reads the
+/// reply. The stream's read timeout bounds the wait.
+///
+/// # Errors
+///
+/// As [`request`].
+pub fn enroll(
+    stream: &UnixStream,
+    label: &str,
+    policy: &str,
+    fds: EnrollFds<'_>,
+) -> io::Result<Reply> {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    let frame = format!("ENROLL {label} {policy}\n");
+    let raw = [
+        fds.root.as_raw_fd(),
+        fds.cgroup.as_raw_fd(),
+        fds.freeze.as_raw_fd(),
+        fds.kill.as_raw_fd(),
+        fds.policy.as_raw_fd(),
+    ];
+    let iov = [io::IoSlice::new(frame.as_bytes())];
+    let n = sendmsg::<()>(
+        stream.as_raw_fd(),
+        &iov,
+        &[ControlMessage::ScmRights(&raw)],
         MsgFlags::MSG_NOSIGNAL,
         None,
     )
@@ -382,6 +554,15 @@ pub enum Refusal {
     Enroll(String),
     /// The run could not be registered.
     Register(String),
+    /// The service takes no `ENROLL` request: it was not started with what
+    /// observing a run needs ([`Observing`]).
+    NoEnroll,
+    /// An `ENROLL` request's policy document is not usable.
+    Policy(String),
+    /// An `ENROLL` request's cgroup descriptors are not usable.
+    Cgroup(String),
+    /// The run's cgroup could not be registered with the guard.
+    Guard(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -398,6 +579,10 @@ impl std::fmt::Display for Refusal {
             Self::Root(why) => write!(f, "root {}", words(why)),
             Self::Enroll(why) => write!(f, "enroll {}", words(why)),
             Self::Register(why) => write!(f, "register {}", words(why)),
+            Self::NoEnroll => f.write_str("enroll-unavailable"),
+            Self::Policy(why) => write!(f, "policy {}", words(why)),
+            Self::Cgroup(why) => write!(f, "cgroup {}", words(why)),
+            Self::Guard(why) => write!(f, "guard {}", words(why)),
         }
     }
 }
@@ -417,6 +602,10 @@ impl Refusal {
             Self::Root(_) => "root",
             Self::Enroll(_) => "enroll",
             Self::Register(_) => "register",
+            Self::NoEnroll => "enroll-unavailable",
+            Self::Policy(_) => "policy",
+            Self::Cgroup(_) => "cgroup",
+            Self::Guard(_) => "guard",
         }
     }
 }
@@ -855,9 +1044,10 @@ enum Got {
 /// Reads one message, taking every descriptor it carried.
 fn recv(fd: BorrowedFd<'_>) -> Got {
     let mut buf = [0_u8; MAX_FRAME + 1];
-    // Room for one ucred, one pidfd and 4 descriptors passed, 8-aligned:
-    // the root and a few more, which make the frame malformed. More than
-    // fit truncate the control message, which does too.
+    // Room for one ucred, one pidfd and 6 descriptors passed, 8-aligned:
+    // the root, or an ENROLL's five, and one more, which makes the frame
+    // malformed. More than fit truncate the control message, which does
+    // too.
     let mut ctrl = [0_u64; 32];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -873,7 +1063,7 @@ fn recv(fd: BorrowedFd<'_>) -> Got {
     let room = unsafe {
         libc::CMSG_SPACE(socklen::<libc::ucred>())
             + libc::CMSG_SPACE(int)
-            + libc::CMSG_SPACE(int * 4)
+            + libc::CMSG_SPACE(int * 6)
     } as usize;
     #[allow(
         clippy::useless_conversion,
@@ -1062,6 +1252,51 @@ struct Admitted {
     root: OwnedFd,
     ended: bool,
     stuck: bool,
+    /// What an `ENROLL` request brought: `None` for `ADMIT`.
+    observed: Option<RunObserved>,
+}
+
+/// An enrolled run's policy and cgroup (bn-1szh).
+#[derive(Debug)]
+struct RunObserved {
+    judge: Judge,
+    policy: String,
+    /// The cgroup directory's device and inode, registered with the guard.
+    cgroup: (u64, u64),
+    /// Its descriptors, kept for the response (bn-1yt3): the directory,
+    /// `cgroup.freeze` and `cgroup.kill`.
+    _fds: [OwnedFd; 3],
+}
+
+/// What the service needs to take `ENROLL` requests (bn-1szh).
+///
+/// The guard's registry, to register each run's cgroup; the sensor's
+/// epoch and LSM programs, for the reply; and where the evaluator reads
+/// the journals and writes each run's verdict.
+#[derive(Debug)]
+pub struct Observing {
+    /// The guard's `guard_inodes`, held from before the drop.
+    pub guard: super::guard::Registry,
+    /// The sensor load's epoch.
+    pub epoch: u64,
+    /// The LSM programs attached.
+    pub lsm: usize,
+    /// The journal directory.
+    pub journal_dir: PathBuf,
+    /// The status log.
+    pub status_log: PathBuf,
+    /// The reports directory, where `run-<id>.verdict` is written
+    /// ([`verdict_path`]).
+    pub reports_dir: PathBuf,
+}
+
+/// The first line of a verdict file.
+pub const VERDICT_MAGIC: &str = "playpen-verdict 1";
+
+/// Where the service writes the verdict of run `run` in `reports_dir`.
+#[must_use]
+pub fn verdict_path(reports_dir: &Path, run: RunId) -> PathBuf {
+    reports_dir.join(format!("run-{run}.verdict"))
 }
 
 /// Counts of one socket.
@@ -1088,6 +1323,7 @@ pub struct Admission {
     /// no live task.
     orphans: Vec<Enrolled>,
     lines: BTreeMap<String, u32>,
+    observing: Option<Observing>,
 }
 
 /// What a turn needs of the service.
@@ -1123,7 +1359,16 @@ impl Admission {
             runs: BTreeMap::new(),
             orphans: Vec::new(),
             lines: BTreeMap::new(),
+            observing: None,
         }
+    }
+
+    /// Takes `ENROLL` requests too, with `o` (bn-1szh). Without it they
+    /// are refused (`enroll-unavailable`).
+    #[must_use]
+    pub fn observing(mut self, o: Observing) -> Self {
+        self.observing = Some(o);
+        self
     }
 
     /// The runs admitted and not yet closed: slot and run.
@@ -1326,16 +1571,21 @@ impl Admission {
         let parsed = if msg.truncated || msg.pidfds > 1 {
             Err(Malformed::Control)
         } else {
-            parse_frame(&msg.bytes).and_then(|label| {
-                if msg.rights.len() == 1 {
-                    Ok(label.to_owned())
+            parse_request(&msg.bytes).and_then(|frame| {
+                if msg.rights.len() == frame.rights() {
+                    Ok(match frame {
+                        Frame::Admit { label } => (label.to_owned(), None),
+                        Frame::Enroll { label, policy } => {
+                            (label.to_owned(), Some(policy.to_owned()))
+                        }
+                    })
                 } else {
                     Err(Malformed::Root)
                 }
             })
         };
-        let label = match parsed {
-            Ok(label) => label,
+        let (label, policy) = match parsed {
+            Ok(p) => p,
             Err(why) => {
                 let conn = &self.pools[pool].conns[at];
                 send_reply(conn.fd.as_fd(), &Reply::Refused(why.word().to_owned()));
@@ -1367,13 +1617,17 @@ impl Admission {
                 pidfd: conn.peer_pidfd,
             },
         };
-        let mut reply = msg.rights.pop().map_or_else(
+        let mut rights = std::mem::take(&mut msg.rights).into_iter();
+        let mut reply = rights.next().map_or_else(
             || Reply::Refused(Malformed::Root.word().to_owned()),
-            |root| self.decide(turn, &name, &sender, root, &label),
+            |root| {
+                let extra = policy.map(|p| (p, rights.collect::<Vec<OwnedFd>>()));
+                self.decide(turn, &name, &sender, root, &label, extra)
+            },
         );
         // No OK leaves once the journals have failed, or once a stop is
         // pending, on any path.
-        if matches!(reply, Reply::Admitted { .. }) {
+        if matches!(reply, Reply::Admitted { .. } | Reply::Enrolled { .. }) {
             if turn.c.journals().failure().is_some() {
                 reply = Reply::Refused(Refusal::JournalFailed.to_string());
             } else if (turn.stopping)() {
@@ -1381,7 +1635,7 @@ impl Admission {
             }
         }
         match &reply {
-            Reply::Admitted { .. } => self.count(pool, "admitted"),
+            Reply::Admitted { .. } | Reply::Enrolled { .. } => self.count(pool, "admitted"),
             Reply::Refused(_) => self.count(pool, "refused"),
         }
         send_reply(conn.fd.as_fd(), &reply);
@@ -1396,7 +1650,9 @@ impl Admission {
         sender: &Sender,
         root: OwnedFd,
         label: &str,
+        enroll: Option<(String, Vec<OwnedFd>)>,
     ) -> Reply {
+        let enrolling = enroll.is_some();
         let pidfs = sender
             .pidfd
             .as_ref()
@@ -1409,10 +1665,20 @@ impl Admission {
                 .map_or_else(|| "none".to_owned(), |u| u.to_string()),
             sender.pid
         );
-        match self.admit(t, sender, root) {
+        match self.admit(t, sender, root, enroll) {
             Ok((id, slot, root_pidfs)) => {
+                let observed = self
+                    .runs
+                    .get(&slot)
+                    .and_then(|r| r.observed.as_ref())
+                    .map_or_else(String::new, |o| {
+                        format!(
+                            " policy={} cgroup_dev={} cgroup_ino={}",
+                            o.policy, o.cgroup.0, o.cgroup.1
+                        )
+                    });
                 t.c.status_line(&format!(
-                    "ADMIT admitted={id} slot={slot} root_pidfs={root_pidfs} {who}"
+                    "ADMIT admitted={id} slot={slot} root_pidfs={root_pidfs} {who}{observed}"
                 ));
                 // The line is synced or the journals have failed (review
                 // th-3aveqe): then the run is refused. It stays registered
@@ -1428,7 +1694,15 @@ impl Admission {
                 if (t.stopping)() {
                     return Reply::Refused(Refusal::Stopping.to_string());
                 }
-                Reply::Admitted { run: id, slot }
+                match (&self.observing, enrolling) {
+                    (Some(o), true) => Reply::Enrolled {
+                        run: id,
+                        slot,
+                        epoch: o.epoch,
+                        lsm: o.lsm,
+                    },
+                    _ => Reply::Admitted { run: id, slot },
+                }
             }
             Err(why) => {
                 self.line(
@@ -1444,11 +1718,49 @@ impl Admission {
         }
     }
 
+    /// Enrolls `root` in the first free slot.
+    fn enroll_free(
+        &self,
+        t: &Turn<'_, '_>,
+        root: BorrowedFd<'_>,
+    ) -> Result<(u64, super::origin::Enrolled), Refusal> {
+        let open: Vec<u64> = t.c.open_runs().iter().map(|&(s, _)| s).collect();
+        for slot in FIRST_SLOT..MAX_RUN {
+            if open.contains(&slot) || self.runs.contains_key(&slot) {
+                continue;
+            }
+            match t.origins.enroll(slot, root) {
+                Ok(e) => return Ok((slot, e)),
+                Err(EnrollError::RunClaimed(_) | EnrollError::RunLive { .. }) => {}
+                Err(EnrollError::Origin(e)) => {
+                    return Err(Refusal::Enroll(format!(
+                        "origin errno={}",
+                        e.raw_os_error().unwrap_or(libc::EIO)
+                    )));
+                }
+                Err(e) => return Err(Refusal::Enroll(e.to_string())),
+            }
+        }
+        Err(Refusal::Enroll("no-free-slot".to_owned()))
+    }
+
+    /// Registers an enrolled run's cgroup directory with the guard.
+    fn guard_cgroup(&mut self, observed: Option<&mut Checked>) -> Result<(), Refusal> {
+        if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed) {
+            obs.cgroup = o
+                .guard
+                .protect_dir(obs.fds[0].as_fd())
+                .map_err(|e| Refusal::Guard(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     fn admit(
         &mut self,
         t: &mut Turn<'_, '_>,
         sender: &Sender,
         root: OwnedFd,
+        enroll: Option<(String, Vec<OwnedFd>)>,
     ) -> Result<(RunId, u64, u64), Refusal> {
         if (t.stopping)() {
             return Err(Refusal::Stopping);
@@ -1467,36 +1779,27 @@ impl Admission {
             return Err(Refusal::Root(format!("uid={}", task.uid)));
         }
         root_shape(&self.rules, &task).map_err(Refusal::Root)?;
-        let open: Vec<u64> = t.c.open_runs().iter().map(|&(s, _)| s).collect();
-        let mut enrolled = None;
-        for slot in FIRST_SLOT..MAX_RUN {
-            if open.contains(&slot) || self.runs.contains_key(&slot) {
-                continue;
-            }
-            match origins.enroll(slot, root.as_fd()) {
-                Ok(e) => {
-                    enrolled = Some((slot, e));
-                    break;
-                }
-                Err(EnrollError::RunClaimed(_) | EnrollError::RunLive { .. }) => {}
-                Err(EnrollError::Origin(e)) => {
-                    return Err(Refusal::Enroll(format!(
-                        "origin errno={}",
-                        e.raw_os_error().unwrap_or(libc::EIO)
-                    )));
-                }
-                Err(e) => return Err(Refusal::Enroll(e.to_string())),
-            }
-        }
-        let Some((slot, enrolled)) = enrolled else {
-            return Err(Refusal::Enroll("no-free-slot".to_owned()));
+        // An ENROLL request's policy and cgroup, checked before anything is
+        // enrolled.
+        let mut observed = match enroll {
+            Some(_) if self.observing.is_none() => return Err(Refusal::NoEnroll),
+            Some((digest, fds)) => Some(observed_of(&digest, fds)?),
+            None => None,
         };
+        let (slot, enrolled) = self.enroll_free(t, root.as_fd())?;
         // A thread the root made between the check above and its
         // enrollment carries no origin; one made after carries the run's.
         // So the root must still be alone now.
         if let Err(why) = root_task(root.as_fd()).and_then(|t| root_shape(&self.rules, &t)) {
             self.orphans.push(enrolled);
             return Err(Refusal::Root(why));
+        }
+        // The run's cgroup is the guard's before the reply, and so before
+        // the launcher releases the root: an enrolled task may not open,
+        // make or remove anything in it (comment 2 of bn-1szh).
+        if let Err(why) = self.guard_cgroup(observed.as_mut()) {
+            self.orphans.push(enrolled);
+            return Err(why);
         }
         let holder = enrolled.origin().pidfs;
         let mut last = None;
@@ -1512,6 +1815,12 @@ impl Admission {
                 Instant::now(),
             ) {
                 Ok(()) => {
+                    let observed = observed.take().map(|o| RunObserved {
+                        judge: o.judge,
+                        policy: o.policy,
+                        cgroup: o.cgroup,
+                        _fds: o.fds,
+                    });
                     self.runs.insert(
                         slot,
                         Admitted {
@@ -1520,6 +1829,7 @@ impl Admission {
                             root,
                             ended: false,
                             stuck: false,
+                            observed,
                         },
                     );
                     return Ok((id, slot, holder));
@@ -1534,6 +1844,9 @@ impl Admission {
         // Enrolled and not registered: its root is the launcher's to end;
         // the slot is given back once the run has no live task.
         self.orphans.push(enrolled);
+        if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed.as_ref()) {
+            let _ = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1);
+        }
         Err(match last {
             Some(CollectError::Journal(journal::Error::Failed(_))) => Refusal::JournalFailed,
             Some(e) => Refusal::Register(e.to_string()),
@@ -1570,10 +1883,13 @@ impl Admission {
             }
             match t.c.close(slot, &mut *t.src, Instant::now()) {
                 Ok(_) => {
-                    if let Some(r) = self.runs.remove(&slot)
-                        && let Err(u) = t.origins.release(r.enrolled)
-                    {
-                        self.orphans.push(u.enrolled);
+                    if let Some(mut r) = self.runs.remove(&slot) {
+                        if let Some(obs) = r.observed.as_mut() {
+                            self.conclude(t.c, r.id, obs);
+                        }
+                        if let Err(u) = t.origins.release(r.enrolled) {
+                            self.orphans.push(u.enrolled);
+                        }
                     }
                 }
                 Err(CollectError::Live { .. }) => {}
@@ -1594,6 +1910,41 @@ impl Admission {
             if let Err(u) = t.origins.release(e) {
                 self.orphans.push(u.enrolled);
             }
+        }
+    }
+
+    /// An `ENROLL`ed run has closed: its cgroup leaves the guard, and the
+    /// evaluator judges its journal, as it reached the disk, against its
+    /// policy and writes the verdict ([`write_verdict`]). A failure is a
+    /// status line; the launcher then finds no verdict.
+    fn conclude(&mut self, c: &mut Collector, id: RunId, obs: &mut RunObserved) {
+        let Some(o) = self.observing.as_mut() else {
+            return;
+        };
+        if let Err(e) = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1) {
+            c.status_line(&format!(
+                "ADMIT-GUARD-REMOVE-FAIL admitted={id} error={}",
+                words(&e.to_string()).replace(' ', "-")
+            ));
+        }
+        let status = super::evaluate::Status::read(&o.status_log);
+        let verdict =
+            super::evaluate::evaluate_run(&o.journal_dir, id, &status, Some(&mut obs.judge));
+        let text = format!(
+            "{VERDICT_MAGIC}\nepoch {:016x}\npolicy {}\n{}",
+            o.epoch,
+            obs.policy,
+            verdict.render()
+        );
+        match write_verdict(&o.reports_dir, id, text.as_bytes()) {
+            Ok(()) => c.status_line(&format!(
+                "ADMIT-VERDICT admitted={id} class={}",
+                verdict.class.name()
+            )),
+            Err(e) => c.status_line(&format!(
+                "ADMIT-VERDICT-FAIL admitted={id} error={}",
+                words(&e.to_string()).replace(' ', "-")
+            )),
         }
     }
 
@@ -1627,6 +1978,148 @@ impl Admission {
             c.status_line(&line);
         }
     }
+}
+
+/// The policy and cgroup of an `ENROLL` request, checked.
+struct Checked {
+    judge: Judge,
+    policy: String,
+    cgroup: (u64, u64),
+    fds: [OwnedFd; 3],
+}
+
+/// Checks an `ENROLL` request's descriptors after the root (the cgroup
+/// directory, `cgroup.freeze`, `cgroup.kill`, the policy) against the
+/// frame's policy digest, and builds the run's judge, its approval's end
+/// placed by the service's own clock reading now (comment 1 of bn-1szh).
+fn observed_of(digest: &str, fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
+    let Ok([dir, freeze, kill, policy]) = <[OwnedFd; 4]>::try_from(fds) else {
+        return Err(Refusal::Cgroup("descriptors".to_owned()));
+    };
+    let bytes = read_policy(policy.as_fd()).map_err(Refusal::Policy)?;
+    if super::policy::digest(&bytes) != digest {
+        return Err(Refusal::Policy("digest-differs".to_owned()));
+    }
+    let doc = super::policy::PolicyDoc::decode(&bytes).map_err(Refusal::Policy)?;
+    let clocks = Clocks {
+        wall: time::OffsetDateTime::now_utc(),
+        mono: monotonic_ns(),
+    };
+    let authorized = doc.authorized(clocks).map_err(Refusal::Policy)?;
+    check_cgroup(dir.as_fd(), freeze.as_fd(), kill.as_fd()).map_err(Refusal::Cgroup)?;
+    Ok(Checked {
+        judge: Judge::new(authorized, 0),
+        policy: digest.to_owned(),
+        cgroup: (0, 0),
+        fds: [dir, freeze, kill],
+    })
+}
+
+/// `CLOCK_MONOTONIC` now, in ns: the clock of the sensor's records.
+fn monotonic_ns() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut t) };
+    u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
+}
+
+/// The bytes of a policy memfd: it must be sealed against writes and
+/// resizing, so that what was hashed is what is kept, and no larger than
+/// [`super::policy::MAX_BYTES`].
+fn read_policy(fd: BorrowedFd<'_>) -> Result<Vec<u8>, String> {
+    // SAFETY: F_GET_SEALS on a live descriptor.
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    if seals < 0 {
+        return Err(format!(
+            "not-a-memfd errno={}",
+            io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        ));
+    }
+    let need = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if seals & need != need {
+        return Err(format!("not-sealed seals={seals:#x}"));
+    }
+    let st = nix::sys::stat::fstat(fd).map_err(|e| format!("fstat {e}"))?;
+    let len = usize::try_from(st.st_size).unwrap_or(usize::MAX);
+    if len > super::policy::MAX_BYTES {
+        return Err(format!("size={len}"));
+    }
+    let mut buf = vec![0_u8; len];
+    let mut at = 0;
+    while at < len {
+        let n = nix::sys::uio::pread(fd, &mut buf[at..], i64::try_from(at).unwrap_or(0))
+            .map_err(|e| format!("read {e}"))?;
+        if n == 0 {
+            return Err("short".to_owned());
+        }
+        at += n;
+    }
+    Ok(buf)
+}
+
+/// Whether `dir` is a directory of the cgroup2 filesystem, and `freeze`
+/// and `kill` its `cgroup.freeze` and `cgroup.kill`, each open for
+/// writing (kernfs checked the opener's permission at open).
+fn check_cgroup(
+    dir: BorrowedFd<'_>,
+    freeze: BorrowedFd<'_>,
+    kill: BorrowedFd<'_>,
+) -> Result<(), String> {
+    let cgroup2 = |fd: BorrowedFd<'_>| {
+        nix::sys::statfs::fstatfs(fd)
+            .is_ok_and(|s| s.filesystem_type() == nix::sys::statfs::CGROUP2_SUPER_MAGIC)
+    };
+    let st = nix::sys::stat::fstat(dir).map_err(|e| format!("fstat {e}"))?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR || !cgroup2(dir) {
+        return Err("not-a-cgroup-directory".to_owned());
+    }
+    let path = |fd: BorrowedFd<'_>| {
+        std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .map_err(|e| format!("readlink {e}"))
+    };
+    let at = path(dir)?;
+    for (fd, name) in [(freeze, "cgroup.freeze"), (kill, "cgroup.kill")] {
+        // SAFETY: F_GETFL on a live descriptor.
+        let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+        if fl < 0 || fl & libc::O_ACCMODE == libc::O_RDONLY || fl & libc::O_PATH != 0 {
+            return Err(format!("{name}-not-writable"));
+        }
+        if !cgroup2(fd) || path(fd)? != at.join(name) {
+            return Err(format!("{name}-not-the-directory's"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes `text` as the verdict of run `run` in `reports_dir`.
+///
+/// To a new temporary file, synced, then renamed into place and the
+/// directory synced, so a launcher reads a whole verdict or none. Mode
+/// 0644: the launcher, another UID, reads it.
+///
+/// # Errors
+///
+/// The first step that failed.
+pub fn write_verdict(reports_dir: &Path, run: RunId, text: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let to = verdict_path(reports_dir, run);
+    let tmp = reports_dir.join(format!(".run-{run}.verdict.tmp"));
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)?;
+    f.write_all(text)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, &to)?;
+    std::fs::File::open(reports_dir)?.sync_all()
 }
 
 /// A random run id, not 0.
