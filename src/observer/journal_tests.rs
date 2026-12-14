@@ -1194,14 +1194,55 @@ impl Fuse {
 }
 
 impl Drop for Fuse {
+    /// Unmounts with `fusermount3 -u`, and when that fails (EBUSY while a
+    /// descriptor under the mount is open) detaches it with `-u -z`, before
+    /// the daemon is killed: a daemon killed under a live mount leaves a
+    /// dead one that outlives the test and blocks every removal of the tree
+    /// (bn-3jj4). Each failure is written to stderr, past the test's capture.
     fn drop(&mut self) {
-        let _ = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg(&self.at)
-            .status();
+        use std::io::Write as _;
+        for args in [&["-u"][..], &["-u", "-z"][..]] {
+            let out = std::process::Command::new("fusermount3")
+                .args(args)
+                .arg(&self.at)
+                .stdin(std::process::Stdio::null())
+                .output();
+            let why = match out {
+                Ok(o) if o.status.success() => break,
+                Ok(o) => format!(
+                    "{}: {}",
+                    o.status,
+                    String::from_utf8_lossy(&o.stderr).trim_end()
+                ),
+                Err(e) => e.to_string(),
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "fusermount3 {} {} failed: {why}",
+                args.join(" "),
+                self.at.display()
+            );
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Whether `at` is a mount point in this process's mount namespace.
+fn mounted_at(at: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    // mountinfo escapes space, tab, newline and backslash in octal.
+    let mut want = Vec::new();
+    for &b in at.as_os_str().as_bytes() {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\\' => want.extend(format!("\\{b:03o}").bytes()),
+            _ => want.push(b),
+        }
+    }
+    std::fs::read("/proc/self/mountinfo")
+        .unwrap_or_else(|e| panic!("/proc/self/mountinfo: {e}"))
+        .split(|&b| b == b'\n')
+        .any(|l| l.split(|&b| b == b' ').nth(4) == Some(want.as_slice()))
 }
 
 #[test]
@@ -1213,15 +1254,25 @@ fn journals_or_a_status_log_on_fuse_are_refused() {
         mkdir_private(&src);
         mkdir_private(&at);
         let fuse = Fuse::mount(&src, &at);
-        let mut cfg = config(&dir);
-        if journals {
-            cfg.dir.clone_from(&at);
-            check_not_durable(&cfg, "the journal directory", FUSE);
-        } else {
-            cfg.status_log = at.join("status.log");
-            check_not_durable(&cfg, "the status log", FUSE);
+        assert!(mounted_at(&at), "{} is not a mount point", at.display());
+        {
+            // Whatever the check opens under the mount is dropped before
+            // the mount is: an open descriptor makes the unmount EBUSY.
+            let mut cfg = config(&dir);
+            if journals {
+                cfg.dir.clone_from(&at);
+                check_not_durable(&cfg, "the journal directory", FUSE);
+            } else {
+                cfg.status_log = at.join("status.log");
+                check_not_durable(&cfg, "the status log", FUSE);
+            }
         }
         drop(fuse);
+        assert!(
+            !mounted_at(&at),
+            "{} is still mounted after the FUSE drop",
+            at.display()
+        );
         assert!(
             std::fs::read_dir(&src).map_or(0, Iterator::count) == 0,
             "something was made through the FUSE mount"
