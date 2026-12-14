@@ -336,8 +336,8 @@ fn scratch() -> PathBuf {
     d
 }
 
-/// A socket bound by `bind_at` has its owner and mode from the bind
-/// itself, and a message read from it carries the sender's credentials,
+/// A socket bound by `bind_at` replaces what was at its path with the
+/// owner and mode asked, leaves nothing else in the directory, and a message read from it carries the sender's credentials,
 /// its pidfd and the descriptor passed; the reply reaches the client.
 #[test]
 fn a_bound_socket_reads_identity_and_root_from_one_message() {
@@ -348,9 +348,15 @@ fn a_bound_socket_reads_identity_and_root_from_one_message() {
         nix::unistd::geteuid().as_raw(),
         nix::unistd::getegid().as_raw(),
     );
-    let l = bind_at(&path, uid, gid, 0o600).expect("bind");
+    let l = bind_at(&d, &path, uid, gid, 0o600).expect("bind");
     let m = std::fs::symlink_metadata(&path).expect("socket");
-    assert_eq!((m.uid(), m.mode() & 0o7777), (uid, 0o600));
+    assert!(m.file_type().is_socket());
+    assert_eq!((m.uid(), m.gid(), m.mode() & 0o7777), (uid, gid, 0o600));
+    let left: Vec<_> = std::fs::read_dir(&d)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    assert_eq!(left, [std::ffi::OsString::from(SOCKET)]);
     let client = UnixStream::connect(&path).expect("connect");
     // SAFETY: accept4 on the listening socket.
     let raw = unsafe {
@@ -400,6 +406,97 @@ fn a_bound_socket_reads_identity_and_root_from_one_message() {
     assert_eq!(got, Reply::Refused("uid=1".to_owned()));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&d);
+}
+
+/// The longest shared socket path a `sockaddr_un` holds is still bound:
+/// the private path is no longer than it (review th-1r4ap8).
+#[test]
+fn the_longest_shared_socket_path_is_bound() {
+    let d = scratch();
+    let tail = format!("/shared/{SOCKET}");
+    // sun_path holds 108 bytes, its terminating NUL included.
+    let pad = 107 - d.as_os_str().len() - 1 - tail.len();
+    let runtime = d.join("r".repeat(pad));
+    let path = PathBuf::from(format!("{}{tail}", runtime.display()));
+    assert_eq!(path.as_os_str().len(), 107);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("shared dir");
+    let (uid, gid) = (
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
+    let bound = bind_at(&runtime, &path, uid, gid, 0o666);
+    let _ = std::fs::remove_dir_all(&d);
+    assert!(bound.is_ok(), "{bound:?}");
+}
+
+/// Binding never narrows the process-wide umask, which every thread shares
+/// (bn-7xtt). One thread binds sockets of modes 0600 and 0666 over and over
+/// while another makes 0700 directories and writes a file in each, until
+/// each has done [`BINDS`] of its own: a umask narrowed around a bind would
+/// make such a directory 0600, and the write in it would fail with EACCES.
+#[test]
+fn binding_leaves_the_umask_of_other_threads_alone() {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const BINDS: u64 = 4000;
+    let d = scratch();
+    let w = scratch();
+    let path = d.join(SOCKET);
+    let (uid, gid) = (
+        nix::unistd::geteuid().as_raw(),
+        nix::unistd::getegid().as_raw(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let dirs = Arc::new(AtomicU64::new(0));
+    let writer = {
+        let (stop, dirs, w) = (Arc::clone(&stop), Arc::clone(&dirs), w.clone());
+        std::thread::spawn(move || -> Result<(), String> {
+            while !stop.load(Ordering::Relaxed) {
+                let n = dirs.load(Ordering::Relaxed);
+                let sub = w.join(n.to_string());
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&sub)
+                    .map_err(|e| format!("mkdir {}: {e}", sub.display()))?;
+                if let Err(e) = std::fs::write(sub.join("f"), b"x") {
+                    let got = std::fs::symlink_metadata(&sub)
+                        .map_or_else(|e| e.to_string(), |m| format!("{:04o}", m.mode() & 0o7777));
+                    return Err(format!("write in directory {n} (mode {got}): {e}"));
+                }
+                std::fs::remove_file(sub.join("f")).map_err(|e| e.to_string())?;
+                std::fs::remove_dir(&sub).map_err(|e| e.to_string())?;
+                dirs.store(n + 1, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut bound = 0_u64;
+    while (bound < BINDS || dirs.load(Ordering::Relaxed) < BINDS)
+        && !writer.is_finished()
+        && Instant::now() < deadline
+    {
+        let want = if bound.is_multiple_of(2) {
+            0o600
+        } else {
+            0o666
+        };
+        drop(bind_at(&d, &path, uid, gid, want).expect("bind"));
+        bound += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let wrote = writer.join().expect("writer thread");
+    let made = dirs.load(Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&d);
+    let _ = std::fs::remove_dir_all(&w);
+    if let Err(e) = wrote {
+        panic!("after {bound} binds: {e}");
+    }
+    assert!(
+        bound >= BINDS && made >= BINDS,
+        "{bound} binds and {made} directories by the deadline"
+    );
 }
 
 /// A descriptor that is not a pidfd is not a root.

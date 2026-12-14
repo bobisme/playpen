@@ -72,7 +72,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -886,29 +886,78 @@ fn sockopt(fd: BorrowedFd<'_>, name: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Binds a listening socket at `path`, created by filesystem UID `uid` and
-/// GID `gid` with mode `mode`: the kernel makes the socket's inode with
-/// the binder's filesystem IDs and umask, so nothing is changed on the
-/// path afterwards, where its directory's owner could have put something
-/// else. Whatever was at `path` is unlinked first (never followed).
-fn bind_at(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String> {
+/// A `sockaddr_un` naming `path`, or `None` when it is too long.
+fn unix_addr(path: &Path) -> Option<libc::sockaddr_un> {
     use std::os::unix::ffi::OsStrExt as _;
-    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", path.display());
     let bytes = path.as_os_str().as_bytes();
     // SAFETY: a zeroed sockaddr_un is a valid empty address.
     let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     if bytes.len() >= sa.sun_path.len() {
-        return Err(fail("bind", &"the path is too long for a socket"));
+        return None;
     }
     sa.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).unwrap_or(1);
     for (d, &s) in sa.sun_path.iter_mut().zip(bytes) {
         *d = s.cast_signed();
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => std::fs::remove_file(path).map_err(|e| fail("unlink", &e))?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(fail("lstat", &e)),
+    Some(sa)
+}
+
+/// A directory only its maker can enter, removed with what is left in it
+/// when dropped.
+struct Stage(PathBuf);
+
+/// What [`bind_at`] binds below its stage: `.b`, 12 hex digits, `/s`.
+/// Shorter than `shared/admit.sock`, so every socket path of the service
+/// that fits a `sockaddr_un` has a private path that fits too (review
+/// th-1r4ap8).
+const STAGED_LEN: usize = 16;
+const _: () = assert!(STAGED_LEN <= "shared/".len() + SOCKET.len());
+
+impl Stage {
+    /// Makes a fresh directory of this process's effective UID, mode 0700,
+    /// in `parent`, which only that UID may be able to change.
+    fn make(parent: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let dir = parent.join(format!(".b{:012x}", fresh_id() & 0xffff_ffff_ffff));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let stage = Self(dir);
+        // The umask can only have narrowed 0700; the owner needs all of it.
+        std::fs::set_permissions(&stage.0, std::fs::Permissions::from_mode(0o700))?;
+        Ok(stage)
     }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Binds a listening socket at `path`, owned by `uid` and `gid` with mode
+/// `mode`. The process-wide umask and filesystem IDs are not touched: other
+/// threads create files meanwhile (bn-7xtt). The socket is bound in a
+/// fresh directory only this process's UID can enter, made in `stage`
+/// (which no other user can change, and on `path`'s filesystem), given its
+/// owner and mode there, made to listen, and only then renamed onto
+/// `path`. So it is never reachable with another owner or a wider mode,
+/// and nothing is changed on `path` but the rename, which replaces
+/// whatever was there (never followed) at once. A connect finds the socket
+/// by its inode, so the rename keeps it reachable; its bound name (what
+/// `getsockname` and `/proc/net/unix` show) stays the private path, which
+/// is gone.
+fn bind_at(stage: &Path, path: &Path, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", path.display());
+    if unix_addr(path).is_none() {
+        return Err(fail("bind", &"the path is too long for a socket"));
+    }
+    let dir = Stage::make(stage).map_err(|e| fail("a private directory", &e))?;
+    let temp = dir.0.join("s");
+    let sa = unix_addr(&temp).ok_or_else(|| {
+        fail(
+            "bind",
+            &format!("{} is too long for a socket", temp.display()),
+        )
+    })?;
     // SAFETY: socket with constant arguments.
     let raw = unsafe {
         libc::socket(
@@ -924,38 +973,22 @@ fn bind_at(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     sockopt(fd.as_fd(), libc::SO_PASSCRED).map_err(|e| fail("SO_PASSCRED", &e))?;
     sockopt(fd.as_fd(), SO_PASSPIDFD).map_err(|e| fail("SO_PASSPIDFD", &e))?;
-    // SAFETY: umask, setfsgid and setfsuid change this (single-threaded)
-    // process's own creation mask and filesystem IDs, restored below.
-    let (old_mask, old_ids, bound) = unsafe {
-        let mask = libc::umask(!mode & 0o777);
-        let group_before = libc::setfsgid(gid);
-        let user_before = libc::setfsuid(uid);
-        let r = libc::bind(
+    // SAFETY: bind with a valid sockaddr_un and its size.
+    let r = unsafe {
+        libc::bind(
             fd.as_raw_fd(),
             (&raw const sa).cast(),
             socklen::<libc::sockaddr_un>(),
-        );
-        let e = io::Error::last_os_error();
-        libc::setfsuid(user_before.cast_unsigned());
-        libc::setfsgid(group_before.cast_unsigned());
-        (
-            mask,
-            (user_before, group_before),
-            if r == 0 { Ok(()) } else { Err(e) },
         )
     };
-    // SAFETY: restores the mask read above.
-    unsafe { libc::umask(old_mask) };
-    bound.map_err(|e| fail("bind", &e))?;
-    // SAFETY: setfsuid(-1) changes nothing and returns the current value.
-    let now_ids = unsafe { (libc::setfsuid(u32::MAX), libc::setfsgid(u32::MAX)) };
-    if now_ids != old_ids {
-        return Err(fail(
-            "setfsuid",
-            &format!("filesystem IDs left at {now_ids:?}, not {old_ids:?}"),
-        ));
+    if r != 0 {
+        return Err(fail("bind", &io::Error::last_os_error()));
     }
-    let m = std::fs::symlink_metadata(path).map_err(|e| fail("lstat after bind", &e))?;
+    std::os::unix::fs::lchown(&temp, Some(uid), Some(gid)).map_err(|e| fail("chown", &e))?;
+    // The directory holds only this socket, so the path is not a link.
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| fail("chmod", &e))?;
+    let m = std::fs::symlink_metadata(&temp).map_err(|e| fail("lstat after bind", &e))?;
     if !m.file_type().is_socket() || m.uid() != uid || m.gid() != gid || m.mode() & 0o7777 != mode {
         return Err(fail(
             "after bind",
@@ -971,6 +1004,8 @@ fn bind_at(path: &Path, uid: u32, gid: u32, mode: u32) -> Result<OwnedFd, String
     if unsafe { libc::listen(fd.as_raw_fd(), BACKLOG) } != 0 {
         return Err(fail("listen", &io::Error::last_os_error()));
     }
+    std::fs::rename(&temp, path).map_err(|e| fail("rename into place", &e))?;
+    drop(dir);
     Ok(fd)
 }
 
@@ -978,8 +1013,10 @@ impl Listeners {
     /// Binds and listens on the shared socket (the service's, mode 0666)
     /// and, when `rules` has operator sockets, one per operator (the
     /// operator's, GID 0, mode 0600, in its own directory). Runs as root,
-    /// after the service tree is made and before the drop. Nothing is
-    /// accepted until [`Admission::turn`].
+    /// after the service tree is made and before the drop. Each socket is
+    /// bound in a private directory of root's in the runtime directory
+    /// (root's, mode 0755) and renamed into place. Nothing is accepted
+    /// until [`Admission::turn`].
     ///
     /// # Errors
     ///
@@ -987,6 +1024,7 @@ impl Listeners {
     pub fn bind(cfg: &Config, rules: &Rules) -> Result<Self, String> {
         let mut list = vec![Listener {
             fd: bind_at(
+                &cfg.runtime_dir,
                 &cfg.shared_dir().join(SOCKET),
                 cfg.service_uid,
                 cfg.service_gid,
@@ -998,7 +1036,13 @@ impl Listeners {
         if let Some(op) = rules.operator {
             for &uid in &cfg.operators {
                 list.push(Listener {
-                    fd: bind_at(&cfg.operator_dir(uid).join(SOCKET), uid, 0, 0o600)?,
+                    fd: bind_at(
+                        &cfg.runtime_dir,
+                        &cfg.operator_dir(uid).join(SOCKET),
+                        uid,
+                        0,
+                        0o600,
+                    )?,
                     name: format!("operator-{uid}"),
                     rules: op,
                 });
