@@ -817,6 +817,12 @@ fn c06_a_stop_during_a_stream_cuts_it_and_no_data_crosses_after() {
     assert_nothing_after_the_cut(&r, &seen, &s);
 }
 
+/// How long after C07's launch its approval ends. The expiry must fall
+/// during the established stream, so it is well past a microVM boot on a
+/// loaded host: at 6 s, two boots under load took it all (bn-2c7z). The
+/// guest streams for 60 s once connected.
+const C07_UNTIL: Duration = Duration::from_secs(30);
+
 /// C07: the approval expires (`--until`) during an established stream:
 /// the gate cuts it, and no data crosses after.
 #[test]
@@ -829,7 +835,8 @@ fn c07_expiry_during_a_stream_cuts_it_and_no_data_crosses_after() {
     let s = stream();
     let r = dir.join("r.json");
     let allow = format!("{HOST}:{}/tcp", s.port);
-    let until = (time::OffsetDateTime::now_utc() + Duration::from_secs(6))
+    let launched = now();
+    let until = (time::OffsetDateTime::now_utc() + C07_UNTIL)
         .format(&time::format_description::well_known::Rfc3339)
         .expect("until");
     let job = stream_job(s.port);
@@ -853,6 +860,14 @@ fn c07_expiry_during_a_stream_cuts_it_and_no_data_crosses_after() {
     .output()
     .expect("playpen");
     let r = report(&r);
+    let first = s.got_at.lock().expect("got").first().copied();
+    eprintln!(
+        "c07: the first read {} s and the cut {} s after the launch",
+        first.map_or_else(|| "none".to_owned(), |t| format!("{:.2}", t - launched)),
+        r["hostile"]["cut_at"]
+            .as_f64()
+            .map_or_else(|| "none".to_owned(), |t| format!("{:.2}", t - launched)),
+    );
     assert_eq!(r["stopped_by_until"], true, "{r}\n{}", show(&out));
     assert_nothing_after_the_cut(&r, &String::from_utf8_lossy(&out.stdout), &s);
 }
