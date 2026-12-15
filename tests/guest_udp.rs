@@ -889,18 +889,100 @@ struct Race {
     family: i32,
     dests: [Addr; 2],
     sock: std::sync::atomic::AtomicI32,
+    /// The userfaultfd the first send stops on.
+    uffd: std::sync::atomic::AtomicI32,
+    /// Set by the sender once its first send returned.
+    first_returned: AtomicBool,
+    /// Set by the sender once its second send is made.
+    second_sent: AtomicBool,
+    /// Set by the reconnecting thread when it did not see the first send's
+    /// fault.
+    no_fault: AtomicBool,
     done: AtomicBool,
     reconnects: std::sync::atomic::AtomicU32,
     failed_connects: std::sync::atomic::AtomicU32,
 }
 
-/// The reconnecting thread: connects the socket to each receiver in turn
-/// until the sender is done.
+/// `struct uffdio_api` (`linux/userfaultfd.h`); libc has none.
+#[repr(C)]
+struct UffdioApi {
+    api: u64,
+    features: u64,
+    ioctls: u64,
+}
+
+/// `struct uffdio_register`.
+#[repr(C)]
+struct UffdioRegister {
+    start: u64,
+    len: u64,
+    mode: u64,
+    ioctls: u64,
+}
+
+/// `UFFD_API`.
+const UFFD_API: u64 = 0xaa;
+/// `UFFDIO_API`: `_IOWR(0xaa, 0x3f, struct uffdio_api)`.
+const UFFDIO_API: libc::c_ulong = 0xc018_aa3f;
+/// `UFFDIO_REGISTER`: `_IOWR(0xaa, 0x00, struct uffdio_register)`.
+const UFFDIO_REGISTER: libc::c_ulong = 0xc020_aa00;
+/// `UFFDIO_REGISTER_MODE_MISSING`.
+const UFFDIO_REGISTER_MODE_MISSING: u64 = 1;
+
+/// The reconnecting thread. The order of its first steps is fixed
+/// (bn-32vt): the first send stops in the kernel on the registered page,
+/// its destination (the first receiver) already chosen; this thread sees
+/// its fault pending (the only one the registered page can have), connects the socket to the second receiver, and closes the
+/// userfaultfd, which lets the send take its fault as if none were
+/// registered and go on to the first receiver. So the socket's peer
+/// changes during that send, on every run. The thread then waits for the
+/// second send, which goes to the second receiver, and only then races
+/// the sender: it connects the socket to each receiver in turn until the
+/// sender is done.
 extern "C" fn reconnect_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
     // SAFETY: arg is the leaked Race, made before the fork.
     let st = unsafe { &*arg.cast::<Race>() };
     let s = st.sock.load(Ordering::SeqCst);
-    let mut i = 1_usize;
+    let uffd = st.uffd.load(Ordering::SeqCst);
+    // The fault is waited for without reading its message: a read would be
+    // a file read of the run's, and a finding. It is waited for until the
+    // first send returns, not for a time: that send cannot return while its
+    // fault is pending, so a send that returned took none, and the run ends
+    // at once with its own status instead of hanging. The rounds only bound
+    // how soon that is seen.
+    let faulted = loop {
+        let mut p = libc::pollfd {
+            fd: uffd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polling one live pollfd for at most 100 ms.
+        let n = unsafe { libc::poll(&raw mut p, 1, 100) };
+        if n != 0 {
+            break n == 1 && p.revents == libc::POLLIN;
+        }
+        if st.first_returned.load(Ordering::SeqCst) {
+            break false;
+        }
+    };
+    if faulted {
+        let d = &st.dests[1];
+        // SAFETY: connect on a live descriptor and address.
+        if unsafe { libc::connect(s, d.ptr(), d.len) } == 0 {
+            st.reconnects.fetch_add(1, Ordering::SeqCst);
+        } else {
+            st.failed_connects.fetch_add(1, Ordering::SeqCst);
+        }
+    } else {
+        st.no_fault.store(true, Ordering::SeqCst);
+    }
+    // SAFETY: closing the thread's own descriptor; it wakes the send.
+    unsafe { libc::close(uffd) };
+    while !st.second_sent.load(Ordering::SeqCst) {
+        // SAFETY: a yield.
+        unsafe { libc::sched_yield() };
+    }
+    let mut i = 2_usize;
     while !st.done.load(Ordering::SeqCst) {
         let d = &st.dests[i % 2];
         // SAFETY: connect on a live descriptor and address.
@@ -916,9 +998,79 @@ extern "C" fn reconnect_thread(arg: *mut libc::c_void) -> *mut libc::c_void {
     std::ptr::null_mut()
 }
 
+/// The flags of the first send. IPv4's `udp_sendmsg` on a connected socket
+/// with a cached route takes the datagram's ports from the socket's own
+/// flow, which a `connect` rewrites in place, so a reconnect while the
+/// send is stopped would only move where it goes. `MSG_DONTROUTE` makes it
+/// build a flow of its own from the peer it read first, as IPv6's always
+/// does, so the destination is fixed before the payload is copied.
+fn first_flags(family: i32) -> i32 {
+    if family == libc::AF_INET {
+        libc::MSG_DONTROUTE
+    } else {
+        0
+    }
+}
+
+/// Two pages, the second registered with a new userfaultfd for missing
+/// pages: the first send's payload starts at the end of the first page
+/// and runs into the second. Made before the workload is confined, since
+/// the observed-native filter refuses `userfaultfd`; it is the test's
+/// instrument, not the workload's. Returns the payload's start and the
+/// userfaultfd.
+fn stopping_buffer() -> Option<(*mut u8, i32)> {
+    // SAFETY: sysconf with a constant.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+    // SAFETY: a new private anonymous mapping of two pages.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            2 * page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        return None;
+    }
+    // Non-blocking, since a userfaultfd without O_NONBLOCK polls as an
+    // error; the faulting send still waits, blocked in the kernel.
+    // SAFETY: userfaultfd with flags; the result is checked.
+    let uffd = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    let uffd = i32::try_from(uffd).ok().filter(|&f| f >= 0)?;
+    let mut api = UffdioApi {
+        api: UFFD_API,
+        features: 0,
+        ioctls: 0,
+    };
+    let mut reg = UffdioRegister {
+        start: map as u64 + page as u64,
+        len: page as u64,
+        mode: UFFDIO_REGISTER_MODE_MISSING,
+        ioctls: 0,
+    };
+    // SAFETY: the two ioctls on the new userfaultfd, each with its struct.
+    if unsafe { libc::ioctl(uffd, UFFDIO_API, &raw mut api) } != 0
+        || unsafe { libc::ioctl(uffd, UFFDIO_REGISTER, &raw mut reg) } != 0
+    {
+        return None;
+    }
+    // The payload's first four bytes, on the first page: send 1's number.
+    // SAFETY: four bytes at the end of the mapping's first page.
+    let first = unsafe { map.cast::<u8>().add(page - 4) };
+    // SAFETY: writes those four bytes, which also maps the first page.
+    unsafe { std::ptr::copy_nonoverlapping(1_u32.to_le_bytes().as_ptr(), first, 4) };
+    Some((first, uffd))
+}
+
 /// Under observed-native's filter: a socket connected to the first
 /// receiver, a thread reconnecting it between the two, and 2000 sends on
-/// it, send `k` of `RACE_BASE + k` bytes starting with `k`. Exit status:
+/// it, send `k` of `RACE_BASE + k` bytes starting with `k`. Sends 1 and 2
+/// are ordered with the thread's first reconnect ([`reconnect_thread`]):
+/// send 1 goes to the first receiver while the socket moves to the
+/// second, send 2 to the second; the rest race the thread. Exit status:
 /// the sends that did not send their length (at most 200), or 201 and up
 /// for a setup failure.
 fn race_work(family: i32, dests: [SocketAddr; 2]) -> Work {
@@ -927,17 +1079,26 @@ fn race_work(family: i32, dests: [SocketAddr; 2]) -> Work {
         family,
         dests: dests.map(Addr::of),
         sock: std::sync::atomic::AtomicI32::new(-1),
+        uffd: std::sync::atomic::AtomicI32::new(-1),
+        first_returned: AtomicBool::new(false),
+        second_sent: AtomicBool::new(false),
+        no_fault: AtomicBool::new(false),
         done: AtomicBool::new(false),
         reconnects: std::sync::atomic::AtomicU32::new(0),
         failed_connects: std::sync::atomic::AtomicU32::new(0),
     }));
     let buf: &'static mut [u8] = Box::leak(vec![0x5a_u8; (RACE_BASE + RACE_SENDS) as usize].into());
     Box::new(move || {
+        let Some((first, uffd)) = stopping_buffer() else {
+            return 205;
+        };
+        st.uffd.store(uffd, Ordering::SeqCst);
         if !confine(&program) {
             return 201;
         }
         // SAFETY: a socket, a thread on the leaked state, sends from the
-        // leaked buffer; the thread is joined before the exit.
+        // leaked buffer and the stopping one; the thread is joined before
+        // the exit.
         unsafe {
             let s = libc::socket(st.family, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
             if s < 0 || libc::connect(s, st.dests[0].ptr(), st.dests[0].len) != 0 {
@@ -950,21 +1111,74 @@ fn race_work(family: i32, dests: [SocketAddr; 2]) -> Work {
                 return 203;
             }
             let mut failed = 0;
-            for k in 1..=RACE_SENDS {
+            let len = (RACE_BASE + 1) as usize;
+            if libc::send(s, first.cast(), len, first_flags(st.family)) != len.cast_signed() {
+                failed += 1;
+            }
+            st.first_returned.store(true, Ordering::SeqCst);
+            for k in 2..=RACE_SENDS {
                 buf[..4].copy_from_slice(&k.to_le_bytes());
                 let len = (RACE_BASE + k) as usize;
                 if libc::send(s, buf.as_ptr().cast(), len, 0) != len.cast_signed() {
                     failed += 1;
                 }
+                if k == 2 {
+                    st.second_sent.store(true, Ordering::SeqCst);
+                }
             }
             st.done.store(true, Ordering::SeqCst);
             libc::pthread_join(tid, std::ptr::null_mut());
+            if st.no_fault.load(Ordering::SeqCst) {
+                return 206;
+            }
             if st.reconnects.load(Ordering::SeqCst) == 0 {
                 return 204;
             }
             failed.min(200)
         }
     })
+}
+
+/// What did not hold of the order [`race_work`] makes (bn-32vt), from
+/// where each send was received (`at`, by its number): send 1 on the
+/// granted port, during which the socket moved to the denied one, and
+/// send 2 on the denied port.
+fn unordered(at: &[Vec<u16>]) -> Option<String> {
+    (at[1] != [GRANTED] || at[2] != [DENIED]).then(|| {
+        format!(
+            "sends 1 and 2 received on {:?} and {:?}, not on {GRANTED} and {DENIED}",
+            at[1], at[2]
+        )
+    })
+}
+
+/// What did not hold of a race's findings: one net.udp per datagram the
+/// denied port got (`on_7002`), each on a record naming it.
+fn findings_check(
+    findings: &[playpen::observer::evaluate::Finding],
+    on_7002: usize,
+) -> Vec<String> {
+    let mut bad = Vec::new();
+    let is_on_denied = |f: &&playpen::observer::evaluate::Finding| {
+        f.decision.rule == Rule::NetUdp && named(&f.event).is_some_and(|d| d.port() == DENIED)
+    };
+    let on_denied = findings.iter().all(|f| is_on_denied(&f));
+    for f in findings.iter().filter(|f| !is_on_denied(f)).take(4) {
+        bad.push(format!("a finding not on {DENIED}: {f:?}"));
+    }
+    if findings.len() != on_7002 || !on_denied {
+        bad.push(format!(
+            "{} findings ({}), {} datagrams on {DENIED}",
+            findings.len(),
+            if on_denied {
+                "each on 7002"
+            } else {
+                "not each on 7002"
+            },
+            on_7002
+        ));
+    }
+    bad
 }
 
 /// The race over one family: two receivers, the granted and the denied
@@ -1015,6 +1229,7 @@ fn race_check(object: &[u8], name: &str, ip: IpAddr) -> Vec<String> {
             bad.push(format!("a stray send record {e:?}"));
         }
     }
+    bad.extend(unordered(&at));
     let mut wrong = 0_usize;
     let mut lost = 0_usize;
     let mut per_port = [0_usize; 2];
@@ -1052,24 +1267,7 @@ fn race_check(object: &[u8], name: &str, ip: IpAddr) -> Vec<String> {
     if per_port.contains(&0) {
         bad.push(format!("one receiver unused: {per_port:?}"));
     }
-    // The findings: one net.udp per datagram the denied port got, each on
-    // a record naming it; the run otherwise complete.
-    let findings = &o.verdict.findings;
-    let on_denied = findings.iter().all(|f| {
-        f.decision.rule == Rule::NetUdp && named(&f.event).is_some_and(|d| d.port() == DENIED)
-    });
-    if findings.len() != per_port[1] || !on_denied {
-        bad.push(format!(
-            "{} findings ({}), {} datagrams on {DENIED}",
-            findings.len(),
-            if on_denied {
-                "each on 7002"
-            } else {
-                "not each on 7002"
-            },
-            per_port[1]
-        ));
-    }
+    bad.extend(findings_check(&o.verdict.findings, per_port[1]));
     if o.verdict.class != Class::Violated || !o.verdict.reasons.is_empty() {
         bad.push(format!(
             "verdict {:?}, reasons {:?}",
