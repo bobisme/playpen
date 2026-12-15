@@ -930,7 +930,7 @@ pub const DURABLE_FILESYSTEMS: [(i64, &str); 4] = [
 ];
 
 /// The `f_type` of the filesystem holding `f`.
-fn fs_type(f: &File) -> io::Result<i64> {
+pub(crate) fn fs_type(f: &File) -> io::Result<i64> {
     // f_type's C type differs by libc: signed on glibc x86-64, unsigned on
     // musl. Filesystem magic numbers are 32-bit values, so a lossless
     // conversion exists from either; a value outside i64 cannot be one of

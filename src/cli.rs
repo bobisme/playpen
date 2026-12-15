@@ -193,6 +193,38 @@ enum ObserverCmd {
         #[arg(long, value_name = "FILE", default_value = crate::observer::service::CONFIG)]
         config: PathBuf,
     },
+    /// Install the observer service, or upgrade it, as root, from the
+    /// installed binary /usr/local/bin/playpen: the systemd unit, its user
+    /// (systemd-sysusers), its tree (systemd-tmpfiles) and its
+    /// configuration, then start it. When it runs already, it restarts once
+    /// every run it admitted has ended, with a new epoch.
+    Install {
+        /// A user whose runs the service observes (a name or UID); repeat
+        /// for each.
+        #[arg(long = "operator", value_name = "USER", required = true)]
+        operators: Vec<String>,
+        /// The journals, the probe's journal and the verdicts: on a durable
+        /// local filesystem.
+        #[arg(long, value_name = "DIR", default_value = crate::observer::install::STATE_DIR)]
+        state_dir: PathBuf,
+        /// The status logs: on another durable local filesystem than the
+        /// state directory.
+        #[arg(long, value_name = "DIR", default_value = crate::observer::install::STATUS_DIR)]
+        status_dir: PathBuf,
+    },
+    /// Uninstall the observer service, as root: refused while a run is
+    /// open; otherwise stops and disables it and removes its unit, files,
+    /// pins, sockets and configuration. Keeps the journals, verdicts and
+    /// status logs, and the user that owns them.
+    Uninstall {
+        /// Remove the state and status directories too.
+        #[arg(long)]
+        purge: bool,
+    },
+    /// Remove the sensor's pins a stopped service left (the unit's
+    /// `ExecStopPost`); refused while a service runs.
+    #[command(hide = true)]
+    Unpin,
 }
 
 #[derive(Debug, Subcommand)]
@@ -651,6 +683,24 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Observer {
             what: ObserverCmd::Serve { config },
         } => crate::observer::service::serve(&config),
+        Cmd::Observer {
+            what:
+                ObserverCmd::Install {
+                    operators,
+                    state_dir,
+                    status_dir,
+                },
+        } => crate::observer::install::install(&crate::observer::install::InstallOptions {
+            operators,
+            state_dir,
+            status_dir,
+        }),
+        Cmd::Observer {
+            what: ObserverCmd::Uninstall { purge },
+        } => crate::observer::install::uninstall(purge),
+        Cmd::Observer {
+            what: ObserverCmd::Unpin,
+        } => crate::observer::install::unpin(),
         Cmd::Probe { what } => probe(what),
     }
 }

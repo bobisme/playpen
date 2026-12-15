@@ -5,10 +5,40 @@
 # clean environment plus PLAYPEN_GUEST=1. Its output goes to /out/test.log and its exit status to
 # /out/status, then the run's token to /out/end. The guest prints its end marker, with the token, only
 # after the results disk was unmounted cleanly; then it powers off.
+#
+# A target whose staging boots systemd (tests/guest/stage/systemd.sh, which writes /etc/guest/systemd)
+# goes another way: its root disk is writable and kept across the boots of one run. This counts the
+# boot in /out/boots, makes the root disk's files root's at the first boot, keeps an earlier boot's test output as /out/test.bootN.log, mounts /out/var-log-playpen
+# at /var/log/playpen (another filesystem than the root, for the observer's status logs), and makes
+# systemd PID 1. Its playpen-guest-test.service runs the test as below (/etc/guest/systemd-test.sh).
 export PATH=/usr/bin
+if [ -e /etc/guest/systemd ] && [ ! -e /etc/guest/root-owned ]; then
+	# The staged files are the caller's on the host: make the root disk root's, once, as a distribution's
+	# is (the observer's install refuses directories another user can change).
+	for d in /*; do
+		case $d in /proc | /sys | /dev | /out | /tiny | /eio) ;; *) chown -R -h 0:0 -- "$d" ;; esac
+	done
+	: > /etc/guest/root-owned
+fi
 mount -t proc proc /proc
 mount -t sysfs sys /sys
 mount -t devtmpfs dev /dev
+if [ -e /etc/guest/systemd ]; then
+	mount -t securityfs sec /sys/kernel/security
+	mount -t bpf bpf /sys/fs/bpf
+	mkdir -p /out /var/log/playpen
+	mount -o rw LABEL=pgout /out
+	# The status logs' filesystem: the results disk, which has a journal, as a durable status log's must
+	# across a reset (the small disk has none), and keeps them as evidence.
+	mkdir -p /out/var-log-playpen
+	mount --bind /out/var-log-playpen /var/log/playpen
+	boot=$(($(cat /out/boots 2> /dev/null || echo 0) + 1))
+	echo "$boot" > /out/boots
+	[ ! -f /out/test.log ] || cat /out/test.log > "/out/test.boot$((boot - 1)).log"
+	sync
+	echo "=== playpen-guest boot $boot $(cat /etc/guest/token)"
+	exec /usr/lib/systemd/systemd
+fi
 mount -t tmpfs tmp /tmp
 mount -t tmpfs run /run
 mount -t securityfs sec /sys/kernel/security

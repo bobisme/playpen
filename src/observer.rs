@@ -5,6 +5,7 @@ pub mod admission;
 pub mod collect;
 pub mod evaluate;
 pub mod guard;
+pub mod install;
 pub mod journal;
 pub mod judge;
 pub mod load;

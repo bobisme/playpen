@@ -393,7 +393,7 @@ fn failed(message: impl Into<String>) -> ServeError {
 
 /// `Ok` when no user but root can change `dir`: a real directory (not a
 /// symbolic link) of root's, writable by no one else unless it is sticky.
-fn root_guarded(dir: &Path) -> Result<(), String> {
+pub(crate) fn root_guarded(dir: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mode = m.mode() & 0o7777;
     if !m.file_type().is_dir() {
@@ -414,7 +414,7 @@ fn root_guarded(dir: &Path) -> Result<(), String> {
 
 /// Checks every directory above `path`, from `/` down, with
 /// [`root_guarded`].
-fn ancestors_guarded(path: &Path) -> Result<(), String> {
+pub(crate) fn ancestors_guarded(path: &Path) -> Result<(), String> {
     let mut above: Vec<&Path> = path.ancestors().skip(1).collect();
     above.reverse();
     for a in above {
@@ -425,7 +425,7 @@ fn ancestors_guarded(path: &Path) -> Result<(), String> {
 
 /// Reads the configuration at `path`: a regular file of root's that its
 /// group and others cannot write, below directories only root can change.
-fn read_config(path: &Path) -> Result<Config, ServeError> {
+pub(crate) fn read_config(path: &Path) -> Result<Config, ServeError> {
     let bad = |why: String| refused(format!("configuration {}: {why}", path.display()));
     if !path.is_absolute() {
         return Err(bad("not an absolute path".to_owned()));
@@ -453,11 +453,38 @@ fn read_config(path: &Path) -> Result<Config, ServeError> {
     Config::parse(&text).map_err(|e| bad(e.0))
 }
 
-/// Takes the single-instance lock: [`LOCK`], a regular file of root's with
-/// no group or other permission, locked with an exclusive `flock` that the
-/// returned descriptor holds. The holder's PID is written into it for the
+/// The single-instance lock, held: [`take_lock`] took it.
+///
+/// While it is held no service runs on this host but its holder's, so the holder may change
+/// what only a stopped service leaves behind (its pins,
+/// [`super::install::remove_stale_pins`]).
+#[derive(Debug)]
+pub struct InstanceLock {
+    _held: OwnedFd,
+}
+
+#[cfg(test)]
+impl InstanceLock {
+    /// A value standing in for the lock in unit tests, which cannot take
+    /// it (it is root's): it holds nothing.
+    pub(crate) fn unheld_for_tests() -> Self {
+        Self {
+            _held: OwnedFd::from(File::open("/dev/null").expect("open /dev/null")),
+        }
+    }
+}
+
+/// Takes the single-instance lock.
+///
+/// The lock is [`LOCK`], a regular file of root's with no group or other
+/// permission, locked with an exclusive `flock` that the
+/// returned value holds. The holder's PID is written into it for the
 /// refusal's message.
-fn take_lock() -> Result<OwnedFd, ServeError> {
+///
+/// # Errors
+///
+/// A refusal when another process holds it, or it is not such a file.
+pub fn take_lock() -> Result<InstanceLock, ServeError> {
     let path = Path::new(LOCK);
     ancestors_guarded(path).map_err(|e| refused(format!("single-instance lock {LOCK}: {e}")))?;
     let mut f = std::fs::OpenOptions::new()
@@ -501,7 +528,9 @@ fn take_lock() -> Result<OwnedFd, ServeError> {
     f.set_len(0)
         .and_then(|()| f.write_all(pid.as_bytes()))
         .map_err(|e| failed(format!("single-instance lock {LOCK}: {e}")))?;
-    Ok(OwnedFd::from(f))
+    Ok(InstanceLock {
+        _held: OwnedFd::from(f),
+    })
 }
 
 /// Makes `dir` as root's with mode 0755 when it is missing, or checks the
@@ -1162,18 +1191,28 @@ fn observing(cfg: &Config, sensor: &Sensor, guard: super::guard::Registry) -> Ob
     }
 }
 
+/// The configuration at `config`, refused when it is the installed one
+/// and its evidence roots are not the ones install made
+/// ([`super::install::evidence_at_start`], review cr-1xkapb): checked
+/// before the tree is made, the sensor loaded or anything recovered.
+fn config_to_start(config: &Path) -> Result<Config, ServeError> {
+    let cfg = read_config(config)?;
+    super::install::evidence_at_start(config, &cfg).map_err(refused)?;
+    Ok(cfg)
+}
+
 fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
         return Err(refused(
             "the observer service starts as root: it loads the sensor, then drops to its own UID",
         ));
     }
-    let cfg = read_config(config)?;
+    let cfg = config_to_start(config)?;
     // Under systemd (Type=notify), readiness is told only once the probe
     // passed and recovery ran; a start that fails before then exits
     // non-zero having told nothing.
     let notify = notify_from_env()?;
-    let _lock = take_lock()?;
+    let _lock = lock_and_unpin()?;
     let stop = block_stop_signals().map_err(failed)?;
     make_tree(&cfg).map_err(|e| failed(format!("the service tree: {e}")))?;
     // Bound now: an operator's directory is out of reach after the drop.
@@ -1268,6 +1307,27 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         notify.as_ref(),
         adm,
     ))
+}
+
+/// Takes the single-instance lock, then removes the pins an earlier start
+/// left.
+///
+/// Every start loads a sensor of its own, with a new epoch (bn-24co): the
+/// pins an earlier start left, when its stop did not remove them (the
+/// unit's `ExecStopPost` does), are removed first, so the runs that start
+/// left open become `EPOCHLOST` at recovery.
+fn lock_and_unpin() -> Result<InstanceLock, ServeError> {
+    let lock = take_lock()?;
+    match super::install::remove_stale_pins(&lock, Path::new(PIN_DIR)) {
+        Ok(true) => {
+            outln!(
+                "playpen observer: removed the sensor an earlier start left pinned in {PIN_DIR}"
+            );
+        }
+        Ok(false) => {}
+        Err(e) => return Err(refused(format!("the sensor's pins: {e}"))),
+    }
+    Ok(lock)
 }
 
 /// The exit status of a stop that left a run open: it was not seen to

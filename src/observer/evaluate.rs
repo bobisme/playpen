@@ -1992,7 +1992,7 @@ fn errno(e: &io::Error) -> i32 {
 /// Reads a regular file without following a link or blocking on a FIFO,
 /// up to [`MAX_JOURNAL_BYTES`]; `EFBIG` past that, `EINVAL` for anything
 /// but a regular file.
-fn read_file(path: &Path) -> Result<Vec<u8>, i32> {
+pub(crate) fn read_file(path: &Path) -> Result<Vec<u8>, i32> {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -2001,6 +2001,9 @@ fn read_file(path: &Path) -> Result<Vec<u8>, i32> {
     let m = f.metadata().map_err(|e| errno(&e))?;
     if !m.file_type().is_file() {
         return Err(libc::EINVAL);
+    }
+    if m.len() > MAX_JOURNAL_BYTES {
+        return Err(libc::EFBIG);
     }
     let mut bytes = Vec::new();
     f.take(MAX_JOURNAL_BYTES + 1)

@@ -89,3 +89,14 @@ harness = false
 [[test]]
 name = "guest_sensor_bench"
 harness = false
+
+# Run as root in a disposable guest that boots systemd; the runs' parties
+# are forked from main, so these have no libtest harness
+# (tests/guest_lifecycle.rs, tests/guest_reboot.rs).
+[[test]]
+name = "guest_lifecycle"
+harness = false
+
+[[test]]
+name = "guest_reboot"
+harness = false

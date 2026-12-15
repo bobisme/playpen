@@ -14,6 +14,13 @@
 # The running kernel's overlay module is staged at /etc/guest/overlay.ko when the host has it. A target
 # with a staging script of its own, tests/guest/stage/TARGET.sh, has it sourced here before the root disk
 # is made, with put, copy, die, $R (the root), $D and $kernel; no other target is changed by it.
+# A staging script may also set guest_root_rw=1, for a root disk the guest can write, 2 GiB larger (tests that
+# boot systemd and install into /etc and /usr/local, tests/guest/stage/systemd.sh), and guest_boots=N
+# (1 to 9): when the guest prints the line "=== playpen-guest reboot TOKEN" on its console and resets
+# itself, the runner keeps that boot's serial log (serial.bootK.log), checks that QEMU exited 0, waits
+# as before each boot, and boots the same disks again, at most N boots in all. init.sh then copies
+# the previous boot's test output to the results disk as test.bootK.log, which is printed before the
+# last boot's output.
 #
 # Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until no qemu process runs and
 # `free -g` shows more than 40 GiB available, then boot, or refuse with exit 1. Runners sharing a
@@ -216,7 +223,10 @@ case $mblk in "" | *[!0-9]*) die "inode $mino does not start an inode-table bloc
 msector=$((mblk * 8))
 printf '%s\n' "$mino" > "$R/etc/guest/eio-meta-inode"
 
-size=$(($(du -sm -- "$R" | cut -f1) * 5 / 4 + 64))
+# A writable root disk has 2 GiB more room, for what the guest installs (copies of the binary).
+spare=64
+[ "${guest_root_rw:-}" != 1 ] || spare=2112
+size=$(($(du -sm -- "$R" | cut -f1) * 5 / 4 + spare))
 mkfs.ext4 -q -L pgroot -d "$R" "$D/root.img" "${size}M"
 mkfs.ext4 -q -L pgout "$D/out.img" 256M
 mkfs.ext4 -q -L pgtiny -b 4096 -O ^has_journal "$D/tiny.img" 4M
@@ -237,57 +247,86 @@ exec 9>> "$base/.boot.lock"
 flock -w "$wait_s" 9 || die "refusing to boot: another runner held $base/.boot.lock for $wait_s s"
 deadline=$((SECONDS + wait_s))
 need=40 # GiB available, at least this plus one
-while :; do
-	others=$(pgrep -a qemu || true)
-	avail=$(free -g | awk '/^Mem:/{print $7}')
-	case $avail in "" | *[!0-9]*) die "cannot read available memory from free -g" ;; esac
-	[ -n "$others" ] || [ "$avail" -le "$need" ] || break
-	busy=
-	[ -z "$others" ] || busy="another qemu is running: $(tr '\n' ' ' <<< "$others")"
-	[ "$avail" -gt "$need" ] || busy="${busy:+$busy; }available memory $avail GiB, not over $need"
-	[ "$SECONDS" -lt "$deadline" ] || die "refusing to boot after waiting $wait_s s: $busy"
-	say "waiting: $busy"
-	sleep 15
-done
+# Waits until no qemu runs and more than $need GiB are available, until the deadline.
+wait_for_host() {
+	local others busy
+	while :; do
+		others=$(pgrep -a qemu || true)
+		avail=$(free -g | awk '/^Mem:/{print $7}')
+		case $avail in "" | *[!0-9]*) die "cannot read available memory from free -g" ;; esac
+		[ -n "$others" ] || [ "$avail" -le "$need" ] || break
+		busy=
+		[ -z "$others" ] || busy="another qemu is running: $(tr '\n' ' ' <<< "$others")"
+		[ "$avail" -gt "$need" ] || busy="${busy:+$busy; }available memory $avail GiB, not over $need"
+		[ "$SECONDS" -lt "$deadline" ] || die "refusing to boot after waiting $wait_s s: $busy"
+		say "waiting: $busy"
+		sleep 15
+	done
+}
+wait_for_host
 tmo=${PLAYPEN_GUEST_TIMEOUT:-1800}
 case $tmo in "" | *[!0-9]* | 0*) die "PLAYPEN_GUEST_TIMEOUT=$tmo is not a positive number of seconds" 2 ;; esac
 smax=${PLAYPEN_GUEST_SERIAL_MAX:-8388608}
 case $smax in "" | *[!0-9]* | 0*) die "PLAYPEN_GUEST_SERIAL_MAX=$smax is not a positive number of bytes" 2 ;; esac
 echo "$smax" > "$D/serial.max"
-say "booting $name in $D (lsm=$lsm, $avail GiB available, no other qemu)"
-# QEMU writes the serial console to its stdout. The reader keeps at most smax + 1 bytes; one more
-# than smax means the bound was hit: it then kills QEMU and discards the rest.
-{
-	st=0
-	timeout "$tmo" qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8G -no-reboot -nodefaults \
-	-display none -nic none -serial stdio -pidfile "$D/qemu.pid" \
-	-kernel "$kernel" \
-	-append "console=ttyS0 root=/dev/vda ro rootfstype=ext4 init=/init lsm=$lsm panic=-1" \
-	-drive file="$D/root.img",format=raw,if=none,id=root,readonly=on -device virtio-blk-pci,drive=root \
-	-drive file="$D/out.img",format=raw,if=none,id=out -device virtio-blk-pci,drive=out \
-	-drive file="$D/tiny.img",format=raw,if=none,id=tiny -device virtio-blk-pci,drive=tiny \
-	-blockdev "$eio" -device virtio-blk-pci,drive=eio \
-	2> "$D/qemu.log" < /dev/null || st=$?
-	echo "$st" > "$D/boot.status"
-} | {
-	head -c "$((smax + 1))" > "$D/serial.log"
-	if [ "$(stat -c %s -- "$D/serial.log")" -gt "$smax" ]; then
-		say "the guest wrote over $smax bytes to its serial console; stopping it"
-		[ ! -s "$D/qemu.pid" ] || kill "$(cat -- "$D/qemu.pid")" || true
-	fi
-	cat > /dev/null
-} || true
+# A staging script may set guest_root_rw=1 (the root disk writable, for a guest that boots systemd and
+# installs into its own root) and guest_boots=N (up to N boots on the same disks: a boot whose serial
+# console shows the reboot marker with this run's token, which a test prints just before it resets the
+# guest, is followed by another; the last boot's results are verified).
+root_ro=on root_mode=ro
+[ "${guest_root_rw:-}" != 1 ] || root_ro=off root_mode=rw
+boots=${guest_boots:-1}
+case $boots in [1-9]) ;; *) die "guest_boots=$boots is not 1 to 9" 2 ;; esac
+boot=1
+while :; do
+	say "booting $name in $D (boot $boot of at most $boots, lsm=$lsm, root $root_mode, $avail GiB available, no other qemu)"
+	# QEMU writes the serial console to its stdout. The reader keeps at most smax + 1 bytes; one more
+	# than smax means the bound was hit: it then kills QEMU and discards the rest.
+	{
+		st=0
+		timeout "$tmo" qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 8G -no-reboot -nodefaults \
+		-display none -nic none -serial stdio -pidfile "$D/qemu.pid" \
+		-kernel "$kernel" \
+		-append "console=ttyS0 root=/dev/vda $root_mode rootfstype=ext4 init=/init lsm=$lsm panic=-1" \
+		-drive file="$D/root.img",format=raw,if=none,id=root,readonly=$root_ro -device virtio-blk-pci,drive=root \
+		-drive file="$D/out.img",format=raw,if=none,id=out -device virtio-blk-pci,drive=out \
+		-drive file="$D/tiny.img",format=raw,if=none,id=tiny -device virtio-blk-pci,drive=tiny \
+		-blockdev "$eio" -device virtio-blk-pci,drive=eio \
+		2> "$D/qemu.log" < /dev/null || st=$?
+		echo "$st" > "$D/boot.status"
+	} | {
+		head -c "$((smax + 1))" > "$D/serial.log"
+		if [ "$(stat -c %s -- "$D/serial.log")" -gt "$smax" ]; then
+			say "the guest wrote over $smax bytes to its serial console; stopping it"
+			[ ! -s "$D/qemu.pid" ] || kill "$(cat -- "$D/qemu.pid")" || true
+		fi
+		cat > /dev/null
+	} || true
+	[ "$boot" -lt "$boots" ] || break
+	tr -d '\r' < "$D/serial.log" | grep -qxF "=== playpen-guest reboot $token" || break
+	# The guest reset itself mid-test, as a crash: boot it again on the same disks. Each earlier boot
+	# keeps its serial log and QEMU status, and must have ended with status 0.
+	cp -- "$D/serial.log" "$D/serial.boot$boot.log"
+	cp -- "$D/boot.status" "$D/boot$boot.status"
+	[ "$(cat -- "$D/boot$boot.status")" = 0 ] || die "boot $boot ended with QEMU status $(cat -- "$D/boot$boot.status"); see $D/serial.boot$boot.log"
+	say "the guest reset itself (boot $boot); booting it again on the same disks"
+	boot=$((boot + 1))
+	wait_for_host
+done
 exec 9>&-
 
 # Fetch what reached the results disk (debugfs, no mount).
 mkdir "$D/result"
 list=$(debugfs -R 'ls -p /' "$D/out.img" 2> "$D/debugfs-ls.err") || die "debugfs ls of the results disk failed; see $D/debugfs-ls.err"
-for f in test.log status end; do
+for f in test.boot1.log test.boot2.log test.boot3.log test.log status end; do
 	if awk -F/ -v f="$f" '$6 == f {found = 1} END {exit !found}' <<< "$list"; then
 		debugfs -R "cat /$f" "$D/out.img" > "$D/result/$f" 2>> "$D/debugfs-cat.err" || die "debugfs cat /$f failed"
 	fi
 done
 
+for b in 1 2 3; do
+	[ ! -f "$D/result/test.boot$b.log" ] || { echo "=== the test's output in boot $b, before the guest reset itself"; cat -- "$D/result/test.boot$b.log"; }
+done
 [ ! -f "$D/result/test.log" ] || cat -- "$D/result/test.log"
 v=0
 bash "$HERE/verify.sh" "$D" || v=$?

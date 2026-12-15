@@ -229,8 +229,11 @@ fn the_packaged_files_agree_with_the_service_layout() {
     assert_eq!(users.len(), 1, "{users:?}");
     assert!(users[0].starts_with("u playpen-observer - "), "{users:?}");
     assert!(
-        UNIT.lines()
-            .any(|l| l == format!("ExecStart=/usr/bin/playpen observer serve --config {CONFIG}")),
+        UNIT.lines().any(|l| l
+            == format!(
+                "ExecStart={} observer serve --config {CONFIG}",
+                crate::observer::install::BIN
+            )),
         "the unit does not start the service with {CONFIG}"
     );
     assert!(

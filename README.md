@@ -1160,6 +1160,65 @@ is `unsupported`, naming `playpen-qualify` as the missing prerequisite.
 The report's `driver.apparmor` says whether it was loaded. Arch needs
 neither profile.
 
+### The observer service
+
+`playpen run --profile observed-native` needs the observer service, a
+systemd unit that loads the sensor as root and then runs as a system user
+of its own. Install the binary first (above), then, as root, from the
+installed binary:
+
+```sh
+sudo /usr/local/bin/playpen observer install --operator alice
+```
+
+Name each user who may start observed runs with `--operator`. Install
+writes the unit, sysusers and tmpfiles files under `/usr/local/lib`, adds
+the user `playpen-observer`, writes `/etc/playpen/observer.conf`, and
+enables and starts `playpen-observer.service`. The journals
+(`/var/lib/playpen/observer`) and the status log (`/var/log/playpen/observer`)
+must be on two different filesystems, each ext4, xfs, btrfs or f2fs: mount
+another filesystem at `/var/log/playpen`, or name one with `--status-dir`.
+A directory named with `--state-dir` or `--status-dir` must be the
+service's own: new, empty, or one an earlier install made. It must be
+below directories only root can change, and its path may hold only
+letters, digits and `/ . _ - + @ : , =`. Install refuses otherwise and
+says why. It also refuses when the installed journals or status log
+cannot be found (their filesystem not mounted), so that no open run is
+lost and the log is not split, and the service refuses to start then
+too: mount the filesystem and start it again.
+
+Install records an evidence ID in the state directory, in the status
+directory and in `/etc/playpen/observer.evidence`; uninstall, an
+install and the service refuse when one of them is missing. If the
+directories are the installed ones and only a record was lost, the
+refusal names the repair, which root does once:
+
+```sh
+# The record lost: copy it back from the state directory.
+sudo install -m 0644 -o root -g root /var/lib/playpen/observer/evidence-id /etc/playpen/observer.evidence
+# The status directory's ID lost: copy it back from the record.
+sudo install -m 0644 -o root -g root /etc/playpen/observer.evidence /var/log/playpen/observer/evidence-id
+```
+
+To upgrade it, install the new binary, then run the same `observer install`
+again. The running service stops admitting runs at once, observes its
+open runs to their end, and the new binary then starts. A run open when
+the service was killed or the host reset reads incomplete, never clean.
+
+To remove it, end every observed run, then run `sudo
+/usr/local/bin/playpen observer uninstall`. It refuses while a run's
+journal is open and changes nothing; a run a killed service left open is
+closed out (incomplete) when the service starts once. A journal that
+cannot be read (not a regular file, or too large) is closed out by
+nothing, a start included: keep a copy of it as that run's evidence and
+move it out of the journal directory, then uninstall. Uninstall keeps the
+journals, the status log and the user that owns them, and removes the
+directories install made for its files; `--purge` removes the journals
+and the status log too, and the directories above them that install
+made, never one that was there before. This was tested under systemd in a
+disposable guest only (`tests/guest_lifecycle.rs`, `tests/guest_reboot.rs`),
+not on a distribution's own boot.
+
 ### Upgrade
 
 Install the new bundle as [From a release bundle](#from-a-release-bundle)

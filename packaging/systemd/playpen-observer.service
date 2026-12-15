@@ -1,5 +1,7 @@
-# The installed observer service (plan 14.17; bn-2mgw). Installed by the
-# install lifecycle (bn-24co) as /usr/lib/systemd/system/playpen-observer.service.
+# The installed observer service (plan 14.17; bn-2mgw). `playpen observer
+# install` (bn-24co) installs it as it is, as
+# /usr/local/lib/systemd/system/playpen-observer.service, beside the binary
+# at /usr/local/bin/playpen (README, Install).
 #
 # It starts as root: playpen loads and pins the BPF sensor, makes the service
 # tree, then drops to the service UID named in its configuration, with every
@@ -15,7 +17,14 @@ After=local-fs.target
 # main process (the same PID before and after the drop).
 Type=notify
 NotifyAccess=main
-ExecStart=/usr/bin/playpen observer serve --config /etc/playpen/observer.conf
+ExecStart=/usr/local/bin/playpen observer serve --config /etc/playpen/observer.conf
+# After its drop the service cannot remove its own pins. Once it has stopped,
+# for whatever reason, this removes them as root under the single-instance
+# lock, so a stopped service leaves no sensor program attached; the next
+# start loads a sensor of its own with a new epoch, and a run the stopped
+# service did not see end becomes EPOCHLOST at its recovery (bn-24co). The
+# start removes pins an earlier start left too, if this did not run.
+ExecStopPost=/usr/local/bin/playpen observer unpin
 KillSignal=SIGTERM
 # On SIGTERM the service stops admitting at once and keeps observing until
 # every run it admitted has ended, with no deadline (bn-j1by, the user's

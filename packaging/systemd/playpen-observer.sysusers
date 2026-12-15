@@ -1,5 +1,8 @@
-# The observer service's own user and group (plan 14.17; bn-2mgw). Installed by
-# the install lifecycle (bn-24co) as /usr/lib/sysusers.d/playpen-observer.conf;
-# its UID and GID go into /etc/playpen/observer.conf as service_uid and
-# service_gid. No operator may have this UID.
-u playpen-observer - "playpen observer service" / /usr/bin/nologin
+# The observer service's own user and group (plan 14.17; bn-2mgw).
+# `playpen observer install` (bn-24co) installs it as it is, as
+# /usr/local/lib/sysusers.d/playpen-observer.conf, runs systemd-sysusers on
+# it, and writes the user's UID and GID into /etc/playpen/observer.conf as
+# service_uid and service_gid. No operator may have this UID, and it must not
+# be in an operator's subordinate range; install refuses both. The shell is
+# systemd-sysusers' default for a system user (nologin).
+u playpen-observer - "playpen observer service" / -
