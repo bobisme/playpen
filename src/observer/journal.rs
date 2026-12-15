@@ -41,7 +41,8 @@
 //!   ([`Kind::Respond`]) may also fill the response's room, even after the
 //!   bound dropped other records, so a run that filled its journal before
 //!   it violated still has the violation and the response's steps on disk
-//!   (review th-3qksqy).
+//!   (review th-3qksqy). So may a [`Kind::Stop`], which says why the run
+//!   ended or was left open when the service stopped (bn-3aka).
 //!   Collector gaps after that point, or after a failure, are not written
 //!   one by one: they are counted, and the close writes one
 //!   [`GapReason::COALESCED`] gap with the records they lost.
@@ -193,7 +194,10 @@ pub enum Kind {
     JournalFail = 11,
     /// The run is closed, complete or not.
     Close = 12,
-    /// The collector stopped while the run was open.
+    /// The collector stopped while the run was open. Its payload is empty
+    /// when the run was left open, [`STOP_ENDED`] when the stopping
+    /// service ended the run (bn-3aka), or [`STOP_UNJUDGED`] when it ended
+    /// the run before every event reserved before the stop was judged.
     Stop = 13,
     /// A step of the response to the run's violation or lost lineage, and
     /// its status (bn-1yt3; [`super::respond`]): ASCII words, the action
@@ -613,12 +617,28 @@ pub const MAX_CLOSE_DETAIL: usize = 1024;
 /// closed on disk.
 pub const CLOSED_REMEMBERED: usize = 4096;
 
+/// The payload of a [`Kind::Stop`] the stopping service journals before it
+/// ends the run (bn-3aka): the run is ended by the stop, not seen to end
+/// by itself, and reads incomplete.
+pub const STOP_ENDED: &[u8] = b"service-stop";
+
+/// The payload of a [`Kind::Stop`] the stopping service journals in place
+/// of [`STOP_ENDED`] when its drain of the ring to the stop timed out
+/// (review th-i1k8ul).
+///
+/// The run was ended with events reserved before the
+/// stop that the live detector did not judge, so a violation among them
+/// may have had no response of its own. The run reads incomplete for that
+/// as well as for the stop.
+pub const STOP_UNJUDGED: &[u8] = b"service-stop-unjudged";
+
 /// Room kept at the end of each journal's size bound for the journal's own
 /// records: gaps, `JOURNAL-FAIL` and `CLOSE`.
 pub const TAIL_ROOM: u64 = 8 * 1024;
 
 /// Room kept before [`TAIL_ROOM`] in a journal of bound `max` for the
-/// response's records ([`Kind::Respond`]), which other records cannot use.
+/// response's records ([`Kind::Respond`]) and the stop's ([`Kind::Stop`]),
+/// which other records cannot use.
 ///
 /// A sixteenth of the bound, at most 4 MiB (64 MiB journals). The response
 /// journals at most `respond::MAX_ROWS` rows a step, so its records fit.
@@ -1644,9 +1664,9 @@ impl Journals {
         let failed = self.failure.is_some();
         let (max, flush_bytes) = (self.cfg.max_run_bytes, self.cfg.flush_bytes);
         let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
-        // The response's records have room of their own, which the bound on
-        // the others leaves free.
-        let respond = kind == Kind::Respond;
+        // The response's records, and the stop's, have room of their own,
+        // which the bound on the others leaves free.
+        let respond = matches!(kind, Kind::Respond | Kind::Stop);
         if failed || (j.bounded && !respond) {
             j.dropped += 1;
             return Ok(Appended::Dropped);

@@ -2968,3 +2968,30 @@ fn a_strays_numbers_end_where_the_slots_next_run_starts() {
     assert_eq!(stray_lines(&dir), ["STRAY slot=1 enrolled=0"]);
     assert_eq!(class_of(&dir, 11), Class::Incomplete);
 }
+
+/// At a stop, every record in the ring is read before the runs are judged
+/// (bn-3aka, review th-i1k8ul): one call reads all a watched run's events,
+/// though a turn reads fewer.
+#[test]
+fn the_stops_drain_reads_every_record_reserved_before_it() {
+    let dir = tmpdir("stop-drain");
+    let mut src = Fake::default();
+    let cfg = Config {
+        turn_records: 64,
+        ..Config::default()
+    };
+    let mut c = Collector::new(EPOCH, journals(&dir), cfg, &src.misses).expect("collector");
+    register(&mut c, &mut src, 1, 41, 0);
+    c.watch(1, true);
+    let issued = src.writes(1, 1000);
+    assert!(
+        c.drain_at_stop(&mut src, Instant::now()),
+        "the drain did not reach the producer"
+    );
+    assert!(src.positions().empty());
+    assert_eq!(
+        c.take_watched(1).len(),
+        issued.len(),
+        "an event was not read"
+    );
+}

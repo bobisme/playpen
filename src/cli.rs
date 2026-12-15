@@ -3507,6 +3507,12 @@ const fn observer_stop_reason(ending: crate::observer::respond::Ending) -> &'sta
         crate::observer::respond::Ending::Unjudged => {
             "the observer service could not judge a send of the run and ended it (native.observer.response)"
         }
+        crate::observer::respond::Ending::Stopped => {
+            "the observer service was stopped and ended the run (native.observer.response)"
+        }
+        crate::observer::respond::Ending::JournalFailed => {
+            "the observer service's journals failed, so it ended the run and stopped (native.observer.response)"
+        }
     }
 }
 

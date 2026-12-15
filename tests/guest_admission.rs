@@ -39,13 +39,42 @@
 //! within 1,000 ms. Green does not prove capacity under every flood
 //! (bn-389u).
 //!
-//! Review th-zbpdd7 and the user's stop policy (bn-j1by, 2026-12-08): a
-//! frame queued when `SIGTERM` comes is never answered `OK` and its root
-//! is not admitted; after `SIGTERM` the service keeps observing an admitted
-//! run (a write made after the stop is in its journal) and exits 0 with
-//! `EXIT ok` only once the run has ended, also when a second `SIGTERM` and
-//! a `SIGINT` come during the wait; a `SIGKILL` during the wait leaves the
-//! run's journal with no `CLOSE` and no `STOP`, and the run incomplete.
+//! Review th-zbpdd7 and the user's stop policy of 2026-12-14 (bn-3aka,
+//! which replaced bn-j1by's wait of 2026-12-08): a frame queued when
+//! `SIGTERM` comes is never answered `OK` and its root is not admitted;
+//! after `SIGTERM` the service ends an admitted run (an `ADMIT` run: by
+//! kill by origin alone) before its child's write 5 s later, journals the
+//! stop's record and the response, and exits 0 with `EXIT ok` once the run
+//! has closed, incomplete (`stopped`), also when a second `SIGTERM` and a
+//! `SIGINT` come during the stop; this binary run as a planted service that
+//! does not respond at a stop (`nostop`) fails that check, its run alive;
+//! a `SIGKILL` during the stop, while it waits for the ended run to
+//! close, leaves the run's journal with no `CLOSE`, and the run
+//! incomplete; and with its stop budget spent at once (`nobudget`), the
+//! service still ends three admitted runs, where the planted deferral of
+//! the runs past the budget (`defer`, review th-1cw7bf) leaves them alive.
+//!
+//! The lead's decision of 2026-12-15: the service never exits while an
+//! admitted run's origin has a live task. With short stop bounds (a 5 s
+//! settle) and its signals forced to fail for 12 s after the stop
+//! (`survive`), the service is still up 9 s after the stop, names the
+//! child's PID on stderr, journals the child's write made 7 s after the
+//! stop, and exits 0 once the run's tasks have ended; the planted service
+//! that leaves at the settle (`leave`, review th-24hlay) fails that check.
+//! With its journals' disk filled at the stop and its signals forced to
+//! fail for 8 s (`jsurvive`), the journals fail and the service still waits
+//! for every task to end, then exits 3; the planted service that leaves at
+//! the failure (`jleave`) fails that check. With its walks forced to fail
+//! for 12 s instead (`wsurvive`, review S4), the service stays up as
+//! well, saying the walk failed. With the short bounds alone (`open`,
+//! review S3) and a root nobody reaps, it exits 4 after the settle and
+//! the grace that counts from its response, the run left open, and reads
+//! epoch-lost after the next start. `SIGHUP`, `SIGQUIT`, `SIGUSR1`, and
+//! `SIGTRAP` and `SIGSEGV` sent by `kill(2)`, each stop the service as
+//! `SIGTERM` does (review S7, review th-248383). A forced failure is the
+//! service's procedure's (`Forcing`), not the kernel's: green does not
+//! prove a task in uninterruptible sleep was waited for, only the loop
+//! that waits.
 //!
 //! Review th-18qxsq: a worker thread, a thread whose leader has exited and
 //! a multi-threaded process are each refused as a root, and a process
@@ -58,7 +87,7 @@
 //!
 //! The last case puts the service's journals on the guest's 4 MiB disk and
 //! admits a run that writes until the disk is full: the service must exit
-//! 3 by itself (review th-y6cnbx).
+//! 3 by itself (review th-y6cnbx), having ended the run (bn-3aka).
 //!
 //! The service must start single-threaded, and libtest runs each test on a
 //! thread of its own, so this target has no libtest harness: `main` runs
@@ -83,6 +112,7 @@ use playpen::observer::collect::SensorRecord;
 use playpen::observer::evaluate::{self, Reason, Status};
 use playpen::observer::journal::{self, Kind, RunId};
 use playpen::observer::load::PIN_DIR;
+use playpen::observer::respond::{Forcing, OnStop, Procedure};
 
 const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
 const SERVICE_UID: u32 = 990;
@@ -102,18 +132,7 @@ type Case = fn();
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--planted-service") {
-        let (Some(name), Some(config)) = (args.get(1), args.get(2)) else {
-            eprintln!("usage: --planted-service NAME CONFIG");
-            std::process::exit(2);
-        };
-        let Some(rules) = planted(name) else {
-            eprintln!("no planted service {name}");
-            std::process::exit(2);
-        };
-        std::process::exit(playpen::observer::service::serve_with(
-            Path::new(config),
-            &rules,
-        ));
+        planted_service(&args);
     }
     let cases = cases();
     if args.iter().any(|a| a == "--list") {
@@ -173,8 +192,85 @@ fn main() {
     }
 }
 
+/// `--planted-service NAME CONFIG`: a planted service, run as the service;
+/// never returns.
+fn planted_service(args: &[String]) -> ! {
+    let (Some(name), Some(config)) = (args.get(1), args.get(2)) else {
+        eprintln!("usage: --planted-service NAME CONFIG");
+        std::process::exit(2);
+    };
+    // bn-3aka's planted stops: the service, but it does not respond to
+    // the runs it admitted when it is stopped (`nostop`); its stop
+    // budget spent at once (`nobudget`, the service's procedure
+    // otherwise); and, so spent, the runs past it deferred, not
+    // responded to (`defer`, review th-1cw7bf). The service with short
+    // stop bounds and its signals forced to fail for a while after the
+    // stop (`survive`, `jsurvive`), and so, leaving at the settle
+    // (`leave`) or at a journal failure (`jleave`): the lead's decision
+    // of 2026-12-15. With the short bounds alone (`open`, review S3), and
+    // with its walks forced to fail (`wsurvive`, review S4).
+    let short = |fail: u64| Procedure {
+        stop_budget: Duration::from_secs(2),
+        stop_settle: Duration::from_secs(5),
+        forced: Forcing {
+            fail_signals: Duration::from_secs(fail),
+            ..Forcing::NONE
+        },
+        ..Procedure::SERVICE
+    };
+    let stop = match name.as_str() {
+        "survive" => Some(short(SURVIVE_FAIL)),
+        "open" => Some(short(0)),
+        "wsurvive" => Some(Procedure {
+            forced: Forcing {
+                fail_walks: Duration::from_secs(SURVIVE_FAIL),
+                ..Forcing::NONE
+            },
+            ..short(0)
+        }),
+        "leave" => Some(Procedure {
+            on_stop: OnStop::LeaveAtSettle,
+            ..short(SURVIVE_FAIL)
+        }),
+        "jsurvive" => Some(short(JSURVIVE_FAIL)),
+        "jleave" => Some(Procedure {
+            on_stop: OnStop::LeaveAtFailure,
+            ..short(JSURVIVE_FAIL)
+        }),
+        "nostop" => Some(Procedure {
+            on_stop: OnStop::Nothing,
+            ..Procedure::SERVICE
+        }),
+        "nobudget" => Some(Procedure {
+            stop_budget: Duration::ZERO,
+            ..Procedure::SERVICE
+        }),
+        "defer" => Some(Procedure {
+            stop_budget: Duration::ZERO,
+            on_stop: OnStop::Defer,
+            ..Procedure::SERVICE
+        }),
+        _ => None,
+    };
+    if let Some(procedure) = stop {
+        std::process::exit(playpen::observer::service::serve_planted(
+            Path::new(config),
+            &Rules::SERVICE,
+            procedure,
+        ));
+    }
+    let Some(rules) = planted(name) else {
+        eprintln!("no planted service {name}");
+        std::process::exit(2);
+    };
+    std::process::exit(playpen::observer::service::serve_with(
+        Path::new(config),
+        &rules,
+    ));
+}
+
 /// The cases, in the order they run: the one that fills `/tiny` last.
-fn cases() -> [(&'static str, Case); 12] {
+fn cases() -> [(&'static str, Case); 18] {
     [
         (
             "an_operator_request_is_answered_only_after_ready_and_its_run_closes_complete",
@@ -209,19 +305,43 @@ fn cases() -> [(&'static str, Case); 12] {
             stop_with_a_queued_frame,
         ),
         (
-            "a_stopped_service_keeps_observing_until_its_admitted_run_ends_then_exits_0",
-            stop_waits,
+            "a_stopped_service_ends_its_admitted_run_by_origin_then_exits_0",
+            stop_ends,
         ),
         (
-            "a_second_sigterm_or_a_sigint_does_not_cut_the_wait_short",
-            stop_waits_through_signals,
+            "a_second_sigterm_or_a_sigint_changes_nothing_in_the_stop",
+            stop_ends_through_signals,
         ),
         (
-            "a_sigkill_during_the_wait_leaves_the_run_without_close_or_stop",
+            "a_sighup_sigquit_sigusr1_sigtrap_or_sigsegv_stops_the_service_as_sigterm_does",
+            stop_on_other_signals,
+        ),
+        (
+            "a_sigkill_during_the_stop_leaves_the_run_without_close",
             stop_killed,
         ),
         (
-            "a_journal_failure_after_an_admitted_run_ends_the_service_with_exit_3",
+            "a_run_that_cannot_close_is_left_open_after_the_settle_and_the_grace_with_exit_4",
+            stop_left_open,
+        ),
+        (
+            "a_stop_with_its_budget_spent_still_ends_every_admitted_run",
+            stop_budget_spent,
+        ),
+        (
+            "a_task_that_outlives_the_stops_bounds_keeps_the_service_up_and_observing_until_it_ends",
+            stop_survivor,
+        ),
+        (
+            "a_walk_that_fails_past_the_stops_bounds_keeps_the_service_up_until_it_works",
+            stop_walk_fails,
+        ),
+        (
+            "a_journal_failure_at_the_stop_does_not_end_it_before_every_task_has_ended",
+            stop_journal_failure,
+        ),
+        (
+            "a_journal_failure_after_an_admitted_run_ends_the_run_then_the_service_with_exit_3",
             journal_failure,
         ),
     ]
@@ -1734,24 +1854,72 @@ fn journal_failure() {
     let target = s.dir.join("target");
     std::fs::write(&target, b"").expect("target");
     std::os::unix::fs::chown(&target, Some(OPERATOR), Some(OPERATOR)).expect("chown");
-    let mut root = writer(&target, 200_000);
+    // The root does not end by itself after its writes, so only the
+    // service's response can have ended it by the check below (review B2
+    // of the independent review of bn-3aka: a root that returned after its
+    // writes passed the check with the behaviour removed).
+    let file = target;
+    let mut root = park(None, move |_| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("the run's file");
+        for _ in 0..200_000_u64 {
+            if f.write_all(b"x").is_err() {
+                return 1;
+            }
+        }
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
     let (r, _) = operator_asks(&s.operator(), root.pid, "fills-the-disk");
     show(&format!("admitted: {r}"));
     assert!(r.starts_with("OK "), "{r}");
+    let root_fd = pidfd_open(root.pid).expect("the root's pidfd");
     root.send("go");
     let released = Instant::now();
     let st = svc.exit_within(Duration::from_secs(30));
     let took = released.elapsed();
-    root.kill();
+    // Before the test's own kill: the service ended the run (bn-3aka), by
+    // SIGKILL.
+    let ended = exits_within(&root_fd, Duration::ZERO);
+    let status = if ended {
+        root.wait(Duration::from_secs(5))
+    } else {
+        root.kill();
+        -1
+    };
     let err = svc.stderr();
+    let log = s.status_log();
+    let responded = log
+        .lines()
+        .find(|l| l.starts_with(&format!("RESPOND admitted={} ", run_of(&r))))
+        .unwrap_or_default()
+        .to_owned();
     show(&format!(
-        "the service's exit {st:?} {took:?} after the release; stderr: {}",
+        "the service's exit {st:?} {took:?} after the release, the root ended by then {ended} (status {status}); stderr: {}\nresponse: {responded}",
         err.trim_end()
     ));
     let _ = std::fs::remove_dir_all(s.state.parent().expect("the case's directory on /tiny"));
     let st = st.unwrap_or_else(|| panic!("the service ran on 30 s after the release: {err}"));
     assert_eq!(st.code(), Some(3), "{err}");
     assert!(err.contains("the journals failed while serving"), "{err}");
+    assert!(
+        ended,
+        "the service exited with its admitted run's root alive: {err}"
+    );
+    assert_eq!(
+        status,
+        128 + libc::SIGKILL,
+        "the root did not die by SIGKILL: {err}"
+    );
+    // The run's response says the journals failed, not that the service
+    // was stopped (review S8 of bn-3aka).
+    assert!(
+        responded.contains(" why=journal-failed "),
+        "the run's response: {responded:?}; status log:\n{log}"
+    );
 }
 
 // ---- case 7: threads (review th-18qxsq) ----
@@ -2049,12 +2217,12 @@ fn admit_line_fails() {
 
 // ---- cases 9 and 10: the stop (review th-zbpdd7) ----
 
-/// A root that forks a child once released: the child (which dies with
-/// the root) sleeps `write_at`, appends one byte to `file`, and lives
-/// `end_at` in all; the root waits for it.
+/// A root that forks a child once released and says `child PID`: the
+/// child (which dies with the root) sleeps `write_at`, appends one byte to
+/// `file`, and lives `end_at` in all; the root waits for it.
 fn root_with_child(file: &Path, write_at: Duration, end_at: Duration) -> Proc {
     let file = file.to_owned();
-    park(None, move |_| {
+    park(None, move |ctl| {
         // SAFETY: this process has one thread.
         let child = unsafe { libc::fork() };
         if child == 0 {
@@ -2070,6 +2238,7 @@ fn root_with_child(file: &Path, write_at: Duration, end_at: Duration) -> Proc {
             // SAFETY: ends the child.
             unsafe { libc::_exit(i32::from(!ok)) };
         }
+        ctl.say(&format!("child {child}"));
         let mut st = 0;
         // SAFETY: reaping our own child.
         unsafe { libc::waitpid(child, &raw mut st, 0) };
@@ -2151,46 +2320,90 @@ fn stop_with_a_queued_frame() {
     assert_eq!(st.and_then(|x| x.code()), Some(0));
 }
 
-/// A fresh service on `name` with one admitted run, released, whose child
-/// writes one byte to the run's target `write_at` after the release and
-/// lives `end_at`.
+/// A fresh service on `name` (`plant`: a planted one) with one admitted
+/// run, released, whose child writes one byte to the run's target
+/// `write_at` after the release and lives `end_at`.
 struct Stopping {
     s: Setup,
     svc: Svc,
     root: Proc,
+    /// The root's child, by a pidfd taken while it lives.
+    child: OwnedFd,
+    child_pid: libc::pid_t,
     run: RunId,
     target: PathBuf,
 }
 
-fn admitted_with_child(name: &str, write_at: Duration, end_at: Duration) -> Stopping {
+fn admitted_with_child(
+    name: &str,
+    plant: Option<&str>,
+    write_at: Duration,
+    end_at: Duration,
+) -> Stopping {
     let s = Setup::new(name, false);
-    let svc = start(&s, None);
-    let target = s.dir.join("target");
+    let svc = start(&s, plant);
+    let c = child_run(&s, "target", write_at, end_at);
+    Stopping {
+        run: c.run,
+        child: c.child,
+        child_pid: c.child_pid,
+        s,
+        svc,
+        root: c.root,
+        target: c.target,
+    }
+}
+
+/// One run admitted by `s`'s service, released: its root, its child (by a
+/// pidfd), its id, and the target (`s.dir/<file>`) the child writes one
+/// byte to `write_at` after the release; the child lives `end_at`.
+struct ChildRun {
+    root: Proc,
+    child: OwnedFd,
+    child_pid: libc::pid_t,
+    run: RunId,
+    target: PathBuf,
+}
+
+fn child_run(s: &Setup, file: &str, write_at: Duration, end_at: Duration) -> ChildRun {
+    let target = s.dir.join(file);
     std::fs::write(&target, b"").expect("target");
     std::os::unix::fs::chown(&target, Some(OPERATOR), Some(OPERATOR)).expect("chown");
-    let root = root_with_child(&target, write_at, end_at);
+    let mut root = root_with_child(&target, write_at, end_at);
     let (r, _) = operator_asks(&s.operator(), root.pid, "with-child");
     assert!(r.starts_with("OK "), "{r}");
     root.send("go");
-    std::thread::sleep(Duration::from_millis(200));
-    Stopping {
+    let said = root.recv(Duration::from_secs(10));
+    let pid: libc::pid_t = said
+        .strip_prefix("child ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("the root said {said:?}"));
+    ChildRun {
         run: run_of(&r),
-        s,
-        svc,
+        child: pidfd_open(pid).expect("the child's pidfd"),
+        child_pid: pid,
         root,
         target,
     }
+}
+
+/// Whether the process of `fd` has exited, within `limit`.
+fn exits_within(fd: &OwnedFd, limit: Duration) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ms = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: polling one pidfd.
+    unsafe { libc::poll(&raw mut p, 1, ms) == 1 }
 }
 
 impl Stopping {
     /// The run's journal records of writes of one byte to the target.
     fn target_writes(&self) -> usize {
         let ino = std::fs::metadata(&self.target).expect("target").ino();
-        let path = self
-            .s
-            .journal_dir()
-            .join(format!("run-{}.journal", self.run));
-        journal::read_journal(&path, self.run).map_or(0, |scan| {
+        self.scan().map_or(0, |scan| {
             scan.records
                 .iter()
                 .filter(|r| r.kind == Kind::Event)
@@ -2200,110 +2413,240 @@ impl Stopping {
         })
     }
 
-    fn kinds(&self) -> Vec<Kind> {
+    fn scan(&self) -> Option<journal::Scan> {
         let path = self
             .s
             .journal_dir()
             .join(format!("run-{}.journal", self.run));
-        journal::read_journal(&path, self.run).map_or_else(
-            |_| Vec::new(),
-            |scan| scan.records.iter().map(|r| r.kind).collect(),
-        )
+        journal::read_journal(&path, self.run).ok()
+    }
+
+    fn kinds(&self) -> Vec<Kind> {
+        self.scan().map_or_else(Vec::new, |scan| {
+            scan.records.iter().map(|r| r.kind).collect()
+        })
+    }
+
+    /// Whether the journal holds the stop's record.
+    fn stop_record(&self) -> bool {
+        self.scan().is_some_and(|scan| {
+            scan.records
+                .iter()
+                .any(|r| r.kind == Kind::Stop && r.payload == journal::STOP_ENDED)
+        })
     }
 
     fn verdict(&self) -> evaluate::Verdict {
         let status = Status::read(&self.s.status.join("status.log"));
         evaluate::evaluate_run(&self.s.journal_dir(), self.run, &status, None)
     }
+
+    /// The pidfd of the root, a process of the test's.
+    fn root_pidfd(&self) -> OwnedFd {
+        pidfd_open(self.root.pid).expect("the root's pidfd")
+    }
 }
 
-/// `SIGTERM` to a service with a run whose child writes 5 s after it and
-/// ends 15 s after it; with `more`, another `SIGTERM` 1 s after and a
-/// `SIGINT` 2 s after. The service must still run 4 s after the stop,
-/// journal the write, and exit 0 with `EXIT ok` only after the run ended.
-fn stop_and_wait(name: &str, more: bool) {
-    let mut st = admitted_with_child(name, Duration::from_secs(5), Duration::from_secs(15));
-    let stopped_at = std::time::SystemTime::now();
+/// `sig`, `SIGTERM` or another stop signal (review S7 of bn-3aka), to the
+/// service (`plant`: a planted one) with a run whose child
+/// would write 5 s after it and end 15 s after it; with `more`, another
+/// `SIGTERM` 1 s after and a `SIGINT` 2 s after. The check, in this order:
+/// the root and its child end within 5 s of the stop (by kill by origin,
+/// the only step for an `ADMIT` run), and the child's write is never made;
+/// with `more`, the service still runs after the signals (it waits for the
+/// root, a zombie until the test reaps it); once the root is reaped the
+/// service exits 0 within 30 s, its status log ending `EXIT ok`; the run's
+/// journal holds the stop's record and closes; its verdict is incomplete,
+/// for the stop (`stopped`) and for no policy only; and the `RESPOND` line
+/// says `why=stopped`, kill by origin confirmed and the cgroup's steps not
+/// applicable; stderr says the service took `sig` as a stop.
+fn stop_and_end(
+    name: &str,
+    plant: Option<&str>,
+    more: bool,
+    sig: libc::c_int,
+) -> Result<String, String> {
+    let mut st = admitted_with_child(name, plant, Duration::from_secs(5), Duration::from_secs(15));
+    let root = st.root_pidfd();
     let t = Instant::now();
-    st.svc.signal(libc::SIGTERM);
+    st.svc.signal(sig);
     if more {
         std::thread::sleep(Duration::from_secs(1));
         st.svc.signal(libc::SIGTERM);
         std::thread::sleep(Duration::from_secs(1));
         st.svc.signal(libc::SIGINT);
     }
-    let early = st
-        .svc
-        .exit_within(Duration::from_secs(4).saturating_sub(t.elapsed()));
-    show(&format!(
-        "{name}: 4 s after SIGTERM the service has exited: {early:?}"
-    ));
-    assert_eq!(early, None, "the service did not wait: {}", st.svc.stderr());
-    // The launcher reaps its root: a root left a zombie still counts as
-    // live.
-    let root_code = st.root.wait(Duration::from_secs(60));
+    let root_ended = exits_within(&root, Duration::from_secs(5).saturating_sub(t.elapsed()));
+    let child_ended = exits_within(&st.child, Duration::from_millis(100));
     let ended = t.elapsed();
+    if !root_ended || !child_ended {
+        return Err(format!(
+            "tasks of the run survived the stop: root ended {root_ended}, child ended {child_ended}, {ended:?} after SIGTERM; stderr: {}",
+            st.svc.stderr()
+        ));
+    }
+    if more {
+        let early = st.svc.exit_within(Duration::from_millis(10));
+        if early.is_some() {
+            return Err(format!(
+                "the service exited {early:?} before the run could close: {}",
+                st.svc.stderr()
+            ));
+        }
+    }
+    let root_code = st.root.wait(Duration::from_secs(10));
     let code = st.svc.exit_within(Duration::from_secs(30));
     let took = t.elapsed();
-    let written = std::fs::metadata(&st.target)
-        .and_then(|m| m.modified())
-        .expect("mtime");
+    // Past the child's write time: had it lived, it would have written.
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(t.elapsed()));
+    let written = std::fs::metadata(&st.target).map_or(0, |m| m.len());
     let log = st.s.status_log();
     let v = st.verdict();
     let out = std::fs::read_to_string(&st.svc.out).unwrap_or_default();
     show(&format!(
-        "{name}: the run ended {ended:?} after SIGTERM (root status {root_code}); the service exited {code:?} {took:?} after it; the target written {:?} after it, {} write(s) journaled; {}\nstdout: {}\nstatus log ends: {:?}",
-        written.duration_since(stopped_at).ok(),
+        "{name}: the run's tasks ended {ended:?} after SIGTERM (root status {root_code}); the service exited {code:?} {took:?} after it; the target holds {written} byte(s), {} write(s) journaled; {}\nstdout: {}\nstatus log ends: {:?}",
         st.target_writes(),
         v.render().trim_end(),
         out.trim_end(),
         log.lines().last()
     ));
-    assert_eq!(root_code, 0, "the child's write failed");
-    assert!(
-        written > stopped_at,
-        "the write came before the stop; the case proves nothing"
-    );
-    assert_eq!(
-        st.target_writes(),
-        1,
-        "the write after the stop is not in the journal"
-    );
-    assert_eq!(code.and_then(|c| c.code()), Some(0), "{}", st.svc.stderr());
-    assert!(took >= ended, "exited before the run ended");
-    assert_eq!(log.lines().last(), Some("EXIT ok"), "{log}");
+    if written != 0 || st.target_writes() != 0 {
+        return Err(format!(
+            "the child wrote after the stop: {written} byte(s), {} journaled",
+            st.target_writes()
+        ));
+    }
+    if code.and_then(|c| c.code()) != Some(0) {
+        return Err(format!("the service exited {code:?}: {}", st.svc.stderr()));
+    }
+    if log.lines().last() != Some("EXIT ok") {
+        return Err(format!("the status log does not end EXIT ok:\n{log}"));
+    }
     let kinds = st.kinds();
-    assert_eq!(kinds.last(), Some(&Kind::Close), "{kinds:?}");
-    // Its effects and no policy to judge them by: nothing else against it.
-    assert!(
-        v.reasons.iter().all(|r| *r == Reason::NoPolicy),
-        "{:?}",
-        v.reasons
-    );
-    assert!(
-        out.contains("waiting for 1 admitted run(s) to end"),
-        "{out}"
-    );
+    if kinds.last() != Some(&Kind::Close) || !st.stop_record() {
+        return Err(format!("the journal: {kinds:?}"));
+    }
+    if v.class != evaluate::Class::Incomplete
+        || !v.reasons.contains(&Reason::Stopped)
+        || !v
+            .reasons
+            .iter()
+            .all(|r| *r == Reason::Stopped || *r == Reason::NoPolicy)
+    {
+        return Err(format!("the verdict: {}", v.render()));
+    }
+    let responded = log
+        .lines()
+        .find(|l| l.starts_with(&format!("RESPOND admitted={} ", st.run)))
+        .ok_or_else(|| format!("no RESPOND line:\n{log}"))?;
+    for want in [
+        " why=stopped latched=1 synced=1 dropped=0 notified=0 ",
+        " freeze=not-applicable ",
+        " kill_by_origin=confirmed ",
+        " cgroup_kill=not-applicable ",
+    ] {
+        if !responded.contains(want) {
+            return Err(format!("no {want:?} in {responded}"));
+        }
+    }
+    if !out.contains("stopping: ending 1 admitted run(s)") {
+        return Err(format!("stdout: {out}"));
+    }
+    let err = st.svc.stderr();
+    if !err.contains(&format!("playpen observer: signal {sig}: stopping")) {
+        return Err(format!(
+            "stderr does not say signal {sig} stopped it: {err}"
+        ));
+    }
+    Ok(format!(
+        "ended {ended:?} after signal {sig}; exit 0 {took:?} after it"
+    ))
 }
 
-fn stop_waits() {
-    stop_and_wait("stopwait", false);
+/// [`stop_and_end`] passes against the service; against the planted
+/// service that does not respond at a stop, it fails: the run lives.
+fn stop_ends_and_the_plant_is_caught(name: &str, more: bool) {
+    match stop_and_end(name, None, more, libc::SIGTERM) {
+        Ok(what) => show(&format!("{name}: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+    match stop_and_end(
+        &format!("{name}-nostop"),
+        Some("nostop"),
+        more,
+        libc::SIGTERM,
+    ) {
+        Ok(what) => {
+            panic!("the planted stop passed the check, which therefore catches nothing: {what}")
+        }
+        Err(e) => {
+            show(&format!("{name}-nostop: caught: {e}"));
+            assert!(
+                e.contains("survived the stop"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
 }
 
-fn stop_waits_through_signals() {
-    stop_and_wait("stopsignals", true);
+fn stop_ends() {
+    stop_ends_and_the_plant_is_caught("stopend", false);
 }
 
-/// A `SIGKILL` during the wait: what a forced kill does. The packaged
-/// unit never sends one on its own (`TimeoutStopSec=infinity`); it is an
-/// operator's or the kernel's.
+fn stop_ends_through_signals() {
+    stop_ends_and_the_plant_is_caught("stopsignals", true);
+}
+
+/// Review S7 of bn-3aka: `SIGHUP` once ended the service at once, its runs
+/// alive. Each of `SIGHUP`, `SIGQUIT` (whose default dumps core),
+/// `SIGUSR1`, and the faults `SIGTRAP` and `SIGSEGV` sent by `kill(2)`
+/// (review th-248383) gets the same stop as `SIGTERM` ([`stop_and_end`]).
+/// A service that does not block one is ended by it, and its run lives.
+fn stop_on_other_signals() {
+    for (name, sig) in [
+        ("stophup", libc::SIGHUP),
+        ("stopquit", libc::SIGQUIT),
+        ("stopusr1", libc::SIGUSR1),
+        ("stoptrap", libc::SIGTRAP),
+        ("stopsegv", libc::SIGSEGV),
+    ] {
+        match stop_and_end(name, None, false, sig) {
+            Ok(what) => show(&format!("{name}: {what}")),
+            Err(e) => panic!("the service, stopped by signal {sig}: {e}"),
+        }
+        remove_pins();
+    }
+}
+
+/// A `SIGKILL` during the stop, as systemd's at the unit's stop timeout:
+/// the run has been ended (its root a zombie the test has not reaped, so
+/// it cannot close), and the service is waiting for it to close. The run's
+/// journal holds the stop's record and no `CLOSE`, the status log no
+/// `EXIT`, and the run reads incomplete, for the stop and the missing
+/// close.
 fn stop_killed() {
     use std::os::unix::process::ExitStatusExt as _;
-    let mut st = admitted_with_child("stopkill", Duration::from_secs(1), Duration::from_secs(600));
+    let mut st = admitted_with_child(
+        "stopkill",
+        None,
+        Duration::from_secs(1),
+        Duration::from_secs(600),
+    );
+    let root = st.root_pidfd();
     st.svc.signal(libc::SIGTERM);
-    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        exits_within(&root, Duration::from_secs(5)),
+        "the stop did not end the root: {}",
+        st.svc.stderr()
+    );
+    std::thread::sleep(Duration::from_secs(2));
     let early = st.svc.exit_within(Duration::from_millis(10));
-    assert_eq!(early, None, "the service did not wait: {}", st.svc.stderr());
+    assert_eq!(
+        early,
+        None,
+        "the service exited with its run unclosed: {}",
+        st.svc.stderr()
+    );
     st.svc.signal(libc::SIGKILL);
     let code = st.svc.exit_within(Duration::from_secs(30));
     let kinds = st.kinds();
@@ -2317,13 +2660,563 @@ fn stop_killed() {
     ));
     st.root.kill();
     assert_eq!(code.and_then(|c| c.signal()), Some(libc::SIGKILL));
-    assert!(
-        !kinds.iter().any(|k| *k == Kind::Close || *k == Kind::Stop),
-        "{kinds:?}"
-    );
+    assert!(st.stop_record(), "no stop record: {kinds:?}");
+    assert!(!kinds.contains(&Kind::Close), "{kinds:?}");
     assert!(
         !log.lines().last().unwrap_or_default().starts_with("EXIT"),
         "{log}"
     );
-    assert!(v.render().contains("class=incomplete"), "{}", v.render());
+    assert_eq!(v.class, evaluate::Class::Incomplete, "{}", v.render());
+    for want in [Reason::Stopped, Reason::NoClose] {
+        assert!(v.reasons.contains(&want), "no {want:?}: {}", v.render());
+    }
+}
+
+/// Review S3 of bn-3aka: the stop's exit 4. A run the stop ended whose
+/// root is a zombie nobody reaps cannot close. The planted `open` service
+/// (the service's stop, with a 2 s budget and a 5 s settle) still runs 9 s
+/// after `SIGTERM`, past its settle but inside the grace that counts from
+/// its response's kill (review N1); it exits [`OPEN_RUNS_EXIT_CODE`]
+/// within 20 s, saying the run is left open, its status log ending `EXIT
+/// open runs=1` and the run's journal holding the stop's record and no
+/// `CLOSE`. After the next start (the service's own), the run reads
+/// incomplete, epoch-lost.
+///
+/// [`OPEN_RUNS_EXIT_CODE`]: playpen::observer::service::OPEN_RUNS_EXIT_CODE
+fn stop_left_open() {
+    let mut st = admitted_with_child(
+        "stopopen",
+        Some("open"),
+        Duration::from_secs(1),
+        Duration::from_secs(600),
+    );
+    let root = st.root_pidfd();
+    let t = Instant::now();
+    st.svc.signal(libc::SIGTERM);
+    assert!(
+        exits_within(&root, Duration::from_secs(5))
+            && exits_within(&st.child, Duration::from_millis(100)),
+        "the stop did not end the run's tasks: {}",
+        st.svc.stderr()
+    );
+    let early = st
+        .svc
+        .exit_within(Duration::from_secs(9).saturating_sub(t.elapsed()));
+    assert_eq!(
+        early,
+        None,
+        "the service exited {:?} after SIGTERM, inside the grace after its response: {}",
+        t.elapsed(),
+        st.svc.stderr()
+    );
+    let code = st
+        .svc
+        .exit_within(Duration::from_secs(20).saturating_sub(t.elapsed()));
+    let took = t.elapsed();
+    let kinds = st.kinds();
+    let log = st.s.status_log();
+    let out = std::fs::read_to_string(&st.svc.out).unwrap_or_default();
+    show(&format!(
+        "stopopen: exit {code:?} {took:?} after SIGTERM; journal kinds {kinds:?}; status log ends {:?}\nstdout: {}",
+        log.lines().last(),
+        out.trim_end()
+    ));
+    assert_eq!(
+        code.and_then(|c| c.code()),
+        Some(i32::from(playpen::observer::service::OPEN_RUNS_EXIT_CODE)),
+        "the service's exit: {code:?}; stderr: {}",
+        st.svc.stderr()
+    );
+    assert_eq!(log.lines().last(), Some("EXIT open runs=1"), "{log}");
+    assert!(
+        out.contains("left open for the next start's recovery"),
+        "stdout: {out}"
+    );
+    assert!(st.stop_record(), "no stop record: {kinds:?}");
+    assert!(!kinds.contains(&Kind::Close), "{kinds:?}");
+    remove_pins();
+    let again = start(&st.s, None);
+    let v = st.verdict();
+    show(&format!(
+        "stopopen: after the next start: {}",
+        v.render().trim_end()
+    ));
+    again.stop();
+    st.root.kill();
+    assert_eq!(v.class, evaluate::Class::Incomplete, "{}", v.render());
+    assert!(
+        v.reasons.contains(&Reason::EpochLost),
+        "not epoch-lost: {}",
+        v.render()
+    );
+}
+
+/// Three admitted runs whose children would write 5 s after the stop,
+/// then `SIGTERM` to the service (`plant`). The check: every root and
+/// child of the three ends within 5 s of the stop, and no child wrote;
+/// once the roots are reaped the service exits 0, its status log ending
+/// `EXIT ok`; each run's journal holds the stop's record and closes, and
+/// the status log has a `RESPOND … why=stopped` line for each.
+fn stop_many(name: &str, plant: Option<&str>) -> Result<String, String> {
+    let s = Setup::new(name, false);
+    let mut svc = start(&s, plant);
+    let mut runs: Vec<ChildRun> = (0..3)
+        .map(|i| {
+            child_run(
+                &s,
+                &format!("target-{i}"),
+                Duration::from_secs(5),
+                Duration::from_secs(15),
+            )
+        })
+        .collect();
+    let roots: Vec<OwnedFd> = runs
+        .iter()
+        .map(|c| pidfd_open(c.root.pid).expect("a root's pidfd"))
+        .collect();
+    let t = Instant::now();
+    svc.signal(libc::SIGTERM);
+    let mut alive = Vec::new();
+    for (i, (c, root)) in runs.iter().zip(&roots).enumerate() {
+        let left = Duration::from_secs(5).saturating_sub(t.elapsed());
+        if !exits_within(root, left) {
+            alive.push(format!("run {i}'s root"));
+        }
+        if !exits_within(&c.child, Duration::from_millis(100)) {
+            alive.push(format!("run {i}'s child"));
+        }
+    }
+    let ended = t.elapsed();
+    if !alive.is_empty() {
+        return Err(format!(
+            "tasks of the runs survived the stop: {alive:?}, {ended:?} after SIGTERM; stdout: {}",
+            std::fs::read_to_string(&svc.out).unwrap_or_default()
+        ));
+    }
+    for c in &mut runs {
+        c.root.wait(Duration::from_secs(10));
+    }
+    let code = svc.exit_within(Duration::from_secs(30));
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(t.elapsed()));
+    let log = s.status_log();
+    show(&format!(
+        "{name}: the runs' tasks ended within {ended:?} of SIGTERM; the service exited {code:?}; status log:\n{log}"
+    ));
+    let written: u64 = runs
+        .iter()
+        .map(|c| std::fs::metadata(&c.target).map_or(0, |m| m.len()))
+        .sum();
+    if written != 0 {
+        return Err(format!(
+            "the children wrote {written} byte(s) after the stop"
+        ));
+    }
+    if code.and_then(|c| c.code()) != Some(0) || log.lines().last() != Some("EXIT ok") {
+        return Err(format!("the service exited {code:?}: {}", svc.stderr()));
+    }
+    for c in &runs {
+        let path = s.journal_dir().join(format!("run-{}.journal", c.run));
+        let scan = journal::read_journal(&path, c.run).map_err(|e| format!("{e:?}"))?;
+        let stopped = scan
+            .records
+            .iter()
+            .any(|r| r.kind == Kind::Stop && r.payload == journal::STOP_ENDED);
+        if !stopped || scan.records.last().map(|r| r.kind) != Some(Kind::Close) {
+            return Err(format!(
+                "run {}'s journal: {:?}",
+                c.run,
+                scan.records.iter().map(|r| r.kind).collect::<Vec<_>>()
+            ));
+        }
+        let want = format!("RESPOND admitted={} ", c.run);
+        if !log
+            .lines()
+            .any(|l| l.starts_with(&want) && l.contains(" why=stopped "))
+        {
+            return Err(format!("no RESPOND line for run {}:\n{log}", c.run));
+        }
+    }
+    Ok(format!(
+        "three runs ended within {ended:?} of SIGTERM; exit 0"
+    ))
+}
+
+/// Review th-1cw7bf: with its stop budget spent at once, the service still
+/// responds to every run, and so ends them all; the planted service that
+/// defers the runs past the budget fails the same check.
+fn stop_budget_spent() {
+    match stop_many("budget", Some("nobudget")) {
+        Ok(what) => show(&format!("budget: {what}")),
+        Err(e) => panic!("the service with its budget spent: {e}"),
+    }
+    match stop_many("defer", Some("defer")) {
+        Ok(what) => {
+            panic!("the planted deferral passed the check, which therefore catches nothing: {what}")
+        }
+        Err(e) => {
+            show(&format!("defer: caught: {e}"));
+            assert!(
+                e.contains("survived the stop"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
+}
+
+// ---- cases 13 and 14: a task that outlives the stop (the lead's decision
+// of 2026-12-15) ----
+
+/// How long the `survive` plants force the stop's signals to fail: past
+/// their settle (5 s).
+const SURVIVE_FAIL: u64 = 12;
+/// How long the `jsurvive` plants do.
+const JSURVIVE_FAIL: u64 = 8;
+
+/// When the service and the tasks `fds` each ended, after `t`, polling
+/// until both have (with `tasks_only`, until the tasks have) or `limit`
+/// has passed since `t`.
+struct Race {
+    tasks: Option<Duration>,
+    service: Option<(std::process::ExitStatus, Duration)>,
+}
+
+fn race(svc: &mut Svc, fds: &[&OwnedFd], t: Instant, limit: Duration, tasks_only: bool) -> Race {
+    let mut r = Race {
+        tasks: None,
+        service: None,
+    };
+    while t.elapsed() < limit && (r.tasks.is_none() || (r.service.is_none() && !tasks_only)) {
+        if r.tasks.is_none() && fds.iter().all(|fd| exits_within(fd, Duration::ZERO)) {
+            r.tasks = Some(t.elapsed());
+        }
+        if r.service.is_none()
+            && let Some(c) = svc.child.as_mut()
+            && let Some(st) = c.try_wait().expect("try_wait")
+        {
+            svc.child = None;
+            r.service = Some((st, t.elapsed()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r
+}
+
+/// Whether `text` holds `n` as a word.
+fn has_number(text: &str, n: libc::pid_t) -> bool {
+    text.split(|c: char| !c.is_ascii_digit())
+        .any(|w| w == n.to_string())
+}
+
+/// For [`survive_check`], 9 s after the stop with the tasks live: stderr
+/// names the survivor (its walk's failure, with `walk_fails`), and the
+/// child's write is journaled.
+fn survivor_named_and_observed(st: &Stopping, err: &str, walk_fails: bool) -> Result<(), String> {
+    let named = if walk_fails {
+        err.contains(&format!(": its walk failed, errno {}", libc::EIO))
+    } else {
+        has_number(err, st.child_pid)
+    };
+    if !err.contains("still have a live task of their origin")
+        || !err.contains(&format!("run {} (slot", st.run))
+        || !named
+    {
+        return Err(format!(
+            "stderr does not name the survivor (child PID {}): {err}",
+            st.child_pid
+        ));
+    }
+    // Review S6 of bn-3aka: the service observes while it waits. The
+    // child's write, made 7 s after the stop, is journaled now, while the
+    // tasks live, not by the close's drain once they have ended.
+    if st.target_writes() != 1 {
+        return Err(format!(
+            "9 s after the stop, with the tasks live, the child's write is not journaled ({} writes): the service stopped observing",
+            st.target_writes()
+        ));
+    }
+    Ok(())
+}
+
+/// `SIGTERM` to the service `plant` (`survive`: its stop settles in 5 s,
+/// its signals forced to fail for [`SURVIVE_FAIL`] s) with a run whose
+/// child writes one byte 7 s after the stop. The check: 9 s after the stop,
+/// past the settle, the service still runs, the root and the child live,
+/// and stderr names the run and the child's PID; the child's write is
+/// journaled (the service still observes); every task ends once the
+/// signals work again, before the service exits; the service then exits 0,
+/// past [`SURVIVE_FAIL`]; the run reads incomplete, `stopped` among its
+/// reasons, and the status log has a failed and then a confirmed
+/// `RESPOND-AGAIN` for it.
+///
+/// Under `wsurvive` (review S4 of bn-3aka) the walks, not the signals,
+/// fail for [`SURVIVE_FAIL`] s: stderr says the run's walk failed instead
+/// of naming the child.
+fn survive_check(name: &str, plant: &str) -> Result<String, String> {
+    let walk_fails = plant == "wsurvive";
+    let mut st = admitted_with_child(
+        name,
+        Some(plant),
+        Duration::from_secs(7),
+        Duration::from_secs(600),
+    );
+    let root = st.root_pidfd();
+    let t = Instant::now();
+    st.svc.signal(libc::SIGTERM);
+    let mid = race(
+        &mut st.svc,
+        &[&root, &st.child],
+        t,
+        Duration::from_secs(9),
+        false,
+    );
+    let err = st.svc.stderr();
+    show(&format!(
+        "{name}: 9 s after SIGTERM: tasks ended {:?}, service exited {:?}; stderr: {}",
+        mid.tasks,
+        mid.service,
+        err.trim_end()
+    ));
+    if let Some((code, at)) = mid.service {
+        return Err(format!(
+            "the service exited {code:?} {at:?} after SIGTERM while a task of the origin was live: {err}"
+        ));
+    }
+    if let Some(at) = mid.tasks {
+        return Err(format!(
+            "the forced failure did not hold: the tasks ended {at:?} after SIGTERM"
+        ));
+    }
+    survivor_named_and_observed(&st, &err, walk_fails)?;
+    let end = race(
+        &mut st.svc,
+        &[&root, &st.child],
+        t,
+        Duration::from_secs(SURVIVE_FAIL + 5),
+        true,
+    );
+    let Some(ended) = end.tasks else {
+        return Err(format!(
+            "the tasks lived on past the forced failure: {}",
+            st.svc.stderr()
+        ));
+    };
+    if let Some((code, at)) = end.service {
+        return Err(format!(
+            "the service exited {code:?} {at:?} after SIGTERM, before its tasks ended"
+        ));
+    }
+    st.root.wait(Duration::from_secs(10));
+    let code = st.svc.exit_within(Duration::from_secs(30));
+    let took = t.elapsed();
+    let log = st.s.status_log();
+    let v = st.verdict();
+    show(&format!(
+        "{name}: the tasks ended {ended:?} after SIGTERM, the service exited {code:?} {took:?} after it; {} write(s) journaled; {}",
+        st.target_writes(),
+        v.render().lines().next().unwrap_or_default()
+    ));
+    if code.and_then(|c| c.code()) != Some(0) || log.lines().last() != Some("EXIT ok") {
+        return Err(format!("the service exited {code:?}: {}", st.svc.stderr()));
+    }
+    if ended < Duration::from_secs(SURVIVE_FAIL - 1) {
+        return Err(format!(
+            "the tasks ended {ended:?} after SIGTERM, inside the forced failure"
+        ));
+    }
+    if st.target_writes() != 1 {
+        return Err(format!(
+            "the child's write past the settle is not journaled ({} writes): the service stopped observing",
+            st.target_writes()
+        ));
+    }
+    if v.class != evaluate::Class::Incomplete || !v.reasons.contains(&Reason::Stopped) {
+        return Err(format!("the verdict: {}", v.render()));
+    }
+    let again = format!("RESPOND-AGAIN admitted={} ", st.run);
+    let retries: Vec<&str> = log.lines().filter(|l| l.starts_with(&again)).collect();
+    if !retries
+        .first()
+        .is_some_and(|l| l.contains(" kill_by_origin=failed "))
+        || !retries
+            .last()
+            .is_some_and(|l| l.contains(" kill_by_origin=confirmed "))
+    {
+        return Err(format!("the retries: {retries:#?}"));
+    }
+    Ok(format!(
+        "the tasks ended {ended:?} after SIGTERM, {} retries; exit 0 {took:?} after it",
+        retries.len()
+    ))
+}
+
+/// The service with a task that outlives its stop's bounds stays up until
+/// the task ends; the planted service that leaves at the settle fails.
+fn stop_survivor() {
+    match survive_check("survive", "survive") {
+        Ok(what) => show(&format!("survive: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+    remove_pins();
+    match survive_check("leave", "leave") {
+        Ok(what) => panic!(
+            "the planted service that leaves at the settle passed the check, which therefore catches nothing: {what}"
+        ),
+        Err(e) => {
+            show(&format!("leave: caught: {e}"));
+            assert!(
+                e.contains("while a task of the origin was live"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
+}
+
+/// Review S4 of bn-3aka: the service whose walks fail past its stop's
+/// settle (`wsurvive`) stays up until they work and the tasks end, as
+/// with failed signals ([`survive_check`]).
+fn stop_walk_fails() {
+    match survive_check("wsurvive", "wsurvive") {
+        Ok(what) => show(&format!("wsurvive: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+}
+
+/// Writes `path` until its disk is full (as root: the reserve too).
+fn fill(path: &Path) -> u64 {
+    let mut f = std::fs::File::create(path).expect("the filler");
+    let chunk = vec![0_u8; 64 * 1024];
+    let mut n = 0;
+    loop {
+        match f.write(&chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k as u64,
+        }
+    }
+    let _ = f.sync_all();
+    n
+}
+
+/// A journal failure at the stop (review cr-3aotvp, third round): the
+/// service `plant` (`jsurvive`: its signals forced to fail for
+/// [`JSURVIVE_FAIL`] s) on `/tiny` with one run, then `/tiny` filled, then
+/// `SIGTERM`. The check: the journals fail (stderr says so), and 4 s after
+/// the stop, the service still runs and the root and child live; every
+/// task ends once the signals work again, before the service exits; then
+/// the service exits 3, saying no origin has a live task.
+fn journal_stop_check(name: &str, plant: &str) -> Result<String, String> {
+    let s = Setup::new(name, true);
+    let mut svc = start(&s, Some(plant));
+    let c = child_run(
+        &s,
+        "target",
+        Duration::from_secs(600),
+        Duration::from_secs(600),
+    );
+    let root = pidfd_open(c.root.pid).expect("the root's pidfd");
+    let case_dir = s
+        .state
+        .parent()
+        .expect("the case's directory on /tiny")
+        .to_owned();
+    let filled = fill(&case_dir.join("filler"));
+    let t = Instant::now();
+    svc.signal(libc::SIGTERM);
+    let mid = race(
+        &mut svc,
+        &[&root, &c.child],
+        t,
+        Duration::from_secs(4),
+        false,
+    );
+    let err = svc.stderr();
+    let mut c = c;
+    let done = |c: &mut ChildRun| {
+        c.root.kill();
+        let _ = std::fs::remove_dir_all(&case_dir);
+    };
+    show(&format!(
+        "{name}: filled {filled} bytes; 4 s after SIGTERM: tasks ended {:?}, service exited {:?}; stderr: {}",
+        mid.tasks,
+        mid.service,
+        err.trim_end()
+    ));
+    if let Some((code, at)) = mid.service {
+        done(&mut c);
+        return Err(format!(
+            "the service exited {code:?} {at:?} after SIGTERM while a task of the origin was live: {err}"
+        ));
+    }
+    if let Some(at) = mid.tasks {
+        done(&mut c);
+        return Err(format!(
+            "the forced failure did not hold: the tasks ended {at:?} after SIGTERM"
+        ));
+    }
+    if !err.contains("the journals failed") {
+        done(&mut c);
+        return Err(format!("no journal failure at the stop: {err}"));
+    }
+    let end = race(
+        &mut svc,
+        &[&root, &c.child],
+        t,
+        Duration::from_secs(JSURVIVE_FAIL + 20),
+        false,
+    );
+    let out = std::fs::read_to_string(&svc.out).unwrap_or_default();
+    let err = svc.stderr();
+    done(&mut c);
+    show(&format!(
+        "{name}: tasks ended {:?}, service exited {:?}; stdout: {}",
+        end.tasks,
+        end.service,
+        out.trim_end()
+    ));
+    let (Some(ended), Some((code, exited))) = (end.tasks, end.service) else {
+        return Err(format!(
+            "tasks ended {:?}, service exited {:?}: {err}",
+            end.tasks, end.service
+        ));
+    };
+    if exited < ended {
+        return Err(format!(
+            "the service exited {exited:?} after SIGTERM, before its tasks ended ({ended:?})"
+        ));
+    }
+    if ended < Duration::from_secs(JSURVIVE_FAIL - 1) {
+        return Err(format!(
+            "the tasks ended {ended:?} after SIGTERM, inside the forced failure"
+        ));
+    }
+    if code.code() != Some(3) {
+        return Err(format!("the service exited {code:?}: {err}"));
+    }
+    if !out.contains("no admitted run's origin has a live task") {
+        return Err(format!("stdout: {out}"));
+    }
+    Ok(format!(
+        "the tasks ended {ended:?} after SIGTERM; exit 3 {exited:?} after it"
+    ))
+}
+
+/// The journal failure at the stop does not end it early; the planted
+/// service that leaves at the failure fails the check.
+fn stop_journal_failure() {
+    match journal_stop_check("jsurvive", "jsurvive") {
+        Ok(what) => show(&format!("jsurvive: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+    remove_pins();
+    match journal_stop_check("jleave", "jleave") {
+        Ok(what) => panic!(
+            "the planted service that leaves at the failure passed the check, which therefore catches nothing: {what}"
+        ),
+        Err(e) => {
+            show(&format!("jleave: caught: {e}"));
+            assert!(
+                e.contains("while a task of the origin was live"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
 }

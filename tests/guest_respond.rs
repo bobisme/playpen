@@ -34,6 +34,16 @@
 //!   The plant does not check the boot (`check_boot` false) and kills the
 //!   live namespace.
 //!
+//! - A stop of the service (bn-3aka) runs [`respond::stop`] on each run it
+//!   admitted. These cases give it no cgroup, as for a run admitted without
+//!   its cgroup's descriptors, so only kill by origin can end the tasks:
+//!   every task of the origin, in the run's cgroup or outside it, is gone,
+//!   and the plant that does not respond at a stop (`OnStop::Nothing`)
+//!   leaves them alive; a task whose signal fails during the stop's walk is
+//!   reported failed and never counted killed (the plant counts errors);
+//!   and a fork storm in and outside the cgroup, never frozen, leaves no
+//!   task of the origin (the plant signals a snapshot).
+//!
 //! What is not shown here: the service's wiring (live detection and the
 //! response through admission) is `guest_observed`'s; the launcher's
 //! fallback for a refused write is `guest_observed`'s too.
@@ -59,8 +69,8 @@ use playpen::observer::journal::{self, Journals, Kind, RunId};
 use playpen::observer::load::{SENSOR_OBJECT, Sensor};
 use playpen::observer::origin::Origins;
 use playpen::observer::respond::{
-    self, BOUNDARY_ROW, BootId, Boundary, Kill, Procedure, Scope, Status, TASK_ROW, Walk as _,
-    Walker,
+    self, BOUNDARY_ROW, BootId, Boundary, Kill, OnStop, Procedure, Scope, Status, TASK_ROW,
+    Walk as _, Walker,
 };
 
 /// The sensor with `SENSOR_TEST`: its `tcfg` map forces a signal error.
@@ -74,7 +84,7 @@ const SLOT: u64 = 2;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 5] = [
+const CASES: [(&str, Case); 8] = [
     (
         "a_violation_freezes_the_run_and_kills_every_task_of_its_origin",
         positive,
@@ -94,6 +104,18 @@ const CASES: [(&str, Case); 5] = [
     (
         "a_boundary_recorded_in_another_boot_is_not_signalled",
         other_boot,
+    ),
+    (
+        "a_stop_kills_every_task_of_the_origin_without_a_cgroup",
+        stop_positive,
+    ),
+    (
+        "a_signal_that_fails_during_a_stop_is_reported_failed_never_killed",
+        stop_signal_error,
+    ),
+    (
+        "a_fork_storm_during_a_stop_leaves_no_task_of_the_origin",
+        stop_fork_storm,
     ),
 ];
 
@@ -904,6 +926,261 @@ fn signal_error() {
                 return Err(format!("kill by origin is not failed: {:?}", o.kill));
             }
             Ok(o.summary())
+        },
+    );
+}
+
+// ---- the stop (bn-3aka) ----
+
+/// [`respond::stop`] on the run in [`SLOT`], with no cgroup (a run
+/// admitted without its cgroup's descriptors); its lines, printed but the
+/// task rows, and its outcome.
+fn stop_response(p: &Procedure, walker: &mut Walker) -> (Option<respond::Outcome>, Vec<String>) {
+    let mut lines = Vec::new();
+    let o = respond::stop(p, walker, SLOT, None, None, &mut |s| {
+        lines.push(s.to_owned());
+    });
+    for s in lines.iter().filter(|s| !s.starts_with(TASK_ROW)) {
+        println!("  {s}");
+    }
+    (o, lines)
+}
+
+/// The stop's steps on the cgroup, with no cgroup: each not applicable.
+fn no_cgroup_steps(o: &respond::Outcome, lines: &[String]) -> Result<(), String> {
+    for step in ["freeze", "cgroup-kill"] {
+        let want = format!("{step} status=not-applicable reason=no-cgroup");
+        if !lines.contains(&want) {
+            return Err(format!("no step {want:?} in {lines:#?}"));
+        }
+    }
+    if o.freeze.status != Status::NotApplicable || o.cgroup_kill.status != Status::NotApplicable {
+        return Err(format!("a cgroup step without a cgroup: {o:?}"));
+    }
+    Ok(())
+}
+
+/// The positive case's workload under a stop: kill by origin alone must
+/// end the six tasks, in the run's cgroup and out of it, a thread
+/// included; the plant does not respond and they live.
+fn stop_positive() {
+    service_and_plant(
+        Procedure {
+            on_stop: OnStop::Nothing,
+            ..Procedure::SERVICE
+        },
+        "survived the stop",
+        |name, p| {
+            let mut l = load(SENSOR_OBJECT, &format!("stop-{name}"));
+            let origins = Origins::of(&l.sensor).map_err(|e| e.to_string())?;
+            let mut walker = Walker::take(&mut l.sensor)?;
+            let r = Cg::new("respond-run");
+            let out = Cg::new("respond-out");
+            let shared = Shared::new();
+            let root = Root::start(&r, false, &[], || positive_work(&shared));
+            let _enrolled = origins
+                .enroll(SLOT, root.pidfd.as_fd())
+                .map_err(|e| e.to_string())?;
+            root.release();
+            move_out(&shared, &out, 1)?;
+            wait_for("the workload is ready", Duration::from_secs(10), || {
+                shared.at(READY).load(Ordering::SeqCst) == 5
+            })?;
+            let (in_r, in_out) = (r.threads(), out.threads());
+            if in_r.len() != 4 || in_out.len() != 2 {
+                return Err(format!(
+                    "workload: {in_r:?} in the run's cgroup, {in_out:?} outside"
+                ));
+            }
+            let (o, lines) = stop_response(p, &mut walker);
+            let gone = wait_for("every task gone", Duration::from_secs(2), || {
+                !r.populated() && !out.populated() && root.exited()
+            });
+            let survivors: Vec<i32> = in_r
+                .iter()
+                .chain(&in_out)
+                .copied()
+                .filter(|&p| alive(p))
+                .collect();
+            if !survivors.is_empty() {
+                return Err(format!(
+                    "tasks of the run survived the stop: {survivors:?} ({in_out:?} outside its cgroup)"
+                ));
+            }
+            gone?;
+            let o = o.ok_or("no response, and yet no task survived")?;
+            no_cgroup_steps(&o, &lines)?;
+            if o.kill.status != Status::Confirmed
+                || o.kill.failed != 0
+                || o.kill.signalled + o.kill.exiting != 6
+                || o.kill.signalled < 5
+            {
+                return Err(format!("kill by origin: {:?}, six tasks to kill", o.kill));
+            }
+            let rows = task_rows(&lines, TASK_ROW);
+            for pid in in_r.iter().chain(&in_out) {
+                if !reached(&rows, *pid) {
+                    return Err(format!("no row signalled task {pid} with 0: {rows:?}"));
+                }
+            }
+            Ok(o.summary())
+        },
+    );
+}
+
+/// A task outside the cgroup whose every signal fails (the test sensor's
+/// forced `-EBUSY`) during the stop's walk: reported failed, never counted
+/// killed, and alive; the plant counts it killed.
+fn stop_signal_error() {
+    service_and_plant(
+        Procedure {
+            count_errors: true,
+            ..Procedure::SERVICE
+        },
+        "counted killed",
+        |name, p| {
+            let mut l = load(SENSOR_TEST_OBJECT, &format!("stopsig-{name}"));
+            let origins = Origins::of(&l.sensor).map_err(|e| e.to_string())?;
+            let mut walker = Walker::take(&mut l.sensor)?;
+            let r = Cg::new("respond-run");
+            let out = Cg::new("respond-out");
+            let shared = Shared::new();
+            let root = Root::start(&r, false, &[], || {
+                spawn(|| {
+                    shared.ready();
+                    sleep_forever()
+                });
+                spawn(|| {
+                    leave(&shared);
+                    shared.ready();
+                    sleep_forever()
+                });
+            });
+            let _enrolled = origins
+                .enroll(SLOT, root.pidfd.as_fd())
+                .map_err(|e| e.to_string())?;
+            root.release();
+            move_out(&shared, &out, 1)?;
+            wait_for("the workload is ready", Duration::from_secs(10), || {
+                shared.at(READY).load(Ordering::SeqCst) == 2
+            })?;
+            let [s] = out.procs()[..] else {
+                return Err(format!("S is not alone outside: {:?}", out.procs()));
+            };
+            {
+                let mut tcfg: Array<&mut aya::maps::MapData, u64> =
+                    Array::try_from(l.sensor.ebpf_mut().map_mut("tcfg").ok_or("no tcfg map")?)
+                        .map_err(|e| e.to_string())?;
+                tcfg.set(T_SIGNAL_FAIL, &u64::try_from(s).expect("pid"), 0)
+                    .map_err(|e| e.to_string())?;
+            }
+            let (o, lines) = stop_response(p, &mut walker);
+            let o = o.ok_or("no response")?;
+            let _ = wait_for("the cgroup empties", Duration::from_secs(2), || {
+                !r.populated()
+            });
+            let rows = task_rows(&lines, TASK_ROW);
+            if !alive(s) {
+                return Err(format!(
+                    "S ({s}) did not survive: the forced error did not hold"
+                ));
+            }
+            if !rows.iter().any(|r| r.pid == s) || rows.iter().any(|r| r.pid == s && r.err == 0) {
+                return Err(format!("S's rows do not all hold its error: {rows:?}"));
+            }
+            if r.populated() {
+                return Err("a task in the run's cgroup survived the stop".into());
+            }
+            // The ground truth: S lives, the root and A do not.
+            if o.kill.signalled != 2 || o.kill.failed != 1 {
+                return Err(format!(
+                    "kill by origin counted killed {} and failed {}, with S alive and two tasks gone: {:?}",
+                    o.kill.signalled, o.kill.failed, o.kill
+                ));
+            }
+            if o.kill.status != Status::Failed {
+                return Err(format!("kill by origin is not failed: {:?}", o.kill));
+            }
+            no_cgroup_steps(&o, &lines)?;
+            Ok(o.summary())
+        },
+    );
+}
+
+/// Two storms in the run's cgroup and two outside it, through a stop that
+/// has no cgroup to freeze or kill: kill by origin alone must leave no
+/// task of them; the plant signals only a snapshot taken first.
+fn stop_fork_storm() {
+    service_and_plant(
+        Procedure {
+            kill: Kill::Snapshot,
+            ..Procedure::SERVICE
+        },
+        "survived the stop",
+        |name, p| {
+            let mut l = load(SENSOR_OBJECT, &format!("stopstorm-{name}"));
+            let origins = Origins::of(&l.sensor).map_err(|e| e.to_string())?;
+            let mut walker = Walker::take(&mut l.sensor)?;
+            let r = Cg::new("respond-run");
+            let out = Cg::new("respond-out");
+            let shared = Shared::new();
+            let root = Root::start(&r, false, &[], || {
+                for outside in [false, false, true, true] {
+                    let s = &shared;
+                    spawn(move || {
+                        if outside {
+                            leave(s);
+                        }
+                        storm(s)
+                    });
+                }
+            });
+            let _enrolled = origins
+                .enroll(SLOT, root.pidfd.as_fd())
+                .map_err(|e| e.to_string())?;
+            root.release();
+            move_out(&shared, &out, 2)?;
+            wait_for("the storm reaches its cap", Duration::from_secs(20), || {
+                shared.at(LIVE).load(Ordering::SeqCst) >= STORM_CAP
+            })?;
+            if out.procs().is_empty() {
+                return Err("no storm outside the run's cgroup".into());
+            }
+            // The storm forks just before the response (review B1 of the
+            // independent review of bn-3aka): two samples 10 ms apart, the
+            // second larger. How many forks land during the response is
+            // the guest's scheduling, so it is shown, not asserted: a walk
+            // with no freeze signals every task within milliseconds.
+            let sampled = shared.at(FORKS).load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(10));
+            let forks_before = shared.at(FORKS).load(Ordering::SeqCst);
+            if forks_before <= sampled {
+                return Err(format!(
+                    "the storm was not forking before the stop: {sampled} forks, then {forks_before} 10 ms later"
+                ));
+            }
+            let (o, lines) = stop_response(p, &mut walker);
+            let forks_during = shared.at(FORKS).load(Ordering::SeqCst) - forks_before;
+            println!(
+                "  forks in the 10 ms before the stop: {}; during it: {forks_during}; rows: {}",
+                forks_before - sampled,
+                lines.iter().filter(|s| s.starts_with(TASK_ROW)).count()
+            );
+            let _ = wait_for("the storm ends", Duration::from_secs(2), || {
+                !out.populated() && !r.populated()
+            });
+            let (inside, outside) = (r.procs().len(), out.procs().len());
+            if inside + outside > 0 {
+                return Err(format!(
+                    "storm tasks survived the stop: {inside} in the run's cgroup, {outside} outside it"
+                ));
+            }
+            let o = o.ok_or("no response")?;
+            if o.kill.status != Status::Confirmed {
+                return Err(format!("kill by origin: {:?}", o.kill));
+            }
+            no_cgroup_steps(&o, &lines)?;
+            Ok(format!("{}; forks during it {forks_during}", o.summary()))
         },
     );
 }

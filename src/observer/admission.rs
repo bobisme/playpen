@@ -69,7 +69,7 @@
 //! Status-log lines of admission never carry a `run=` word: the evaluator
 //! reads any line naming a run as a defect of that run.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
@@ -1545,6 +1545,17 @@ pub struct Admission {
     orphans: Vec<Enrolled>,
     lines: BTreeMap<String, u32>,
     observing: Option<Observing>,
+    /// The runs a stop's response, or their own before it, has ended: the
+    /// ones [`Admission::kill_again`] retries.
+    ended: BTreeSet<u64>,
+    /// When the stop was taken ([`Admission::end_runs`]).
+    stopped: Option<Instant>,
+    /// When the service's first response began, a violation's or the
+    /// stop's: where a planted [`respond::Forcing`] counts from.
+    first_response: Option<Instant>,
+    /// Each retried run's last `RESPOND-AGAIN` line, and when it was
+    /// written ([`again_line_due`]).
+    again_said: BTreeMap<u64, (String, Instant)>,
 }
 
 /// What a turn needs of the service.
@@ -1581,7 +1592,20 @@ impl Admission {
             orphans: Vec::new(),
             lines: BTreeMap::new(),
             observing: None,
+            ended: BTreeSet::new(),
+            stopped: None,
+            first_response: None,
+            again_said: BTreeMap::new(),
         }
+    }
+
+    /// The response's procedure: the observing service's, or
+    /// [`Procedure::SERVICE`] without one.
+    #[must_use]
+    pub fn procedure(&self) -> Procedure {
+        self.observing
+            .as_ref()
+            .map_or(Procedure::SERVICE, |o| o.procedure)
     }
 
     /// Takes `ENROLL` requests too, with `o` (bn-1szh). Without it they
@@ -2233,16 +2257,27 @@ impl Admission {
             freeze: obs.fds[1].as_fd(),
             kill: obs.fds[2].as_fd(),
         };
-        let mut launcher = obs.link.as_ref().map(|fd| LauncherLink(fd.as_fd()));
+        let mut launcher = obs
+            .link
+            .as_ref()
+            .map(|fd| LauncherLink(fd.as_fd(), LAUNCHER_WAIT));
         // The launcher learns why its run ends before anything ends it.
         let notified = launcher
             .as_ref()
             .is_some_and(|l| l.send(&launcher_notice(ending)).is_ok());
         let c = &mut *t.c;
         let mut dropped = 0_u64;
+        let from = *self.first_response.get_or_insert_with(Instant::now);
+        let mut forced;
+        let walk: &mut dyn respond::Walk = if observing.procedure.forced.walks_as_they_are() {
+            &mut observing.walker
+        } else {
+            forced = respond::Forced::new(&mut observing.walker, &observing.procedure.forced, from);
+            &mut forced
+        };
         let out = respond::violation(
             &observing.procedure,
-            &mut observing.walker,
+            walk,
             slot,
             &cg,
             launcher.as_mut().map(|l| l as &mut dyn respond::Launcher),
@@ -2316,6 +2351,270 @@ impl Admission {
         self.runs.len()
     }
 
+    /// Ends every run admitted and not yet closed, because the service is
+    /// stopping (bn-3aka; the user's decision of 2026-12-14, which replaced
+    /// waiting for the runs). Call it after [`Admission::stop`], with
+    /// `stopped`, when the stop was taken.
+    ///
+    /// For each run in turn, by slot: the events admitted to it so far are
+    /// judged first (a violation among them is responded to as one); then
+    /// the stop's record ([`Collector::stop_run`]) is journaled and synced,
+    /// so the run reads incomplete with the stop as its reason
+    /// (`stopped`) whatever comes after; the launcher, when the run has a
+    /// connection, is told `RESPONDING stopped`; and the response runs
+    /// ([`respond::stop`]): the four steps for a run with its cgroup's
+    /// descriptors, kill by origin alone for one admitted without them. Its
+    /// steps are journaled and synced, and a `RESPOND … why=stopped` status
+    /// line sums them up. The collector is polled after each run.
+    ///
+    /// Every run gets its response; none is skipped, however long the
+    /// others took (review th-1cw7bf). The runs share the procedure's stop
+    /// budget instead: each response's waits for confirmation are cut to
+    /// what is left of the budget over the runs left
+    /// ([`Procedure::within`](respond::Procedure::within)), so the responses
+    /// end about the budget after the stop, and each still signals every
+    /// task of its origin.
+    ///
+    /// A run its own response ended before the stop, at a violation or at
+    /// a send it could not judge (in this call's judging too), is left as
+    /// it is: no stop record and no second response, so it reads violated,
+    /// and its launcher's report keeps the violation as its stop reason.
+    ///
+    /// The runs then close as any run does ([`Admission::settle`]): once
+    /// their root has ended and nothing of them is live. Returns how many
+    /// runs were responded to and ended already (and, under the planted
+    /// [`OnStop::Defer`](respond::OnStop::Defer) only, deferred).
+    pub fn end_runs(
+        &mut self,
+        t: &mut Turn<'_, '_>,
+        stopped: Instant,
+        why: respond::Ending,
+    ) -> Ended {
+        let procedure = self.procedure();
+        self.stopped = Some(stopped);
+        self.first_response.get_or_insert(stopped);
+        let until = stopped + procedure.stop_budget;
+        // The stop's boundary: every event reserved before now is read, so
+        // the judging below sees it (review th-i1k8ul). A drain that did not
+        // get there leaves events of the runs unjudged: their stop record
+        // says so, and they read incomplete for it.
+        let drained = !procedure.forced.no_drain && t.c.drain_at_stop(&mut *t.src, Instant::now());
+        let slots: Vec<u64> = self.runs.keys().copied().collect();
+        let mut left = slots.len();
+        let (mut ended, mut deferred, mut already) = (0, 0, 0);
+        for slot in slots {
+            self.watch(t, slot);
+            if self.ended_already(slot) {
+                self.ended.insert(slot);
+                already += 1;
+                left -= 1;
+                continue;
+            }
+            let rest = until.saturating_duration_since(Instant::now());
+            if procedure.on_stop == respond::OnStop::Defer && rest.is_zero() {
+                self.defer_stop(t.c, slot);
+                deferred += 1;
+                left -= 1;
+                continue;
+            }
+            let share = rest / u32::try_from(left).unwrap_or(u32::MAX);
+            if self.stop_one(t.c, slot, share, !drained, why) {
+                self.ended.insert(slot);
+            }
+            ended += 1;
+            left -= 1;
+            t.c.poll(&mut *t.src, Instant::now());
+        }
+        Ended {
+            ended,
+            deferred,
+            already,
+            drained,
+        }
+    }
+
+    /// While the stop waits for the runs it ended to close
+    /// ([`Admission::end_runs`]): kill by origin again for each run still
+    /// open whose origin has a live task (review th-24hlay), as a signal
+    /// that failed, a walk that failed, or a task born after a walk with
+    /// no wait left can leave one. Only a run a response ended is retried
+    /// (so not one a planted stop skipped). Each retry is journaled
+    /// (`kill-again`) with a `RESPOND-AGAIN` status line; neither is needed
+    /// for the kill, which a journal failure does not stop; the line is
+    /// written when it changes and each [`AGAIN_LINE_EVERY`] (review N2 of
+    /// bn-3aka), so a task that outlives `SIGKILL` for days does not fill
+    /// the status log. Returns each run whose origin is not seen empty
+    /// after its retry, one with a live task or whose walk failed, and
+    /// whether a retry ran ([`Retried::add`]).
+    pub fn kill_again(&mut self, turn: &mut Turn<'_, '_>) -> Retried {
+        let from = self.first_response.unwrap_or_else(Instant::now);
+        let mut out = Retried::default();
+        let Some(obs) = self.observing.as_mut() else {
+            return out;
+        };
+        for (&slot, run) in self.runs.iter().filter(|(s, _)| self.ended.contains(s)) {
+            let mut dropped = 0_u64;
+            let col = &mut *turn.c;
+            let procedure = obs.procedure;
+            let mut forced;
+            let walk: &mut dyn respond::Walk = if procedure.forced.walks_as_they_are() {
+                &mut obs.walker
+            } else {
+                forced = respond::Forced::new(&mut obs.walker, &procedure.forced, from);
+                &mut forced
+            };
+            let again = respond::kill_again(&procedure, walk, slot, &mut |step| {
+                if !col.respond(slot, step) {
+                    dropped += 1;
+                }
+            });
+            let Some(retry) = again else {
+                continue;
+            };
+            let synced = col.sync(slot) && dropped == 0;
+            let step = &retry.tasks;
+            let line = format!(
+                "RESPOND-AGAIN admitted={} slot={slot} synced={} kill_by_origin={} signalled={} failed={} left={}",
+                run.id,
+                u8::from(synced),
+                step.status.word(),
+                step.signalled,
+                step.failed,
+                step.left
+            );
+            let now = Instant::now();
+            if again_line_due(self.again_said.get(&slot), &line, now) {
+                col.status_line(&line);
+                self.again_said.insert(slot, (line, now));
+            }
+            out.add(run.id, slot, &retry);
+        }
+        out
+    }
+
+    /// Whether the run on `slot` was ended by its own response, to a
+    /// violation or a send it could not judge, before the stop: the stop
+    /// adds nothing to it, so it reads violated, not stopped. Under the
+    /// planted [`OnStop::Again`](respond::OnStop::Again), never.
+    fn ended_already(&self, slot: u64) -> bool {
+        let again = self
+            .observing
+            .as_ref()
+            .is_some_and(|o| o.procedure.on_stop == respond::OnStop::Again);
+        !again
+            && self
+                .runs
+                .get(&slot)
+                .and_then(|r| r.observed.as_ref())
+                .is_some_and(|o| o.responded)
+    }
+
+    /// The stop's response to the run on `slot` ([`Admission::end_runs`]),
+    /// its waits cut to `share`; whether a response ran. With `undrained`,
+    /// the stop's drain did not reach the stop: a run with a live detector
+    /// gets the unjudged stop record ([`journal::STOP_UNJUDGED`]). `why`
+    /// is the launcher's word for it: a stop, or a journal failure.
+    fn stop_one(
+        &mut self,
+        c: &mut Collector,
+        slot: u64,
+        share: Duration,
+        undrained: bool,
+        why: respond::Ending,
+    ) -> bool {
+        let on_stop = self.procedure().on_stop;
+        let Some(run) = self.runs.get_mut(&slot) else {
+            return false;
+        };
+        let id = run.id;
+        let unjudged = undrained && run.observed.is_some() && on_stop != respond::OnStop::Unmarked;
+        // The stop first, durable before anything is done (9.5).
+        let kept = c.stop_run(slot, unjudged);
+        let latched = c.sync(slot) && kept;
+        if let Some(obs) = run.observed.as_mut() {
+            obs.responded = true;
+            c.watch(slot, false);
+        }
+        let obs = run.observed.as_ref();
+        let cg = obs.map(|o| respond::Cgroup {
+            dir: o.fds[0].as_fd(),
+            freeze: o.fds[1].as_fd(),
+            kill: o.fds[2].as_fd(),
+        });
+        let (procedure, launcher_wait) = self
+            .observing
+            .as_ref()
+            .map_or((respond::Procedure::SERVICE, LAUNCHER_WAIT), |o| {
+                o.procedure.within(share, LAUNCHER_WAIT)
+            });
+        let mut launcher = obs
+            .and_then(|o| o.link.as_ref())
+            .map(|fd| LauncherLink(fd.as_fd(), launcher_wait));
+        // The launcher learns why its run ends before anything ends it.
+        let notified = launcher
+            .as_ref()
+            .is_some_and(|l| l.send(&launcher_notice(why)).is_ok());
+        let mut dropped = 0_u64;
+        let out = {
+            let mut journal = |step: &str| {
+                if !c.respond(slot, step) {
+                    dropped += 1;
+                }
+            };
+            let from = self.first_response.unwrap_or_else(Instant::now);
+            if let Some(o) = self.observing.as_mut() {
+                let mut forced;
+                let w: &mut dyn respond::Walk = if o.procedure.forced.walks_as_they_are() {
+                    &mut o.walker
+                } else {
+                    forced = respond::Forced::new(&mut o.walker, &o.procedure.forced, from);
+                    &mut forced
+                };
+                respond::stop(
+                    &procedure,
+                    w,
+                    slot,
+                    cg.as_ref(),
+                    launcher.as_mut().map(|l| l as &mut dyn respond::Launcher),
+                    &mut journal,
+                )
+            } else {
+                // Only a test's admission has no walk: nothing can end the
+                // run, and the step says so.
+                journal("stop-response status=unknown reason=no-walk");
+                None
+            }
+        };
+        let synced = c.sync(slot) && dropped == 0;
+        c.status_line(&format!(
+            "RESPOND admitted={id} slot={slot} why={} latched={} synced={} dropped={dropped} notified={} share_ms={} {}",
+            why.word(),
+            u8::from(latched),
+            u8::from(synced),
+            u8::from(notified),
+            share.as_millis(),
+            out.as_ref()
+                .map_or_else(|| "summary none".to_owned(), respond::Outcome::summary)
+        ));
+        out.is_some()
+    }
+
+    /// Under the planted [`OnStop::Defer`](respond::OnStop::Defer), a run
+    /// the stop reached once its budget was spent
+    /// ([`Admission::end_runs`]): the stop's record, and a status line.
+    fn defer_stop(&self, c: &mut Collector, slot: u64) {
+        let Some(run) = self.runs.get(&slot) else {
+            return;
+        };
+        let id = run.id;
+        let kept = c.stop_run(slot, false);
+        let latched = c.sync(slot) && kept;
+        c.status_line(&format!(
+            "STOP-DEFERRED admitted={id} slot={slot} latched={}",
+            u8::from(latched)
+        ));
+    }
+
     /// Writes each socket's counts to the status log; the service is
     /// stopping.
     pub fn finish(&mut self, c: &mut Collector) {
@@ -2328,6 +2627,105 @@ impl Admission {
             c.status_line(&line);
         }
     }
+}
+
+/// What one round of [`Admission::kill_again`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Retried {
+    /// Whether a retry ran: its origin had a live task, or its walk
+    /// failed, when it began.
+    pub acted: bool,
+    /// The runs whose origin is not seen empty after their retry.
+    pub survivors: Vec<Survivor>,
+}
+
+impl Retried {
+    /// Counts the retry of run `id` on `slot`: it acted, whatever it
+    /// signalled, so the stop's grace counts from the last retry that saw
+    /// a live task (review R5 of the recheck of bn-3aka; N1 counted only a
+    /// retry that signalled one, so a task that ended by itself, or whose
+    /// signal failed, during a retry that then saw its origin empty left
+    /// the grace counting from an earlier one); and the run survives when
+    /// its origin is not seen empty after it.
+    pub fn add(&mut self, id: RunId, slot: u64, retry: &respond::Again) {
+        self.acted = true;
+        if retry.survived() {
+            self.survivors.push(Survivor {
+                id,
+                slot,
+                live: retry
+                    .live
+                    .as_ref()
+                    .map(|rows| rows.iter().map(|r| r.pid).collect())
+                    .map_err(|&e| e),
+            });
+        }
+    }
+}
+
+/// How often a retried run's `RESPOND-AGAIN` line is written when it does
+/// not change ([`Admission::kill_again`]).
+pub const AGAIN_LINE_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether a retry's `RESPOND-AGAIN` `line` is written at `now`, after the
+/// run's `last` line and its time: when there is none, when it changed,
+/// and each [`AGAIN_LINE_EVERY`] when it did not.
+#[must_use]
+pub fn again_line_due(last: Option<&(String, Instant)>, line: &str, now: Instant) -> bool {
+    last.is_none_or(|(said, at)| {
+        said != line || now.saturating_duration_since(*at) >= AGAIN_LINE_EVERY
+    })
+}
+
+/// A run a stop ended whose origin is not seen empty after a retry of
+/// kill by origin ([`Admission::kill_again`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Survivor {
+    /// The run.
+    pub id: RunId,
+    /// Its slot.
+    pub slot: u64,
+    /// The PIDs of its origin's live tasks, or the errno of the walk that
+    /// could not tell.
+    pub live: Result<Vec<u32>, i32>,
+}
+
+impl Survivor {
+    /// The run and what is live of it, in words: `run 7 (slot 2): PID 10 11`,
+    /// or `…: its walk failed, errno 5`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        match &self.live {
+            Ok(pids) => {
+                let pids: Vec<String> = pids.iter().map(ToString::to_string).collect();
+                format!(
+                    "run {} (slot {}): PID {}",
+                    self.id,
+                    self.slot,
+                    pids.join(" ")
+                )
+            }
+            Err(errno) => format!(
+                "run {} (slot {}): its walk failed, errno {errno}",
+                self.id, self.slot
+            ),
+        }
+    }
+}
+
+/// What [`Admission::end_runs`] did with the runs a stop found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended {
+    /// Runs it responded to.
+    pub ended: usize,
+    /// Runs the planted [`OnStop::Defer`](respond::OnStop::Defer) reached
+    /// past the budget: the stop's record only.
+    pub deferred: usize,
+    /// Runs their own response had ended before the stop.
+    pub already: usize,
+    /// Whether every event reserved before the stop's judging was read
+    /// ([`Collector::drain_at_stop`]).
+    pub drained: bool,
 }
 
 /// How long the service waits for its launcher's answer to a request.
@@ -2353,7 +2751,8 @@ pub fn launcher_answer(what: Ask, errno: i32) -> String {
 /// the response's first step.
 ///
 /// The service found a violation (`violation`), or its detector could not
-/// judge a send (`unjudged`, review B1 of bn-1yt3), and is ending the run.
+/// judge a send (`unjudged`, review B1 of bn-1yt3), or it is stopping
+/// (`stopped`, bn-3aka), and is ending the run.
 /// It asks for nothing; the launcher's report says why the run ended,
 /// even when its root was killed before it could report the command's
 /// status.
@@ -2384,8 +2783,9 @@ pub fn parse_launcher_request(line: &[u8]) -> Option<ToLauncher> {
     }
 }
 
-/// A run's launcher, through its `ENROLL` connection.
-struct LauncherLink<'a>(BorrowedFd<'a>);
+/// A run's launcher, through its `ENROLL` connection, and how long a
+/// request on it waits for the launcher's answer.
+struct LauncherLink<'a>(BorrowedFd<'a>, Duration);
 
 impl LauncherLink<'_> {
     /// Sends `line` whole without waiting; the errno otherwise.
@@ -2413,7 +2813,7 @@ impl respond::Launcher for LauncherLink<'_> {
     fn ask(&mut self, what: Ask) -> Result<(), i32> {
         self.send(&launcher_request(what))?;
         let want = format!("DONE {} ", what.word());
-        let until = Instant::now() + LAUNCHER_WAIT;
+        let until = Instant::now() + self.1;
         let mut got = Vec::new();
         loop {
             let left = until.saturating_duration_since(Instant::now());

@@ -21,13 +21,14 @@
 //!    user's numeric IDs and the operators' UIDs;
 //! 4. reloads systemd, enables the unit, and starts it, or, when it runs
 //!    already (an upgrade), restarts it without waiting: the running service
-//!    stops admitting at once and keeps observing until every run it
-//!    admitted has ended (the stop policy of bn-j1by), and the new binary
-//!    starts then. Each start loads a sensor of its own with a new epoch.
+//!    stops admitting at once and ends every run it admitted by origin
+//!    (the stop policy of bn-3aka, which replaced bn-j1by's wait): each
+//!    reads incomplete (`stopped`), and the new binary starts once the old
+//!    one has exited. Each start loads a sensor of its own with a new epoch.
 //!
 //! `playpen observer uninstall` refuses while a run's journal is open
 //! (no `CLOSE` and no `EPOCHLOST`): the service observes each run until it
-//! ends, and a run a crash left open is reconciled (made `EPOCHLOST`) only
+//! ends or a stop ends it, and a run a crash left open is reconciled (made `EPOCHLOST`) only
 //! by the service's next start. Otherwise it stops and disables the unit,
 //! removes the pins left, the admission sockets and the runtime directory,
 //! the lock, the unit, sysusers, tmpfiles and configuration files, and
@@ -2233,7 +2234,7 @@ fn evidence_stays_reconciled(
     }
     let stop_first = |why: String| {
         refused(format!(
-            "moving the journals from {} and the status log from {} needs a stopped service: {why}; stop it (systemctl stop {UNIT}, which waits for its runs to end), then install again; nothing was changed",
+            "moving the journals from {} and the status log from {} needs a stopped service: {why}; stop it (systemctl stop {UNIT}, which ends its open runs), then install again; nothing was changed",
             old.state_dir.display(),
             old.status_dir.display()
         ))
@@ -2360,11 +2361,11 @@ fn install_inner(opts: &InstallOptions) -> Result<(), Failed> {
     // The configuration is in place: a service may start from it now.
     drop(moving);
     if running {
-        // The restart's stop waits for every run the service admitted
-        // (TimeoutStopSec=infinity): not here.
+        // The restart's stop ends every run the service admitted (bn-3aka),
+        // and lasts while a task of one lives: not waited for here.
         run_tool(SYSTEMCTL, &["restart", "--no-block", UNIT]).map_err(failed)?;
         outln!(
-            "playpen observer: upgrade: the running service (PID {pid}) stops admitting now and keeps observing until every run it admitted has ended; then {BIN} starts with a new epoch"
+            "playpen observer: upgrade: the running service (PID {pid}) stops admitting now and ends every run it admitted, which read incomplete (stopped); then {BIN} starts with a new epoch"
         );
     } else {
         run_tool(SYSTEMCTL, &["start", UNIT]).map_err(|e| {
@@ -2600,7 +2601,9 @@ fn uninstall_inner(purge: bool) -> Result<(), Failed> {
         })?;
     }
     if Path::new(UNIT_FILE).exists() {
-        // The stop waits for any run admitted since the check above.
+        // The stop ends any run admitted since the check above, and waits
+        // for it to close (bn-3aka); the check under the lock below finds
+        // one the stop left open.
         run_tool(SYSTEMCTL, &["disable", "--now", UNIT]).map_err(failed)?;
     }
     let lock = service::take_lock().map_err(|e| Failed {

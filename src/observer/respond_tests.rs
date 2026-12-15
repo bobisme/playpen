@@ -543,6 +543,11 @@ impl FakeCgroup {
     }
 
     fn kill(&self, writable: bool) -> (Write, String) {
+        self.kill_reading(writable, &event)
+    }
+
+    /// As [`Self::kill`], reading `cgroup.events` by `events`.
+    fn kill_reading(&self, writable: bool, events: &Events) -> (Write, String) {
         let path = self.dir.join("cgroup.kill");
         std::fs::write(&path, "").unwrap_or_else(|e| panic!("{e}"));
         let file = std::fs::OpenOptions::new()
@@ -554,6 +559,7 @@ impl FakeCgroup {
         let mut lines = Vec::new();
         let w = cgroup_write(
             "cgroup-kill",
+            events,
             file.as_fd(),
             dir.as_fd(),
             Ask::Kill,
@@ -612,6 +618,55 @@ fn a_cgroup_write_is_confirmed_by_its_events_or_by_the_cgroup_being_removed() {
     assert!(line.contains(" removed=0 "), "{line}");
 }
 
+/// A cgroup whose `cgroup.events` cannot be opened because the kernel is
+/// removing its node (`ENODEV`) is found removed on both arms (review R3
+/// of the recheck of bn-3aka): after a write that went through, the poll
+/// confirms it; after a write refused with no launcher, the one read does.
+/// Each line says `removed=1` with the errno. Another errno (`EIO`) is no
+/// sign of removal: the write is only requested, or failed, `removed=0`.
+#[test]
+fn a_cgroup_being_removed_confirms_a_write_on_both_arms_and_another_errno_does_not() {
+    let cg = FakeCgroup::new("events-errno");
+    cg.events("populated 1\nfrozen 0\n");
+    let fails = |errno: i32| {
+        move |_: BorrowedFd<'_>, _: &str| -> io::Result<Option<u64>> {
+            Err(io::Error::from_raw_os_error(errno))
+        }
+    };
+    let enodev = fails(libc::ENODEV);
+    let eio = fails(libc::EIO);
+
+    let (w, line) = cg.kill_reading(true, &enodev);
+    assert_eq!(
+        (w.status, w.actuator),
+        (Status::Confirmed, Actuator::Service),
+        "{line}"
+    );
+    assert!(line.contains(" events_errno=19 removed=1 "), "{line}");
+    let (w, line) = cg.kill_reading(false, &enodev);
+    assert_eq!(
+        (w.status, w.actuator),
+        (Status::Confirmed, Actuator::None),
+        "{line}"
+    );
+    assert!(line.contains(" events_errno=19 removed=1 "), "{line}");
+
+    let (w, line) = cg.kill_reading(true, &eio);
+    assert_eq!(
+        (w.status, w.actuator),
+        (Status::Requested, Actuator::Service),
+        "{line}"
+    );
+    assert!(line.contains(" events_errno=5 removed=0 "), "{line}");
+    let (w, line) = cg.kill_reading(false, &eio);
+    assert_eq!(
+        (w.status, w.actuator),
+        (Status::Failed, Actuator::None),
+        "{line}"
+    );
+    assert!(line.contains(" removed=0 "), "{line}");
+}
+
 /// A response by boundary settles a run only when its namespace was
 /// confirmed emptied, or no later start could do more (review th-2prr8u
 /// of bn-1yt3): no boundary recorded, or one of another boot. A boot not
@@ -650,5 +705,307 @@ fn only_a_confirmed_or_final_boundary_response_settles_a_run() {
         &[],
     ] {
         assert!(!settles(open), "{open:?}");
+    }
+}
+
+/// A stop's response to a run admitted without its cgroup's descriptors
+/// (bn-3aka): kill by origin ends every task of the origin, and the freeze
+/// and `cgroup.kill`, which have no object, are journaled not applicable,
+/// never claimed.
+#[test]
+fn a_stop_without_a_cgroup_kills_by_origin_and_the_cgroups_steps_do_not_apply() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101)],
+        ..Script::default()
+    };
+    let mut other = row(9, 200);
+    other.run = 4;
+    w.tasks.push(other);
+    let mut lines = Vec::new();
+    let o = stop(&quick(), &mut w, 3, None, None, &mut |l| {
+        lines.push(l.to_owned());
+    })
+    .expect("the service responds at a stop");
+    assert_eq!(o.kill.status, Status::Confirmed, "{lines:?}");
+    assert_eq!((o.kill.signalled, o.kill.failed, o.kill.left), (2, 0, 0));
+    assert_eq!(o.freeze.status, Status::NotApplicable);
+    assert_eq!(o.cgroup_kill.status, Status::NotApplicable);
+    assert_eq!(w.tasks, vec![other], "another run's task is not touched");
+    for want in [
+        "freeze status=not-applicable reason=no-cgroup",
+        "cgroup-kill status=not-applicable reason=no-cgroup",
+    ] {
+        assert!(lines.iter().any(|l| l == want), "no {want:?}: {lines:?}");
+    }
+    assert!(
+        o.summary()
+            .contains(" freeze=not-applicable freeze_actuator=none kill_by_origin=confirmed cgroup_kill=not-applicable "),
+        "{}",
+        o.summary()
+    );
+}
+
+/// The planted stop (`OnStop::Nothing`) responds to nothing: no walk, no
+/// signal, and the step line says the response was not done; the guest
+/// tests' `nostop` service is this procedure.
+#[test]
+fn the_planted_stop_responds_to_nothing_and_says_so() {
+    let mut w = Script {
+        tasks: vec![row(1, 100)],
+        ..Script::default()
+    };
+    let p = Procedure {
+        on_stop: OnStop::Nothing,
+        ..quick()
+    };
+    let mut lines = Vec::new();
+    let o = stop(&p, &mut w, 3, None, None, &mut |l| lines.push(l.to_owned()));
+    assert!(o.is_none());
+    assert_eq!(lines, vec![STOP_NOT_DONE.to_owned()]);
+    assert_eq!(w.walks, Vec::new(), "no walk");
+    assert_eq!(w.tasks, vec![row(1, 100)]);
+}
+
+/// A response's waits cut to a share take no longer than it by their
+/// bounds (bn-3aka, review th-1cw7bf), down to none for a share of zero;
+/// a share the whole procedure fits leaves it as it is; and only the waits
+/// change, never what the procedure does.
+#[test]
+fn a_procedure_within_a_share_takes_no_longer_than_it() {
+    let lw = Duration::from_millis(500);
+    let full = Procedure::SERVICE.longest(lw);
+    for ms in [0_u64, 1, 7, 100, 999, 5249] {
+        let share = Duration::from_millis(ms);
+        let (p, l) = Procedure::SERVICE.within(share, lw);
+        assert!(
+            p.longest(l) <= share + Duration::from_micros(1),
+            "{share:?}: {:?}",
+            p.longest(l)
+        );
+        assert_eq!(
+            Procedure {
+                freeze_wait: Procedure::SERVICE.freeze_wait,
+                kill_wait: Procedure::SERVICE.kill_wait,
+                ..p
+            },
+            Procedure::SERVICE,
+            "only the waits change"
+        );
+    }
+    let (p, l) = Procedure::SERVICE.within(Duration::ZERO, lw);
+    assert_eq!(
+        (p.freeze_wait, p.kill_wait, l),
+        (Duration::ZERO, Duration::ZERO, Duration::ZERO)
+    );
+    for share in [full, full * 2, Duration::from_secs(30)] {
+        assert_eq!(
+            Procedure::SERVICE.within(share, lw),
+            (Procedure::SERVICE, lw)
+        );
+    }
+}
+
+/// With every wait cut to nothing, a stop's response still signals every
+/// task of the origin that its first walk finds (review th-1cw7bf): a
+/// share of zero cuts the confirmation, never the kill.
+#[test]
+fn a_stop_with_no_share_left_still_signals_every_task_of_the_origin() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101), row(3, 102)],
+        ..Script::default()
+    };
+    let (p, _) = quick().within(Duration::ZERO, Duration::from_millis(500));
+    let mut lines = Vec::new();
+    let o = stop(&p, &mut w, 3, None, None, &mut |l| lines.push(l.to_owned()))
+        .expect("the service responds at a stop");
+    assert_eq!(o.kill.signalled, 3, "{lines:?}");
+    assert!(
+        w.tasks.is_empty(),
+        "a task was not signalled: {:?}",
+        w.tasks
+    );
+}
+
+/// While the stop waits for the runs it ended to close, kill by origin
+/// again ends a task the stop's response left (review th-24hlay): here
+/// one whose signal failed then, and which a later signal ends; and a run
+/// whose origin has no live task gets no step and no walk that signals.
+#[test]
+fn kill_again_ends_a_task_the_stops_response_left_and_skips_an_empty_origin() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101)],
+        err: BTreeMap::from([(2, -i64::from(libc::EPERM))]),
+        ..Script::default()
+    };
+    let mut lines = Vec::new();
+    let o = stop(&quick(), &mut w, 3, None, None, &mut |l| {
+        lines.push(l.to_owned());
+    })
+    .expect("the service responds at a stop");
+    assert_eq!((o.kill.failed, o.kill.left), (1, 1), "{lines:?}");
+    assert_eq!(w.tasks.len(), 1, "the task whose signal failed is left");
+    w.err.clear();
+    let mut again = Vec::new();
+    let k = kill_again(&quick(), &mut w, 3, &mut |l| again.push(l.to_owned()))
+        .expect("a live task: the step runs");
+    assert_eq!(k.tasks.status, Status::Confirmed, "{again:?}");
+    assert_eq!(k.tasks.signalled, 1);
+    assert!(w.tasks.is_empty(), "the task is left: {:?}", w.tasks);
+    assert!(
+        again
+            .last()
+            .is_some_and(|l| l.starts_with("kill-again status=confirmed ")),
+        "{again:?}"
+    );
+    let walks = w.walks.len();
+    let mut none = Vec::new();
+    assert!(kill_again(&quick(), &mut w, 3, &mut |l| none.push(l.to_owned())).is_none());
+    assert!(none.is_empty(), "{none:?}");
+    assert_eq!(w.walks.len(), walks + 1, "one walk, to look");
+    assert!(!w.walks[walks].1, "the walk that looked signalled");
+}
+
+/// A retry whose signal fails again says what is left of the origin: the
+/// live task's row, so the stop goes on (bn-3aka, the lead's decision of
+/// 2026-12-15); a retry it ends leaves nothing.
+#[test]
+fn kill_again_reports_the_task_its_signal_did_not_end() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101)],
+        err: BTreeMap::from([(2, -i64::from(libc::EPERM))]),
+        ..Script::default()
+    };
+    let mut lines = Vec::new();
+    let k = kill_again(&quick(), &mut w, 3, &mut |l| lines.push(l.to_owned()))
+        .expect("live tasks: the step runs");
+    assert!(k.survived(), "{k:?}");
+    assert_eq!(k.tasks.status, Status::Failed, "{lines:?}");
+    let pids: Vec<u32> = k
+        .live
+        .clone()
+        .expect("the walk worked")
+        .iter()
+        .map(|r| r.pid)
+        .collect();
+    assert_eq!(pids, [101], "{k:?}");
+    w.err.clear();
+    let k = kill_again(&quick(), &mut w, 3, &mut |l| lines.push(l.to_owned()))
+        .expect("a live task: the step runs");
+    assert!(!k.survived(), "{k:?}");
+    assert_eq!(k.live, Ok(Vec::new()));
+}
+
+/// A walk that cannot be made.
+struct Broken;
+
+impl Walk for Broken {
+    fn walk(&mut self, _: Scope, _: bool) -> io::Result<Vec<Row>> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+}
+
+/// A walk that fails says nothing of the origin: the retry runs, fails,
+/// and the origin counts as not empty (a failed walk is not an empty one).
+#[test]
+fn kill_again_counts_a_failed_walk_as_a_live_origin() {
+    let mut lines = Vec::new();
+    let k = kill_again(&quick(), &mut Broken, 3, &mut |l| lines.push(l.to_owned()))
+        .expect("a failed walk: the step runs");
+    assert_eq!(k.tasks.status, Status::Failed, "{lines:?}");
+    assert_eq!(k.live, Err(libc::EIO));
+    assert!(k.survived());
+}
+
+/// The test-forced failure: until its time a walk that would signal does
+/// not, each row a refused signal (`-EBUSY`, forced), and the task stays;
+/// after it, the signal is sent. A walk without signals is never changed.
+#[test]
+fn a_forced_signal_failure_sends_nothing_until_its_time() {
+    let mut w = Script {
+        tasks: vec![row(1, 100)],
+        ..Script::default()
+    };
+    let mut f = Forced {
+        inner: &mut w,
+        signals_until: Instant::now() + Duration::from_secs(3600),
+        walks_until: Instant::now(),
+    };
+    let rows = f.walk(Scope::Run(3), true).expect("walk");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].flags & (flag::SIGNAL | flag::FORCED),
+        flag::SIGNAL | flag::FORCED
+    );
+    assert_eq!(rows[0].err, -i64::from(libc::EBUSY));
+    let looked = f.walk(Scope::Run(3), false).expect("walk");
+    assert_eq!(looked[0].flags, 0, "{looked:?}");
+    f.signals_until = Instant::now();
+    let rows = f.walk(Scope::Run(3), true).expect("walk");
+    assert_eq!((rows[0].flags & flag::FORCED, rows[0].err), (0, 0));
+    assert!(w.tasks.is_empty(), "the signal ended the task");
+    assert_eq!(
+        w.walks,
+        [
+            (Scope::Run(3), false),
+            (Scope::Run(3), false),
+            (Scope::Run(3), true)
+        ]
+    );
+}
+
+/// The test-forced walk failure (review S4 of bn-3aka): until its time
+/// every walk fails with `EIO`, with or without signals, and the walk
+/// under it is not asked; after it, walks work, and the signals' own
+/// window applies. Both windows count from the first response.
+#[test]
+fn a_forced_walk_failure_fails_every_walk_until_its_time() {
+    let mut w = Script {
+        tasks: vec![row(1, 100)],
+        ..Script::default()
+    };
+    let forcing = Forcing {
+        fail_walks: Duration::from_secs(3600),
+        ..Forcing::NONE
+    };
+    let mut f = Forced::new(&mut w, &forcing, Instant::now());
+    for kill in [false, true] {
+        let e = f
+            .walk(Scope::Run(3), kill)
+            .expect_err("a forced walk failure");
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+    }
+    let k = kill_again(&quick(), &mut f, 3, &mut |_| {}).expect("a failed walk: the step runs");
+    assert_eq!(k.live, Err(libc::EIO));
+    assert!(k.survived());
+    f.walks_until = Instant::now();
+    let rows = f.walk(Scope::Run(3), true).expect("walk");
+    assert_eq!((rows[0].flags & flag::FORCED, rows[0].err), (0, 0));
+    assert!(w.tasks.is_empty(), "the signal ended the task");
+    assert_eq!(
+        w.walks,
+        [(Scope::Run(3), true)],
+        "no walk reached the sensor before"
+    );
+    assert!(!forcing.walks_as_they_are() && Forcing::NONE.walks_as_they_are());
+}
+
+/// A cgroup step that finds the cgroup removed is confirmed: `cgroup.events`
+/// gone (`ENOENT`) or its node being removed (`ENODEV`, which kernfs gives
+/// an open that finds the node deactivated: the guest's stop cases met it
+/// when the launcher removed the cgroup during the step). Another errno
+/// says nothing of the cgroup.
+#[test]
+fn a_cgroup_found_removed_is_confirmed_by_enoent_or_enodev_only() {
+    assert!(cgroup_removed(libc::ENOENT));
+    assert!(cgroup_removed(libc::ENODEV));
+    for e in [
+        0,
+        libc::EACCES,
+        libc::EIO,
+        libc::EBADF,
+        libc::EBUSY,
+        libc::ENOTDIR,
+    ] {
+        assert!(!cgroup_removed(e), "errno {e}");
     }
 }

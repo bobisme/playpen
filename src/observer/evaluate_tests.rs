@@ -1252,6 +1252,19 @@ fn a_close_that_is_not_closure_makes_a_run_incomplete() {
                 plus(vec![Step::Rec(Kind::Stop, Vec::new())]),
                 vec![Reason::Stop],
             ),
+            (
+                "a stop of the service ended the run (bn-3aka), which then closed",
+                plus(vec![Step::Rec(
+                    Kind::Stop,
+                    crate::observer::journal::STOP_ENDED.to_vec(),
+                )]),
+                vec![Reason::Stopped],
+            ),
+            (
+                "a stop record of the service's with another payload",
+                plus(vec![Step::Rec(Kind::Stop, b"service-stopx".to_vec())]),
+                vec![Reason::Stop],
+            ),
         ],
     );
 }
@@ -3962,4 +3975,54 @@ fn udp_sends_are_judged_by_their_headers_and_unqualified_modes_are_incomplete() 
     );
     let v = verdict_of("udp-corked-own", &run_of(&[loopback_corked]));
     assert_incomplete("corked, permitted", &v, &[Reason::UdpMode("corked")]);
+}
+
+/// A stop the service made does not hide a finding (bn-3aka, the lead's
+/// decisions of 2026-12-15): a run with a finding and only the stop's
+/// reasons reads violated, the reasons listed, also when the stop was
+/// unjudged (review th-i1k8ul; decision S1 on the independent review,
+/// which changed this test's unjudged case from incomplete on purpose).
+/// Any other reason beside them, a stop that left the run open, leaves it
+/// incomplete, the finding kept; a stopped run with no finding is
+/// incomplete, unjudged or not.
+#[test]
+fn a_finding_decides_a_stopped_run_unjudged_or_not() {
+    use crate::observer::journal::{STOP_ENDED, STOP_UNJUDGED};
+    let stop = |violation: Option<u64>, payload: &[u8]| {
+        let mut steps = clean(EVENTS, violation);
+        let at = before_close(&steps);
+        steps.insert(at, Step::Rec(Kind::Stop, payload.to_vec()));
+        steps
+    };
+    let v = verdict_of("stopped-violated", &stop(Some(SEQ0 + 3), STOP_ENDED));
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.reasons, [Reason::Stopped]);
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    assert!(
+        v.render().starts_with(
+            "VERDICT run=0000000000000051 class=violated findings=1 reasons=stopped\n"
+        ),
+        "{}",
+        v.render()
+    );
+    let v = verdict_of(
+        "stopped-unjudged-violated",
+        &stop(Some(SEQ0 + 3), STOP_UNJUDGED),
+    );
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.reasons, [Reason::Stopped, Reason::StopUnjudged]);
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    assert!(
+        v.render()
+            .starts_with("VERDICT run=0000000000000051 class=violated findings=1 reasons=stopped,stopped-unjudged\n"),
+        "{}",
+        v.render()
+    );
+    let v = verdict_of("stopped-unjudged", &stop(None, STOP_UNJUDGED));
+    assert_incomplete("unjudged", &v, &[Reason::Stopped, Reason::StopUnjudged]);
+    let v = verdict_of("stopped-open-violated", &stop(Some(SEQ0 + 3), b""));
+    assert_incomplete("left open, a finding", &v, &[Reason::Stop]);
+    let v = verdict_of("stopped-clean", &stop(None, STOP_ENDED));
+    assert_incomplete("stopped", &v, &[Reason::Stopped]);
+    assert_eq!(v.findings.len(), 0);
 }

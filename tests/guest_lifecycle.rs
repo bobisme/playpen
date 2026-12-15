@@ -25,10 +25,12 @@
 //!   of the service's, and none of the directories install made for its
 //!   files (review: N5); it keeps the journals and the user; `--purge` then
 //!   removes the state and status directories.
-//! - `upgrade_waits_for_the_open_run_then_starts_a_new_epoch`: install
-//!   over a running service with the release binary in place: the old
-//!   service stops admitting at once, observes the open run to its end
-//!   (complete), and the release binary then runs with a new epoch.
+//! - `upgrade_ends_the_open_run_then_starts_a_new_epoch`: install over a
+//!   running service with the release binary in place: the old service
+//!   stops admitting at once and ends the open run by origin (the stop
+//!   policy of bn-3aka), whose journal holds the stop's record and closes,
+//!   reading incomplete (`stopped`) with no write after the stop; the
+//!   release binary then runs with a new epoch.
 //! - `a_service_killed_mid_run_and_upgraded_leaves_the_run_epoch_lost`:
 //!   the service is killed with `SIGKILL` with a run open; the unit's `ExecStopPost`
 //!   removes the pins and the sensor's programs go; install starts the
@@ -90,7 +92,7 @@
 //! - `a_run_admitted_while_uninstall_stops_the_service_is_kept`: with
 //!   `systemctl` wrapped so that uninstall pauses after its first check, a
 //!   run is admitted in the pause and the service is killed while
-//!   uninstall's stop waits for it; uninstall checks again under the host
+//!   uninstall's stop, having ended the run, waits for it to close; uninstall checks again under the host
 //!   lock, refuses, and removes nothing, and the run's journal is kept
 //!   until a start reconciles it.
 //! - `an_unavailable_evidence_root_refuses_uninstall_and_moves`: with the
@@ -179,16 +181,16 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use lifecycle::{
-    Root, admit, assert_complete, assert_epoch_lost, closed_complete, config, enroll_idle_run,
-    exists, host, install, kinds, observer, open_epoch, processes_of, put_binary, said, scan,
-    sensor_programs_loaded, show, status_log, systemctl, try_admit, unit, wait_active,
+    Root, admit, assert_complete, assert_epoch_lost, assert_stopped, closed_complete, config,
+    enroll_idle_run, exists, host, install, kinds, observer, open_epoch, processes_of, put_binary,
+    said, scan, sensor_programs_loaded, show, status_log, systemctl, try_admit, unit, wait_active,
     wait_journal, wait_no_sensor_programs, wait_state, writes_to,
 };
 use playpen::observer::install::{
     BIN, EVIDENCE_FILE, MADE_FILE, ROOTS_FILE, SYSUSERS_FILE, SYSUSERS_TEXT, TMPFILES_FILE, UNIT,
     UNIT_FILE, UNIT_TEXT, USER,
 };
-use playpen::observer::journal::Kind;
+use playpen::observer::journal::{self, Kind};
 use playpen::observer::load::PIN_DIR;
 use playpen::observer::service::{CONFIG, LOCK, Owner, drop_defects};
 
@@ -206,8 +208,8 @@ const CASES: [(&str, Case); 23] = [
         install_run_clean_uninstall_leaves_nothing,
     ),
     (
-        "upgrade_waits_for_the_open_run_then_starts_a_new_epoch",
-        upgrade_waits_for_the_open_run_then_starts_a_new_epoch,
+        "upgrade_ends_the_open_run_then_starts_a_new_epoch",
+        upgrade_ends_the_open_run_then_starts_a_new_epoch,
     ),
     (
         "a_service_killed_mid_run_and_upgraded_leaves_the_run_epoch_lost",
@@ -714,7 +716,7 @@ fn run_and_enroll(cfg: &playpen::observer::service::Config) -> lifecycle::Admitt
     a
 }
 
-fn upgrade_waits_for_the_open_run_then_starts_a_new_epoch() {
+fn upgrade_ends_the_open_run_then_starts_a_new_epoch() {
     put_binary(PLAYPEN);
     let old = install();
     let cfg = config();
@@ -735,7 +737,9 @@ fn upgrade_waits_for_the_open_run_then_starts_a_new_epoch() {
         "{}",
         said(&out)
     );
-    // The old service stops admitting at once and waits for the run.
+    // The old service stops admitting at once and ends the run; the run
+    // cannot close while its root, ended, is not reaped, so the old service
+    // is still stopping.
     wait_state(&["deactivating"], Duration::from_secs(30));
     let u = unit(&["MainPID", "StatusText"]);
     show(&format!("stopping: {u:?}"));
@@ -748,15 +752,27 @@ fn upgrade_waits_for_the_open_run_then_starts_a_new_epoch() {
         "admitted while stopping: {reply}"
     );
     drop(late);
-    root.write(4);
-    root.exit();
-    // Observed to its end by the old service.
+    assert!(
+        root.ended_within(Duration::from_secs(10)),
+        "the stop did not end the run's root"
+    );
+    let code = root.reap_ended();
+    show(&format!("the run's root, ended by the stop: status {code}"));
+    assert_eq!(code, 128 + libc::SIGKILL, "the root's status");
+    // Closed by the old service, with the stop's record.
     let s = wait_journal(&cfg, a.run, "closed", |s| {
         s.records.last().is_some_and(|r| r.kind == Kind::Close)
     });
-    assert!(closed_complete(&s), "{:?}", kinds(&s));
-    assert_eq!(writes_to(&s, root.ino), 8);
-    assert_complete(&cfg, a.run);
+    show(&format!("run {}: {:?}", a.run, kinds(&s)));
+    assert!(
+        s.records
+            .iter()
+            .any(|r| r.kind == Kind::Stop && r.payload == journal::STOP_ENDED),
+        "no stop record: {:?}",
+        kinds(&s)
+    );
+    assert_eq!(writes_to(&s, root.ino), 4);
+    assert_stopped(&cfg, a.run);
     // Then the new binary, with a new epoch.
     let new = wait_active(old, Duration::from_secs(60));
     let exe = std::fs::metadata(format!("/proc/{new}/exe")).expect("its executable");
@@ -1711,14 +1727,15 @@ fn a_run_admitted_while_uninstall_stops_the_service_is_kept() {
         std::thread::sleep(Duration::from_millis(20));
     }
     // Uninstall checked and found nothing open; now a run is admitted.
-    let mut root = Root::start(Path::new("/tmp/run-late-uninstall"));
+    let root = Root::start(Path::new("/tmp/run-late-uninstall"));
     let b = admit(&cfg, &root);
     root.write(2);
     wait_journal(&cfg, b.run, "held 2 writes", |s| {
         writes_to(s, root.ino) == 2
     });
     std::fs::write("/run/uninstall-go", b"").expect("let uninstall go on");
-    // The stop waits for the run; the service fails meanwhile.
+    // The stop ends the run, and waits for it to close, which it cannot
+    // while its root, ended, is not reaped; the service fails meanwhile.
     wait_state(&["deactivating"], Duration::from_secs(30));
     assert!(
         systemctl(&["kill", "--signal=SIGKILL", UNIT])
@@ -1751,7 +1768,8 @@ fn a_run_admitted_while_uninstall_stops_the_service_is_kept() {
     });
     show(&format!("run {} after the start: {:?}", b.run, kinds(&s)));
     assert_epoch_lost(&cfg, b.run);
-    root.exit();
+    // Ended by the stop: reaped here.
+    drop(root);
     uninstall(&["--purge"]);
 }
 

@@ -320,6 +320,28 @@ pub fn assert_epoch_lost(cfg: &Config, run: RunId) -> Verdict {
     v
 }
 
+/// Asserts that run `run`, an `ADMIT` run that a stop of the service ended
+/// (bn-3aka) and that then closed, reads incomplete for the stop
+/// (`stopped`) and for nothing but that and its having no policy, and
+/// returns its verdict.
+pub fn assert_stopped(cfg: &Config, run: RunId) -> Verdict {
+    let v = verdict(cfg, run);
+    show(&format!(
+        "run {run}: {}",
+        v.render().lines().next().unwrap_or("")
+    ));
+    assert_eq!(v.class, evaluate::Class::Incomplete, "{}", v.render());
+    assert!(v.reasons.contains(&Reason::Stopped), "{}", v.render());
+    assert!(
+        v.reasons
+            .iter()
+            .all(|r| *r == Reason::Stopped || *r == Reason::NoPolicy),
+        "{}",
+        v.render()
+    );
+    v
+}
+
 // ---- the operator's processes ----
 
 /// Becomes `uid` and `gid` from root, with no supplementary group.
@@ -503,6 +525,27 @@ impl Root {
     pub fn write(&self, n: usize) {
         say(&self.to, &format!("write {n}"));
         assert_eq!(line_of(&self.from), format!("wrote {n}"));
+    }
+
+    /// Whether the root has exited (been ended), within `limit`; it is not
+    /// reaped, so a run of it cannot close until [`Self::reap_ended`].
+    pub fn ended_within(&self, limit: Duration) -> bool {
+        let mut p = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
+        // SAFETY: polling one pidfd.
+        unsafe { libc::poll(&raw mut p, 1, ms) == 1 }
+    }
+
+    /// Reaps the root, which has ended; its status (`128 + signal` for a
+    /// signal).
+    pub fn reap_ended(&mut self) -> i32 {
+        let c = reap(self.pid);
+        self.reaped = true;
+        c
     }
 
     /// Has the root exit, and reaps it.

@@ -35,7 +35,8 @@
 //! launcher removes the run's when its root has ended, which kill by
 //! origin can bring about before a later step reads `cgroup.events`. A
 //! freeze or `cgroup.kill` that finds the cgroup removed (`removed=1`:
-//! `cgroup.events` is gone through the directory's descriptor) is
+//! `cgroup.events` is gone through the directory's descriptor, `ENOENT`,
+//! or its node is being removed, `ENODEV`: [`cgroup_removed`]) is
 //! therefore confirmed.
 //!
 //! **Lost lineage** ([`boundary`]). Once a run's epoch is lost (the sensor
@@ -68,6 +69,13 @@
 //! origin is left that is not exiting; failed when a task whose every
 //! signal failed is left at the deadline; unknown otherwise. Green does not
 //! prove that data already sent is recalled: it is not.
+//!
+//! **A stop** ([`stop`]; bn-3aka). When the service is stopped (a
+//! `systemctl stop`, an upgrade's restart, a shutdown), it ends every run
+//! it admitted with the same steps, after it journaled a `STOP` record
+//! saying so: a run admitted with its cgroup's descriptors (`ENROLL`) gets
+//! the four, and a run admitted without them (`ADMIT`) gets kill by origin
+//! only, its freeze and `cgroup.kill` journaled `not-applicable`.
 //!
 //! The service runs [`Procedure::SERVICE`]; the other values of
 //! [`Procedure`] are the planted responses the guest tests show their
@@ -716,6 +724,80 @@ pub struct Procedure {
     /// How long kill by origin, and then `cgroup.kill`, may take to be
     /// confirmed.
     pub kill_wait: Duration,
+    /// What a stop of the service does to each run it admitted ([`stop`]).
+    pub on_stop: OnStop,
+    /// How long after a stop the service's responses to the runs it
+    /// admitted may take, all together: the runs share it, each response's
+    /// waits cut to its share ([`Procedure::within`]); none is skipped.
+    pub stop_budget: Duration,
+    /// How long after a stop the service waits for the runs it ended to
+    /// close: past it, and [`STOP_CLOSE_GRACE`] after the last live task of
+    /// their origins, a run whose origin is empty and that has not closed
+    /// is left open. A run whose origin has a live task, or whose origin
+    /// cannot be walked, is never left: the service does not exit while one
+    /// is (bn-3aka, the lead's decision of 2026-12-15).
+    pub stop_settle: Duration,
+    /// What tests force on a stop: nothing in the service.
+    pub forced: Forcing,
+}
+
+/// What a test forces on a stop ([`Procedure::forced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forcing {
+    /// For this long after the first response of the service (to a
+    /// violation, or the stop's), every signal of a response and of
+    /// [`kill_again`] fails ([`Forced`]), as a task in uninterruptible
+    /// sleep or a failing helper would make it.
+    pub fail_signals: Duration,
+    /// For this long after the first response, every walk fails with `EIO`
+    /// ([`Forced`]), so no response or retry can tell what the origin has.
+    pub fail_walks: Duration,
+    /// The stop's drain of the ring times out at once: the runs are judged
+    /// without it.
+    pub no_drain: bool,
+}
+
+impl Forcing {
+    /// Nothing forced: the service's.
+    pub const NONE: Self = Self {
+        fail_signals: Duration::ZERO,
+        fail_walks: Duration::ZERO,
+        no_drain: false,
+    };
+
+    /// Whether it forces no walk and no signal to fail.
+    #[must_use]
+    pub const fn walks_as_they_are(&self) -> bool {
+        self.fail_signals.is_zero() && self.fail_walks.is_zero()
+    }
+}
+
+/// What a stop of the service does to each run it admitted (bn-3aka).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnStop {
+    /// The response (the service's), to each run its violation's response
+    /// has not already ended.
+    Respond,
+    /// Planted: nothing, as a stop that only closes admission would.
+    Nothing,
+    /// Planted: the response to every run, also one its violation's
+    /// response has already ended, which then reads stopped, not violated.
+    Again,
+    /// Planted: a run reached once the stop's budget is spent gets the
+    /// stop's record only, no response, and is left alive (the deadline
+    /// review th-1cw7bf found).
+    Defer,
+    /// Planted: the service exits at [`Procedure::stop_settle`] although a
+    /// run's origin still has a live task (the exit review th-24hlay found).
+    LeaveAtSettle,
+    /// Planted: a journal failure during the stop ends the stop at once,
+    /// before the origins are seen empty (the return review cr-3aotvp's
+    /// third round found).
+    LeaveAtFailure,
+    /// Planted: a stop whose drain did not reach the stop still writes the
+    /// plain stop record ([`STOP_ENDED`](super::journal::STOP_ENDED)), not
+    /// the unjudged one (review th-i1k8ul).
+    Unmarked,
 }
 
 impl Procedure {
@@ -727,7 +809,47 @@ impl Procedure {
         check_boot: true,
         freeze_wait: Duration::from_millis(250),
         kill_wait: Duration::from_secs(2),
+        on_stop: OnStop::Respond,
+        stop_budget: Duration::from_secs(30),
+        stop_settle: Duration::from_secs(45),
+        forced: Forcing::NONE,
     };
+
+    /// The longest one response to one run takes, by its own bounds: the
+    /// freeze's wait, kill by origin's and `cgroup.kill`'s, and the
+    /// launcher's answer to each of its two requests (`launcher_wait`). A
+    /// walk itself is not bounded here; it reads the host's task list once.
+    #[must_use]
+    pub fn longest(&self, launcher_wait: Duration) -> Duration {
+        self.freeze_wait + self.kill_wait * 2 + launcher_wait * 2
+    }
+
+    /// This procedure with its waits, and the launcher's (`launcher_wait`),
+    /// cut in proportion so that one response takes no longer than `share`
+    /// by its bounds ([`Procedure::longest`]); itself when it fits.
+    ///
+    /// Only the waits for confirmation are cut, never an action: the
+    /// freeze and `cgroup.kill` are still written, and kill by origin still
+    /// signals every task its first walk finds, with a share of zero too,
+    /// so every task of the origin gets its `SIGKILL` (bn-3aka, review
+    /// th-1cw7bf). A cut wait can leave a step `unknown`, never `confirmed`
+    /// without its confirmation.
+    #[must_use]
+    pub fn within(&self, share: Duration, launcher_wait: Duration) -> (Self, Duration) {
+        let full = self.longest(launcher_wait);
+        if share >= full {
+            return (*self, launcher_wait);
+        }
+        let f = share.as_secs_f64() / full.as_secs_f64();
+        (
+            Self {
+                freeze_wait: self.freeze_wait.mul_f64(f),
+                kill_wait: self.kill_wait.mul_f64(f),
+                ..*self
+            },
+            launcher_wait.mul_f64(f),
+        )
+    }
 }
 
 /// One cgroup write and its confirmation.
@@ -815,6 +937,11 @@ fn write_one(fd: BorrowedFd<'_>) -> Result<(), i32> {
     }
 }
 
+/// How a step reads a cgroup's `cgroup.events`: [`event`], or a test's
+/// stand-in that fails as the kernel can (review R3 of the recheck of
+/// bn-3aka).
+type Events = dyn Fn(BorrowedFd<'_>, &str) -> io::Result<Option<u64>>;
+
 /// The value of `key` in the cgroup's `cgroup.events`, read now.
 fn event(dir: BorrowedFd<'_>, key: &str) -> io::Result<Option<u64>> {
     let name = c"cgroup.events";
@@ -852,11 +979,18 @@ fn event(dir: BorrowedFd<'_>, key: &str) -> io::Result<Option<u64>> {
     }))
 }
 
-/// Polls `cgroup.events` until `key` reads `want`, within `wait`.
-fn confirm(dir: BorrowedFd<'_>, key: &str, want: u64, within: Duration) -> (Status, i32) {
+/// Polls `cgroup.events` by `events` until `key` reads `want`, within
+/// `wait`.
+fn confirm(
+    events: &Events,
+    dir: BorrowedFd<'_>,
+    key: &str,
+    want: u64,
+    within: Duration,
+) -> (Status, i32) {
     let until = Instant::now() + within;
     loop {
-        match event(dir, key) {
+        match events(dir, key) {
             Ok(Some(v)) if v == want => return (Status::Confirmed, 0),
             Ok(_) => {}
             Err(e) => return (Status::Unknown, errno_of(&e)),
@@ -873,6 +1007,7 @@ fn confirm(dir: BorrowedFd<'_>, key: &str, want: u64, within: Duration) -> (Stat
 #[expect(clippy::too_many_arguments, reason = "the step's parts")]
 fn cgroup_write(
     action: &str,
+    events: &Events,
     fd: BorrowedFd<'_>,
     dir: BorrowedFd<'_>,
     ask: Ask,
@@ -894,17 +1029,16 @@ fn cgroup_write(
     };
     // A cgroup is removed only once no live task is left in it (its
     // launcher removes it when the run's root has ended), so a removed one
-    // is as good as frozen and emptied: its `cgroup.events` is then gone
-    // (ENOENT) through the directory's descriptor, which still names it.
+    // is as good as frozen and emptied ([`cgroup_removed`]).
     let (status, read_errno) = if actuator == Actuator::None {
-        match event(dir, key) {
-            Err(e) if errno_of(&e) == libc::ENOENT => (Status::Confirmed, libc::ENOENT),
+        match events(dir, key) {
+            Err(e) if cgroup_removed(errno_of(&e)) => (Status::Confirmed, errno_of(&e)),
             _ => (Status::Failed, 0),
         }
     } else {
-        match confirm(dir, key, want, within) {
+        match confirm(events, dir, key, want, within) {
             (Status::Confirmed, _) => (Status::Confirmed, 0),
-            (_, libc::ENOENT) => (Status::Confirmed, libc::ENOENT),
+            (_, e) if cgroup_removed(e) => (Status::Confirmed, e),
             (_, e) => (unconfirmed, e),
         }
     };
@@ -922,10 +1056,23 @@ fn cgroup_write(
         "{action} status={} actuator={} errno={errno} launcher_errno={launcher_errno} events_errno={read_errno} removed={} cgroup={cgroup} ms={:.3}",
         status.word(),
         actuator.word(),
-        u8::from(read_errno == libc::ENOENT),
+        u8::from(cgroup_removed(read_errno)),
         w.ms
     ));
     w
+}
+
+/// Whether reading a cgroup's `cgroup.events` through its directory's
+/// descriptor failed with `errno` because the cgroup is removed.
+///
+/// A removed cgroup is empty: cgroup's `rmdir` refuses a populated cgroup
+/// before it removes its node. The file is then gone (`ENOENT`), or, while its node is
+/// being removed, kernfs refuses to open it (`ENODEV`: an open that finds
+/// the node deactivated), which the stop's guest cases met when the
+/// launcher removed the cgroup during the step.
+#[must_use]
+pub const fn cgroup_removed(errno: i32) -> bool {
+    errno == libc::ENOENT || errno == libc::ENODEV
 }
 
 /// What a signalling step knows of one task.
@@ -1185,6 +1332,175 @@ pub fn violation(
     w: &mut dyn Walk,
     slot: u64,
     cg: &Cgroup<'_>,
+    launcher: Option<&mut dyn Launcher>,
+    journal: &mut dyn FnMut(&str),
+) -> Outcome {
+    respond_to(p, w, slot, Some(cg), launcher, journal)
+}
+
+/// The step line of a stop whose procedure skips the response: the
+/// planted stop that only closes admission ([`Procedure::on_stop`]).
+pub const STOP_NOT_DONE: &str = "stop-response status=unknown reason=not-done";
+
+/// Responds to the run in `slot` because the service is stopping
+/// (bn-3aka).
+///
+/// The steps of [`violation`] when the run's cgroup `cg` is known, and
+/// otherwise kill by origin alone, the freeze and `cgroup.kill` journaled
+/// `not-applicable` (a run admitted without its cgroup's descriptors). The
+/// caller has journaled the `STOP` record and synced the journal.
+///
+/// `None`, with [`STOP_NOT_DONE`] journaled, under a planted procedure
+/// that does not respond at a stop.
+pub fn stop(
+    p: &Procedure,
+    w: &mut dyn Walk,
+    slot: u64,
+    cg: Option<&Cgroup<'_>>,
+    launcher: Option<&mut dyn Launcher>,
+    journal: &mut dyn FnMut(&str),
+) -> Option<Outcome> {
+    if p.on_stop == OnStop::Nothing {
+        journal(STOP_NOT_DONE);
+        return None;
+    }
+    Some(respond_to(p, w, slot, cg, launcher, journal))
+}
+
+/// How long one [`kill_again`] may take to confirm.
+pub const KILL_AGAIN_WAIT: Duration = Duration::from_millis(200);
+
+/// How long the service still waits for the runs a stop ended to close
+/// after the last live task of their origins.
+///
+/// Only past [`Procedure::stop_settle`]; a close drains the ring for at
+/// most the collector's close drain (2 s).
+pub const STOP_CLOSE_GRACE: Duration = Duration::from_secs(10);
+
+/// What one [`kill_again`] that acted did.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Again {
+    /// The step.
+    pub tasks: Tasks,
+    /// What the origin still has after it: its live tasks' rows (none when
+    /// the step was confirmed), or the errno of the walk that could not
+    /// tell, which counts as not empty.
+    pub live: Result<Vec<Row>, i32>,
+}
+
+impl Again {
+    /// Whether the origin is not seen empty after the step.
+    #[must_use]
+    pub fn survived(&self) -> bool {
+        self.live.as_ref().map_or(true, |rows| !rows.is_empty())
+    }
+}
+
+/// Kill by origin again for the run in `slot`, which a stop's response
+/// ended and which has not closed (bn-3aka, review th-24hlay).
+///
+/// `None`, and nothing journaled, when a walk sees its origin with no live
+/// task; otherwise the step (`kill-again`, its rows and its line, through
+/// `journal`), which waits at most [`KILL_AGAIN_WAIT`], and what is left
+/// of the origin after it. A walk that fails says nothing of the origin:
+/// the step runs, and the origin counts as not empty.
+pub fn kill_again(
+    p: &Procedure,
+    w: &mut dyn Walk,
+    slot: u64,
+    journal: &mut dyn FnMut(&str),
+) -> Option<Again> {
+    if w.walk(Scope::Run(slot), false)
+        .is_ok_and(|rows| !rows.iter().any(alive))
+    {
+        return None;
+    }
+    let tasks = signal_all(
+        w,
+        Scope::Run(slot),
+        TASK_ROW,
+        "kill-again",
+        "",
+        alive,
+        p.count_errors,
+        KILL_AGAIN_WAIT,
+        journal,
+    );
+    let live = if tasks.status == Status::Confirmed {
+        Ok(Vec::new())
+    } else {
+        w.walk(Scope::Run(slot), false)
+            .map(|rows| rows.into_iter().filter(alive).collect())
+            .map_err(|e| errno_of(&e))
+    };
+    Some(Again { tasks, live })
+}
+
+/// A walk whose signals, and then walks, are forced to fail for a time.
+///
+/// Before `walks_until` every walk fails with `EIO`. Then before
+/// `signals_until` a walk with `kill` set walks without signals instead,
+/// and reports each row as a signal the helper refused (`-EBUSY`,
+/// [`flag::FORCED`]), as the test sensor's `T_SIGNAL_FAIL` does. Only a
+/// procedure with [`Forcing`] set uses it; the service's has none.
+pub struct Forced<'a> {
+    /// The walk.
+    pub inner: &'a mut dyn Walk,
+    /// When the signals work again.
+    pub signals_until: Instant,
+    /// When the walks work again.
+    pub walks_until: Instant,
+}
+
+impl<'a> Forced<'a> {
+    /// `inner` under `forcing`, from `from`, the first response.
+    #[must_use]
+    pub fn new(inner: &'a mut dyn Walk, forcing: &Forcing, from: Instant) -> Self {
+        Self {
+            inner,
+            signals_until: from + forcing.fail_signals,
+            walks_until: from + forcing.fail_walks,
+        }
+    }
+}
+
+impl Walk for Forced<'_> {
+    fn walk(&mut self, scope: Scope, kill: bool) -> io::Result<Vec<Row>> {
+        let now = Instant::now();
+        if now < self.walks_until {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        if !kill || now >= self.signals_until {
+            return self.inner.walk(scope, kill);
+        }
+        let mut rows = self.inner.walk(scope, false)?;
+        for r in &mut rows {
+            r.flags |= flag::SIGNAL | flag::FORCED;
+            r.err = -i64::from(libc::EBUSY);
+        }
+        Ok(rows)
+    }
+}
+
+/// A cgroup step that has no object: the run was admitted without its
+/// cgroup's descriptors.
+fn no_cgroup(action: &str, journal: &mut dyn FnMut(&str)) -> Write {
+    journal(&format!("{action} status=not-applicable reason=no-cgroup"));
+    Write {
+        status: Status::NotApplicable,
+        actuator: Actuator::None,
+        errno: 0,
+        ms: 0.0,
+    }
+}
+
+/// The response's steps (see the module documentation): the cgroup's two
+/// only with `cg`.
+fn respond_to(
+    p: &Procedure,
+    w: &mut dyn Walk,
+    slot: u64,
+    cg: Option<&Cgroup<'_>>,
     mut launcher: Option<&mut dyn Launcher>,
     journal: &mut dyn FnMut(&str),
 ) -> Outcome {
@@ -1198,18 +1514,22 @@ pub fn violation(
     } else {
         Vec::new()
     };
-    let freeze = cgroup_write(
-        "freeze",
-        cg.freeze,
-        cg.dir,
-        Ask::Freeze,
-        &mut launcher,
-        "frozen",
-        1,
-        p.freeze_wait,
-        Status::Unknown,
-        journal,
-    );
+    let freeze = match cg {
+        Some(cg) => cgroup_write(
+            "freeze",
+            &event,
+            cg.freeze,
+            cg.dir,
+            Ask::Freeze,
+            &mut launcher,
+            "frozen",
+            1,
+            p.freeze_wait,
+            Status::Unknown,
+            journal,
+        ),
+        None => no_cgroup("freeze", journal),
+    };
     let kill = match p.kill {
         Kill::Origin => signal_all(
             w,
@@ -1237,18 +1557,22 @@ pub fn violation(
             }
         }
     };
-    let cgroup_kill = cgroup_write(
-        "cgroup-kill",
-        cg.kill,
-        cg.dir,
-        Ask::Kill,
-        &mut launcher,
-        "populated",
-        0,
-        p.kill_wait,
-        Status::Requested,
-        journal,
-    );
+    let cgroup_kill = match cg {
+        Some(cg) => cgroup_write(
+            "cgroup-kill",
+            &event,
+            cg.kill,
+            cg.dir,
+            Ask::Kill,
+            &mut launcher,
+            "populated",
+            0,
+            p.kill_wait,
+            Status::Requested,
+            journal,
+        ),
+        None => no_cgroup("cgroup-kill", journal),
+    };
     let out = Outcome {
         revoke: Status::NotApplicable,
         freeze,
@@ -1407,7 +1731,7 @@ pub fn violation_line(seq: u64, kind: u16, rule: &str, pidfs: u64, ts: u64) -> S
     s
 }
 
-/// Why the service ends a run (bn-1yt3).
+/// Why the service ends a run (bn-1yt3, bn-3aka).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ending {
     /// The live detector found a violation.
@@ -1416,6 +1740,12 @@ pub enum Ending {
     /// connection's serial may be one the detector's table evicted (review
     /// B1 of bn-1yt3), so a violation may be among the run's sends.
     Unjudged,
+    /// The service is stopping, and ends every run it admitted (the user's
+    /// decision of 2026-12-14; bn-3aka).
+    Stopped,
+    /// The journals failed while the service was serving: it ends every
+    /// run it admitted, as at a stop, and exits (review S8 of bn-3aka).
+    JournalFailed,
 }
 
 impl Ending {
@@ -1425,15 +1755,23 @@ impl Ending {
         match self {
             Self::Violation => "violation",
             Self::Unjudged => "unjudged",
+            Self::Stopped => "stopped",
+            Self::JournalFailed => "journal-failed",
         }
     }
+
+    /// Every ending.
+    pub const ALL: [Self; 4] = [
+        Self::Violation,
+        Self::Unjudged,
+        Self::Stopped,
+        Self::JournalFailed,
+    ];
 
     /// The ending of `word` ([`Ending::word`]).
     #[must_use]
     pub fn of_word(word: &[u8]) -> Option<Self> {
-        [Self::Violation, Self::Unjudged]
-            .into_iter()
-            .find(|e| e.word().as_bytes() == word)
+        Self::ALL.into_iter().find(|e| e.word().as_bytes() == word)
     }
 }
 

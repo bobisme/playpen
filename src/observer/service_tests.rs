@@ -244,18 +244,41 @@ fn the_packaged_files_agree_with_the_service_layout() {
     );
 }
 
-/// The unit never kills the service while it waits for its admitted runs
-/// (`TimeoutStopSec=infinity`, and nothing else that bounds its life or
-/// stop), and kills only its own cgroup (bn-j1by, review th-zbpdd7).
+/// The unit does not bound the stop (bn-3aka, the lead's decision of
+/// 2026-12-15): `TimeoutStopSec` is `infinity`, since the service does not
+/// exit while an admitted run's origin has a live task, and a `SIGKILL` at a
+/// timeout would leave that task running unobserved. When every task ends,
+/// the stop still ends within [`STOP_SETTLE`], which covers
+/// [`STOP_RESPONSES`], which the responses share, a margin of one whole
+/// response for what is outside their waits, and two close drains. Nothing
+/// else bounds its life or stop, and it kills only its own cgroup (bn-j1by,
+/// review th-zbpdd7).
 #[test]
-fn the_unit_waits_for_the_runs_and_kills_only_its_own_cgroup() {
+fn the_units_stop_waits_for_the_origins_and_kills_only_its_own_cgroup() {
     let timeout: Vec<&str> = UNIT
         .lines()
         .filter_map(|l| l.strip_prefix("TimeoutStopSec="))
         .collect();
-    assert_eq!(timeout, vec!["infinity"], "the stop waits for every run");
+    assert_eq!(timeout, ["infinity"], "the unit's TimeoutStopSec");
+    let longest = Procedure::SERVICE.longest(super::super::admission::LAUNCHER_WAIT);
+    assert_eq!(longest, Duration::from_millis(5250));
+    let drain = collect::Config::default().close_drain;
+    assert!(
+        STOP_RESPONSES + longest + drain * 2 <= STOP_SETTLE,
+        "the closes after the responses fit the settle: {STOP_RESPONSES:?} + {longest:?} + 2 x {drain:?} > {STOP_SETTLE:?}"
+    );
+    assert!(
+        drain * 2 <= STOP_CLOSE_GRACE,
+        "a close after the last live task fits the grace: 2 x {drain:?} > {STOP_CLOSE_GRACE:?}"
+    );
+    let p = Procedure::SERVICE;
+    assert!(
+        p.forced == respond::Forcing::NONE && p.on_stop == respond::OnStop::Respond,
+        "the service's procedure forces nothing: {p:?}"
+    );
     for key in [
         "TimeoutSec=",
+        "SendSIGKILL=",
         "RuntimeMaxSec=",
         "WatchdogSec=",
         "TimeoutAbortSec=",
@@ -263,7 +286,7 @@ fn the_unit_waits_for_the_runs_and_kills_only_its_own_cgroup() {
     ] {
         assert!(
             !UNIT.lines().any(|l| l.starts_with(key)),
-            "the unit sets {key}, which can end the wait"
+            "the unit sets {key}, which can end the response"
         );
     }
     let modes: Vec<&str> = UNIT
@@ -455,4 +478,260 @@ fn notify_reaches_a_path_and_an_abstract_socket() {
             "{bad:?}"
         );
     }
+}
+
+/// Every asynchronous signal that would end the service is a stop request
+/// (review S7 of bn-3aka: `SIGHUP` once ended it with its runs alive):
+/// blocked, seen pending, and taken as itself; the faults too, sent as a
+/// process would send them (review th-248383), and every real-time signal,
+/// 32 to 64, the C library's own too (review R1 of the recheck). `SIGPIPE`
+/// is not in the set but ignored, nor are `SIGKILL`, `SIGSTOP` and the
+/// signals whose default does nothing, continues or stops. The signals are
+/// raised at a thread of this test's own, whose mask alone changes; it sets
+/// the mask as [`block_stop_signals`] does, which refuses a process with
+/// more than one thread (below).
+#[test]
+fn every_terminating_signal_is_blocked_and_taken_as_a_stop() {
+    let set: Vec<libc::c_int> = stop_signals().collect();
+    let mut want_in = vec![
+        libc::SIGTERM,
+        libc::SIGINT,
+        libc::SIGHUP,
+        libc::SIGQUIT,
+        libc::SIGUSR1,
+        libc::SIGUSR2,
+        libc::SIGALRM,
+        libc::SIGVTALRM,
+        libc::SIGPROF,
+        libc::SIGXCPU,
+        libc::SIGXFSZ,
+        libc::SIGIO,
+        libc::SIGPWR,
+        libc::SIGSTKFLT,
+        libc::SIGABRT,
+        libc::SIGTRAP,
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGFPE,
+        libc::SIGILL,
+        libc::SIGSYS,
+    ];
+    want_in.extend(32..=64);
+    for &sig in &want_in {
+        assert!(set.contains(&sig), "signal {sig} is not a stop signal");
+    }
+    let not = [
+        libc::SIGKILL,
+        libc::SIGSTOP,
+        libc::SIGPIPE,
+        libc::SIGCHLD,
+        libc::SIGCONT,
+        libc::SIGTSTP,
+        libc::SIGTTIN,
+        libc::SIGTTOU,
+        libc::SIGURG,
+        libc::SIGWINCH,
+    ];
+    for sig in not {
+        assert!(!set.contains(&sig), "signal {sig} is a stop signal");
+    }
+    // Signals 1 to 64 are each a stop or one of the few that are not.
+    assert_eq!(set.len() + not.len(), 64, "{set:?}");
+    let taken = std::thread::spawn(|| {
+        block_calling_thread(STOP_MASK).expect("block");
+        // SAFETY: ignoring SIGPIPE, as block_stop_signals does.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        let mask = STOP_MASK;
+        let mut taken = Vec::new();
+        for sig in stop_signals() {
+            assert!(!stop_pending(mask), "a stop pending before signal {sig}");
+            // SAFETY: tgkill sends `sig` to this thread, which blocks it
+            // (raw, as the C libraries' raise may refuse their own).
+            assert_eq!(
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), libc::gettid(), sig) },
+                0,
+                "tgkill {sig}"
+            );
+            assert!(stop_pending(mask), "signal {sig} is not seen pending");
+            taken.push(stop_requested(mask));
+        }
+        assert_eq!(stop_requested(mask), None);
+        // SIGPIPE is ignored, so a sent one is discarded and ends nothing.
+        // SAFETY: raise sends SIGPIPE to this thread; it is ignored.
+        assert_eq!(unsafe { libc::raise(libc::SIGPIPE) }, 0, "raise SIGPIPE");
+        assert!(!stop_pending(mask), "SIGPIPE is pending");
+        taken
+    })
+    .join()
+    .expect("the signals' thread");
+    let want: Vec<Option<libc::c_int>> = set.into_iter().map(Some).collect();
+    assert_eq!(taken, want);
+}
+
+/// The C library's own real-time signals are stops like the others
+/// (review R1 of the recheck of bn-3aka): glibc keeps 32 and 33 and musl
+/// 32 to 34, refused by their `sigaddset` and `sigprocmask`, so a mask set
+/// through them left those signals to end the service at once. In a forked
+/// child, single-threaded as the service is, [`block_stop_signals`] blocks
+/// them: each, sent to the process by the raw `kill` system call, is
+/// pending, not fatal, and taken as itself. The child exits 0; one killed
+/// by a signal fails the test, which runs on both C libraries.
+#[test]
+fn the_c_librarys_own_signals_are_stops_too() {
+    // SAFETY: the child calls only what allocates nothing (open, read,
+    // rt_sig* and kill system calls, _exit).
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+    if pid == 0 {
+        let code = (|| {
+            let Ok(mask) = block_stop_signals() else {
+                return 3;
+            };
+            for sig in [32, 33, 34] {
+                if stop_pending(mask) {
+                    return 4;
+                }
+                // SAFETY: kill sends `sig` to this process, which blocks it.
+                if unsafe { libc::syscall(libc::SYS_kill, libc::getpid(), sig) } != 0 {
+                    return 5;
+                }
+                if !stop_pending(mask) {
+                    return 6;
+                }
+                if stop_requested(mask) != Some(sig) {
+                    return 7;
+                }
+            }
+            0
+        })();
+        // SAFETY: the child never returns.
+        unsafe { libc::_exit(code) };
+    }
+    let mut st = 0;
+    // SAFETY: reaping our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut st, 0) }, pid);
+    assert!(
+        libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        "the child's status {st:#x}: exit {}, killed by signal {}",
+        if libc::WIFEXITED(st) {
+            libc::WEXITSTATUS(st)
+        } else {
+            -1
+        },
+        if libc::WIFSIGNALED(st) {
+            libc::WTERMSIG(st)
+        } else {
+            0
+        }
+    );
+}
+
+/// [`block_stop_signals`] refuses a process with more than one thread
+/// (review R1 of the recheck of bn-3aka): blocking the C library's own
+/// signals is safe only with one, and the mask is the calling thread's.
+/// This test holds a second thread of its own while it asks.
+#[test]
+fn the_stop_signals_are_not_blocked_with_a_second_thread() {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let held = std::thread::spawn(move || {
+        let _ = rx.recv();
+    });
+    assert!(
+        thread_count().is_some_and(|n| n >= 2),
+        "{:?}",
+        thread_count()
+    );
+    let e = block_stop_signals().expect_err("blocked with a second thread");
+    assert!(e.contains("only with one thread"), "{e}");
+    drop(tx);
+    held.join().expect("the held thread");
+}
+
+/// The stop's notifications do not wait (review N3 of bn-3aka): to a
+/// socket nobody reads, `send_now` fails with `WouldBlock` once the queue
+/// is full, where `send` would wait for the reader. It runs on a thread of
+/// its own, so a send that waits fails the test instead of hanging it.
+#[test]
+fn a_stop_notification_to_a_full_socket_does_not_wait() {
+    use std::os::unix::net::UnixDatagram;
+    let path = std::env::temp_dir().join(format!("playpen-notify-full-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let rx = UnixDatagram::bind(&path).expect("bind");
+    let n = Notify::connect(path.as_os_str()).expect("connect");
+    let (tx, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut sent = 0_u32;
+        let r = loop {
+            match n.send_now("STATUS=stopping: waiting for 1 admitted run(s) to close") {
+                Ok(()) if sent < 1_000_000 => sent += 1,
+                other => break other.map_err(|e| e.kind()),
+            }
+        };
+        let _ = tx.send((sent, r));
+    });
+    let (sent, r) = done
+        .recv_timeout(Duration::from_secs(20))
+        .expect("send_now waited for a reader");
+    assert!(sent > 0, "nothing was sent");
+    assert_eq!(
+        r,
+        Err(io::ErrorKind::WouldBlock),
+        "after {sent} notification(s)"
+    );
+    drop(rx);
+    std::fs::remove_file(&path).expect("rm");
+}
+
+/// After a journal failure the stop's `STATUS=` texts keep it in front
+/// (review N6 of bn-3aka); without one they are the texts alone.
+#[test]
+fn a_stop_status_keeps_the_journal_failure_in_front() {
+    assert_eq!(
+        stop_status(None, "stopping: ending 1 admitted run(s)"),
+        "STATUS=stopping: ending 1 admitted run(s)"
+    );
+    assert_eq!(
+        stop_status(Some(28), "stopping: waiting for 1 admitted run(s) to close"),
+        "STATUS=journal failure errno 28; stopping: waiting for 1 admitted run(s) to close"
+    );
+}
+
+/// The service ignores `SIGPIPE` itself (review th-248383), not trusting
+/// the Rust runtime's: in a child that put `SIGPIPE` back to its default,
+/// [`block_stop_signals`] makes a raised `SIGPIPE` end nothing, and the
+/// child exits 0 instead of dying by it. The child calls only what
+/// allocates nothing, as it must after a fork of this multi-threaded test.
+#[test]
+fn the_service_ignores_sigpipe_whatever_it_inherited() {
+    // SAFETY: the child calls signal, raise and _exit and what
+    // block_stop_signals calls, which allocates nothing unless it fails.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+    if pid == 0 {
+        // SAFETY: as above; the child never returns.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            let code = if block_stop_signals().is_ok() && libc::raise(libc::SIGPIPE) == 0 {
+                0
+            } else {
+                3
+            };
+            libc::_exit(code);
+        }
+    }
+    let mut st = 0;
+    // SAFETY: reaping our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut st, 0) }, pid);
+    assert!(
+        libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+        "the child's status {st:#x}: killed by signal {}",
+        if libc::WIFSIGNALED(st) {
+            libc::WTERMSIG(st)
+        } else {
+            0
+        }
+    );
 }

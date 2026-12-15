@@ -45,6 +45,31 @@
 //! (`PLAYPEN_TEST_STOP_BEFORE_VERDICT`). The stand-in service binds the
 //! shared socket in a tree the test makes as the installed service would.
 //!
+//! The stop (bn-3aka): `SIGTERM` to a service with a run open, one of whose
+//! tasks the test moved out of the run's cgroup, ends every task of the
+//! run, the moved one too; the service exits 0, the run's verdict reads
+//! incomplete (`stopped`), and the launcher's report names the stop as its
+//! stop reason. The same check against this binary run as a planted
+//! service that does not respond at a stop (`--planted-service nostop`)
+//! finds the tasks alive.
+//!
+//! Review S5 of bn-3aka: a run its violation's response ended, whose root
+//! the test moved out of the run's cgroup and whose signals are forced to
+//! fail from that response for 15 s (`vsurvive`), keeps a stopped service
+//! up past its 5 s settle, is killed by the stop's retry once the signals
+//! work, and its verdict has its finding and no reason of the stop's (it
+//! reads incomplete for the test's move of the root, a cgroup attach the
+//! evaluator does not translate); the service then exits 0.
+//!
+//! Review th-i1k8ul: a stop whose drain of the ring timed out (forced,
+//! `nodrain`) ends an enrolled run with the unjudged stop record, and the
+//! run reads incomplete for it (`stopped-unjudged`) as well as for the
+//! stop; with a violation queued at the stop it reads violated, by its own
+//! response or with both reasons and the finding, never `stopped` only. The planted service that so timed out writes the plain
+//! record (`unmarked`) and fails the check. The drain's timeout is forced
+//! in the service's procedure: green does not prove the drain can time out
+//! on a real ring, only what follows when it does.
+//!
 //! The service must start single-threaded and the parties are forked, so
 //! this target has no libtest harness, as `guest_admission`.
 
@@ -67,7 +92,7 @@ use playpen::observer::collect::SensorRecord;
 use playpen::observer::journal::{self, Kind, RunId};
 use playpen::observer::load::PIN_DIR;
 use playpen::observer::policy::{self, PolicyDoc};
-use playpen::observer::respond;
+use playpen::observer::respond::{self, Forcing, OnStop, Procedure};
 
 /// The test LSM that refuses one UID's writes to `cgroup.freeze` and
 /// `cgroup.kill` (build/sensor.rs).
@@ -92,7 +117,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 29] = [
+const CASES: [(&str, Case); 33] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -206,10 +231,98 @@ const CASES: [(&str, Case); 29] = [
         "a_root_another_operator_sends_that_is_refused_leaves_an_open_run_clean",
         refused_root_of_another_operator,
     ),
+    (
+        "a_stop_ends_every_task_of_its_runs_and_they_read_incomplete",
+        stop_ends_runs,
+    ),
+    (
+        "a_run_its_violation_ended_is_not_ended_again_by_a_stop",
+        stop_after_violation,
+    ),
+    (
+        "a_task_that_outlives_a_violations_response_keeps_a_stopped_service_up_until_it_ends",
+        stop_after_violation_survivor,
+    ),
+    (
+        "a_stop_whose_drain_timed_out_never_leaves_a_run_reading_stopped_only",
+        stop_undrained,
+    ),
 ];
+
+/// `--planted-service NAME CONFIG`: bn-3aka's planted stops, run as the
+/// service; never returns.
+fn planted_service(args: &[String]) -> ! {
+    // bn-3aka's planted stops: the service, but it does not respond to
+    // the runs it admitted when it is stopped (`nostop`), or responds
+    // also to a run its violation's response has ended (`again`); and
+    // the service with its stop budget spent at once (`nobudget`); the
+    // service with its stop's drain timed out at once (`nodrain`), and so
+    // timed out, writing the plain stop record (`unmarked`, review
+    // th-i1k8ul); the service with short stop bounds and its signals
+    // forced to fail for a while from its first response (`vsurvive`,
+    // review S5).
+    let procedure = match args.get(1).map(String::as_str) {
+        Some("nostop") => Procedure {
+            on_stop: OnStop::Nothing,
+            ..Procedure::SERVICE
+        },
+        Some("again") => Procedure {
+            on_stop: OnStop::Again,
+            ..Procedure::SERVICE
+        },
+        Some("nobudget") => Procedure {
+            stop_budget: Duration::ZERO,
+            ..Procedure::SERVICE
+        },
+        Some("nodrain") => Procedure {
+            forced: Forcing {
+                no_drain: true,
+                ..Forcing::NONE
+            },
+            ..Procedure::SERVICE
+        },
+        Some("unmarked") => Procedure {
+            forced: Forcing {
+                no_drain: true,
+                ..Forcing::NONE
+            },
+            on_stop: OnStop::Unmarked,
+            ..Procedure::SERVICE
+        },
+        Some("vsurvive") => Procedure {
+            stop_budget: Duration::from_secs(2),
+            stop_settle: Duration::from_secs(5),
+            forced: Forcing {
+                fail_signals: Duration::from_secs(VSURVIVE_FAIL),
+                ..Forcing::NONE
+            },
+            ..Procedure::SERVICE
+        },
+        _ => {
+            eprintln!(
+                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive CONFIG"
+            );
+            std::process::exit(2);
+        }
+    };
+    let Some(config) = args.get(2) else {
+        eprintln!(
+            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive CONFIG"
+        );
+        std::process::exit(2);
+    };
+    std::process::exit(playpen::observer::service::serve_planted(
+        Path::new(config),
+        &admission::Rules::SERVICE,
+        procedure,
+    ));
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--planted-service") {
+        planted_service(&args);
+    }
     if args.first().map(String::as_str) == Some("--fake-service") {
         fake_service(&args[1..]);
         return;
@@ -708,6 +821,12 @@ fn hide_boot_id(fake: &std::ffi::CStr, boot_id: &std::ffi::CStr) -> io::Result<(
 /// [`start`]; with `hide_boot`, the service cannot read this boot's ID
 /// ([`hide_boot_id`]; review th-q0gtf2).
 fn start_with(s: &Setup, hide_boot: bool) -> Svc {
+    start_as(s, hide_boot, None)
+}
+
+/// [`start_with`]; with `plant`, this binary as that planted service
+/// (`--planted-service PLANT CONFIG`) instead of the debug binary's.
+fn start_as(s: &Setup, hide_boot: bool, plant: Option<&str>) -> Svc {
     let out = s.dir.join("stdout");
     let err = s.dir.join("stderr");
     let procs = format!("{SVC_CGROUP}/cgroup.procs");
@@ -718,12 +837,22 @@ fn start_with(s: &Setup, hide_boot: bool) -> Svc {
     }
     let fake = std::ffi::CString::new(fake.into_os_string().into_encoded_bytes()).expect("path");
     let boot_id = std::ffi::CString::new(respond::BootId::PATH).expect("path");
+    let mut cmd = plant.map_or_else(
+        || {
+            let mut c = Command::new(PLAYPEN);
+            c.args(["observer", "serve", "--config"]);
+            c
+        },
+        |name| {
+            let mut c = Command::new(std::env::current_exe().expect("this binary"));
+            c.args(["--planted-service", name]);
+            c
+        },
+    );
     // SAFETY: pre_exec writes one file before exec, and with `hide_boot`
     // makes a mount namespace and two mounts.
     let child = unsafe {
-        Command::new(PLAYPEN)
-            .args(["observer", "serve", "--config"])
-            .arg(&s.config)
+        cmd.arg(&s.config)
             .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&out).expect("stdout file"))
@@ -3237,4 +3366,811 @@ fn refused_root_of_another_operator() {
         !status.lines().any(|l| l.starts_with("STRAY ")),
         "the refused root carried an origin:\n{status}"
     );
+}
+
+// ---- case: the stop (bn-3aka) ----
+
+/// The cgroup the test moves a task of the run into: root's, outside the
+/// operator's delegation.
+const STOP_OUT: &str = "/sys/fs/cgroup/obs-stop-out";
+
+/// The PIDs in a cgroup's `cgroup.procs`.
+fn procs_of(cg: &str) -> Vec<libc::pid_t> {
+    std::fs::read_to_string(format!("{cg}/cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.trim().parse().ok())
+        .collect()
+}
+
+/// A process's `comm`.
+fn comm_of(pid: libc::pid_t) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap_or_default()
+        .trim_end()
+        .to_owned()
+}
+
+/// Whether the process of `fd` has exited (its pidfd is readable).
+fn exited(fd: &OwnedFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polling one pidfd without waiting.
+    unsafe { libc::poll(&raw mut p, 1, 0) == 1 }
+}
+
+/// The run's tasks, each with its `comm` and a pidfd taken while it lives.
+type Tasks = Vec<(libc::pid_t, String, OwnedFd)>;
+
+/// Waits until the run in `run_cg` has started its two sleeps, takes a
+/// pidfd of each of its tasks, and moves the first sleep into
+/// [`STOP_OUT`]; the tasks and the moved PID.
+fn stop_tasks(s: &Setup, name: &str, run_cg: &str) -> Result<(Tasks, libc::pid_t), String> {
+    let end = Instant::now() + Duration::from_secs(60);
+    let sleeps = loop {
+        let sleeps: Vec<libc::pid_t> = procs_of(run_cg)
+            .into_iter()
+            .filter(|&p| comm_of(p) == "sleep")
+            .collect();
+        if sleeps.len() == 2 {
+            break sleeps;
+        }
+        if Instant::now() > end {
+            return Err(format!(
+                "{name}: the run did not start its two sleeps: {:?}; status log:\n{}",
+                procs_of(run_cg),
+                s.status_log()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let tasks: Tasks = procs_of(run_cg)
+        .into_iter()
+        .map(|p| (p, comm_of(p), pidfd_open(p)))
+        .collect();
+    std::fs::write(format!("{STOP_OUT}/cgroup.procs"), sleeps[0].to_string())
+        .map_err(|e| format!("move {} out: {e}", sleeps[0]))?;
+    if !procs_of(STOP_OUT).contains(&sleeps[0]) {
+        return Err(format!(
+            "{name}: {} did not leave the run's cgroup",
+            sleeps[0]
+        ));
+    }
+    show(&format!(
+        "{name}: the run's tasks {:?}; {} moved to {STOP_OUT}",
+        tasks.iter().map(|(p, c, _)| (p, c)).collect::<Vec<_>>(),
+        sleeps[0]
+    ));
+    Ok((tasks, sleeps[0]))
+}
+
+/// Sends the service `SIGTERM` and waits up to 90 s for it to exit; its
+/// exit code and how long it took.
+fn sigterm_and_wait(svc: &mut Svc) -> (Option<i32>, Duration) {
+    let pid = svc.child.as_ref().expect("the service").id();
+    let t = Instant::now();
+    // SAFETY: a signal to our own child, not yet reaped.
+    check(
+        unsafe { libc::kill(libc::pid_t::try_from(pid).expect("pid"), libc::SIGTERM) },
+        "kill",
+    );
+    let end = Instant::now() + Duration::from_secs(90);
+    loop {
+        let child = svc.child.as_mut().expect("the service");
+        if let Some(st) = child.try_wait().expect("try_wait") {
+            svc.child = None;
+            return (st.code(), t.elapsed());
+        }
+        if Instant::now() > end {
+            return (None, t.elapsed());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs `sh -c 'sleep 1000 & sleep 1000'` under a fresh service (`plant`:
+/// a planted one), moves the first `sleep` out of the run's cgroup into
+/// [`STOP_OUT`], stops the service with `SIGTERM`, and checks, in this
+/// order: every task of the run (each held by a pidfd taken before the
+/// stop) has ended, the moved one too; the service exited 0, its status
+/// log ending `EXIT ok`; then what [`stop_evidence`] checks. `Err` names
+/// the first that does not hold.
+fn stop_check(name: &str, plant: Option<&str>) -> Result<String, String> {
+    let s = Setup::new(name);
+    let mut svc = start_as(&s, false, plant);
+    if !Path::new(STOP_OUT).exists() {
+        std::fs::create_dir(STOP_OUT).map_err(|e| format!("mkdir {STOP_OUT}: {e}"))?;
+    }
+    let run_cg = format!("{OP_CGROUP}/run");
+    let rep = s.op().join(format!("{name}.json"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "sleep 1000 & sleep 1000"],
+        Io::default(),
+        &err,
+    );
+    let (tasks, moved) = match stop_tasks(&s, name, &run_cg) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(e);
+        }
+    };
+    let (code, took) = sigterm_and_wait(&mut svc);
+    let alive: Vec<(libc::pid_t, String)> = tasks
+        .iter()
+        .filter(|(_, _, fd)| !exited(fd))
+        .map(|(p, c, _)| (*p, c.clone()))
+        .collect();
+    show(&format!(
+        "{name}: the service exited {code:?} {took:?} after SIGTERM; alive: {alive:?}; stdout:\n{}\nstderr:\n{}",
+        std::fs::read_to_string(&svc.out)
+            .unwrap_or_default()
+            .trim_end(),
+        svc.stderr().trim_end()
+    ));
+    // What a planted service left is killed here, so the launcher ends.
+    for (_, _, fd) in &tasks {
+        // SAFETY: pidfd_send_signal on a pidfd this process holds.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            );
+        }
+    }
+    let launcher = wait(&mut c, Duration::from_secs(120));
+    show(&format!(
+        "{name}: playpen exit {launcher}; stderr:\n{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    if !alive.is_empty() {
+        return Err(format!(
+            "tasks of the run survived the stop: {alive:?} ({moved} was moved out of its cgroup)"
+        ));
+    }
+    if code != Some(0) {
+        return Err(format!("the service exited {code:?}, not 0"));
+    }
+    let what = stop_evidence(&s, &rep, moved)?;
+    Ok(format!(
+        "the service exited 0 {took:?} after SIGTERM; {what}"
+    ))
+}
+
+/// After a stop that ended the run: the status log ends `EXIT ok`; the
+/// launcher's report names the stop as its stop reason and its verdict is
+/// incomplete with `stopped` among its reasons, as the service's verdict
+/// file is; the run's journal holds the stop's record before any step of
+/// the response, then the four steps confirmed, and a row that signalled
+/// `moved` with 0, and closes; the status log has the `RESPOND …
+/// why=stopped` line, notified, latched and synced.
+fn stop_evidence(s: &Setup, rep: &Path, moved: libc::pid_t) -> Result<String, String> {
+    let log = s.status_log();
+    if log.lines().last() != Some("EXIT ok") {
+        return Err(format!("the status log does not end EXIT ok:\n{log}"));
+    }
+    let r = report(rep);
+    show(&format!("observer {}", r["native"]["observer"]));
+    if r["stop_reason"]
+        != "the observer service was stopped and ended the run (native.observer.response)"
+    {
+        return Err(format!("the stop reason: {}", r["stop_reason"]));
+    }
+    let reasons = reasons_of(&r);
+    if r["native"]["observer"]["verdict"] != "incomplete" || !reasons.iter().any(|w| w == "stopped")
+    {
+        return Err(format!(
+            "the verdict {} {reasons:?} is not incomplete for the stop",
+            r["native"]["observer"]["verdict"]
+        ));
+    }
+    let run = run_of(&r);
+    let verdict = s.verdict(run);
+    if !verdict_line(&verdict).starts_with(&format!("VERDICT run={run} class=incomplete ")) {
+        return Err(format!("the service's verdict: {verdict}"));
+    }
+    let scan = closed(s, run);
+    let stop_at = scan
+        .records
+        .iter()
+        .position(|x| x.kind == Kind::Stop && x.payload == journal::STOP_ENDED)
+        .ok_or("no STOP record of the stop in the run's journal")?;
+    if scan.records[..stop_at]
+        .iter()
+        .any(|x| x.kind == Kind::Respond)
+    {
+        return Err("a response step before the stop's record".into());
+    }
+    let steps: Vec<String> = scan.records[stop_at..]
+        .iter()
+        .filter(|x| x.kind == Kind::Respond)
+        .map(|x| String::from_utf8_lossy(&x.payload).into_owned())
+        .collect();
+    for step in [
+        "revoke status=not-applicable ",
+        "freeze status=confirmed actuator=service ",
+        "kill-by-origin status=confirmed ",
+        "cgroup-kill status=confirmed ",
+    ] {
+        if !steps.iter().any(|l| l.starts_with(step)) {
+            return Err(format!("no step {step:?} after the stop: {steps:#?}"));
+        }
+    }
+    let rows = steps.iter().filter(|l| l.starts_with("kill-task ")).count();
+    let moved_row = format!(" pid={moved} ");
+    if !steps
+        .iter()
+        .any(|l| l.starts_with("kill-task ") && l.contains(&moved_row) && l.contains(" err=0 "))
+    {
+        return Err(format!(
+            "no row signalled the moved task {moved} with 0: {steps:#?}"
+        ));
+    }
+    let responded = log
+        .lines()
+        .find(|l| l.starts_with(&format!("RESPOND admitted={run} ")))
+        .ok_or_else(|| format!("no RESPOND line for run {run}:\n{log}"))?;
+    if !responded.contains(" why=stopped latched=1 synced=1 dropped=0 notified=1 ") {
+        return Err(format!("the RESPOND line: {responded}"));
+    }
+    Ok(format!("{rows} task rows; {responded}"))
+}
+
+/// The stop's check passes against the service and fails against the
+/// planted service that does not respond at a stop: its tasks live.
+fn stop_ends_runs() {
+    match stop_check("stop", None) {
+        Ok(what) => show(&format!("stop: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+    remove_pins();
+    match stop_check("nostop", Some("nostop")) {
+        Ok(what) => {
+            panic!("the planted stop passed the check, which therefore catches nothing: {what}")
+        }
+        Err(e) => {
+            show(&format!("nostop: caught: {e}"));
+            assert!(
+                e.contains("survived the stop"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir(STOP_OUT);
+}
+
+/// A run's root, as the operator, PID 1 of a new PID namespace: on `go` it
+/// appends one byte to `file`, a write its empty policy forbids, and then
+/// sleeps until it is killed.
+fn violating_root(file: &Path) -> Party {
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let file = file.to_owned();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            say(&b_w, "parked");
+            if line_of(&a_r) != "go" {
+                return 3;
+            }
+            let _ = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .and_then(|mut f| io::Write::write_all(&mut f, b"x"));
+            say(&b_w, "wrote");
+            std::thread::sleep(Duration::from_secs(600));
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let p = Party {
+        pid,
+        from: b_r,
+        to: a_w,
+    };
+    assert_eq!(line_of(&p.from), "parked");
+    p
+}
+
+/// Waits up to `limit` for `fd`'s process to exit.
+fn exits_within(fd: &OwnedFd, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    while !exited(fd) {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+/// Under a fresh service (`plant`: a planted one), an enrolled run whose
+/// root makes a forbidden write: the violation's response ends the root,
+/// which the test does not reap yet, so the run stays open; then
+/// `SIGTERM`. The check: the stop adds nothing to that run: no stop record
+/// in its journal, one `RESPOND` line for it (`why=violation`), and the
+/// service's count of runs ended already is 1; the service still runs 2 s
+/// after the stop (the run is open), and once the root is reaped it exits
+/// 0, its status log ending `EXIT ok`, and the run reads violated.
+///
+/// With `queued`, the `SIGTERM` comes as soon as the root says it wrote,
+/// not after the violation's `RESPOND` line (review th-i1k8ul): the
+/// violation may still be in the ring when the stop comes, and must be
+/// judged as the run's all the same.
+fn stop_after_violation_check(
+    name: &str,
+    plant: Option<&str>,
+    queued: bool,
+) -> Result<String, String> {
+    let s = Setup::new(name);
+    let mut svc = start_as(&s, false, plant);
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let target = s.op().join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let root = violating_root(&target);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    show(&format!("{name}: ENROLL: {reply}"));
+    let run = reply
+        .strip_prefix("enrolled ")
+        .and_then(|r| u64::from_str_radix(r, 16).ok())
+        .map_or_else(|| panic!("{reply}; service: {}", svc.stderr()), RunId);
+    say(&root.to, "go");
+    let pid = libc::pid_t::try_from(svc.child.as_ref().expect("the service").id()).expect("pid");
+    if queued {
+        // The root says it wrote, unless the response killed it first.
+        let said = line_of(&root.from);
+        // SAFETY: a signal to our own child, not yet reaped.
+        check(unsafe { libc::kill(pid, libc::SIGTERM) }, "kill");
+        show(&format!("{name}: SIGTERM after the root said {said:?}"));
+    }
+    let reap = || {
+        // SAFETY: reaping our own child.
+        unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+    };
+    if !exits_within(&root_fd, Duration::from_secs(10)) {
+        // SAFETY: our own child, not reaped.
+        unsafe { libc::kill(root.pid, libc::SIGKILL) };
+        reap();
+        return Err(format!(
+            "the violation's response did not end the root; status log:\n{}",
+            s.status_log()
+        ));
+    }
+    let violated = format!("RESPOND admitted={run} ");
+    let end = Instant::now() + Duration::from_secs(10);
+    while !s.status_log().lines().any(|l| l.starts_with(&violated)) {
+        assert!(Instant::now() < end, "no RESPOND line:\n{}", s.status_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !queued {
+        // SAFETY: a signal to our own child, not yet reaped.
+        check(unsafe { libc::kill(pid, libc::SIGTERM) }, "kill");
+    }
+    std::thread::sleep(Duration::from_secs(2));
+    let early = svc
+        .child
+        .as_mut()
+        .expect("the service")
+        .try_wait()
+        .expect("try_wait");
+    reap();
+    let (code, took) = sigterm_and_wait(&mut svc);
+    let log = s.status_log();
+    let out = std::fs::read_to_string(&svc.out).unwrap_or_default();
+    show(&format!(
+        "{name}: exited {early:?} 2 s after SIGTERM; then {code:?} {took:?} after the reap; stdout:\n{}\nstatus log:\n{log}",
+        out.trim_end()
+    ));
+    if early.is_some() {
+        return Err(format!("the service exited {early:?} with the run open"));
+    }
+    if code != Some(0) || log.lines().last() != Some("EXIT ok") {
+        return Err(format!("the service exited {code:?}: {}", svc.stderr()));
+    }
+    let scan = closed(&s, run);
+    if scan
+        .records
+        .iter()
+        .any(|x| x.kind == Kind::Stop && x.payload == journal::STOP_ENDED)
+    {
+        return Err(
+            "the stop ended again a run its violation's response had ended: a stop record".into(),
+        );
+    }
+    let responds: Vec<&str> = log.lines().filter(|l| l.starts_with(&violated)).collect();
+    if responds.len() != 1 || !responds[0].contains(" why=violation ") {
+        return Err(format!(
+            "the stop ended again a run its violation's response had ended: {responds:#?}"
+        ));
+    }
+    if !out.contains("ended by their own response already 1") {
+        return Err(format!("stdout: {out}"));
+    }
+    let verdict = s.verdict(run);
+    if !verdict_line(&verdict).starts_with(&format!("VERDICT run={run} class=violated ")) {
+        return Err(format!("the service's verdict: {verdict}"));
+    }
+    let _ = std::fs::remove_dir(&cg);
+    Ok(format!("{}; {}", responds[0], verdict_line(&verdict)))
+}
+
+/// The check passes against the service, and against it with its stop
+/// budget spent at once (review th-908ale: the run is not stopped then
+/// either), and fails against the planted service that responds at a stop
+/// also to a run its violation's response has ended.
+fn stop_after_violation() {
+    match stop_after_violation_check("stopviol", None, false) {
+        Ok(what) => show(&format!("stopviol: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+    remove_pins();
+    match stop_after_violation_check("stopspent", Some("nobudget"), false) {
+        Ok(what) => show(&format!("stopspent: {what}")),
+        Err(e) => panic!("the service with its budget spent: {e}"),
+    }
+    remove_pins();
+    for i in 0..3 {
+        match stop_after_violation_check(&format!("stopqueued{i}"), None, true) {
+            Ok(what) => show(&format!("stopqueued{i}: {what}")),
+            Err(e) => panic!("a violation queued at the stop: {e}"),
+        }
+        remove_pins();
+    }
+    match stop_after_violation_check("stopagain", Some("again"), false) {
+        Ok(what) => {
+            panic!("the planted stop passed the check, which therefore catches nothing: {what}")
+        }
+        Err(e) => {
+            show(&format!("stopagain: caught: {e}"));
+            assert!(
+                e.contains("ended again"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
+}
+
+/// How long the `vsurvive` plant forces signals to fail, from its first
+/// response: past its settle (5 s) after a stop that follows that response.
+const VSURVIVE_FAIL: u64 = 15;
+
+/// Review S5 of bn-3aka: a run its violation's response ended, a task of
+/// which outlives that response, stays in the stop's retries. Under the
+/// planted `vsurvive` service, an enrolled [`violating_root`] that the
+/// test moved out of the run's cgroup into [`STOP_OUT`] (so the
+/// response's cgroup steps miss it) makes its forbidden write; its kill
+/// by origin fails, forced, and the root lives. Then `SIGTERM`. The check:
+/// 8 s after the stop, past the settle, the root and the service live;
+/// the root ends once the signals work again, no sooner than
+/// [`VSURVIVE_FAIL`] - 1 s after the root was told to write (the forced
+/// window counts from the response's start, after that), by the stop's
+/// retry (the run's `RESPOND-AGAIN` lines go from `failed` to
+/// `confirmed`); once it is reaped the service exits 0, `EXIT ok`; the
+/// journal holds no stop record, and the verdict has the finding and no
+/// reason of the stop's: the root's move out of its cgroup (kind 70, not
+/// translated) is its one reason, so it reads incomplete, not violated.
+/// For [`stop_after_violation_survivor_check`]: a [`violating_root`]
+/// enrolled on `svc` in a cgroup of its own, then moved out of it into
+/// [`STOP_OUT`]; the cgroup, the root, its pidfd and its run.
+fn violator_moved_out(s: &Setup, svc: &Svc, name: &str) -> (String, Party, OwnedFd, RunId) {
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let target = s.op().join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let root = violating_root(&target);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root(s, &root_fd, &cg);
+    show(&format!("{name}: ENROLL: {reply}"));
+    let run = reply
+        .strip_prefix("enrolled ")
+        .and_then(|r| u64::from_str_radix(r, 16).ok())
+        .map_or_else(|| panic!("{reply}; service: {}", svc.stderr()), RunId);
+    std::fs::write(format!("{STOP_OUT}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root out of its run's cgroup");
+    (cg, root, root_fd, run)
+}
+
+fn stop_after_violation_survivor_check(name: &str, plant: &str) -> Result<String, String> {
+    let s = Setup::new(name);
+    let mut svc = start_as(&s, false, Some(plant));
+    if !Path::new(STOP_OUT).exists() {
+        std::fs::create_dir(STOP_OUT).map_err(|e| format!("mkdir {STOP_OUT}: {e}"))?;
+    }
+    let (cg, root, root_fd, run) = violator_moved_out(&s, &svc, name);
+    let reap = || {
+        // SAFETY: ending and reaping our own child.
+        unsafe {
+            libc::kill(root.pid, libc::SIGKILL);
+            libc::waitpid(root.pid, std::ptr::null_mut(), 0);
+        }
+    };
+    say(&root.to, "go");
+    let go = Instant::now(); // Before the response's start: the window's.
+    let violated = format!("RESPOND admitted={run} ");
+    let end = Instant::now() + Duration::from_secs(15);
+    while !s.status_log().lines().any(|l| l.starts_with(&violated)) {
+        if Instant::now() > end {
+            reap();
+            return Err(format!("no RESPOND line:\n{}", s.status_log()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let responded = Instant::now();
+    let pid = libc::pid_t::try_from(svc.child.as_ref().expect("the service").id()).expect("pid");
+    // SAFETY: a signal to our own child, not yet reaped.
+    check(unsafe { libc::kill(pid, libc::SIGTERM) }, "kill");
+    let t = Instant::now();
+    let mut service = None;
+    while t.elapsed() < Duration::from_secs(8) && service.is_none() && !exited(&root_fd) {
+        service = svc
+            .child
+            .as_mut()
+            .expect("the service")
+            .try_wait()
+            .expect("try_wait");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let root_early = exited(&root_fd);
+    show(&format!(
+        "{name}: 8 s after SIGTERM: root ended {root_early}, service exited {service:?}; stderr: {}",
+        svc.stderr().trim_end()
+    ));
+    if let Some(st) = service {
+        svc.child = None;
+        reap();
+        return Err(format!(
+            "the service exited {st:?} {:?} after SIGTERM while the root lived: {}",
+            t.elapsed(),
+            svc.stderr()
+        ));
+    }
+    if root_early {
+        reap();
+        return Err(format!(
+            "the forced failure did not hold: the root ended {:?} after the violation's response",
+            responded.elapsed()
+        ));
+    }
+    let ended = exits_within(&root_fd, Duration::from_secs(VSURVIVE_FAIL + 10));
+    let ended_at = go.elapsed();
+    reap();
+    if !ended {
+        return Err(format!(
+            "the root lived on past the forced failure: {}",
+            svc.stderr()
+        ));
+    }
+    let (code, took) = sigterm_and_wait(&mut svc);
+    let log = s.status_log();
+    let out = std::fs::read_to_string(&svc.out).unwrap_or_default();
+    show(&format!(
+        "{name}: the root ended {ended_at:?} after go, the RESPOND line seen {:?} after go; the service exited {code:?} {took:?} after the reap; stdout:\n{}",
+        responded.duration_since(go),
+        out.trim_end()
+    ));
+    if ended_at < Duration::from_secs(VSURVIVE_FAIL - 1) {
+        return Err(format!(
+            "the root ended {ended_at:?} after go, inside the forced failure"
+        ));
+    }
+    if code != Some(0) || log.lines().last() != Some("EXIT ok") {
+        return Err(format!("the service exited {code:?}: {}", svc.stderr()));
+    }
+    let what = violated_survivor_evidence(&s, run, &log, &out)?;
+    let _ = std::fs::remove_dir(&cg);
+    Ok(format!("the root ended {ended_at:?} after go; {what}"))
+}
+
+/// What [`stop_after_violation_survivor_check`] checks once the service
+/// has exited: the run's retries went from `failed` to `confirmed`, its
+/// journal holds no stop record, the stop counted it as ended already,
+/// and its verdict has its finding and no reason of the stop's.
+fn violated_survivor_evidence(
+    s: &Setup,
+    run: RunId,
+    log: &str,
+    out: &str,
+) -> Result<String, String> {
+    let again = format!("RESPOND-AGAIN admitted={run} ");
+    let retries: Vec<&str> = log.lines().filter(|l| l.starts_with(&again)).collect();
+    if !retries
+        .first()
+        .is_some_and(|l| l.contains(" kill_by_origin=failed "))
+        || !retries
+            .last()
+            .is_some_and(|l| l.contains(" kill_by_origin=confirmed "))
+    {
+        return Err(format!("the retries: {retries:#?}"));
+    }
+    let scan = closed(s, run);
+    if scan.records.iter().any(|x| x.kind == Kind::Stop) {
+        return Err("a stop record in a run its violation's response had ended".into());
+    }
+    if !out.contains("ended by their own response already 1") {
+        return Err(format!("stdout: {out}"));
+    }
+    let verdict = s.verdict(run);
+    // The test's move of the root out of its cgroup is a cgroup attach of
+    // the origin (kind 70), which the evaluator does not translate, so the
+    // run reads incomplete for it, with its finding: the stop adds no
+    // reason of its own (no `stopped`), as for a run it did not end.
+    let want =
+        format!("VERDICT run={run} class=incomplete findings=1 reasons=untranslated-kind-70");
+    if verdict_line(&verdict) != want {
+        return Err(format!("the service's verdict: {verdict}"));
+    }
+    Ok(format!(
+        "{} retries; {}",
+        retries.len(),
+        verdict_line(&verdict)
+    ))
+}
+
+fn stop_after_violation_survivor() {
+    match stop_after_violation_survivor_check("vsurvive", "vsurvive") {
+        Ok(what) => show(&format!("vsurvive: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+    let _ = std::fs::remove_dir(STOP_OUT);
+}
+
+/// Review th-i1k8ul, the lead's decision of 2026-12-15: a stop whose drain
+/// of the ring timed out (forced, `plant` `nodrain`) ends an enrolled run
+/// (its root [`violating_root`]) with the unjudged stop record. Without
+/// `violate`, `SIGTERM` comes before the root writes: the run must read
+/// incomplete for the stop and for the unjudged stop (`stopped-unjudged`),
+/// its journal holding [`journal::STOP_UNJUDGED`]. With `violate`, the root
+/// writes, a violation, and `SIGTERM` follows at once, so the violating
+/// record may still be in the ring: the run reads violated with no stop
+/// record (its own response ended it), or violated with both reasons and
+/// the finding, the send judged from the journal (decision S1 on the
+/// independent review). Either way it never reads `stopped` only. The service exits
+/// 0 once the root is reaped. `Err` names what does not hold.
+fn stop_undrained_check(name: &str, plant: Option<&str>, violate: bool) -> Result<String, String> {
+    let s = Setup::new(name);
+    let mut svc = start_as(&s, false, plant);
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let target = s.op().join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let root = violating_root(&target);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    let run = reply
+        .strip_prefix("enrolled ")
+        .and_then(|r| u64::from_str_radix(r, 16).ok())
+        .map_or_else(|| panic!("{reply}; service: {}", svc.stderr()), RunId);
+    let pid = libc::pid_t::try_from(svc.child.as_ref().expect("the service").id()).expect("pid");
+    if violate {
+        say(&root.to, "go");
+        let said = line_of(&root.from);
+        show(&format!("{name}: SIGTERM after the root said {said:?}"));
+    }
+    // SAFETY: a signal to our own child, not yet reaped.
+    check(unsafe { libc::kill(pid, libc::SIGTERM) }, "kill");
+    let ended = exits_within(&root_fd, Duration::from_secs(10));
+    // SAFETY: our own child; killed if the stop did not end it, then reaped.
+    unsafe {
+        if !ended {
+            libc::kill(root.pid, libc::SIGKILL);
+        }
+        libc::waitpid(root.pid, std::ptr::null_mut(), 0);
+    }
+    if !ended {
+        return Err(format!("the stop did not end the root: {}", svc.stderr()));
+    }
+    let (code, took) = sigterm_and_wait(&mut svc);
+    let out = std::fs::read_to_string(&svc.out).unwrap_or_default();
+    let log = s.status_log();
+    let _ = std::fs::remove_dir(&cg);
+    if code != Some(0) || log.lines().last() != Some("EXIT ok") {
+        return Err(format!(
+            "the service exited {code:?} {took:?} after the reap: {}",
+            svc.stderr()
+        ));
+    }
+    let scan = closed(&s, run);
+    let stops: Vec<Vec<u8>> = scan
+        .records
+        .iter()
+        .filter(|x| x.kind == Kind::Stop)
+        .map(|x| x.payload.clone())
+        .collect();
+    let verdict = s.verdict(run);
+    let line = verdict_line(&verdict).to_owned();
+    show(&format!(
+        "{name}: stop records {:?}; {line}; stdout:\n{}",
+        stops
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect::<Vec<_>>(),
+        out.trim_end()
+    ));
+    let reasons = line
+        .split(' ')
+        .find_map(|w| w.strip_prefix("reasons="))
+        .unwrap_or_default();
+    if reasons == "stopped" {
+        return Err(format!(
+            "the run reads stopped only, its unjudged stop unmarked: {line}"
+        ));
+    }
+    let unjudged = reasons.split(',').any(|r| r == "stopped")
+        && reasons.split(',').any(|r| r == "stopped-unjudged")
+        && stops == [journal::STOP_UNJUDGED.to_vec()];
+    let violated = line.contains(" class=violated ");
+    let own = violated && stops.is_empty();
+    let found = !line.contains(" findings=0 ");
+    // With the violating send judged from the journal, the finding decides
+    // (the lead's decision S1 on the independent review of bn-3aka, which
+    // changed this from incomplete on purpose).
+    let ok = if violate {
+        own || (unjudged && violated && found)
+    } else {
+        unjudged && line.contains(" class=incomplete ") && !found
+    };
+    if !ok {
+        return Err(format!("the verdict: {line}; stop records: {stops:?}"));
+    }
+    if !own && !out.contains("the ring was not read to the stop") {
+        return Err(format!("stdout: {out}"));
+    }
+    Ok(line)
+}
+
+/// [`stop_undrained_check`] passes against the service with its drain
+/// timed out, a violation queued at the stop three times too, and fails
+/// against the planted service that so timed out writes the plain stop
+/// record.
+fn stop_undrained() {
+    match stop_undrained_check("undrained", Some("nodrain"), false) {
+        Ok(what) => show(&format!("undrained: {what}")),
+        Err(e) => panic!("the service, its drain timed out: {e}"),
+    }
+    remove_pins();
+    for i in 0..3 {
+        match stop_undrained_check(&format!("undrainedq{i}"), Some("nodrain"), true) {
+            Ok(what) => show(&format!("undrainedq{i}: {what}")),
+            Err(e) => panic!("a violation queued at a stop whose drain timed out: {e}"),
+        }
+        remove_pins();
+    }
+    match stop_undrained_check("unmarked", Some("unmarked"), false) {
+        Ok(what) => {
+            panic!("the planted stop passed the check, which therefore catches nothing: {what}")
+        }
+        Err(e) => {
+            show(&format!("unmarked: caught: {e}"));
+            assert!(
+                e.contains("stopped only"),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
 }

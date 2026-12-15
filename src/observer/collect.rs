@@ -1905,6 +1905,27 @@ impl Collector {
         )
     }
 
+    /// Appends the stop's record to the journal of the run on `slot`: a
+    /// [`Kind::Stop`] holding [`journal::STOP_ENDED`], or with `unjudged`
+    /// [`journal::STOP_UNJUDGED`], journaled before the stopping service
+    /// ends the run (bn-3aka). Whether it is in the journal's buffer, to be
+    /// written.
+    pub fn stop_run(&mut self, slot: u64, unjudged: bool) -> bool {
+        let Some(r) = self.open.get(&slot) else {
+            return false;
+        };
+        let id = r.id;
+        let payload = if unjudged {
+            journal::STOP_UNJUDGED
+        } else {
+            journal::STOP_ENDED
+        };
+        matches!(
+            self.journals.append(id, Kind::Stop, payload),
+            Ok(journal::Appended::Buffered)
+        )
+    }
+
     /// Writes the journal of the run on `slot` out and syncs it: whether
     /// every record appended so far is durable.
     pub fn sync(&mut self, slot: u64) -> bool {
@@ -2097,6 +2118,15 @@ impl Collector {
         self.check(src, now);
         turn.checks += 1;
         turn
+    }
+
+    /// At a stop, before the runs are judged and ended (bn-3aka, review
+    /// th-i1k8ul): reads the ring until every record reserved before this
+    /// call has been read, for at most the close drain; `true` when it did.
+    /// So an event that came before the stop, a violation too, is judged
+    /// as the run's, not journaled unjudged after the stop's response.
+    pub fn drain_at_stop(&mut self, src: &mut dyn Source, now: Instant) -> bool {
+        self.drain_to(src, now, self.cfg.close_drain)
     }
 
     /// Reads the ring until the consumer reaches the producer position read

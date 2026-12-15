@@ -34,7 +34,10 @@
 //! - any `GAP`, whatever its reason: the journal's own (`COALESCED` and
 //!   `REFUSED` included), the collector's (16 to 27), or one no version
 //!   names; any `RESUME`, `EPOCHLOST`, `STOP`, `REJECT`, `ISOLATE`,
-//!   `HELPER-UNREADABLE` or `JOURNAL-FAIL`. The sequence numbers inside a
+//!   `HELPER-UNREADABLE` or `JOURNAL-FAIL`. A `STOP` that says the stopping
+//!   service ended the run (`stopped`, bn-3aka) makes it incomplete too,
+//!   though it then closes: the run was not seen to end by itself. The
+//!   sequence numbers inside a
 //!   `REJECT`'s record are never counted as seen;
 //! - a counter snapshot with a loss counter above its value in `OPEN` (the
 //!   sensor's counters are the slot's totals, kept across the runs that
@@ -1335,8 +1338,20 @@ pub enum Reason {
     Resume,
     /// An `EPOCHLOST`.
     EpochLost,
-    /// A `STOP`.
+    /// A `STOP` with no payload: the run was open when the collector
+    /// stopped.
     Stop,
+    /// A `STOP` holding [`journal::STOP_ENDED`]: the stopping service ended
+    /// the run (bn-3aka), so it was not seen to end by itself. It does not
+    /// hide a finding: a run with findings and no reason but the stop's
+    /// (this, and [`Reason::StopUnjudged`]) reads violated, both listed.
+    Stopped,
+    /// A `STOP` holding [`journal::STOP_UNJUDGED`]: the stopping service
+    /// ended the run before its drain read every event reserved before the
+    /// stop, so the live detector did not judge them all (review th-i1k8ul).
+    /// It comes with [`Reason::Stopped`]. The verdict judges them from the
+    /// journal: with no finding the run reads incomplete, with one violated.
+    StopUnjudged,
     /// A `REJECT`.
     Reject,
     /// A `HELPER-UNREADABLE`.
@@ -1439,6 +1454,8 @@ impl std::fmt::Display for Reason {
             Self::Resume => f.write_str("resume"),
             Self::EpochLost => f.write_str("epoch-lost"),
             Self::Stop => f.write_str("stopped-open"),
+            Self::Stopped => f.write_str("stopped"),
+            Self::StopUnjudged => f.write_str("stopped-unjudged"),
             Self::Reject => f.write_str("reject"),
             Self::HelperUnreadable => f.write_str("helper-unreadable"),
             Self::JournalFail => f.write_str("journal-fail"),
@@ -1737,12 +1754,29 @@ pub fn evaluate_journal(
     for w in status.named.get(&run).into_iter().flatten() {
         why.why(Reason::Status(w.clone()));
     }
-    let class = if !why.list.is_empty() {
-        Class::Incomplete
-    } else if findings.is_empty() {
-        Class::Clean
-    } else {
+    // A stop the service made ends the run, and cannot undo a violation
+    // seen before it: the findings decide, the stop's reasons listed
+    // (bn-3aka). An unjudged stop is one of them: it says the live
+    // detector had not judged every event when the stop's record was
+    // written, and this verdict is written from the whole journal, so
+    // those events are judged here (the lead's decision S1 on the
+    // independent review of bn-3aka). Any other reason leaves the run
+    // incomplete.
+    let only_stopped = why.more == 0
+        && why
+            .list
+            .iter()
+            .all(|r| matches!(r, Reason::Stopped | Reason::StopUnjudged));
+    let class = if findings.is_empty() {
+        if why.list.is_empty() {
+            Class::Clean
+        } else {
+            Class::Incomplete
+        }
+    } else if only_stopped {
         Class::Violated
+    } else {
+        Class::Incomplete
     };
     Verdict {
         run,
@@ -2479,6 +2513,11 @@ fn check_journal(
             Kind::Isolate => why.why(Reason::Isolate),
             Kind::Resume => why.why(Reason::Resume),
             Kind::EpochLost => why.why(Reason::EpochLost),
+            Kind::Stop if r.payload == journal::STOP_ENDED => why.why(Reason::Stopped),
+            Kind::Stop if r.payload == journal::STOP_UNJUDGED => {
+                why.why(Reason::Stopped);
+                why.why(Reason::StopUnjudged);
+            }
             Kind::Stop => why.why(Reason::Stop),
             Kind::Reject => why.why(Reason::Reject),
             Kind::HelperUnreadable => why.why(Reason::HelperUnreadable),

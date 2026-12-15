@@ -44,7 +44,7 @@ fn a_frame_is_admit_a_label_and_one_newline() {
 #[test]
 fn the_launchers_notice_names_why_the_run_ends() {
     use crate::observer::respond::Ending;
-    for why in [Ending::Violation, Ending::Unjudged] {
+    for why in Ending::ALL {
         let notice = launcher_notice(why);
         let line = notice.strip_suffix('\n').expect("one line");
         assert_eq!(
@@ -56,6 +56,12 @@ fn the_launchers_notice_names_why_the_run_ends() {
     assert_ne!(
         launcher_notice(Ending::Violation),
         launcher_notice(Ending::Unjudged)
+    );
+    assert_eq!(launcher_notice(Ending::Stopped), "RESPONDING stopped\n");
+    // A journal failure has a word of its own (review S8 of bn-3aka).
+    assert_eq!(
+        launcher_notice(Ending::JournalFailed),
+        "RESPONDING journal-failed\n"
     );
     for bad in [
         b"RESPONDING".as_slice(),
@@ -953,5 +959,88 @@ fn an_enrollment_takes_a_sealed_policy_of_its_digest_and_a_cgroup() {
     assert_eq!(
         check_cgroup(cg.as_fd(), procs.as_fd(), procs.as_fd()),
         Err("cgroup.freeze-not-writable".to_owned())
+    );
+}
+
+/// A retried run's `RESPOND-AGAIN` line is written when it is the first,
+/// when it changed, and each ten seconds when it did not (review N2 of
+/// bn-3aka): not once a second for a task that outlives `SIGKILL`.
+#[test]
+fn a_respond_again_line_is_written_on_change_and_each_ten_seconds() {
+    let t0 = Instant::now();
+    let line = "RESPOND-AGAIN admitted=7 slot=2 synced=1 kill_by_origin=failed signalled=0 failed=1 left=1";
+    assert!(again_line_due(None, line, t0));
+    let last = (line.to_owned(), t0);
+    for s in [1, 5, 9] {
+        assert!(
+            !again_line_due(Some(&last), line, t0 + Duration::from_secs(s)),
+            "the same line again {s} s later"
+        );
+    }
+    assert!(again_line_due(Some(&last), line, t0 + AGAIN_LINE_EVERY));
+    assert_eq!(AGAIN_LINE_EVERY, Duration::from_secs(10));
+    let changed = line.replace("left=1", "left=0");
+    assert!(again_line_due(
+        Some(&last),
+        &changed,
+        t0 + Duration::from_secs(1)
+    ));
+}
+
+/// A retry of kill by origin counts for the stop's grace whatever it
+/// signalled (review R5 of the recheck of bn-3aka): one whose task ended
+/// by itself, or whose signal failed, before a walk saw its origin empty
+/// acted, and its run is no survivor; one left with a live task or a
+/// failed walk acted and survives, with the PIDs or the errno.
+#[test]
+fn a_retry_counts_for_the_grace_whatever_it_signalled() {
+    let tasks = |signalled: u64, failed: u64| respond::Tasks {
+        status: respond::Status::Unknown,
+        signalled,
+        failed,
+        exiting: 0,
+        walks: 1,
+        left: 0,
+        errno: 0,
+        ms: 0.0,
+    };
+    let mut out = Retried::default();
+    out.add(
+        RunId(1),
+        3,
+        &respond::Again {
+            tasks: tasks(0, 1),
+            live: Ok(Vec::new()),
+        },
+    );
+    assert_eq!(
+        out,
+        Retried {
+            acted: true,
+            survivors: Vec::new(),
+        },
+        "a retry that signalled nothing and then saw its origin empty"
+    );
+
+    let mut out = Retried::default();
+    out.add(
+        RunId(2),
+        4,
+        &respond::Again {
+            tasks: tasks(0, 0),
+            live: Err(libc::EIO),
+        },
+    );
+    assert_eq!(
+        out,
+        Retried {
+            acted: true,
+            survivors: vec![Survivor {
+                id: RunId(2),
+                slot: 4,
+                live: Err(libc::EIO),
+            }],
+        },
+        "a retry whose walk failed"
     );
 }

@@ -1209,9 +1209,26 @@ A damaged record is written again from the state directory with the
 first command.
 
 To upgrade it, install the new binary, then run the same `observer install`
-again. The running service stops admitting runs at once, observes its
-open runs to their end, and the new binary then starts. A run open when
-the service was killed or the host reset reads incomplete, never clean.
+again. The running service stops admitting runs at once and ends its
+open runs, as it ends a run at a violation; the new binary then starts.
+Any stop of the service does the same: `systemctl stop`, an upgrade, a
+shutdown or a reboot. A run the stop ended reads incomplete (`stopped`),
+and its report names the stop as its stop reason. The stop takes about
+45 s at most when every task of the runs ends. The service never exits
+while a task of a run it admitted is still alive: one that outlives
+`SIGKILL` (in uninterruptible sleep, say) keeps the service up, killing
+it again each second, and `systemctl status playpen-observer` and the
+service's log name its PID. So the unit has no stop timeout
+(`TimeoutStopSec=infinity`). A shutdown or a reboot still waits for the
+service only up to the shutdown target's job timeout (30 minutes by
+default with systemd 262), then the service is killed and a run still
+open reads incomplete. `SIGHUP`, `SIGQUIT`, `SIGUSR1` and every other
+signal that would end the service, the real-time signals 32 to 64 among
+them, stop it as `SIGTERM` does; only `SIGKILL` ends it at once. A journal failure, a full disk say, ends every
+admitted run as a stop does, and the service then exits 3; such a run's
+report says the journals failed. A run open when the service was killed
+(`systemctl kill --signal=SIGKILL playpen-observer` ends such a wait) or
+the host reset reads incomplete too, never clean.
 
 To remove it, end every observed run, then run `sudo
 /usr/local/bin/playpen observer uninstall`. It refuses while a run's

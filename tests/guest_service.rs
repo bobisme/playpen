@@ -314,12 +314,18 @@ fn start(bin: &str, config: &Path, notify: &Listener) -> (Service, String) {
 }
 
 /// Stops the service with `SIGTERM`; it must exit 0 within 30 s.
-fn stop(mut s: Service) {
-    nix::sys::signal::kill(
-        nix::unistd::Pid::from_raw(i32::try_from(s.pid).expect("pid")),
-        nix::sys::signal::Signal::SIGTERM,
-    )
-    .expect("SIGTERM the service");
+fn stop(s: Service) {
+    stop_by(s, libc::SIGTERM);
+}
+
+/// Stops the service with signal `sig`, sent by the raw `kill` system call
+/// (the C libraries refuse their own real-time signals); it must take it
+/// as a stop, say so, and exit 0 within 30 s.
+fn stop_by(mut s: Service, sig: libc::c_int) {
+    let pid = libc::pid_t::try_from(s.pid).expect("pid");
+    // SAFETY: kill sends `sig` to the service's PID, our own child.
+    let r = unsafe { libc::syscall(libc::SYS_kill, pid, sig) };
+    assert_eq!(r, 0, "kill {sig}: {}", std::io::Error::last_os_error());
     let mut child = s.child.take().expect("a running service");
     let st = wait_within(&mut child, Duration::from_secs(30));
     while let Ok(line) = s.lines.try_recv() {
@@ -333,8 +339,10 @@ fn stop(mut s: Service) {
     assert_eq!(
         st.code(),
         Some(0),
-        "the service's exit: {st}; stderr: {err}"
+        "the service's exit on signal {sig}: {st}; stderr: {err}"
     );
+    let said = format!("playpen observer: signal {sig}: stopping");
+    assert!(err.contains(&said), "want {said:?} in {err:?}");
 }
 
 fn wait_within(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
@@ -612,8 +620,13 @@ fn assert_ready_after_probe(notify: &Listener, name: &str) {
 
 /// Starts `bin` as the service and checks, from outside, its identity, the
 /// descriptors and pins it kept, its tree, and the probe run it collected
-/// after the drop.
-fn the_service_drops_and_collects(bin: &str, name: &str, abstract_name: bool) {
+/// after the drop; then stops it by `stop_sig`.
+fn the_service_drops_and_collects(
+    bin: &str,
+    name: &str,
+    abstract_name: bool,
+    stop_sig: libc::c_int,
+) {
     let s = setup(name, &ids(), 0o644);
     let notify = listen(name, abstract_name, &s.state);
     let (svc, ready) = start(bin, &s.config, &notify);
@@ -630,7 +643,7 @@ fn the_service_drops_and_collects(bin: &str, name: &str, abstract_name: bool) {
     assert_tree(&s);
     assert_probe(&s, svc.pid, name);
     assert_ready_after_probe(&notify, name);
-    stop(svc);
+    stop_by(svc, stop_sig);
     std::thread::sleep(Duration::from_millis(200));
     let got = notify.got();
     assert_eq!(
@@ -646,7 +659,8 @@ fn the_service_drops_and_collects(bin: &str, name: &str, abstract_name: bool) {
 fn the_service_drops_to_its_uid_and_still_collects_through_what_it_kept() {
     in_guest();
     let _turn = turn();
-    the_service_drops_and_collects(PLAYPEN, "debug", false);
+    // Signal 33, glibc's own (review R1 of the recheck of bn-3aka).
+    the_service_drops_and_collects(PLAYPEN, "debug", false, 33);
 }
 
 /// bn-n9dq's comment: the release binary holds the sensor object and loads
@@ -676,7 +690,9 @@ fn the_static_release_binary_holds_and_loads_the_sensor() {
         "{RELEASE} version: {}",
         version.status
     );
-    the_service_drops_and_collects(RELEASE, "release", true);
+    // Signal 34, musl's own (review R1 of the recheck of bn-3aka): the
+    // shipped binary takes it as a stop.
+    the_service_drops_and_collects(RELEASE, "release", true, 34);
 }
 
 /// One collector per host (14.17): while a service runs, a second start

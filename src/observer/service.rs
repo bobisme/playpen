@@ -32,14 +32,17 @@
 //!    (`Type=notify`; the socket is connected before the drop), prints
 //!    `ready`, and only then accepts on the admission sockets, which it
 //!    bound and listened on as root, after step 3 ([`super::admission`]).
-//!    It admits runs and polls the collector until `SIGTERM` or `SIGINT`;
-//!    then it closes admission at once, goes on collecting, with no
-//!    deadline of its own, until every run it admitted has ended and
-//!    closed, and finishes the journals (`serve_ready`; the user's stop
-//!    policy, bn-j1by, 2026-12-08). A journal failure ends it at once
-//!    ([`collect_until`]), while serving or stopping. Its exit status is 0
-//!    only with no run open, [`OPEN_RUNS_EXIT_CODE`] with one open, and
-//!    [`super::journal::Failure::EXIT_CODE`] after a journal failure.
+//!    It admits runs and polls the collector until a stop signal, `SIGTERM`,
+//!    `SIGINT` or any other asynchronous signal that would end it, the C
+//!    library's own real-time signals too ([`stop_signals`]);
+//!    then it closes admission at once, ends every run it admitted by the
+//!    response ([`Admission::end_runs`]: the user's stop policy of
+//!    2026-12-14, bn-3aka, which replaced waiting for the runs), goes on
+//!    collecting until they have closed, within [`STOP_SETTLE`], and
+//!    finishes the journals (`serve_ready`). A journal failure ends it at
+//!    once ([`collect_until`]), while serving or stopping. Its exit status
+//!    is 0 only with no run open, [`OPEN_RUNS_EXIT_CODE`] with one open,
+//!    and [`super::journal::Failure::EXIT_CODE`] after a journal failure.
 //!
 //! **The probe.** Nothing it can see from the outside tells the service
 //! that the descriptors it kept still work for an unprivileged process. So
@@ -1073,7 +1076,7 @@ impl Notify {
         Ok(Self(sock))
     }
 
-    /// Sends one notification, `READY=1` or `STOPPING=1`.
+    /// Sends one notification, `READY=1`, waiting for room in the socket.
     ///
     /// # Errors
     ///
@@ -1086,6 +1089,47 @@ impl Notify {
             Err(io::Error::other("a short notification"))
         }
     }
+
+    /// Sends one notification without waiting (`MSG_DONTWAIT`): the stop's,
+    /// `STOPPING=1` and `STATUS=`, which must not hold up the kills when
+    /// the service manager is not reading its socket (review N3 of
+    /// bn-3aka). A full socket drops it (`WouldBlock`).
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be sent whole at once.
+    pub fn send_now(&self, state: &str) -> io::Result<()> {
+        // SAFETY: a connected socket and a valid buffer of that length.
+        let n = unsafe {
+            libc::send(
+                self.0.as_raw_fd(),
+                state.as_ptr().cast(),
+                state.len(),
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if usize::try_from(n).ok() == Some(state.len()) {
+            Ok(())
+        } else {
+            Err(io::Error::other("a short notification"))
+        }
+    }
+}
+
+/// The `STATUS=` text of a step of the stop, `text`, after a journal
+/// failure with `errno`, if there was one.
+///
+/// The failure, while serving or during the stop, stays in front, so the
+/// stop's texts do not hide it (review N6 of bn-3aka).
+#[must_use]
+pub fn stop_status(errno: Option<i32>, text: &str) -> String {
+    errno.map_or_else(
+        || format!("STATUS={text}"),
+        |e| format!("STATUS=journal failure errno {e}; {text}"),
+    )
 }
 
 /// The notification socket `$NOTIFY_SOCKET` names, connected; `None`
@@ -1101,47 +1145,202 @@ fn notify_from_env() -> Result<Option<Notify>, ServeError> {
 
 // ---- the service ----
 
-/// Blocks `SIGTERM` and `SIGINT`, so they wait for [`stop_requested`].
-fn block_stop_signals() -> Result<libc::sigset_t, String> {
-    // SAFETY: a zeroed sigset_t is initialized by sigemptyset below.
-    let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-    // SAFETY: valid set pointers; sigprocmask on this (the only) thread.
-    unsafe {
-        libc::sigemptyset(&raw mut set);
-        libc::sigaddset(&raw mut set, libc::SIGTERM);
-        libc::sigaddset(&raw mut set, libc::SIGINT);
-        if libc::sigprocmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut()) != 0 {
-            return Err(format!("sigprocmask: {}", io::Error::last_os_error()));
-        }
+/// The signals the service takes as a stop request, as the kernel's
+/// signal mask: bit `sig - 1` for each of signals 1 to 64.
+///
+/// Every signal whose default action ends the process (signal(7): `Term`
+/// or `Core`), so that nothing short of `SIGKILL` ends the service before
+/// it has ended its runs (review S7 of bn-3aka: `SIGHUP` once did). That
+/// includes the faults (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`,
+/// `SIGTRAP`, `SIGSYS`: review th-248383): sent by `kill(2)` they are as
+/// asynchronous as any other, and one the process itself causes the kernel
+/// delivers whatever the mask (it unblocks the signal and resets it to its
+/// default), so a real fault still ends the service, without Rust's
+/// stack-overflow report. `SIGABRT` is in: `abort(3)` unblocks it before
+/// it raises it. So are all the kernel's real-time signals, 32 to 64, the
+/// C library's own too (glibc keeps 32 and 33, musl 32 to 34, and their
+/// default ends the process: review R1 of the recheck of bn-3aka), which
+/// is why the mask is the kernel's, built by hand: the C libraries'
+/// `sigaddset` refuses their own signals. Left out ([`NOT_STOPS`]):
+/// `SIGKILL` and `SIGSTOP`, which cannot be blocked; the signals whose
+/// default does not end the process; and `SIGPIPE`, which
+/// [`block_stop_signals`] ignores instead: a blocked `SIGPIPE` would stay
+/// pending, so a write to a closed pipe would read as a stop, where an
+/// ignored one is discarded, also when another process sends it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StopMask(pub u64);
+
+/// The signals that are not stops ([`StopMask`]): those that cannot be
+/// blocked, `SIGPIPE`, and those whose default action is to do nothing,
+/// continue or stop the process.
+pub const NOT_STOPS: [libc::c_int; 10] = [
+    libc::SIGKILL,
+    libc::SIGSTOP,
+    libc::SIGPIPE,
+    libc::SIGCHLD,
+    libc::SIGCONT,
+    libc::SIGTSTP,
+    libc::SIGTTIN,
+    libc::SIGTTOU,
+    libc::SIGURG,
+    libc::SIGWINCH,
+];
+
+/// The service's stop signals ([`StopMask`]): signals 1 to 64 but the
+/// [`NOT_STOPS`].
+pub const STOP_MASK: StopMask = {
+    let mut m = u64::MAX;
+    let mut i = 0;
+    while i < NOT_STOPS.len() {
+        m &= !(1_u64 << (NOT_STOPS[i] - 1));
+        i += 1;
     }
-    Ok(set)
+    StopMask(m)
+};
+
+impl StopMask {
+    /// Whether `sig` is in the mask.
+    #[must_use]
+    pub const fn has(self, sig: libc::c_int) -> bool {
+        sig >= 1 && sig <= 64 && self.0 & (1_u64 << (sig - 1)) != 0
+    }
 }
 
-/// Whether a stop signal of `set` is pending, without taking it.
-fn stop_pending(set: &libc::sigset_t) -> bool {
-    // SAFETY: a zeroed sigset_t is valid storage for sigpending.
-    let mut pending: libc::sigset_t = unsafe { std::mem::zeroed() };
-    // SAFETY: sigpending fills the set; sigismember reads it and `set`.
-    unsafe {
-        if libc::sigpending(&raw mut pending) != 0 {
-            // Unknown: count it as a stop, so nothing is admitted.
-            return true;
-        }
-        [libc::SIGTERM, libc::SIGINT].iter().any(|&sig| {
-            libc::sigismember(set, sig) == 1 && libc::sigismember(&raw const pending, sig) == 1
-        })
+/// The [`STOP_MASK`]'s signals, in order.
+pub fn stop_signals() -> impl Iterator<Item = libc::c_int> {
+    (1..=64).filter(|&sig| STOP_MASK.has(sig))
+}
+
+/// The kernel's size of a signal set, for the `rt_sig*` system calls.
+const KERNEL_SIGSET: usize = 8;
+
+/// Blocks `mask` for the calling thread by the raw `rt_sigprocmask`
+/// system call, which, unlike the C libraries' `sigprocmask`, does not
+/// leave out their own real-time signals.
+fn block_calling_thread(mask: StopMask) -> io::Result<()> {
+    // SAFETY: rt_sigprocmask reads 8 bytes of the mask; no old set asked.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_rt_sigprocmask,
+            libc::SIG_BLOCK,
+            &raw const mask.0,
+            std::ptr::null_mut::<u64>(),
+            KERNEL_SIGSET,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 
-/// Whether a blocked stop signal is pending (taking it), without waiting.
-fn stop_requested(set: &libc::sigset_t) -> bool {
+/// How many threads `/proc/self/status` says the process has; `None` when
+/// it cannot be read. Allocates nothing, so a test may call it after a
+/// fork.
+fn thread_count() -> Option<u64> {
+    let mut buf = [0_u8; 4096];
+    // SAFETY: open with a NUL-terminated path; the descriptor is closed below.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/status".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut len = 0;
+    while len < buf.len() {
+        // SAFETY: reads into the rest of a live buffer.
+        let n = unsafe { libc::read(fd, buf[len..].as_mut_ptr().cast(), buf.len() - len) };
+        match usize::try_from(n) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(_) if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    // SAFETY: our own descriptor, closed once.
+    unsafe { libc::close(fd) };
+    let text = &buf[..len];
+    let key = b"\nThreads:";
+    let at = text.windows(key.len()).position(|w| w == key)? + key.len();
+    let mut n: Option<u64> = None;
+    for &b in &text[at..] {
+        match b {
+            b' ' | b'\t' if n.is_none() => {}
+            b'0'..=b'9' => n = Some(n.unwrap_or(0) * 10 + u64::from(b - b'0')),
+            _ => break,
+        }
+    }
+    n
+}
+
+/// Blocks the [`stop_signals`], so they wait for [`stop_requested`], and
+/// ignores `SIGPIPE`, so it ends nothing.
+///
+/// The mask is built and set by hand ([`StopMask`]), the C library's own
+/// real-time signals in it. That is safe only while the service has one
+/// thread and uses no POSIX timers and no thread cancellation, which those
+/// signals serve, as it does: so it refuses unless `/proc/self/status`
+/// says `Threads: 1` (the mask is the calling thread's, and a second
+/// thread would also take a process-directed stop signal unblocked). The
+/// Rust runtime ignores `SIGPIPE` too, but the service does not rely on
+/// that. Allocates nothing unless it fails.
+///
+/// # Errors
+///
+/// When the process has more than one thread (or the count cannot be
+/// read), the mask cannot be set, or `SIGPIPE` cannot be ignored.
+pub fn block_stop_signals() -> Result<StopMask, String> {
+    match thread_count() {
+        Some(1) => {}
+        Some(n) => {
+            return Err(format!(
+                "the service blocks its stop signals, the C library's own real-time signals among them, only with one thread, and it has {n}"
+            ));
+        }
+        None => return Err("the service cannot read its thread count in /proc/self/status".into()),
+    }
+    block_calling_thread(STOP_MASK).map_err(|e| format!("rt_sigprocmask: {e}"))?;
+    // SAFETY: ignoring SIGPIPE, process-wide.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err(format!("ignore SIGPIPE: {}", io::Error::last_os_error()));
+    }
+    Ok(STOP_MASK)
+}
+
+/// Whether a stop signal of `mask` is pending, without taking it (the raw
+/// `rt_sigpending`).
+#[must_use]
+pub fn stop_pending(mask: StopMask) -> bool {
+    let mut pending: u64 = 0;
+    // SAFETY: rt_sigpending writes 8 bytes to a live u64.
+    let r = unsafe { libc::syscall(libc::SYS_rt_sigpending, &raw mut pending, KERNEL_SIGSET) };
+    // Unknown: count it as a stop, so nothing is admitted.
+    r != 0 || pending & mask.0 != 0
+}
+
+/// The blocked stop signal of `mask` that is pending, taken, without
+/// waiting (the raw `rt_sigtimedwait`); `None` when there is none.
+#[must_use]
+pub fn stop_requested(mask: StopMask) -> Option<libc::c_int> {
     let t = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    // SAFETY: valid set and timeout; no siginfo is asked for.
-    let r = unsafe { libc::sigtimedwait(set, std::ptr::null_mut(), &raw const t) };
-    r == libc::SIGTERM || r == libc::SIGINT
+    // SAFETY: a live 8-byte set and timeout; no siginfo is asked for.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_rt_sigtimedwait,
+            &raw const mask.0,
+            std::ptr::null_mut::<libc::siginfo_t>(),
+            &raw const t,
+            KERNEL_SIGSET,
+        )
+    };
+    libc::c_int::try_from(r).ok().filter(|&sig| sig > 0)
 }
 
 /// `playpen observer serve`: see the module documentation. Returns the
@@ -1156,7 +1355,17 @@ pub fn serve(config: &Path) -> i32 {
 /// build S09's planted services.
 #[must_use]
 pub fn serve_with(config: &Path, rules: &Rules) -> i32 {
-    match run(config, rules) {
+    serve_planted(config, rules, Procedure::SERVICE)
+}
+
+/// The service with admission rules `rules` and response `procedure`.
+///
+/// The service itself uses [`Rules::SERVICE`] and [`Procedure::SERVICE`]
+/// only ([`serve`]); other values are for tests that build planted
+/// services (S09's, and bn-3aka's stop that does not respond).
+#[must_use]
+pub fn serve_planted(config: &Path, rules: &Rules, procedure: Procedure) -> i32 {
+    match run(config, rules, procedure) {
         Ok(status) => status,
         Err(e) => {
             sayln!("playpen observer: {}", e.message);
@@ -1185,12 +1394,13 @@ fn observing(
     guard: super::guard::Registry,
     walker: Walker,
     boot: Option<respond::BootId>,
+    procedure: Procedure,
 ) -> Observing {
     Observing {
         guard,
         walker,
         boot,
-        procedure: Procedure::SERVICE,
+        procedure,
         epoch: sensor.epoch(),
         lsm: sensor
             .programs()
@@ -1271,7 +1481,7 @@ fn recover(
     .map_err(|e| failed(format!("recovery: {e}")))
 }
 
-fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
+fn run(config: &Path, rules: &Rules, procedure: Procedure) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
         return Err(refused(
             "the observer service starts as root: it loads the sensor, then drops to its own UID",
@@ -1367,12 +1577,12 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         recovery.unjournaled.len()
     );
     let adm = Admission::new(listeners, *rules, cfg.operators.clone())
-        .observing(observing(&cfg, &sensor, registry, walker, boot));
+        .observing(observing(&cfg, &sensor, registry, walker, boot, procedure));
     Ok(serve_ready(
         c,
         &mut src,
         &origins,
-        &stop,
+        stop,
         notify.as_ref(),
         adm,
     ))
@@ -1402,10 +1612,48 @@ fn lock_and_unpin() -> Result<InstanceLock, ServeError> {
 /// The exit status of a stop that left a run open: it was not seen to
 /// end, so the service cannot say it observed all of it.
 ///
-/// Every run this service admitted is waited for, so only a run it resumed from an
-/// earlier start ([`Collector::recover`]) and did not admit can be open
-/// then.
+/// A run is open then when the service resumed it from an earlier start
+/// ([`Collector::recover`]) and did not admit it, or when a run it
+/// admitted did not close within [`STOP_SETTLE`] of the stop and
+/// [`STOP_CLOSE_GRACE`] of the last live task of the origins, although its
+/// origin was seen empty: its root was not reaped, or its close could not
+/// read the ring. The service does not exit while an origin has a live
+/// task (`wind_down`). Its journal has the stop's record and a `STOP`, no
+/// `CLOSE`, and a next start's recovery responds to it by its boundary.
 pub const OPEN_RUNS_EXIT_CODE: u8 = 4;
+
+/// How long after a stop the service's responses to the runs it admitted
+/// take, all together ([`Admission::end_runs`]): the service's procedure's
+/// stop budget.
+///
+/// No run is skipped: each response's waits for confirmation are cut to
+/// its share of what is left ([`Procedure::within`]), and its actions are
+/// not. One response alone takes at most [`Procedure::longest`] (5.25 s
+/// with [`Procedure::SERVICE`] and the launcher's 500 ms answers), and
+/// almost always a few milliseconds: each step ends once confirmed, so the
+/// runs reached later get the time the earlier ones did not use.
+pub const STOP_RESPONSES: Duration = Procedure::SERVICE.stop_budget;
+
+/// How often, while the stop waits for the runs it ended to close, it kills
+/// by origin again any of them whose origin has a live task
+/// ([`Admission::kill_again`]).
+pub const KILL_AGAIN_EVERY: Duration = Duration::from_secs(1);
+
+/// How long after a stop the service goes on collecting for the runs it
+/// ended to close, when every origin is empty.
+///
+/// Past it, and
+/// [`STOP_CLOSE_GRACE`] after the last live task, a run still open is
+/// left open ([`OPEN_RUNS_EXIT_CODE`]). While an origin has a live task,
+/// or cannot be walked, the service does not exit at all.
+///
+/// It is the service's procedure's: [`STOP_RESPONSES`], a margin as long
+/// as one whole response ([`Procedure::longest`]) for the walks and syncs
+/// outside the waits, and ten seconds for the closes: each drains the ring
+/// for at most the collector's close drain (2 s).
+pub const STOP_SETTLE: Duration = Procedure::SERVICE.stop_settle;
+
+pub use super::respond::STOP_CLOSE_GRACE;
 
 /// Admits and collects until a stop signal or a journal failure, then
 /// finishes the journals; the exit status.
@@ -1413,28 +1661,32 @@ pub const OPEN_RUNS_EXIT_CODE: u8 = 4;
 /// The stop is taken before each admission turn, and a turn asks again
 /// before each decision and each `OK`, so no run is admitted once a stop
 /// is pending (review th-zbpdd7). On a stop the listeners close, and the
-/// service keeps its whole collection loop running (`wind_down`) until
-/// every run it admitted has ended (its root exited) and closed (nothing
-/// of it live), however long that takes: the user's stop policy
-/// (bn-j1by, 2026-12-08). A stop does not end runs: the service ends a
-/// run only at its violation (the response, bn-1yt3). The packaged unit sets
-/// `TimeoutStopSec=infinity`, so systemd never kills it during the wait;
-/// a `SIGKILL` from elsewhere leaves the waited-for runs' journals with no
-/// `CLOSE` and no `STOP`, so they read incomplete. It exits 0 with
-/// `EXIT ok` when no run is open then; a run it resumed and did not admit
-/// gets a `STOP` record, the status log ends `EXIT open runs=N`, and it
-/// exits [`OPEN_RUNS_EXIT_CODE`].
+/// service ends every run it admitted by the response, then collects
+/// until each has closed (`wind_down`): the user's stop policy of
+/// 2026-12-14 (bn-3aka), which replaced waiting for the runs (bn-j1by,
+/// 2026-12-08). Each such run reads incomplete, its reason the stop
+/// (`stopped`), never clean; one with findings and no other reason reads
+/// violated. A journal failure while serving ends the serving the same
+/// way. The service never exits while an admitted run's origin has a live
+/// task (the lead's decision of 2026-12-15), so the packaged unit's
+/// `TimeoutStopSec` is `infinity`; an operator's `SIGKILL` leaves the open
+/// runs' journals with no `CLOSE`, so they read incomplete, and the next
+/// start's recovery responds to them by their boundary. It exits 0 with
+/// `EXIT ok` when no run is open then; a run left open gets a `STOP`
+/// record, the status log ends `EXIT open runs=N`, and it exits
+/// [`OPEN_RUNS_EXIT_CODE`]; after a journal failure it exits 3.
 fn serve_ready(
     mut c: Collector,
     src: &mut Live<'_>,
     origins: &Origins,
-    stop: &libc::sigset_t,
+    stop: StopMask,
     notify: Option<&Notify>,
     mut adm: Admission,
 ) -> i32 {
     let pending = || stop_pending(stop);
-    let failed = collect_until(&mut c, src, |c, src| {
-        if stop_requested(stop) {
+    let serving = collect_until(&mut c, src, |c, src| {
+        if let Some(sig) = stop_requested(stop) {
+            sayln!("playpen observer: signal {sig}: stopping");
             return true;
         }
         adm.turn(
@@ -1447,18 +1699,34 @@ fn serve_ready(
             IDLE,
         );
         false
-    })
-    .or_else(|| wind_down(&mut c, src, origins, notify, &mut adm));
-    if let Some(f) = failed {
-        // Fail closed at once (review cr-3qyvmx, th-y6cnbx): a journal
-        // that cannot be written makes every open run incomplete, and no
-        // new run may start; the unit is marked failed.
-        sayln!("playpen observer: the journals failed while serving: {f:?}; stopping");
+    });
+    if let Some(f) = serving {
+        // Fail closed (review cr-3qyvmx, th-y6cnbx): a journal that cannot
+        // be written makes every open run incomplete, and no new run may
+        // start; the unit is marked failed. The runs admitted are ended as
+        // at a stop first: none is left running unobserved (bn-3aka).
+        sayln!(
+            "playpen observer: the journals failed while serving: {f:?}; stopping, after the admitted runs are ended by origin"
+        );
         if let Some(n) = notify {
-            let _ = n.send(&format!(
+            let _ = n.send_now(&format!(
                 "STATUS=journal failure: {:?} errno {}\nERRNO={}",
                 f.op, f.errno, f.errno
             ));
+        }
+    }
+    let failed = wind_down(
+        &mut c,
+        src,
+        origins,
+        notify,
+        &mut adm,
+        Instant::now(),
+        serving,
+    );
+    if let Some(f) = failed {
+        if serving.is_none() {
+            sayln!("playpen observer: the journals failed during the stop: {f:?}");
         }
         let _ = c.finish();
         return i32::from(journal::Failure::EXIT_CODE);
@@ -1472,7 +1740,7 @@ fn serve_ready(
             ids.join(" ")
         );
         if let Some(n) = notify {
-            let _ = n.send(&format!(
+            let _ = n.send_now(&format!(
                 "STATUS=stopped with {} run(s) open, not seen to end",
                 open.len()
             ));
@@ -1494,52 +1762,237 @@ fn serve_ready(
     }
 }
 
-/// After a stop: closes admission, then collects until every admitted run
-/// has closed; a journal failure, if one ends it.
+/// After a stop taken at `stopped` (or a journal failure while serving,
+/// `failure`): closes admission, ends every admitted run
+/// ([`Admission::end_runs`], sharing [`STOP_RESPONSES`] after it), then
+/// collects until each has closed; the journal failure, if there was one.
 ///
-/// It has no deadline. A second `SIGTERM` or `SIGINT` does not cut the
-/// wait short: both stay blocked and are not taken again, so only
-/// `SIGKILL` (systemd's, at the unit's stop timeout) ends it early.
-/// `STATUS=` names how many admitted runs it is waiting for, each time
-/// that number changes. It sends no `EXTEND_TIMEOUT_USEC`: the unit's stop
-/// timeout is the operator's bound on the wait.
+/// The service does not exit while the origin of a run it ended has a live
+/// task (the lead's decision of 2026-12-15): each [`KILL_AGAIN_EVERY`] it
+/// kills by origin again any such run ([`Admission::kill_again`]), and a
+/// walk that fails counts as a live task. Past [`STOP_SETTLE`] it names
+/// each run still live, with the PIDs of its live tasks and how long they
+/// have outlived the stop, on stderr (when that changes, and each ten
+/// seconds) and in `STATUS=` (each retry), and goes on. Once every origin
+/// is seen empty, it waits for the runs to close until [`STOP_SETTLE`]
+/// and [`STOP_CLOSE_GRACE`] after the last live task, then leaves the
+/// rest open ([`OPEN_RUNS_EXIT_CODE`]). A task stuck where `SIGKILL` cannot
+/// end it, in uninterruptible sleep, keeps the service up for as long.
+///
+/// A journal failure, then or before, changes only what is written: the
+/// kill needs no journal, the retries and the emptiness check go on, and
+/// the failure is said on stderr and in `STATUS=` instead; once every
+/// origin is seen empty the failure is returned (the runs cannot close
+/// complete). The runs that are done already close first, as they would
+/// have without the stop, and are not responded to. A second stop signal
+/// changes nothing: the [`stop_signals`] stay blocked and are not taken
+/// again.
+/// `STATUS=` says how many runs it is ending, then how many it waits for
+/// to close, each time that number changes.
 fn wind_down(
     c: &mut Collector,
     src: &mut Live<'_>,
     origins: &Origins,
     notify: Option<&Notify>,
     adm: &mut Admission,
+    stopped: Instant,
+    mut failure: Option<journal::Failure>,
 ) -> Option<journal::Failure> {
-    if let Some(n) = notify {
-        let _ = n.send("STOPPING=1");
-    }
-    adm.stop(c);
-    let stopping = || true;
-    let mut told = None;
-    loop {
-        if let Some(f) = c.journals().failure() {
-            return Some(f);
+    // The errno of the journal failure, once there is one: the stop's
+    // texts keep it in front (review N6).
+    let failed_errno = std::cell::Cell::new(failure.map(|f| f.errno));
+    let status = |text: &str| {
+        if let Some(n) = notify {
+            let _ = n.send_now(&stop_status(failed_errno.get(), text));
         }
-        let left = adm.settle(&mut Turn {
+    };
+    if let Some(n) = notify {
+        let _ = n.send_now("STOPPING=1");
+    }
+    // A journal failure while serving ends the runs as a stop does; the
+    // launchers are told why (review S8).
+    let why = if failure.is_some() {
+        respond::Ending::JournalFailed
+    } else {
+        respond::Ending::Stopped
+    };
+    adm.stop(c);
+    let procedure = adm.procedure();
+    let stopping = || true;
+    let left = adm.settle(&mut Turn {
+        c,
+        src,
+        origins,
+        stopping: &stopping,
+    });
+    // Not even a journal failure skips the response: the kill needs no
+    // journal, and a run left alive past the service would be observed by
+    // nothing.
+    let mut last_act = None;
+    if left > 0 {
+        outln!("playpen observer: stopping: ending {left} admitted run(s)");
+        status(&format!("stopping: ending {left} admitted run(s)"));
+        let e = adm.end_runs(
+            &mut Turn {
+                c,
+                src,
+                origins,
+                stopping: &stopping,
+            },
+            stopped,
+            why,
+        );
+        if e.ended > 0 {
+            // The grace after the last kill counts from the response's
+            // (review N1).
+            last_act = Some(Instant::now());
+        }
+        outln!(
+            "playpen observer: stopping: responded to {} admitted run(s), ended by their own response already {}; the ring {} read to the stop",
+            e.ended,
+            e.already,
+            if e.drained { "was" } else { "was not" }
+        );
+        if e.deferred > 0 {
+            outln!(
+                "playpen observer: stopping: deferred {} admitted run(s)",
+                e.deferred
+            );
+        }
+    }
+    let mut said_failure = failure.is_some();
+    let mut told = None;
+    let mut wait = StopWait {
+        stopped,
+        procedure,
+        again: None,
+        last_act,
+        named: None,
+    };
+    loop {
+        failure = failure.or_else(|| c.journals().failure());
+        if let Some(f) = failure.as_ref().filter(|_| !said_failure) {
+            said_failure = true;
+            sayln!(
+                "playpen observer: stopping: the journals failed: {f:?}; the admitted runs are still ended by origin, and the service exits once none of them has a live task"
+            );
+            failed_errno.set(Some(f.errno));
+            status("stopping: ending the admitted runs by origin");
+            if procedure.on_stop == respond::OnStop::LeaveAtFailure {
+                return failure;
+            }
+        }
+        let mut turn = Turn {
             c,
             src,
             origins,
             stopping: &stopping,
-        });
-        if left == 0 {
-            return None;
+        };
+        let left = adm.settle(&mut turn);
+        if left == 0 || wait.retry(adm, &mut turn, failure.is_some(), left, &status) {
+            return failure;
         }
         if told != Some(left) {
             told = Some(left);
-            outln!("playpen observer: stopping: waiting for {left} admitted run(s) to end");
-            if let Some(n) = notify {
-                let _ = n.send(&format!(
-                    "STATUS=stopping: waiting for {left} admitted run(s) to end"
-                ));
-            }
+            outln!("playpen observer: stopping: waiting for {left} admitted run(s) to close");
+            status(&format!(
+                "stopping: waiting for {left} admitted run(s) to close"
+            ));
         }
         c.poll(src, Instant::now());
         std::thread::sleep(IDLE);
+    }
+}
+
+/// What the stop's wait for the runs it ended has seen (`wind_down`).
+struct StopWait {
+    stopped: Instant,
+    procedure: Procedure,
+    /// The last retry of kill by origin.
+    again: Option<Instant>,
+    /// The last kill by origin that found a live task: the stop's
+    /// response, or a retry, whatever it signalled (review N1 of bn-3aka,
+    /// R5 of its recheck).
+    last_act: Option<Instant>,
+    /// The survivors last named on stderr, and when.
+    named: Option<(Vec<String>, Instant)>,
+}
+
+impl StopWait {
+    /// Kills by origin again, once each [`KILL_AGAIN_EVERY`], every run the
+    /// stop ended whose origin has a live task; whether the wait ends, with
+    /// `left` runs not closed: only once every origin is seen empty, at
+    /// once after a journal failure (`failed`), else past the settle and
+    /// [`STOP_CLOSE_GRACE`] after the last kill by origin that found a live
+    /// task ([`super::admission::Retried::add`]). Past the settle it names each survivor.
+    fn retry(
+        &mut self,
+        adm: &mut Admission,
+        turn: &mut Turn<'_, '_>,
+        failed: bool,
+        left: usize,
+        status: &dyn Fn(&str),
+    ) -> bool {
+        if self.again.is_some_and(|t| t.elapsed() < KILL_AGAIN_EVERY) {
+            return false;
+        }
+        self.again = Some(Instant::now());
+        let retried = adm.kill_again(turn);
+        if retried.acted {
+            self.last_act = Some(Instant::now());
+        }
+        let live = retried.survivors;
+        let settle = self.procedure.stop_settle;
+        let past = self.stopped.elapsed() >= settle;
+        if live.is_empty() {
+            if failed {
+                outln!(
+                    "playpen observer: stopping: no admitted run's origin has a live task; {left} run(s) not closed after the journal failure"
+                );
+                return true;
+            }
+            if past
+                && self
+                    .last_act
+                    .is_none_or(|t| t.elapsed() >= STOP_CLOSE_GRACE)
+            {
+                outln!(
+                    "playpen observer: stopping: {left} admitted run(s) not closed {settle:?} after the stop, with no live task of their origin; left open for the next start's recovery"
+                );
+                return true;
+            }
+            return false;
+        }
+        self.last_act = Some(Instant::now());
+        if !past {
+            return false;
+        }
+        if self.procedure.on_stop == respond::OnStop::LeaveAtSettle {
+            sayln!(
+                "playpen observer: stopping: {} admitted run(s) still have a live task of their origin; left (planted)",
+                live.len()
+            );
+            return true;
+        }
+        let words: Vec<String> = live.iter().map(super::admission::Survivor::words).collect();
+        let outlived = self.stopped.elapsed().as_secs();
+        status(&format!(
+            "stopping: live {outlived} s after the stop, killed by origin again each second: {}",
+            words.join("; ")
+        ));
+        if self
+            .named
+            .as_ref()
+            .is_none_or(|(w, t)| *w != words || t.elapsed() >= Duration::from_secs(10))
+        {
+            sayln!(
+                "playpen observer: stopping: {} admitted run(s) still have a live task of their origin {outlived} s after the stop, so the service does not exit; killing by origin again each second: {}",
+                live.len(),
+                words.join("; ")
+            );
+            self.named = Some((words, Instant::now()));
+        }
+        false
     }
 }
 

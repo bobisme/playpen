@@ -726,6 +726,42 @@ fn the_responses_records_have_room_the_bound_keeps_from_events() {
     assert_eq!(j.finish(), Ok(()));
 }
 
+/// A run that filled its journal before the service was stopped still has
+/// the stop's record on disk (bn-3aka): it has the response's room, so the
+/// verdict can say the stop ended the run.
+#[test]
+fn the_stops_record_has_the_responses_room() {
+    let dir = tmpdir("stop-room");
+    let mut cfg = config(&dir);
+    cfg.max_run_bytes = 64 * 1024;
+    let mut j = start(&cfg);
+    let run = RunId(23);
+    j.create(run).unwrap_or_else(|e| panic!("{e}"));
+    let buffered = events(&mut j, run, 2000);
+    assert!(buffered < 2000, "the bound was reached");
+    assert_eq!(
+        j.append(run, Kind::Event, b"one more"),
+        Ok(Appended::Dropped),
+        "the bound holds for events"
+    );
+    assert_eq!(
+        j.append(run, Kind::Stop, STOP_ENDED),
+        Ok(Appended::Buffered),
+        "the stop's record was dropped at the bound"
+    );
+    assert!(j.sync(run));
+    j.close(run, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    let s = read(&j, run);
+    assert_eq!(s.defect, None);
+    assert!(
+        s.records
+            .iter()
+            .any(|r| r.kind == Kind::Stop && r.payload == STOP_ENDED),
+        "no stop record on disk"
+    );
+    assert_eq!(j.finish(), Ok(()));
+}
+
 #[test]
 fn gaps_alone_fill_the_journal_only_up_to_the_bound() {
     let dir = tmpdir("gaps-only");

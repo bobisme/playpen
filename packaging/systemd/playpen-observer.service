@@ -30,15 +30,32 @@ ExecStart=/usr/local/bin/playpen observer serve --config /etc/playpen/observer.c
 # start removes pins an earlier start left too, if this did not run.
 ExecStopPost=/usr/local/bin/playpen observer unpin
 KillSignal=SIGTERM
-# On SIGTERM the service stops admitting at once and keeps observing until
-# every run it admitted has ended, with no deadline (bn-j1by, the user's
-# stop policy of 2026-12-08); a second SIGTERM does not cut that short.
-# So a stop, a shutdown or a reboot waits until every admitted run has
-# ended, however long that takes: systemd must not kill the service while
-# a run it admitted still executes, unobserved (review th-zbpdd7). The
-# operator ends runs (playpen's launcher, or kill); ending them on a stop
-# comes with kill by origin (bn-1yt3). No RuntimeMaxSec and no WatchdogSec
-# here, for the same reason.
+# On SIGTERM the service stops admitting at once and ends every run it
+# admitted by the response (freeze, kill by origin, cgroup.kill), so no
+# admitted run executes unobserved after it (the user's stop policy of
+# 2026-12-14, bn-3aka, which replaced waiting for the runs). Every run
+# gets its response: the runs share 30 s after the stop, each response's
+# waits for confirmation cut to its share, never its actions (one response
+# alone takes at most 5.25 s, and most a few milliseconds). It then waits
+# for the runs to close, killing by origin again each second any run whose
+# origin still has a live task, and finishes its journals: about 45 s at
+# most when every task ends. It never exits while an admitted run's origin
+# has a live task, or cannot be walked (the lead's decision of 2026-12-15):
+# a task that outlives SIGKILL, in uninterruptible sleep, keeps the service
+# up, observing and killing, its PID named on stderr and in the unit's
+# status. So no stop timeout here: systemd's SIGKILL at one would leave that
+# task running unobserved. A shutdown or a reboot waits for the service only
+# up to the shutdown target's job timeout (JobTimeoutSec=30min on
+# reboot.target, poweroff.target and halt.target with systemd 262, then
+# JobTimeoutAction=reboot-force): then the service is killed, and a run
+# still open reads incomplete. Every signal sent to the service that would
+# end it (SIGHUP, SIGQUIT, SIGUSR1, SIGTRAP, SIGSEGV, the real-time
+# signals 32 to 64 and the rest) is taken
+# as a stop, as SIGTERM is; a second one changes nothing. An operator's SIGKILL still
+# ends the service and leaves the open runs without CLOSE, so they read
+# incomplete, never clean.
+# No RuntimeMaxSec and no WatchdogSec here: nothing else ends the service
+# mid-response.
 TimeoutStopSec=infinity
 # The runs are not in this unit's cgroup: the service never starts a
 # process; an operator's launcher starts each run in its own session and
