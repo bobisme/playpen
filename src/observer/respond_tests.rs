@@ -1141,3 +1141,43 @@ fn a_cgroup_found_removed_is_confirmed_by_enoent_or_enodev_only() {
         assert!(!cgroup_removed(e), "errno {e}");
     }
 }
+
+/// bn-1rap: a try that did not settle its run is any step of a response
+/// made whose namespace was not confirmed emptied, as [`boundary`] writes
+/// them: a task left after `SIGKILL`, a signal or a walk that failed, this
+/// boot not known; not a step that settles the run, nor one that was no
+/// try (review N2 of bn-9e1y's recheck: only `status=failed` had counted).
+#[test]
+fn a_try_that_did_not_settle_is_every_unsettled_step_of_a_response_made() {
+    use scripted::{Task, lines, recorded, step};
+    let last = |l: Vec<String>| l.last().expect("a step").clone();
+    let r = recorded();
+    let mut other = r;
+    other.boot = BootId(0x9999);
+    for (s, want) in [
+        (step(Task::Stays), true),
+        (step(Task::Refused), true),
+        (step(Task::WalkFails), true),
+        (last(lines(Task::Stays, Some(r), None)), true),
+        (step(Task::Ends), false),
+        (last(lines(Task::Stays, Some(other), Some(r.boot))), false),
+        (last(lines(Task::Stays, None, Some(r.boot))), false),
+        (DEFERRED.to_owned(), false),
+        (REGISTRATION_UNREAD.to_owned(), false),
+    ] {
+        assert_eq!(unsettled_try(Some(&s)), want, "{s}");
+    }
+    assert!(!unsettled_try(None));
+    assert!(step(Task::Stays).starts_with("pidns-kill status=unknown "));
+}
+
+/// bn-1rap (review N7 of bn-9e1y's recheck): a response by boundary acts
+/// only in the boot its boundary was recorded in, so only then may
+/// recovery defer it.
+#[test]
+fn a_response_acts_only_in_its_boundarys_boot() {
+    let r = scripted::recorded();
+    assert!(acts(&r, Some(r.boot)));
+    assert!(!acts(&r, Some(BootId(0x9999))));
+    assert!(!acts(&r, None));
+}

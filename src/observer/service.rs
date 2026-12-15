@@ -1457,18 +1457,24 @@ pub const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// Recovery ([`Collector::recover_bounded`]): a run whose lineage is lost
 /// (its sensor load is gone) is responded to by its enclosing boundary,
 /// its PID namespace emptied, when that was recorded in this boot, `boot`
-/// (bn-1yt3; docs/sandbox-plan.md 9.6).
-fn recover(
+/// (bn-1yt3; docs/sandbox-plan.md 9.6). It responds for `time`
+/// ([`RECOVERY_RESPONSES`] at a start), and a run that would be acted on
+/// after that is deferred: the deferral and the response go by the same
+/// `boot` (review F2 of bn-1rap's Mythos review; a unit test drives this
+/// call with a scripted walk).
+pub(crate) fn recover(
     c: &mut Collector,
-    src: &Live<'_>,
-    walker: &mut Walker,
+    src: &dyn collect::Source,
+    walker: &mut dyn respond::Walk,
     boot: Option<respond::BootId>,
+    time: Duration,
 ) -> Result<collect::Recovery, ServeError> {
     let now = Instant::now();
-    let deadline = now + RECOVERY_RESPONSES;
+    let deadline = now + time;
     c.recover_bounded(
         src,
         now,
+        boot,
         &|| Instant::now() >= deadline,
         &mut |_, recorded| {
             let mut lines = Vec::new();
@@ -1560,7 +1566,7 @@ fn run(config: &Path, rules: &Rules, procedure: Procedure) -> Result<i32, ServeE
     )
     .map_err(|e| failed(e.to_string()))?;
     let boot = boot_id();
-    let recovery = recover(&mut c, &src, &mut walker, boot)?;
+    let recovery = recover(&mut c, &src, &mut walker, boot, RECOVERY_RESPONSES)?;
     if let Some(n) = &notify {
         n.send("READY=1")
             .map_err(|e| failed(format!("cannot tell the service manager it is ready: {e}")))?;

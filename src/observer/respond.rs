@@ -1767,24 +1767,43 @@ pub fn step_of<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<&'a str> 
 /// Whether `step` was a response tried.
 ///
 /// It was when it is there and neither [`DEFERRED`] nor
-/// [`REGISTRATION_UNREAD`], which stand in place of one. Recovery
-/// tries a run whose last step was no try before one whose last try did
-/// not settle it, so that runs that do not settle cannot keep the others
-/// from their turn (review R2 of bn-9e1y).
+/// [`REGISTRATION_UNREAD`], which stand in place of one. Recovery keeps,
+/// in a run's retried marker, the number and the step of its last try that
+/// did not settle it, and writes nothing for a step that was no try; it
+/// retries first the runs tried longest ago, so every run that does not
+/// settle has its turn (bn-1rap; review R2 of bn-9e1y).
 #[must_use]
 pub fn tried(step: Option<&str>) -> bool {
     step.is_some_and(|s| s != DEFERRED && s != REGISTRATION_UNREAD)
 }
 
-/// Whether `step` says the run's PID namespace could not be emptied.
+/// Whether `step` is a try that did not settle the run.
 ///
-/// That is `status=failed`: a walk or a signal failed, or tasks were left. In
-/// this boot a start may fail again, and the first start after a reboot
-/// settles the run, its boundary being of another boot (review R3 of
-/// bn-9e1y).
+/// A response by its boundary was made ([`tried`]) and its PID namespace
+/// was not confirmed emptied ([`settled`]).
+///
+/// That is a walk or a signal that failed (`status=failed`), tasks left
+/// after `SIGKILL` at the deadline (`status=unknown … left=N`), or this
+/// boot's ID not known (`reason=boot-unknown`). In this boot a later start
+/// may find the same, and the first start after a reboot settles the run,
+/// its boundary being of another boot; so install's gate advises a start
+/// and, if the run is still open, a reboot and a start (bn-1rap; review R3
+/// of bn-9e1y).
 #[must_use]
-pub fn failed(step: Option<&str>) -> bool {
-    step.is_some_and(|s| s.split(' ').nth(1) == Some("status=failed"))
+pub fn unsettled_try(step: Option<&str>) -> bool {
+    tried(step) && !step.is_some_and(|s| settled([s]))
+}
+
+/// Whether a response by `recorded` in the boot `boot` would act.
+///
+/// It signals only in the boot its boundary was recorded in ([`boundary`]),
+/// and otherwise journals a step at once (`other-boot`, which settles the
+/// run, or `boot-unknown`). Recovery defers only a response that would
+/// act, since only that one can take its time (review N7 of bn-9e1y's
+/// recheck).
+#[must_use]
+pub fn acts(recorded: &Boundary, boot: Option<BootId>) -> bool {
+    boot == Some(recorded.boot)
 }
 
 /// The journal line of a violation, written and synced before the
@@ -1902,6 +1921,101 @@ pub fn monotonic_ns() -> u64 {
     // SAFETY: clock_gettime writes the timespec.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut t) };
     u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
+}
+
+/// The steps of responses by boundary as [`boundary`] writes them, made
+/// against a scripted walk, for the tests of the modules that read steps
+/// (recovery's order, install's gate; review N2 of bn-9e1y's recheck).
+#[cfg(test)]
+pub(crate) mod scripted {
+    use super::{BootId, Boundary, PidNs, Procedure, Row, Scope, Walk, boundary, flag};
+    use std::io;
+    use std::time::Duration;
+
+    /// What the one task of the namespace does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Task {
+        /// Signalled with 0, and gone by the next walk.
+        Ends,
+        /// Signalled with 0, and still there, not exiting, at the deadline
+        /// (a task that outlives `SIGKILL`, in uninterruptible sleep).
+        Stays,
+        /// Its signal fails (`-EBUSY`), and it stays.
+        Refused,
+        /// The walk itself fails (`EIO`).
+        WalkFails,
+    }
+
+    struct One(Task, bool);
+
+    impl Walk for One {
+        fn walk(&mut self, _: Scope, kill: bool) -> io::Result<Vec<Row>> {
+            if self.0 == Task::WalkFails {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            if self.1 {
+                return Ok(Vec::new());
+            }
+            let mut r = Row {
+                pid: 100,
+                tgid: 100,
+                flags: 0,
+                err: 0,
+                run: 0,
+                birth: 0,
+                pidfs: 7,
+                cgid: 1,
+                ns_id: 9,
+                level: 1,
+                nr: 1,
+            };
+            if kill {
+                r.flags = flag::SIGNAL;
+                if self.0 == Task::Refused {
+                    r.err = -i64::from(libc::EBUSY);
+                } else if self.0 == Task::Ends {
+                    self.1 = true;
+                }
+            }
+            Ok(vec![r])
+        }
+    }
+
+    /// The boundary the tests record: namespace 9 at level 1, in boot
+    /// `0x1234`.
+    pub fn recorded() -> Boundary {
+        Boundary {
+            ns: PidNs::new(9, 1).expect("a namespace"),
+            boot: BootId(0x1234),
+        }
+    }
+
+    /// The lines [`boundary`] journals with the service's procedure (its
+    /// wait cut to 20 ms) for `recorded` in boot `boot`, against a namespace
+    /// whose one task does `task`.
+    pub fn lines(task: Task, recorded: Option<Boundary>, boot: Option<BootId>) -> Vec<String> {
+        let p = Procedure {
+            kill_wait: Duration::from_millis(20),
+            ..Procedure::SERVICE
+        };
+        let mut out = Vec::new();
+        boundary(&p, &mut One(task, false), recorded, boot, &mut |l| {
+            out.push(l.to_owned());
+        });
+        out
+    }
+
+    /// The step of [`lines`] for the recorded boundary in its own boot.
+    pub fn step(task: Task) -> String {
+        let r = recorded();
+        super::step_of(
+            lines(task, Some(r), Some(r.boot))
+                .iter()
+                .map(String::as_str),
+        )
+        .expect("a step")
+        .to_owned()
+    }
 }
 
 #[cfg(test)]

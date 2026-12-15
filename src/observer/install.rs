@@ -268,9 +268,15 @@ pub struct OpenRun {
     /// `REGISTRATION-BAD`), or a lost run with no registration recovery can
     /// respond from (review R3 of bn-9e1y).
     pub readable: bool,
-    /// Whether only a start after a reboot settles it: its response's last
-    /// step says its PID namespace could not be emptied in this boot
-    /// ([`super::respond::failed`]; review R3 of bn-9e1y).
+    /// Whether a start may not settle it and a reboot then may: its last
+    /// try did not empty its PID namespace
+    /// ([`super::respond::unsettled_try`]: a walk or a signal failed, tasks
+    /// outlived `SIGKILL`, or the boot was not known), so the next start in
+    /// this boot may find the same, and the first after a reboot settles it
+    /// (bn-1rap; review R3 of bn-9e1y); or what its last try did is not
+    /// known ([`journal::Mark::Unknown`]: its retried marker does not read,
+    /// or a write of it failed and left its temporary file; review F2 of
+    /// cr-o2g1f7).
     pub reboot: bool,
 }
 
@@ -322,7 +328,10 @@ fn journal_bytes(dir: &File, run: RunId, euid: u32) -> Result<Vec<u8>, i32> {
 /// Registration-only run `run` (no journal, no answered marker) as an open
 /// run: readable when its registration reads as this run's, for recovery
 /// retries its response from it at each start; unreadable otherwise, for
-/// recovery can respond with nothing (review cr-3ibwhf).
+/// recovery can respond with nothing (review cr-3ibwhf). Its retried
+/// marker is its only record of a try: one whose last try did not settle
+/// it, or is not known, may need a reboot as well (bn-1rap; review F2 of
+/// cr-o2g1f7).
 fn registered_only(dir: Option<&File>, run: RunId, euid: u32) -> OpenRun {
     let file = format!("run-{run}.reg");
     if let Some(why) = registration_unusable(dir, run, euid) {
@@ -334,16 +343,24 @@ fn registered_only(dir: Option<&File>, run: RunId, euid: u32) -> OpenRun {
             reboot: false,
         };
     }
-    let reboot = super::respond::failed(retried(dir, run, euid).as_deref());
+    let (reboot, why) = match mark(dir, run, euid) {
+        journal::Mark::Unknown => (
+            true,
+            "registered with no journal, its last try's result not known",
+        ),
+        journal::Mark::Read(m) if super::respond::unsettled_try(Some(&m.step)) => (
+            true,
+            "registered with no journal, its PID namespace not emptied by its last try",
+        ),
+        _ => (
+            false,
+            "registered with no journal, its response not settled",
+        ),
+    };
     OpenRun {
         run,
         file,
-        why: if reboot {
-            "registered with no journal, its PID namespace not emptied in this boot"
-        } else {
-            "registered with no journal, its response not settled"
-        }
-        .to_owned(),
+        why: why.to_owned(),
         readable: true,
         reboot,
     }
@@ -367,18 +384,26 @@ fn registration_unusable(dir: Option<&File>, run: RunId, euid: u32) -> Option<St
     }
 }
 
-/// The step `run`'s retried marker holds, as recovery reads it
-/// ([`journal::retried_at`]): the last response a start tried for it.
-fn retried(dir: Option<&File>, run: RunId, euid: u32) -> Option<String> {
-    dir.and_then(|d| journal::retried_at(d, run, euid).ok().flatten())
+/// What `run`'s retried marker says of its last try, as recovery reads it
+/// ([`journal::retried_mark_at`]): the step of the last response a start
+/// tried for it that did not settle it, or that what that try did is not
+/// known (a marker that does not read, or the temporary file of a write
+/// that failed; review F2 of cr-o2g1f7). With no directory, not known.
+fn mark(dir: Option<&File>, run: RunId, euid: u32) -> journal::Mark {
+    dir.map_or(journal::Mark::Unknown, |d| {
+        journal::retried_mark_at(d, run, euid)
+    })
 }
 
 /// Lost run `run`, whose journal `file` is `scan` and whose response is
 /// not settled, as an open run: no start can settle it without a
-/// registration to respond from; one whose last step (the retried
-/// marker's, or else its journal's) says its namespace could not be
-/// emptied is settled by a start after a reboot; any other by the next
-/// start (review R3 of bn-9e1y).
+/// registration to respond from; one whose last try (the retried
+/// marker's, or else its journal's) did not settle it may need a reboot
+/// as well as a start, since a start in this boot may find the same
+/// ([`super::respond::unsettled_try`]), and so may one whose last try is
+/// not known by its marker (review F2 of cr-o2g1f7); one never tried is
+/// settled by the next start, unless that start defers it (bn-1rap;
+/// review R3 of bn-9e1y).
 fn lost_open(
     dir: Option<&File>,
     run: RunId,
@@ -401,18 +426,27 @@ fn lost_open(
         .filter(|r| r.kind == Kind::Respond)
         .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
         .collect();
-    let last = retried(dir, run, euid)
-        .or_else(|| super::respond::step_of(lines.iter().map(String::as_str)).map(str::to_owned));
-    let reboot = super::respond::failed(last.as_deref());
+    let last = match mark(dir, run, euid) {
+        journal::Mark::Unknown => None,
+        journal::Mark::Read(m) => Some(Some(m.step)),
+        journal::Mark::None => Some(
+            super::respond::step_of(lines.iter().map(String::as_str))
+                .filter(|s| super::respond::tried(Some(s)))
+                .map(str::to_owned),
+        ),
+    };
+    let (reboot, why) = match last {
+        None => (true, "EPOCHLOST, its last try's result not known"),
+        Some(s) if super::respond::unsettled_try(s.as_deref()) => (
+            true,
+            "EPOCHLOST, its PID namespace not emptied by its last try",
+        ),
+        Some(_) => (false, "EPOCHLOST with its response not settled"),
+    };
     OpenRun {
         run,
         file,
-        why: if reboot {
-            "EPOCHLOST, its PID namespace not emptied in this boot"
-        } else {
-            "EPOCHLOST with its response not settled"
-        }
-        .to_owned(),
+        why: why.to_owned(),
         readable: true,
         reboot,
     }
@@ -2404,17 +2438,20 @@ fn no_open_runs(journal_dir: &Path, euid: u32, stopped: bool) -> Result<(), Fail
     if open.iter().any(|o| o.readable && !o.reboot) {
         advice.push(if stopped {
             format!(
-                "Start the service once (systemctl start {UNIT}) to reconcile the runs with no CLOSE (EPOCHLOST, incomplete), then uninstall"
+                "Start the service once (systemctl start {UNIT}) to reconcile the runs with no CLOSE (EPOCHLOST, incomplete), then uninstall; a run still open after that start is settled by the first start after a reboot that can read the boot ID ({}): reboot, start the service once, then uninstall",
+                super::respond::BootId::PATH
             )
         } else {
             format!(
-                "The service observes a run until it ends: end the runs and uninstall again. A run a stopped or crashed service left open is reconciled (EPOCHLOST, incomplete) by the service's next start: start it once (systemctl start {UNIT}), then uninstall"
+                "The service observes a run until it ends: end the runs and uninstall again. A run a stopped or crashed service left open is reconciled (EPOCHLOST, incomplete) by the service's next start: start it once (systemctl start {UNIT}), then uninstall; a run still open after that start is settled by the first start after a reboot that can read the boot ID ({}): reboot, start the service once, then uninstall",
+                super::respond::BootId::PATH
             )
         });
     }
     if open.iter().any(|o| o.reboot) {
         advice.push(format!(
-            "A lost run whose PID namespace could not be emptied in this boot (its last response pidns-kill status=failed) is tried again at each start but may fail again until a reboot; the first start after a reboot settles it, its boundary being of another boot: reboot, start the service once (systemctl start {UNIT}), then uninstall"
+            "A lost run whose PID namespace its last try did not empty (a walk or a signal failed, tasks outlived SIGKILL, or the boot was not known), or whose last try's result is not known, is tried again at each start and may stay open until a reboot; the first start after a reboot that can read the boot ID ({}) settles it, its boundary being of another boot: start the service once (systemctl start {UNIT}); if the run is still open, reboot and start the service once; then uninstall. A start that cannot read the boot ID settles no run whose boundary was recorded, before a reboot or after it (its step says reason=boot-unknown, and the service says it has no boot ID): make it readable to the service first",
+            super::respond::BootId::PATH
         ));
     }
     if open.iter().any(|o| !o.readable) {

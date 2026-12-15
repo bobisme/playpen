@@ -136,7 +136,7 @@
 //! the marker keeps the journal directory from reading clean when the
 //! status log is lost.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -944,6 +944,51 @@ fn status_parent(path: &Path) -> &Path {
     }
 }
 
+/// A test's failure of [`Journals::write_whole`]'s step `step`, as `op`
+/// (`tests::WHOLE_FAULT`).
+#[cfg(test)]
+fn whole_fault(name: &str, step: &str, op: Op) -> Result<(), (Op, i32)> {
+    match tests::WHOLE_FAULT.with(std::cell::Cell::get) {
+        Some((s, only, e)) if s == step && only.is_none_or(|o| o == name) => Err((op, e)),
+        _ => Ok(()),
+    }
+}
+
+/// Outside tests, no step of [`Journals::write_whole`] is made to fail.
+#[cfg(not(test))]
+#[expect(clippy::unnecessary_wraps, reason = "the tests' form fails")]
+const fn whole_fault(_name: &str, _step: &str, _op: Op) -> Result<(), (Op, i32)> {
+    Ok(())
+}
+
+/// The status log `name` in `parent` opened to read, if it is the file
+/// `written` describes (the one opened to write); else the errno: of the
+/// open (`EACCES` for a log of mode `0200`), or `ESTALE` for another file
+/// at the name (review F4 of bn-1rap's Mythos review).
+fn open_to_read(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    written: &std::fs::Metadata,
+) -> Result<File, i32> {
+    let f = File::from(
+        nix::fcntl::openat(
+            parent,
+            name,
+            nix::fcntl::OFlag::O_RDONLY
+                | nix::fcntl::OFlag::O_NOFOLLOW
+                | nix::fcntl::OFlag::O_NONBLOCK
+                | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .map_err(|e| e as i32)?,
+    );
+    let m = f.metadata().map_err(|e| errno(&e))?;
+    if m.dev() != written.dev() || m.ino() != written.ino() {
+        return Err(libc::ESTALE);
+    }
+    Ok(f)
+}
+
 /// Syncs the directory `dir`, opened at `path`, so that the entries made in
 /// it survive a crash.
 fn sync_opened_dir(
@@ -1250,18 +1295,33 @@ pub fn open_journal_at(dir: &File, run: RunId, euid: u32) -> io::Result<File> {
     open_in(dir, &journal_name(run), nix::fcntl::OFlag::O_RDONLY, euid)
 }
 
-/// The step `run`'s retried marker in the journal directory `dir` holds
+/// What a run's retried marker holds ([`Journals::put_retried`]): when
+/// recovery last tried the run's response without settling it, and that
+/// try's step (bn-1rap).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Retried {
+    /// The try's number. Each try a start makes gets the next number past
+    /// every marker on disk ([`Journals::next_try`]), so a lower number is
+    /// a try made longer ago; it reads no clock, which can jump.
+    pub tried: u64,
+    /// The try's `pidns-kill` step.
+    pub step: String,
+}
+
+/// `run`'s retried marker in the journal directory `dir`
 /// ([`Journals::put_retried`]), a file of `euid`'s that passes the checks
 /// of every file there.
 ///
 /// `None` when there is none, or it is not a line of the marker's for this
-/// run ending in a `pidns-kill` step. Recovery orders its retries by it,
-/// and install's open-run gate gives its advice by it.
+/// run with a try number and a `pidns-kill` step (a marker of the earlier
+/// form `PPRTY1`, which held a deferral too, reads as none). Recovery
+/// orders its retries by it, and install's open-run gate gives its advice
+/// by its step.
 ///
 /// # Errors
 ///
 /// When it is there and cannot be opened or read, or fails the checks.
-pub fn retried_at(dir: &File, run: RunId, euid: u32) -> io::Result<Option<String>> {
+pub fn retried_at(dir: &File, run: RunId, euid: u32) -> io::Result<Option<Retried>> {
     let f = match open_in(dir, &retried_name(run), nix::fcntl::OFlag::O_RDONLY, euid) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1269,13 +1329,66 @@ pub fn retried_at(dir: &File, run: RunId, euid: u32) -> io::Result<Option<String
     };
     let mut bytes = Vec::new();
     f.take(4096).read_to_end(&mut bytes)?;
-    let prefix = format!("{RETRIED_TAG} run={run} ");
+    let prefix = format!("{RETRIED_TAG} run={run} try=");
     Ok(std::str::from_utf8(&bytes)
         .ok()
         .and_then(|t| t.strip_suffix('\n'))
         .and_then(|t| t.strip_prefix(prefix.as_str()))
-        .filter(|step| step.starts_with("pidns-kill ") && !step.contains('\n'))
-        .map(str::to_owned))
+        .and_then(|t| t.split_once(' '))
+        .filter(|(n, step)| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && step.starts_with("pidns-kill ")
+                && !step.contains('\n')
+        })
+        .and_then(|(n, step)| {
+            Some(Retried {
+                tried: n.parse().ok()?,
+                step: step.to_owned(),
+            })
+        }))
+}
+
+/// What a start knows of `run`'s last try by its retried marker in the
+/// journal directory `dir` ([`Journals::put_retried`]; review F1 and F2
+/// of cr-o2g1f7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mark {
+    /// Neither a marker nor its temporary file: never tried, or its last
+    /// step no try, unless a marker write failed before it made its file,
+    /// which only the status log says ([`Journals::unwritten_tries`]).
+    None,
+    /// A marker that reads ([`retried_at`]), and no temporary file.
+    Read(Retried),
+    /// An entry at the marker's name that does not read as one (of another
+    /// form, such as `PPRTY1`, or not a file of the service's), or the
+    /// temporary file a write that failed left: the run has been tried, and
+    /// what its last try did is not known.
+    Unknown,
+}
+
+/// `run`'s [`Mark`] in the journal directory `dir`, with the checks of
+/// every file there for `euid`. An entry that cannot be looked at is
+/// [`Mark::Unknown`].
+#[must_use]
+pub fn retried_mark_at(dir: &File, run: RunId, euid: u32) -> Mark {
+    use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
+    let there = |name: &str| {
+        !matches!(
+            fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW),
+            Err(Errno::ENOENT)
+        )
+    };
+    if there(&format!("{}.tmp", retried_name(run))) {
+        return Mark::Unknown;
+    }
+    if !there(&retried_name(run)) {
+        return Mark::None;
+    }
+    match retried_at(dir, run, euid) {
+        Ok(Some(m)) => Mark::Read(m),
+        _ => Mark::Unknown,
+    }
 }
 
 /// The bytes of `run`'s registration in the journal directory `dir`.
@@ -1327,8 +1440,33 @@ fn retried_name(run: RunId) -> String {
     format!("run-{run}.retried")
 }
 
+/// The bytes at the end of the status log that recovery reads for the
+/// marker writes that failed ([`Journals::unwritten_tries`]).
+///
+/// 4 MiB (review th-1h84io of cr-o2g1f7): tens of thousands of its lines
+/// (one is 60 to 200 bytes), a read that does not grow with the log. A run
+/// whose failed write has left the tail reads by its marker again until
+/// its next try, which logs anew if it fails, so it gains at most one turn
+/// each time its line leaves the tail. When that happens before every
+/// start (more than 4 MiB logged between starts, or the log cut by hand),
+/// a run whose marker writes fail before the file is made ranks by its
+/// stale marker each time and can take every turn: a limit kept as it is
+/// (review F1 of bn-1rap's Mythos review; docs/sandbox-plan.md).
+pub const UNWRITTEN_TAIL: u64 = 4 << 20;
+
+/// What the tail of the status log says of the marker writes that failed
+/// ([`Journals::unwritten_tries`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Unwritten {
+    /// The highest try whose marker could not be written, of each run
+    /// asked for.
+    pub by_run: BTreeMap<RunId, u64>,
+    /// The highest such try of any run, 0 with none.
+    pub highest: u64,
+}
+
 /// The tag of a retried marker's line ([`Journals::put_retried`]).
-const RETRIED_TAG: &str = "PPRTY1";
+const RETRIED_TAG: &str = "PPRTY2";
 
 /// The run id of a name's `<16 hex>` part, if it is exactly that (lower
 /// case, as [`RunId`] displays).
@@ -1356,6 +1494,8 @@ pub struct OnDisk {
     pub registered: std::collections::BTreeSet<RunId>,
     /// Runs with a journal (`run-<id>.journal`).
     pub journaled: std::collections::BTreeSet<RunId>,
+    /// Runs with a retried marker (`run-<id>.retried`).
+    pub retried: std::collections::BTreeSet<RunId>,
 }
 
 fn errno(e: &io::Error) -> i32 {
@@ -1370,6 +1510,11 @@ pub struct Journals {
     euid: u32,
     dir: File,
     status: File,
+    /// The status log opened to read, for [`Journals::unwritten_tries`], or
+    /// the errno its open gave: the log is opened to write alone, as a
+    /// log the service cannot read (mode `0200`) still serves (review F4
+    /// of bn-1rap's Mythos review).
+    status_read: Result<File, i32>,
     /// The status log failed; no more lines are tried.
     status_broken: bool,
     /// The reserve file is in the directory.
@@ -1475,6 +1620,7 @@ impl Journals {
             return Err(same_fs());
         }
         refuse_not_durable(&status, "the status log", &cfg.status_log)?;
+        let status_read = open_to_read(&parent, name, &m);
         // The status log's directory entry must survive a crash as well: it
         // holds the failures the journals cannot.
         sync_opened_dir(&parent, parent_path)?;
@@ -1494,6 +1640,7 @@ impl Journals {
             euid,
             dir,
             status,
+            status_read,
             status_broken: false,
             reserve: true,
             failure: None,
@@ -2015,25 +2162,151 @@ impl Journals {
         self.put_whole(run, &answered_name(run), bytes)
     }
 
-    /// Writes `run`'s retried marker: the step of the last response a start
-    /// tried for it that did not settle it, or [`super::respond::DEFERRED`]
-    /// when one reached it too late, so the next start knows which runs
-    /// had their turn (review R2 of bn-9e1y). By a temporary file,
-    /// `fsync`, `renameat` and a directory `fsync`, over the last one.
+    /// Writes `run`'s retried marker: try number `tried`
+    /// ([`Journals::next_try`]) and `step`, the step of a response a start
+    /// tried for it that did not settle it, so later starts try first the
+    /// runs tried longest ago (bn-1rap; review R2 of bn-9e1y). Nothing is
+    /// written for a run a start deferred: its marker keeps its last try.
+    /// By a temporary file, `fsync`, `renameat` and a directory `fsync`,
+    /// over the last one.
+    ///
+    /// The marker only sets the order of retries and the open-run gate's
+    /// advice, so a failure is not the journals' sticky one, and nothing
+    /// stops for it (review N4 of bn-9e1y's recheck): the caller logs it
+    /// with the try's number (`RETRIED-UNWRITTEN run=… try=…`), which
+    /// recovery reads back ([`Journals::unwritten_tries`]). A write that
+    /// failed before its rename keeps the last marker, and a temporary
+    /// file if it made one (then the run's [`Mark`] is
+    /// [`Mark::Unknown`]).
     ///
     /// # Errors
     ///
-    /// As for [`Journals::put_registration`].
-    pub fn put_retried(&mut self, run: RunId, step: &str) -> Result<(), Error> {
-        let line = format!("{RETRIED_TAG} run={run} {step}\n");
-        self.put_whole(run, &retried_name(run), line.as_bytes())
+    /// The step that failed and its errno.
+    pub fn put_retried(&self, run: RunId, tried: u64, step: &str) -> Result<(), (Op, i32)> {
+        let line = format!("{RETRIED_TAG} run={run} try={tried} {step}\n");
+        self.write_whole(&retried_name(run), line.as_bytes())
     }
 
-    /// The step `run`'s retried marker holds ([`retried_at`]); `None` when
-    /// there is none or it cannot be read or is not well-formed.
+    /// Removes `run`'s retried marker and its temporary file, if it has
+    /// them, once its run is settled (review N5 of bn-9e1y's recheck). The
+    /// directory is not synced: a marker that comes back after a crash
+    /// only sets an order, of a run no start retries.
+    ///
+    /// # Errors
+    ///
+    /// The errno of the first removal that failed for another reason than
+    /// that there was nothing.
+    pub fn remove_retried(&self, run: RunId) -> Result<(), i32> {
+        let tmp = self.unlink_absent_ok(&format!("{}.tmp", retried_name(run)));
+        let marker = self.unlink_absent_ok(&retried_name(run));
+        tmp.and(marker)
+    }
+
+    fn unlink_absent_ok(&self, name: &str) -> Result<(), i32> {
+        match nix::unistd::unlinkat(&self.dir, name, nix::unistd::UnlinkatFlags::NoRemoveDir) {
+            Ok(()) | Err(nix::errno::Errno::ENOENT) => Ok(()),
+            Err(e) => Err(e as i32),
+        }
+    }
+
+    /// `run`'s [`Mark`] ([`retried_mark_at`]).
     #[must_use]
-    pub fn retried(&self, run: RunId) -> Option<String> {
+    pub fn retried_mark(&self, run: RunId) -> Mark {
+        retried_mark_at(&self.dir, run, self.euid)
+    }
+
+    /// The tries whose marker could not be written, as the last
+    /// [`UNWRITTEN_TAIL`] bytes of the status log have them: its
+    /// `RETRIED-UNWRITTEN run=<id> try=<n> …` lines (review th-3eg5wc of
+    /// cr-o2g1f7). The status log is the one record of them that a start
+    /// which goes on has made, since a status-log line that fails is the
+    /// journals' sticky failure. Only its tail is read, so the read is
+    /// bounded however long the log grows (review th-1h84io), and a run is
+    /// kept only if it is one of `runs`, the runs on disk; the highest try
+    /// counts every run. A line not whole (no newline, or cut by the
+    /// tail's start) is not read.
+    ///
+    /// # Errors
+    ///
+    /// The errno of a read of the status log that failed.
+    pub fn unwritten_tries(&self, runs: &BTreeSet<RunId>) -> Result<Unwritten, i32> {
+        use std::os::unix::fs::FileExt as _;
+        const PREFIX: &[u8] = b"RETRIED-UNWRITTEN run=";
+        let mut out = Unwritten::default();
+        let mut take = |line: &[u8]| {
+            let Some(rest) = line.strip_prefix(PREFIX) else {
+                return;
+            };
+            let mut words = rest.split(|&b| b == b' ');
+            let id = words.next();
+            let tried = words
+                .next()
+                .and_then(|w| w.strip_prefix(b"try="))
+                .and_then(|w| std::str::from_utf8(w).ok())
+                .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|w| w.parse::<u64>().ok());
+            if let (Some(run), Some(tried)) = (id.and_then(parse_run_name), tried) {
+                out.highest = out.highest.max(tried);
+                if runs.contains(&run) {
+                    let e = out.by_run.entry(run).or_insert(tried);
+                    *e = (*e).max(tried);
+                }
+            }
+        };
+        let status = self.status_read.as_ref().map_err(|&e| e)?;
+        let len = status.metadata().map_err(|e| errno(&e))?.len();
+        // From the byte before the tail: up to the first newline is a line
+        // the tail's start cuts (empty when it starts a line), not read.
+        let mut at = len.saturating_sub(UNWRITTEN_TAIL + 1);
+        let mut whole = at == 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut line: Vec<u8> = Vec::new();
+        while at < len {
+            let want = usize::try_from((len - at).min(buf.len() as u64)).unwrap_or(buf.len());
+            let n = match status.read_at(&mut buf[..want], at) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(errno(&e)),
+            };
+            #[cfg(test)]
+            tests::STATUS_READ.with(|r| r.set(r.get() + n as u64));
+            at += n as u64;
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    if whole {
+                        take(&line);
+                    }
+                    whole = true;
+                    line.clear();
+                } else if line.len() < 4096 {
+                    line.push(b);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// `run`'s retried marker ([`retried_at`]); `None` when there is none
+    /// or it cannot be read or is not well-formed.
+    #[must_use]
+    pub fn retried(&self, run: RunId) -> Option<Retried> {
         retried_at(&self.dir, run, self.euid).ok().flatten()
+    }
+
+    /// The number the next try gets: one past the highest of the markers
+    /// of `runs` (the runs with one on disk, [`OnDisk::retried`]), 1 when
+    /// there is none. Markers removed since only lower the highest, and a
+    /// marker that does not read counts for nothing, so a run's number is
+    /// above that of every run with a marker tried before it.
+    #[must_use]
+    pub fn next_try<'a>(&self, runs: impl IntoIterator<Item = &'a RunId>) -> u64 {
+        runs.into_iter()
+            .filter_map(|&r| self.retried(r))
+            .map(|m| m.tried)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
     }
 
     /// Whether `run` has the marker [`Journals::put_answered`] writes.
@@ -2051,10 +2324,17 @@ impl Journals {
     /// directory, by a temporary file, `fsync`, `renameat` and a directory
     /// `fsync`.
     fn put_whole(&mut self, run: RunId, name: &str, bytes: &[u8]) -> Result<(), Error> {
-        use nix::fcntl::OFlag;
         if let Some(f) = self.failure {
             return Err(Error::Failed(f));
         }
+        self.write_whole(name, bytes)
+            .map_err(|(op, e)| self.fail(op, e, Some(run)))
+    }
+
+    /// [`Journals::put_whole`]'s write, its failure returned and not made
+    /// the journals' sticky one.
+    fn write_whole(&self, name: &str, bytes: &[u8]) -> Result<(), (Op, i32)> {
+        use nix::fcntl::OFlag;
         let tmp = format!("{name}.tmp");
         match nix::unistd::unlinkat(
             &self.dir,
@@ -2062,31 +2342,25 @@ impl Journals {
             nix::unistd::UnlinkatFlags::NoRemoveDir,
         ) {
             Ok(()) | Err(nix::errno::Errno::ENOENT) => {}
-            Err(e) => return Err(self.fail(Op::Create, e as i32, Some(run))),
+            Err(e) => return Err((Op::Create, e as i32)),
         }
-        let mut f = match open_in(
+        whole_fault(name, "create", Op::Create)?;
+        let mut f = open_in(
             &self.dir,
             &tmp,
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL,
             self.euid,
-        ) {
-            Ok(f) => f,
-            Err(e) => return Err(self.fail(Op::Create, errno(&e), Some(run))),
-        };
-        if let Err(e) = f.write_all(bytes) {
-            return Err(self.fail(Op::Write, errno(&e), Some(run)));
-        }
-        if let Err(e) = f.sync_all() {
-            return Err(self.fail(Op::Fsync, errno(&e), Some(run)));
-        }
+        )
+        .map_err(|e| (Op::Create, errno(&e)))?;
+        whole_fault(name, "write", Op::Write)?;
+        f.write_all(bytes).map_err(|e| (Op::Write, errno(&e)))?;
+        f.sync_all().map_err(|e| (Op::Fsync, errno(&e)))?;
         drop(f);
-        if let Err(e) = nix::fcntl::renameat(&self.dir, tmp.as_str(), &self.dir, name) {
-            return Err(self.fail(Op::Create, e as i32, Some(run)));
-        }
-        if let Err(e) = sync_opened_dir(&self.dir, &self.cfg.dir) {
-            return Err(self.fail(Op::SyncDir, errno(&e), Some(run)));
-        }
-        Ok(())
+        whole_fault(name, "rename", Op::Create)?;
+        nix::fcntl::renameat(&self.dir, tmp.as_str(), &self.dir, name)
+            .map_err(|e| (Op::Create, e as i32))?;
+        whole_fault(name, "syncdir", Op::SyncDir)?;
+        sync_opened_dir(&self.dir, &self.cfg.dir).map_err(|e| (Op::SyncDir, errno(&e)))
     }
 
     /// `run`'s registration as it is on disk (at most
@@ -2144,6 +2418,8 @@ impl Journals {
                 (id, &mut found.registered)
             } else if let Some(id) = rest.strip_suffix(b".journal") {
                 (id, &mut found.journaled)
+            } else if let Some(id) = rest.strip_suffix(b".retried") {
+                (id, &mut found.retried)
             } else {
                 continue;
             };

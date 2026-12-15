@@ -1092,18 +1092,11 @@ struct Retry {
     reg: Option<Registration>,
     /// The status log's word for its lines.
     word: &'static str,
-    /// The step of its last response, if one is known.
-    last: Option<String>,
 }
 
 impl Retry {
-    fn new(run: RunId, reg: Option<Registration>, word: &'static str, last: Option<&str>) -> Self {
-        Self {
-            run,
-            reg,
-            word,
-            last: last.map(str::to_owned),
-        }
+    const fn new(run: RunId, reg: Option<Registration>, word: &'static str) -> Self {
+        Self { run, reg, word }
     }
 }
 
@@ -2345,11 +2338,12 @@ impl Collector {
         now: Instant,
         respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
     ) -> Result<Recovery, CollectError> {
-        self.recover_bounded(src, now, &|| false, respond)
+        self.recover_bounded(src, now, None, &|| false, respond)
     }
 
     /// [`Collector::recover_with`], calling `respond` for a run with a
-    /// boundary only until `over` says the time for responses is over.
+    /// boundary of this boot, `boot`, only until `over` says the time for
+    /// responses is over.
     ///
     /// A run reached after that gets the step [`super::respond::DEFERRED`]
     /// in place of a response, which settles nothing, so a later start
@@ -2358,18 +2352,41 @@ impl Collector {
     /// response may wait for its namespace to empty; so the time all of
     /// them take is bounded (review FN7 of bn-1yt3). The service's `over`
     /// reads the clock; a test's can be a flag (review R1 of bn-9e1y). A
-    /// run with no boundary is never deferred: its response does nothing
-    /// and settles it, and a deferred one could never be settled (review R3
-    /// of bn-9e1y).
+    /// run whose response would not act is never deferred: one with no
+    /// boundary (review R3 of bn-9e1y), or one whose boundary is of another
+    /// boot, or with this boot not known ([`super::respond::acts`]; review
+    /// N7 of bn-9e1y's recheck). Its response journals its step at once,
+    /// and the first two settle the run.
     ///
-    /// The runs whose response a start retries are tried after the runs
-    /// it finds lost, the ones whose last step was no try (none, or
-    /// deferred, or a registration that did not read) before the ones whose
-    /// last try did not settle them ([`super::respond::tried`], the last
-    /// step being the retried marker's, [`Journals::put_retried`], or else
-    /// the journal's), each set in run order: so runs whose namespaces do
-    /// not empty cannot keep the others from their turn at every start
-    /// (review R2 of bn-9e1y).
+    /// The runs whose response a start retries are tried after the runs it
+    /// finds lost, in [`turn_order`]: a run with no retried marker (never
+    /// tried, or its last step no try) first, then by the marker's try
+    /// number, those tried longest ago first. Each try that does not
+    /// settle its run, at this start or a later one, writes the run's
+    /// marker with the next number past every marker on disk and the try's
+    /// step ([`Journals::put_retried`]); a deferral writes nothing, so the
+    /// marker keeps the run's last try. A run left behind is therefore
+    /// tried before every run tried since, and with time for one response
+    /// a start, N runs that do not settle are each tried once in every N
+    /// starts (bn-1rap). A marker that cannot be written is logged
+    /// with the try's number (`RETRIED-UNWRITTEN run=… try=…`) and stops
+    /// nothing. Each start reads those lines back from the status log's
+    /// last [`journal::UNWRITTEN_TAIL`] bytes, a read bounded however long
+    /// the log grows ([`Journals::unwritten_tries`]; review th-1h84io),
+    /// numbers its tries past them too,
+    /// and takes a run whose log names a try newer than its marker, or
+    /// whose marker does not read, or that has a temporary file a write
+    /// left, or every run when the log does not read, as a run whose last
+    /// try is not known ([`turn_mark`]). Those runs are merged at random
+    /// into that order, by the epoch each start draws, so that no run
+    /// whose marker is never written starves the others while the log
+    /// holds its failed tries (review F1 and th-3eg5wc of cr-o2g1f7). One
+    /// case is not covered: a write that fails before its file is made,
+    /// with the log's line gone from the tail before each start, ranks the
+    /// run by its stale marker every time ([`journal::UNWRITTEN_TAIL`];
+    /// review F1 of bn-1rap's Mythos review). A run's marker and its
+    /// temporary file are removed when a response settles it, and when a
+    /// start finds it answered.
     ///
     /// # Errors
     ///
@@ -2378,11 +2395,12 @@ impl Collector {
         &mut self,
         src: &dyn Source,
         now: Instant,
+        boot: Option<super::respond::BootId>,
         over: &dyn Fn() -> bool,
         respond_now: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
     ) -> Result<Recovery, CollectError> {
         let mut bounded = |run: RunId, b: Option<Boundary>| {
-            if b.is_some() && over() {
+            if b.is_some_and(|b| super::respond::acts(&b, boot)) && over() {
                 vec![super::respond::DEFERRED.to_owned()]
             } else {
                 respond_now(run, b)
@@ -2399,6 +2417,7 @@ impl Collector {
         let mut out = Recovery::default();
         let mut retries: Vec<Retry> = Vec::new();
         let runs: BTreeSet<RunId> = disk.registered.union(&disk.journaled).copied().collect();
+        let (unwritten, mut next_try) = self.tries_so_far(&disk.retried, &runs);
         for run in runs {
             let (reg, unread) = self.registration_of(run);
             let scan = match self.journals.read_run(run) {
@@ -2411,7 +2430,7 @@ impl Collector {
                         ),
                         Ok(_) => format!("NO-JOURNAL run={run}"),
                     });
-                    retries.push(Retry::new(run, reg, "RESPOND-UNJOURNALED", None));
+                    retries.push(Retry::new(run, reg, "RESPOND-UNJOURNALED"));
                     out.unjournaled.push(run);
                     self.remember(run, reg, None, None);
                     continue;
@@ -2438,8 +2457,7 @@ impl Collector {
                     .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
                     .collect();
                 if !super::respond::settled(responded.iter().map(String::as_str)) {
-                    let last = super::respond::step_of(responded.iter().map(String::as_str));
-                    retries.push(Retry::new(run, reg, "RESPOND-RETRY", last));
+                    retries.push(Retry::new(run, reg, "RESPOND-RETRY"));
                 }
                 self.remember(run, reg, open, None);
                 out.settled.push(run);
@@ -2473,11 +2491,12 @@ impl Collector {
                     respond(run, reg.and_then(|r| r.pidns))
                 };
                 self.lose(run, lost, &lines)?;
+                self.note_try(run, &lines, &mut next_try);
                 self.remember(run, reg, open, None);
                 out.epoch_lost.push(run);
             }
         }
-        self.retry_in_turn(retries, respond);
+        self.retry_in_turn(retries, unwritten.as_ref(), &mut next_try, respond);
         self.journals.flush_all();
         if let Some(f) = self.journals.failure() {
             return Err(CollectError::Journal(Error::Failed(f)));
@@ -2485,23 +2504,96 @@ impl Collector {
         Ok(out)
     }
 
+    /// The tries whose marker could not be written of the runs on disk,
+    /// `runs`, as the status log's tail has them
+    /// ([`Journals::unwritten_tries`]; `None`, and a
+    /// `RETRIED-LOG-UNREAD` line, when it does not read), and the number
+    /// of this start's first try: past every marker of `retried` and every
+    /// logged try, so a marker written later is newer than both (review
+    /// th-3eg5wc of cr-o2g1f7).
+    fn tries_so_far(
+        &mut self,
+        retried: &BTreeSet<RunId>,
+        runs: &BTreeSet<RunId>,
+    ) -> (Option<BTreeMap<RunId, u64>>, u64) {
+        let unwritten = match self.journals.unwritten_tries(runs) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                self.journals
+                    .status_line(&format!("RETRIED-LOG-UNREAD errno={e}"));
+                None
+            }
+        };
+        let logged = unwritten
+            .as_ref()
+            .map_or(1, |u| u.highest.saturating_add(1));
+        (
+            unwritten.map(|u| u.by_run),
+            self.journals.next_try(retried).max(logged),
+        )
+    }
+
     /// Retries the responses of `retries`, after the runs lost at this
-    /// start: those whose last step was no try first, then those whose last
-    /// try did not settle them, each set in run order
-    /// ([`Collector::recover_bounded`]; review R2 of bn-9e1y).
+    /// start, in [`turn_order`]: the runs whose last try is known
+    /// ([`journal::Mark::None`], [`journal::Mark::Read`]) those tried
+    /// longest ago first, merged at random with the runs whose last try is
+    /// not known ([`turn_mark`]), by this load's epoch, which each start
+    /// draws at random ([`Collector::recover_bounded`]; bn-1rap, review F1
+    /// and th-3eg5wc of cr-o2g1f7). `unwritten` is the status log's tries
+    /// whose marker could not be written, `None` when it did not read.
     fn retry_in_turn(
         &mut self,
-        mut retries: Vec<Retry>,
+        retries: Vec<Retry>,
+        unwritten: Option<&BTreeMap<RunId, u64>>,
+        next_try: &mut u64,
         respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
     ) {
-        for r in &mut retries {
-            if let Some(step) = self.journals.retried(r.run) {
-                r.last = Some(step);
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for r in &retries {
+            match turn_mark(self.journals.retried_mark(r.run), r.run, unwritten) {
+                journal::Mark::None => known.push((0, r.run)),
+                journal::Mark::Read(m) => known.push((m.tried, r.run)),
+                journal::Mark::Unknown => unknown.push(r.run),
             }
         }
-        retries.sort_by_key(|r| (super::respond::tried(r.last.as_deref()), r.run.0));
-        for r in retries {
-            self.respond_unsettled(r.run, r.reg, r.word, respond);
+        let mut retries: BTreeMap<RunId, Retry> = retries.into_iter().map(|r| (r.run, r)).collect();
+        for run in turn_order(known, unknown, self.epoch) {
+            if let Some(r) = retries.remove(&run) {
+                self.respond_unsettled(r.run, r.reg, r.word, next_try, respond);
+            }
+        }
+    }
+
+    /// Keeps what the response `lines` to `run` did, for the order of later
+    /// starts ([`Collector::recover_bounded`]; bn-1rap): a try that did not
+    /// settle the run writes its retried marker with the try number
+    /// `next_try`, which then moves on; a response that settled it removes
+    /// its marker; a step that was no try (deferred, a registration that
+    /// did not read) writes nothing. A marker that cannot be written or
+    /// removed is logged in the status log (`RETRIED-UNWRITTEN run=…
+    /// try=…`, `RETRIED-UNREMOVED`), and recovery goes on: a marker sets an
+    /// order and the open-run gate's advice only. The earlier marker stays,
+    /// its step that of a try that did not settle the run either, for the
+    /// gate; the next start's order goes by the logged try ([`turn_mark`]).
+    fn note_try(&mut self, run: RunId, lines: &[String], next_try: &mut u64) {
+        let step = super::respond::step_of(lines.iter().map(String::as_str));
+        if super::respond::settled(step) {
+            if let Err(e) = self.journals.remove_retried(run) {
+                self.journals
+                    .status_line(&format!("RETRIED-UNREMOVED run={run} errno={e}"));
+            }
+        } else if let Some(step) = step.filter(|s| super::respond::tried(Some(s))) {
+            let tried = *next_try;
+            *next_try = next_try.saturating_add(1);
+            if let Err((op, e)) = self.journals.put_retried(run, tried, step) {
+                // Its try number tells a later start that the marker on
+                // disk, if any, is older than this try (turn_mark).
+                self.journals.status_line(&format!(
+                    "RETRIED-UNWRITTEN run={run} try={tried} op={} errno={e}",
+                    op.name()
+                ));
+            }
         }
     }
 
@@ -2517,7 +2609,8 @@ impl Collector {
     /// ([`super::respond::settled`]: the namespace confirmed emptied, or
     /// nothing more to do, in this boot or a later one) it is marked
     /// answered ([`Journals::put_answered`]) and a later start writes
-    /// nothing for it; until then each start tries again. A marker that
+    /// nothing for it but removes its marker, if one is there; until then
+    /// each start tries again. A marker that
     /// cannot be read is no marker. A run whose registration did not read
     /// gets nothing and no marker, so a later start that reads it responds
     /// (review th-2xbjoc).
@@ -2526,12 +2619,20 @@ impl Collector {
         run: RunId,
         reg: Option<Registration>,
         word: &str,
+        next_try: &mut u64,
         respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
     ) {
         let Some(r) = reg else {
             return;
         };
         if matches!(self.journals.answered(run), Ok(true)) {
+            // Its marker is removed as at its settling: one a crash brought
+            // back, the removal not synced, would stay for good, as no start
+            // tries the run again (review F6 of bn-1rap's Mythos review).
+            if let Err(e) = self.journals.remove_retried(run) {
+                self.journals
+                    .status_line(&format!("RETRIED-UNREMOVED run={run} errno={e}"));
+            }
             return;
         }
         let lines = respond(run, r.pidns);
@@ -2562,10 +2663,9 @@ impl Collector {
             let _ = self
                 .journals
                 .put_answered(run, format!("PPANS1 run={run}\n").as_bytes());
-        } else if let Some(step) = super::respond::step_of(lines.iter().map(String::as_str)) {
-            // Which runs had their turn, for the next start's order.
-            let _ = self.journals.put_retried(run, step);
         }
+        // Which runs had their turn, for the next start's order.
+        self.note_try(run, &lines, next_try);
     }
 
     /// Keeps `run`, not open here, as a run of its slot when it is of this
@@ -2721,6 +2821,87 @@ impl Collector {
             let _ = self.journals.append(id, Kind::Stop, &[]);
         }
         self.journals.finish()
+    }
+}
+
+/// What a start knows of `run`'s last try for its turn (review th-3eg5wc of
+/// cr-o2g1f7): its marker's [`journal::Mark`], unless the status log names
+/// a try of it newer than the marker whose marker could not be written
+/// (`unwritten`, [`Journals::unwritten_tries`]), or the status log did not
+/// read (`None`): then [`journal::Mark::Unknown`]. So a run whose marker
+/// writes fail, however they fail (before the temporary file is made, or
+/// with the directory's entries fixed), is not ranked by a marker older
+/// than its last try, nor as never tried, while the log's last
+/// [`journal::UNWRITTEN_TAIL`] bytes hold that try's line; once the line
+/// has left them, it is ranked by its marker again (review F1 of bn-1rap's
+/// Mythos review).
+#[must_use]
+pub(crate) fn turn_mark(
+    mark: journal::Mark,
+    run: RunId,
+    unwritten: Option<&BTreeMap<RunId, u64>>,
+) -> journal::Mark {
+    let Some(unwritten) = unwritten else {
+        return journal::Mark::Unknown;
+    };
+    match (unwritten.get(&run), mark) {
+        (None, mark) => mark,
+        (Some(&n), journal::Mark::Read(m)) if m.tried >= n => journal::Mark::Read(m),
+        (Some(_), _) => journal::Mark::Unknown,
+    }
+}
+
+/// The order a start retries its runs in (bn-1rap; review F1 of
+/// cr-o2g1f7): `known`, the runs whose last try is known by its number
+/// (0: never tried), those tried longest ago first; merged with `unknown`,
+/// the runs whose last try is not known, so that every merge of the two is
+/// as likely, by `nonce`, the load's epoch, which each start draws at
+/// random. Runs of one number, and the runs of `unknown`, are in an order
+/// `nonce` draws too.
+///
+/// A run whose marker cannot be written stays unknown at every start; were
+/// it ranked as never tried, it would come first each time, and with time
+/// for k responses a start, k such runs would starve every other. Merged at
+/// random, of n runs, u unknown, the first turn goes to each unknown run
+/// with chance 1 in n, and otherwise to the known run tried longest ago,
+/// which its try then sends to the back: so each run, known or not, has
+/// the first turn once in n starts on average, whatever the others'
+/// markers.
+#[must_use]
+pub(crate) fn turn_order(
+    mut known: Vec<(u64, RunId)>,
+    unknown: Vec<RunId>,
+    nonce: u64,
+) -> Vec<RunId> {
+    const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15;
+    // The splitmix64 finalizer.
+    let mix = |z: u64| {
+        let z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let tie = |run: RunId| mix(nonce ^ mix(run.0.wrapping_add(GOLDEN)));
+    known.sort_by_key(|&(tried, run)| (tried, tie(run), run.0));
+    let mut unknown: Vec<(u64, RunId)> = unknown.into_iter().map(|r| (tie(r), r)).collect();
+    unknown.sort_by_key(|&(t, run)| (t, run.0));
+    let mut known: VecDeque<RunId> = known.into_iter().map(|(_, r)| r).collect();
+    let mut unknown: VecDeque<RunId> = unknown.into_iter().map(|(_, r)| r).collect();
+    let mut state = mix(nonce ^ 0x7475_726e_6f72_6465);
+    let mut out = Vec::with_capacity(known.len() + unknown.len());
+    loop {
+        let (k, u) = (known.len() as u128, unknown.len() as u128);
+        if k + u == 0 {
+            return out;
+        }
+        state = state.wrapping_add(GOLDEN);
+        // A draw below u of k + u, each as likely as the next.
+        let draw = (u128::from(mix(state)) * (k + u)) >> 64;
+        let next = if draw < u {
+            unknown.pop_front()
+        } else {
+            known.pop_front()
+        };
+        out.extend(next);
     }
 }
 

@@ -324,9 +324,11 @@ fn registration_of(run: u64) -> Vec<u8> {
 }
 
 /// The lost runs of [`a_lost_run_whose_response_is_not_settled_is_open`],
-/// in `d`: runs 1 to 14, each with its response's steps, registration and
-/// markers.
+/// in `d`: runs 1 to 16, each with its response's steps, registration and
+/// markers. The steps of tries are [`crate::observer::respond::boundary`]'s
+/// against a scripted walk (bn-1rap).
 fn lost_runs(d: &Path) {
+    use crate::observer::respond::scripted::{Task, step};
     let lost = |run: u64, steps: &[&str]| {
         let mut records: Vec<(Kind, &[u8])> =
             vec![(Kind::Open, &[0; 8]), (Kind::EpochLost, &[0; 16])];
@@ -340,23 +342,20 @@ fn lost_runs(d: &Path) {
     let retried = |run: u64, step: &str| {
         private(
             &d.join(format!("run-{}.retried", RunId(run))),
-            format!("PPRTY1 run={} {step}\n", RunId(run)).as_bytes(),
+            format!("PPRTY2 run={} try=3 {step}\n", RunId(run)).as_bytes(),
         );
     };
     let deferred = "pidns-kill status=unknown reason=deferred";
-    let failed = "pidns-kill status=failed reason=walk-failed";
+    let failed = step(Task::WalkFails);
+    let failed = failed.as_str();
+    let stays = step(Task::Stays);
+    let stays = stays.as_str();
     lost(1, &[]);
     lost(2, &["pidns-kill status=confirmed pidns=4/1"]);
     lost(3, &["pidns-kill status=unknown reason=registration-unread"]);
     lost(4, &["pidns-kill status=unknown reason=other-boot"]);
     lost(5, &[failed]);
-    lost(
-        6,
-        &[
-            "pidns-kill status=confirmed pidns=4/1",
-            "pidns-kill status=failed",
-        ],
-    );
+    lost(6, &["pidns-kill status=confirmed pidns=4/1", stays]);
     lost(
         7,
         &["pidns-kill status=unknown reason=no-boundary-recorded"],
@@ -379,11 +378,22 @@ fn lost_runs(d: &Path) {
     // No registration at all.
     lost(12, &[deferred]);
     std::fs::remove_file(d.join("run-000000000000000c.reg")).expect("rm");
-    // The retried marker, a later start's step, over the journal's.
+    // The retried marker, a later start's try, over the journal's step,
+    // which was no try.
     lost(13, &[deferred]);
-    retried(13, failed);
-    lost(14, &[failed]);
-    retried(14, deferred);
+    retried(13, stays);
+    // No marker: the journal's try, a task left after SIGKILL.
+    lost(14, &[stays]);
+    // A marker of the earlier form does not read: what the run's last try
+    // did is not known, though the journal's step was no try (review F2 of
+    // cr-o2g1f7).
+    lost(15, &[deferred]);
+    private(
+        &d.join(format!("run-{}.retried", RunId(15))),
+        format!("PPRTY1 run={} {failed}\n", RunId(15)).as_bytes(),
+    );
+    // Neither a marker nor a try.
+    lost(16, &[deferred]);
 }
 
 /// A lost run whose response is not settled is open: each start of the
@@ -399,9 +409,10 @@ fn lost_runs(d: &Path) {
 /// bn-9e1y, a deliberate change: these runs had all read as settled by
 /// the next start). With no registration recovery can respond from (none,
 /// or one that does not read, as after `registration-unread`) none does,
-/// and it is unreadable; with its namespace not emptied in this boot
-/// (`status=failed`) the first start after a reboot does; otherwise the
-/// next start.
+/// and it is unreadable; with its namespace not emptied by its last try
+/// (a walk or a signal that failed, or a task left after `SIGKILL`) a start
+/// may not, and the first start after a reboot does (bn-1rap: a task left
+/// had got the advice of a start only); otherwise the next start.
 #[test]
 fn a_lost_run_whose_response_is_not_settled_is_open() {
     let d = scratch("open-lost");
@@ -423,7 +434,9 @@ fn a_lost_run_whose_response_is_not_settled_is_open() {
             (11, false, false),
             (12, false, false),
             (13, true, true),
-            (14, true, false),
+            (14, true, true),
+            (15, true, true),
+            (16, true, false),
         ],
         "{open:?}"
     );
@@ -431,7 +444,7 @@ fn a_lost_run_whose_response_is_not_settled_is_open() {
     assert_eq!(why(1), Some("EPOCHLOST with its response not settled"));
     assert_eq!(
         why(5),
-        Some("EPOCHLOST, its PID namespace not emptied in this boot")
+        Some("EPOCHLOST, its PID namespace not emptied by its last try")
     );
     assert_eq!(
         why(11),
@@ -446,7 +459,7 @@ fn a_lost_run_whose_response_is_not_settled_is_open() {
     for want in [
         "run-0000000000000001.journal",
         "start it once",
-        "reboot, start the service once",
+        "if the run is still open, reboot and start the service once",
         "move them out of",
     ] {
         assert!(
@@ -459,7 +472,7 @@ fn a_lost_run_whose_response_is_not_settled_is_open() {
     // journal is refused, as recovery refuses it, and open.
     let open = open_runs(&d, me().wrapping_add(1)).expect("the directory lists");
     let runs: Vec<u64> = open.iter().map(|o| o.run.0).collect();
-    assert_eq!(runs, (1..=14).collect::<Vec<u64>>(), "{open:?}");
+    assert_eq!(runs, (1..=16).collect::<Vec<u64>>(), "{open:?}");
     assert!(open.iter().all(|o| !o.readable), "{open:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -487,10 +500,16 @@ fn a_refusal_checked_as_root_names_the_owner_as_the_cause() {
 }
 
 /// A run open for each reason alone gets only that reason's advice: the
-/// next start; a reboot and a start; or moving its files out (review R3
-/// of bn-9e1y).
+/// next start; a start and, if the run is still open, a reboot and a
+/// start; or moving its files out (review R3 of bn-9e1y). The second is
+/// for every try that did not settle the run, as the service writes it
+/// (bn-1rap): a task left after `SIGKILL` (`status=unknown … left=1`), a
+/// signal that failed, a walk that failed, and this boot not known, once
+/// or at try after try. The second names what a reboot needs: a start that
+/// can read the boot ID (review th-14bcqd of cr-o2g1f7).
 #[test]
 fn an_open_run_gets_the_advice_that_settles_it() {
+    use crate::observer::respond::scripted::{Task, lines, recorded, step};
     let advice = |name: &str, steps: &[&str], reg: bool| {
         let d = scratch(name);
         let mut records: Vec<(Kind, &[u8])> =
@@ -503,25 +522,139 @@ fn an_open_run_gets_the_advice_that_settles_it() {
         let m = no_open_runs(&d, me(), false).expect_err("open").message;
         let _ = std::fs::remove_dir_all(&d);
         let has = |s: &str| m.contains(s);
-        (
-            has("start it once"),
-            has("reboot, start the service once"),
-            has("move them out of"),
-        )
+        let reboot = has("if the run is still open, reboot and start the service once");
+        // A reboot settles a run only for a start that reads the boot ID,
+        // and the advice says so (review th-14bcqd of cr-o2g1f7).
+        assert_eq!(
+            reboot,
+            has(
+                "the first start after a reboot that can read the boot ID (/proc/sys/kernel/random/boot_id) settles it"
+            ) && has(
+                "A start that cannot read the boot ID settles no run whose boundary was recorded, before a reboot or after it (its step says reason=boot-unknown"
+            ),
+            "{m}"
+        );
+        (has("start it once"), reboot, has("move them out of"))
     };
     let deferred = "pidns-kill status=unknown reason=deferred";
     assert_eq!(
         advice("advice-start", &[deferred], true),
         (true, false, false)
     );
+    let unknown_boot = lines(Task::Stays, Some(recorded()), None);
+    for (name, s) in [
+        ("advice-stays", step(Task::Stays)),
+        ("advice-refused", step(Task::Refused)),
+        ("advice-walk", step(Task::WalkFails)),
+        ("advice-boot", unknown_boot.last().expect("a step").clone()),
+    ] {
+        assert_eq!(advice(name, &[&s], true), (false, true, false), "{s}");
+    }
+    // The boot not known at try after try, a reboot between them or not:
+    // still a start, a reboot and a start, with the boot ID they need.
+    let boot = unknown_boot.last().expect("a step").clone();
     assert_eq!(
-        advice("advice-reboot", &["pidns-kill status=failed"], true),
-        (false, true, false)
+        advice("advice-boot-again", &[&boot, &boot, &boot], true),
+        (false, true, false),
+        "{boot}"
     );
     assert_eq!(
         advice("advice-move", &[deferred], false),
         (false, false, true)
     );
+}
+
+/// A run whose last try is not known by its retried marker (a temporary
+/// file a write that failed left, or a marker that does not read) gets the
+/// advice of a start and, if it is still open, a reboot and a start, for
+/// that try may have left its namespace as it was: a registration-only
+/// run, whose marker is its only record of a try, and a lost run whose
+/// journal's step was no try alike (review F2 of cr-o2g1f7). One with no
+/// marker gets the advice of a start, which says what a run still open
+/// after that start needs.
+#[test]
+fn a_run_whose_last_try_is_not_known_gets_the_advice_of_a_reboot() {
+    use crate::observer::respond::scripted::{Task, step};
+    let d = scratch("advice-unknown");
+    let reg = |run: u64| {
+        private(
+            &d.join(format!("run-{}.reg", RunId(run))),
+            &registration_of(run),
+        );
+    };
+    let name = |run: u64, ext: &str| d.join(format!("run-{}.{ext}", RunId(run)));
+    let stays = step(Task::Stays);
+    // Registration only: a write's temporary file, over a marker of the
+    // try before it whose step was no unsettled one.
+    reg(1);
+    private(&name(1, "retried.tmp"), b"");
+    // Registration only: a marker that does not read.
+    reg(2);
+    private(&name(2, "retried"), b"PPRTY2 run=garbage\n");
+    // Registration only: a marker of a try that did not settle it.
+    reg(3);
+    private(
+        &name(3, "retried"),
+        format!("PPRTY2 run={} try=3 {stays}\n", RunId(3)).as_bytes(),
+    );
+    // Registration only, no marker: never tried, or the write failed
+    // before it made its temporary file.
+    reg(4);
+    // Lost, its journal's step no try, a write's temporary file left.
+    let records: Vec<(Kind, &[u8])> = vec![
+        (Kind::Open, &[0; 8]),
+        (Kind::EpochLost, &[0; 16]),
+        (Kind::Respond, b"pidns-kill status=unknown reason=deferred"),
+    ];
+    journal_of(&d, RunId(5), &records);
+    reg(5);
+    private(&name(5, "retried.tmp"), b"PPRTY2 partial");
+    let open = open_runs(&d, me()).expect("the directory lists");
+    let seen: Vec<(u64, bool, bool, &str)> = open
+        .iter()
+        .map(|o| (o.run.0, o.readable, o.reboot, o.why.as_str()))
+        .collect();
+    let unknown = "registered with no journal, its last try's result not known";
+    assert_eq!(
+        seen,
+        vec![
+            (1, true, true, unknown),
+            (2, true, true, unknown),
+            (
+                3,
+                true,
+                true,
+                "registered with no journal, its PID namespace not emptied by its last try"
+            ),
+            (
+                4,
+                true,
+                false,
+                "registered with no journal, its response not settled"
+            ),
+            (5, true, true, "EPOCHLOST, its last try's result not known"),
+        ],
+        "{open:?}"
+    );
+    let m = no_open_runs(&d, me(), true).expect_err("open").message;
+    assert!(
+        m.contains("if the run is still open, reboot and start the service once"),
+        "{m}"
+    );
+    // Run 4 alone: a start, and what a run still open after it needs.
+    for run in [1, 2, 3, 5] {
+        for f in ["reg", "retried", "retried.tmp", "journal"] {
+            let _ = std::fs::remove_file(name(run, f));
+        }
+    }
+    let m = no_open_runs(&d, me(), true).expect_err("open").message;
+    assert!(
+        m.contains("Start the service once")
+            && m.contains("a run still open after that start is settled by the first start after a reboot that can read the boot ID (/proc/sys/kernel/random/boot_id): reboot, start the service once, then uninstall")
+            && !m.contains("if the run is still open, reboot"),
+        "{m}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A run is closed only by a last record recovery reads as a `CLOSE`, and

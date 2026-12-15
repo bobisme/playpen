@@ -8,6 +8,20 @@ thread_local! {
 }
 
 thread_local! {
+    /// A step of `write_whole` that fails on this thread with an errno, by
+    /// name: `create` (before the temporary file is made), `write` (once it
+    /// is), `rename` (in its place) and `syncdir` (past the rename); for
+    /// the file named so only, if a name is given.
+    pub(crate) static WHOLE_FAULT: std::cell::Cell<Option<(&'static str, Option<&'static str>, i32)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// The bytes of the status log `unwritten_tries` read on this thread.
+    pub(crate) static STATUS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
     /// The journals `closed_on_disk` read on this thread (one test each).
     pub(super) static JOURNAL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }

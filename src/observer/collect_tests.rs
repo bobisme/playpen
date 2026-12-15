@@ -1855,6 +1855,8 @@ fn a_registered_run_with_no_journal_is_responded_to_until_settled() {
             .expect("recover");
         assert_eq!(rec.unjournaled, [RunId(41), RunId(42)]);
         c.finish().expect("finish");
+        // Runs never tried are in an order the epoch draws (turn_order).
+        now.sort_unstable();
         asked.push(now);
     }
     assert_eq!(
@@ -1863,8 +1865,10 @@ fn a_registered_run_with_no_journal_is_responded_to_until_settled() {
         "answered at each start until settled, then never"
     );
     let log = status_log(&dir);
+    let mut lines = responded(&log);
+    lines[..2].sort_unstable();
     assert_eq!(
-        responded(&log),
+        lines,
         [
             format!(
                 "RESPOND-UNJOURNALED run={} pidns-kill status=confirmed asked={} rows=3",
@@ -2039,12 +2043,18 @@ fn a_lost_run_reached_after_recoverys_time_is_responded_to_at_the_next_start() {
     let mut asked = Vec::new();
     let over = std::cell::Cell::new(false);
     let rec = c
-        .recover_bounded(&src, t, &|| over.get(), &mut |run, _| {
-            asked.push(run);
-            // Run 11's response uses up the time.
-            over.set(true);
-            vec![confirmed.to_owned()]
-        })
+        .recover_bounded(
+            &src,
+            t,
+            Some(a_boundary().boot),
+            &|| over.get(),
+            &mut |run, _| {
+                asked.push(run);
+                // Run 11's response uses up the time.
+                over.set(true);
+                vec![confirmed.to_owned()]
+            },
+        )
         .expect("recover");
     assert_eq!(rec.epoch_lost, [RunId(11), RunId(12)]);
     assert_eq!(asked, [RunId(11)], "a response after the time");
@@ -2058,10 +2068,16 @@ fn a_lost_run_reached_after_recoverys_time_is_responded_to_at_the_next_start() {
             Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
         let mut asked = Vec::new();
         let rec = c
-            .recover_bounded(&src, t, &|| false, &mut |run, _| {
-                asked.push(run);
-                vec![confirmed.to_owned()]
-            })
+            .recover_bounded(
+                &src,
+                t,
+                Some(a_boundary().boot),
+                &|| false,
+                &mut |run, _| {
+                    asked.push(run);
+                    vec![confirmed.to_owned()]
+                },
+            )
             .expect("recover");
         assert_eq!(rec.settled, [RunId(11), RunId(12)], "start {start}");
         assert_eq!(asked, want, "start {start}");
@@ -2085,62 +2101,951 @@ fn a_lost_run_reached_after_recoverys_time_is_responded_to_at_the_next_start() {
     }
 }
 
-/// A run whose namespace never empties, its response using up recovery's
-/// time at every start, does not keep another run from its turn: a start
-/// tries first the runs whose last step was no try (deferred), then the
-/// ones whose last try did not settle them, so runs 11 and 12 take turns,
-/// each start's step kept in the run's retried marker (review R2 of
-/// bn-9e1y, its X3).
+/// Three lost runs whose namespaces never empty (a task outlives
+/// `SIGKILL`), with time for one response a start: each start tries the
+/// run tried longest ago, so in nine starts each is asked three times, in
+/// turn (bn-1rap, review N1 of bn-9e1y's recheck: a deferral had made a
+/// run untried again, so runs 11 and 12 took turns and 13 was never
+/// asked). A deferral writes nothing (N3): a run's marker keeps its last
+/// try, and a run never tried has none.
 #[test]
-fn runs_that_do_not_settle_take_turns_with_the_others() {
-    use crate::observer::respond::DEFERRED;
+fn every_run_that_does_not_settle_has_its_turn() {
+    use crate::observer::respond::scripted::{self, Task};
     let dir = tmpdir("retry-turns");
+    let runs = [11, 12, 13];
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12), (3, 13)]);
+    let e2 = EPOCH ^ 0x5a5a;
+    let stays = scripted::step(Task::Stays);
+    assert!(
+        stays.starts_with("pidns-kill status=unknown ") && stays.contains(" left=1 "),
+        "{stays}"
+    );
+    let marker = |c: &Collector, run: u64| c.journals().retried(RunId(run));
+    let mut all = Vec::new();
+    for start in 1..=9 {
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let before: Vec<_> = runs.iter().map(|&r| marker(&c, r)).collect();
+        let mut asked = Vec::new();
+        let over = std::cell::Cell::new(false);
+        c.recover_bounded(
+            &src,
+            t,
+            Some(a_boundary().boot),
+            &|| over.get(),
+            &mut |run, _| {
+                asked.push(run);
+                // No namespace empties, and each response uses up the time.
+                over.set(true);
+                vec![stays.clone()]
+            },
+        )
+        .expect("recover");
+        for (i, &r) in runs.iter().enumerate() {
+            if asked.contains(&RunId(r)) {
+                let m = marker(&c, r).expect("a marker after a try");
+                assert_eq!(m.step, stays, "start {start}, run {r}");
+            } else {
+                assert_eq!(marker(&c, r), before[i], "start {start}: run {r} deferred");
+            }
+        }
+        if start == 1 {
+            for r in [12, 13] {
+                assert!(
+                    !dir.path.join(format!("run-{}.retried", RunId(r))).exists(),
+                    "a deferral wrote run {r}'s marker"
+                );
+            }
+        }
+        c.finish().expect("finish");
+        all.push(asked);
+    }
+    // Runs 12 and 13, never tried at start 2, are in an order the epoch
+    // draws; from then on each is tried after the other two.
+    assert_eq!(all[0], [RunId(11)], "{all:?}");
+    let mut second: Vec<RunId> = all[1].iter().chain(&all[2]).copied().collect();
+    second.sort_unstable();
+    assert_eq!(second, [RunId(12), RunId(13)], "{all:?}");
+    for i in 3..9 {
+        assert_eq!(all[i], all[i % 3], "each run in turn: {all:?}");
+    }
+    let c = Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let tried: Vec<u64> = all[6..]
+        .iter()
+        .map(|a| marker(&c, a[0].0).expect("a marker").tried)
+        .collect();
+    assert_eq!(tried, [7, 8, 9], "the last tries' numbers, in turn");
+    let log = status_log(&dir);
+    for (r, n) in [(11, 2), (12, 3), (13, 3)] {
+        let retries = log
+            .lines()
+            .filter(|l| l.starts_with(&format!("RESPOND-RETRY run={} {stays} ", RunId(r))))
+            .count();
+        assert_eq!(retries, n, "run {r}'s retries\n{log}");
+    }
+}
+
+/// A retried marker reads back as written, with its try number and step;
+/// one of the earlier form (`PPRTY1`, no number), of another run, or with
+/// a number that is not one reads as none; and the next try's number is
+/// one past the highest of the markers that read (bn-1rap).
+#[test]
+fn a_retried_marker_reads_back_and_numbers_the_next_try() {
+    use crate::observer::journal::Retried;
+    let dir = tmpdir("retried-marker");
+    let j = journals(&dir);
+    let step = "pidns-kill status=unknown pidns=9/1 signalled=1 left=1";
+    assert_eq!(j.next_try(&[]), 1, "no marker");
+    j.put_retried(RunId(11), 4, step).expect("write");
+    j.put_retried(RunId(12), 9, step).expect("write");
+    assert_eq!(
+        j.retried(RunId(11)),
+        Some(Retried {
+            tried: 4,
+            step: step.to_owned()
+        })
+    );
+    let raw = |run: u64, line: String| {
+        std::fs::write(dir.path.join(format!("run-{}.retried", RunId(run))), line).expect("write");
+    };
+    raw(13, format!("PPRTY1 run={} {step}\n", RunId(13)));
+    raw(14, format!("PPRTY2 run={} try=7 {step}\n", RunId(11)));
+    raw(15, format!("PPRTY2 run={} try=x7 {step}\n", RunId(15)));
+    raw(16, format!("PPRTY2 run={} try= {step}\n", RunId(16)));
+    raw(17, format!("PPRTY2 run={} try=20 deferred\n", RunId(17)));
+    for r in 13..=17 {
+        assert_eq!(j.retried(RunId(r)), None, "run {r}");
+    }
+    let on_disk = j.on_disk().expect("list").retried;
+    assert_eq!(
+        on_disk,
+        (11..=17)
+            .map(RunId)
+            .collect::<std::collections::BTreeSet<_>>()
+    );
+    assert_eq!(j.next_try(&on_disk), 10, "past run 12's 9");
+    j.remove_retried(RunId(12)).expect("remove");
+    j.remove_retried(RunId(12)).expect("none is no error");
+    assert_eq!(j.next_try(&j.on_disk().expect("list").retried), 5);
+}
+
+/// A retried marker that cannot be written stops nothing (review N4 of
+/// bn-9e1y's recheck): with a directory at run 11's marker's temporary
+/// file and at run 12's marker, recovery goes on, logs each, the journals
+/// do not fail, and both runs' last tries read as not known
+/// ([`journal::Mark::Unknown`]) at the next start, which tries both.
+#[test]
+fn a_marker_that_cannot_be_written_stops_nothing() {
+    use crate::observer::respond::scripted::{self, Task};
+    let dir = tmpdir("retry-unwritable");
     let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
     let e2 = EPOCH ^ 0x5a5a;
-    let failed =
-        "pidns-kill status=failed pidns=9/1 signalled=1 failed=0 exiting=0 walks=64 left=1";
+    std::fs::create_dir(dir.path.join(format!("run-{}.retried.tmp", RunId(11)))).expect("mkdir");
+    std::fs::create_dir(dir.path.join(format!("run-{}.retried", RunId(12)))).expect("mkdir");
+    let stays = scripted::step(Task::Stays);
+    for start in 1..=2 {
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let mut asked = Vec::new();
+        c.recover_bounded(
+            &src,
+            t,
+            Some(a_boundary().boot),
+            &|| false,
+            &mut |run, _| {
+                asked.push(run);
+                vec![stays.clone()]
+            },
+        )
+        .unwrap_or_else(|e| panic!("start {start}: {e}"));
+        asked.sort_unstable();
+        assert_eq!(asked, [RunId(11), RunId(12)], "start {start}");
+        assert_eq!(c.journals().failure(), None, "start {start}");
+        for r in [11, 12] {
+            assert_eq!(
+                c.journals().retried_mark(RunId(r)),
+                journal::Mark::Unknown,
+                "start {start}, run {r}"
+            );
+        }
+        c.finish().expect("finish");
+    }
+    let log = status_log(&dir);
+    let unwritten = |r: u64| {
+        log.lines()
+            .filter(|l| {
+                l.starts_with(&format!("RETRIED-UNWRITTEN run={} ", RunId(r)))
+                    && l.ends_with(&format!(" errno={}", libc::EISDIR))
+            })
+            .count()
+    };
+    assert_eq!((unwritten(11), unwritten(12)), (2, 2), "{log}");
+    // A failed write removes nothing: an earlier marker is kept for the
+    // gate, and the logged try orders the next start (turn_mark).
+    assert!(!log.contains("RETRIED-UNREMOVED"), "{log}");
+}
+
+/// A run whose marker cannot be written does not starve the others (review
+/// F1 of cr-o2g1f7): with a directory at run 11's marker's temporary file
+/// and at run 12's marker, which no start can write, runs 13 and 14,
+/// whose markers write, and time for one response a start, every run has
+/// its turn about once in four starts, and runs 13 and 14 take theirs in
+/// turn. Had a run whose marker is not known read as never tried, run 11
+/// or 12 would have been tried at every start.
+#[test]
+fn a_run_whose_marker_cannot_be_written_does_not_starve_the_others() {
+    use crate::observer::respond::scripted::{self, Task};
+    let dir = tmpdir("retry-fair");
+    let (_, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12), (3, 13), (4, 14)]);
+    std::fs::create_dir(dir.path.join(format!("run-{}.retried.tmp", RunId(11)))).expect("mkdir");
+    std::fs::create_dir(dir.path.join(format!("run-{}.retried", RunId(12)))).expect("mkdir");
+    let stays = scripted::step(Task::Stays);
     let mut all = Vec::new();
-    for _ in 1..=6 {
+    for start in 1..=48_u64 {
+        // Each start's load draws its own epoch.
+        let epoch = EPOCH ^ start.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let src = Fake {
+            other_epoch: Some(epoch),
+            ..Fake::default()
+        };
+        let mut c = Collector::new(epoch, journals(&dir), Config::default(), &src.misses)
+            .expect("collector");
+        let mut asked = Vec::new();
+        let over = std::cell::Cell::new(false);
+        c.recover_bounded(
+            &src,
+            t,
+            Some(a_boundary().boot),
+            &|| over.get(),
+            &mut |run, _| {
+                asked.push(run.0);
+                over.set(true);
+                vec![stays.clone()]
+            },
+        )
+        .unwrap_or_else(|e| panic!("start {start}: {e}"));
+        assert_eq!(asked.len(), 1, "start {start}: {asked:?}");
+        assert_eq!(c.journals().failure(), None, "start {start}");
+        c.finish().expect("finish");
+        all.push(asked[0]);
+    }
+    let count = |r: u64| all.iter().filter(|&&a| a == r).count();
+    for r in 11..=14 {
+        assert!(
+            (6..=20).contains(&count(r)),
+            "run {r} tried {} times of 48: {all:?}",
+            count(r)
+        );
+    }
+    let known: Vec<u64> = all.iter().copied().filter(|&a| a >= 13).collect();
+    assert!(
+        known.windows(2).all(|w| w[0] != w[1]),
+        "runs 13 and 14 in turn: {all:?}"
+    );
+    let src = Fake::default();
+    let c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    for r in [11, 12] {
+        assert_eq!(c.journals().retried_mark(RunId(r)), journal::Mark::Unknown);
+    }
+}
+
+/// [`turn_order`] keeps the runs whose last try is known in their turn,
+/// those tried longest ago first, and merges in the runs whose last try is
+/// not known so that every merge is as likely: of two known runs and three
+/// unknown, over 4000 epochs, each unknown run is first about one time in
+/// five (between 650 and 950 times), and otherwise the known run tried
+/// longest ago, about two in five (1400 to 1800), whose try then sends it
+/// behind the other known run; and every order of three unknown runs
+/// alone is drawn (review F1 of cr-o2g1f7).
+#[test]
+fn turn_order_merges_the_runs_not_known_at_random() {
+    let id = RunId;
+    for nonce in 0..4000_u64 {
+        let order = turn_order(vec![(3, id(1)), (0, id(2)), (1, id(3))], Vec::new(), nonce);
+        assert_eq!(order, [id(2), id(3), id(1)], "nonce {nonce}");
+    }
+    let mut first = BTreeMap::new();
+    for nonce in 0..4000_u64 {
+        let order = turn_order(
+            vec![(5, id(1)), (2, id(2))],
+            vec![id(7), id(8), id(9)],
+            nonce.wrapping_mul(0x2545_f491_4f6c_dd1d),
+        );
+        assert_eq!(order.len(), 5, "{order:?}");
+        let known: Vec<RunId> = order.iter().copied().filter(|r| r.0 < 7).collect();
+        assert_eq!(known, [id(2), id(1)], "the known in turn: {order:?}");
+        *first.entry(order[0].0).or_insert(0_u32) += 1;
+    }
+    // Run 2 is the known run tried longest ago; run 1 is never first.
+    assert_eq!(first.get(&1), None, "{first:?}");
+    for (r, lo, hi) in [(2, 1400, 1800), (7, 650, 950), (8, 650, 950), (9, 650, 950)] {
+        let n = first.get(&r).copied().unwrap_or(0);
+        assert!((lo..=hi).contains(&n), "run {r} first {n} times: {first:?}");
+    }
+    let mut orders = std::collections::BTreeSet::new();
+    for nonce in 0..600_u64 {
+        orders.insert(turn_order(Vec::new(), vec![id(7), id(8), id(9)], nonce));
+    }
+    assert_eq!(orders.len(), 6, "{orders:?}");
+}
+
+/// A marker write that fails is logged with its try number, and the next
+/// start reads that line back (review F1 and th-3eg5wc of cr-o2g1f7): the
+/// run's last try is then not known until a marker newer than the logged
+/// try is written, whether the write failed before it made its temporary
+/// file (the earlier marker kept) or after (the temporary file left);
+/// the next try's number is past the logged one, so the write that then
+/// succeeds is newer. One that fails past its rename leaves that try's
+/// marker, as new as its logged try. A response that settles the run
+/// removes its marker and a temporary file.
+#[test]
+fn a_marker_write_that_failed_leaves_what_it_did() {
+    use crate::observer::journal::{Mark, Retried, tests::WHOLE_FAULT};
+    use crate::observer::respond::scripted::{self, Task};
+    let dir = tmpdir("retry-faults");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11)]);
+    let e2 = EPOCH ^ 0x5a5a;
+    let tmp = dir.path.join(format!("run-{}.retried.tmp", RunId(11)));
+    // Some(Some(n)): a marker of try n; Some(None): none; None: unknown.
+    let short = |m: Mark| match m {
+        Mark::Read(Retried { tried, step }) => {
+            assert!(step.starts_with("pidns-kill status=unknown "), "{step}");
+            Some(Some(tried))
+        }
+        Mark::None => Some(None),
+        Mark::Unknown => None,
+    };
+    let mut seen = Vec::new();
+    for (fault, task) in [
+        (None, Task::Stays),
+        (Some(("create", libc::EIO)), Task::Stays),
+        (Some(("write", libc::ENOSPC)), Task::Stays),
+        (None, Task::Stays),
+        (Some(("syncdir", libc::EIO)), Task::Stays),
+        (Some(("tmp", 0)), Task::Ends),
+    ] {
+        if fault.is_some_and(|(s, _)| s == "tmp") {
+            std::fs::write(&tmp, b"").expect("a temporary file");
+        }
+        WHOLE_FAULT.with(|f| f.set(fault.map(|(s, e)| (s, None, e))));
+        let step = scripted::step(task);
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        c.recover_bounded(&src, t, Some(a_boundary().boot), &|| false, &mut |_, _| {
+            vec![step.clone()]
+        })
+        .expect("recover");
+        WHOLE_FAULT.with(|f| f.set(None));
+        assert_eq!(c.journals().failure(), None);
+        let on_disk = c.journals().retried_mark(RunId(11));
+        let unwritten = c
+            .journals()
+            .unwritten_tries(&std::iter::once(RunId(11)).collect())
+            .expect("the status log reads");
+        let turn = turn_mark(on_disk.clone(), RunId(11), Some(&unwritten.by_run));
+        seen.push((short(on_disk), short(turn), tmp.exists()));
+        c.finish().expect("finish");
+    }
+    assert_eq!(
+        seen,
+        [
+            (Some(Some(1)), Some(Some(1)), false),
+            // Try 2 not written: try 1's marker kept, the run not known.
+            (Some(Some(1)), None, false),
+            // Try 3, numbered past the logged 2, left its temporary file.
+            (None, None, true),
+            // Try 4 written, newer than the logged 3.
+            (Some(Some(4)), Some(Some(4)), false),
+            // Try 5's marker renamed in, its directory not synced.
+            (Some(Some(5)), Some(Some(5)), false),
+            // Settled: no marker, no temporary file; answered, so no start
+            // ranks it again (the log's try 5 would make it unknown).
+            (Some(None), None, false),
+        ]
+    );
+    let c = Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    assert!(c.journals().answered(RunId(11)).expect("answered"));
+    let log = status_log(&dir);
+    for want in [
+        format!(
+            "RETRIED-UNWRITTEN run={} try=2 op=create errno={}",
+            RunId(11),
+            libc::EIO
+        ),
+        format!(
+            "RETRIED-UNWRITTEN run={} try=3 op=write errno={}",
+            RunId(11),
+            libc::ENOSPC
+        ),
+        format!(
+            "RETRIED-UNWRITTEN run={} try=5 op=sync-dir errno={}",
+            RunId(11),
+            libc::EIO
+        ),
+    ] {
+        assert!(log.lines().any(|l| l == want), "{want}\n{log}");
+    }
+}
+
+/// With time for one response a start, a run whose marker write fails at
+/// every start before it makes its temporary file, so that nothing in the
+/// journal directory shows it, does not starve the others (review
+/// th-3eg5wc of cr-o2g1f7): first for run 11 alone, among four runs, and
+/// then, after runs 11 and 12 have markers, for every write, as when the
+/// directory takes no new entry. Each run is tried in turn with the
+/// others; ranked by its marker, or as never tried, the run whose writes
+/// fail took every turn.
+#[test]
+fn a_marker_write_that_fails_before_its_file_starves_no_run() {
+    use crate::observer::journal::tests::WHOLE_FAULT;
+    use crate::observer::respond::scripted::{self, Task};
+    let stays = scripted::step(Task::Stays);
+    let starts = |dir: &TestDir, t: Instant, range: std::ops::Range<u64>| -> Vec<u64> {
+        let mut all = Vec::new();
+        for start in range {
+            let epoch = EPOCH ^ start.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let src = Fake {
+                other_epoch: Some(epoch),
+                ..Fake::default()
+            };
+            let mut c = Collector::new(epoch, journals(dir), Config::default(), &src.misses)
+                .expect("collector");
+            let mut asked = Vec::new();
+            let over = std::cell::Cell::new(false);
+            c.recover_bounded(
+                &src,
+                t,
+                Some(a_boundary().boot),
+                &|| over.get(),
+                &mut |run, _| {
+                    asked.push(run.0);
+                    over.set(true);
+                    vec![stays.clone()]
+                },
+            )
+            .unwrap_or_else(|e| panic!("start {start}: {e}"));
+            assert_eq!(asked.len(), 1, "start {start}: {asked:?}");
+            assert_eq!(c.journals().failure(), None, "start {start}");
+            c.finish().expect("finish");
+            all.push(asked[0]);
+        }
+        all
+    };
+    // Run 11's writes alone fail.
+    let dir = tmpdir("retry-precreate-one");
+    let (_, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12), (3, 13), (4, 14)]);
+    WHOLE_FAULT.with(|f| {
+        f.set(Some((
+            "create",
+            Some("run-000000000000000b.retried"),
+            libc::EIO,
+        )));
+    });
+    let all = starts(&dir, t, 1..49);
+    WHOLE_FAULT.with(|f| f.set(None));
+    let count = |all: &[u64], r: u64| all.iter().filter(|&&a| a == r).count();
+    for r in 11..=14 {
+        assert!(
+            (6..=20).contains(&count(&all, r)),
+            "run {r} tried {} times of 48: {all:?}",
+            count(&all, r)
+        );
+    }
+    let known: Vec<u64> = all.iter().copied().filter(|&a| a != 11).collect();
+    assert!(
+        known
+            .windows(3)
+            .all(|w| w[0] != w[1] && w[1] != w[2] && w[0] != w[2]),
+        "runs 12, 13 and 14 in turn: {all:?}"
+    );
+    assert!(
+        !dir.path.join("run-000000000000000b.retried").exists()
+            && !dir.path.join("run-000000000000000b.retried.tmp").exists(),
+        "nothing on disk shows run 11's tries"
+    );
+    // Both runs tried and marked; then no write succeeds.
+    let dir = tmpdir("retry-precreate-all");
+    let (_, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    let first = starts(&dir, t, 1..3);
+    let mut sorted = first.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, [11, 12], "{first:?}");
+    WHOLE_FAULT.with(|f| f.set(Some(("create", None, libc::EIO))));
+    let all = starts(&dir, t, 3..27);
+    WHOLE_FAULT.with(|f| f.set(None));
+    for r in [11, 12] {
+        assert!(
+            (6..=18).contains(&count(&all, r)),
+            "run {r} tried {} times of 24: {all:?}",
+            count(&all, r)
+        );
+    }
+}
+
+/// A run's mark for its turn is its marker's unless the status log names a
+/// newer try of it that was not written, or does not read (review
+/// th-3eg5wc of cr-o2g1f7); the log's lines are read whole only, by their
+/// run and try words.
+#[test]
+fn a_turn_goes_by_the_tries_the_status_log_names() {
+    use crate::observer::journal::{Mark, Retried};
+    let read = |tried| {
+        Mark::Read(Retried {
+            tried,
+            step: "pidns-kill status=unknown".to_owned(),
+        })
+    };
+    let log: BTreeMap<RunId, u64> = [(RunId(1), 5), (RunId(2), 5)].into_iter().collect();
+    assert_eq!(turn_mark(read(5), RunId(1), Some(&log)), read(5));
+    assert_eq!(turn_mark(read(4), RunId(1), Some(&log)), Mark::Unknown);
+    assert_eq!(turn_mark(Mark::None, RunId(2), Some(&log)), Mark::Unknown);
+    assert_eq!(turn_mark(Mark::None, RunId(3), Some(&log)), Mark::None);
+    assert_eq!(turn_mark(read(9), RunId(3), Some(&log)), read(9));
+    assert_eq!(turn_mark(read(9), RunId(3), None), Mark::Unknown);
+    assert_eq!(turn_mark(Mark::None, RunId(3), None), Mark::Unknown);
+    let dir = tmpdir("unwritten-log");
+    let mut j = journals(&dir);
+    let id = |r: u64| RunId(r).to_string();
+    for line in [
+        format!("RETRIED-UNWRITTEN run={} try=3 op=create errno=5", id(1)),
+        format!("RETRIED-UNWRITTEN run={} try=7 op=write errno=28", id(1)),
+        format!("RETRIED-UNWRITTEN run={} try=4 op=create errno=5", id(1)),
+        format!("RETRIED-UNWRITTEN run={} try=x op=create errno=5", id(2)),
+        format!("RETRIED-UNWRITTEN run={} op=create errno=5", id(3)),
+        format!(
+            "RETRIED-UNWRITTEN run={} try=2 op=create errno=5",
+            id(0xab).to_uppercase()
+        ),
+        format!("RESPOND-RETRY run={} try=9", id(5)),
+        // Not a run asked for: it counts for the highest try only.
+        format!("RETRIED-UNWRITTEN run={} try=12 op=create errno=5", id(9)),
+    ] {
+        j.status_line(&line);
+    }
+    j.flush_all();
+    let asked: std::collections::BTreeSet<RunId> = [1, 2, 3, 5, 6, 0xab].map(RunId).into();
+    let want = crate::observer::journal::Unwritten {
+        by_run: std::iter::once((RunId(1), 7)).collect(),
+        highest: 12,
+    };
+    assert_eq!(j.unwritten_tries(&asked), Ok(want.clone()));
+    // A line with no newline, as a crash leaves one, is not read.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.logs.join("status.log"))
+        .and_then(|mut f| {
+            use std::io::Write as _;
+            write!(
+                f,
+                "RETRIED-UNWRITTEN run={} try=99 op=create errno=5",
+                id(6)
+            )
+        })
+        .expect("a torn line");
+    assert_eq!(j.unwritten_tries(&asked), Ok(want));
+}
+
+/// Recovery reads only the status log's last [`journal::UNWRITTEN_TAIL`]
+/// bytes for the marker writes that failed, however long the log is
+/// (review th-1h84io of cr-o2g1f7): with a 24 MiB log, a failed try of run
+/// 11 at its start and one of run 12 at its end, a start with the bounded
+/// callback reads at most the tail, still answers a run, numbers its try
+/// past run 12's logged one, and keeps no try of run 11, whose line has
+/// left the tail.
+#[test]
+fn a_long_status_log_is_read_by_its_tail_only() {
+    use crate::observer::journal::{UNWRITTEN_TAIL, tests::STATUS_READ};
+    use crate::observer::respond::scripted::{self, Task};
+    use std::io::Write as _;
+    let dir = tmpdir("unwritten-tail");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    let path = dir.logs.join("status.log");
+    {
+        let mut f = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .expect("the status log"),
+        );
+        writeln!(
+            f,
+            "RETRIED-UNWRITTEN run={} try=900 op=create errno=5",
+            RunId(11)
+        )
+        .expect("write");
+        let pad = format!("RESERVE-RELEASED pad={}", "x".repeat(200));
+        while f.get_ref().metadata().expect("stat").len() < 24 << 20 {
+            for _ in 0..1024 {
+                writeln!(f, "{pad}").expect("write");
+            }
+            f.flush().expect("flush");
+        }
+        writeln!(
+            f,
+            "RETRIED-UNWRITTEN run={} try=40 op=create errno=5",
+            RunId(12)
+        )
+        .expect("write");
+    }
+    let len = std::fs::metadata(&path).expect("stat").len();
+    assert!(len > 6 * UNWRITTEN_TAIL, "{len}");
+    let stays = scripted::step(Task::Stays);
+    let e2 = EPOCH ^ 0x5a5a;
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let all: std::collections::BTreeSet<RunId> = [RunId(11), RunId(12)].into();
+    let got = c
+        .journals()
+        .unwritten_tries(&all)
+        .expect("the status log reads");
+    assert_eq!(got.by_run, std::iter::once((RunId(12), 40)).collect());
+    assert_eq!(got.highest, 40);
+    STATUS_READ.with(|r| r.set(0));
+    let mut asked = Vec::new();
+    let over = std::cell::Cell::new(false);
+    c.recover_bounded(
+        &src,
+        t,
+        Some(a_boundary().boot),
+        &|| over.get(),
+        &mut |run, _| {
+            asked.push(run);
+            over.set(true);
+            vec![stays.clone()]
+        },
+    )
+    .expect("recover");
+    let read = STATUS_READ.with(std::cell::Cell::get);
+    assert!(
+        read > 0 && read <= UNWRITTEN_TAIL + 1,
+        "{read} bytes of {len} read"
+    );
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let m = c.journals().retried(asked[0]).expect("the try's marker");
+    assert_eq!(m.tried, 41, "past run 12's logged try 40, not run 11's 900");
+    c.finish().expect("finish");
+}
+
+/// The status log's tail is read by whole lines (review th-1h84io of
+/// cr-o2g1f7): a line that starts at the tail's first byte is read, and
+/// one the tail's start cuts is not, though what is left of it reads as a
+/// `RETRIED-UNWRITTEN` line.
+#[test]
+fn the_status_log_tail_reads_whole_lines_only() {
+    use crate::observer::journal::UNWRITTEN_TAIL;
+    use std::io::Write as _;
+    let tail = usize::try_from(UNWRITTEN_TAIL).expect("a size");
+    // The log at `dir`: a line, `target` at the offset the tail starts at
+    // plus `cut`, then whole lines to the tail's end.
+    let read = |name: &str, target: &str, cut: usize| {
+        let dir = tmpdir(name);
+        let j = journals(&dir);
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.logs.join("status.log"))
+            .expect("the status log");
+        writeln!(f, "RESERVE-RELEASED before").expect("write");
+        let rest = tail - (target.len() + 1 - cut);
+        let mut pad = vec![b'y'; rest];
+        for i in (999..rest).step_by(1000) {
+            pad[i] = b'\n';
+        }
+        pad[rest - 1] = b'\n';
+        writeln!(f, "{target}").expect("write");
+        f.write_all(&pad).expect("write");
+        drop(f);
+        let runs: std::collections::BTreeSet<RunId> = [RunId(0x51), RunId(0x52)].into();
+        j.unwritten_tries(&runs)
+            .expect("the status log reads")
+            .by_run
+    };
+    let at_start = format!(
+        "RETRIED-UNWRITTEN run={} try=55 op=create errno=5",
+        RunId(0x52)
+    );
+    assert_eq!(
+        read("tail-line-start", &at_start, 0),
+        std::iter::once((RunId(0x52), 55)).collect()
+    );
+    let cut = format!(
+        "ZRETRIED-UNWRITTEN run={} try=77 op=create errno=5",
+        RunId(0x51)
+    );
+    assert_eq!(read("tail-line-cut", &cut, 1), BTreeMap::new());
+}
+
+/// A run's retried marker is removed when a response settles it (review
+/// N5 of bn-9e1y's recheck): written at the try that left a task, gone
+/// once the next start empties the namespace, the run then answered.
+#[test]
+fn a_settled_runs_marker_is_removed() {
+    use crate::observer::respond::scripted::{self, Task};
+    let dir = tmpdir("retry-settled");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11)]);
+    let e2 = EPOCH ^ 0x5a5a;
+    let path = dir.path.join(format!("run-{}.retried", RunId(11)));
+    let mut seen = Vec::new();
+    for task in [Task::Stays, Task::Stays, Task::Ends] {
+        let step = scripted::step(task);
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        c.recover_bounded(&src, t, Some(a_boundary().boot), &|| false, &mut |_, _| {
+            vec![step.clone()]
+        })
+        .expect("recover");
+        seen.push((
+            path.exists(),
+            c.journals().answered(RunId(11)).expect("answered"),
+        ));
+        c.finish().expect("finish");
+    }
+    assert_eq!(seen, [(true, false), (true, false), (false, true)]);
+}
+
+/// A lost run whose boundary is of another boot is not deferred, even when
+/// recovery reaches it after its time (review N7 of bn-9e1y's recheck): its
+/// response signals nothing and settles it at once; a run of this boot
+/// reached after the time is deferred. With this boot not known, no run
+/// is deferred: no response signals.
+#[test]
+fn a_lost_run_of_another_boot_is_not_deferred() {
+    use crate::observer::respond::scripted::{self, Task};
+    use crate::observer::respond::{BootId, DEFERRED, settled};
+    let dir = tmpdir("other-boot-not-deferred");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12), (3, 13)]);
+    let path = journals(&dir).registration_path(RunId(12));
+    let mut reg = Registration::decode(&std::fs::read(&path).expect("read")).expect("whole");
+    let mut other = a_boundary();
+    other.boot = BootId(0x9999);
+    reg.pidns = Some(other);
+    std::fs::write(&path, reg.encode()).expect("rewrite the registration");
+    let e2 = EPOCH ^ 0x5a5a;
+    let recover = |boot: Option<BootId>| {
         let mut c =
             Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
         let mut asked = Vec::new();
         let over = std::cell::Cell::new(false);
-        c.recover_bounded(&src, t, &|| over.get(), &mut |run, _| {
+        c.recover_bounded(&src, t, boot, &|| over.get(), &mut |run, b| {
             asked.push(run);
-            // No namespace empties, and each response uses up the time.
             over.set(true);
-            vec![failed.to_owned()]
+            scripted::lines(Task::Stays, b, boot)
+        })
+        .expect("recover");
+        (c, asked)
+    };
+    let (c, asked) = recover(Some(a_boundary().boot));
+    assert_eq!(asked, [RunId(11), RunId(12)]);
+    let step12 = steps(&c, 12);
+    assert!(
+        step12.len() == 1 && step12[0].starts_with("pidns-kill status=unknown reason=other-boot "),
+        "{step12:?}"
+    );
+    assert!(settled(step12.iter().map(String::as_str)));
+    assert_eq!(steps(&c, 13), [DEFERRED]);
+    drop(c);
+    // This boot not known: the next start defers nothing.
+    let (c, asked) = recover(None);
+    assert_eq!(asked, [RunId(13), RunId(11)], "never tried, then by try");
+    drop(c);
+}
+
+/// An answered run's marker, which a crash can bring back (its removal is
+/// not synced), is removed by the next start, which asks nothing for the
+/// run (review F6 of bn-1rap's Mythos review): it no longer stays for good
+/// among the gate's entries.
+#[test]
+fn an_answered_run_keeps_no_marker() {
+    use crate::observer::journal::Mark;
+    use crate::observer::respond::scripted::{self, Task};
+    let dir = tmpdir("answered-no-marker");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11)]);
+    let boot = Some(a_boundary().boot);
+    let e2 = EPOCH ^ 0x5a5a;
+    // Deferred at its loss, then settled by a retry, which marks it
+    // answered.
+    for over in [true, false] {
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        c.recover_bounded(&src, t, boot, &|| over, &mut |_, b| {
+            scripted::lines(Task::Ends, b, boot)
         })
         .expect("recover");
         c.finish().expect("finish");
-        all.push(asked);
     }
-    let (a, b) = (vec![RunId(11)], vec![RunId(12)]);
-    assert_eq!(all, [a.clone(), b.clone(), a.clone(), b.clone(), a, b]);
-    let c = Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
-    assert_eq!(c.journals().retried(RunId(11)).as_deref(), Some(DEFERRED));
-    assert_eq!(c.journals().retried(RunId(12)).as_deref(), Some(failed));
-    let lines: Vec<String> = status_log(&dir)
+    let j = journals(&dir);
+    assert!(j.answered(RunId(11)).expect("answered"));
+    assert_eq!(j.retried_mark(RunId(11)), Mark::None);
+    // The marker of an earlier try, back after a crash.
+    j.put_retried(
+        RunId(11),
+        1,
+        "pidns-kill status=failed pidns=9/1 signalled=1 failed=0",
+    )
+    .expect("put");
+    assert!(matches!(j.retried_mark(RunId(11)), Mark::Read(_)));
+    drop(j);
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    c.recover_bounded(&src, t, boot, &|| false, &mut |run, _| {
+        panic!("answered run {run} asked again")
+    })
+    .expect("recover");
+    c.finish().expect("finish");
+    assert_eq!(journals(&dir).retried_mark(RunId(11)), Mark::None);
+    assert!(!status_log(&dir).contains("RETRIED-UNREMOVED"));
+}
+
+/// A status log the service can write but not read (mode `0200`, which the
+/// start accepts) stops no start (review F4 of bn-1rap's Mythos review):
+/// the log is opened to write alone, and recovery, which reads its tail
+/// only to order the retries, logs `RETRIED-LOG-UNREAD` and goes on, each
+/// retry then of a last try not known, and responds to every run.
+#[test]
+fn a_status_log_that_cannot_be_read_stops_no_start() {
+    use crate::observer::respond::DEFERRED;
+    use crate::observer::respond::scripted::{self, Task};
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tmpdir("status-log-unread");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    let boot = Some(a_boundary().boot);
+    let e2 = EPOCH ^ 0x5a5a;
+    // The start that finds them lost has no time: both are deferred.
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    c.recover_bounded(&src, t, boot, &|| true, &mut |_, _| {
+        panic!("a response with no time")
+    })
+    .expect("recover");
+    assert_eq!(steps(&c, 11), [DEFERRED]);
+    assert_eq!(steps(&c, 12), [DEFERRED]);
+    drop(c);
+    let log = dir.logs.join("status.log");
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o200)).expect("chmod");
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let mut asked = Vec::new();
+    c.recover_bounded(&src, t, boot, &|| false, &mut |run, b| {
+        asked.push(run);
+        scripted::lines(Task::Ends, b, boot)
+    })
+    .expect("recover");
+    c.finish().expect("finish");
+    asked.sort_unstable();
+    assert_eq!(asked, [RunId(11), RunId(12)]);
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let text = status_log(&dir);
+    let unread: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with("RETRIED-LOG-UNREAD "))
+        .collect();
+    assert_eq!(
+        unread,
+        [format!("RETRIED-LOG-UNREAD errno={}", libc::EACCES)]
+    );
+    for run in [11, 12] {
+        let confirmed = format!(
+            "RESPOND-RETRY run={} pidns-kill status=confirmed ",
+            RunId(run)
+        );
+        assert!(
+            text.lines().any(|l| l.starts_with(&confirmed)),
+            "run {run}: {text}"
+        );
+    }
+}
+
+/// The service's own call of recovery (`service::recover`, review F2 of
+/// bn-1rap's Mythos review): the deferral and the response go by the boot
+/// the service passes. With no time left, two lost runs of this boot are
+/// deferred and nothing is walked; at the next start, with time, both are
+/// responded to in this boot, their namespaces emptied. Passing no boot to
+/// the deferral, or to the response, fails one half.
+#[test]
+fn the_service_defers_and_responds_by_its_boot() {
+    use crate::observer::respond::{DEFERRED, Row, Scope, Walk, flag};
+    /// A namespace whose one task ends at its signal; counts its walks.
+    struct Ends {
+        walks: usize,
+        gone: bool,
+    }
+    impl Walk for Ends {
+        fn walk(&mut self, _: Scope, kill: bool) -> std::io::Result<Vec<Row>> {
+            self.walks += 1;
+            if self.gone {
+                return Ok(Vec::new());
+            }
+            let mut r = Row {
+                pid: 100,
+                tgid: 100,
+                flags: 0,
+                err: 0,
+                run: 0,
+                birth: 0,
+                pidfs: 7,
+                cgid: 1,
+                ns_id: 9,
+                level: 1,
+                nr: 1,
+            };
+            if kill {
+                r.flags = flag::SIGNAL;
+                self.gone = true;
+            }
+            Ok(vec![r])
+        }
+    }
+    let dir = tmpdir("service-recover-boot");
+    let (src, _) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    let boot = Some(a_boundary().boot);
+    let e2 = EPOCH ^ 0x5a5a;
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let mut w = Ends {
+        walks: 0,
+        gone: false,
+    };
+    crate::observer::service::recover(&mut c, &src, &mut w, boot, Duration::ZERO).expect("recover");
+    assert_eq!(
+        w.walks, 0,
+        "a run of this boot was walked with no time left"
+    );
+    assert_eq!(steps(&c, 11), [DEFERRED]);
+    assert_eq!(steps(&c, 12), [DEFERRED]);
+    drop(c);
+    // The next start, with time.
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let mut w = Ends {
+        walks: 0,
+        gone: false,
+    };
+    crate::observer::service::recover(
+        &mut c,
+        &src,
+        &mut w,
+        boot,
+        crate::observer::service::RECOVERY_RESPONSES,
+    )
+    .expect("recover");
+    assert!(w.walks > 0, "no run was walked with time left");
+    let retried: Vec<String> = status_log(&dir)
         .lines()
         .filter(|l| l.starts_with("RESPOND-RETRY "))
-        .map(|l| l.split(" rows=").next().unwrap_or(l).to_owned())
+        .map(str::to_owned)
         .collect();
-    let (r11, r12) = (RunId(11), RunId(12));
-    assert_eq!(
-        lines,
-        [
-            format!("RESPOND-RETRY run={r12} {failed}"),
-            format!("RESPOND-RETRY run={r11} {DEFERRED}"),
-            format!("RESPOND-RETRY run={r11} {failed}"),
-            format!("RESPOND-RETRY run={r12} {DEFERRED}"),
-            format!("RESPOND-RETRY run={r12} {failed}"),
-            format!("RESPOND-RETRY run={r11} {DEFERRED}"),
-            format!("RESPOND-RETRY run={r11} {failed}"),
-            format!("RESPOND-RETRY run={r12} {DEFERRED}"),
-            format!("RESPOND-RETRY run={r12} {failed}"),
-            format!("RESPOND-RETRY run={r11} {DEFERRED}"),
-        ]
-    );
+    assert_eq!(retried.len(), 2, "{retried:?}");
+    for run in [11, 12] {
+        let confirmed = format!(
+            "RESPOND-RETRY run={} pidns-kill status=confirmed ",
+            RunId(run)
+        );
+        assert!(
+            retried.iter().any(|l| l.starts_with(&confirmed)),
+            "run {run}: {retried:?}"
+        );
+    }
+    drop(c);
 }
 
 /// A lost run with no registration is never deferred, even when recovery
@@ -2148,28 +3053,36 @@ fn runs_that_do_not_settle_take_turns_with_the_others() {
 /// settles it (`no-boundary-recorded`), where a deferred step would
 /// settle nothing and no start could respond for it. Install's gate,
 /// reading the same files, then counts only run 11 open, its namespace
-/// not emptied in this boot (review R3 of bn-9e1y, its X2).
+/// not emptied by its last try, a task left after `SIGKILL`, so a reboot
+/// may be needed (review R3 of bn-9e1y, its X2; bn-1rap: that advice had
+/// been given for `status=failed` only).
 #[test]
 fn a_lost_run_with_no_registration_is_not_deferred() {
     let dir = tmpdir("no-reg-not-deferred");
     let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
     std::fs::remove_file(dir.path.join(format!("run-{}.reg", RunId(12)))).expect("rm");
     let e2 = EPOCH ^ 0x5a5a;
-    let failed =
-        "pidns-kill status=failed pidns=9/1 signalled=1 failed=0 exiting=0 walks=64 left=1";
-    let none = "pidns-kill status=unknown reason=no-boundary-recorded";
+    let boot = Some(a_boundary().boot);
     let mut c =
         Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
     let mut asked = Vec::new();
     let over = std::cell::Cell::new(false);
-    c.recover_bounded(&src, t, &|| over.get(), &mut |run, b| {
+    c.recover_bounded(&src, t, boot, &|| over.get(), &mut |run, b| {
         asked.push((run, b.is_some()));
         over.set(true);
-        vec![if b.is_some() { failed } else { none }.to_owned()]
+        // Run 11's task outlives SIGKILL; run 12 has no boundary.
+        crate::observer::respond::scripted::lines(
+            crate::observer::respond::scripted::Task::Stays,
+            b,
+            boot,
+        )
     })
     .expect("recover");
     assert_eq!(asked, [(RunId(11), true), (RunId(12), false)]);
-    assert_eq!(steps(&c, 12), [none]);
+    assert_eq!(
+        steps(&c, 12),
+        ["pidns-kill status=unknown reason=no-boundary-recorded"]
+    );
     c.finish().expect("finish");
     let open = crate::observer::install::open_runs(&dir.path, nix::unistd::geteuid().as_raw())
         .expect("the gate lists");
@@ -2220,7 +3133,10 @@ fn a_stray_at_a_closed_runs_counter_is_still_a_stray() {
 /// let a move or an uninstall take the retry away).
 #[test]
 fn recovery_and_the_install_gate_agree_on_a_lost_runs_close() {
-    let failed = "pidns-kill status=failed reason=walk-failed";
+    let failed = crate::observer::respond::scripted::step(
+        crate::observer::respond::scripted::Task::WalkFails,
+    );
+    let failed = failed.as_str();
     let after_close = |name: &str, close: &[u8], mode: u32| -> (Vec<RunId>, Vec<u64>) {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tmpdir(name);

@@ -3284,6 +3284,8 @@ fn refused_root_of_another_operator() {
         &err,
     );
     admitted_runs(&s, &svc, 1);
+    // The run's own `sleep 6`; the launcher outlives it (N6 of the recheck).
+    let (sleeper, sleeper_fd) = run_process(victim.id(), "sleep");
     // The second operator's root, its cgroup and its directory.
     let cg = "/sys/fs/cgroup/obs-refused";
     operator_cgroup_of(cg, OTHER_OPERATOR);
@@ -3308,11 +3310,11 @@ fn refused_root_of_another_operator() {
     let did = line_of(&root.from);
     show(&format!("the refused root did: {did}"));
     assert_eq!(did, "write=ok mkdir=ok");
-    // The victim's run was still open when the refused root acted, so its
-    // clean verdict below says something (review R5 of bn-9e1y).
+    // The victim's run was still running when the refused root acted, so
+    // its clean verdict below says something (review R5 of bn-9e1y).
     assert!(
-        victim.try_wait().expect("try_wait").is_none(),
-        "the victim ended before the refused root acted: {}",
+        !exited(&sleeper_fd),
+        "the victim's run (its sleep, pid {sleeper}) ended before the refused root acted: {}",
         std::fs::read_to_string(&err).unwrap_or_default()
     );
     let code = wait(&mut victim, Duration::from_secs(120));
@@ -3381,6 +3383,34 @@ fn procs_of(cg: &str) -> Vec<libc::pid_t> {
         .lines()
         .filter_map(|l| l.trim().parse().ok())
         .collect()
+}
+
+/// The first process named `comm` among the descendants of `pid`, found
+/// within 10 s, and a pidfd of it: a process of the run that the launcher
+/// `pid` started (review N6 of bn-9e1y's recheck: the launcher outlives its
+/// run by the run's close and the verdict's read).
+fn run_process(pid: u32, comm: &str) -> (libc::pid_t, OwnedFd) {
+    let launcher = libc::pid_t::try_from(pid).expect("a pid");
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut todo = vec![launcher];
+        while let Some(p) = todo.pop() {
+            if p != launcher && comm_of(p) == comm {
+                return (p, pidfd_open(p));
+            }
+            todo.extend(
+                std::fs::read_to_string(format!("/proc/{p}/task/{p}/children"))
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter_map(|c| c.parse::<libc::pid_t>().ok()),
+            );
+        }
+        assert!(
+            Instant::now() < end,
+            "no process {comm} under the launcher {pid}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A process's `comm`.
