@@ -217,6 +217,37 @@ fn a_run_is_open_until_it_closes_or_its_epoch_is_lost() {
     assert_eq!(runs, vec![2, 4, 5, 7], "{open:?}");
     assert!(open[3].why.contains("cannot be read"), "{open:?}");
     assert_eq!(open_runs(&d.join("missing")).expect("none"), Vec::new());
+    // Root lists a bounded number of entries, journals or not, and reads a
+    // bounded number of bytes (review: R9, th-2wz39a): eight entries here.
+    assert_eq!(open_runs_within(&d, 8, 1 << 20).expect("eight").len(), 4);
+    let e = open_runs_within(&d, 7, 1 << 20).expect_err("past seven entries");
+    assert!(e.to_string().contains("more than 7 entries"), "{e}");
+    let bytes: u64 = (1..=5)
+        .map(|r| {
+            std::fs::metadata(d.join(format!("run-{}.journal", RunId(r))))
+                .expect("stat")
+                .len()
+        })
+        .sum();
+    assert_eq!(open_runs_within(&d, 8, bytes).expect("all bytes").len(), 4);
+    assert!(
+        open_runs_within(&d, 8, bytes - 1).is_err(),
+        "past the bytes"
+    );
+    // Entries that are not journals count too.
+    let others = d.join("others");
+    std::fs::create_dir(&others).expect("mkdir");
+    for n in 0..3 {
+        std::fs::write(others.join(format!("x{n}")), b"").expect("a file");
+    }
+    assert!(
+        open_runs_within(&others, 2, 1 << 20).is_err(),
+        "three files"
+    );
+    assert_eq!(
+        open_runs_within(&others, 3, 1 << 20).expect("three"),
+        Vec::new()
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -441,26 +472,67 @@ fn a_path_tmpfiles_would_misread_is_refused() {
     }
 }
 
-/// Uninstall removes only the directories install made (review: B1, N5):
-/// those missing before, recorded with their identity, removed deepest
-/// first when empty and still the same directory; a directory that was
-/// there before, one replaced since, one not empty and a malformed record
-/// are kept.
+/// A scratch directory on the disk the workspace is on, below its
+/// `target/`, not `TMPDIR`: `/tmp` is a tmpfs on many hosts, which does not
+/// give a directory made again the inode of the one removed, as ext4 does
+/// (review: R1).
+fn scratch_on_disk(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "target/install-tests/{name}-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("mkdir");
+    d
+}
+
+/// A token, as install's.
+const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+/// Uninstall removes only the directories install made (review: B1, N5,
+/// R1, R4): those missing before, made marked and recorded one by one,
+/// removed deepest first when empty and still the directory made; a
+/// directory that was there before, one not empty, one made again in its
+/// place (on ext4, with the same inode), one reached through a symbolic
+/// link, one whose mark holds another token, and a malformed record are
+/// kept.
+///
+/// The mark is a `user.` attribute of the test's UID here: only root can
+/// set install's `trusted.` one, which `tests/guest_lifecycle.rs` uses.
 #[test]
 fn only_the_directories_install_made_are_removed() {
-    let d = scratch("made");
+    use std::os::unix::fs::MetadataExt as _;
+    let d = scratch_on_disk("made");
+    let me = nix::unistd::getuid().as_raw();
+    let mark = Mark {
+        attr: c"user.playpen.made",
+        owner: me,
+    };
+    let mk = |target: &Path| {
+        let mut made = Vec::new();
+        make_dirs(target, mark, TOKEN, &mut |m| {
+            made.push(m);
+            Ok(())
+        })
+        .expect("make_dirs");
+        made
+    };
     let before = d.join("before");
     std::fs::create_dir(&before).expect("mkdir");
     let target = before.join("a").join("b");
-    let missing = missing_dirs(&target);
-    assert_eq!(missing, vec![target.clone(), before.join("a")]);
-    assert_eq!(missing_dirs(&before), Vec::<PathBuf>::new());
-    std::fs::create_dir_all(&target).expect("mkdir -p");
-    let made = made_now(&missing);
-    assert_eq!(made.len(), 2);
+    let made = mk(&target);
+    let paths: Vec<&Path> = made.iter().map(|m| m.path.as_path()).collect();
+    assert_eq!(paths, vec![before.join("a").as_path(), target.as_path()]);
+    for m in &made {
+        assert_eq!(m.token, TOKEN);
+        let st = std::fs::symlink_metadata(&m.path).expect("stat");
+        assert_eq!((st.uid(), st.mode() & 0o7777), (me, 0o755), "{m:?}");
+        assert!(still_made(m, mark), "{m:?}");
+    }
+    assert_eq!(mk(&target), Vec::new(), "nothing is missing now");
     let record = d.join("record");
     std::fs::write(&record, made_text(&made)).expect("write");
-    let me = nix::unistd::getuid().as_raw();
     assert_eq!(read_made(&record, me), made);
     assert_eq!(
         read_made(&record, me.wrapping_add(1)),
@@ -468,7 +540,7 @@ fn only_the_directories_install_made_are_removed() {
         "another owner's"
     );
     assert_eq!(
-        remove_made(&made),
+        remove_made(&made, mark),
         vec![
             target.display().to_string(),
             before.join("a").display().to_string()
@@ -476,21 +548,150 @@ fn only_the_directories_install_made_are_removed() {
     );
     assert!(before.is_dir() && !before.join("a").exists());
 
-    // Not empty, or replaced since: kept.
-    std::fs::create_dir_all(&target).expect("mkdir -p");
-    let made = made_now(&[target.clone(), before.join("a")]);
+    // Not empty: kept.
+    let made = mk(&target);
     std::fs::write(target.join("keep"), b"").expect("a file");
-    assert_eq!(remove_made(&made), Vec::<String>::new());
+    assert_eq!(remove_made(&made, mark), Vec::<String>::new());
     std::fs::remove_file(target.join("keep")).expect("rm");
+
+    // Made again in its place: kept, and so is the one above, which is not
+    // empty then. On ext4 the new one has the old one's inode.
+    let ino = std::fs::symlink_metadata(&target).expect("stat").ino();
     std::fs::remove_dir(&target).expect("rmdir");
     std::fs::create_dir(&target).expect("another directory of the name");
-    assert_eq!(remove_made(&made), Vec::<String>::new());
+    println!(
+        "made again: inode {} (was {ino})",
+        std::fs::symlink_metadata(&target).expect("stat").ino()
+    );
+    assert!(!still_made(&made[1], mark) && still_made(&made[0], mark));
+    assert_eq!(remove_made(&made, mark), Vec::<String>::new());
     assert!(target.is_dir());
+    std::fs::remove_dir(&target).expect("rmdir");
 
-    // A malformed record holds nothing.
-    for bad in ["1 2\n", "x 2 /a\n", "1 2 relative\n", "1 2 /\n"] {
+    // Reached through a symbolic link: kept.
+    let elsewhere = d.join("elsewhere");
+    let moved = mk(&elsewhere.join("b"));
+    std::fs::rename(before.join("a"), d.join("a-was")).expect("move a away");
+    std::os::unix::fs::symlink(&elsewhere, before.join("a")).expect("a link where a was");
+    let linked = Made {
+        token: TOKEN.to_owned(),
+        path: target.clone(),
+    };
+    assert!(still_made(&moved[1], mark) && !still_made(&linked, mark));
+    assert_eq!(
+        remove_made(std::slice::from_ref(&linked), mark),
+        Vec::<String>::new()
+    );
+    assert!(elsewhere.join("b").is_dir(), "removed through the link");
+    // make_dirs follows no link either.
+    let mut never = |_: Made| -> Result<(), String> { panic!("made below a link") };
+    let e = make_dirs(&target.join("c"), mark, TOKEN, &mut never).expect_err("a link on the way");
+    assert!(e.contains("before/a"), "{e}");
+    std::fs::remove_file(before.join("a")).expect("rm the link");
+
+    // Another install's token: kept.
+    let made = mk(&target);
+    let other: Vec<Made> = made
+        .iter()
+        .map(|m| Made {
+            token: "f".repeat(32),
+            path: m.path.clone(),
+        })
+        .collect();
+    assert_eq!(remove_made(&other, mark), Vec::<String>::new());
+    // A path in both records, with a stale token first: tried with each.
+    let both: Vec<Made> = other.iter().chain(&made).cloned().collect();
+    assert_eq!(
+        remove_made(&both, mark),
+        vec![
+            target.display().to_string(),
+            before.join("a").display().to_string()
+        ]
+    );
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A malformed record of made directories holds nothing; the earlier
+/// `DEV INO PATH` form (bn-24co) is malformed.
+#[test]
+fn a_malformed_made_record_holds_nothing() {
+    let d = scratch_on_disk("made-record");
+    let me = nix::unistd::getuid().as_raw();
+    let record = d.join("record");
+    for bad in [
+        "66308 25320027 /a\n",
+        "0123456789abcdef0123456789abcdef\n",
+        "0123456789ABCDEF0123456789ABCDEF /a\n",
+        "0123456789abcdef0123456789abcdef relative\n",
+        "0123456789abcdef0123456789abcdef /\n",
+        "0123456789abcdef0123456789abcdef /a/../b\n",
+    ] {
         std::fs::write(&record, bad).expect("write");
         assert_eq!(read_made(&record, me), Vec::new(), "{bad:?}");
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The directory made in is refused when a user other than the mark's
+/// owner can change it: no directory is made there (review: R3, R4).
+#[test]
+fn no_directory_is_made_where_another_user_can_change() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let d = scratch_on_disk("made-open");
+    let me = nix::unistd::getuid().as_raw();
+    let mark = Mark {
+        attr: c"user.playpen.made",
+        owner: me,
+    };
+    let mut never = |_: Made| -> Result<(), String> { panic!("made") };
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let e = make_dirs(&d.join("a"), mark, TOKEN, &mut never).expect_err("world-writable");
+    assert!(e.contains("can be changed by a user other than"), "{e}");
+    assert!(!d.join("a").exists());
+    let other = Mark {
+        attr: mark.attr,
+        owner: me.wrapping_add(1),
+    };
+    std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    assert!(
+        make_dirs(&d.join("a"), other, TOKEN, &mut never).is_err(),
+        "not the owner's"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_directory_whose_record_cannot_be_written_is_removed_again() {
+    let d = scratch_on_disk("made-unrecorded");
+    let me = nix::unistd::getuid().as_raw();
+    let mark = Mark {
+        attr: c"user.playpen.made",
+        owner: me,
+    };
+    // The record of the first is written; that of the second is not
+    // (review: th-2seaco): the second is removed again, the first stays.
+    let mut recorded = Vec::new();
+    let mut second_fails = |m: Made| -> Result<(), String> {
+        if recorded.is_empty() {
+            recorded.push(m.path);
+            Ok(())
+        } else {
+            Err(format!(
+                "{}: rename: No space left on device",
+                m.path.display()
+            ))
+        }
+    };
+    let target = d.join("a").join("b").join("c");
+    let e = make_dirs(&target, mark, TOKEN, &mut second_fails).expect_err("the record fails");
+    assert!(e.contains("No space left on device"), "{e}");
+    assert!(
+        e.contains(&format!("{} was removed again", d.join("a/b").display())),
+        "{e}"
+    );
+    assert_eq!(recorded, [d.join("a")]);
+    assert!(d.join("a").is_dir(), "the recorded directory was removed");
+    assert!(!d.join("a/b").exists(), "the unrecorded directory was left");
     let _ = std::fs::remove_dir_all(&d);
 }

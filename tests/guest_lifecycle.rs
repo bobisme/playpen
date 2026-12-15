@@ -45,7 +45,24 @@
 //! - `install_fails_closed_on_subordinate_ranges_it_cannot_read`: with
 //!   `/etc/subuid` unreadable, or holding a malformed line for the
 //!   operator, install refuses before it writes the configuration or the
-//!   unit; with the file restored it installs.
+//!   unit; with the file restored it installs. The directories the refused
+//!   installs made are recorded as they were made, and uninstall removes
+//!   them (review: R2).
+//! - `an_install_that_fails_after_tmpfiles_is_uninstalled_whole`: install
+//!   fails after `systemd-tmpfiles` made the trees (the unit's path is a
+//!   directory); uninstall `--purge` then removes every directory install
+//!   made, `/var/lib/playpen` included (review: R2).
+//! - `roots_an_install_made_before_it_failed_are_removed`: a first install
+//!   with custom evidence roots, and then a move to them, fail after
+//!   `systemd-tmpfiles` made the roots and before the configuration names
+//!   them; uninstall, without `--purge` and with it, removes those roots
+//!   and the directories made above them, which no configuration names
+//!   (review: th-1kujmu).
+//! - `a_directory_whose_record_cannot_be_written_is_not_left`: the record
+//!   of the directories install made, and then the record of the evidence
+//!   roots, cannot be written (its temporary name is a directory); install
+//!   fails, removes the directory it had just made again and says so, and
+//!   uninstall removes what was recorded (review: th-2seaco).
 //! - `moving_the_evidence_needs_a_stopped_service`: an install that moves
 //!   the journals is refused while the service runs, even with no run
 //!   open (it could admit one before the move), and changes nothing; with
@@ -84,7 +101,9 @@
 //!   (a FIFO), uninstall is refused naming the repair; done as it says
 //!   (restore the record from the state directory, the ID from the
 //!   record; keep the journal out of the journal directory), `--purge`
-//!   goes through (review: S4).
+//!   goes through (review: S4). So does a damaged record, and a status
+//!   directory lost with its disk, made again with `systemd-tmpfiles` as
+//!   the refusal says (review: R7).
 //! - `the_service_does_not_start_on_an_unavailable_evidence_root`: with the
 //!   state or the status directory gone, or a stand-in `systemd-tmpfiles`
 //!   made in its place, or `/etc/playpen/observer.evidence` missing (with
@@ -102,11 +121,30 @@
 //!   below an empty directory an administrator made and the status
 //!   directory below two that install makes, `--purge` removes the two and
 //!   keeps the administrator's (review: B1).
+//! - `purge_keeps_a_directory_made_again_where_install_made_one`: after a
+//!   status-only move, the administrator removes the old status tree and
+//!   makes the directory install had made above it again (on ext4, with the
+//!   same inode); `--purge` keeps it: it does not hold install's mark
+//!   (review: R1).
+//! - `purge_after_a_move_removes_what_install_made_above_the_old_roots`:
+//!   after a move of both roots and an uninstall that kept the evidence,
+//!   the old roots removed by hand, `--purge` removes the directory install
+//!   made above the old status directory too: the record was carried into
+//!   the new state directory (review: R5).
+//! - `a_purge_refused_after_the_service_went_says_what_it_removed`: when a
+//!   directory above the state directory becomes the operator's after the
+//!   service's files are removed, `--purge` keeps the evidence and fails,
+//!   saying what it removed, and leaves no lock or record (review: R6).
 //! - `install_refuses_evidence_roots_another_user_can_change`: install
 //!   refuses a state or a status directory below a directory the operator
-//!   owns before it changes anything, and `--purge` refuses once a
-//!   directory above the installed state directory is the operator's,
-//!   changing nothing (review: S1).
+//!   owns, or below a sticky directory anyone can write, before it changes
+//!   anything, and `--purge` refuses once a directory above the installed
+//!   state directory is the operator's, changing nothing (review: S1, R3).
+//!
+//! After every case that passes, the host must hold nothing the case's
+//! installs made: no file or process of the service's, and no new entry in
+//! `/usr/local`, `/etc`, `/var/lib` or `/var/log/playpen` (review: R2), but
+//! the user database `systemd-sysusers` writes, which keeps the user.
 //! - `install_refuses_paths_tmpfiles_would_misread`: a state or status
 //!   directory holding `%` or white space is refused before anything
 //!   changes (review: N1).
@@ -139,8 +177,8 @@ use lifecycle::{
     wait_journal, wait_no_sensor_programs, wait_state, writes_to,
 };
 use playpen::observer::install::{
-    BIN, EVIDENCE_FILE, MADE_FILE, SYSUSERS_FILE, SYSUSERS_TEXT, TMPFILES_FILE, UNIT, UNIT_FILE,
-    UNIT_TEXT, USER,
+    BIN, EVIDENCE_FILE, MADE_FILE, ROOTS_FILE, SYSUSERS_FILE, SYSUSERS_TEXT, TMPFILES_FILE, UNIT,
+    UNIT_FILE, UNIT_TEXT, USER,
 };
 use playpen::observer::journal::Kind;
 use playpen::observer::load::PIN_DIR;
@@ -154,7 +192,7 @@ const RELEASE: &str = "/etc/guest/playpen-release";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 15] = [
+const CASES: [(&str, Case); 22] = [
     (
         "install_run_clean_uninstall_leaves_nothing",
         install_run_clean_uninstall_leaves_nothing,
@@ -174,6 +212,18 @@ const CASES: [(&str, Case); 15] = [
     (
         "install_fails_closed_on_subordinate_ranges_it_cannot_read",
         install_fails_closed_on_subordinate_ranges_it_cannot_read,
+    ),
+    (
+        "an_install_that_fails_after_tmpfiles_is_uninstalled_whole",
+        an_install_that_fails_after_tmpfiles_is_uninstalled_whole,
+    ),
+    (
+        "roots_an_install_made_before_it_failed_are_removed",
+        roots_an_install_made_before_it_failed_are_removed,
+    ),
+    (
+        "a_directory_whose_record_cannot_be_written_is_not_left",
+        a_directory_whose_record_cannot_be_written_is_not_left,
     ),
     (
         "moving_the_evidence_needs_a_stopped_service",
@@ -206,6 +256,22 @@ const CASES: [(&str, Case); 15] = [
     (
         "purge_keeps_a_parent_install_did_not_make",
         purge_keeps_a_parent_install_did_not_make,
+    ),
+    (
+        "purge_keeps_a_directory_made_again_where_install_made_one",
+        purge_keeps_a_directory_made_again_where_install_made_one,
+    ),
+    (
+        "purge_after_a_move_removes_what_install_made_above_the_old_roots",
+        purge_after_a_move_removes_what_install_made_above_the_old_roots,
+    ),
+    (
+        "a_purge_refused_after_the_service_went_says_what_it_removed",
+        a_purge_refused_after_the_service_went_says_what_it_removed,
+    ),
+    (
+        "the_repairs_for_a_damaged_record_and_a_lost_status_directory",
+        the_repairs_for_a_damaged_record_and_a_lost_status_directory,
     ),
     (
         "install_refuses_evidence_roots_another_user_can_change",
@@ -248,10 +314,18 @@ fn main() {
         return;
     }
     host();
+    // The binary under test is the case's, not install's.
+    put_binary(PLAYPEN);
+    let before = footprint();
     let mut failed = 0;
     for (name, case) in &chosen {
         println!("--- {name}");
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)) {
+        // Every case must leave nothing its installs made (review: R2).
+        let case_then_nothing_left = || {
+            case();
+            left_nothing(&before);
+        };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(case_then_nothing_left)) {
             Ok(()) => println!("test {name} ... ok"),
             Err(e) => {
                 failed += 1;
@@ -305,6 +379,18 @@ fn reset() {
         (OP_STATE_UP, true),
         (OP_STATUS_UP, true),
         (KEPT_JOURNAL, false),
+        (STICKY_UP, true),
+        ("/var/lib/pp-custom", true),
+        ("/var/log/playpen/pp-custom", true),
+        (ROOTS_FILE, false),
+        (MADE_BLOCK, true),
+        (ROOTS_BLOCK, true),
+        (AGAIN_UP, true),
+        (FIRST_UP, true),
+        (
+            "/usr/local/lib/systemd/system/playpen-observer.service",
+            true,
+        ),
     ] {
         let _ = if all {
             std::fs::remove_dir_all(path)
@@ -316,11 +402,74 @@ fn reset() {
         "/etc/systemd/system/multi-user.target.wants/{UNIT}"
     ));
     let _ = std::fs::remove_file(MADE_FILE);
-    for d in FILE_DIRS {
+    for d in FILE_DIRS.iter().chain(&["/usr/local/lib"]) {
         let _ = std::fs::remove_dir(d);
     }
     let _ = systemctl(&["daemon-reload"]);
     let _ = systemctl(&["reset-failed", UNIT]);
+}
+
+/// What the host holds where install writes: every entry below
+/// `/usr/local`, and the entries of `/etc`, `/var/lib` and
+/// `/var/log/playpen`.
+fn footprint() -> std::collections::BTreeSet<String> {
+    // The user database systemd-sysusers writes when it adds the service
+    // user, which uninstall keeps on purpose with the user.
+    const USER_DB: [&str; 9] = [
+        "/etc/.pwd.lock",
+        "/etc/passwd-",
+        "/etc/group-",
+        "/etc/shadow",
+        "/etc/shadow-",
+        "/etc/gshadow",
+        "/etc/gshadow-",
+        "/etc/passwd",
+        "/etc/group",
+    ];
+    let mut out = std::collections::BTreeSet::new();
+    for d in ["/etc", "/var/lib", "/var/log/playpen"] {
+        for e in std::fs::read_dir(d).expect("read_dir").flatten() {
+            let p = e.path().display().to_string();
+            if !USER_DB.contains(&p.as_str()) {
+                out.insert(p);
+            }
+        }
+    }
+    if Path::new("/usr/local").is_dir() {
+        let mut dirs = vec![std::path::PathBuf::from("/usr/local")];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).expect("read_dir").flatten() {
+                let p = e.path();
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+                    dirs.push(p.clone());
+                }
+                out.insert(p.display().to_string());
+            }
+        }
+    } else {
+        out.insert("(no /usr/local)".to_owned());
+    }
+    out
+}
+
+/// Asserts that the host holds nothing of the service's and nothing new
+/// where install writes ([`footprint`]) since `before`.
+fn left_nothing(before: &std::collections::BTreeSet<String>) {
+    // The sensor's programs go a moment after the service has stopped.
+    wait_no_sensor_programs();
+    let uid = nix::unistd::User::from_name(USER)
+        .ok()
+        .flatten()
+        .map_or(u32::MAX, |u| u.uid.as_raw());
+    let mut left: Vec<String> = left_behind(uid)
+        .into_iter()
+        .filter(|(_, there)| *there)
+        .map(|(what, _)| what)
+        .collect();
+    let now = footprint();
+    left.extend(now.difference(before).map(|p| format!("new: {p}")));
+    left.extend(before.difference(&now).map(|p| format!("gone: {p}")));
+    assert!(left.is_empty(), "the case left: {left:?}");
 }
 
 /// The installed files and processes that uninstall removes, each `true`
@@ -1608,6 +1757,25 @@ fn install_refuses_evidence_roots_another_user_can_change() {
         !exists(&format!("{OP_STATUS_UP}/x")),
         "the refused install made {OP_STATUS_UP}/x"
     );
+    // A sticky directory anyone can write, as /var/tmp is: any user can
+    // make the missing directory below it first (review: R3).
+    std::fs::create_dir(STICKY_UP).expect("mkdir");
+    std::fs::set_permissions(
+        STICKY_UP,
+        std::os::unix::fs::PermissionsExt::from_mode(0o1777),
+    )
+    .expect("chmod");
+    let below_sticky = format!("{STICKY_UP}/pp/observer");
+    refused(
+        &["install", "--operator", "op", "--state-dir", &below_sticky],
+        "in a sticky directory any user can make a missing directory below it first",
+    );
+    nothing_installed();
+    assert!(
+        !exists(&format!("{STICKY_UP}/pp")),
+        "the refused install made {STICKY_UP}/pp"
+    );
+    std::fs::remove_dir(STICKY_UP).expect("rmdir");
     // Installed, then a directory above the state directory the operator's.
     install();
     let cfg = config();
@@ -1651,4 +1819,451 @@ fn install_refuses_paths_tmpfiles_would_misread() {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname").expect("the host name");
     let expanded = format!("/var/lib/pp{}", host.trim());
     assert!(!exists(&expanded), "the refused install made {expanded}");
+}
+
+/// A sticky directory anyone can write, above a state directory.
+const STICKY_UP: &str = "/var/lib/sticky-up";
+
+/// The unit's path, made a directory by
+/// [`an_install_that_fails_after_tmpfiles_is_uninstalled_whole`].
+const UNIT_AS_DIR: &str = "/usr/local/lib/systemd/system/playpen-observer.service";
+
+/// An install that fails after systemd-tmpfiles made the trees leaves
+/// every directory it made in the record, so uninstall removes them all,
+/// `/var/lib/playpen` included (review: R2).
+fn an_install_that_fails_after_tmpfiles_is_uninstalled_whole() {
+    // Made by the case, not by install: the directories down to the
+    // unit's path, and the unit's path, a directory.
+    let mine: Vec<&str> = [
+        "/usr/local/lib",
+        "/usr/local/lib/systemd",
+        "/usr/local/lib/systemd/system",
+        UNIT_AS_DIR,
+    ]
+    .into_iter()
+    .filter(|d| !exists(d))
+    .collect();
+    std::fs::create_dir_all(UNIT_AS_DIR).expect("mkdir");
+    assert!(!exists("/var/lib/playpen"), "/var/lib/playpen is there");
+    let out = observer(&["install", "--operator", "op"]);
+    show(&format!(
+        "install with a directory at the unit's path: {}",
+        said(&out)
+    ));
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("{UNIT_FILE}: rename")),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        exists("/var/lib/playpen/observer/evidence-id"),
+        "the install failed before systemd-tmpfiles made the state directory"
+    );
+    assert!(
+        !exists("/usr/local/lib/systemd/system/.playpen-observer.service.playpen-new"),
+        "the failed install left its temporary unit file"
+    );
+    for d in mine.iter().rev().filter(|d| **d != "/usr/local/lib") {
+        std::fs::remove_dir(d).expect("remove the case's directory");
+    }
+    uninstall(&["--purge"]);
+    assert!(
+        !exists("/var/lib/playpen"),
+        "--purge left /var/lib/playpen, which the failed install made"
+    );
+    if mine.contains(&"/usr/local/lib") {
+        std::fs::remove_dir("/usr/local/lib").expect("remove the case's /usr/local/lib");
+    }
+}
+
+/// `BIN observer install --operator op ARGS`, which must succeed; then
+/// waits until the service runs.
+fn install_with(args: &[&str]) {
+    let mut a = vec!["install", "--operator", "op"];
+    a.extend_from_slice(args);
+    let out = observer(&a);
+    show(&format!("install {args:?}: {}", said(&out)));
+    assert!(out.status.success(), "install {args:?}: {}", said(&out));
+    wait_active(0, Duration::from_secs(60));
+}
+
+/// The directory install makes above a status directory, which the
+/// administrator makes again.
+const AGAIN_UP: &str = "/var/log/playpen/pp-again";
+
+/// A directory made again where one install made was is not install's,
+/// though ext4 gives it the same inode: `--purge` keeps it (review: R1).
+fn purge_keeps_a_directory_made_again_where_install_made_one() {
+    put_binary(PLAYPEN);
+    install_with(&["--status-dir", &format!("{AGAIN_UP}/observer")]);
+    let ino = std::fs::metadata(AGAIN_UP).expect("stat").ino();
+    // A status-only move: the earlier status directory is kept.
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    install_with(&[]);
+    // The administrator removes the earlier status tree, and makes the
+    // directory again for something else.
+    std::fs::remove_dir_all(AGAIN_UP).expect("remove the earlier status tree");
+    std::fs::create_dir(AGAIN_UP).expect("the administrator's directory");
+    let again = std::fs::metadata(AGAIN_UP).expect("stat").ino();
+    show(&format!(
+        "{AGAIN_UP}: inode {ino}, made again: inode {again}"
+    ));
+    uninstall(&["--purge"]);
+    assert!(
+        Path::new(AGAIN_UP).is_dir(),
+        "--purge removed {AGAIN_UP}, which the administrator made again"
+    );
+    std::fs::remove_dir(AGAIN_UP).expect("remove the administrator's directory");
+}
+
+/// The directory install makes above the status directory of before a
+/// move.
+const FIRST_UP: &str = "/var/log/playpen/pp-first";
+
+/// After a move of both evidence roots and an uninstall that kept the
+/// evidence, `--purge` removes the directories install made above the
+/// roots of before the move once those are gone: install carried their
+/// record into the new state directory (review: R5).
+fn purge_after_a_move_removes_what_install_made_above_the_old_roots() {
+    const FIRST: &str = "/var/lib/playpen/first";
+    put_binary(PLAYPEN);
+    install_with(&[
+        "--state-dir",
+        FIRST,
+        "--status-dir",
+        &format!("{FIRST_UP}/observer"),
+    ]);
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    install_with(&[]);
+    uninstall(&[]);
+    assert!(
+        exists(FIRST_UP),
+        "uninstall removed {FIRST_UP}, which holds evidence"
+    );
+    // The administrator removes the evidence of before the move.
+    std::fs::remove_dir_all(format!("{FIRST_UP}/observer")).expect("rm");
+    std::fs::remove_dir_all(FIRST).expect("rm");
+    uninstall(&["--purge"]);
+    assert!(
+        !exists(FIRST_UP),
+        "--purge left {FIRST_UP}, which install made above the status directory of before the move"
+    );
+    assert!(!exists("/var/lib/playpen"), "--purge left /var/lib/playpen");
+}
+
+/// `/usr/bin/systemctl` wrapped: `systemctl reset-failed` of the unit,
+/// which uninstall runs after it removed the service's files and before
+/// `--purge`'s last check, first makes `/var/lib/playpen` the operator's.
+/// Dropping it puts the real one back.
+struct ChownAtResetFailed;
+
+impl ChownAtResetFailed {
+    fn new() -> Self {
+        std::fs::rename("/usr/bin/systemctl", "/usr/bin/systemctl.real").expect("move systemctl");
+        std::fs::write(
+            "/usr/bin/systemctl",
+            format!(
+                "#!/usr/bin/bash\nif [ \"$*\" = \"reset-failed {UNIT}\" ]; then\n\t/usr/bin/chown {} /var/lib/playpen\nfi\nexec -a systemctl /usr/bin/systemctl.real \"$@\"\n",
+                lifecycle::OPERATOR
+            ),
+        )
+        .expect("write the wrapper");
+        std::fs::set_permissions(
+            "/usr/bin/systemctl",
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("chmod the wrapper");
+        Self
+    }
+}
+
+impl Drop for ChownAtResetFailed {
+    fn drop(&mut self) {
+        let _ = std::fs::rename("/usr/bin/systemctl.real", "/usr/bin/systemctl");
+    }
+}
+
+/// `--purge` refused by its last check, after the service's files went,
+/// keeps the evidence, says what uninstall removed, and fails; it leaves
+/// no lock and no record (review: R6).
+fn a_purge_refused_after_the_service_went_says_what_it_removed() {
+    put_binary(PLAYPEN);
+    install();
+    let cfg = config();
+    let wrapped = ChownAtResetFailed::new();
+    let out = observer(&["uninstall", "--purge"]);
+    drop(wrapped);
+    show(&format!("uninstall --purge, refused late: {}", said(&out)));
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for f in [UNIT_FILE, CONFIG, EVIDENCE_FILE, MADE_FILE, LOCK] {
+        assert!(
+            stdout.contains(f),
+            "it does not say it removed {f}: {}",
+            said(&out)
+        );
+        assert!(!exists(f), "it left {f}");
+    }
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("remove them as root"),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        cfg.journal_dir().is_dir() && cfg.status_dir.join("status.log").exists(),
+        "the refused purge removed the evidence"
+    );
+    std::os::unix::fs::lchown("/var/lib/playpen", Some(0), Some(0)).expect("chown back");
+    std::fs::remove_dir_all("/var/lib/playpen").expect("remove the kept evidence");
+    std::fs::remove_dir_all(&cfg.status_dir).expect("remove the kept status log");
+}
+
+/// The repairs uninstall names for a damaged record and for a status
+/// directory lost with its disk, done as they say, let it through (review:
+/// R7).
+fn the_repairs_for_a_damaged_record_and_a_lost_status_directory() {
+    const STATE: &str = "/var/lib/playpen/observer";
+    const STATUS: &str = "/var/log/playpen/observer";
+    put_binary(PLAYPEN);
+    install();
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    // The record damaged: written again from the state directory.
+    std::fs::write(EVIDENCE_FILE, b"not an ID\n").expect("damage the record");
+    let repair = format!("install -m 0644 -o root -g root {STATE}/evidence-id {EVIDENCE_FILE}");
+    refused(&["uninstall"], &repair);
+    repaired(&repair);
+    // The status directory lost with its disk: made again empty, then its
+    // evidence ID restored, as the two refusals say.
+    std::fs::remove_dir_all(STATUS).expect("lose the status directory");
+    let make_again = format!("systemd-tmpfiles --create {TMPFILES_FILE}");
+    refused(&["uninstall", "--purge"], &make_again);
+    let args: Vec<&str> = make_again.split(' ').skip(1).collect();
+    let out = lifecycle::run("/usr/bin/systemd-tmpfiles", &args);
+    show(&format!("{make_again}: {}", said(&out)));
+    assert!(out.status.success(), "{make_again}: {}", said(&out));
+    let restore = format!("install -m 0644 -o root -g root {EVIDENCE_FILE} {STATUS}/evidence-id");
+    refused(&["uninstall", "--purge"], &restore);
+    repaired(&restore);
+    uninstall(&["--purge"]);
+    assert!(
+        !exists(STATE) && !exists(STATUS),
+        "--purge left the evidence"
+    );
+}
+
+/// A state directory and a status directory no install made yet.
+const CUSTOM_STATE: &str = "/var/lib/pp-custom/observer";
+const CUSTOM_STATUS: &str = "/var/log/playpen/pp-custom/observer";
+
+/// `/usr/bin/systemd-tmpfiles` wrapped: after the real one makes the trees
+/// of the installed tmpfiles file, a directory is made at
+/// `evidence-id` in [`CUSTOM_STATE`], so that install fails as it reads the
+/// state directory's evidence ID: after the roots are made, before the
+/// configuration names them. Dropping it puts the real one back.
+struct FaultAfterTmpfiles;
+
+impl FaultAfterTmpfiles {
+    fn new() -> Self {
+        std::fs::rename(
+            "/usr/bin/systemd-tmpfiles",
+            "/usr/bin/systemd-tmpfiles.real",
+        )
+        .expect("move systemd-tmpfiles");
+        std::fs::write(
+            "/usr/bin/systemd-tmpfiles",
+            format!(
+                "#!/usr/bin/bash\n/usr/bin/systemd-tmpfiles.real \"$@\" || exit\nif [ \"$*\" = \"--create {TMPFILES_FILE}\" ]; then\n\t/usr/bin/install -d {CUSTOM_STATE}/evidence-id\nfi\n"
+            ),
+        )
+        .expect("write the wrapper");
+        std::fs::set_permissions(
+            "/usr/bin/systemd-tmpfiles",
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .expect("chmod the wrapper");
+        Self
+    }
+}
+
+impl Drop for FaultAfterTmpfiles {
+    fn drop(&mut self) {
+        let _ = std::fs::rename(
+            "/usr/bin/systemd-tmpfiles.real",
+            "/usr/bin/systemd-tmpfiles",
+        );
+    }
+}
+
+/// Install to [`CUSTOM_STATE`] and [`CUSTOM_STATUS`] with
+/// [`FaultAfterTmpfiles`]: it fails after both roots are made and leaves
+/// them recorded in [`ROOTS_FILE`]; then the fault is undone.
+fn fail_after_tmpfiles() {
+    let fault = FaultAfterTmpfiles::new();
+    let out = observer(&[
+        "install",
+        "--operator",
+        "op",
+        "--state-dir",
+        CUSTOM_STATE,
+        "--status-dir",
+        CUSTOM_STATUS,
+    ]);
+    drop(fault);
+    show(&format!(
+        "install failing after systemd-tmpfiles: {}",
+        said(&out)
+    ));
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("{CUSTOM_STATE}/evidence-id")),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        exists(CUSTOM_STATE) && exists(CUSTOM_STATUS),
+        "the install failed before it made the roots"
+    );
+    assert!(
+        exists(ROOTS_FILE),
+        "the failed install left no record ({ROOTS_FILE}) of the roots it made"
+    );
+    std::fs::remove_dir(format!("{CUSTOM_STATE}/evidence-id")).expect("undo the fault");
+}
+
+/// A directory at the temporary name of [`MADE_FILE`]: `put` cannot write
+/// the record.
+const MADE_BLOCK: &str = "/etc/playpen/.observer.made.playpen-new";
+/// The same for [`ROOTS_FILE`].
+const ROOTS_BLOCK: &str = "/etc/playpen/.observer.roots.playpen-new";
+
+/// Install with `block` at a record's temporary name and `args`: it fails,
+/// and says it removed `unmade`, the directory it had just made, again.
+fn install_failing_to_record(block: &str, args: &[&str], unmade: &str) {
+    std::fs::create_dir_all(block).expect("block the record");
+    let mut a = vec!["install", "--operator", "op"];
+    a.extend_from_slice(args);
+    let out = observer(&a);
+    std::fs::remove_dir(block).expect("unblock the record");
+    show(&format!("install with {block} in the way: {}", said(&out)));
+    assert!(!out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("{unmade} was removed again")),
+        "install did not say it removed {unmade} again: {}",
+        said(&out)
+    );
+    assert!(
+        !exists(unmade),
+        "install left {unmade}, which no record names"
+    );
+}
+
+/// A directory install makes is removed again when its record cannot be
+/// written, so that none is left that no record names (review: th-2seaco):
+/// first the record of the directories made (here `/usr/local/lib`, the
+/// first install makes), then the record of the evidence roots (here
+/// [`CUSTOM_STATE`], after `/var/lib/pp-custom` above it was recorded).
+/// `/etc/playpen` is made by the case, so that the records' temporary
+/// names can be blocked, and removed by it at the end.
+fn a_directory_whose_record_cannot_be_written_is_not_left() {
+    put_binary(PLAYPEN);
+    assert!(
+        !exists("/usr/local/lib"),
+        "/usr/local/lib is there before install"
+    );
+    install_failing_to_record(MADE_BLOCK, &[], "/usr/local/lib");
+    assert!(!exists(MADE_FILE), "a record was written: {MADE_FILE}");
+    install_failing_to_record(
+        ROOTS_BLOCK,
+        &["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS],
+        CUSTOM_STATE,
+    );
+    assert!(
+        exists("/var/lib/pp-custom"),
+        "the directory above the root was not made"
+    );
+    assert!(
+        std::fs::read_to_string(MADE_FILE)
+            .is_ok_and(|t| t.lines().any(|l| l.ends_with(" /var/lib/pp-custom"))),
+        "/var/lib/pp-custom is not recorded in {MADE_FILE}"
+    );
+    uninstall(&[]);
+    for d in [
+        "/var/lib/pp-custom",
+        "/usr/local/lib",
+        MADE_FILE,
+        ROOTS_FILE,
+    ] {
+        assert!(!exists(d), "uninstall left {d}");
+    }
+    std::fs::remove_dir("/etc/playpen").expect("the case's /etc/playpen, empty");
+}
+
+/// Evidence roots an install made, and that no configuration names
+/// because the install stopped first, are removed by uninstall with what
+/// install made above them (review: th-1kujmu); one made again at its path
+/// since is kept, and so is what is above it (review: th-3ehpk6).
+fn roots_an_install_made_before_it_failed_are_removed() {
+    let gone = || {
+        for d in [
+            "/var/lib/pp-custom",
+            "/var/log/playpen/pp-custom",
+            ROOTS_FILE,
+        ] {
+            assert!(!exists(d), "uninstall left {d}");
+        }
+    };
+    put_binary(PLAYPEN);
+    // A first install: no configuration at all.
+    fail_after_tmpfiles();
+    assert!(!exists(CONFIG), "the failed install wrote {CONFIG}");
+    uninstall(&[]);
+    gone();
+    // A move: the configuration still names the installed roots.
+    install();
+    let before = std::fs::read_to_string(CONFIG).expect("the configuration");
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    fail_after_tmpfiles();
+    assert_eq!(
+        std::fs::read_to_string(CONFIG).expect("the configuration"),
+        before,
+        "the failed move changed the configuration"
+    );
+    uninstall(&["--purge"]);
+    gone();
+    // The status root made again by root after the failed install: not the
+    // directory install made, so uninstall keeps it and says why.
+    fail_after_tmpfiles();
+    let recorded = std::fs::read_to_string(ROOTS_FILE).expect("the roots record");
+    assert!(
+        recorded
+            .lines()
+            .any(|l| l.starts_with("status ") && l.ends_with(&format!(" {CUSTOM_STATUS}"))),
+        "the roots record does not hold {CUSTOM_STATUS} with a token: {recorded}"
+    );
+    std::fs::remove_dir_all(CUSTOM_STATUS).expect("remove the status root");
+    std::fs::create_dir(CUSTOM_STATUS).expect("make the status root again");
+    let out = observer(&["uninstall"]);
+    show(&format!(
+        "uninstall, status root made again: {}",
+        said(&out)
+    ));
+    assert!(out.status.success(), "uninstall: {}", said(&out));
+    assert!(
+        exists(CUSTOM_STATUS),
+        "uninstall removed {CUSTOM_STATUS}, which install did not make"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "kept {CUSTOM_STATUS}: it is not the directory that install made there"
+        )),
+        "uninstall did not say why it kept {CUSTOM_STATUS}: {}",
+        said(&out)
+    );
+    for d in ["/var/lib/pp-custom", ROOTS_FILE] {
+        assert!(!exists(d), "uninstall left {d}");
+    }
+    std::fs::remove_dir(CUSTOM_STATUS).expect("remove the kept root");
+    std::fs::remove_dir("/var/log/playpen/pp-custom").expect("remove the directory above it");
+    gone();
 }

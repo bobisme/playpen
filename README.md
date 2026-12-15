@@ -1180,9 +1180,12 @@ must be on two different filesystems, each ext4, xfs, btrfs or f2fs: mount
 another filesystem at `/var/log/playpen`, or name one with `--status-dir`.
 A directory named with `--state-dir` or `--status-dir` must be the
 service's own: new, empty, or one an earlier install made. It must be
-below directories only root can change, and its path may hold only
-letters, digits and `/ . _ - + @ : , =`. Install refuses otherwise and
-says why. It also refuses when the installed journals or status log
+below directories only root can change: a sticky directory anyone can
+write, such as `/var/tmp`, is refused too. Its path may hold only ASCII
+letters, digits and `/ . _ - + @ : , =`; this is a limit, and other
+characters that `systemd-tmpfiles` would read as written (`données`, `~`,
+`#`, `(`, `*`) are refused as well. Install refuses otherwise and says
+why. It also refuses when the installed journals or status log
 cannot be found (their filesystem not mounted), so that no open run is
 lost and the log is not split, and the service refuses to start then
 too: mount the filesystem and start it again.
@@ -1198,7 +1201,12 @@ refusal names the repair, which root does once:
 sudo install -m 0644 -o root -g root /var/lib/playpen/observer/evidence-id /etc/playpen/observer.evidence
 # The status directory's ID lost: copy it back from the record.
 sudo install -m 0644 -o root -g root /etc/playpen/observer.evidence /var/log/playpen/observer/evidence-id
+# The status directory lost with its disk: make it again, then copy its ID back as above.
+sudo systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/playpen-observer.conf
 ```
+
+A damaged record is written again from the state directory with the
+first command.
 
 To upgrade it, install the new binary, then run the same `observer install`
 again. The running service stops admitting runs at once, observes its
@@ -1211,11 +1219,21 @@ journal is open and changes nothing; a run a killed service left open is
 closed out (incomplete) when the service starts once. A journal that
 cannot be read (not a regular file, or too large) is closed out by
 nothing, a start included: keep a copy of it as that run's evidence and
-move it out of the journal directory, then uninstall. Uninstall keeps the
-journals, the status log and the user that owns them, and removes the
-directories install made for its files; `--purge` removes the journals
-and the status log too, and the directories above them that install
-made, never one that was there before. This was tested under systemd in a
+move it out of the journal directory, then uninstall. It also refuses
+when the journal directory holds more than 100,000 entries or 16 GiB of
+journals: move closed journals out first. Uninstall keeps the journals, the
+status log and the user that owns them, and removes the empty
+directories install made, also those made by an install that was refused
+or failed, and the journal and status directories of an install that
+failed before it wrote its configuration, when they are still the ones it
+made and hold only what install put there; `--purge` removes the journals and the status log too, and
+the directories above them that install made, never one that was there
+before. Install marks each directory it makes, journal and status
+directories included, with the extended attribute `trusted.playpen.made`,
+and uninstall removes only a directory that still holds the mark: one
+made again in its place does not, and uninstall says when it keeps one. On a
+filesystem without `trusted.` attributes, install says so, and uninstall
+keeps the directory. This was tested under systemd in a
 disposable guest only (`tests/guest_lifecycle.rs`, `tests/guest_reboot.rs`),
 not on a distribution's own boot.
 

@@ -42,9 +42,10 @@
 //! attached. The service itself removes pins an earlier start left before
 //! it loads its own sensor.
 
+use std::ffi::CStr;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -273,18 +274,55 @@ pub struct OpenRun {
 /// to the evaluator's size bound (`evaluate::read_file`; review
 /// cr-1xkapb). A directory that does not exist has none.
 ///
+/// Root lists at most [`MAX_JOURNAL_DIR_ENTRIES`] entries, journals or
+/// not, and reads at most [`MAX_JOURNAL_BYTES_READ`] bytes of journals
+/// (review: R9, th-2wz39a), so that a service UID that makes many files of
+/// any name, or large or sparse journals, cannot make the check take
+/// without bound; past either the check fails.
+///
 /// # Errors
 ///
-/// When the directory cannot be listed.
+/// When the directory cannot be listed, or holds more than root reads.
 pub fn open_runs(dir: &Path) -> io::Result<Vec<OpenRun>> {
+    open_runs_within(dir, MAX_JOURNAL_DIR_ENTRIES, MAX_JOURNAL_BYTES_READ)
+}
+
+/// The most entries of a journal directory [`open_runs`] lists, journals
+/// or not.
+pub const MAX_JOURNAL_DIR_ENTRIES: usize = 100_000;
+
+/// The most bytes of journals [`open_runs`] reads, in all.
+pub const MAX_JOURNAL_BYTES_READ: u64 = 16 << 30;
+
+/// [`open_runs`], listing at most `max_entries` entries and reading at
+/// most `max_bytes` bytes of journals.
+///
+/// # Errors
+///
+/// As [`open_runs`].
+pub fn open_runs_within(
+    dir: &Path,
+    max_entries: usize,
+    max_bytes: u64,
+) -> io::Result<Vec<OpenRun>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
+    let too_many = || {
+        io::Error::other(format!(
+            "it holds more than {max_entries} entries or {max_bytes} bytes of journals, more than root reads to find the open runs; move closed journals and anything else out of it (keep the journals as the runs' evidence) and try again"
+        ))
+    };
+    let (mut listed, mut bytes_read) = (0_usize, 0_u64);
     let mut out = Vec::new();
     for e in entries {
         let e = e?;
+        listed += 1;
+        if listed > max_entries {
+            return Err(too_many());
+        }
         let name = e.file_name();
         let Some(run) = name
             .to_str()
@@ -296,7 +334,12 @@ pub fn open_runs(dir: &Path) -> io::Result<Vec<OpenRun>> {
         else {
             continue;
         };
-        match super::evaluate::read_file(&e.path()) {
+        let read = super::evaluate::read_file(&e.path());
+        bytes_read += read.as_ref().map_or(0, |b| b.len() as u64);
+        if bytes_read > max_bytes {
+            return Err(too_many());
+        }
+        match read {
             Ok(bytes) => {
                 let scan = journal::scan(&bytes, run);
                 let closed = scan.records.last().is_some_and(|r| r.kind == Kind::Close);
@@ -373,34 +416,16 @@ pub fn tmpfiles_text(cfg: &Config) -> String {
     s
 }
 
-/// Makes `dir` and every missing directory above it as root's with mode
-/// 0755, then checks that only root can change it or any directory above.
-fn root_dirs(dir: &Path) -> Result<(), String> {
-    let mut missing = Vec::new();
-    let mut at = dir;
-    while std::fs::symlink_metadata(at).is_err() {
-        missing.push(at.to_owned());
-        at = at
-            .parent()
-            .ok_or_else(|| format!("{} has no existing directory above it", dir.display()))?;
-    }
-    for d in missing.iter().rev() {
-        std::fs::create_dir(d).map_err(|e| format!("{}: mkdir: {e}", d.display()))?;
-        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("{}: chmod: {e}", d.display()))?;
-    }
-    ancestors_guarded(&dir.join("x"))
-}
-
 /// Writes `text` to `path` (root's, `mode`) whole or not at all: a new
 /// temporary file beside it, synced, renamed into place, and the directory
-/// synced. The directories above are made as root's, 0755, when missing,
-/// and must be changeable by root only.
+/// synced. The directories above must be there ([`Recorder::dirs`] makes
+/// them) and changeable by root only. A temporary file that cannot be
+/// written whole or renamed into place is removed again.
 fn put(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| format!("{} has no directory", path.display()))?;
-    root_dirs(dir)?;
+    ancestors_guarded(path)?;
     let name = path
         .file_name()
         .ok_or_else(|| format!("{} has no file name", path.display()))?;
@@ -418,13 +443,18 @@ fn put(path: &Path, text: &str, mode: u32) -> Result<(), String> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&tmp)
         .map_err(|e| fail("create", &e))?;
-    f.set_permissions(std::fs::Permissions::from_mode(mode))
-        .map_err(|e| fail("chmod", &e))?;
-    f.write_all(text.as_bytes())
-        .map_err(|e| fail("write", &e))?;
-    f.sync_all().map_err(|e| fail("fsync", &e))?;
+    let written = f
+        .set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|e| fail("chmod", &e))
+        .and_then(|()| f.write_all(text.as_bytes()).map_err(|e| fail("write", &e)))
+        .and_then(|()| f.sync_all().map_err(|e| fail("fsync", &e)));
     drop(f);
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: rename: {e}", path.display()))?;
+    if let Err(e) = written.and_then(|()| {
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: rename: {e}", path.display()))
+    }) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     File::open(dir)
         .and_then(|d| d.sync_all())
         .map_err(|e| format!("{}: fsync: {e}", dir.display()))
@@ -446,17 +476,34 @@ fn remove_empty_dir(dir: &Path) {
 
 // ---- the directories install made ----
 
-/// The record of the directories install made for the installed files
-/// (the unit's, sysusers', tmpfiles' and the configuration's), which
-/// uninstall removes again (review: B1, N5).
+/// The record of every directory install made, which uninstall removes
+/// again when empty (review: B1, N5).
+///
+/// It holds those made for the installed files and those above the state
+/// and the status directory. Each is recorded as soon as it is made, so an
+/// install refused or failed after it made one leaves it in the record too
+/// (review: R2).
 pub const MADE_FILE: &str = "/etc/playpen/observer.made";
 
 /// The record, in the state directory, of the directories install made
 /// above the state and the status directory, which `--purge` removes.
 ///
 /// It is kept with the evidence, so a `--purge` after an uninstall that
-/// kept the evidence finds it.
+/// kept the evidence finds it. Each install carries forward what it holds,
+/// and what the state directory of before a move holds (review: R5).
 pub const MADE_ABOVE: &str = "made-above";
+
+/// The record of the evidence roots an install made that no installed
+/// configuration names yet (review: th-1kujmu).
+///
+/// They are those of an install refused or failed after it made them and
+/// before its configuration was in place. Install makes each missing root
+/// itself, marked like the directories of [`MADE_FILE`], before
+/// `systemd-tmpfiles` gives it its owner and mode (review: th-3ehpk6).
+/// Each line is `state TOKEN PATH` or `status TOKEN PATH`. Uninstall
+/// removes such a root when it is still marked with its token and holds
+/// only what install puts there ([`remove_unused_root`]).
+pub const ROOTS_FILE: &str = "/etc/playpen/observer.roots";
 
 /// [`MADE_ABOVE`]'s temporary name while it is written.
 const MADE_ABOVE_NEW: &str = ".made-above.playpen-new";
@@ -464,53 +511,268 @@ const MADE_ABOVE_NEW: &str = ".made-above.playpen-new";
 /// The most a record of made directories holds.
 const MAX_MADE: u64 = 64 * 1024;
 
-/// A directory install made: its path and its identity when made.
+/// How the directories install makes are marked, and whose they are.
+///
+/// A directory install made is told from one made in its place by a mark
+/// on the directory itself, an extended attribute holding the install's
+/// token, read through the opened directory (review: R1). Its device and
+/// inode numbers do not tell them apart: ext4 gives a directory removed
+/// and made again at the same path the same inode, and the device number
+/// of a btrfs, device-mapper or `NVMe` filesystem can change at a boot.
+/// Its birth time does not either: on ext4 it has the kernel's coarse
+/// clock, the same for a directory made again within a tick.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    /// The extended attribute set on each directory made.
+    pub attr: &'static CStr,
+    /// The UID that makes the directories and must own the directory each
+    /// is made in or removed from.
+    pub owner: u32,
+}
+
+/// Install's mark: a `trusted.` attribute, which only a process with
+/// `CAP_SYS_ADMIN` can set or change, so a user cannot put it on a
+/// directory of its own; and root's directories.
+pub const MARK: Mark = Mark {
+    attr: c"trusted.playpen.made",
+    owner: 0,
+};
+
+/// A directory install made: its path, and the token of the install that
+/// made it, which its mark holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Made {
-    /// Its device.
-    pub dev: u64,
-    /// Its inode.
-    pub ino: u64,
+    /// The token its mark holds: 32 lower-case hex digits.
+    pub token: String,
     /// Its path.
     pub path: PathBuf,
 }
 
-/// `target` and the directories above it that do not exist, deepest
-/// first: what making `target` makes.
-#[must_use]
-pub fn missing_dirs(target: &Path) -> Vec<PathBuf> {
-    target
-        .ancestors()
-        .take_while(|a| {
-            matches!(std::fs::symlink_metadata(a), Err(e) if e.kind() == io::ErrorKind::NotFound)
+/// 32 lower-case hex digits from `/dev/urandom`: a new evidence ID or
+/// install token.
+fn random_hex() -> Result<String, String> {
+    let mut b = [0_u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut f| io::Read::read_exact(&mut f, &mut b))
+        .map_err(|e| format!("/dev/urandom: {e}"))?;
+    Ok(b.iter().fold(String::new(), |mut out, x| {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{x:02x}");
+        out
+    }))
+}
+
+/// Whether `s` is 32 lower-case hex digits.
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `name` as a C string.
+fn c_name(name: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+}
+
+/// Opens the directory `name` in `dir`, not following a symbolic link.
+fn open_in(dir: &OwnedFd, name: &CStr) -> io::Result<OwnedFd> {
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The names of the absolute path `p`, refusing `..` and anything but a
+/// plain absolute path.
+fn names(p: &Path) -> io::Result<Vec<&std::ffi::OsStr>> {
+    use std::path::Component;
+    if !p.is_absolute() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    p.components()
+        .filter(|c| *c != Component::RootDir)
+        .map(|c| match c {
+            Component::Normal(n) => Ok(n),
+            _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
         })
-        .map(Path::to_path_buf)
         .collect()
 }
 
-/// Those of `missing` (from [`missing_dirs`] before a change) that are
-/// real directories now, with their identity.
-#[must_use]
-pub fn made_now(missing: &[PathBuf]) -> Vec<Made> {
-    missing
-        .iter()
-        .filter_map(|p| {
-            let m = std::fs::symlink_metadata(p).ok()?;
-            m.file_type().is_dir().then(|| Made {
-                dev: m.dev(),
-                ino: m.ino(),
-                path: p.clone(),
-            })
-        })
-        .collect()
+/// Opens the directory at the absolute path `p` one name at a time from
+/// `/`, following no symbolic link on the way.
+fn open_dir(p: &Path) -> io::Result<OwnedFd> {
+    let mut fd = OwnedFd::from(File::open("/")?);
+    for n in names(p)? {
+        fd = open_in(&fd, &c_name(n)?)?;
+    }
+    Ok(fd)
 }
 
-/// The text of a record of made directories: one `DEV INO PATH` line each.
+/// `fstat` of `fd`.
+fn stat_of(fd: &OwnedFd) -> io::Result<libc::stat> {
+    // SAFETY: fstat fills a zeroed struct stat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor and a live struct.
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(st)
+}
+
+/// Whether only `owner` can change the directory `fd`: it is `owner`'s,
+/// and its group and others cannot write it unless it is sticky (then they
+/// cannot rename or remove an entry of `owner`'s).
+fn held_by(fd: &OwnedFd, owner: u32) -> bool {
+    stat_of(fd).is_ok_and(|st| {
+        let mode = st.st_mode & 0o7777;
+        st.st_uid == owner && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+    })
+}
+
+/// The token `mark` holds on the directory `fd`, if it has one.
+fn token_of(fd: &OwnedFd, mark: Mark) -> Option<String> {
+    let mut buf = [0_u8; 64];
+    // SAFETY: a live descriptor, a NUL-terminated name and a buffer of
+    // buf.len() bytes.
+    let n = unsafe {
+        libc::fgetxattr(
+            fd.as_raw_fd(),
+            mark.attr.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    std::str::from_utf8(buf.get(..n)?).ok().map(str::to_owned)
+}
+
+/// Makes `target` and every directory above it that is missing, from the
+/// top down: each `mark.owner`'s, mode 0755, marked with `token`, and
+/// passed to `made` right after it is made, before the next is made.
+///
+/// Every step is relative to the directory above, opened without
+/// following a link, which only `mark.owner` may be able to change: no one
+/// else can make a directory first or put another in its place. One made
+/// meanwhile by another is refused (`mkdir` fails). A directory whose mark
+/// cannot be set (a filesystem without `trusted.` attributes) is made but
+/// not passed to `made`, so uninstall keeps it; this is said on stderr. A
+/// directory that cannot be finished (opened, chmod) or that `made` cannot
+/// record is removed again before the error is returned (review:
+/// th-2seaco), so that no directory is left that no record names.
+///
+/// # Errors
+///
+/// Why a directory could not be made, or what `made` returned.
+pub fn make_dirs(
+    target: &Path,
+    mark: Mark,
+    token: &str,
+    made: &mut dyn FnMut(Made) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut fd = OwnedFd::from(File::open("/").map_err(|e| format!("/: {e}"))?);
+    let mut at = PathBuf::from("/");
+    let mut making = false;
+    for n in
+        names(target).map_err(|_| format!("{} is not a plain absolute path", target.display()))?
+    {
+        at.push(n);
+        let shown = at.display();
+        let c = c_name(n).map_err(|e| format!("{shown}: {e}"))?;
+        if !making {
+            match open_in(&fd, &c) {
+                Ok(next) => {
+                    fd = next;
+                    continue;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => making = true,
+                Err(e) => return Err(format!("{shown}: {e}")),
+            }
+        }
+        if !held_by(&fd, mark.owner) {
+            return Err(format!(
+                "{shown}: the directory it would be made in can be changed by a user other than UID {}",
+                mark.owner
+            ));
+        }
+        // SAFETY: a live directory descriptor and a NUL-terminated name.
+        if unsafe { libc::mkdirat(fd.as_raw_fd(), c.as_ptr(), 0o700) } != 0 {
+            return Err(format!("{shown}: mkdir: {}", io::Error::last_os_error()));
+        }
+        let mut finish = || -> Result<OwnedFd, String> {
+            let next = open_in(&fd, &c).map_err(|e| format!("{shown}: {e}"))?;
+            // SAFETY: a live descriptor, a NUL-terminated name and
+            // token.len() bytes of value.
+            let marked = unsafe {
+                libc::fsetxattr(
+                    next.as_raw_fd(),
+                    mark.attr.as_ptr(),
+                    token.as_ptr().cast(),
+                    token.len(),
+                    libc::XATTR_CREATE,
+                )
+            } == 0;
+            let why = io::Error::last_os_error();
+            // SAFETY: a live descriptor.
+            if unsafe { libc::fchmod(next.as_raw_fd(), 0o755) } != 0 {
+                return Err(format!("{shown}: chmod: {}", io::Error::last_os_error()));
+            }
+            if marked {
+                made(Made {
+                    token: token.to_owned(),
+                    path: at.clone(),
+                })?;
+            } else {
+                sayln!(
+                    "playpen observer: made {shown} but cannot mark it as install's ({} {why}); uninstall keeps it",
+                    mark.attr.to_string_lossy()
+                );
+            }
+            Ok(next)
+        };
+        fd = match finish() {
+            Ok(next) => next,
+            // Not recorded, so nothing would remove it later: removed now,
+            // while it is still empty, through the same handle on the
+            // directory above (review: th-2seaco).
+            Err(e) => return Err(format!("{e}; {}", unmake(&fd, &c, &at))),
+        };
+    }
+    Ok(())
+}
+
+/// Removes the empty directory `name` in `dir` (at `at`) that
+/// [`make_dirs`] has just made and could not finish or record; says
+/// whether it is gone.
+fn unmake(dir: &OwnedFd, name: &CStr, at: &Path) -> String {
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } == 0 {
+        format!("{} was removed again", at.display())
+    } else {
+        format!(
+            "{} could not be removed again ({}): remove it by hand",
+            at.display(),
+            io::Error::last_os_error()
+        )
+    }
+}
+
+/// The text of a record of made directories: one `TOKEN PATH` line each.
 #[must_use]
 pub fn made_text(made: &[Made]) -> String {
     made.iter().fold(String::new(), |mut out, m| {
         use std::fmt::Write as _;
-        let _ = writeln!(out, "{} {} {}", m.dev, m.ino, m.path.display());
+        let _ = writeln!(out, "{} {}", m.token, m.path.display());
         out
     })
 }
@@ -519,7 +781,8 @@ pub fn made_text(made: &[Made]) -> String {
 ///
 /// One that is missing, unreadable or malformed holds nothing: then no
 /// directory is removed, which keeps a directory rather than removing one
-/// install did not make.
+/// install did not make. A record of the earlier form (`DEV INO PATH`,
+/// bn-24co) is malformed.
 #[must_use]
 pub fn read_made(path: &Path, owner: u32) -> Vec<Made> {
     let Ok(Some(bytes)) = read_owned(path, owner, MAX_MADE) else {
@@ -528,33 +791,38 @@ pub fn read_made(path: &Path, owner: u32) -> Vec<Made> {
     let text = String::from_utf8_lossy(&bytes);
     let mut out = Vec::new();
     for line in text.lines() {
-        let mut f = line.splitn(3, ' ');
-        let (Some(dev), Some(ino), Some(p)) = (f.next(), f.next(), f.next()) else {
-            return Vec::new();
-        };
-        let (Ok(dev), Ok(ino)) = (dev.parse(), ino.parse()) else {
+        let Some((token, p)) = line.split_once(' ') else {
             return Vec::new();
         };
         let path = PathBuf::from(p);
-        if !path.is_absolute() || path == Path::new("/") {
+        if !is_hex32(token) || names(&path).is_err() || path == Path::new("/") {
             return Vec::new();
         }
-        out.push(Made { dev, ino, path });
+        out.push(Made {
+            token: token.to_owned(),
+            path,
+        });
     }
     out
 }
 
-/// Whether `m` is still the directory install made: a real directory with
-/// the same identity at the same path.
-fn still_made(m: &Made) -> bool {
-    std::fs::symlink_metadata(&m.path)
-        .is_ok_and(|x| x.file_type().is_dir() && x.dev() == m.dev && x.ino() == m.ino)
+/// Whether `m` is still the directory install made: a directory at its
+/// path, reached without following a link, whose mark holds its token.
+#[must_use]
+pub fn still_made(m: &Made, mark: Mark) -> bool {
+    open_dir(&m.path)
+        .ok()
+        .and_then(|fd| token_of(&fd, mark))
+        .is_some_and(|t| t == m.token)
 }
 
 /// Writes the record at `path`: what it holds that is still made
 /// ([`still_made`]), and `new`.
 fn record_made(path: &Path, new: Vec<Made>) -> Result<(), String> {
-    let mut all: Vec<Made> = read_made(path, 0).into_iter().filter(still_made).collect();
+    let mut all: Vec<Made> = read_made(path, MARK.owner)
+        .into_iter()
+        .filter(|m| still_made(m, MARK))
+        .collect();
     for m in new {
         if !all.iter().any(|a| a.path == m.path) {
             all.push(m);
@@ -563,15 +831,297 @@ fn record_made(path: &Path, new: Vec<Made>) -> Result<(), String> {
     put(path, &made_text(&all), 0o644)
 }
 
+/// Removes `m` if it is still the directory install made and empty,
+/// through one handle on the directory above it (review: R4): the entry is
+/// opened without following a link, its mark checked on the opened
+/// directory, and it is removed by name from that handle only if the name
+/// still names the directory checked. The directory above must be
+/// changeable by `mark.owner` only, so no one else can put another
+/// directory at the name between the check and the removal.
+fn remove_one(m: &Made, mark: Mark) -> io::Result<()> {
+    let no = || io::Error::from(io::ErrorKind::InvalidInput);
+    let (Some(up), Some(name)) = (m.path.parent(), m.path.file_name()) else {
+        return Err(no());
+    };
+    let dir = open_dir(up)?;
+    if !held_by(&dir, mark.owner) {
+        return Err(no());
+    }
+    let name = c_name(name)?;
+    let fd = open_in(&dir, &name)?;
+    if token_of(&fd, mark).as_deref() != Some(m.token.as_str()) {
+        return Err(no());
+    }
+    let opened = stat_of(&fd)?;
+    // SAFETY: fstatat fills a zeroed struct stat.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a live directory descriptor, a NUL-terminated name and a
+    // live struct.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &raw mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_dev, st.st_ino) != (opened.st_dev, opened.st_ino) {
+        return Err(no());
+    }
+    drop(fd);
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Removes the directories of `made` that are still the ones install made
-/// ([`still_made`]) and empty, deepest first; the paths removed.
-fn remove_made(made: &[Made]) -> Vec<String> {
+/// and empty ([`remove_one`]), deepest first; the paths removed. A path
+/// listed twice (in both records) is tried with each token.
+#[must_use]
+pub fn remove_made(made: &[Made], mark: Mark) -> Vec<String> {
     let mut v: Vec<&Made> = made.iter().collect();
     v.sort_by_key(|m| std::cmp::Reverse(m.path.components().count()));
     v.into_iter()
-        .filter(|m| still_made(m) && std::fs::remove_dir(&m.path).is_ok())
+        .filter(|m| remove_one(m, mark).is_ok())
         .map(|m| m.path.display().to_string())
         .collect()
+}
+
+/// Makes the directories install needs, recording each in [`MADE_FILE`]
+/// as soon as it is made and marked (review: R2). One made before the
+/// record's own directory is there is recorded once that is made.
+struct Recorder {
+    token: String,
+    pending: Vec<Made>,
+}
+
+impl Recorder {
+    fn new() -> Result<Self, Failed> {
+        Ok(Self {
+            token: random_hex().map_err(failed)?,
+            pending: Vec::new(),
+        })
+    }
+
+    /// Makes `dir` and what is missing above it ([`make_dirs`]).
+    fn dirs(&mut self, dir: &Path) -> Result<(), Failed> {
+        let pending = &mut self.pending;
+        make_dirs(dir, MARK, &self.token, &mut |m| {
+            pending.push(m);
+            let record = Path::new(MADE_FILE);
+            if record.parent().is_some_and(Path::is_dir) {
+                record_made(record, std::mem::take(pending))
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(failed)
+    }
+
+    /// Makes the directory of the file `f`.
+    fn dir_of(&mut self, f: &str) -> Result<(), Failed> {
+        self.dirs(Path::new(f).parent().unwrap_or_else(|| Path::new("/")))
+    }
+
+    /// Makes the evidence root `dir` (`which`), whose directory above is
+    /// there, and records it in [`ROOTS_FILE`] as soon as it is made and
+    /// marked (review: th-3ehpk6). A root that is there already is not
+    /// made and not recorded.
+    fn root(&self, which: Root, dir: &Path) -> Result<(), Failed> {
+        make_dirs(dir, MARK, &self.token, &mut |m| {
+            record_roots(&[(which, m)], &[])
+        })
+        .map_err(failed)
+    }
+}
+
+/// The roots [`ROOTS_FILE`] holds, each with the token it was marked with;
+/// a missing, unreadable or malformed record holds none. One of the
+/// earlier form (`state PATH`, with no token) is malformed.
+#[must_use]
+pub fn read_roots(path: &Path) -> Vec<(Root, Made)> {
+    let Ok(Some(bytes)) = read_owned(path, MARK.owner, MAX_MADE) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ' ');
+        let which = match parts.next() {
+            Some("state") => Root::State,
+            Some("status") => Root::Status,
+            _ => return Vec::new(),
+        };
+        let (Some(token), Some(p)) = (parts.next(), parts.next()) else {
+            return Vec::new();
+        };
+        let path = PathBuf::from(p);
+        if !is_hex32(token) || names(&path).is_err() || path == Path::new("/") {
+            return Vec::new();
+        }
+        out.push((
+            which,
+            Made {
+                token: token.to_owned(),
+                path,
+            },
+        ));
+    }
+    out
+}
+
+/// Writes [`ROOTS_FILE`]: what it holds but `named`, and `add`; removes it
+/// when nothing is left.
+fn record_roots(add: &[(Root, Made)], named: &[&Path]) -> Result<(), String> {
+    let mut all = read_roots(Path::new(ROOTS_FILE));
+    all.retain(|(_, m)| !named.contains(&m.path.as_path()));
+    for (w, m) in add {
+        all.retain(|(_, a)| a.path != m.path);
+        all.push((
+            *w,
+            Made {
+                token: m.token.clone(),
+                path: m.path.clone(),
+            },
+        ));
+    }
+    if all.is_empty() {
+        return remove(Path::new(ROOTS_FILE)).map(|_| ());
+    }
+    let text = all.iter().fold(String::new(), |mut out, (w, m)| {
+        use std::fmt::Write as _;
+        let w = if *w == Root::State { "state" } else { "status" };
+        let _ = writeln!(out, "{w} {} {}", m.token, m.path.display());
+        out
+    });
+    put(Path::new(ROOTS_FILE), &text, 0o644)
+}
+
+/// Removes `root.path`, an evidence root (`which`) an install made before
+/// it failed and before its configuration named it ([`ROOTS_FILE`]), when
+/// it is still the directory that install made and holds only what install
+/// puts there: its evidence ID and, in a state directory, [`MADE_ABOVE`]
+/// and the empty directories of [`STATE_DIRS`]. Whether it was there to
+/// remove; why it was kept otherwise. What a state root recorded made
+/// above it is added to `made` once the root is known to be install's.
+///
+/// It is install's when its mark holds `root.token`, read on the opened
+/// directory, and that directory is the one at the path (review:
+/// th-3ehpk6): a directory made again at the path, by root or by
+/// `systemd-tmpfiles`, has no mark or another token, and is kept. No
+/// service ran on it (no installed configuration named it), so it holds no
+/// evidence; anything else in it is kept, and so is a root below a
+/// directory others can change ([`root_only`]) or that is a mount point.
+/// Every removal is of a name, which `unlink` and `rmdir` do not follow.
+fn remove_unused_root(
+    root: &Made,
+    which: Root,
+    service: u32,
+    made: &mut Vec<Made>,
+) -> Result<bool, String> {
+    let dir = root.path.as_path();
+    let m = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    };
+    for a in dir.parent().unwrap_or_else(|| Path::new("/")).ancestors() {
+        root_only(a)?;
+    }
+    if !m.file_type().is_dir() || (m.uid() != 0 && m.uid() != service) {
+        return Err("it is not a directory of root's or the service's".to_owned());
+    }
+    let fd = open_dir(dir).map_err(|e| e.to_string())?;
+    let st = stat_of(&fd).map_err(|e| e.to_string())?;
+    if token_of(&fd, MARK).as_deref() != Some(root.token.as_str())
+        || st.st_dev != m.dev()
+        || st.st_ino != m.ino()
+    {
+        return Err(format!(
+            "it is not the directory that install made there: its mark ({}) is missing or holds another install's token, so it was made again since",
+            MARK.attr.to_string_lossy()
+        ));
+    }
+    if mount_of(dir)?.1 {
+        return Err("it is a mount point".to_owned());
+    }
+    if which == Root::State {
+        made.extend(read_made(&dir.join(MADE_ABOVE), MARK.owner));
+    }
+    let (mut files, mut dirs) = (Vec::new(), Vec::new());
+    for e in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let p = e.path();
+        let m = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let empty = || std::fs::read_dir(&p).is_ok_and(|mut l| l.next().is_none());
+        if which == Root::State && STATE_DIRS.contains(&name.as_str()) && m.is_dir() && empty() {
+            dirs.push(p);
+        } else if (name == EVIDENCE_ID || roots_file(which, &name)) && m.is_file() && m.uid() == 0 {
+            files.push(p);
+        } else {
+            return Err(format!(
+                "it holds {}, which install does not leave there",
+                p.display()
+            ));
+        }
+    }
+    for f in &files {
+        std::fs::remove_file(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    for d in dirs.iter().chain(std::iter::once(&dir.to_path_buf())) {
+        std::fs::remove_dir(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    Ok(true)
+}
+
+/// Writes the tmpfiles file of `cfg` and has `systemd-tmpfiles` make its
+/// trees. The directories above the evidence roots are made first by
+/// `rec`, marked and recorded in [`MADE_FILE`], and so are the roots that
+/// are missing, recorded in [`ROOTS_FILE`] until the configuration names
+/// them, so that uninstall finds them, and knows them from a directory
+/// made later in their place, if this install stops before that (review:
+/// th-1kujmu, th-3ehpk6). `systemd-tmpfiles` gives the roots their owners
+/// and modes and makes the trees below them.
+fn make_trees(rec: &mut Recorder, cfg: &Config) -> Result<(), Failed> {
+    rec.dir_of(TMPFILES_FILE)?;
+    put(Path::new(TMPFILES_FILE), &tmpfiles_text(cfg), 0o644).map_err(failed)?;
+    for (which, d) in [
+        (Root::State, &cfg.state_dir),
+        (Root::Status, &cfg.status_dir),
+    ] {
+        rec.dirs(d.parent().unwrap_or_else(|| Path::new("/")))?;
+        rec.root(which, d)?;
+    }
+    run_tool(TMPFILES, &["--create", TMPFILES_FILE]).map_err(failed)?;
+    Ok(())
+}
+
+/// Writes [`MADE_ABOVE`] in the state directory of `cfg`: what it holds
+/// still made, the directories of [`MADE_FILE`] above the state or the
+/// status directory, and what the state directory `before` (of the
+/// configuration this install replaces) holds (review: R5).
+fn record_made_above(cfg: &Config, before: Option<&Path>) -> Result<(), String> {
+    let above = |m: &Made| {
+        [&cfg.state_dir, &cfg.status_dir]
+            .iter()
+            .any(|d| d.starts_with(&m.path) && **d != m.path)
+    };
+    let earlier = before
+        .filter(|b| *b != cfg.state_dir)
+        .map_or_else(Vec::new, |b| read_made(&b.join(MADE_ABOVE), MARK.owner));
+    let new = read_made(Path::new(MADE_FILE), MARK.owner)
+        .into_iter()
+        .filter(above)
+        .chain(earlier)
+        .filter(|m| still_made(m, MARK))
+        .collect();
+    record_made(&cfg.state_dir.join(MADE_ABOVE), new)
 }
 
 /// Why `p` (`what`) cannot be written into the tmpfiles file, if it cannot.
@@ -580,6 +1130,11 @@ fn remove_made(made: &[Made]) -> Vec<String> {
 /// specifiers and reads `\` escapes and quotes, so a path holding any of
 /// them would make another directory than the configuration names (review:
 /// N1). Only letters, digits and `/ . _ - + @ : , =` are accepted.
+///
+/// This is a limit, not only a guard (review: R8): systemd-tmpfiles reads
+/// many other characters literally (letters outside ASCII, such as in
+/// `données`, and `~ # ! ( ) { } [ ] * ?`), and a path holding one is
+/// refused too.
 #[must_use]
 pub fn path_refusal(what: &str, p: &Path) -> Option<String> {
     let ok = |b: u8| b.is_ascii_alphanumeric() || b"/._-+@:,=".contains(&b);
@@ -598,12 +1153,41 @@ pub fn path_refusal(what: &str, p: &Path) -> Option<String> {
 /// put a link in its place between root's check and root's act, and send
 /// systemd-tmpfiles, the evidence ID and `--purge` elsewhere. The nearest
 /// existing directory above each and every one above it must be root's
-/// ([`ancestors_guarded`]); what is missing below it is made by root.
+/// and writable by root only, sticky or not ([`root_only`]; review: R3): in
+/// a sticky directory any user can make the missing directory below it
+/// first. What is missing below it is made by root ([`make_dirs`]).
 fn evidence_ancestors_guarded(state: &Path, status: &Path) -> Result<(), String> {
     for d in [state, status] {
         let up = d.parent().unwrap_or_else(|| Path::new("/"));
-        ancestors_guarded(&nearest_existing(up).join("x"))
-            .map_err(|e| format!("a directory above {}: {e}", d.display()))?;
+        for a in nearest_existing(up).ancestors() {
+            root_only(a).map_err(|e| format!("a directory above {}: {e}", d.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// `Ok` when `dir` is a real directory (not a symbolic link) of root's
+/// that neither its group nor others can write, sticky or not.
+fn root_only(dir: &Path) -> Result<(), String> {
+    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mode = m.mode() & 0o7777;
+    if !m.file_type().is_dir() {
+        return Err(format!(
+            "{} is not a directory (a symbolic link is not followed)",
+            dir.display()
+        ));
+    }
+    if m.uid() != 0 || mode & 0o022 != 0 {
+        return Err(format!(
+            "{} (UID {}, mode {mode:04o}) can be changed by a user other than root{}",
+            dir.display(),
+            m.uid(),
+            if mode & 0o1000 != 0 {
+                ": in a sticky directory any user can make a missing directory below it first"
+            } else {
+                ""
+            }
+        ));
     }
     Ok(())
 }
@@ -941,11 +1525,7 @@ fn read_evidence_id(path: &Path, owner: u32) -> Result<Option<String>, String> {
     let id = std::str::from_utf8(&bytes)
         .unwrap_or("")
         .trim_end_matches('\n');
-    if id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if is_hex32(id) {
         Ok(Some(id.to_owned()))
     } else {
         Err(format!("{} does not hold an evidence ID", path.display()))
@@ -1027,15 +1607,7 @@ fn mark_evidence(cfg: &Config, installed: Option<String>) -> Result<(), Failed> 
     {
         id
     } else {
-        let mut b = [0_u8; 16];
-        File::open("/dev/urandom")
-            .and_then(|mut f| io::Read::read_exact(&mut f, &mut b))
-            .map_err(|e| failed(format!("/dev/urandom: {e}")))?;
-        b.iter().fold(String::new(), |mut out, x| {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{x:02x}");
-            out
-        })
+        random_hex().map_err(failed)?
     };
     if state_has.as_ref() != Some(&id) {
         put(&in_state, &format!("{id}\n"), 0o644).map_err(failed)?;
@@ -1074,16 +1646,33 @@ fn evidence_present(cfg: &Config) -> Result<String, Failed> {
                     dir.display()
                 )));
             }
+            // A status directory lost with its disk is made again empty;
+            // its evidence ID is restored as the next refusal says (review:
+            // R7). A journal directory is not: its open runs would be lost.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && dir == cfg.status_dir => {
+                return Err(unknown(format!(
+                    "{}: {e}. {mount}; if its filesystem is mounted and only the status directory was lost (its disk replaced), make it again as root (systemd-tmpfiles --create {TMPFILES_FILE}), then restore its evidence ID as uninstall then says",
+                    dir.display()
+                )));
+            }
             Err(e) => return Err(unknown(format!("{}: {e}. {mount}", dir.display()))),
         }
     }
     let state_id = cfg.state_dir.join(EVIDENCE_ID);
-    let Some(want) = read_evidence_id(Path::new(EVIDENCE_FILE), 0).map_err(unknown)? else {
+    let rewrite = format!(
+        "install -m 0644 -o root -g root {} {EVIDENCE_FILE}",
+        state_id.display()
+    );
+    let Some(want) = read_evidence_id(Path::new(EVIDENCE_FILE), 0).map_err(|e| {
+        unknown(format!(
+            "{e}. {mount}; if both are the installed ones and only the record was damaged, write it again from the state directory as root ({rewrite}) and try again"
+        ))
+    })?
+    else {
         return Err(unknown(format!(
-            "{EVIDENCE_FILE} is missing, so {} and {} cannot be told from directories made in their place. {mount}; if both are the installed ones and only the record was lost, restore it from the state directory as root (install -m 0644 -o root -g root {} {EVIDENCE_FILE}) and try again",
+            "{EVIDENCE_FILE} is missing, so {} and {} cannot be told from directories made in their place. {mount}; if both are the installed ones and only the record was lost, restore it from the state directory as root ({rewrite}) and try again",
             cfg.state_dir.display(),
-            cfg.status_dir.display(),
-            state_id.display()
+            cfg.status_dir.display()
         )));
     };
     for (root, what) in [
@@ -1504,23 +2093,25 @@ fn install_inner(opts: &InstallOptions) -> Result<(), Failed> {
     };
     // The paths, checked as the configuration's parser checks them.
     Config::parse(&config_text(&draft)).map_err(|e| refused(e.0))?;
-    // Before any change to the host (review: S1), and what the change
-    // makes, so that uninstall removes only that (review: B1, N5).
-    let mut made_for_files = Vec::new();
+    // Before any change to the host (review: S1).
     for f in [CONFIG, UNIT_FILE, SYSUSERS_FILE, TMPFILES_FILE] {
         let dir = Path::new(f).parent().unwrap_or_else(|| Path::new("/"));
         ancestors_guarded(&nearest_existing(dir).join("x"))
             .map_err(|e| refused(format!("{f}: {e}")))?;
-        made_for_files.extend(missing_dirs(dir));
     }
     evidence_ancestors_guarded(&opts.state_dir, &opts.status_dir)
         .map_err(|e| refused(format!("{e}; nothing was changed")))?;
-    let mut made_above = Vec::new();
-    for d in [&opts.state_dir, &opts.status_dir] {
-        made_above.extend(missing_dirs(d.parent().unwrap_or_else(|| Path::new("/"))));
-    }
     let (moving, installed) = evidence_stays_reconciled(&draft)?;
+    // The state directory of the configuration this install replaces: its
+    // record of the directories made above it is carried forward.
+    let before = read_config(Path::new(CONFIG)).ok().map(|c| c.state_dir);
     two_durable_filesystems(&opts.state_dir, &opts.status_dir)?;
+    // Each directory install makes is recorded as it is made, so that
+    // uninstall removes it and nothing else (review: B1, N5, R2); the
+    // record's own directory first.
+    let mut rec = Recorder::new()?;
+    rec.dir_of(MADE_FILE)?;
+    rec.dir_of(SYSUSERS_FILE)?;
     put(Path::new(SYSUSERS_FILE), SYSUSERS_TEXT, 0o644).map_err(failed)?;
     run_tool(SYSUSERS, &[SYSUSERS_FILE]).map_err(failed)?;
     let user = nix::unistd::User::from_name(USER)
@@ -1547,15 +2138,15 @@ fn install_inner(opts: &InstallOptions) -> Result<(), Failed> {
         state.as_str(),
         "active" | "activating" | "reloading" | "deactivating"
     );
-    put(Path::new(TMPFILES_FILE), &tmpfiles_text(&cfg), 0o644).map_err(failed)?;
-    run_tool(TMPFILES, &["--create", TMPFILES_FILE]).map_err(failed)?;
+    make_trees(&mut rec, &cfg)?;
     // The evidence ID before the configuration: an installed configuration
     // always has its state directory's ID at EVIDENCE_FILE.
     mark_evidence(&cfg, installed)?;
-    record_made(&cfg.state_dir.join(MADE_ABOVE), made_now(&made_above)).map_err(failed)?;
+    record_made_above(&cfg, before.as_deref()).map_err(failed)?;
     put(Path::new(CONFIG), &text, 0o644).map_err(failed)?;
+    record_roots(&[], &[&cfg.state_dir, &cfg.status_dir]).map_err(failed)?;
+    rec.dir_of(UNIT_FILE)?;
     put(Path::new(UNIT_FILE), UNIT_TEXT, 0o644).map_err(failed)?;
-    record_made(Path::new(MADE_FILE), made_now(&made_for_files)).map_err(failed)?;
     run_tool(SYSTEMCTL, &["daemon-reload"]).map_err(failed)?;
     run_tool(SYSTEMCTL, &["enable", UNIT]).map_err(failed)?;
     outln!(
@@ -1798,64 +2389,149 @@ fn uninstall_inner(purge: bool) -> Result<(), Failed> {
             "{why}; the service is stopped and disabled, and nothing was removed"
         ))
     })?;
-    let mut removed = Vec::new();
-    if remove_stale_pins(&lock, Path::new(PIN_DIR)).map_err(failed)? {
-        removed.push(PIN_DIR.to_owned());
-    }
-    let runtime = Path::new(service::RUNTIME_DIR);
-    match std::fs::remove_dir_all(runtime) {
-        Ok(()) => removed.push(runtime.display().to_string()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(failed(format!("{}: {e}", runtime.display()))),
-    }
-    // /run/playpen, playpen's own name on a tmpfs, which the tmpfiles file
-    // makes again at every boot: removed when empty.
-    if let Some(up) = runtime.parent() {
-        remove_empty_dir(up);
-    }
-    let made_for_files = read_made(Path::new(MADE_FILE), 0);
+    let mut removed = remove_runtime(&lock).map_err(failed)?;
+    // The records go last, so that an uninstall that fails before the end
+    // leaves them for the next (review: R5).
+    let mut made = read_made(Path::new(MADE_FILE), MARK.owner);
     for f in [
         UNIT_FILE,
         SYSUSERS_FILE,
         TMPFILES_FILE,
         CONFIG,
         EVIDENCE_FILE,
-        MADE_FILE,
     ] {
         if remove(Path::new(f)).map_err(failed)? {
             removed.push(f.to_owned());
         }
     }
-    // Only the directories install made, if empty (review: B1, N5).
-    removed.extend(remove_made(&made_for_files));
     run_tool(SYSTEMCTL, &["daemon-reload"]).map_err(failed)?;
     let _ = run_tool(SYSTEMCTL, &["reset-failed", UNIT]);
-    if purge {
-        // Again right before the removal (review: S1).
-        evidence_ancestors_guarded(&state, &status).map_err(|e| {
-            refused(format!(
-                "--purge: {e}; the service is uninstalled, and {} and {} were kept",
-                state.display(),
-                status.display()
-            ))
-        })?;
-        let made_above = read_made(&state.join(MADE_ABOVE), 0);
-        for d in [&state, &status] {
-            match std::fs::remove_dir_all(d) {
-                Ok(()) => removed.push(d.display().to_string()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(failed(format!("{}: {e}", d.display()))),
-            }
-        }
-        // Only the directories above them install made, if empty (review:
-        // B1): never a parent an administrator made, such as /srv.
-        removed.extend(remove_made(&made_above));
+    // Again right before the removal (review: S1). Refused here, the
+    // service is already uninstalled: the rest of uninstall is done, what
+    // it removed is said, and it fails (review: R6).
+    let kept = if purge {
+        evidence_ancestors_guarded(&state, &status).err()
+    } else {
+        None
+    };
+    if purge && kept.is_none() {
+        made.extend(read_made(&state.join(MADE_ABOVE), MARK.owner));
+        purge_roots(&state, &status, &mut removed).map_err(failed)?;
     }
+    let kept_roots =
+        remove_unused_roots(cfg.as_ref(), service_uid, &mut made, &mut removed).map_err(failed)?;
+    if remove(Path::new(MADE_FILE)).map_err(failed)? {
+        removed.push(MADE_FILE.to_owned());
+    }
+    // Only the directories install made, if empty (review: B1, N5): never
+    // a parent an administrator made, such as /srv. Those above the kept
+    // evidence are not empty, and stay in its record for a later --purge.
+    removed.extend(remove_made(&made, MARK));
     if remove(Path::new(LOCK)).map_err(failed)? {
         removed.push(LOCK.to_owned());
     }
     drop(lock);
+    for k in &kept_roots {
+        outln!(
+            "playpen observer: kept {k}; an install that did not finish recorded an evidence root there: remove it by hand if nothing in it is wanted"
+        );
+    }
+    if let Some(e) = kept {
+        say_uninstalled(&removed, false, &state, &status);
+        return Err(failed(format!(
+            "--purge: {e}; the service is uninstalled, and {} and {} were kept: remove them as root once only root can change the directories above them",
+            state.display(),
+            status.display()
+        )));
+    }
     say_uninstalled(&removed, purge, &state, &status);
+    Ok(())
+}
+
+/// Removes the pins left and the runtime tree under the single-instance
+/// `lock`; what it removed.
+fn remove_runtime(lock: &InstanceLock) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    if remove_stale_pins(lock, Path::new(PIN_DIR))? {
+        removed.push(PIN_DIR.to_owned());
+    }
+    let runtime = Path::new(service::RUNTIME_DIR);
+    match std::fs::remove_dir_all(runtime) {
+        Ok(()) => removed.push(runtime.display().to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", runtime.display())),
+    }
+    // /run/playpen, playpen's own name on a tmpfs, which the tmpfiles file
+    // makes again at every boot: removed when empty.
+    if let Some(up) = runtime.parent() {
+        remove_empty_dir(up);
+    }
+    Ok(removed)
+}
+
+/// Removes the roots of [`ROOTS_FILE`] that the installed configuration
+/// `cfg` does not name, and the record (review: th-1kujmu): those of an
+/// install that stopped before its configuration named them hold no
+/// evidence, so they go with or without `--purge` when they hold only what
+/// install put there ([`remove_unused_root`]). Each removed is added to
+/// `removed`, and what a state root recorded made above it to `made`; the
+/// ones kept, with why, are returned.
+fn remove_unused_roots(
+    cfg: Option<&Config>,
+    service_uid: u32,
+    made: &mut Vec<Made>,
+    removed: &mut Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut kept = Vec::new();
+    for (which, root) in read_roots(Path::new(ROOTS_FILE)) {
+        if cfg.is_some_and(|c| c.state_dir == root.path || c.status_dir == root.path) {
+            continue;
+        }
+        match remove_unused_root(&root, which, service_uid, made) {
+            Ok(true) => removed.push(root.path.display().to_string()),
+            Ok(false) => {}
+            Err(why) => kept.push(format!("{}: {why}", root.path.display())),
+        }
+    }
+    if remove(Path::new(ROOTS_FILE))? {
+        removed.push(ROOTS_FILE.to_owned());
+    }
+    Ok(kept)
+}
+
+/// Removes the status directory `status`, then the state directory
+/// `state` with its record of the directories made above them
+/// ([`MADE_ABOVE`]) last, so that a removal that fails leaves the record
+/// (review: R5); each one removed is added to `removed`.
+fn purge_roots(state: &Path, status: &Path, removed: &mut Vec<String>) -> Result<(), String> {
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    match std::fs::remove_dir_all(status) {
+        Ok(()) => removed.push(status.display().to_string()),
+        Err(e) if gone(&e) => {}
+        Err(e) => return Err(format!("{}: {e}", status.display())),
+    }
+    let list = match std::fs::read_dir(state) {
+        Ok(l) => l,
+        Err(e) if gone(&e) => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", state.display())),
+    };
+    for e in list {
+        let e = e.map_err(|e| format!("{}: {e}", state.display()))?;
+        if e.file_name() == MADE_ABOVE {
+            continue;
+        }
+        let p = e.path();
+        let m = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        if m.file_type().is_dir() {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        }
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    }
+    remove(&state.join(MADE_ABOVE))?;
+    std::fs::remove_dir(state).map_err(|e| format!("{}: {e}", state.display()))?;
+    removed.push(state.display().to_string());
     Ok(())
 }
 
