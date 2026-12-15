@@ -1231,7 +1231,10 @@ the directories above them that install made, never one that was there
 before. Install marks each directory it makes, journal and status
 directories included, with the extended attribute `trusted.playpen.made`,
 and uninstall removes only a directory that still holds the mark: one
-made again in its place does not, and uninstall says when it keeps one. On a
+made again in its place does not, unless root gave it the mark back (a
+copy or restore that keeps extended attributes). Uninstall names the
+evidence roots of an unfinished install that it keeps; any other
+directory it keeps for a missing mark it keeps without a word. On a
 filesystem without `trusted.` attributes, install says so, and uninstall
 keeps the directory. This was tested under systemd in a
 disposable guest only (`tests/guest_lifecycle.rs`, `tests/guest_reboot.rs`),
