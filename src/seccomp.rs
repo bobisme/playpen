@@ -918,8 +918,10 @@ mod tests {
                 filter: p.as_ptr().cast_mut().cast::<libc::sock_filter>(),
             };
             let mut fds = [0_i32; 2];
-            // SAFETY: pipe fills the two-element array.
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // Close-on-exec, so a process another test starts meanwhile
+            // does not keep the write end open (bn-3lv9).
+            // SAFETY: pipe2 fills the two-element array.
+            assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
             // SAFETY: the child makes system calls only, then _exit.
             let pid = unsafe { libc::fork() };
             assert!(pid >= 0);
@@ -1060,8 +1062,10 @@ mod tests {
             filter: p.as_ptr().cast_mut().cast::<libc::sock_filter>(),
         };
         let mut fds = [0_i32; 2];
-        // SAFETY: pipe fills the two-element array.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // Close-on-exec, so a process another test starts meanwhile does
+        // not keep the write end open (bn-3lv9).
+        // SAFETY: pipe2 fills the two-element array.
+        assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         // SAFETY: the child makes system calls only, then _exit.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);

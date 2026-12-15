@@ -1204,8 +1204,14 @@ mod tests {
     }
 
     /// Runs `f` in a child in a user and mount namespace of its own, where
-    /// it may mount; the child's exit code is `f`'s. `None` where user
-    /// namespaces are unavailable.
+    /// it may mount; the child's exit code is `f`'s, 101 when `f` panics,
+    /// and 1002 when the child does not end within five minutes. `None`
+    /// where user namespaces are unavailable.
+    ///
+    /// The child allocates and runs whatever `f` runs, so its test must run
+    /// alone in a process of its own ([`crate::forked_tests::run_alone`]):
+    /// in the multi-threaded test process a lock another thread held at
+    /// the fork would never be released in the child (bn-3lv9).
     fn in_mount_namespace(f: impl FnOnce() -> i32) -> Option<i32> {
         use nix::sched::CloneFlags;
         let (uid, gid) = (nix::unistd::getuid(), nix::unistd::getgid());
@@ -1226,26 +1232,42 @@ mod tests {
                         None::<&str>,
                     )
                     .map_err(|_| 77)?;
-                    Ok::<i32, i32>(f())
+                    // A panic must not unwind into the test harness's
+                    // copy in this child.
+                    let f = std::panic::AssertUnwindSafe(f);
+                    Ok::<i32, i32>(std::panic::catch_unwind(f).unwrap_or(101))
                 })()
                 .unwrap_or_else(|c| c);
                 // SAFETY: leaving the forked child without unwinding.
                 unsafe { libc::_exit(code) }
             }
             nix::unistd::ForkResult::Parent { child } => {
-                match nix::sys::wait::waitpid(child, None).ok()? {
-                    nix::sys::wait::WaitStatus::Exited(_, 77) => None,
-                    nix::sys::wait::WaitStatus::Exited(_, c) => Some(c),
-                    other => Some(
+                let limit = std::time::Duration::from_secs(300);
+                match crate::forked_tests::wait_bounded(child, limit) {
+                    Ok(nix::sys::wait::WaitStatus::Exited(_, 77)) => None,
+                    Ok(nix::sys::wait::WaitStatus::Exited(_, c)) => Some(c),
+                    Ok(other) => Some(
                         1000 + i32::from(matches!(other, nix::sys::wait::WaitStatus::Signaled(..))),
                     ),
+                    Err(_) => Some(1002),
                 }
             }
         }
     }
 
+    /// The test below, alone in a process of its own: its forked child
+    /// copies a tree, which allocates (bn-3lv9).
     #[test]
     fn files_and_directories_mounted_into_the_tree_are_left_out() {
+        crate::forked_tests::run_alone(
+            "workspace::tests::files_and_directories_mounted_into_the_tree_are_left_out_alone",
+            std::time::Duration::from_secs(600),
+        );
+    }
+
+    #[test]
+    #[ignore = "run alone, in a process of its own, by files_and_directories_mounted_into_the_tree_are_left_out"]
+    fn files_and_directories_mounted_into_the_tree_are_left_out_alone() {
         let base = tree("mounted");
         let src = base.join("src");
         fs::create_dir_all(src.join("dir")).unwrap_or_else(|e| panic!("{e}"));

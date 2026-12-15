@@ -386,6 +386,17 @@ mod tests {
             .collect()
     }
 
+    /// Writes `pid` and a newline to `w` in one `write(2)`, allocating
+    /// nothing: the holders below run it in a forked child of the
+    /// multi-threaded test process (bn-3lv9).
+    fn write_pid_line(w: &OwnedFd, pid: Pid) {
+        use std::fmt::Write as _;
+        let mut line = crate::forked_tests::StackLine::<16>::new();
+        if writeln!(line, "{pid}").is_ok() {
+            let _ = nix::unistd::write(w, line.bytes());
+        }
+    }
+
     /// The mechanism alone, without playpen's stages: a holder in a user
     /// namespace of its own creates PID 1 with [`clone_init`] and keeps the
     /// pidfd; PID 1 forks a child; both only sleep, with no parent-death
@@ -393,7 +404,10 @@ mod tests {
     /// kernel ends both.
     #[test]
     fn the_kernel_ends_pid_1_and_its_namespace_when_the_holder_dies() {
-        let (r, w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+        // Close-on-exec, so a process another test starts meanwhile does
+        // not keep the write end open (bn-3lv9).
+        let (r, w) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
         // SAFETY: the child makes only system calls and leaves with _exit.
         let holder = match unsafe { nix::unistd::fork() }.unwrap_or_else(|e| panic!("{e}")) {
             nix::unistd::ForkResult::Child => {
@@ -414,7 +428,7 @@ mod tests {
                             }
                         }
                         Some(Cloned::Parent { child, pidfd }) => {
-                            let _ = nix::unistd::write(&w, format!("{child}\n").as_bytes());
+                            write_pid_line(&w, child);
                             let _keep = pidfd;
                             loop {
                                 // SAFETY: as above.
@@ -481,7 +495,10 @@ mod tests {
     /// the holder is killed.
     #[test]
     fn a_held_child_ends_with_its_holder_even_when_stopped() {
-        let (r, w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+        // Close-on-exec, so a process another test starts meanwhile does
+        // not keep the write end open (bn-3lv9).
+        let (r, w) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
         // SAFETY: the child makes only system calls and leaves with _exit.
         let holder = match unsafe { nix::unistd::fork() }.unwrap_or_else(|e| panic!("{e}")) {
             nix::unistd::ForkResult::Child => {
@@ -492,7 +509,7 @@ mod tests {
                         unsafe { libc::pause() };
                     },
                     Ok(Some(Cloned::Parent { child, pidfd })) => {
-                        let _ = nix::unistd::write(&w, format!("{child}\n").as_bytes());
+                        write_pid_line(&w, child);
                         let _keep = pidfd;
                         loop {
                             // SAFETY: as above.

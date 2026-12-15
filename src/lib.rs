@@ -26,6 +26,8 @@ pub mod doctor;
 pub mod environ;
 pub mod firecracker;
 pub mod fixture;
+#[cfg(test)]
+mod forked_tests;
 mod grant_use;
 pub mod grants;
 pub mod guest_channel;

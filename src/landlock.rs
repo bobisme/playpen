@@ -161,6 +161,13 @@ const SCOPE_SIGNAL: u64 = 1 << 1;
 /// # Errors
 /// When the kernel refuses any step.
 pub fn deny_all() -> Result<(), String> {
+    deny_all_raw().map_err(|(step, e)| format!("{step}: {e}"))
+}
+
+/// [`deny_all`] made of system calls alone, with the failed step and its
+/// errno: it allocates nothing and takes no lock, so a forked child of a
+/// multi-threaded process (the DNS stub's, a test's) can call it.
+fn deny_all_raw() -> Result<(), (&'static str, Errno)> {
     let attr = RulesetAttr {
         handled_access_fs: ACCESS_FS_ALL,
         handled_access_net: ACCESS_NET_ALL,
@@ -175,17 +182,18 @@ pub fn deny_all() -> Result<(), String> {
             0u32,
         )
     };
-    let fd = i32::try_from(rc).map_err(|_| "landlock_create_ruleset: bad return".to_owned())?;
-    if fd < 0 {
-        return Err(format!("landlock_create_ruleset: {}", Errno::last()));
+    if rc < 0 {
+        return Err(("landlock_create_ruleset", Errno::last()));
     }
+    let fd =
+        i32::try_from(rc).map_err(|_| ("landlock_create_ruleset: bad return", Errno::EOVERFLOW))?;
     // SAFETY: the kernel just returned this descriptor to us; nothing else
     // owns it.
     let ruleset = unsafe { OwnedFd::from_raw_fd(fd) };
     // SAFETY: plain syscall on a descriptor we own, flags 0.
     let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, ruleset.as_raw_fd(), 0u32) };
     if rc != 0 {
-        return Err(format!("landlock_restrict_self: {}", Errno::last()));
+        return Err(("landlock_restrict_self", Errno::last()));
     }
     Ok(())
 }
@@ -498,70 +506,204 @@ pub fn restrict_vmm(rules: &[(PathBuf, u64)]) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::sys::wait::{WaitStatus, waitpid};
-    use nix::unistd::{ForkResult, fork, getppid};
-    use std::io::{Read as _, Write as _};
+    use crate::forked_tests::{StdLocks, wait_bounded};
+    use nix::sys::wait::WaitStatus;
+    use nix::unistd::{ForkResult, fork};
+    use std::os::fd::RawFd;
+    use std::time::Duration;
 
     /// What a process confined by `deny_all` can still do, as an exit code:
     /// 0 when it uses what it held and is refused everything else.
-    fn confined_child(held: &mut std::fs::File, udp: &std::net::UdpSocket) -> i32 {
-        if nix::sys::prctl::set_no_new_privs().is_err() || deny_all().is_err() {
+    ///
+    /// It runs in a forked child of the multi-threaded test process, so it
+    /// makes system calls and nothing else (bn-3lv9): no allocation, no
+    /// lock, no panic. A lock another thread held at the fork, std's stdout
+    /// lock among them, is never released in the child. It first closes
+    /// every descriptor but the standard ones and the two it was given, so
+    /// it holds no other test's socket open.
+    fn confined_child(held: RawFd, udp: RawFd) -> i32 {
+        close_all_but(held, udp);
+        if nix::sys::prctl::set_no_new_privs().is_err() || deny_all_raw().is_err() {
             return 1;
         }
-        if std::fs::File::open("/etc/hostname").is_ok() || std::fs::read_dir("/").is_ok() {
+        if opens(c"/etc/hostname", libc::O_RDONLY)
+            || opens(c"/", libc::O_RDONLY | libc::O_DIRECTORY)
+        {
             return 2;
         }
-        if nix::sys::signal::kill(getppid(), None).is_ok() {
+        // SAFETY: plain system calls; signal 0 only checks permission.
+        if unsafe { libc::kill(libc::getppid(), 0) } == 0 {
             return 3;
         }
-        let connect = std::net::TcpStream::connect("127.0.0.1:9").map_err(|e| e.raw_os_error());
-        if connect.err() != Some(Some(libc::EACCES)) {
+        // SAFETY (this block and the ones below): system calls on a socket
+        // made here or given, with stack addresses and buffers of the exact
+        // sizes passed.
+        let tcp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let to = loopback(9);
+        let rc = unsafe { libc::connect(tcp, (&raw const to).cast(), SOCKADDR_IN_LEN) };
+        let refused = rc != 0 && Errno::last() == Errno::EACCES;
+        unsafe { libc::close(tcp) };
+        if tcp < 0 || !refused {
             return 4;
         }
-        if std::net::TcpListener::bind("127.0.0.1:0").is_ok() {
+        let tcp = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        let any = loopback(0);
+        let bound = unsafe { libc::bind(tcp, (&raw const any).cast(), SOCKADDR_IN_LEN) } == 0;
+        unsafe { libc::close(tcp) };
+        if tcp < 0 || bound {
             return 5;
         }
         let mut byte = [0u8; 1];
-        if held.read_exact(&mut byte).is_err() {
+        if !read_one(held, &mut byte) {
             return 6;
         }
-        let to_self = udp.local_addr().map(|a| udp.send_to(b"x", a));
-        if !matches!(to_self, Ok(Ok(1))) || udp.recv(&mut byte).is_err() {
+        let mut own = loopback(0);
+        let mut len = SOCKADDR_IN_LEN;
+        let named = unsafe { libc::getsockname(udp, (&raw mut own).cast(), &raw mut len) } == 0;
+        let sent = named
+            && unsafe {
+                libc::sendto(
+                    udp,
+                    b"x".as_ptr().cast(),
+                    1,
+                    0,
+                    (&raw const own).cast(),
+                    len,
+                )
+            } == 1;
+        if !sent || !read_one(udp, &mut byte) {
             return 7;
         }
         0
+    }
+
+    /// The size of a `sockaddr_in`, as the socket calls take it.
+    #[allow(clippy::cast_possible_truncation)]
+    const SOCKADDR_IN_LEN: libc::socklen_t = std::mem::size_of::<libc::sockaddr_in>() as _;
+
+    /// 127.0.0.1 at `port`.
+    fn loopback(port: u16) -> libc::sockaddr_in {
+        libc::sockaddr_in {
+            sin_family: libc::sa_family_t::try_from(libc::AF_INET).unwrap_or_default(),
+            sin_port: port.to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(std::net::Ipv4Addr::LOCALHOST).to_be(),
+            },
+            sin_zero: [0; 8],
+        }
+    }
+
+    /// Whether `path` opens with `flags`; a descriptor it opens is closed.
+    fn opens(path: &std::ffi::CStr, flags: libc::c_int) -> bool {
+        // SAFETY: a NUL-terminated path; the descriptor is ours to close.
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            // SAFETY: as above.
+            unsafe { libc::close(fd) };
+        }
+        fd >= 0
+    }
+
+    /// Reads one byte from `fd`, again after `EINTR`.
+    fn read_one(fd: RawFd, byte: &mut [u8; 1]) -> bool {
+        loop {
+            // SAFETY: a one-byte buffer of ours, its size passed.
+            let n = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
+            if n == 1 {
+                return true;
+            }
+            if n == 0 || Errno::last() != Errno::EINTR {
+                return false;
+            }
+        }
+    }
+
+    /// Closes every descriptor from 3 up but `a` and `b`, with
+    /// `close_range(2)` alone.
+    fn close_all_but(a: RawFd, b: RawFd) {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let (Ok(lo), Ok(hi)) = (u32::try_from(lo), u32::try_from(hi)) else {
+            return;
+        };
+        for (first, last) in [
+            (3, lo.wrapping_sub(1)),
+            (lo + 1, hi.wrapping_sub(1)),
+            (hi + 1, u32::MAX),
+        ] {
+            if first <= last && lo >= 3 {
+                // SAFETY: closes descriptors; none of them is used again.
+                unsafe { libc::syscall(libc::SYS_close_range, first, last, 0u32) };
+            }
+        }
+    }
+
+    /// The paths `reparenting_child` uses, made before the fork so the child
+    /// allocates nothing.
+    struct Reparenting {
+        exp: [PathBuf; 1],
+        a_f: PathBuf,
+        a_l: PathBuf,
+        a_d: PathBuf,
+        b_f: PathBuf,
+        b_d: PathBuf,
+        host: PathBuf,
+        sock: PathBuf,
+        exp_s: PathBuf,
+        exp_host: PathBuf,
+        exp_f: PathBuf,
+    }
+
+    impl Reparenting {
+        fn in_dir(dir: &Path) -> Self {
+            let exp = dir.join("exp");
+            Self {
+                a_f: dir.join("a/f"),
+                a_l: dir.join("a/l"),
+                a_d: dir.join("a/d"),
+                b_f: dir.join("b/f"),
+                b_d: dir.join("b/d"),
+                host: dir.join("host"),
+                sock: dir.join("host/s"),
+                exp_s: exp.join("s"),
+                exp_host: exp.join("host"),
+                exp_f: exp.join("f"),
+                exp: [exp],
+            }
+        }
     }
 
     /// What a process confined by `restrict(&[dir/exp])` can do in `dir`,
     /// as an exit code: 0 when renames and links across directories work,
     /// the host socket is refused, and nothing can be moved or linked into
     /// the exposed directory.
-    fn reparenting_child(dir: &Path) -> i32 {
-        let exp = dir.join("exp");
-        if nix::sys::prctl::set_no_new_privs().is_err()
-            || restrict(std::slice::from_ref(&exp)).is_err()
-        {
+    ///
+    /// It runs in a forked child of the multi-threaded test process
+    /// (bn-3lv9): the paths were made before the fork, the std calls below
+    /// are single system calls with their paths on the stack, and only a
+    /// refused `restrict` formats (allocates) its error, which glibc's
+    /// fork handlers make safe; nothing takes a lock or panics.
+    fn reparenting_child(p: &Reparenting) -> i32 {
+        if nix::sys::prctl::set_no_new_privs().is_err() || restrict(&p.exp).is_err() {
             return 1;
         }
-        let (a, b, host) = (dir.join("a"), dir.join("b"), dir.join("host"));
-        if std::fs::rename(a.join("f"), b.join("f")).is_err()
-            || std::fs::hard_link(b.join("f"), a.join("l")).is_err()
-            || std::fs::rename(a.join("d"), b.join("d")).is_err()
+        if std::fs::rename(&p.a_f, &p.b_f).is_err()
+            || std::fs::hard_link(&p.b_f, &p.a_l).is_err()
+            || std::fs::rename(&p.a_d, &p.b_d).is_err()
         {
             return 2;
         }
         let refused = |r: std::io::Result<()>| r.err().and_then(|e| e.raw_os_error());
-        let sock = host.join("s");
-        if refused(std::os::unix::net::UnixStream::connect(&sock).map(drop)) != Some(libc::EACCES) {
+        if refused(std::os::unix::net::UnixStream::connect(&p.sock).map(drop)) != Some(libc::EACCES)
+        {
             return 3;
         }
-        if refused(std::fs::rename(&sock, exp.join("s"))) != Some(libc::EXDEV)
-            || refused(std::fs::hard_link(&sock, exp.join("s"))) != Some(libc::EXDEV)
-            || refused(std::fs::rename(&host, exp.join("host"))) != Some(libc::EXDEV)
+        if refused(std::fs::rename(&p.sock, &p.exp_s)) != Some(libc::EXDEV)
+            || refused(std::fs::hard_link(&p.sock, &p.exp_s)) != Some(libc::EXDEV)
+            || refused(std::fs::rename(&p.host, &p.exp_host)) != Some(libc::EXDEV)
         {
             return 4;
         }
-        if refused(std::fs::rename(b.join("f"), exp.join("f"))) != Some(libc::EXDEV) {
+        if refused(std::fs::rename(&p.b_f, &p.exp_f)) != Some(libc::EXDEV) {
             return 5;
         }
         0
@@ -610,17 +752,22 @@ mod tests {
         std::fs::write(dir.join("a/f"), "x").unwrap_or_else(|e| panic!("{e}"));
         let listener = std::os::unix::net::UnixListener::bind(dir.join("host/s"))
             .unwrap_or_else(|e| panic!("{e}"));
-        // SAFETY: as in `deny_all_leaves_only_the_descriptors_held`.
+        let paths = Reparenting::in_dir(&dir);
+        // As in `deny_all_leaves_only_the_descriptors_held`.
+        let locks = StdLocks::hold();
+        // SAFETY: the child does what `reparenting_child` says and ends
+        // with `_exit`; it returns to no test code.
         let status = match unsafe { fork() } {
             Ok(ForkResult::Child) => {
-                let code = reparenting_child(&dir);
+                let code = reparenting_child(&paths);
                 // SAFETY: ends the child at once, without unwinding into
                 // the test harness.
                 unsafe { libc::_exit(code) }
             }
-            Ok(ForkResult::Parent { child }) => waitpid(child, None),
-            Err(e) => panic!("fork: {e}"),
+            Ok(ForkResult::Parent { child }) => wait_bounded(child, Duration::from_secs(30)),
+            Err(e) => Err(format!("fork: {e}")),
         };
+        drop(locks);
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(status, Ok(WaitStatus::Exited(_, 0))), "{status:?}");
@@ -706,29 +853,34 @@ mod tests {
         assert_eq!(READ & (FS_WRITE_FILE | FS_EXECUTE), 0);
     }
 
+    /// The child is forked while another thread holds std's stdout and
+    /// stderr locks, as the harness's reporting thread may: a child that
+    /// took either lock would never end, and fails here within the bound
+    /// instead of hanging the lib suite (bn-3lv9).
     #[test]
     fn deny_all_leaves_only_the_descriptors_held() {
         if !resolve_unix_supported() {
             eprintln!("SKIPPED: Landlock ABI {RESOLVE_UNIX_ABI} is not available");
             return;
         }
-        let mut held = std::fs::File::open("/proc/self/stat").unwrap_or_else(|e| panic!("{e}"));
+        let held = std::fs::File::open("/proc/self/stat").unwrap_or_else(|e| panic!("{e}"));
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("{e}"));
-        // SAFETY: the child makes system calls, allocates (glibc's malloc
-        // is reset in a forked child) and ends with `_exit`; it returns to
-        // no test code.
-        match unsafe { fork() } {
+        let (held_fd, udp_fd) = (held.as_raw_fd(), udp.as_raw_fd());
+        let locks = StdLocks::hold();
+        // SAFETY: the child makes system calls alone and ends with `_exit`;
+        // it returns to no test code (see `confined_child`).
+        let status = match unsafe { fork() } {
             Ok(ForkResult::Child) => {
-                let code = confined_child(&mut held, &udp);
-                let _ = std::io::stdout().flush();
+                let code = confined_child(held_fd, udp_fd);
                 // SAFETY: ends the child at once, without unwinding into
                 // the test harness.
                 unsafe { libc::_exit(code) }
             }
-            Ok(ForkResult::Parent { child }) => {
-                assert_eq!(waitpid(child, None), Ok(WaitStatus::Exited(child, 0)));
-            }
-            Err(e) => panic!("fork: {e}"),
-        }
+            Ok(ForkResult::Parent { child }) => wait_bounded(child, Duration::from_secs(30)),
+            Err(e) => Err(format!("fork: {e}")),
+        };
+        drop(locks);
+        assert!(matches!(status, Ok(WaitStatus::Exited(_, 0))), "{status:?}");
+        drop((held, udp));
     }
 }

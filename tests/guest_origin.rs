@@ -21,7 +21,6 @@
 )]
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
 use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -65,9 +64,25 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 /// Writes a line to the test binary's stdout, which libtest does not
 /// capture, so it reaches the guest's test log.
+///
+/// It is one `writev(2)` to descriptor 1 and takes no lock: forked
+/// children of this multi-threaded test process call it, and std's stdout
+/// lock, which libtest's thread may hold at the fork while it reports a
+/// result, is never released in a child (bn-3lv9).
 fn show(line: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
+    let parts = [
+        libc::iovec {
+            iov_base: line.as_ptr().cast_mut().cast(),
+            iov_len: line.len(),
+        },
+        libc::iovec {
+            iov_base: b"\n".as_ptr().cast_mut().cast(),
+            iov_len: 1,
+        },
+    ];
+    // SAFETY: both buffers outlive the call and their lengths are theirs;
+    // writev only reads them.
+    let _ = unsafe { libc::writev(1, parts.as_ptr(), 2) };
 }
 
 fn in_guest() {
