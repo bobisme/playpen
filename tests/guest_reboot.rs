@@ -22,6 +22,15 @@
 //!   not stopped or frozen, with no signal pending: recovery acted on no
 //!   PID from the earlier boot. Uninstall then goes through.
 //!
+//! The bystander's PID is certain, not raced for (bn-rc0h). Boot 1 forks
+//! the run root at or just above [`ROOT_PID_FLOOR`] (through
+//! `ns_last_pid`, so other forks of that moment only push it higher), and
+//! boot 2's bystander is this binary's `--bystander` mode, which asks
+//! `clone3` for that exact PID (`set_tid`). The kernel gives it or refuses
+//! with `EEXIST`; no fork of boot 2 gets there first, since boot 2 counts
+//! its PIDs from 1 and is near 150 when the bystander starts. A refusal is
+//! written down with the PID's holder, and the case fails with it.
+//!
 //! Green does not prove a host's own boot: the guest's systemd has none of
 //! a distribution's units, journald, udev or logind.
 //!
@@ -57,6 +66,10 @@ const NAME: &str = "the_run_a_reset_cut_off_is_epoch_lost_before_its_slot_is_reu
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == BYSTANDER_MODE) {
+        start_bystander();
+        return;
+    }
     if args.iter().any(|a| a == "--list") {
         println!("{NAME}: test");
         return;
@@ -116,7 +129,20 @@ fn before_the_reset() {
     let u = unit(&["UnitFileState"]);
     assert_eq!(u["UnitFileState"], "enabled", "{u:?}");
     let cfg = config();
+    // The root's PID, far above any that boot 2 reaches before its
+    // bystander starts: the next fork gets ROOT_PID_FLOOR or, if others
+    // fork at that moment, a PID above it.
+    std::fs::write(
+        "/proc/sys/kernel/ns_last_pid",
+        format!("{}", ROOT_PID_FLOOR - 1),
+    )
+    .expect("set ns_last_pid for the root's PID");
     let root = Root::start(Path::new("/tmp/run-reset"));
+    assert!(
+        root.pid >= ROOT_PID_FLOOR,
+        "the root has PID {}, under {ROOT_PID_FLOOR}",
+        root.pid
+    );
     let a = admit(&cfg, &root);
     root.write(4);
     let s = wait_journal(&cfg, a.run, "held 4 writes", |s| {
@@ -172,6 +198,99 @@ fn before_the_reset() {
 /// The PID of the first boot's run root, for the second boot's bystander.
 const BYSTANDER_PID: &str = "/etc/guest/bystander-pid";
 
+/// The lowest PID boot 1 gives its run root. The guest's `pid_max` is
+/// 32768 (4 CPUs), and boot 2 has forked some 150 processes when its
+/// bystander starts.
+const ROOT_PID_FLOOR: libc::pid_t = 20000;
+
+/// The argument that runs [`start_bystander`] instead of the case.
+const BYSTANDER_MODE: &str = "--bystander";
+
+/// The bystander's PID, once it runs (written by [`start_bystander`]).
+const BYSTANDER_RAN: &str = "/run/playpen-guest-bystander";
+
+/// Why [`start_bystander`] has no bystander, when it has none.
+const BYSTANDER_REFUSED: &str = "/run/playpen-guest-bystander.refused";
+
+/// `struct clone_args` up to `cgroup` (`CLONE_ARGS_SIZE_VER2`).
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+/// `--bystander`, run in boot 2 by playpen-guest-bystander.service before
+/// the observer's unit (`tests/guest/stage/guest_reboot.sh`): leaves
+/// `sleep` running with the PID boot 1's run root had, made with `clone3`
+/// and `set_tid`, and writes that PID to [`BYSTANDER_RAN`]. When the
+/// kernel refuses the PID, it writes why, and the PID's holder, to
+/// [`BYSTANDER_REFUSED`] instead: the case then fails with that.
+fn start_bystander() {
+    let want: libc::pid_t = std::fs::read_to_string(BYSTANDER_PID)
+        .expect("boot 1's root PID")
+        .trim()
+        .parse()
+        .expect("a PID");
+    let path = c"/usr/bin/sleep";
+    let sleep_argv = [c"sleep".as_ptr(), c"1000000".as_ptr(), std::ptr::null()];
+    let set_tid = [want];
+    let args = CloneArgs {
+        exit_signal: u64::try_from(libc::SIGCHLD).expect("SIGCHLD"),
+        set_tid: set_tid.as_ptr() as u64,
+        set_tid_size: 1,
+        ..CloneArgs::default()
+    };
+    // SAFETY: clone3 without CLONE_VM and with no stack is fork-like: the
+    // child gets a copy of this process, single-threaded here (main has
+    // started nothing), and only execs or exits. `args`, `set_tid` and
+    // the exec's strings outlive the call.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &raw const args,
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    if r == 0 {
+        // SAFETY: the child execs from strings that live in this image,
+        // and ends with _exit if the exec fails.
+        unsafe {
+            libc::execv(path.as_ptr(), sleep_argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    if r < 0 {
+        let e = std::io::Error::last_os_error();
+        let holder = std::fs::read_to_string(format!("/proc/{want}/comm")).map_or_else(
+            |e| format!("no /proc/{want}/comm: {e}"),
+            |c| c.trim().to_owned(),
+        );
+        let why = format!("clone3 with set_tid {want}: {e} (PID {want} holder: {holder})");
+        println!("=== bystander: {why}");
+        std::fs::write(BYSTANDER_REFUSED, format!("{why}\n")).expect("write the refusal");
+        return;
+    }
+    let got = libc::pid_t::try_from(r).expect("a PID");
+    assert_eq!(
+        got, want,
+        "clone3 gave the bystander another PID than set_tid's"
+    );
+    // SAFETY: getpid has no preconditions.
+    let me = unsafe { libc::getpid() };
+    println!("=== bystander: PID {got}, made by PID {me} of this boot's own count");
+    std::fs::write(BYSTANDER_RAN, format!("{got}\n")).expect("write the bystander's PID");
+}
+
 /// The bystander of the second boot: a process of this boot with the PID
 /// the first boot's run root had, started before the service (and so
 /// before its recovery). Its PID.
@@ -181,8 +300,13 @@ fn bystander() -> u32 {
         .trim()
         .parse()
         .expect("a PID");
-    let got = std::fs::read_to_string("/run/playpen-guest-bystander")
-        .unwrap_or_else(|e| panic!("no bystander with PID {want} (the PID was taken first?): {e}"));
+    let got = std::fs::read_to_string(BYSTANDER_RAN).unwrap_or_else(|e| {
+        let why = std::fs::read_to_string(BYSTANDER_REFUSED).map_or_else(
+            |r| format!("{BYSTANDER_RAN}: {e}; {BYSTANDER_REFUSED}: {r}"),
+            |w| w.trim().to_owned(),
+        );
+        panic!("no bystander with PID {want}: {why}")
+    });
     let got: u32 = got.trim().parse().expect("a PID");
     assert_eq!(got, want, "the bystander's PID");
     let u = unit(&["ActiveEnterTimestampMonotonic"]);
