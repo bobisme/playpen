@@ -15,7 +15,12 @@
 //!   its cgroup or not: a child moved to another cgroup (by the test: the
 //!   guard refuses a task of the run any cgroup-file write), its child,
 //!   and a thread. The plant kills by cgroup only (`Kill::None`): the
-//!   tasks outside survive.
+//!   tasks outside survive. Each task needs a row with 0, or its thread
+//!   group's: the thread that is not its group's leader dies by the
+//!   signal at the leader's row and may be reaped before the walk, which
+//!   goes by ascending PID, comes to its own. It then has no row, and the
+//!   test takes the word of the thread's own pidfd that its PID was
+//!   detached by the end of that walk (bn-3add).
 //! - A fork storm runs in the run's cgroup and outside it through the
 //!   freeze and the kill: every task of the origin is gone. The plant
 //!   signals the tasks a walk listed before the freeze (`Kill::Snapshot`):
@@ -69,8 +74,8 @@ use playpen::observer::journal::{self, Journals, Kind, RunId};
 use playpen::observer::load::{SENSOR_OBJECT, Sensor};
 use playpen::observer::origin::Origins;
 use playpen::observer::respond::{
-    self, BOUNDARY_ROW, BootId, Boundary, Kill, OnStop, Procedure, Scope, Status, TASK_ROW,
-    Walk as _, Walker,
+    self, BOUNDARY_ROW, BootId, Boundary, Kill, OnStop, Procedure, Scope, Status, TASK_ROW, Walk,
+    Walker,
 };
 
 /// The sensor with `SENSOR_TEST`: its `tcfg` map forces a signal error.
@@ -537,9 +542,11 @@ fn alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
-/// One of the response's task rows: `pid=`, `tgid=`, `err=`, `exiting=`.
+/// One of the response's task rows: `walk=`, `pid=`, `tgid=`, `err=`,
+/// `exiting=`.
 #[derive(Debug, Clone, Copy)]
 struct TaskRow {
+    walk: u32,
     pid: i32,
     tgid: i32,
     err: i64,
@@ -554,6 +561,7 @@ fn task_rows(lines: &[String], prefix: &str) -> Vec<TaskRow> {
         .filter_map(|l| {
             let word = |k: &str| l.split(' ').find_map(|w| w.strip_prefix(k));
             Some(TaskRow {
+                walk: word("walk=")?.parse().ok()?,
                 pid: word("pid=")?.parse().ok()?,
                 tgid: word("tgid=")?.parse().ok()?,
                 err: word("err=")?.parse().ok()?,
@@ -561,6 +569,234 @@ fn task_rows(lines: &[String], prefix: &str) -> Vec<TaskRow> {
             })
         })
         .collect()
+}
+
+/// `PIDFD_THREAD` (`O_EXCL`): a pidfd for one thread, not its group.
+const PIDFD_THREAD: libc::c_uint = 0o200;
+
+/// A task of the workload as the test sees it before the response (bn-3add):
+/// its TID, its thread group, and a pidfd of its own thread.
+struct Watched {
+    tid: i32,
+    tgid: i32,
+    pidfd: OwnedFd,
+}
+
+/// What a thread pidfd says of its task (`pidfd_poll`, `fs/pidfs.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Not exited.
+    Live,
+    /// Exited, its PID still attached (a zombie, or a thread being reaped).
+    Exited,
+    /// Its PID detached (`EPOLLHUP`: `pid_task(pid, PIDTYPE_PID)` is
+    /// NULL). That is the very test by which the task walk passes over a
+    /// PID (`task_seq_get_next` in `kernel/bpf/task_iter.c` skips a PID whose
+    /// `get_pid_task(pid, PIDTYPE_PID)` is NULL), and a detached PID is
+    /// never attached again: a task with no row was detached by the time
+    /// the walk passed its PID.
+    Detached,
+}
+
+impl Watched {
+    /// Each of `tids`, with its thread group from `/proc` and a pidfd of
+    /// its thread.
+    fn all(tids: &[i32]) -> Result<Vec<Self>, String> {
+        tids.iter()
+            .map(|&tid| {
+                // SAFETY: pidfd_open with a TID and a flag; checked.
+                let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, PIDFD_THREAD) };
+                if fd < 0 {
+                    return Err(format!(
+                        "pidfd_open {tid}: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                // SAFETY: the new descriptor.
+                let pidfd =
+                    unsafe { OwnedFd::from_raw_fd(i32::try_from(fd).map_err(|e| e.to_string())?) };
+                let status = std::fs::read_to_string(format!("/proc/{tid}/status"))
+                    .map_err(|e| format!("/proc/{tid}/status: {e}"))?;
+                let tgid = status
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Tgid:")?.trim().parse().ok())
+                    .ok_or_else(|| format!("no Tgid in /proc/{tid}/status"))?;
+                Ok(Self { tid, tgid, pidfd })
+            })
+            .collect()
+    }
+
+    fn held(&self) -> Held {
+        let mut p = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polling one pidfd without waiting.
+        let n = unsafe { libc::poll(&raw mut p, 1, 0) };
+        if n == 1 && p.revents & libc::POLLHUP != 0 {
+            Held::Detached
+        } else if n == 1 {
+            Held::Exited
+        } else {
+            Held::Live
+        }
+    }
+}
+
+/// The response's walks, each followed by what the watched tasks' pidfds
+/// say: so a task with no row is known detached, or not, by the end of
+/// each walk with the signal (bn-3add).
+struct Watch<'a> {
+    inner: &'a mut dyn Walk,
+    tasks: &'a [Watched],
+    t0: Instant,
+    /// After the n-th walk with the signal (`walk=n+1` of the rows).
+    after_kill: Vec<Vec<Held>>,
+    lines: Vec<String>,
+}
+
+impl<'a> Watch<'a> {
+    fn new(inner: &'a mut dyn Walk, tasks: &'a [Watched]) -> Self {
+        let mut w = Self {
+            inner,
+            tasks,
+            t0: Instant::now(),
+            after_kill: Vec::new(),
+            lines: Vec::new(),
+        };
+        for t in tasks {
+            w.lines.push(format!(
+                "watch task tid={} tgid={} thread={}",
+                t.tid,
+                t.tgid,
+                u8::from(t.tid != t.tgid)
+            ));
+        }
+        let before = w.now();
+        w.note("before", &before);
+        w
+    }
+
+    fn now(&self) -> Vec<Held> {
+        self.tasks.iter().map(Watched::held).collect()
+    }
+
+    fn note(&mut self, what: &str, held: &[Held]) {
+        let ms = self.t0.elapsed().as_secs_f64() * 1e3;
+        let each: Vec<String> = self
+            .tasks
+            .iter()
+            .zip(held)
+            .map(|(t, h)| format!("{}={h:?}", t.tid))
+            .collect();
+        self.lines
+            .push(format!("watch {what} ms={ms:.3} {}", each.join(" ")));
+    }
+
+    /// Whether the task `tid` was detached when kill walk `walk` (1-based,
+    /// as the rows' `walk=`) returned.
+    fn detached_after(&self, walk: u32, tid: i32) -> bool {
+        let Some(i) = self.tasks.iter().position(|t| t.tid == tid) else {
+            return false;
+        };
+        walk.checked_sub(1)
+            .and_then(|k| self.after_kill.get(usize::try_from(k).ok()?))
+            .is_some_and(|held| held[i] == Held::Detached)
+    }
+
+    /// Every watched task is live: checked before the response.
+    fn all_live(&self) -> Result<(), String> {
+        let held = self.now();
+        if held.iter().all(|h| *h == Held::Live) {
+            return Ok(());
+        }
+        Err(format!(
+            "a task of the workload is gone before the response: {held:?}"
+        ))
+    }
+}
+
+impl Walk for Watch<'_> {
+    fn walk(&mut self, scope: Scope, kill: bool) -> std::io::Result<Vec<respond::Row>> {
+        let rows = self.inner.walk(scope, kill);
+        let held = self.now();
+        if kill {
+            let n = self.after_kill.len() + 1;
+            self.note(&format!("after-kill-walk={n}"), &held);
+            self.after_kill.push(held);
+        }
+        rows
+    }
+}
+
+/// Checks that the rows reached every watched task ([`reached`]), or show
+/// it gone before the walk came to it: a thread other than its group's
+/// leader with no row at all, while a task of its group has a row with 0
+/// in a walk with the signal by whose end its PID was detached. (`SIGKILL`
+/// sent to a thread group kills each of its threads, and the kernel reaps
+/// such a thread at once, `exit_notify` in `kernel/exit.c`, so the walk,
+/// which goes by ascending PID, may come to its PID after it is gone,
+/// bn-3add.) Returns how many tasks were found gone so, and one line for
+/// each.
+fn every_task_reached(rows: &[TaskRow], watch: &Watch<'_>) -> Result<(u64, Vec<String>), String> {
+    let mut gone = 0;
+    let mut why = Vec::new();
+    let mut missed = Vec::new();
+    for t in watch.tasks {
+        if reached(rows, t.tid) {
+            continue;
+        }
+        let own_row = rows.iter().any(|r| r.pid == t.tid);
+        let by_group = rows
+            .iter()
+            .filter(|g| g.tgid == t.tgid && g.err == 0)
+            .find(|g| watch.detached_after(g.walk, t.tid));
+        match by_group {
+            Some(g) if !own_row && t.tid != t.tgid => {
+                gone += 1;
+                why.push(format!(
+                    "gone tid={} tgid={}: no row; its group signalled at pid={} walk={}, its PID detached when that walk returned",
+                    t.tid, t.tgid, g.pid, g.walk
+                ));
+            }
+            _ => missed.push(t.tid),
+        }
+    }
+    if missed.is_empty() {
+        Ok((gone, why))
+    } else {
+        Err(format!(
+            "no row signalled tasks {missed:?} with 0, nor shows them gone before the walk came to them: {rows:?}; {:#?}",
+            watch.lines
+        ))
+    }
+}
+
+/// Kill by origin of the positive workload's six tasks: confirmed, none
+/// failed, and each task signalled, found exiting by its group's signal,
+/// or gone before the walk came to it ([`every_task_reached`]); the five
+/// processes' leaders are each signalled.
+fn six_tasks_killed(
+    kill: &respond::Tasks,
+    lines: &[String],
+    watch: &Watch<'_>,
+) -> Result<(), String> {
+    let rows = task_rows(lines, TASK_ROW);
+    let (gone, why) = every_task_reached(&rows, watch)?;
+    for s in &why {
+        println!("  {s}");
+    }
+    if kill.status != Status::Confirmed
+        || kill.failed != 0
+        || kill.signalled + kill.exiting + gone != 6
+        || kill.signalled < 5
+    {
+        return Err(format!(
+            "kill by origin: {kill:?}, {gone} gone before the walk came to them, six tasks to kill"
+        ));
+    }
+    Ok(())
 }
 
 /// Whether the rows show `pid` sent `SIGKILL`: a row of its own with 0,
@@ -662,11 +898,14 @@ fn positive() {
                     "workload: {in_r:?} in the run's cgroup, {in_out:?} outside"
                 ));
             }
+            let tasks = Watched::all(&[in_r.as_slice(), in_out.as_slice()].concat())?;
             let fds = cgroup_of(&r);
             let mut lines = Vec::new();
+            let mut watch = Watch::new(&mut walker, &tasks);
+            watch.all_live()?;
             let o = respond::violation(
                 p,
-                &mut walker,
+                &mut watch,
                 SLOT,
                 &respond::Cgroup {
                     dir: fds[0].as_fd(),
@@ -676,7 +915,7 @@ fn positive() {
                 None,
                 &mut |s| lines.push(s.to_owned()),
             );
-            for s in &lines {
+            for s in lines.iter().chain(&watch.lines) {
                 println!("  {s}");
             }
             let gone = wait_for("every task gone", Duration::from_secs(2), || {
@@ -692,21 +931,7 @@ fn positive() {
             if o.freeze.status != Status::Confirmed {
                 return Err(format!("the freeze was not confirmed: {:?}", o.freeze));
             }
-            // Six tasks, each signalled, or a thread exiting already by its
-            // group's signal; none failed.
-            if o.kill.status != Status::Confirmed
-                || o.kill.failed != 0
-                || o.kill.signalled + o.kill.exiting != 6
-                || o.kill.signalled < 5
-            {
-                return Err(format!("kill by origin: {:?}, six tasks to kill", o.kill));
-            }
-            let rows = task_rows(&lines, TASK_ROW);
-            for pid in in_r.iter().chain(&in_out) {
-                if !reached(&rows, *pid) {
-                    return Err(format!("no row signalled task {pid} with 0: {rows:?}"));
-                }
-            }
+            six_tasks_killed(&o.kill, &lines, &watch)?;
             if o.cgroup_kill.status != Status::Confirmed {
                 return Err(format!(
                     "cgroup.kill was not confirmed: {:?}",
@@ -935,7 +1160,7 @@ fn signal_error() {
 /// [`respond::stop`] on the run in [`SLOT`], with no cgroup (a run
 /// admitted without its cgroup's descriptors); its lines, printed but the
 /// task rows, and its outcome.
-fn stop_response(p: &Procedure, walker: &mut Walker) -> (Option<respond::Outcome>, Vec<String>) {
+fn stop_response(p: &Procedure, walker: &mut dyn Walk) -> (Option<respond::Outcome>, Vec<String>) {
     let mut lines = Vec::new();
     let o = respond::stop(p, walker, SLOT, None, None, &mut |s| {
         lines.push(s.to_owned());
@@ -992,7 +1217,13 @@ fn stop_positive() {
                     "workload: {in_r:?} in the run's cgroup, {in_out:?} outside"
                 ));
             }
-            let (o, lines) = stop_response(p, &mut walker);
+            let tasks = Watched::all(&[in_r.as_slice(), in_out.as_slice()].concat())?;
+            let mut watch = Watch::new(&mut walker, &tasks);
+            watch.all_live()?;
+            let (o, lines) = stop_response(p, &mut watch);
+            for s in &watch.lines {
+                println!("  {s}");
+            }
             let gone = wait_for("every task gone", Duration::from_secs(2), || {
                 !r.populated() && !out.populated() && root.exited()
             });
@@ -1010,19 +1241,7 @@ fn stop_positive() {
             gone?;
             let o = o.ok_or("no response, and yet no task survived")?;
             no_cgroup_steps(&o, &lines)?;
-            if o.kill.status != Status::Confirmed
-                || o.kill.failed != 0
-                || o.kill.signalled + o.kill.exiting != 6
-                || o.kill.signalled < 5
-            {
-                return Err(format!("kill by origin: {:?}, six tasks to kill", o.kill));
-            }
-            let rows = task_rows(&lines, TASK_ROW);
-            for pid in in_r.iter().chain(&in_out) {
-                if !reached(&rows, *pid) {
-                    return Err(format!("no row signalled task {pid} with 0: {rows:?}"));
-                }
-            }
+            six_tasks_killed(&o.kill, &lines, &watch)?;
             Ok(o.summary())
         },
     );
