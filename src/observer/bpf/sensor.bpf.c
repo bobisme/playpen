@@ -171,8 +171,10 @@ struct {
 // tcfg (array, u64), test builds only: [T_FAIL_STORAGE] a thread group ID whose new tasks get no task
 // storage; [T_SKIP_STAGE2] one whose new tasks skip the second stage; [T_SLOW_FREE] one whose
 // task_free spins between removing the lineage entry and the rest, to widen that window;
-// [T_SIGNAL_FAIL] one whose tasks the response's walk does not signal, reporting an error (bn-1yt3).
-enum { T_FAIL_STORAGE, T_SKIP_STAGE2, T_SLOW_FREE, T_SIGNAL_FAIL, T_N = 4 };
+// [T_SIGNAL_FAIL] one whose tasks the response's walk does not signal, reporting an error (bn-1yt3);
+// [T_FLAGS_LATE] one whose tasks' flags the response's walk first reads without PF_EXITING, as a
+// read made just before the task began to exit would (bn-wyk5).
+enum { T_FAIL_STORAGE, T_SKIP_STAGE2, T_SLOW_FREE, T_SIGNAL_FAIL, T_FLAGS_LATE, T_N = 5 };
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, T_N);
@@ -2642,13 +2644,18 @@ int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned
 // signal permission (14.17), and the row holds the helper's return: a task counts as signalled only
 // when that is 0 (S05). The helper refuses an exiting task (-EPERM), among others, and returns
 // -ESRCH for a task released (reaped) after the walk took it, which the service counts gone, not
-// failed (bn-1es7). A walk reaches a
+// failed (bn-1es7). A task can begin to exit (PF_EXITING, which is never cleared) between the walk's
+// read of its flags and the helper's own: the helper's -EPERM then reads the flags again, and the row
+// is flagged exiting if PF_EXITING is set now, so the service counts it exiting as it would have,
+// not failed (bn-wyk5); any other -EPERM stays a failed signal. A walk reaches a
 // task created after it passed the task's place only in a later walk, so the service walks again
 // until a walk finds no live task.
 //
 // In test builds, tcfg[T_SIGNAL_FAIL] names a thread group whose tasks the walk does not signal and
 // whose rows hold -EBUSY (a return the helper gives when its deferred work is busy), with
-// RF_FORCED: a signal error the service must report failed and never count as killed.
+// RF_FORCED: a signal error the service must report failed and never count as killed; and
+// tcfg[T_FLAGS_LATE] names one whose flags the walk first reads without PF_EXITING, which makes
+// the race above happen at will for a task exiting already.
 extern int bpf_send_signal_task(struct task_struct *task, int sig, enum pid_type type, u64 value) __ksym;
 
 enum { R_MODE, R_TARGET, R_LEVEL, R_SIGNAL, R_N = 8 };
@@ -2663,6 +2670,7 @@ enum { RM_NONE, RM_RUN = 1, RM_PIDNS = 2, RM_PIDFS = 3 };
 #define RF_SIGNAL 4   // a signal was sent (err is the helper's return)
 #define RF_FORCED 8   // test builds: the error was forced, nothing was sent
 #define RF_DEEP 16    // the task's PID namespace is deeper than the walk can read
+#define EPERM_ 1
 #define EBUSY_ 16
 #define EINVAL_ 22
 
@@ -2739,6 +2747,13 @@ int respond(struct bpf_iter__task *ctx)
 	r.pid = BPF_CORE_READ(t, pid);
 	r.tgid = BPF_CORE_READ(t, tgid);
 	u32 pf = BPF_CORE_READ(t, flags);
+#ifdef SENSOR_TEST
+	{
+		u32 k = T_FLAGS_LATE;
+		if (test_tgid_is(k, r.tgid))
+			pf &= ~PF_EXITING_;
+	}
+#endif
 	if (pf & PF_EXITING_)
 		r.flags |= RF_EXITING;
 	if (pf & PF_KTHREAD_)
@@ -2767,7 +2782,13 @@ int respond(struct bpf_iter__task *ctx)
 				r.flags |= RF_FORCED;
 			} else
 #endif
+			{
 				r.err = bpf_send_signal_task(t, SIGKILL_, PIDTYPE_TGID, 0);
+				// The helper read the flags after the walk did: an exiting task it
+				// refused is flagged as the helper saw it (bn-wyk5).
+				if (r.err == -EPERM_ && (BPF_CORE_READ(t, flags) & PF_EXITING_))
+					r.flags |= RF_EXITING;
+			}
 		}
 	}
 	bpf_seq_write(ctx->meta->seq, &r, sizeof(r));

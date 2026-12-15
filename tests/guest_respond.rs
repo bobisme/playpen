@@ -84,12 +84,15 @@ static SENSOR_TEST_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sen
 /// `tcfg[T_SIGNAL_FAIL]` of the test build.
 const T_SIGNAL_FAIL: u32 = 3;
 
+/// `tcfg[T_FLAGS_LATE]` of the test build (bn-wyk5).
+const T_FLAGS_LATE: u32 = 4;
+
 /// The run's slot in each case.
 const SLOT: u64 = 2;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 8] = [
+const CASES: [(&str, Case); 9] = [
     (
         "a_violation_freezes_the_run_and_kills_every_task_of_its_origin",
         positive,
@@ -101,6 +104,10 @@ const CASES: [(&str, Case); 8] = [
     (
         "a_signal_that_fails_is_reported_failed_and_never_counted_killed",
         signal_error,
+    ),
+    (
+        "a_task_refused_as_exiting_after_the_walk_read_its_flags_is_counted_exiting",
+        refused_exiting,
     ),
     (
         "lost_lineage_empties_the_runs_pid_namespace_at_recovery",
@@ -313,6 +320,7 @@ const POSTED: usize = 3;
 const MAX_LEAVERS: usize = 8;
 const MOVE_PID: usize = 8;
 const MOVED: usize = MOVE_PID + MAX_LEAVERS;
+const ZOMBIE: usize = MOVED + MAX_LEAVERS;
 
 impl Shared {
     fn new() -> Self {
@@ -528,18 +536,19 @@ fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Resu
     }
 }
 
-/// Whether the process `pid` exists (a zombie counts as gone).
-fn alive(pid: i32) -> bool {
+/// The state letter of the task `pid` in `/proc`, if it has an entry.
+fn state(pid: i32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
-            s.rsplit_once(')').and_then(|(_, rest)| {
-                rest.split_whitespace()
-                    .next()
-                    .map(|st| st != "Z" && st != "X")
-            })
+            s.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
         })
-        .unwrap_or(false)
+}
+
+/// Whether the process `pid` exists (a zombie counts as gone).
+fn alive(pid: i32) -> bool {
+    state(pid).is_some_and(|st| st != "Z" && st != "X")
 }
 
 /// One of the response's task rows: `walk=`, `pid=`, `tgid=`, `err=`,
@@ -1183,6 +1192,136 @@ fn signal_error() {
             Ok(o.summary())
         },
     );
+}
+
+/// A task that began to exit after the walk read its flags (bn-wyk5): the
+/// helper refuses it (`-EPERM`, `PF_EXITING`), and the sensor, reading the
+/// flags again, flags its row exiting, so the service counts it exiting,
+/// not failed. The workload is that of [`signal_error`], with S's child Z,
+/// which exits at once and which S never reaps: a zombie, `PF_EXITING`
+/// for good, its origin kept until it is freed. `tcfg[T_FLAGS_LATE]` makes
+/// the walk's first read of Z's flags miss `PF_EXITING`, as a read made
+/// just before Z began to exit would. Without the second read Z's row says
+/// `exiting=0` and Z counts failed, a second failure beside S's.
+fn refused_exiting() {
+    let p = &Procedure::SERVICE;
+    let mut loaded = load(SENSOR_TEST_OBJECT, "refused-exiting");
+    let origins = Origins::of(&loaded.sensor).expect("origins");
+    let mut walker = Walker::take(&mut loaded.sensor).expect("walker");
+    let run = Cg::new("respond-run");
+    let out = Cg::new("respond-out");
+    let shared = Shared::new();
+    let root = Root::start(&run, false, &[], || {
+        // A, in the cgroup, and S, outside it, whose signal fails; S's
+        // child Z exits at once, unreaped.
+        spawn(|| {
+            shared.ready();
+            sleep_forever()
+        });
+        spawn(|| {
+            leave(&shared);
+            let z = spawn(|| exit(0));
+            shared
+                .at(ZOMBIE)
+                .store(u64::try_from(z).unwrap_or(0), Ordering::SeqCst);
+            shared.ready();
+            sleep_forever()
+        });
+    });
+    let _enrolled = origins.enroll(SLOT, root.pidfd.as_fd()).expect("enroll");
+    root.release();
+    move_out(&shared, &out, 1).expect("S leaves");
+    wait_for("the workload is ready", Duration::from_secs(10), || {
+        shared.at(READY).load(Ordering::SeqCst) == 2
+    })
+    .expect("ready");
+    let z = i32::try_from(shared.at(ZOMBIE).load(Ordering::SeqCst)).expect("pid");
+    assert!(z > 0, "S did not fork Z");
+    wait_for("Z is a zombie", Duration::from_secs(10), || {
+        state(z).as_deref() == Some("Z")
+    })
+    .expect("Z exits and stays unreaped");
+    let s = out
+        .procs()
+        .into_iter()
+        .filter(|&t| t != z)
+        .collect::<Vec<_>>();
+    let [s] = s[..] else {
+        panic!("S is not alone outside: {:?}", out.procs());
+    };
+    {
+        let mut tcfg: Array<&mut aya::maps::MapData, u64> = Array::try_from(
+            loaded
+                .sensor
+                .ebpf_mut()
+                .map_mut("tcfg")
+                .expect("no tcfg map"),
+        )
+        .expect("tcfg");
+        tcfg.set(T_SIGNAL_FAIL, &u64::try_from(s).expect("pid"), 0)
+            .expect("tcfg set");
+        tcfg.set(T_FLAGS_LATE, &u64::try_from(z).expect("pid"), 0)
+            .expect("tcfg set");
+    }
+    let fds = cgroup_of(&run);
+    let mut lines = Vec::new();
+    let o = respond::violation(
+        p,
+        &mut walker,
+        SLOT,
+        &respond::Cgroup {
+            dir: fds[0].as_fd(),
+            freeze: fds[1].as_fd(),
+            kill: fds[2].as_fd(),
+        },
+        None,
+        &mut |s| lines.push(s.to_owned()),
+    );
+    for s in &lines {
+        println!("  {s}");
+    }
+    refused_exiting_holds(&lines, &o, s, z);
+}
+
+/// The checks of [`refused_exiting`] on the response's `lines` and
+/// outcome `o`, with S's PID `s` and Z's `z`.
+fn refused_exiting_holds(lines: &[String], o: &respond::Outcome, s: i32, z: i32) {
+    let rows = task_rows(lines, TASK_ROW);
+    assert!(
+        alive(s),
+        "S ({s}) did not survive: the forced error did not hold"
+    );
+    assert_eq!(
+        state(z).as_deref(),
+        Some("Z"),
+        "Z ({z}) is no longer an unreaped zombie"
+    );
+    let zr: Vec<_> = rows.iter().filter(|r| r.pid == z).collect();
+    assert!(!zr.is_empty(), "the walk has no row of Z ({z}): {rows:?}");
+    assert!(
+        zr.iter().all(|r| r.err == -1),
+        "the helper did not refuse Z ({z}) with -EPERM: {zr:?}"
+    );
+    assert!(
+        zr.iter().all(|r| r.exiting),
+        "a row of Z ({z}), refused with -EPERM, is not flagged exiting: {zr:?}"
+    );
+    // The ground truth: S lives, the root and A do not, Z is exiting.
+    assert!(
+        o.kill.signalled == 2 && o.kill.failed == 1 && o.kill.exiting == 1,
+        "kill by origin counted killed {}, failed {} and exiting {}, with S alive, Z a zombie and two tasks gone: {:?}",
+        o.kill.signalled,
+        o.kill.failed,
+        o.kill.exiting,
+        o.kill
+    );
+    assert_eq!(
+        o.kill.status,
+        Status::Failed,
+        "kill by origin is not failed: {:?}",
+        o.kill
+    );
+    println!("{}", o.summary());
 }
 
 // ---- the stop (bn-3aka) ----

@@ -313,6 +313,58 @@ fn a_task_exiting_already_whose_signal_is_refused_is_not_counted_failed() {
     );
 }
 
+/// bn-wyk5: of two tasks whose signal the helper refused (`-EPERM`), the
+/// one whose row the sensor flagged exiting (as it does when the flags it
+/// reads again after the refusal show `PF_EXITING`) is counted exiting,
+/// and the live one, not flagged, is counted failed: a real signal error is
+/// never hidden as exiting. The live one is left, so the step is not
+/// confirmed.
+#[test]
+fn a_refused_task_is_counted_exiting_only_when_its_row_says_so() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101), row(3, 102)],
+        ..Script::default()
+    };
+    w.tasks[1].flags = flag::EXITING;
+    w.err.insert(2, -i64::from(libc::EPERM));
+    w.err.insert(3, -i64::from(libc::EPERM));
+    let mut lines = Vec::new();
+    let t = {
+        struct Gone<'a>(&'a mut Script);
+        impl Walk for Gone<'_> {
+            fn walk(&mut self, scope: Scope, kill: bool) -> io::Result<Vec<Row>> {
+                let rows = self.0.walk(scope, kill)?;
+                self.0.tasks.retain(|r| r.pidfs != 2);
+                Ok(rows)
+            }
+        }
+        signal_all(
+            &mut Gone(&mut w),
+            Scope::Run(3),
+            TASK_ROW,
+            "kill-by-origin",
+            "",
+            alive,
+            false,
+            Duration::from_millis(100),
+            &mut |l| lines.push(l.to_owned()),
+        )
+    };
+    assert_ne!(t.status, Status::Confirmed, "{t:?}");
+    assert_eq!(
+        (t.signalled, t.failed, t.exiting, t.gone, t.left),
+        (1, 1, 1, 0, 1),
+        "{t:?}"
+    );
+    assert!(
+        lines
+            .last()
+            .expect("a line")
+            .contains(" signalled=1 failed=1 exiting=1 gone=0 "),
+        "{lines:?}"
+    );
+}
+
 /// A walk whose tasks the scripted walk `0` gives, and after each walk
 /// with the signal drops the tasks in `1`: released, as by `release_task`.
 struct Released<'a>(&'a mut Script, &'a [u64]);

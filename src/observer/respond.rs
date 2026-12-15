@@ -879,7 +879,10 @@ pub struct Tasks {
     /// Tasks every signal to which failed, none of them seen exiting.
     pub failed: u64,
     /// Tasks every signal to which failed, seen exiting: ending already,
-    /// not by this step (the helper refuses an exiting task).
+    /// not by this step (the helper refuses an exiting task, `-EPERM`).
+    /// The sensor reads a task's flags again after that refusal, so a task
+    /// that began to exit after the walk first read them is seen exiting
+    /// too (bn-wyk5).
     pub exiting: u64,
     /// Tasks every signal to which failed, none of them seen exiting, one
     /// with `-ESRCH` (bn-1es7): released between the walk's lookup of the
