@@ -3108,8 +3108,9 @@ Not part of the stable interface, hidden from `--help`:
   before anything of the host is decided, whatever the grants, so an
   inherited value can neither weaken a real run nor leave anything behind,
   and `packaging/build-release.sh` checks that its build does. In a test
-  build each records a planted fault, so such a run fails, and the four
-  that remove a defence are refused unless every grant lies in
+  build the four that remove a defence record a planted fault, so such a
+  run fails, and the other eight fail a run only when their effect
+  occurs; those four are refused unless every grant lies in
   198.51.100.0/24 (TEST-NET-2). The `qualify` rows build their planted
   cases' playpen with the feature, from the revision they qualify. No build
   has a plant that skips the cut or the approval's end: a test build is a
