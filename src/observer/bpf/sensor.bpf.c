@@ -2640,7 +2640,9 @@ int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned
 // It writes one row (struct resp_row) per task matched. With resp[R_SIGNAL] set (SIGKILL only), it
 // first sends the signal to the task's thread group with bpf_send_signal_task, which needs no
 // signal permission (14.17), and the row holds the helper's return: a task counts as signalled only
-// when that is 0 (S05). The helper refuses an exiting task (-EPERM), among others. A walk reaches a
+// when that is 0 (S05). The helper refuses an exiting task (-EPERM), among others, and returns
+// -ESRCH for a task released (reaped) after the walk took it, which the service counts gone, not
+// failed (bn-1es7). A walk reaches a
 // task created after it passed the task's place only in a later walk, so the service walks again
 // until a walk finds no live task.
 //

@@ -313,6 +313,137 @@ fn a_task_exiting_already_whose_signal_is_refused_is_not_counted_failed() {
     );
 }
 
+/// A walk whose tasks the scripted walk `0` gives, and after each walk
+/// with the signal drops the tasks in `1`: released, as by `release_task`.
+struct Released<'a>(&'a mut Script, &'a [u64]);
+
+impl Walk for Released<'_> {
+    fn walk(&mut self, scope: Scope, kill: bool) -> io::Result<Vec<Row>> {
+        let rows = self.0.walk(scope, kill)?;
+        if kill {
+            self.0.tasks.retain(|r| !self.1.contains(&r.pidfs));
+        }
+        Ok(rows)
+    }
+}
+
+/// bn-1es7: a group's thread, killed by its group's signal at its
+/// leader's row, is released before its own row's signal, which returns
+/// `-ESRCH`. It is counted gone, apart from signalled, failed and exiting,
+/// and the step is confirmed by the walk that finds nothing left.
+#[test]
+fn a_task_released_before_its_signal_is_counted_gone_never_failed() {
+    let mut thread = row(2, 101);
+    thread.tgid = 100;
+    let mut w = Script {
+        tasks: vec![row(1, 100), thread, row(3, 102)],
+        ..Script::default()
+    };
+    w.err.insert(2, -i64::from(libc::ESRCH));
+    let mut lines = Vec::new();
+    let t = signal_all(
+        &mut Released(&mut w, &[2]),
+        Scope::Run(3),
+        TASK_ROW,
+        "kill-by-origin",
+        "",
+        alive,
+        false,
+        Duration::from_millis(100),
+        &mut |l| lines.push(l.to_owned()),
+    );
+    assert_eq!(t.status, Status::Confirmed, "{t:?}");
+    assert_eq!(
+        (t.signalled, t.failed, t.exiting, t.gone, t.left),
+        (2, 0, 0, 1, 0),
+        "{t:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(TASK_ROW) && l.contains("pidfs=2 ") && l.contains("err=-3 ")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .last()
+            .expect("a line")
+            .contains(" signalled=2 failed=0 exiting=0 gone=1 "),
+        "{lines:?}"
+    );
+}
+
+/// bn-1es7: `-ESRCH` never confirms a step by itself, nor hides a task
+/// left. A task whose signal returned it but that the walks still find
+/// there, not exiting, is counted failed, and so is a task whose signal
+/// returned another error; a task released with `-ESRCH` beside them is
+/// counted gone, and the step, with tasks left, is not confirmed.
+#[test]
+fn a_task_with_esrch_that_a_walk_still_finds_is_counted_failed() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101), row(3, 102), row(4, 103)],
+        ..Script::default()
+    };
+    w.err.insert(2, -i64::from(libc::ESRCH));
+    w.err.insert(3, -i64::from(libc::EBUSY));
+    w.err.insert(4, -i64::from(libc::ESRCH));
+    let mut lines = Vec::new();
+    let t = signal_all(
+        &mut Released(&mut w, &[4]),
+        Scope::Run(3),
+        TASK_ROW,
+        "kill-by-origin",
+        "",
+        alive,
+        false,
+        Duration::from_millis(100),
+        &mut |l| lines.push(l.to_owned()),
+    );
+    assert_eq!(t.status, Status::Failed, "{t:?}");
+    assert_eq!(
+        (t.signalled, t.failed, t.exiting, t.gone, t.left),
+        (1, 2, 0, 1, 2),
+        "{t:?}"
+    );
+    assert!(
+        lines
+            .last()
+            .expect("a line")
+            .contains(" signalled=1 failed=2 exiting=0 gone=1 "),
+        "{lines:?}"
+    );
+}
+
+/// bn-1es7: a released task's `-ESRCH` in the boundary's step (the same
+/// helper, by PID namespace) is counted gone too.
+#[test]
+fn a_task_released_in_the_boundary_step_is_counted_gone() {
+    let mut w = Script {
+        tasks: vec![row(1, 100), row(2, 101)],
+        ..Script::default()
+    };
+    w.err.insert(2, -i64::from(libc::ESRCH));
+    let ns = PidNs::new(4_026_532_201, 1).expect("a namespace");
+    let mut lines = Vec::new();
+    let t = signal_all(
+        &mut Released(&mut w, &[2]),
+        Scope::PidNs(ns),
+        BOUNDARY_ROW,
+        "pidns-kill",
+        "",
+        alive,
+        false,
+        Duration::from_millis(100),
+        &mut |l| lines.push(l.to_owned()),
+    );
+    assert!(
+        lines.last().expect("a line").contains(" gone=1 "),
+        "{lines:?}"
+    );
+    assert_eq!(t.status, Status::Confirmed, "{t:?}");
+    assert_eq!((t.signalled, t.failed, t.gone), (1, 0, 1), "{t:?}");
+}
+
 #[test]
 fn a_walk_that_fails_fails_the_step() {
     struct Broken;
@@ -502,6 +633,7 @@ fn the_summary_names_every_step() {
             signalled: 1,
             failed: 1,
             exiting: 0,
+            gone: 0,
             walks: 2,
             left: 1,
             errno: 0,

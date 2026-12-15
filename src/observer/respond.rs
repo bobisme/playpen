@@ -22,7 +22,10 @@
 //!    is the run, wherever it is, in its cgroup or not, and the journal gets
 //!    one row per task with the helper's return ([`TASK_ROW`]). A task is
 //!    counted signalled only when that return is 0; a task whose every
-//!    signal failed is counted failed, never killed (S05). A walk does not
+//!    signal failed is counted failed, never killed (S05). A task whose
+//!    signal returned `-ESRCH` is counted gone, apart from both
+//!    ([`Tasks::gone`], bn-1es7): the helper returns it only for a task
+//!    already released (reaped). A walk does not
 //!    reach a task created after it passed the task's place, so the response
 //!    walks again, without signalling, until it finds no task of the origin
 //!    that is not exiting, and walks with the signal again whenever one it
@@ -878,6 +881,24 @@ pub struct Tasks {
     /// Tasks every signal to which failed, seen exiting: ending already,
     /// not by this step (the helper refuses an exiting task).
     pub exiting: u64,
+    /// Tasks every signal to which failed, none of them seen exiting, one
+    /// with `-ESRCH` (bn-1es7): released between the walk's lookup of the
+    /// task and its signal, so dead, not a task whose signal failed.
+    ///
+    /// In Linux 7.3.8, `bpf_send_signal_task` returns `-ESRCH` only from
+    /// `do_send_sig_info`, when `lock_task_sighand` finds the task's
+    /// `sighand` NULL (`kernel/signal.c`); only `__exit_signal`, in
+    /// `release_task`, sets it NULL, after it detached the task's PID
+    /// (`kernel/exit.c`). Its permission check passes at once for the
+    /// helper's `SI_KERNEL` signal, and the helper's other errors are
+    /// `-EPERM`, `-EINVAL` and `-EBUSY`. In the guests, a group's
+    /// non-leader thread, killed by the group's signal at its leader's
+    /// row, was reaped this way before its own row's signal.
+    ///
+    /// A gone task does not decide the status: the walks that look for
+    /// what is left do. A task with `-ESRCH` that a later walk still finds
+    /// there, not exiting, is counted failed instead (fail-closed).
+    pub gone: u64,
     /// Walks with the signal.
     pub walks: u32,
     /// Tasks still there that are not exiting, at the end.
@@ -886,6 +907,24 @@ pub struct Tasks {
     pub errno: i32,
     /// From the step's start to its end.
     pub ms: f64,
+}
+
+impl Tasks {
+    /// The step's journal line: `action`, its status, `extra`, its counts.
+    fn line(&self, action: &str, extra: &str) -> String {
+        format!(
+            "{action} status={} {extra}signalled={} failed={} exiting={} gone={} walks={} left={} errno={} ms={:.3}",
+            self.status.word(),
+            self.signalled,
+            self.failed,
+            self.exiting,
+            self.gone,
+            self.walks,
+            self.left,
+            self.errno,
+            self.ms
+        )
+    }
 }
 
 /// What [`violation`] did.
@@ -1082,6 +1121,9 @@ struct Known {
     ok: bool,
     /// It was seen exiting.
     exiting: bool,
+    /// A signal to it returned `-ESRCH`: it was released ([`Tasks::gone`]),
+    /// unless a later walk found it still there ([`Seen::still_there`]).
+    released: bool,
 }
 
 /// What a signalling step knows of each task, by pidfs inode.
@@ -1090,20 +1132,42 @@ struct Seen {
     tasks: BTreeMap<u64, Known>,
 }
 
-/// The counts of a step: signalled, failed, exiting.
+/// The counts of a step: signalled, failed, exiting, gone.
 struct Counts {
     signalled: u64,
     failed: u64,
     exiting: u64,
+    gone: u64,
 }
 
 impl Seen {
     fn add(&mut self, rows: &[Row]) {
         for r in rows {
             let e = self.tasks.entry(r.pidfs).or_default();
-            e.ok |= r.flags & flag::SIGNAL != 0 && r.err == 0;
+            let sent = r.flags & flag::SIGNAL != 0;
+            e.ok |= sent && r.err == 0;
             e.exiting |= r.exiting();
+            e.released |= sent && r.err == -i64::from(libc::ESRCH);
         }
+    }
+
+    /// A walk after its signal found the task `pidfs` there and not
+    /// exiting: whatever its signal returned, it was not released, and its
+    /// `-ESRCH`, if it had one, is a failed signal (fail-closed).
+    fn still_there(&mut self, pidfs: u64) {
+        if let Some(k) = self.tasks.get_mut(&pidfs) {
+            k.released = false;
+        }
+    }
+
+    /// The rows of a walk without the signal that `left` keeps, each
+    /// [`Seen::still_there`].
+    fn left<'r>(&mut self, rows: &'r [Row], left: fn(&Row) -> bool) -> Vec<&'r Row> {
+        let live: Vec<&Row> = rows.iter().filter(|r| left(r)).collect();
+        for r in &live {
+            self.still_there(r.pidfs);
+        }
+        live
     }
 
     fn ok(&self, pidfs: u64) -> bool {
@@ -1117,14 +1181,21 @@ impl Seen {
                 signalled: all,
                 failed: 0,
                 exiting: 0,
+                gone: 0,
             };
         }
         let signalled = self.tasks.values().filter(|k| k.ok).count() as u64;
         let exiting = self.tasks.values().filter(|k| !k.ok && k.exiting).count() as u64;
+        let gone = self
+            .tasks
+            .values()
+            .filter(|k| !k.ok && !k.exiting && k.released)
+            .count() as u64;
         Counts {
             signalled,
-            failed: all - signalled - exiting,
+            failed: all - signalled - exiting - gone,
             exiting,
+            gone,
         }
     }
 }
@@ -1172,7 +1243,7 @@ fn signal_all(
                     break 'walks;
                 }
             };
-            let live: Vec<&Row> = rows.iter().filter(|r| left(r)).collect();
+            let live = seen.left(&rows, left);
             remaining = live.len() as u64;
             if live.is_empty() {
                 done = true;
@@ -1199,7 +1270,7 @@ fn signal_all(
         loop {
             match w.walk(scope, false) {
                 Ok(rows) => {
-                    remaining = rows.iter().filter(|r| left(r)).count() as u64;
+                    remaining = seen.left(&rows, left).len() as u64;
                     if remaining == 0 {
                         done = true;
                         break;
@@ -1221,6 +1292,7 @@ fn signal_all(
         signalled,
         failed,
         exiting,
+        gone,
     } = seen.counts(count_errors);
     let status = if errno != 0 {
         Status::Failed
@@ -1236,16 +1308,13 @@ fn signal_all(
         signalled,
         failed,
         exiting,
+        gone,
         walks,
         left: remaining,
         errno,
         ms: ms_since(t),
     };
-    journal(&format!(
-        "{action} status={} {extra}signalled={signalled} failed={failed} exiting={exiting} walks={walks} left={remaining} errno={errno} ms={:.3}",
-        status.word(),
-        out.ms
-    ));
+    journal(&out.line(action, extra));
     out
 }
 
@@ -1283,9 +1352,11 @@ fn signal_snapshot(
     let mut remaining;
     loop {
         remaining = w.walk(Scope::Run(slot), false).map_or(0, |rows| {
-            rows.iter()
-                .filter(|r| alive(r) && seen.tasks.contains_key(&r.pidfs))
-                .count() as u64
+            let listed: Vec<Row> = rows
+                .into_iter()
+                .filter(|r| seen.tasks.contains_key(&r.pidfs))
+                .collect();
+            seen.left(&listed, alive).len() as u64
         });
         if remaining == 0 || Instant::now() >= until {
             break;
@@ -1296,6 +1367,7 @@ fn signal_snapshot(
         signalled,
         failed,
         exiting,
+        gone,
     } = seen.counts(count_errors);
     let status = if remaining == 0 && errno == 0 {
         Status::Confirmed
@@ -1307,16 +1379,13 @@ fn signal_snapshot(
         signalled,
         failed,
         exiting,
+        gone,
         walks: 1,
         left: remaining,
         errno,
         ms: ms_since(t),
     };
-    journal(&format!(
-        "kill-by-origin status={} signalled={signalled} failed={failed} exiting={exiting} walks=1 left={remaining} errno={errno} ms={:.3}",
-        status.word(),
-        out.ms
-    ));
+    journal(&out.line("kill-by-origin", ""));
     out
 }
 
@@ -1550,6 +1619,7 @@ fn respond_to(
                 signalled: 0,
                 failed: 0,
                 exiting: 0,
+                gone: 0,
                 walks: 0,
                 left: 0,
                 errno: 0,

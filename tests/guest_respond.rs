@@ -737,34 +737,62 @@ impl Walk for Watch<'_> {
 /// sent to a thread group kills each of its threads, and the kernel reaps
 /// such a thread at once, `exit_notify` in `kernel/exit.c`, so the walk,
 /// which goes by ascending PID, may come to its PID after it is gone,
-/// bn-3add.) Returns how many tasks were found gone so, and one line for
-/// each.
-fn every_task_reached(rows: &[TaskRow], watch: &Watch<'_>) -> Result<(u64, Vec<String>), String> {
+/// bn-3add.) A thread whose own rows, in such a walk or later, all hold
+/// `-ESRCH`, not exiting, by whose end its PID was detached, is shown
+/// released the same way: the walk found it, and it was reaped before its
+/// row's signal reached it (bn-1es7). Returns how many tasks were found
+/// gone with no row, how many with `-ESRCH` rows, and one line for each.
+fn every_task_reached(
+    rows: &[TaskRow],
+    watch: &Watch<'_>,
+) -> Result<(u64, u64, Vec<String>), String> {
+    let esrch = -i64::from(libc::ESRCH);
     let mut gone = 0;
+    let mut released = 0;
     let mut why = Vec::new();
     let mut missed = Vec::new();
     for t in watch.tasks {
         if reached(rows, t.tid) {
             continue;
         }
-        let own_row = rows.iter().any(|r| r.pid == t.tid);
-        let by_group = rows
-            .iter()
-            .filter(|g| g.tgid == t.tgid && g.err == 0)
-            .find(|g| watch.detached_after(g.walk, t.tid));
-        match by_group {
-            Some(g) if !own_row && t.tid != t.tgid => {
-                gone += 1;
-                why.push(format!(
-                    "gone tid={} tgid={}: no row; its group signalled at pid={} walk={}, its PID detached when that walk returned",
-                    t.tid, t.tgid, g.pid, g.walk
-                ));
+        let own: Vec<&TaskRow> = rows.iter().filter(|r| r.pid == t.tid).collect();
+        let by_group = |after: &dyn Fn(&TaskRow) -> bool| {
+            rows.iter()
+                .filter(|g| g.tgid == t.tgid && g.err == 0)
+                .find(|g| after(g))
+                .copied()
+        };
+        if t.tid == t.tgid {
+            missed.push(t.tid);
+        } else if own.is_empty() {
+            match by_group(&|g| watch.detached_after(g.walk, t.tid)) {
+                Some(g) => {
+                    gone += 1;
+                    why.push(format!(
+                        "gone tid={} tgid={}: no row; its group signalled at pid={} walk={}, its PID detached when that walk returned",
+                        t.tid, t.tgid, g.pid, g.walk
+                    ));
+                }
+                None => missed.push(t.tid),
             }
-            _ => missed.push(t.tid),
+        } else if own.iter().all(|r| r.err == esrch && !r.exiting) {
+            let first = own[0].walk;
+            match by_group(&|g| g.walk <= first) {
+                Some(g) if own.iter().all(|r| watch.detached_after(r.walk, t.tid)) => {
+                    released += 1;
+                    why.push(format!(
+                        "released tid={} tgid={}: its row walk={first} err={esrch}; its group signalled at pid={} walk={}, its PID detached when its row's walk returned",
+                        t.tid, t.tgid, g.pid, g.walk
+                    ));
+                }
+                _ => missed.push(t.tid),
+            }
+        } else {
+            missed.push(t.tid);
         }
     }
     if missed.is_empty() {
-        Ok((gone, why))
+        Ok((gone, released, why))
     } else {
         Err(format!(
             "no row signalled tasks {missed:?} with 0, nor shows them gone before the walk came to them: {rows:?}; {:#?}",
@@ -775,25 +803,27 @@ fn every_task_reached(rows: &[TaskRow], watch: &Watch<'_>) -> Result<(u64, Vec<S
 
 /// Kill by origin of the positive workload's six tasks: confirmed, none
 /// failed, and each task signalled, found exiting by its group's signal,
-/// or gone before the walk came to it ([`every_task_reached`]); the five
-/// processes' leaders are each signalled.
+/// gone before the walk came to it, or released before its row's signal
+/// ([`every_task_reached`]), the step's `gone` being the released ones;
+/// the five processes' leaders are each signalled.
 fn six_tasks_killed(
     kill: &respond::Tasks,
     lines: &[String],
     watch: &Watch<'_>,
 ) -> Result<(), String> {
     let rows = task_rows(lines, TASK_ROW);
-    let (gone, why) = every_task_reached(&rows, watch)?;
+    let (gone, released, why) = every_task_reached(&rows, watch)?;
     for s in &why {
         println!("  {s}");
     }
     if kill.status != Status::Confirmed
         || kill.failed != 0
-        || kill.signalled + kill.exiting + gone != 6
+        || kill.gone != released
+        || kill.signalled + kill.exiting + kill.gone + gone != 6
         || kill.signalled < 5
     {
         return Err(format!(
-            "kill by origin: {kill:?}, {gone} gone before the walk came to them, six tasks to kill"
+            "kill by origin: {kill:?}, {gone} gone before the walk came to them, {released} released before their rows' signal, six tasks to kill"
         ));
     }
     Ok(())

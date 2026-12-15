@@ -999,6 +999,7 @@ fn a_retry_counts_for_the_grace_whatever_it_signalled() {
         signalled,
         failed,
         exiting: 0,
+        gone: 0,
         walks: 1,
         left: 0,
         errno: 0,
