@@ -962,6 +962,119 @@ mod tests {
         }
     }
 
+    /// The fexit programs that do not return at once for a task outside
+    /// every run, and why: they read no object for their record, or their
+    /// task is not the run's.
+    const UNGATED_FEXIT_PROGRAMS: &[(&str, &str)] = &[
+        (
+            "x___iomap_dio_rw",
+            "reads no object: it drops the request of a call that did not queue",
+        ),
+        (
+            "x_iomap_dio_complete",
+            "runs in whatever task completes the request, which carries its submitter's origin",
+        ),
+        (
+            "x_bprm_execve",
+            "reads no object: it drops the thread's stash of a failed exec",
+        ),
+    ];
+
+    /// The fexit programs whose first statement is a call of a helper that
+    /// returns at once for a task outside every run.
+    const FEXIT_GATED_IN_HELPER: &[(&str, &str)] = &[
+        ("x_inet_stream_connect", "inet_conn"),
+        ("x_inet_csk_accept", "inet_conn"),
+        ("x_udp_sendmsg", "udp_exit"),
+        ("x_udpv6_sendmsg", "udp_exit"),
+    ];
+
+    /// The first statement of the C body that starts after `open` (its `{`),
+    /// without line comments and with its whitespace collapsed.
+    fn first_statement(body: &str) -> String {
+        let code: String = body
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let stmt = code.split(';').next().unwrap_or_default();
+        stmt.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// Whether `stmt` is `if (… || !cur_origin() || …) return…`: it returns
+    /// for a task with no origin before anything else runs.
+    fn returns_without_origin(stmt: &str) -> bool {
+        let Some(cond) = stmt
+            .strip_prefix("if (")
+            .and_then(|r| r.rfind(") return").map(|at| &r[..at]))
+        else {
+            return false;
+        };
+        let tail = &stmt[4 + cond.len()..];
+        (tail == ") return 0" || tail == ") return")
+            && cond.split(" || ").any(|t| t == "!cur_origin()")
+    }
+
+    /// An fexit program runs when its function returns, in every task on
+    /// the host that called it. One that reads an object for its record
+    /// must return before it reads anything for a task outside every run,
+    /// which emits nothing (bn-30fg, bn-2u2m): its first statement is the
+    /// return when `!cur_origin()`, or a call of a helper whose first
+    /// statement is. The exceptions are [`UNGATED_FEXIT_PROGRAMS`].
+    #[test]
+    fn every_fexit_program_returns_at_once_outside_every_run() {
+        let specs = programs(SENSOR_OBJECT).expect("parse the sensor object");
+        let fexit: Vec<&ProgramSpec> = specs.iter().filter(|s| s.kind == Kind::FExit).collect();
+        assert!(!fexit.is_empty(), "no fexit/ program in the object");
+        assert_eq!(
+            SENSOR_SOURCE.matches("SEC(\"fexit/").count(),
+            fexit.len(),
+            "fexit/ sections in the source and programs in the object differ"
+        );
+        for (name, _) in UNGATED_FEXIT_PROGRAMS.iter().chain(FEXIT_GATED_IN_HELPER) {
+            assert!(
+                fexit.iter().any(|s| s.name == *name),
+                "{name} is listed but is no fexit program"
+            );
+        }
+        let body_of = |start: &str| {
+            let at = SENSOR_SOURCE
+                .find(start)
+                .unwrap_or_else(|| panic!("{start} not in the source"));
+            let rest = &SENSOR_SOURCE[at..];
+            let open = rest.find('{').expect("a body");
+            &rest[open + 1..]
+        };
+        let mut ungated = Vec::new();
+        for spec in &fexit {
+            let first = first_statement(body_of(&format!("SEC(\"fexit/{}\")", spec.target)));
+            let gated = match FEXIT_GATED_IN_HELPER.iter().find(|(n, _)| *n == spec.name) {
+                Some((_, helper)) => {
+                    assert!(
+                        first.starts_with(&format!("{helper}(")),
+                        "{}: its first statement is not a call of {helper}: `{first}`",
+                        spec.name
+                    );
+                    returns_without_origin(&first_statement(body_of(&format!(
+                        "static __always_inline void {helper}("
+                    ))))
+                }
+                None => returns_without_origin(&first),
+            };
+            let excused = UNGATED_FEXIT_PROGRAMS.iter().any(|(n, _)| *n == spec.name);
+            if excused {
+                assert!(!gated, "{}: listed as ungated, but it is gated", spec.name);
+            } else if !gated {
+                ungated.push(format!("{}: `{first}`", spec.name));
+            }
+        }
+        assert!(
+            ungated.is_empty(),
+            "fexit programs that do not first return for a task outside every run:\n  {}",
+            ungated.join("\n  ")
+        );
+    }
+
     /// The test-only builds of the sensor (`SENSOR_TEST`) add the `tcfg`
     /// map that injects failures; the released object must not have it.
     #[test]

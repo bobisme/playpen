@@ -283,6 +283,14 @@ static __always_inline struct origin *origin_of(struct task_struct *t)
 	return o && o->run ? o : NULL;
 }
 
+// A task's origin, once written (the service's enrollment of a root, task_alloc's of a child), stays
+// until the task is freed. So every fexit program returns at once for a task with none, before it
+// reads any object, as the hooked call returns in every task on the host (bn-30fg, bn-2u2m): such a
+// task had none at the call's entry either, so its entry program stashed nothing for the exit to
+// take, and emit_obj would write nothing for it. Only exits that build no object (x___iomap_dio_rw,
+// x_bprm_execve) and the completion of a request (x_iomap_dio_complete, whose task is not the
+// submitter) do not; `every_fexit_program_returns_at_once_outside_every_run` in
+// src/observer/load.rs holds each fexit/ program of this file to that.
 static __always_inline struct origin *cur_origin(void)
 {
 	return origin_of(bpf_get_current_task_btf());
@@ -591,6 +599,8 @@ SEC("fexit/do_splice")
 int BPF_PROG(x_do_splice, struct file *in, loff_t *off_in, struct file *out, loff_t *off_out, size_t len,
 	     unsigned int flags, ssize_t ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit_copy(K_DO_SPLICE, ret, in, out);
 	return 0;
 }
@@ -599,6 +609,8 @@ SEC("fexit/do_splice_direct")
 int BPF_PROG(x_do_splice_direct, struct file *in, loff_t *ppos, struct file *out, loff_t *opos, size_t len,
 	     unsigned int flags, ssize_t ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit_copy(K_SPLICE_DIRECT, ret, in, out);
 	return 0;
 }
@@ -607,6 +619,8 @@ SEC("fexit/vfs_copy_file_range")
 int BPF_PROG(x_vfs_copy_file_range, struct file *in, loff_t pin, struct file *out, loff_t pout, size_t len,
 	     unsigned int flags, ssize_t ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit_copy(K_COPY_FILE_RANGE, ret, in, out);
 	return 0;
 }
@@ -615,6 +629,8 @@ SEC("fexit/do_truncate")
 int BPF_PROG(x_do_truncate, struct mnt_idmap *idmap, struct dentry *dentry, loff_t length,
 	     unsigned int time_attrs, struct file *filp, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_DO_TRUNCATE, ret, length, filp ? 1 : 0, mnt_of(filp), BPF_CORE_READ(dentry, d_inode));
 	return 0;
 }
@@ -623,6 +639,8 @@ int BPF_PROG(x_do_truncate, struct mnt_idmap *idmap, struct dentry *dentry, loff
 SEC("fexit/vfs_fallocate")
 int BPF_PROG(x_vfs_fallocate, struct file *file, int mode, loff_t offset, loff_t len, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_FALLOCATE, ret, len, mode, mnt_of(file), finode(file));
 	return 0;
 }
@@ -746,6 +764,8 @@ int BPF_PROG(n_sys_fsync, struct pt_regs *regs)
 SEC("fexit/__x64_sys_fsync")
 int BPF_PROG(x_sys_fsync, struct pt_regs *regs, long ret)
 {
+	if (!cur_origin())
+		return 0;
 	fsync_exit(K_FSYNC, regs, ret);
 	return 0;
 }
@@ -760,6 +780,8 @@ int BPF_PROG(n_sys_fdatasync, struct pt_regs *regs)
 SEC("fexit/__x64_sys_fdatasync")
 int BPF_PROG(x_sys_fdatasync, struct pt_regs *regs, long ret)
 {
+	if (!cur_origin())
+		return 0;
 	fsync_exit(K_FDATASYNC, regs, ret);
 	return 0;
 }
@@ -961,6 +983,8 @@ SEC("fexit/vfs_unlink")
 int BPF_PROG(x_vfs_unlink, struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 	     void *delegated, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	struct unlink_key k = {.tid = bpf_get_current_pid_tgid(), .dentry = (u64)dentry};
 	struct obj *v = bpf_map_lookup_elem(&unlink_obj, &k);
 	struct obj o = {};
@@ -975,6 +999,8 @@ int BPF_PROG(x_vfs_unlink, struct mnt_idmap *idmap, struct inode *dir, struct de
 SEC("fexit/vfs_rename")
 int BPF_PROG(x_vfs_rename, struct renamedata *rd, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_RENAME, ret, BPF_CORE_READ(rd, flags), 0, 0, BPF_CORE_READ(rd, old_dentry, d_inode));
 	return 0;
 }
@@ -983,6 +1009,8 @@ SEC("fexit/vfs_link")
 int BPF_PROG(x_vfs_link, struct dentry *old_dentry, struct mnt_idmap *idmap, struct inode *dir,
 	     struct dentry *new_dentry, void *delegated, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_LINK, ret, inode_id(dir), 0, 0, BPF_CORE_READ(old_dentry, d_inode));
 	return 0;
 }
@@ -991,6 +1019,8 @@ SEC("fexit/vfs_symlink")
 int BPF_PROG(x_vfs_symlink, struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry,
 	     const char *oldname, void *delegated, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_SYMLINK, ret, 0, 0, 0, dir);
 	return 0;
 }
@@ -999,6 +1029,8 @@ SEC("fexit/vfs_mknod")
 int BPF_PROG(x_vfs_mknod, struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, umode_t mode,
 	     dev_t dev, void *delegated, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_MKNOD, ret, mode, dev, 0, dir);
 	return 0;
 }
@@ -1008,6 +1040,8 @@ SEC("fexit/vfs_mkdir")
 int BPF_PROG(x_vfs_mkdir, struct mnt_idmap *idmap, struct inode *dir, struct dentry *dentry, umode_t mode,
 	     void *delegated, struct dentry *ret)
 {
+	if (!cur_origin())
+		return 0;
 	long r = (long)ret;
 	emit(K_VFS_MKDIR, r < 0 && r > -4096 ? r : 0, mode, 0, 0, dir);
 	return 0;
@@ -1017,6 +1051,8 @@ SEC("fexit/vfs_setxattr")
 int BPF_PROG(x_vfs_setxattr, struct mnt_idmap *idmap, struct dentry *dentry, const char *name,
 	     const void *value, size_t size, int flags, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_SETXATTR, ret, size, flags, 0, BPF_CORE_READ(dentry, d_inode));
 	return 0;
 }
@@ -1024,6 +1060,8 @@ int BPF_PROG(x_vfs_setxattr, struct mnt_idmap *idmap, struct dentry *dentry, con
 SEC("fexit/vfs_removexattr")
 int BPF_PROG(x_vfs_removexattr, struct mnt_idmap *idmap, struct dentry *dentry, const char *name, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_VFS_REMOVEXATTR, ret, 0, 0, 0, BPF_CORE_READ(dentry, d_inode));
 	return 0;
 }
@@ -1032,6 +1070,8 @@ SEC("fexit/notify_change")
 int BPF_PROG(x_notify_change, struct mnt_idmap *idmap, struct dentry *dentry, struct iattr *attr,
 	     void *delegated, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_NOTIFY_CHANGE, ret, BPF_CORE_READ(attr, ia_valid), BPF_CORE_READ(attr, ia_mode), 0,
 	     BPF_CORE_READ(dentry, d_inode));
 	return 0;
@@ -1479,6 +1519,8 @@ int BPF_PROG(n_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size
 SEC("fexit/unix_dgram_sendmsg")
 int BPF_PROG(x_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	u64 key = bpf_get_current_pid_tgid(), *s = bpf_map_lookup_elem(&unix_peer, &key);
 	u64 p = s ? *s : 0;
 	if (s)
@@ -1498,6 +1540,8 @@ int BPF_PROG(n_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
 SEC("fexit/tcp_sendmsg")
 int BPF_PROG(x_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_TCP, ret, size, send_exit(sk), BPF_CORE_READ(sk, __sk_common.skc_family), NULL);
 	return 0;
 }
@@ -1514,6 +1558,8 @@ int BPF_PROG(n_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, siz
 SEC("fexit/unix_stream_sendmsg")
 int BPF_PROG(x_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
+	if (!cur_origin())
+		return 0;
 	emit(K_UNIX_STREAM, ret, len, send_exit(sock->sk), 0, socket_inode(sock));
 	return 0;
 }

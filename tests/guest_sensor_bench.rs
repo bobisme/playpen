@@ -54,6 +54,12 @@
 //! guest has four vCPUs, its disk is a file on the host, and the host's
 //! other work is not controlled.
 //!
+//! After the verdict, untimed, the kernel's BPF run-time statistics
+//! attribute the "on" cost of each unrelated loop to the sensor programs
+//! that ran, per call, and of a loop of metadata calls and sends
+//! (bn-2u2m), run several times: the fexit programs that build an object
+//! for their record, which a task outside every run must skip.
+//!
 //! The target has no libtest harness: `main` runs the case in the guest,
 //! and on the host lists it as ignored, as the runner requires of a guest
 //! target. The same binary is the workloads' processes (`--loop`, `--root`,
@@ -269,7 +275,7 @@ fn run_loop(args: &[String]) -> i32 {
     let mut rb = [0_u8; 64];
     let mut fds = [-1_i32; 2];
     let fd = match kind.as_str() {
-        "getppid" | "sysloop" => -1,
+        "getppid" | "sysloop" | "meta" => -1,
         // SAFETY: open with a valid C string.
         "rw" => unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o644) },
         "pipe" => {
@@ -306,6 +312,13 @@ fn run_loop(args: &[String]) -> i32 {
                 libc::write(fds[1], buf.as_ptr().cast(), 64) == 64
                     && libc::read(fds[0], rb.as_mut_ptr().cast(), 64) == 64
             }),
+            "meta" => match meta_loop(n, &path) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("loop meta: {e}");
+                    false
+                }
+            },
             _ => (0..n).all(|_| {
                 let f = libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o644);
                 let mut st: libc::stat = std::mem::zeroed();
@@ -332,6 +345,175 @@ fn run_loop(args: &[String]) -> i32 {
     let _ = std::fs::remove_file(&path);
     println!("LOOP {} {} {dev} {ino}", cpu.as_nanos(), wall.as_nanos());
     0
+}
+
+/// `--loop meta`, for the attribution only (bn-2u2m): per iteration, on
+/// tmpfs, each metadata call and each send whose fexit program builds an
+/// object (rename twice, link, symlink, mkdir, a FIFO's mknod and their
+/// unlinks, ftruncate, fallocate, fchmod, an xattr set and removed, fsync,
+/// fdatasync, `copy_file_range`, sendfile, splice into and out of a pipe) and
+/// a 64-byte write and read through a Unix stream pair, a Unix datagram
+/// pair and a loopback TCP connection. Every call must succeed.
+fn meta_loop(iterations: u64, path: &str) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    let os = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    let cstr = |s: &str| std::ffi::CString::new(s).map_err(|e| format!("{s}: {e}"));
+    let names = [
+        cstr(path)?,
+        cstr(&format!("{path}.b"))?,
+        cstr(&format!("{path}.l"))?,
+        cstr(&format!("{path}.s"))?,
+        cstr(&format!("{path}.d"))?,
+        cstr(&format!("{path}.f"))?,
+        cstr("user.bench")?,
+    ];
+    let dst = format!("{path}.dst");
+    let cdst = cstr(&dst)?;
+    let flags = libc::O_RDWR | libc::O_CREAT | libc::O_CLOEXEC;
+    // SAFETY: open with valid C strings; each descriptor is owned below.
+    let (fd, out) = unsafe {
+        (
+            libc::open(names[0].as_ptr(), flags, 0o644),
+            libc::open(cdst.as_ptr(), flags, 0o644),
+        )
+    };
+    if fd < 0 || out < 0 {
+        return Err(os("open"));
+    }
+    // SAFETY: new descriptors this process owns.
+    let (file, outf) = unsafe { (OwnedFd::from_raw_fd(fd), OwnedFd::from_raw_fd(out)) };
+    let (fd, out) = (file.as_raw_fd(), outf.as_raw_fd());
+    let buf = [b'x'; 64];
+    let mut rb = [0_u8; 64];
+    let mut ends = [-1_i32; 2];
+    // SAFETY: a write of the buffer's 64 bytes; pipe2 fills the array.
+    if unsafe { libc::write(fd, buf.as_ptr().cast(), 64) } != 64
+        || unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0
+    {
+        return Err(os("the file or the pipe"));
+    }
+    // SAFETY: new descriptors this process owns.
+    let pipe = unsafe { [OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])] };
+    let us = UnixStream::pair().map_err(|e| format!("a Unix stream pair: {e}"))?;
+    let ud = std::os::unix::net::UnixDatagram::pair()
+        .map_err(|e| format!("a Unix datagram pair: {e}"))?;
+    let lst = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("a loopback TCP listener: {e}"))?;
+    let tc = std::net::TcpStream::connect(lst.local_addr().map_err(|e| e.to_string())?)
+        .map_err(|e| format!("a loopback TCP connect: {e}"))?;
+    let (ts, _) = lst
+        .accept()
+        .map_err(|e| format!("a loopback TCP accept: {e}"))?;
+    let send = |to: i32, from: i32, rb: &mut [u8; 64]| {
+        // SAFETY: a write and a read of 64 bytes with buffers of 64.
+        unsafe {
+            libc::write(to, buf.as_ptr().cast(), 64) == 64
+                && libc::recv(from, rb.as_mut_ptr().cast(), 64, libc::MSG_WAITALL) == 64
+        }
+    };
+    for i in 0..iterations {
+        let ok = |what: &str, good: bool| {
+            if good {
+                Ok(())
+            } else {
+                Err(os(&format!("iteration {i}: {what}")))
+            }
+        };
+        meta_files(i, &names, fd, out, &pipe)?;
+        ok(
+            "unix stream",
+            send(us.0.as_raw_fd(), us.1.as_raw_fd(), &mut rb),
+        )?;
+        ok(
+            "unix datagram",
+            send(ud.0.as_raw_fd(), ud.1.as_raw_fd(), &mut rb),
+        )?;
+        ok("tcp", send(tc.as_raw_fd(), ts.as_raw_fd(), &mut rb))?;
+    }
+    let _ = std::fs::remove_file(&dst);
+    Ok(())
+}
+
+/// One iteration of [`meta_loop`]'s file calls: `names` are the file, its
+/// rename's target, the hard link, the symlink, the directory, the FIFO and
+/// the xattr; `fd` is the file open, `out` the copies' destination.
+fn meta_files(
+    i: u64,
+    names: &[std::ffi::CString; 7],
+    fd: i32,
+    out: i32,
+    pipe: &[OwnedFd; 2],
+) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    let [file_a, file_b, hard, soft, dir, fifo, xattr] = names;
+    let ok = |what: &str, good: bool| {
+        if good {
+            Ok(())
+        } else {
+            Err(format!(
+                "iteration {i}: {what}: {}",
+                std::io::Error::last_os_error()
+            ))
+        }
+    };
+    let buf = [b'x'; 1];
+    let null = std::ptr::null_mut::<libc::loff_t>();
+    let (mut off_in, mut off_out): (libc::loff_t, libc::loff_t) = (0, 0);
+    // SAFETY: plain system calls on paths and descriptors this process
+    // owns, with buffers and offsets that live across each call.
+    unsafe {
+        ok(
+            "rename",
+            libc::rename(file_a.as_ptr(), file_b.as_ptr()) == 0,
+        )?;
+        ok(
+            "rename back",
+            libc::rename(file_b.as_ptr(), file_a.as_ptr()) == 0,
+        )?;
+        ok("link", libc::link(file_a.as_ptr(), hard.as_ptr()) == 0)?;
+        ok("unlink", libc::unlink(hard.as_ptr()) == 0)?;
+        ok(
+            "symlink",
+            libc::symlink(file_a.as_ptr(), soft.as_ptr()) == 0,
+        )?;
+        ok("unlink", libc::unlink(soft.as_ptr()) == 0)?;
+        ok("mkdir", libc::mkdir(dir.as_ptr(), 0o755) == 0)?;
+        ok("rmdir", libc::rmdir(dir.as_ptr()) == 0)?;
+        ok(
+            "mknod",
+            libc::mknod(fifo.as_ptr(), libc::S_IFIFO | 0o644, 0) == 0,
+        )?;
+        ok("unlink", libc::unlink(fifo.as_ptr()) == 0)?;
+        ok("ftruncate", libc::ftruncate(fd, 64) == 0)?;
+        ok("fallocate", libc::fallocate(fd, 0, 0, 64) == 0)?;
+        ok("fchmod", libc::fchmod(fd, 0o644) == 0)?;
+        ok(
+            "fsetxattr",
+            libc::fsetxattr(fd, xattr.as_ptr(), buf.as_ptr().cast(), 1, 0) == 0,
+        )?;
+        ok("fremovexattr", libc::fremovexattr(fd, xattr.as_ptr()) == 0)?;
+        ok("fsync", libc::fsync(fd) == 0)?;
+        ok("fdatasync", libc::fdatasync(fd) == 0)?;
+        ok(
+            "copy_file_range",
+            libc::copy_file_range(fd, &raw mut off_in, out, &raw mut off_out, 64, 0) == 64,
+        )?;
+        off_in = 0;
+        ok(
+            "sendfile",
+            libc::sendfile(out, fd, &raw mut off_in, 64) == 64,
+        )?;
+        off_in = 0;
+        ok(
+            "splice in",
+            libc::splice(fd, &raw mut off_in, pipe[1].as_raw_fd(), null, 64, 0) == 64,
+        )?;
+        ok(
+            "splice out",
+            libc::splice(pipe[0].as_raw_fd(), null, out, &raw mut off_out, 64, 0) == 64,
+        )?;
+    }
+    Ok(())
 }
 
 /// `--root CMD...`: says `parked`, waits for one byte on stdin, then
@@ -1132,25 +1314,39 @@ fn program_stats(
     Ok(m)
 }
 
+/// The metadata loop of the attribution (bn-2u2m), not timed for the
+/// verdict: its limit is not judged.
+const META: Spec = Spec {
+    name: "metadata and sends x20k",
+    work: Work::Loop("meta", 20_000),
+    enrolled: false,
+    limit: SYSCALL_LIMIT,
+};
+/// Runs of [`META`] in the attribution, each reported on its own.
+const META_RUNS: usize = 5;
+
 /// After the timed blocks, untimed: the service on and the kernel's BPF
 /// run-time statistics enabled (`BPF_ENABLE_STATS`), one run of each
-/// unrelated read/write loop; prints, for each sensor program that ran,
-/// its calls and its own time per call and per loop iteration. The
-/// statistics time a program's body, not the trampoline or LSM dispatch
-/// around it: the loop's added time less their sum is that dispatch.
-/// Reported only; nothing is judged on it.
+/// unrelated read/write loop and [`META_RUNS`] of [`META`]; prints, for
+/// each sensor program that ran, its calls and its own time per call and
+/// per loop iteration. The statistics time a program's body, not the
+/// trampoline or LSM dispatch around it: the loop's added time less their
+/// sum is that dispatch. Reported only; nothing is judged on it.
 fn attribute(names: &[String]) -> Result<(), String> {
+    lo_up()?; // META's TCP connection is on loopback, which the guest boots down
     let svc = start_service(BLOCKS)?;
     let stats = aya::sys::enable_stats(aya::sys::Stats::RunTime)
         .map_err(|e| format!("enable BPF run-time statistics: {e}"))?;
     println!("attribution (BPF_ENABLE_STATS on, service on, untimed for the verdict):");
-    for spec in SPECS.iter().filter(|s| !s.enrolled) {
-        let Work::Loop(kind, n) = spec.work else {
+    let loops = SPECS
+        .iter()
+        .filter(|s| !s.enrolled && matches!(s.work, Work::Loop(k, _) if k != "getppid"))
+        .map(|s| (s, String::new()))
+        .chain((1..=META_RUNS).map(|r| (&META, format!(" (run {r} of {META_RUNS})"))));
+    for (spec, run) in loops {
+        let Work::Loop(_, n) = spec.work else {
             continue;
         };
-        if kind == "getppid" {
-            continue;
-        }
         let before = program_stats(names)?;
         let s = sample(spec, Some(&svc))?;
         let after = program_stats(names)?;
@@ -1164,11 +1360,12 @@ fn attribute(names: &[String]) -> Result<(), String> {
         rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         let total: u64 = rows.iter().map(|r| r.1).sum();
         println!(
-            "  {}: loop CPU {} ({:.1} ns per iteration, with stats on); sensor programs' own time {:.1} ns per iteration",
+            "  {}{run}: loop CPU {} ({:.1} ns per iteration, with stats on); sensor programs' own time {:.1} ns per iteration; guest load {}",
             spec.name,
             ms(s.judged),
             s.judged as f64 / n as f64,
-            total as f64 / n as f64
+            total as f64 / n as f64,
+            loadavg()
         );
         for (name, t, c) in rows {
             println!(
@@ -1181,6 +1378,36 @@ fn attribute(names: &[String]) -> Result<(), String> {
     }
     drop(stats);
     stop_service(svc, BLOCKS)
+}
+
+/// Brings the guest's loopback interface up (it boots down), as
+/// `tests/guest_effects.rs` does.
+fn lo_up() -> Result<(), String> {
+    let os = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    // SAFETY: a socket for the interface ioctls, owned below.
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if s < 0 {
+        return Err(os("socket for lo"));
+    }
+    // SAFETY: a new descriptor this process owns.
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    // SAFETY: ifreq is plain data.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, b) in ifr.ifr_name.iter_mut().zip(b"lo\0") {
+        *d = b.cast_signed();
+    }
+    // SAFETY: SIOCGIFFLAGS and SIOCSIFFLAGS read and write a live ifreq.
+    unsafe {
+        use std::os::fd::AsRawFd as _;
+        if libc::ioctl(s.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut ifr) != 0 {
+            return Err(os("SIOCGIFFLAGS lo"));
+        }
+        ifr.ifr_ifru.ifru_flags |= 1; // IFF_UP
+        if libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const ifr) != 0 {
+            return Err(os("SIOCSIFFLAGS lo"));
+        }
+    }
+    Ok(())
 }
 
 /// Prints the table and judges each workload against its threshold.
