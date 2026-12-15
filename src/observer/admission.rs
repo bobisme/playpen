@@ -2249,9 +2249,10 @@ impl Admission {
             return;
         };
         // Latched: the record was kept (not dropped by the journal's bound
-        // or a failure) and is on disk. The response goes on either way.
-        let kept = t.c.respond(slot, &evidence);
-        let latched = t.c.sync(slot) && kept;
+        // or a failure) and is on disk, with every record admitted before
+        // it, of every run (bn-314e review S4). The response goes on either
+        // way.
+        let latched = t.c.latch_evidence(slot, &evidence);
         let cg = respond::Cgroup {
             dir: obs.fds[0].as_fd(),
             freeze: obs.fds[1].as_fd(),
@@ -2358,7 +2359,8 @@ impl Admission {
     ///
     /// For each run in turn, by slot: the events admitted to it so far are
     /// judged first (a violation among them is responded to as one); then
-    /// the stop's record ([`Collector::stop_run`]) is journaled and synced,
+    /// the stop's record ([`Collector::latch_stop`]) is journaled and synced,
+    /// with every record admitted before it, of every run,
     /// so the run reads incomplete with the stop as its reason
     /// (`stopped`) whatever comes after; the launcher, when the run has a
     /// connection, is told `RESPONDING stopped`; and the response runs
@@ -2528,9 +2530,9 @@ impl Admission {
         };
         let id = run.id;
         let unjudged = undrained && run.observed.is_some() && on_stop != respond::OnStop::Unmarked;
-        // The stop first, durable before anything is done (9.5).
-        let kept = c.stop_run(slot, unjudged);
-        let latched = c.sync(slot) && kept;
+        // The stop first, durable before anything is done (9.5), with every
+        // record admitted before it.
+        let latched = c.latch_stop(slot, unjudged);
         if let Some(obs) = run.observed.as_mut() {
             obs.responded = true;
             c.watch(slot, false);
@@ -2607,8 +2609,7 @@ impl Admission {
             return;
         };
         let id = run.id;
-        let kept = c.stop_run(slot, false);
-        let latched = c.sync(slot) && kept;
+        let latched = c.latch_stop(slot, false);
         c.status_line(&format!(
             "STOP-DEFERRED admitted={id} slot={slot} latched={}",
             u8::from(latched)

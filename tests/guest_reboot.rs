@@ -382,7 +382,8 @@ fn after_the_reset() {
         kinds(&s)
     );
     // The writes the service synced before the reset (its journal is
-    // synced per batch, so some of the last may be gone).
+    // synced at most every 50 ms at a flush, so some of the last may be
+    // gone).
     show(&format!(
         "boot 2: run {run}'s journal holds {} of the root's 6 writes",
         writes_to(&s, ino)

@@ -2466,3 +2466,220 @@ fn a_finish_with_an_open_run_is_not_exit_ok() {
     let lines = status_lines(&cfg);
     assert_eq!(lines.last().map(String::as_str), Some("EXIT open runs=1"));
 }
+
+/// bn-314e: a flush writes the buffer at once but syncs a journal at most
+/// once per `sync_every`; a sync on request syncs at once, and a sync with
+/// nothing written since the last is not made. A sync at every flush (2–4
+/// ms each in the guest) held the collector to about 100,000 records a
+/// second.
+#[test]
+fn a_flush_writes_at_once_and_syncs_at_most_once_per_interval() {
+    let dir = tmpdir("sync-every");
+    let mut cfg = config(&dir);
+    cfg.sync_every = std::time::Duration::from_secs(3600);
+    let mut j = start(&cfg);
+    let run = RunId(31);
+    j.create(run).unwrap_or_else(|e| panic!("{e}"));
+    let n = events(&mut j, run, 200);
+    j.flush_due();
+    assert_eq!(j.syncs(), 0, "no sync within the interval");
+    assert_eq!(
+        count(&read(&j, run), Kind::Event),
+        n,
+        "every record written"
+    );
+    assert!(j.sync(run));
+    assert_eq!(j.syncs(), 1, "a sync on request");
+    assert!(j.sync(run));
+    j.flush_due();
+    assert_eq!(j.syncs(), 1, "nothing written since: no sync");
+    // With the interval run out, the check's flush syncs.
+    let dir2 = tmpdir("sync-every-due");
+    let mut cfg2 = config(&dir2);
+    cfg2.sync_every = std::time::Duration::ZERO;
+    let mut j2 = start(&cfg2);
+    j2.create(run).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j2, run, 10);
+    j2.flush_due();
+    assert_eq!(j2.syncs(), 1, "the interval passed: synced");
+    j2.flush_due();
+    assert_eq!(j2.syncs(), 1, "nothing written since: no sync");
+}
+
+/// The gap a failure gave `run`'s journal, and its events on disk.
+fn failure_gap(j: &Journals, run: RunId) -> (Gap, u64) {
+    let scan = read(j, run);
+    assert_eq!(scan.defect, None, "run {run}");
+    let gap = scan
+        .records
+        .iter()
+        .find_map(Record::gap)
+        .unwrap_or_else(|| panic!("no gap in {:?}", kinds(&scan)));
+    (gap, count(&scan, Kind::Event))
+}
+
+/// bn-314e review S3: at a failure, the journal whose own `fsync` failed
+/// is cut back to its last sync and counts what it cut, and a healthy
+/// journal is written and synced once and keeps every record: those it
+/// had synced, those written and not synced, and those still in its buffer
+/// (a violation's event among them).
+#[test]
+fn at_a_failure_only_the_failed_journal_is_cut_and_a_healthy_one_keeps_its_records() {
+    let dir = tmpdir("unsynced");
+    let mut cfg = config(&dir);
+    cfg.sync_every = std::time::Duration::from_secs(3600);
+    let mut j = start(&cfg);
+    let (bad, good) = (RunId(41), RunId(42));
+    j.create(good).unwrap_or_else(|e| panic!("{e}"));
+    let synced = events(&mut j, good, 5);
+    assert!(j.sync(good));
+    let synced_len = file_len(&j, good);
+    let written = events(&mut j, good, 200);
+    // A pipe takes the write and refuses the `fsync` (EINVAL).
+    let (_reader, writer) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+    j.adopt(bad, File::from(writer));
+    let bad_written = events(&mut j, bad, 7);
+    j.flush_due();
+    assert_eq!(j.failure(), None, "no sync within the interval");
+    assert!(
+        file_len(&j, good) > synced_len,
+        "the later records were written"
+    );
+    let buffered = events(&mut j, good, 3);
+    assert!(!j.sync(bad));
+    assert_eq!(
+        j.failure().map(|f| (f.op, f.run)),
+        Some((Op::Fsync, Some(bad)))
+    );
+    let lines = status_lines(&cfg);
+    assert!(
+        !lines.iter().any(|l| l.starts_with("KEEP-FAIL")),
+        "{lines:?}"
+    );
+    let closure = j.close(good, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        !closure.complete,
+        "a run open at a failure closes incomplete"
+    );
+    assert_eq!(closure.dropped, 0);
+    let (gap, on_disk) = failure_gap(&j, good);
+    assert_eq!(gap.reason, GapReason::JOURNAL_FAILED);
+    assert_eq!(gap.count, 0, "the healthy journal lost nothing");
+    assert_eq!(
+        on_disk,
+        synced + written + buffered,
+        "the healthy journal keeps its synced, written and buffered records"
+    );
+    let closure = j.close(bad, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!closure.complete);
+    assert_eq!(
+        closure.dropped, bad_written,
+        "the failed journal's written, unsynced records are counted"
+    );
+    let lines = status_lines(&cfg);
+    assert!(
+        lines.contains(&format!("GAP run={good} reason=journal-failed dropped=0")),
+        "{lines:?}"
+    );
+}
+
+/// bn-314e review S3: a failure of a file that is no open journal (here
+/// another run's registration) cuts no journal: each open journal is
+/// written and synced, keeps every record, and still reads incomplete.
+#[test]
+fn a_failure_of_another_file_costs_an_open_journal_none_of_its_records() {
+    let dir = tmpdir("other-file");
+    let mut cfg = config(&dir);
+    cfg.sync_every = std::time::Duration::from_secs(3600);
+    let mut j = start(&cfg);
+    let (good, other) = (RunId(43), RunId(44));
+    j.create(good).unwrap_or_else(|e| panic!("{e}"));
+    let written = events(&mut j, good, 200);
+    j.flush_due();
+    let buffered = events(&mut j, good, 3);
+    WHOLE_FAULT.with(|f| f.set(Some(("write", None, libc::EIO))));
+    let refused = j.put_registration(other, b"registration");
+    WHOLE_FAULT.with(|f| f.set(None));
+    assert!(refused.is_err());
+    assert_eq!(
+        j.failure().map(|f| (f.op, f.run)),
+        Some((Op::Write, Some(other)))
+    );
+    let closure = j.close(good, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!closure.complete);
+    assert_eq!(closure.dropped, 0);
+    let (gap, on_disk) = failure_gap(&j, good);
+    assert_eq!(gap.reason, GapReason::JOURNAL_FAILED);
+    assert_eq!(gap.count, 0);
+    assert_eq!(on_disk, written + buffered, "every record is kept");
+}
+
+/// Review of bn-314e: a journal's own record, a close, a release and the
+/// finish sync at once, however long `sync_every` is. A pipe takes the
+/// write and refuses the `fsync` (`EINVAL`): a sync that was made shows as
+/// the journals' failure, and one left to wait for the interval does not.
+/// The close's own record is counted on a file, after everything before it
+/// was synced.
+#[test]
+fn an_own_record_a_close_a_release_and_the_finish_sync_at_once_within_the_interval() {
+    const RUN: RunId = RunId(61);
+    let piped = |name: &str| {
+        let dir = tmpdir(name);
+        let mut cfg = config(&dir);
+        cfg.sync_every = std::time::Duration::from_secs(3600);
+        let mut j = start(&cfg);
+        let (r, w) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+        j.adopt(RUN, File::from(w));
+        events(&mut j, RUN, 3);
+        j.flush_due();
+        assert_eq!(
+            j.failure(),
+            None,
+            "{name}: a flush within the interval synced"
+        );
+        (dir, j, r)
+    };
+    let refused =
+        |f: Option<Failure>| f.map(|f| (f.op, f.errno)) == Some((Op::Fsync, libc::EINVAL));
+
+    let (_dir, mut j, _reader) = piped("at-once-own");
+    let gap = Gap {
+        reason: GapReason::REFUSED,
+        count: 1,
+    };
+    j.gap(RUN, gap).unwrap_or_else(|e| panic!("{e}"));
+    assert!(refused(j.failure()), "a gap was not synced at once");
+
+    let (_dir, mut j, _reader) = piped("at-once-close");
+    let closure = j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        refused(j.failure()),
+        "a close did not sync the run's records"
+    );
+    assert!(!closure.complete);
+
+    let (_dir, mut j, _reader) = piped("at-once-release");
+    assert!(j.release(RUN).is_err(), "a release did not sync");
+    assert!(refused(j.failure()));
+
+    let (_dir, j, _reader) = piped("at-once-finish");
+    assert!(
+        refused(j.finish().err()),
+        "the finish did not sync an open run's records"
+    );
+
+    // The close's own record, with nothing before it left to sync.
+    let dir = tmpdir("at-once-close-record");
+    let mut cfg = config(&dir);
+    cfg.sync_every = std::time::Duration::from_secs(3600);
+    let mut j = start(&cfg);
+    j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, RUN, 3);
+    assert!(j.sync(RUN));
+    let before = j.syncs();
+    let closure = j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(closure.complete);
+    assert_eq!(j.syncs(), before + 1, "the close record was not synced");
+}

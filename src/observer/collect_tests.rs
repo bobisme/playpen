@@ -3744,8 +3744,7 @@ fn a_full_journal_keeps_the_violation_and_the_response() {
         "every event is judged"
     );
     let line = "violation seq=1000 kind=1 rule=file.write pidfs=99 ts=1000 detect_us=1";
-    assert!(c.respond(1, line), "the violation was dropped");
-    assert!(c.sync(1));
+    assert!(c.latch_evidence(1, line), "the violation was dropped");
     assert!(c.respond(1, "freeze status=confirmed"));
     assert!(c.sync(1));
     let s = read(&c, 31);
@@ -3910,4 +3909,207 @@ fn the_stops_drain_reads_every_record_reserved_before_it() {
         issued.len(),
         "an event was not read"
     );
+}
+
+/// bn-314e: a batch reads each run's sequence counter once (a map lookup,
+/// a system call, on a live sensor), not once a record; the counter read
+/// after the batch was taken from the ring is at or above every genuine
+/// number in it, so a forgery beyond the counter in the same batch is
+/// still rejected, and every genuine record admitted.
+#[test]
+fn a_batch_reads_each_runs_counter_once_and_still_rejects_a_forgery() {
+    struct Counted(Fake, std::cell::Cell<u64>);
+    impl Source for Counted {
+        fn next_record(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {
+            self.0.next_record(f)
+        }
+        fn counters(&self, slot: u64) -> io::Result<RunCounters> {
+            self.1.set(self.1.get() + 1);
+            self.0.counters(slot)
+        }
+        fn misses(&self) -> io::Result<Vec<Misses>> {
+            self.0.misses()
+        }
+        fn fown_lost(&self) -> io::Result<u64> {
+            self.0.fown_lost()
+        }
+        fn positions(&self) -> RingPositions {
+            self.0.positions()
+        }
+        fn epoch(&self) -> u64 {
+            self.0.epoch()
+        }
+        fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>> {
+            self.0.closure(slot, holder)
+        }
+    }
+    let dir = tmpdir("ctronce");
+    let mut src = Counted(Fake::default(), std::cell::Cell::new(0));
+    let mut c = with_run(&dir, Config::default(), &mut src.0, 1, 11);
+    let good = src.0.writes(1, 200);
+    let forged = good[199] + 1;
+    src.0.put(1, forged);
+    assert_eq!(c.fill(&mut src, 256), 201);
+    let before = src.1.get();
+    assert_eq!(c.process(&src, 256, Instant::now()), 201);
+    assert_eq!(src.1.get() - before, 1, "one counter read for the batch");
+    let t = Instant::now();
+    closed(&mut c, &mut src.0, 1, t);
+    let j = read(&c, 11);
+    assert_eq!(events(&j), good);
+    assert_eq!(rejects(&j), [(Reject::BeyondCounter, forged)]);
+    assert!(!close_of(&j).complete);
+}
+
+/// A collector whose journals sync at a flush at most once an hour, with
+/// runs 11 and 12 on slots 1 and 2, each with `n` events written to its
+/// journal and not synced.
+fn with_unsynced_runs(dir: &TestDir, src: &mut Fake, n: u64) -> Collector {
+    let mut cfg = JournalConfig::new(dir.path.clone(), dir.logs.join("status.log"));
+    cfg.reserve_bytes = 16 * 1024;
+    cfg.flush_bytes = 4096;
+    cfg.sync_every = Duration::from_secs(3600);
+    let j = Journals::start(cfg).unwrap_or_else(|e| panic!("start: {e}"));
+    let mut c = Collector::new(EPOCH, j, Config::default(), &src.misses).expect("collector");
+    register(&mut c, src, 1, 11, 0);
+    register(&mut c, src, 2, 12, 0);
+    for slot in [1, 2] {
+        src.writes(slot, n);
+    }
+    c.poll(src, Instant::now());
+    c
+}
+
+/// A pipe in place of run `id`'s journal: it takes the write and refuses
+/// the `fsync` (EINVAL), so a sync that was made shows as the journals'
+/// failure. The reader is returned, to keep the pipe open.
+fn piped(c: &mut Collector, id: u64) -> std::os::fd::OwnedFd {
+    let (reader, writer) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+    c.journals.adopt(RunId(id), std::fs::File::from(writer));
+    reader
+}
+
+/// bn-314e review S4: a response begins with every admitted record of every
+/// run on disk. Latching the evidence of run 11, or the stop's record,
+/// syncs each journal that holds a record not yet synced, one `fsync`
+/// each, and a journal with nothing new is not synced again. A journal of
+/// another run that cannot be synced leaves the evidence not latched.
+#[test]
+fn a_response_begins_with_every_journals_records_synced() {
+    let dir = tmpdir("latchall");
+    let mut src = Fake::default();
+    let mut c = with_unsynced_runs(&dir, &mut src, 50);
+    let before = c.journals().syncs();
+    assert!(c.latch_evidence(1, "violation evidence"));
+    assert_eq!(
+        c.journals().syncs() - before,
+        2,
+        "the evidence's journal and the other run's unsynced journal"
+    );
+    assert_eq!(
+        events(&read(&c, 12)).len(),
+        50,
+        "the other run's records are on disk"
+    );
+    src.writes(2, 10);
+    c.poll(&mut src, Instant::now());
+    let before = c.journals().syncs();
+    assert!(c.latch_stop(1, false));
+    assert_eq!(c.journals().syncs() - before, 2, "the stop's and run 12's");
+    let before = c.journals().syncs();
+    assert!(c.latch_stop(2, false));
+    assert_eq!(c.journals().syncs() - before, 1, "only run 12's is new");
+
+    let dir = tmpdir("latchall-pipe");
+    let mut src = Fake::default();
+    let mut c = with_unsynced_runs(&dir, &mut src, 5);
+    let _reader = piped(&mut c, 12);
+    src.writes(2, 5);
+    c.poll(&mut src, Instant::now());
+    assert_eq!(c.journals().failure(), None, "no sync within the interval");
+    assert!(
+        !c.latch_evidence(1, "violation evidence"),
+        "latched though run 12's records were not synced"
+    );
+    assert_eq!(
+        c.journals().failure().map(|f| (f.op, f.run)),
+        Some((journal::Op::Fsync, Some(RunId(12))))
+    );
+}
+
+/// bn-314e review S5: the evidence of a violation and the stop's record
+/// are latched only once synced. With the run's own journal a pipe that
+/// refuses the `fsync`, neither reads latched, and the refused sync is the
+/// journals' failure: a latch that left the record to a later flush would
+/// read latched.
+#[test]
+fn the_evidence_and_the_stop_record_are_latched_only_once_synced() {
+    for stop in [false, true] {
+        let dir = tmpdir(if stop { "latch-stop" } else { "latch-evidence" });
+        let mut src = Fake::default();
+        let mut c = with_unsynced_runs(&dir, &mut src, 0);
+        let _reader = piped(&mut c, 11);
+        let latched = if stop {
+            c.latch_stop(1, false)
+        } else {
+            c.latch_evidence(1, "violation evidence")
+        };
+        assert!(!latched, "stop {stop}: latched with no sync");
+        assert_eq!(
+            c.journals().failure().map(|f| (f.op, f.run)),
+            Some((journal::Op::Fsync, Some(RunId(11)))),
+            "stop {stop}"
+        );
+    }
+    // On a file that syncs, both are latched and on disk.
+    let dir = tmpdir("latch-file");
+    let mut src = Fake::default();
+    let mut c = with_unsynced_runs(&dir, &mut src, 0);
+    assert!(c.latch_evidence(1, "violation evidence"));
+    assert!(c.latch_stop(1, false));
+    let kinds: Vec<Kind> = read(&c, 11).records.iter().map(|r| r.kind).collect();
+    assert!(kinds.ends_with(&[Kind::Respond, Kind::Stop]), "{kinds:?}");
+}
+
+/// bn-314e review S5: a step of a response is journaled only once the
+/// response was latched. A step before the latch appends nothing and reads
+/// dropped, so a response that left out its latch (the evidence appended as
+/// a plain step) reads `latched=0` with every step dropped: the guest
+/// suites' `latched=1 synced=1 dropped=0` then fails.
+#[test]
+fn a_step_is_journaled_only_once_its_response_is_latched() {
+    let dir = tmpdir("step-latch");
+    let mut src = Fake::default();
+    let mut c = with_unsynced_runs(&dir, &mut src, 0);
+    assert!(
+        !c.respond(1, "violation evidence"),
+        "a step before the latch"
+    );
+    assert!(!c.respond(2, "freeze status=confirmed"));
+    assert!(c.latch_evidence(1, "violation evidence"));
+    assert!(c.respond(1, "freeze status=confirmed"));
+    assert!(
+        !c.respond(2, "freeze status=confirmed"),
+        "run 12 has no response"
+    );
+    assert!(c.latch_stop(2, false));
+    assert!(c.respond(2, "freeze status=confirmed"));
+    assert!(c.sync(1) && c.sync(2));
+    let steps = |id: u64| -> Vec<Vec<u8>> {
+        read(&c, id)
+            .records
+            .iter()
+            .filter(|r| r.kind == Kind::Respond)
+            .map(|r| r.payload.clone())
+            .collect()
+    };
+    assert_eq!(
+        steps(11),
+        [
+            b"violation evidence".to_vec(),
+            b"freeze status=confirmed".to_vec()
+        ]
+    );
+    assert_eq!(steps(12), [b"freeze status=confirmed".to_vec()]);
 }

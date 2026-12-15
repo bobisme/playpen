@@ -25,9 +25,21 @@
 //! [`Journals`] writes the journals of one service, one file per run in one
 //! directory (plan §14.14, §14.15):
 //!
-//! - Records are buffered and written at each flush, and every flush ends
-//!   with `fsync`. A journal's file and the directory entry are synced when
-//!   the journal is created.
+//! - Records are buffered and written when the buffer reaches
+//!   [`Config::flush_bytes`] and at each collector check, and a journal is
+//!   synced (`fsync`) at most once per [`Config::sync_every`] there
+//!   (bn-314e): a sync took 2–4 ms in the guest, and one at every flush
+//!   held the collector to about 100,000 records a second while a run
+//!   filled the ring at 3 million. A sync on request ([`Journals::sync`],
+//!   the response's evidence), a close, the journal's own records, a
+//!   release and the finish write and sync at once. What is durable is
+//!   what the last successful sync covered. At a failure the journal whose
+//!   own write or `fsync` failed is cut back to it, and the records written
+//!   or buffered after it count as dropped; every other open journal is
+//!   written and synced once first, and keeps what that sync made durable
+//!   (bn-314e review S3), so a failure of another file costs a healthy
+//!   journal none of its records. A journal's file and the directory entry
+//!   are synced when the journal is created.
 //! - [`Journals::resume`] reopens the journal of a run the writer did not
 //!   close, cuts the tail after the last good record and appends
 //!   [`Kind::Resume`] with the number of bytes cut. A resumed run never
@@ -92,9 +104,11 @@
 //!   way (`run-<id>.answered`, [`Journals::put_answered`]), so a later
 //!   start does not respond again (review S3 of bn-1yt3).
 //! - A journal failure is sticky. After any failed write, `fsync`,
-//!   truncation, create or directory sync, every open journal is cut back
-//!   to its last synced record and gets a gap and [`Kind::JournalFail`];
-//!   later records are dropped, no run closes complete, no new run starts,
+//!   truncation, create or directory sync, every open journal gets a gap
+//!   and [`Kind::JournalFail`]: the journal whose own file failed is cut
+//!   back to its last synced record first, and each other one is written
+//!   and synced, and cut back only if that fails (`KEEP-FAIL`); the gap
+//!   counts what was cut. Later records are dropped, no run closes complete, no new run starts,
 //!   and [`Journals::finish`] returns the failure so the service exits
 //!   non-zero ([`Failure::EXIT_CODE`]).
 //!
@@ -113,7 +127,7 @@
 //!   records cycles over, and the status log cannot grow without bound.
 //!
 //! Status-log lines are ASCII words: the first names the event (`START`,
-//! `JOURNAL-FAIL`, `GAP`, `RESUME`, `UNRECORDED`, `RESERVE-RELEASED`,
+//! `JOURNAL-FAIL`, `GAP`, `RESUME`, `KEEP-FAIL`, `UNRECORDED`, `RESERVE-RELEASED`,
 //! `OVERFLOW`, `GAP-COALESCED`, `LATE-EVENT`, `RECORD-REFUSED`, and the
 //! collector's recovery lines `NO-JOURNAL`, `RECOVER-UNREADABLE`,
 //! `REGISTRATION-BAD`, `REGISTRATION-UNREADABLE`, `EPOCHLOST`,
@@ -762,13 +776,18 @@ pub struct Config {
     pub reserve_bytes: u64,
     /// The size bound of one run's journal.
     pub max_run_bytes: u64,
-    /// The buffer size at which an append flushes on its own.
+    /// The buffer size at which an append writes the buffer out on its
+    /// own.
     pub flush_bytes: usize,
+    /// The longest a journal's written records wait for a sync at a flush
+    /// that did not ask for one ([`Journals::flush_due`]); at most one sync
+    /// a journal in that time there.
+    pub sync_every: std::time::Duration,
 }
 
 impl Config {
     /// A configuration with the default sizes: a 256 KiB reserve, 64 MiB
-    /// per run, and a flush at 48 KiB.
+    /// per run, a write at 48 KiB and a sync at most every 50 ms.
     #[must_use]
     pub const fn new(dir: PathBuf, status_log: PathBuf) -> Self {
         Self {
@@ -777,6 +796,7 @@ impl Config {
             reserve_bytes: 256 * 1024,
             max_run_bytes: 64 * 1024 * 1024,
             flush_bytes: 48 * 1024,
+            sync_every: std::time::Duration::from_millis(50),
         }
     }
 }
@@ -824,7 +844,8 @@ impl std::error::Error for Error {}
 /// What happened to an appended record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appended {
-    /// It is in the buffer, to be written and synced at the next flush.
+    /// It is in the buffer, to be written at the next flush and synced
+    /// when that journal's sync is due or asked for.
     Buffered,
     /// It was dropped and counted (size bound, or after a failure).
     Dropped,
@@ -863,6 +884,10 @@ struct RunJournal {
     synced_len: u64,
     /// The journal sequence number after the last synced record.
     synced_jseq: u64,
+    /// Bytes written, synced or not: the file's length.
+    written_len: u64,
+    /// The last successful sync (or the journal's opening).
+    synced_at: std::time::Instant,
     /// The next journal sequence number.
     next_jseq: u64,
     /// Encoded records not yet written.
@@ -885,11 +910,13 @@ struct RunJournal {
 }
 
 impl RunJournal {
-    const fn new(file: File, len: u64, records: u64) -> Self {
+    fn new(file: File, len: u64, records: u64) -> Self {
         Self {
             file,
             synced_len: len,
             synced_jseq: records,
+            written_len: len,
+            synced_at: std::time::Instant::now(),
             next_jseq: records,
             buf: Vec::new(),
             dropped: 0,
@@ -905,7 +932,7 @@ impl RunJournal {
 
     /// The journal's length with its buffer.
     const fn size(&self) -> u64 {
-        self.synced_len + self.buf.len() as u64
+        self.written_len + self.buf.len() as u64
     }
 
     fn push(&mut self, run: RunId, kind: Kind, payload: &[u8]) {
@@ -913,25 +940,33 @@ impl RunJournal {
         self.next_jseq += 1;
     }
 
-    /// Writes and syncs the buffer.
-    fn write_out(&mut self) -> Result<(), (Op, io::Error)> {
-        if self.buf.is_empty() {
-            return Ok(());
+    /// Writes the buffer, and syncs the journal when `sync` is set and
+    /// something was written since the last sync. Returns whether it
+    /// synced.
+    fn write_out(&mut self, sync: bool) -> Result<bool, (Op, io::Error)> {
+        if !self.buf.is_empty() {
+            self.file.write_all(&self.buf).map_err(|e| (Op::Write, e))?;
+            self.written_len += self.buf.len() as u64;
+            self.buf.clear();
         }
-        self.file.write_all(&self.buf).map_err(|e| (Op::Write, e))?;
+        if !sync || self.synced_jseq == self.next_jseq {
+            return Ok(false);
+        }
         self.file.sync_all().map_err(|e| (Op::Fsync, e))?;
-        self.synced_len += self.buf.len() as u64;
+        self.synced_len = self.written_len;
         self.synced_jseq = self.next_jseq;
-        self.buf.clear();
-        Ok(())
+        self.synced_at = std::time::Instant::now();
+        Ok(true)
     }
 
-    /// Drops the buffer and cuts the file back to the last synced record.
-    /// Returns the number of records in the buffer.
+    /// Drops the buffer and cuts the file back to the last synced record:
+    /// a record written and not synced is not known to be on the disk.
+    /// Returns the number of records written or buffered since that sync.
     fn discard(&mut self) -> (u64, io::Result<()>) {
         let n = self.next_jseq - self.synced_jseq;
         self.buf.clear();
         self.next_jseq = self.synced_jseq;
+        self.written_len = self.synced_len;
         (n, self.file.set_len(self.synced_len))
     }
 }
@@ -1525,6 +1560,8 @@ pub struct Journals {
     closed: BTreeMap<RunId, bool>,
     /// `closed` in closing order, to forget the oldest.
     closed_order: VecDeque<RunId>,
+    /// Journal syncs made ([`Journals::syncs`]).
+    syncs: u64,
 }
 
 impl Journals {
@@ -1647,6 +1684,7 @@ impl Journals {
             runs: BTreeMap::new(),
             closed: BTreeMap::new(),
             closed_order: VecDeque::new(),
+            syncs: 0,
             cfg,
         };
         j.status(&format!(
@@ -1819,7 +1857,7 @@ impl Journals {
             return Ok(Appended::Dropped);
         }
         let room = TAIL_ROOM + if respond { 0 } else { respond_room(max) };
-        let size = j.synced_len + j.buf.len() as u64 + record_len(payload.len()) as u64;
+        let size = j.size() + record_len(payload.len()) as u64;
         if size + room > max {
             j.dropped += 1;
             if !j.bounded {
@@ -1829,7 +1867,7 @@ impl Journals {
         }
         j.push(run, kind, payload);
         if j.buf.len() >= flush_bytes {
-            self.flush_run(run);
+            self.flush_due_run(run);
         }
         Ok(Appended::Buffered)
     }
@@ -1925,6 +1963,23 @@ impl Journals {
         for run in runs {
             self.flush_run(run);
         }
+    }
+
+    /// Writes every open journal's buffer, and syncs each journal whose
+    /// last sync is [`Config::sync_every`] old or older (the collector's
+    /// check, bn-314e).
+    pub fn flush_due(&mut self) {
+        let runs: Vec<RunId> = self.runs.keys().copied().collect();
+        for run in runs {
+            self.flush_due_run(run);
+        }
+    }
+
+    /// The journal syncs made since start: each `fsync` of a journal's
+    /// file after a write, at a flush or on request.
+    #[must_use]
+    pub const fn syncs(&self) -> u64 {
+        self.syncs
     }
 
     /// Closes `run`'s journal. Every record of the run is written and
@@ -2560,14 +2615,33 @@ impl Journals {
     }
 
     fn flush_run(&mut self, run: RunId) {
+        self.write_run(run, true);
+    }
+
+    /// Writes `run`'s buffer; syncs it when its last sync is
+    /// [`Config::sync_every`] old.
+    fn flush_due_run(&mut self, run: RunId) {
+        let every = self.cfg.sync_every;
+        let due = self
+            .runs
+            .get(&run)
+            .is_some_and(|j| j.synced_at.elapsed() >= every);
+        self.write_run(run, due);
+    }
+
+    fn write_run(&mut self, run: RunId, sync: bool) {
         let Some(j) = self.runs.get_mut(&run) else {
             return;
         };
-        let Err((op, e)) = j.write_out() else {
-            return;
+        let (op, e) = match j.write_out(sync) {
+            Ok(synced) => {
+                self.syncs += u64::from(synced);
+                return;
+            }
+            Err(f) => f,
         };
         let first = self.failure.is_none();
-        self.fail(op, errno(&e), Some(run));
+        self.fail_at(op, errno(&e), Some(run), Some(run));
         if !first {
             // The first failure cut every journal back already.
             if let Some(j) = self.runs.get_mut(&run) {
@@ -2580,17 +2654,34 @@ impl Journals {
         }
     }
 
-    /// Records a failure: a status-log line, and on the first failure the
-    /// sticky state, the reserve released and every open journal cut back
-    /// and marked. Returns the sticky failure.
+    /// Records a failure of a file other than an open journal's (a
+    /// create, a read, a registration, a marker): a status-log line, and on
+    /// the first failure the sticky state, the reserve released and every
+    /// open journal marked ([`Journals::mark_failed`]). Returns the sticky
+    /// failure.
     fn fail(&mut self, op: Op, errno: i32, run: Option<RunId>) -> Error {
+        self.fail_at(op, errno, run, None)
+    }
+
+    /// [`Journals::fail`], with `broken` the run whose open journal's own
+    /// write or `fsync` failed, if one did.
+    fn fail_at(&mut self, op: Op, errno: i32, run: Option<RunId>, broken: Option<RunId>) -> Error {
         let who = run.map_or_else(String::new, |r| format!(" run={r}"));
         self.status(&format!("JOURNAL-FAIL op={} errno={errno}{who}", op.name()));
-        self.mark_failed(Failure { op, errno, run });
+        self.mark_failed(Failure { op, errno, run }, broken);
         Error::Failed(self.failure.unwrap_or(Failure { op, errno, run }))
     }
 
-    fn mark_failed(&mut self, failure: Failure) {
+    /// The first failure: the sticky state, the reserve released, and each
+    /// open journal given a gap and [`Kind::JournalFail`], synced. The
+    /// journal of `broken`, whose own file failed, is cut back to its last
+    /// sync and counts what it cut. Each other journal is written and
+    /// synced once first and keeps its records: a failure of another file
+    /// (another run's journal, the status log, a registration) does not
+    /// cost it records a sync can keep, a violation's event among them
+    /// (bn-314e review S3). Only if that write or sync fails is it cut too,
+    /// with a `KEEP-FAIL` line.
+    fn mark_failed(&mut self, failure: Failure, broken: Option<RunId>) {
         if self.failure.is_some() {
             return;
         }
@@ -2615,12 +2706,34 @@ impl Journals {
         };
         let max = self.cfg.max_run_bytes;
         let mut lines = Vec::new();
+        let mut synced = 0_u64;
         for (&run, j) in &mut self.runs {
-            let (count, cut) = j.discard();
+            let keep = if broken == Some(run) {
+                Err(None)
+            } else {
+                j.write_out(true).map_err(Some)
+            };
+            let count = match keep {
+                Ok(s) => {
+                    synced += u64::from(s);
+                    0
+                }
+                Err(e) => {
+                    if let Some((op, e)) = e {
+                        lines.push(format!(
+                            "KEEP-FAIL run={run} op={} errno={}",
+                            op.name(),
+                            errno(&e)
+                        ));
+                    }
+                    let (count, cut) = j.discard();
+                    if let Err(e) = cut {
+                        lines.push(format!("TRUNCATE-FAIL run={run} errno={}", errno(&e)));
+                    }
+                    count
+                }
+            };
             j.dropped += count;
-            if let Err(e) = cut {
-                lines.push(format!("TRUNCATE-FAIL run={run} errno={}", errno(&e)));
-            }
             j.gapped = true;
             lines.push(format!(
                 "GAP run={run} reason={} dropped={count}",
@@ -2632,18 +2745,22 @@ impl Journals {
             }
             j.push(run, Kind::Gap, &Gap { reason, count }.encode());
             j.push(run, Kind::JournalFail, &mark.encode());
-            if let Err((op, e)) = j.write_out() {
-                lines.push(format!(
-                    "UNRECORDED run={run} op={} errno={}",
-                    op.name(),
-                    errno(&e)
-                ));
-                let (_, cut) = j.discard();
-                if let Err(e) = cut {
-                    lines.push(format!("TRUNCATE-FAIL run={run} errno={}", errno(&e)));
+            match j.write_out(true) {
+                Ok(s) => synced += u64::from(s),
+                Err((op, e)) => {
+                    lines.push(format!(
+                        "UNRECORDED run={run} op={} errno={}",
+                        op.name(),
+                        errno(&e)
+                    ));
+                    let (_, cut) = j.discard();
+                    if let Err(e) = cut {
+                        lines.push(format!("TRUNCATE-FAIL run={run} errno={}", errno(&e)));
+                    }
                 }
             }
         }
+        self.syncs += synced;
         for line in lines {
             self.status(&line);
         }
@@ -2664,18 +2781,21 @@ impl Journals {
             .and_then(|()| self.status.sync_all());
         if let Err(e) = r {
             self.status_broken = true;
-            self.mark_failed(Failure {
-                op: Op::StatusLog,
-                errno: errno(&e),
-                run: None,
-            });
+            self.mark_failed(
+                Failure {
+                    op: Op::StatusLog,
+                    errno: errno(&e),
+                    run: None,
+                },
+                None,
+            );
         }
     }
 
     /// Takes `file` as the open journal of `run`, as if created: a test
     /// puts a descriptor that fails (a pipe) in a journal's place.
     #[cfg(test)]
-    fn adopt(&mut self, run: RunId, file: File) {
+    pub(in crate::observer) fn adopt(&mut self, run: RunId, file: File) {
         self.runs.insert(run, RunJournal::new(file, 0, 0));
     }
 }

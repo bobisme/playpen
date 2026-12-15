@@ -1055,6 +1055,24 @@ impl SeqSet {
 
 // ---- the collector ----
 
+/// The sequence counters read in one [`Collector::process`] call, by slot:
+/// `None` when the read failed.
+#[derive(Default)]
+struct Counters(Vec<(u64, Option<u64>)>);
+
+impl Counters {
+    /// Slot `slot`'s counter: the one read earlier in the call, or read
+    /// now.
+    fn seq(&mut self, src: &dyn Source, slot: u64) -> Option<u64> {
+        if let Some(&(_, seq)) = self.0.iter().find(|&&(s, _)| s == slot) {
+            return seq;
+        }
+        let seq = src.counters(slot).ok().map(|c| c.seq);
+        self.0.push((slot, seq));
+        seq
+    }
+}
+
 /// One registered slot.
 #[derive(Debug)]
 struct Slot {
@@ -1084,6 +1102,9 @@ struct Slot {
     /// The events admitted since the last [`Collector::take_watched`],
     /// while the run is watched ([`Collector::watch`]).
     watched: Option<Vec<Vec<u8>>>,
+    /// A response to the run was latched ([`Collector::latch_evidence`],
+    /// [`Collector::latch_stop`]): its steps may be journaled.
+    latched: bool,
 }
 
 /// A run whose response recovery tries again ([`Collector::recover_bounded`]).
@@ -1294,6 +1315,8 @@ pub struct Collector {
     pending_drops: u64,
     isolations: Vec<RunId>,
     stats: Stats,
+    /// [`Collector::behind`].
+    behind: bool,
 }
 
 /// Every program's misses, summed.
@@ -1333,6 +1356,7 @@ impl Collector {
             pending_drops: 0,
             isolations: Vec::new(),
             stats: Stats::default(),
+            behind: true,
         })
     }
 
@@ -1359,6 +1383,21 @@ impl Collector {
     #[must_use]
     pub const fn stats(&self) -> Stats {
         self.stats
+    }
+
+    /// The last [`Collector::poll`] turn ended at a bound with records left
+    /// in the ring (or none ran yet): the serving loop polls again without
+    /// waiting (bn-314e). The loop does not wait on the ring's descriptor
+    /// instead: the sensor's submit would wake the service from inside a
+    /// run task's tracing program, the scheduler tends to put a woken task
+    /// on the waker's CPU, and a service that preempts the run task there
+    /// and makes a system call the same program traces is skipped by the
+    /// kernel's recursion guard: a miss, charged to every open run. With
+    /// that wakeup one benchmark run in 22 closed incomplete on 7 misses
+    /// (docs/sandbox-plan.md §14.19).
+    #[must_use]
+    pub const fn behind(&self) -> bool {
+        self.behind
     }
 
     /// The runs open now: slot and run.
@@ -1501,6 +1540,7 @@ impl Collector {
                 isolated: false,
                 pidns,
                 watched: None,
+                latched: false,
             },
         );
         // The enrollment is a run's now, not a stray.
@@ -1596,19 +1636,29 @@ impl Collector {
 
     /// Admits or rejects up to `max` queued records. Returns how many were
     /// taken from the queue.
+    ///
+    /// A run's sequence counter is read once in a call, when its first
+    /// record is admitted, not once a record (bn-314e: a map lookup, a
+    /// system call, for each). Every queued record was read from the ring
+    /// before the call, and its number was taken before it was reserved
+    /// there; the counter only grows, so one read in the call is at or
+    /// above the number of every record of the run in the queue, and below
+    /// what a read for each later record could give: no record is admitted
+    /// that a read for each would reject.
     pub fn process(&mut self, src: &dyn Source, max: usize, now: Instant) -> usize {
         let mut n = 0;
+        let mut counters = Counters::default();
         while n < max {
             let Some(bytes) = self.queue.pop_front() else {
                 break;
             };
             n += 1;
-            self.admit(src, &bytes, now);
+            self.admit(src, &mut counters, &bytes, now);
         }
         n
     }
 
-    fn admit(&mut self, src: &dyn Source, bytes: &[u8], now: Instant) {
+    fn admit(&mut self, src: &dyn Source, counters: &mut Counters, bytes: &[u8], now: Instant) {
         let Ok(rec) = SensorRecord::decode(bytes) else {
             // fill queues only records that decode.
             self.pending_decoder += 1;
@@ -1625,7 +1675,7 @@ impl Collector {
             self.route_closed(&rec, bytes);
             return;
         }
-        let Ok(counter) = src.counters(rec.run).map(|c| c.seq) else {
+        let Some(counter) = counters.seq(src, rec.run) else {
             self.reject(rec.run, Reject::CounterRead, bytes);
             return;
         };
@@ -1886,8 +1936,21 @@ impl Collector {
 
     /// Appends one step of the response to the journal of the run on
     /// `slot` ([`Kind::Respond`]); whether it is in the journal's buffer,
-    /// to be written (not dropped by the size bound or a failure).
+    /// to be written (not dropped by the size bound or a failure). A step
+    /// is journaled only once the run's response was latched
+    /// ([`Collector::latch_evidence`], [`Collector::latch_stop`]); before
+    /// that nothing is appended and the step reads dropped, so a response
+    /// that skipped its latch reads `latched=0` with its steps dropped, and
+    /// its evidence is missing (bn-314e review S5).
     pub fn respond(&mut self, slot: u64, line: &str) -> bool {
+        if !self.open.get(&slot).is_some_and(|r| r.latched) {
+            return false;
+        }
+        self.append_respond(slot, line)
+    }
+
+    /// [`Collector::respond`] without the latch's check.
+    fn append_respond(&mut self, slot: u64, line: &str) -> bool {
         let Some(r) = self.open.get(&slot) else {
             return false;
         };
@@ -1898,12 +1961,58 @@ impl Collector {
         )
     }
 
+    /// Appends the evidence of a violation (the response's first
+    /// [`Kind::Respond`] record) to the journal of the run on `slot`, then
+    /// writes and syncs every open journal that holds a record not yet
+    /// synced ([`Collector::latch_all`]); whether it is latched: kept (not
+    /// dropped by the size bound or a failure) and on disk with every
+    /// record admitted before it, of every run. Call it before the response
+    /// acts (plan 9.5, bn-1yt3).
+    pub fn latch_evidence(&mut self, slot: u64, evidence: &str) -> bool {
+        self.mark_latched(slot);
+        let kept = self.append_respond(slot, evidence);
+        self.latch_all(slot) && kept
+    }
+
+    /// Appends the stop's record to the journal of the run on `slot`
+    /// ([`Collector::stop_run`]), then writes and syncs every open journal
+    /// that holds a record not yet synced; whether it is latched, as for
+    /// [`Collector::latch_evidence`]. Call it before the stop's response
+    /// acts (bn-3aka).
+    pub fn latch_stop(&mut self, slot: u64, unjudged: bool) -> bool {
+        self.mark_latched(slot);
+        let kept = self.stop_run(slot, unjudged);
+        self.latch_all(slot) && kept
+    }
+
+    /// The run on `slot` has a response from now on: its steps are
+    /// journaled ([`Collector::respond`]).
+    fn mark_latched(&mut self, slot: u64) {
+        if let Some(r) = self.open.get_mut(&slot) {
+            r.latched = true;
+        }
+    }
+
+    /// Writes and syncs every open journal that holds a record not yet
+    /// synced, one `fsync` each, so every admitted record is durable when a
+    /// response begins (bn-314e review S4: a journal's sync at a flush may
+    /// wait, and no check runs while a response does). Whether the run on
+    /// `slot` is open and no journal failed.
+    fn latch_all(&mut self, slot: u64) -> bool {
+        if !self.open.contains_key(&slot) {
+            return false;
+        }
+        self.journals.flush_all();
+        self.journals.failure().is_none()
+    }
+
     /// Appends the stop's record to the journal of the run on `slot`: a
     /// [`Kind::Stop`] holding [`journal::STOP_ENDED`], or with `unjudged`
     /// [`journal::STOP_UNJUDGED`], journaled before the stopping service
     /// ends the run (bn-3aka). Whether it is in the journal's buffer, to be
-    /// written.
-    pub fn stop_run(&mut self, slot: u64, unjudged: bool) -> bool {
+    /// written. The service appends it only through
+    /// [`Collector::latch_stop`].
+    fn stop_run(&mut self, slot: u64, unjudged: bool) -> bool {
         let Some(r) = self.open.get(&slot) else {
             return false;
         };
@@ -1932,8 +2041,9 @@ impl Collector {
     /// Accounts for the losses seen since the last check: records that did
     /// not decode and unattributed queue drops (every open run), each run's
     /// queue drops, sequence holes past the reorder window, recursion
-    /// misses (every open run) and each run's counters; then flushes the
-    /// journals.
+    /// misses (every open run) and each run's counters; then writes the
+    /// journals out, syncing each whose last sync is the journals'
+    /// `sync_every` old ([`Journals::flush_due`]).
     pub fn check(&mut self, src: &dyn Source, now: Instant) {
         self.unattributed();
         match src.misses() {
@@ -1957,7 +2067,7 @@ impl Collector {
                 Err(_) => self.gap(slot, gap::COUNTER_READ, 1),
             }
         }
-        self.journals.flush_all();
+        self.journals.flush_due();
     }
 
     fn unattributed(&mut self) {
@@ -2077,6 +2187,8 @@ impl Collector {
             checks: 0,
         };
         let mut unchecked = 0;
+        // Behind until this turn drains the ring.
+        self.behind = true;
         while turn.read < self.cfg.turn_records && started.elapsed() < self.cfg.turn_time {
             // No batch reads past the next check or the turn's end: a check
             // runs at or before every check_records records.
@@ -2096,6 +2208,7 @@ impl Collector {
                 // when it commits, within this turn's bounds or the next.
                 if src.positions().empty() {
                     turn.drained = true;
+                    self.behind = false;
                     break;
                 }
                 turn.busy += 1;
@@ -2805,6 +2918,7 @@ impl Collector {
                 isolated: false,
                 pidns: r.pidns,
                 watched: None,
+                latched: false,
             },
         );
     }

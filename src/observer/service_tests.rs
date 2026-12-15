@@ -735,3 +735,75 @@ fn the_service_ignores_sigpipe_whatever_it_inherited() {
         }
     );
 }
+
+/// A ring of `left` records of no run (they do not decode: counted, and
+/// charged to no open run, since none is), for the serving loop's wait.
+struct Backlog {
+    left: u64,
+    read: u64,
+}
+
+impl collect::Source for Backlog {
+    fn next_record(&mut self, f: &mut dyn FnMut(&[u8])) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
+        self.read += 1;
+        f(&[0_u8; 8]);
+        true
+    }
+    fn counters(&self, _slot: u64) -> std::io::Result<crate::observer::origin::RunCounters> {
+        Ok(crate::observer::origin::RunCounters::default())
+    }
+    fn misses(&self) -> std::io::Result<Vec<crate::observer::load::Misses>> {
+        Ok(Vec::new())
+    }
+    fn fown_lost(&self) -> std::io::Result<u64> {
+        Ok(0)
+    }
+    fn positions(&self) -> collect::RingPositions {
+        collect::RingPositions {
+            consumer: self.read,
+            producer: self.read + self.left,
+        }
+    }
+    fn epoch(&self) -> u64 {
+        1
+    }
+    fn closure(
+        &self,
+        _slot: u64,
+        _holder: u64,
+    ) -> std::io::Result<Option<crate::observer::origin::RunCounters>> {
+        Ok(None)
+    }
+}
+
+/// bn-314e: the serving loop does not wait while the collector's last turn
+/// ended at its bound with records left in the ring, and waits its idle
+/// time once a turn drained it. A 10 ms wait at every turn held the drain
+/// below the rate one run fills the ring at.
+#[test]
+fn the_serving_loop_waits_only_once_the_ring_is_drained() {
+    use crate::observer::journal::tests::{config, start, tmpdir};
+    let dir = tmpdir("serving-wait");
+    let cfg = collect::Config {
+        turn_records: 100,
+        ..collect::Config::default()
+    };
+    let mut c = Collector::new(1, start(&config(&dir)), cfg, &[]).expect("collector");
+    assert_eq!(serving_wait(&c), Duration::ZERO, "no turn has run yet");
+    let mut src = Backlog { left: 250, read: 0 };
+    let turn = c.poll(&mut src, Instant::now());
+    assert_eq!((turn.read, turn.drained), (100, false));
+    assert_eq!(serving_wait(&c), Duration::ZERO, "records are left");
+    c.poll(&mut src, Instant::now());
+    let turn = c.poll(&mut src, Instant::now());
+    assert!(turn.drained);
+    assert_eq!(serving_wait(&c), IDLE, "the ring is drained");
+    src.left = 1;
+    let turn = c.poll(&mut src, Instant::now());
+    assert_eq!((turn.read, turn.drained), (1, true));
+    assert_eq!(serving_wait(&c), IDLE);
+}

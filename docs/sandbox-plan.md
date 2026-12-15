@@ -1967,6 +1967,101 @@ Not done:
 
 **What this does not show.** A guest-root test is not proof against VMM or KVM exploitation. The guest ran as root and was refused what the slice tests; nothing here exercised a Firecracker or KVM bug. A VMM escape would hold the VMM's ID, its jail and its descriptors: `/dev/kvm`, the TAP, the images and the vsock sockets. Not run: the archive's tests on the host; serial floods beyond about 6 MiB (the VMM's 120 s limit at about 120 KB/s), vsock floods beyond 46 connections and TCP floods beyond 40; pasta and connection tracking under load; Rust, Node and shell workloads; VMM and broker crashes; malicious images or control messages; identity reuse; revocation of the vsock channel; inbound traffic; IPv6; the API socket and MMDS (both off); an item-by-item comparison with the upstream jailer; Ubuntu, Debian and Fedora themselves; host kernels other than 7.3.6. The cut and expiry were measured on one established TCP stream to one destination.
 
+### 14.19 The collector's drain rate under a syscall-heavy enrolled run (bn-314e)
+
+*Added 2026-12-15 (bn-314e). Measured with timers in a scratch build that is not committed. The evidence and the scratch patches are in `playpen-evidence/bn-314e/`. All runs are in the 4-vCPU KVM test guest on the 64-CPU host. The added load was at most 32 CPU-only busy loops on the host.*
+
+**What happened.** The bench's enrolled loop of 50,000 tmpfs read/write pairs (`tests/guest_sensor_bench.rs`, bn-30fg) emits 100,011 records in 30–50 ms. On a loaded host (1-minute load 49–152), 9 to 16 of 20 runs closed incomplete. The lead's brief for this bone also reported that guest_observed's two 100,000-datagram cases had failed in earlier bones' runs when the host's load was above about 60. This bone did not reproduce that: on main they passed 3 of 3 at 1-minute load 47–97 (see Results). In bn-2u2m's run, the gaps were `CLOSE_UNDRAINED` and `SEQ_HOLE` with `drained=0`: the close's 2 s drain ran out with records still in the ring. The loss was always reported, never silent.
+
+**Measurement.** There are timers around each step of the collector and the service loop. They ran in the static release service, on the enrolled loop alone, for 22 runs. One timer pair costs 42 ns in the guest, there are about 7 pairs per event, and the figures include them.
+
+| Step, per event | Before | After |
+|---|---|---|
+| `fsync` of the journal (before: 393 a run, 2.2–3.8 ms each; after: 4–5 a run, 7–14 ms each) | 8.6–15.0 µs | 0.23–0.75 µs |
+| loss check (before: it also flushed and synced every journal) | 1.1–2.5 µs | 0.03–0.25 µs |
+| counter read (`bpf` map lookup) | 0.17 µs | 0.02–0.03 µs |
+| ring read and copy, decode, sequence set, watch copy | 0.23 µs | 0.22–0.40 µs |
+| whole poll turn | 9.8–16.3 µs | 1.0–2.6 µs |
+| ring's peak, of 16.8 MB | 15.8 MB (94%) | 9.6–14.2 MB (57–85%) |
+
+The "before" runs were at host load 16–20; the "after" runs were at host load up to 42. Before the fix, the collector drained 60,000–100,000 records a second while a run wrote 3 million a second. The ring held the whole run, but only just. The journal was written and synced at every 48 KiB (about 267 records) and at every loss check.
+
+**What changed.**
+
+- *A journal is synced at most once per 50 ms at a flush* (`journal::Config::sync_every`; S08's spike used the same period). The buffer is still written at 48 KiB and at each check; only the sync waits. These still write and sync at once:
+  - a sync on request (the response latches its evidence before it acts);
+  - a close;
+  - the journal's own records;
+  - a release;
+  - the finish.
+
+  The durable point is the last successful sync. How long a written record waits for it:
+  - It is synced at the first flush of its journal 50 ms or more after that journal's last sync, or earlier by any at-once sync of the same journal. A flush is an append that fills 48 KiB, or a collector check, and a check ends every poll turn.
+  - The serving loop polls at least once a turn. A turn waits up to 10 ms when the collector is not behind, and a poll turn is bounded at 16,384 records or 20 ms. So in the loop's own time, a written record waits about 50–80 ms.
+  - This is not a wall-clock bound. A service that is not scheduled, or a step of the loop that runs no check, stretches it.
+  - A response no longer stretches it. A response runs no check, for up to 5.25 s by its own bounds (the review's figure), and until review S4 was fixed another run's written records could wait through it. Now the evidence of a violation and the stop's record are appended by one collector method (`Collector::latch_evidence`, `Collector::latch_stop`). That method also writes and syncs every open journal that holds a record not yet synced, one `fsync` each. So every admitted record of every run is durable when a response begins, as it was before this bone. The evidence reads latched only if all of that reached the disk. A step of a response is journaled only after its latch, so a response that skipped the latch reads `latched=0`, its steps are dropped, and the guest suites fail on it (review S5).
+
+  What a crash costs: up to that wait of written records, more than before, when the buffer of at most 48 KiB (about 267 records) was all that could be lost. Such a run is incomplete anyway, because recovery appends `RESUME` or `EPOCHLOST`.
+
+  What a failure costs (review S3):
+  - The journal whose own write or `fsync` failed is cut back to its last sync. The records written or buffered after it are counted as dropped. At the measured drain rate that is up to the wait above, tens of thousands of records, where before it was the buffer alone.
+  - Every other open journal is written and synced once first, and keeps all its records, a violation's event among them. A failure of another file (another run's journal, the status log, a registration) costs it nothing.
+  - Only if that write or sync fails too is it cut back as well, with a `KEEP-FAIL` status line.
+  - Every journal open at a failure still gets the gap and `JOURNAL-FAIL` and reads incomplete.
+- *The serving loop does not wait while the collector is behind the ring.* Before, it waited 10 ms in `poll` each turn, whatever the ring held. Now it polls again at once when the last turn stopped at its bound with records left (`Collector::behind`).
+- *A batch reads each run's counter once*, not once per record. The batch is read from the ring before the counter, and the counter only grows, so one read per batch is never looser than one read per record (`Collector::process`).
+
+*Tried and dropped: waiting on the ring's descriptor.* When the ring buffer's fd was in the loop's `poll` set, the sensor's submit woke the service from inside a run task's tracing program. The scheduler tends to put a woken task on its waker's CPU. With that wakeup, one run in 22 closed incomplete on 7 recursion misses (`gap-recursion`, charged to every open run). The most likely path: the service preempts the run task inside a tracing program and makes a system call that the same program traces, and the kernel's recursion guard skips it. The skipped call is the service's own, but a miss cannot be attributed, so the rule of §14.13 and §14.14 charges it to every run. Without that wakeup, none of 111 enrolled rw runs closed incomplete (prof-fix2-1, prof-fix2-2, prof-fix2-load-1, accept-1).
+
+**A larger ring, or one per CPU.**
+
+- The ring is kernel memory charged to the service's memory cgroup, not to `RLIMIT_MEMLOCK`, and it is never swapped. Today it is 16 MiB a host, one load a host. Each 16 MiB holds about 105,000 records of 160 bytes.
+- A ring per CPU does not help this workload. One task's burst lands in one CPU's ring, so matching today's burst takes 16 MiB per CPU: 1 GiB on this 64-CPU host, with no gain for a single writer.
+- A 64 MiB shared ring would hold four times the burst, for 48 MiB more a host.
+
+**Decision (the lead, 2026-12-15): the ring stays 16 MiB.** After the fix, the peaks are well under the ring: 57–85% in the profiled runs, at most 3% in the datagram cases. The 85% peak leaves room for only about 16,000 more records, about 5 ms of writing at full speed. Those peaks were measured with the profiling build at host load up to 42; the acceptance and review runs at higher load had no timers, so their peaks are not known. Revisit with qualification data. The size can be raised later without a format change.
+
+**Backpressure. Decision (the lead, 2026-12-15): not built.** It changes the workload's timing, which goes against the claim that observation does not change the workload. The peaks after the fix are far under the ring. Revisit with qualification data. §9.2 lists workload backpressure as required, so this is a recorded departure. The design that was weighed:
+
+- The service reads the ring's fill level (`bpf_ringbuf_query`, `BPF_RB_AVAIL_DATA`) each turn.
+- Above a high-water mark (for example 50%), it freezes the cgroups of the runs with records in the ring (`cgroup.freeze`, which stops tasks only at a safe point and never inside a tracing program).
+- Below a low-water mark, it thaws them.
+
+Its costs:
+
+- The freezes show up in the workload's timing.
+- The freeze takes effect only after a delay, so the high-water mark must leave room for what the task writes in that time. At 3 million records a second, 50% of the ring is about 17 ms.
+- A thaw must never undo a response's freeze.
+- Tasks that left their cgroup are not frozen, and loss still has to be counted for them.
+- A run's records cannot be told apart in the ring before they are read, so a burst from one run would also freeze the others.
+
+**The limit that remains.** The drain is about 1.0–2.6 µs an event (the whole poll turn in the table), of which 0.7–0.9 µs is service CPU. One task issuing syscalls at full speed writes an event about every 0.3 µs. The 100,011-record runs peaked at 57–85% of the ring, measured with the profiling build at host load up to 42. At the same rates, a burst of about 120,000–175,000 events from one task at full speed fills the ring. This is extrapolated from those peaks; it was not measured, and at higher load the drain is slower and the burst shorter. A longer burst loses records. The loss is reported (`loss_reserve`, `gap-ring-reserve`, `SEQ_HOLE`) and makes the run incomplete. The ring is shared: while one run's burst holds it full, every other open run whose record then fails to reserve counts its own `loss_reserve` and reads incomplete too. The §19.3 consequences:
+
+- A syscall-heavy enrolled run past that size reads incomplete, never complete with loss, and so do the runs open beside it that write meanwhile.
+- The cost of an enrolled syscall-heavy run stays far past the 20% investigation threshold, because the service's CPU per event is counted. The enrolled rw row's median overhead was +727% at load 47–110 after the change, against +1131.5% on main at the same load (this bone's control, `control-bench.txt`). The review's rerun at load 128–207 gave +862.6%.
+
+**Results.**
+
+- *Acceptance bench* (head f4b98c4c, 32 busy loops; host 1-minute load 47–110, median 76; 21% guest steal): enrolled rw x50k closed complete in 20 of 20 runs. On main (ab1c08e2), at the same load (52–116, median 65), 7 of 20 closed incomplete, all on `CLOSE_UNDRAINED` and `SEQ_HOLE` with `drained=0`. The bench as a whole still fails §19.3 on overhead (tmpfs rw +20.0%, pipe +34.3%, enrolled build +8.9%), as it did before. Enrolled build closed incomplete once in 20 on 11 recursion misses.
+- *Datagram cases* (guest_observed's two 100,000-datagram cases, 10 runs each; 1-minute load 47–97, 5-minute load 58–71): 20 of 20 passed. On main, 3 of 3 also passed at this CPU-only load, so pass or fail does not tell the builds apart here; the failures seen before likely needed disk contention as well. The margin does tell them apart. In two runs of each build at load 52–98, each case of about 300,000 records gave:
+
+  | Per case | main | after |
+  |---|---|---|
+  | fsyncs | 1,178–1,214 | 244–279 |
+  | time in fsync | 6.8–11.0 s | 1.3–3.1 s |
+  | ring's peak | up to 8.43 MB (50%) | at most 0.48 MB (3%) |
+- *The plant* (a 1 MiB ring in a test build, host load 24–51): enrolled rw x50k closed incomplete in 20 of 20 runs, and every incomplete run showed `RING_RESERVE` and `SEQ_HOLE` gaps. The enrolled build closed complete in 20 of 20 runs; the bench's other five rows have no runs to close. The independent review reproduced it at host load 114–205: 20 of 20 incomplete, all with `RING_RESERVE` gaps.
+
+**Not covered.**
+
+- A host rather than a guest.
+- Disk contention from other work: the added load was CPU only.
+- Bursts above the limit.
+- Several enrolled runs at once. Each journal syncs on its own 50 ms clock, so K busy runs cost K syncs each 50 ms (7–14 ms each after the change) while they share one ring.
+- A crash while a journal held written, unsynced records, or after a close. The durability statements above are from reading the code and from unit tests with a journal that refuses `fsync`.
+- The enrolled build's recursion misses: one run in 20, both before and after this change. They are a separate loss: bn-1jih.
+- Nothing shows an operator that the collector is behind or that a sync is waiting; loss itself is reported. That is bn-ut3f.
+
 ## 15. Required on-machine research before committing the architecture
 
 Schedule feasibility by the claim it decides. The common request and refusal contract comes first. For `native`, resolve S02/S03 and the workspace, network, host-helper and cleanup paths in S04/S11/S13/S15 for the shipped configuration. §14 holds the results so far. A shell prototype (§14.5) has settled the minimal root, the delegated scope, Landlock and seccomp under the identity arrangement of §7.4, `newuidmap` around an in-process `unshare`, and the ID-mapped overlay under that arrangement, and has carried a second Rust workspace, a Python suite, and a bun suite. Playpen's own launcher now runs the command under a separate subordinate ID with the network gate unchanged (§14.7). Its private root is in place too, and so is the rest of that sequence (goal bn-3b8, closed 2026-12-01): Landlock file rules (bn-cwk), the seccomp baseline (bn-7vr), the toolchain grants (bn-m3v), the copy and overlay workspaces (bn-cno, bn-16s, bn-2z7), the broker (bn-y5f), and a working terminal (bn-h8l); the acceptance run of §19.1 passes (bn-284). A full Linux 7.3 system, an account without a systemd user manager, and a distribution that restricts unprivileged user namespaces have each been tried in a guest (§14.8): the first runs, the other two refuse with messages that name the cause, and the defects found have their own bones. Still open of those: a distribution with another init, as opposed to an account without a user manager on a systemd host (the stable Alpine release ships Linux 6.18, below Landlock ABI 9); an Ubuntu LTS kernel with Landlock ABI 9, on which the LTS restriction itself is reached (26.10 reached it); and a 7.3 machine rather than a guest: since 2026-12-01 the reference host runs Linux 7.3.6 and `playpen probe overlay-idmap` answers `ok` there, but an overlay run on it still needs a btrfs or xfs tree, which it does not have. The release spikes of WP10 took these up: S20 for native in §14.9 (bn-14q), installed-binary qualification and the remaining hosts in §14.10 (bn-2y9); what they leave open goes to the breakdown, bn-7sg. S05–S09 decide protected observation. Reduced S16 decides the microVM preview. S12 gates a staged-runtime consumer, S10/S14 gate the corresponding broker/export features, S19 gates Ward migration and S21 gates witnessing. S20 contributes the performance cases each released slice needs. S01, S18, S21 and S22 wait with the parked work they serve. S17 is a bounded comparison. Record each result, and the decision it led to, in §14.

@@ -100,8 +100,16 @@ pub const PROBE_TARGET: &str = "target";
 const K_VFS_WRITE: u16 = 1;
 
 /// How long a turn of the serving loop waits for a socket or a root to be
-/// ready.
+/// ready, once the collector has drained the ring.
 const IDLE: Duration = Duration::from_millis(10);
+
+/// How long the serving loop's next turn waits: [`IDLE`], or not at all
+/// while the collector is behind the ring ([`Collector::behind`], bn-314e).
+/// A 10 ms wait at every turn held the drain below the rate one run fills
+/// the ring at.
+const fn serving_wait(c: &Collector) -> Duration {
+    if c.behind() { Duration::ZERO } else { IDLE }
+}
 
 /// The service's configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1695,6 +1703,7 @@ fn serve_ready(
             sayln!("playpen observer: signal {sig}: stopping");
             return true;
         }
+        let wait = serving_wait(c);
         adm.turn(
             &mut Turn {
                 c,
@@ -1702,7 +1711,7 @@ fn serve_ready(
                 origins,
                 stopping: &pending,
             },
-            IDLE,
+            wait,
         );
         false
     });
