@@ -256,23 +256,197 @@ pub fn unpin() -> i32 {
 pub struct OpenRun {
     /// The run.
     pub run: RunId,
+    /// The file it is open by: its journal, or its registration when it
+    /// has no journal.
+    pub file: String,
     /// Why it counts as open, in a few words.
     pub why: String,
-    /// Whether its journal could be read. One that cannot be read is open
-    /// for good: the service's recovery cannot reconcile it either (it
-    /// logs `RECOVER-UNREADABLE`).
+    /// Whether a start can settle it. One that cannot is open for good: a
+    /// journal or a registration that cannot be read (recovery logs
+    /// `RECOVER-UNREADABLE`, `REGISTRATION-UNREADABLE` or
+    /// `REGISTRATION-BAD`), or a lost run with no registration recovery can
+    /// respond from (review R3 of bn-9e1y).
     pub readable: bool,
+    /// Whether only a start after a reboot settles it: its response's last
+    /// step says its PID namespace could not be emptied in this boot
+    /// ([`super::respond::failed`]; review R3 of bn-9e1y).
+    pub reboot: bool,
 }
 
-/// The runs of the journal directory `dir` that are open.
+/// Whether `run`'s answered marker in the journal directory `dir` is one
+/// recovery accepts ([`journal::answered_at`] with the service's UID
+/// `euid`): a marker that is there and fails its checks settles nothing,
+/// as for recovery, which retries the response (review cr-3ibwhf).
+fn answered(dir: Option<&File>, run: RunId, euid: u32) -> bool {
+    dir.is_some_and(|d| matches!(journal::answered_at(d, run, euid), Ok(true)))
+}
+
+/// Whether the response to lost run `run`, whose journal is `scan`, is
+/// settled as recovery judges it: its journal's last step says so
+/// ([`super::respond::settled`]), or a later start marked it answered.
+fn lost_settled(dir: Option<&File>, run: RunId, scan: &journal::Scan, euid: u32) -> bool {
+    let lines: Vec<String> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect();
+    super::respond::settled(lines.iter().map(String::as_str)) || answered(dir, run, euid)
+}
+
+/// The bytes of `run`'s journal in the journal directory `dir`, opened as
+/// recovery opens it ([`journal::open_journal_at`] for the service's UID
+/// `euid`: no link followed, no FIFO blocked on, a regular file of that
+/// UID's that no other user can read or write) and read up to the
+/// evaluator's size bound; the error number otherwise (review cr-1xkapb,
+/// cr-3ibwhf).
+fn journal_bytes(dir: &File, run: RunId, euid: u32) -> Result<Vec<u8>, i32> {
+    use std::io::Read as _;
+    let errno = |e: &io::Error| e.raw_os_error().unwrap_or(libc::EIO);
+    let f = journal::open_journal_at(dir, run, euid).map_err(|e| errno(&e))?;
+    let max = super::evaluate::MAX_JOURNAL_BYTES;
+    if f.metadata().map_err(|e| errno(&e))?.len() > max {
+        return Err(libc::EFBIG);
+    }
+    let mut bytes = Vec::new();
+    f.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| errno(&e))?;
+    if bytes.len() as u64 > max {
+        return Err(libc::EFBIG);
+    }
+    Ok(bytes)
+}
+
+/// Registration-only run `run` (no journal, no answered marker) as an open
+/// run: readable when its registration reads as this run's, for recovery
+/// retries its response from it at each start; unreadable otherwise, for
+/// recovery can respond with nothing (review cr-3ibwhf).
+fn registered_only(dir: Option<&File>, run: RunId, euid: u32) -> OpenRun {
+    let file = format!("run-{run}.reg");
+    if let Some(why) = registration_unusable(dir, run, euid) {
+        return OpenRun {
+            run,
+            file,
+            why,
+            readable: false,
+            reboot: false,
+        };
+    }
+    let reboot = super::respond::failed(retried(dir, run, euid).as_deref());
+    OpenRun {
+        run,
+        file,
+        why: if reboot {
+            "registered with no journal, its PID namespace not emptied in this boot"
+        } else {
+            "registered with no journal, its response not settled"
+        }
+        .to_owned(),
+        readable: true,
+        reboot,
+    }
+}
+
+/// Why `run` has no registration recovery can respond from, if it has
+/// none: it is not there, cannot be read as the service's file
+/// ([`journal::registration_at`]), or is not this run's well-formed one.
+fn registration_unusable(dir: Option<&File>, run: RunId, euid: u32) -> Option<String> {
+    let read = dir.map_or_else(
+        || Err(io::Error::from_raw_os_error(libc::EBADF)),
+        |d| journal::registration_at(d, run, euid),
+    );
+    match read {
+        Ok(Some(b)) if super::registry::Registration::decode(&b).is_some_and(|r| r.run == run) => {
+            None
+        }
+        Ok(Some(_)) => Some("its registration is not well-formed".to_owned()),
+        Ok(None) => Some("it has no registration".to_owned()),
+        Err(e) => Some(format!("its registration cannot be read: {e}")),
+    }
+}
+
+/// The step `run`'s retried marker holds, as recovery reads it
+/// ([`journal::retried_at`]): the last response a start tried for it.
+fn retried(dir: Option<&File>, run: RunId, euid: u32) -> Option<String> {
+    dir.and_then(|d| journal::retried_at(d, run, euid).ok().flatten())
+}
+
+/// Lost run `run`, whose journal `file` is `scan` and whose response is
+/// not settled, as an open run: no start can settle it without a
+/// registration to respond from; one whose last step (the retried
+/// marker's, or else its journal's) says its namespace could not be
+/// emptied is settled by a start after a reboot; any other by the next
+/// start (review R3 of bn-9e1y).
+fn lost_open(
+    dir: Option<&File>,
+    run: RunId,
+    file: String,
+    scan: &journal::Scan,
+    euid: u32,
+) -> OpenRun {
+    if let Some(why) = registration_unusable(dir, run, euid) {
+        return OpenRun {
+            run,
+            file,
+            why: format!("EPOCHLOST with its response not settled, and {why}"),
+            readable: false,
+            reboot: false,
+        };
+    }
+    let lines: Vec<String> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect();
+    let last = retried(dir, run, euid)
+        .or_else(|| super::respond::step_of(lines.iter().map(String::as_str)).map(str::to_owned));
+    let reboot = super::respond::failed(last.as_deref());
+    OpenRun {
+        run,
+        file,
+        why: if reboot {
+            "EPOCHLOST, its PID namespace not emptied in this boot"
+        } else {
+            "EPOCHLOST with its response not settled"
+        }
+        .to_owned(),
+        readable: true,
+        reboot,
+    }
+}
+
+/// The run of a journal directory's file name `name` with the suffix
+/// `suffix` (`run-<16 hex>.journal`, `run-<16 hex>.reg`), by recovery's
+/// rule ([`journal::parse_run_name`]: lower case only).
+fn run_of(name: &std::ffi::OsStr, suffix: &str) -> Option<RunId> {
+    use std::os::unix::ffi::OsStrExt as _;
+    name.as_bytes()
+        .strip_prefix(b"run-")
+        .and_then(|n| n.strip_suffix(suffix.as_bytes()))
+        .and_then(journal::parse_run_name)
+}
+
+/// The runs of the journal directory `dir`, whose files are the service's
+/// (UID `euid`), that are open.
 ///
-/// A run is open when its journal's last record is not `CLOSE` and it
+/// A run is open when its journal's last record is not a well-formed
+/// `CLOSE` (as recovery reads it) and it
 /// holds no `EPOCHLOST` (a later start
-/// marks every run an earlier one left open `EPOCHLOST`). A journal that
-/// cannot be read counts as open; it is read as root reads the
-/// service's files, without following a link or blocking on a FIFO and up
-/// to the evaluator's size bound (`evaluate::read_file`; review
-/// cr-1xkapb). A directory that does not exist has none.
+/// marks every run an earlier one left open `EPOCHLOST`), or holds one and
+/// its response is not settled, which each later start retries (review
+/// FN6 of bn-1yt3: removed with the journal, the retry is gone). A run
+/// with a registration and no journal is open until a start marks its
+/// response answered, as recovery retries it (`RESPOND-UNJOURNALED`); one
+/// whose registration cannot be read or is not well-formed is open and
+/// unreadable, as recovery can respond for it with nothing (review
+/// cr-3ibwhf). An answered marker counts only as recovery reads it. A
+/// journal that cannot be read counts as open; it is read as recovery
+/// reads it, a file of the service's UID's that no other user can read
+/// or write, without following a link or blocking on a FIFO, and up to
+/// the evaluator's size bound (review cr-1xkapb, cr-3ibwhf). A directory
+/// that does not exist has none.
 ///
 /// Root lists at most [`MAX_JOURNAL_DIR_ENTRIES`] entries, journals or
 /// not, and reads at most [`MAX_JOURNAL_BYTES_READ`] bytes of journals
@@ -283,8 +457,8 @@ pub struct OpenRun {
 /// # Errors
 ///
 /// When the directory cannot be listed, or holds more than root reads.
-pub fn open_runs(dir: &Path) -> io::Result<Vec<OpenRun>> {
-    open_runs_within(dir, MAX_JOURNAL_DIR_ENTRIES, MAX_JOURNAL_BYTES_READ)
+pub fn open_runs(dir: &Path, euid: u32) -> io::Result<Vec<OpenRun>> {
+    open_runs_within(dir, euid, MAX_JOURNAL_DIR_ENTRIES, MAX_JOURNAL_BYTES_READ)
 }
 
 /// The most entries of a journal directory [`open_runs`] lists, journals
@@ -302,6 +476,7 @@ pub const MAX_JOURNAL_BYTES_READ: u64 = 16 << 30;
 /// As [`open_runs`].
 pub fn open_runs_within(
     dir: &Path,
+    euid: u32,
     max_entries: usize,
     max_bytes: u64,
 ) -> io::Result<Vec<OpenRun>> {
@@ -316,7 +491,11 @@ pub fn open_runs_within(
         ))
     };
     let (mut listed, mut bytes_read) = (0_usize, 0_u64);
+    // A directory that cannot be opened has no marker recovery accepts.
+    let checked = journal::open_dir(dir).ok();
     let mut out = Vec::new();
+    let mut registered = Vec::new();
+    let mut journaled = std::collections::BTreeSet::new();
     for e in entries {
         let e = e?;
         listed += 1;
@@ -324,17 +503,18 @@ pub fn open_runs_within(
             return Err(too_many());
         }
         let name = e.file_name();
-        let Some(run) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("run-"))
-            .and_then(|n| n.strip_suffix(".journal"))
-            .filter(|h| h.len() == 16)
-            .and_then(|h| u64::from_str_radix(h, 16).ok())
-            .map(RunId)
-        else {
+        if let Some(run) = run_of(&name, ".reg") {
+            registered.push(run);
+            continue;
+        }
+        let Some(run) = run_of(&name, ".journal") else {
             continue;
         };
-        let read = super::evaluate::read_file(&e.path());
+        journaled.insert(run);
+        let file = format!("run-{run}.journal");
+        let read = checked
+            .as_ref()
+            .map_or(Err(libc::EBADF), |d| journal_bytes(d, run, euid));
         bytes_read += read.as_ref().map_or(0, |b| b.len() as u64);
         if bytes_read > max_bytes {
             return Err(too_many());
@@ -342,24 +522,43 @@ pub fn open_runs_within(
         match read {
             Ok(bytes) => {
                 let scan = journal::scan(&bytes, run);
-                let closed = scan.records.last().is_some_and(|r| r.kind == Kind::Close);
+                // Closed as recovery reads it: a last record that decodes
+                // as a CLOSE (review cr-3ibwhf).
+                let closed = scan
+                    .records
+                    .last()
+                    .and_then(journal::Record::close)
+                    .is_some();
                 let lost = scan.records.iter().any(|r| r.kind == Kind::EpochLost);
                 if !closed && !lost {
                     out.push(OpenRun {
                         run,
+                        file,
                         why: "no CLOSE and no EPOCHLOST".to_owned(),
                         readable: true,
+                        reboot: false,
                     });
+                } else if !closed && !lost_settled(checked.as_ref(), run, &scan, euid) {
+                    // Its recovery retries the response at each start
+                    // until one settles it (review FN6 of bn-1yt3).
+                    out.push(lost_open(checked.as_ref(), run, file, &scan, euid));
                 }
             }
             Err(errno) => out.push(OpenRun {
                 run,
+                file,
                 why: format!(
                     "its journal cannot be read: {}",
                     io::Error::from_raw_os_error(errno)
                 ),
                 readable: false,
+                reboot: false,
             }),
+        }
+    }
+    for run in registered {
+        if !journaled.contains(&run) && !answered(checked.as_ref(), run, euid) {
+            out.push(registered_only(checked.as_ref(), run, euid));
         }
     }
     out.sort_by_key(|o| o.run.0);
@@ -2046,7 +2245,8 @@ fn evidence_stays_reconciled(
     let lock = service::take_lock().map_err(|e| stop_first(e.message))?;
     let id = evidence_present(&old)?;
     let dir = old.journal_dir();
-    let open = open_runs(&dir).map_err(|e| refused(format!("{}: {e}", dir.display())))?;
+    let open =
+        open_runs(&dir, old.service_uid).map_err(|e| refused(format!("{}: {e}", dir.display())))?;
     if open.is_empty() {
         return Ok((Some(lock), Some(id)));
     }
@@ -2056,7 +2256,7 @@ fn evidence_stays_reconciled(
         old.status_dir.display(),
         open.len(),
         open.iter()
-            .map(|o| format!("run-{}.journal", o.run))
+            .map(|o| o.file.clone())
             .collect::<Vec<_>>()
             .join(", "),
         draft.state_dir.display(),
@@ -2186,21 +2386,21 @@ pub fn uninstall(purge: bool) -> i32 {
     exit(uninstall_inner(purge))
 }
 
-/// Refuses uninstall while a journal of `journal_dir` is open: before it
-/// changes anything, and again (`stopped`) once the service is stopped
-/// and the single-instance lock held.
-fn no_open_runs(journal_dir: &Path, stopped: bool) -> Result<(), Failed> {
-    let open =
-        open_runs(journal_dir).map_err(|e| refused(format!("{}: {e}", journal_dir.display())))?;
+/// Refuses uninstall while a run of `journal_dir`, whose files are UID
+/// `euid`'s, is open: before it changes anything, and again (`stopped`)
+/// once the service is stopped and the single-instance lock held.
+fn no_open_runs(journal_dir: &Path, euid: u32, stopped: bool) -> Result<(), Failed> {
+    let open = open_runs(journal_dir, euid)
+        .map_err(|e| refused(format!("{}: {e}", journal_dir.display())))?;
     if open.is_empty() {
         return Ok(());
     }
     let runs: Vec<String> = open
         .iter()
-        .map(|o| format!("run-{}.journal ({})", o.run, o.why))
+        .map(|o| format!("{} ({})", o.file, o.why))
         .collect();
     let mut advice = Vec::new();
-    if open.iter().any(|o| o.readable) {
+    if open.iter().any(|o| o.readable && !o.reboot) {
         advice.push(if stopped {
             format!(
                 "Start the service once (systemctl start {UNIT}) to reconcile the runs with no CLOSE (EPOCHLOST, incomplete), then uninstall"
@@ -2211,9 +2411,14 @@ fn no_open_runs(journal_dir: &Path, stopped: bool) -> Result<(), Failed> {
             )
         });
     }
+    if open.iter().any(|o| o.reboot) {
+        advice.push(format!(
+            "A lost run whose PID namespace could not be emptied in this boot (its last response pidns-kill status=failed) is tried again at each start but may fail again until a reboot; the first start after a reboot settles it, its boundary being of another boot: reboot, start the service once (systemctl start {UNIT}), then uninstall"
+        ));
+    }
     if open.iter().any(|o| !o.readable) {
         advice.push(format!(
-            "A journal that cannot be read is reconciled by nothing, a start included (its recovery logs RECOVER-UNREADABLE): keep a copy of it as the run's evidence, move it out of {}, then uninstall",
+            "A journal that cannot be read is reconciled by nothing, a start included (its recovery logs RECOVER-UNREADABLE), nor is a registration with no journal that cannot be read or is not well-formed (REGISTRATION-UNREADABLE, REGISTRATION-BAD), nor a lost run with no registration recovery can respond from: keep a copy of the run's files (run-<id>.*) as its evidence, move them out of {}, then uninstall",
             journal_dir.display()
         ));
     }
@@ -2243,6 +2448,28 @@ fn purgeable(state: &Path, status: &Path, service_uid: u32) -> Result<(), Failed
     evidence_ancestors_guarded(state, status).map_err(|e| refused(format!("--purge: {e}")))?;
     evidence_roots_refusal(state, status, service_uid)
         .map_or(Ok(()), |why| Err(refused(format!("--purge: {why}"))))
+}
+
+/// Whether the user [`USER`] exists.
+fn service_user_exists() -> bool {
+    nix::unistd::User::from_name(USER).ok().flatten().is_some()
+}
+
+/// `e`, an open-run refusal, naming the owner as the cause when the files
+/// were checked as root's (`as_root`: no configuration and no service user
+/// to give the service's UID), where every file of the service's reads as
+/// one that cannot be read (review R9 of bn-9e1y).
+fn owner_cause(e: Failed, as_root: bool) -> Failed {
+    if !as_root {
+        return e;
+    }
+    Failed {
+        message: format!(
+            "{} (with no {CONFIG} and no user {USER}, the service's UID is not known, so the journal directory's files were checked as root's: a file another UID owns, the service's included, reads as one that cannot be read for its owner, not its contents; restore {CONFIG} or the user {USER} and try again)",
+            e.message
+        ),
+        ..e
+    }
 }
 
 /// The UID of the user [`USER`], or root's when there is none.
@@ -2353,16 +2580,19 @@ fn uninstall_inner(purge: bool) -> Result<(), Failed> {
     if let Some(c) = &cfg {
         evidence_present(c)?;
     }
-    no_open_runs(&journal_dir, false)?;
+    let service_uid = cfg
+        .as_ref()
+        .map_or_else(installed_service_uid, |c| c.service_uid);
+    // With no configuration and no service user, the files are checked as
+    // root's (review R9 of bn-9e1y).
+    let as_root = cfg.is_none() && !service_user_exists();
+    no_open_runs(&journal_dir, service_uid, false).map_err(|e| owner_cause(e, as_root))?;
     runtime_removable(cfg.as_ref())
         .map_err(|why| refused(format!("{why}; nothing was changed")))?;
     let (state, status) = cfg.as_ref().map_or_else(
         || (PathBuf::from(STATE_DIR), PathBuf::from(STATUS_DIR)),
         |c| (c.state_dir.clone(), c.status_dir.clone()),
     );
-    let service_uid = cfg
-        .as_ref()
-        .map_or_else(installed_service_uid, |c| c.service_uid);
     if purge {
         purgeable(&state, &status, service_uid).map_err(|e| Failed {
             message: format!("{}; nothing was changed", e.message),
@@ -2380,7 +2610,7 @@ fn uninstall_inner(purge: bool) -> Result<(), Failed> {
     // Again, with no service running and none able to start (review
     // cr-1xkapb): a run admitted after the first check is open now if the
     // service failed before it closed the run.
-    no_open_runs(&journal_dir, true)?;
+    no_open_runs(&journal_dir, service_uid, true).map_err(|e| owner_cause(e, as_root))?;
     if purge {
         purgeable(&state, &status, service_uid)?;
     }

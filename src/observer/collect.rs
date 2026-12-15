@@ -1086,6 +1086,27 @@ struct Slot {
     watched: Option<Vec<Vec<u8>>>,
 }
 
+/// A run whose response recovery tries again ([`Collector::recover_bounded`]).
+struct Retry {
+    run: RunId,
+    reg: Option<Registration>,
+    /// The status log's word for its lines.
+    word: &'static str,
+    /// The step of its last response, if one is known.
+    last: Option<String>,
+}
+
+impl Retry {
+    fn new(run: RunId, reg: Option<Registration>, word: &'static str, last: Option<&str>) -> Self {
+        Self {
+            run,
+            reg,
+            word,
+            last: last.map(str::to_owned),
+        }
+    }
+}
+
 /// What [`Collector::recover`] found on disk and did, by run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recovery {
@@ -1134,6 +1155,10 @@ enum Owners {
     Unbound(Vec<RunId>),
     /// No run of the slot is known, open or not.
     Unknown,
+    /// An enrollment of the slot that was never registered ([`Collector::stray`]):
+    /// the latest enrollment of the slot below the number, by its
+    /// enrollment counter. It is no run's.
+    Stray(u64),
 }
 
 /// The fence's sequence counter in a collector `CLOSE` detail
@@ -1166,6 +1191,9 @@ pub struct Stats {
     pub late: u64,
     /// Unattributable losses seen while no run was open.
     pub unowned_losses: u64,
+    /// Records of an enrollment that was never registered
+    /// ([`Collector::stray`]), charged to no run.
+    pub stray: u64,
     /// Registrations whose drain of the ring stopped at the turn bound
     /// before the ring was empty (see [`Collector::register`]).
     pub register_undrained: u64,
@@ -1258,6 +1286,10 @@ pub struct Collector {
     /// interval is uncertain (see [`Generation`]). Records are routed to
     /// them by sequence number ([`Collector::route_closed`]).
     closed: BTreeMap<u64, Vec<Generation>>,
+    /// Enrollments of this epoch that were never registered, by slot: the
+    /// enrollment counter of each, and whether a `STRAY` status line has
+    /// named it ([`Collector::stray`]).
+    strays: BTreeMap<u64, Vec<(u64, bool)>>,
     /// Runs named by a `LATE-UNROUTED` status line already.
     late_unrouted: BTreeSet<RunId>,
     queue: VecDeque<Vec<u8>>,
@@ -1298,6 +1330,7 @@ impl Collector {
             journals,
             open: BTreeMap::new(),
             closed: BTreeMap::new(),
+            strays: BTreeMap::new(),
             late_unrouted: BTreeSet::new(),
             queue: VecDeque::new(),
             misses: misses.iter().map(|m| (m.name.clone(), m.misses)).collect(),
@@ -1477,6 +1510,10 @@ impl Collector {
                 watched: None,
             },
         );
+        // The enrollment is a run's now, not a stray.
+        if let Some(v) = self.strays.get_mut(&slot) {
+            v.retain(|&(s, _)| s != enrolled.seq);
+        }
         // A lost record is no run's in particular: one lost before this
         // run can still let a signal out during it.
         match lost {
@@ -1560,6 +1597,7 @@ impl Collector {
                 }
             }
             Owners::Unknown => self.pending_drops += 1,
+            Owners::Stray(_) => self.stats.stray += 1,
         }
     }
 
@@ -1639,10 +1677,76 @@ impl Collector {
             .collect();
         if !held.is_empty() {
             Owners::Held(held)
+        } else if let Some(start) = self.stray_of(rec) {
+            Owners::Stray(start)
         } else if gens.is_empty() && !self.open.contains_key(&rec.run) {
             Owners::Unknown
         } else {
             Owners::Unbound(gens.iter().map(|g| g.id).collect())
+        }
+    }
+
+    /// Marks the enrollment of slot `slot` whose sequence counter was
+    /// `start` at enrollment as a stray, until [`Collector::register_bounded`]
+    /// registers a run from it: an enrollment admission refused, whose root
+    /// carries the slot and is the launcher's to end (review FR1 of
+    /// bn-1yt3). A record whose number is above `start`, with no run of the
+    /// slot known to start at or above `start` and below the number, is the
+    /// stray's: it is counted ([`Stats::stray`]), its enrollment is named
+    /// once in the status log (`STRAY slot=… enrolled=…`, which names no
+    /// run), and no run is charged with it. The slot's counter moves only
+    /// for the tasks that carry the slot, and an enrollment needs the
+    /// slot's earlier tasks gone; so such a number can be no other run's.
+    /// Without the mark the record would be of no known run, and rejected
+    /// in every open run.
+    pub fn stray(&mut self, slot: u64, start: u64) {
+        let v = self.strays.entry(slot).or_default();
+        if !v.iter().any(|&(s, _)| s == start) {
+            v.push((start, false));
+        }
+    }
+
+    /// The stray enrollment ([`Collector::stray`]) whose record `rec` is,
+    /// by its enrollment counter: the latest stray enrollment of its slot
+    /// below its number, when no run of the slot is known to start at or
+    /// above that enrollment and below the number.
+    fn stray_of(&self, rec: &SensorRecord) -> Option<u64> {
+        let start = self
+            .strays
+            .get(&rec.run)?
+            .iter()
+            .map(|&(s, _)| s)
+            .filter(|&s| s < rec.seq)
+            .max()?;
+        let gens = self.closed.get(&rec.run).map_or(&[][..], Vec::as_slice);
+        let open = self.open.get(&rec.run).map(|r| r.start);
+        let later = gens
+            .iter()
+            .map(|g| g.start)
+            .chain(open)
+            // Strictly after: a run at the stray's own counter is an earlier
+            // run of the slot that closed with no record, as a run
+            // registered from the stray's enrollment removed its mark
+            // (review R4 of bn-9e1y).
+            .any(|g| g > start && g < rec.seq);
+        (!later).then_some(start)
+    }
+
+    /// A record of the stray enrollment whose counter was `start`: counted,
+    /// and the enrollment named in the status log the first time.
+    fn stray_record(&mut self, slot: u64, start: u64) {
+        self.stats.stray += 1;
+        let Some(e) = self
+            .strays
+            .get_mut(&slot)
+            .and_then(|v| v.iter_mut().find(|(s, _)| *s == start))
+        else {
+            return;
+        };
+        if !e.1 {
+            e.1 = true;
+            self.journals
+                .status_line(&format!("STRAY slot={slot} enrolled={start}"));
         }
     }
 
@@ -1653,8 +1757,10 @@ impl Collector {
     /// let go) gets a `LATE-UNROUTED` status line. When no known run may
     /// own it (a number in a gap between runs, or below them all), it fails
     /// closed: every run of the slot gets it as late, and the open run, if
-    /// any, a rejection. With no run known on the slot at all, it is a
-    /// record of an unknown run, rejected in every open run.
+    /// any, a rejection. A number of an enrollment that was never
+    /// registered is no run's ([`Self::stray`]). With no run known on the
+    /// slot at all, it is a record of an unknown run, rejected in every
+    /// open run.
     fn route_closed(&mut self, rec: &SensorRecord, bytes: &[u8]) {
         match self.owners(rec) {
             Owners::Held(ids) => {
@@ -1671,6 +1777,7 @@ impl Collector {
                 }
             }
             Owners::Unknown => self.reject_all(Reject::UnknownRun, bytes),
+            Owners::Stray(start) => self.stray_record(rec.run, start),
         }
     }
 
@@ -2208,6 +2315,50 @@ impl Collector {
         now: Instant,
         respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
     ) -> Result<Recovery, CollectError> {
+        self.recover_bounded(src, now, &|| false, respond)
+    }
+
+    /// [`Collector::recover_with`], calling `respond` for a run with a
+    /// boundary only until `over` says the time for responses is over.
+    ///
+    /// A run reached after that gets the step [`super::respond::DEFERRED`]
+    /// in place of a response, which settles nothing, so a later start
+    /// responds to it. The service runs recovery before it tells the
+    /// service manager it is ready, under a start timeout, and each
+    /// response may wait for its namespace to empty; so the time all of
+    /// them take is bounded (review FN7 of bn-1yt3). The service's `over`
+    /// reads the clock; a test's can be a flag (review R1 of bn-9e1y). A
+    /// run with no boundary is never deferred: its response does nothing
+    /// and settles it, and a deferred one could never be settled (review R3
+    /// of bn-9e1y).
+    ///
+    /// The runs whose response a start retries are tried after the runs
+    /// it finds lost, the ones whose last step was no try (none, or
+    /// deferred, or a registration that did not read) before the ones whose
+    /// last try did not settle them ([`super::respond::tried`], the last
+    /// step being the retried marker's, [`Journals::put_retried`], or else
+    /// the journal's), each set in run order: so runs whose namespaces do
+    /// not empty cannot keep the others from their turn at every start
+    /// (review R2 of bn-9e1y).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Collector::recover`].
+    pub fn recover_bounded(
+        &mut self,
+        src: &dyn Source,
+        now: Instant,
+        over: &dyn Fn() -> bool,
+        respond_now: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
+    ) -> Result<Recovery, CollectError> {
+        let mut bounded = |run: RunId, b: Option<Boundary>| {
+            if b.is_some() && over() {
+                vec![super::respond::DEFERRED.to_owned()]
+            } else {
+                respond_now(run, b)
+            }
+        };
+        let respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String> = &mut bounded;
         if !self.open.is_empty() {
             return Err(CollectError::Recovered);
         }
@@ -2216,24 +2367,21 @@ impl Collector {
             .on_disk()
             .map_err(|e| CollectError::Listing(e.to_string()))?;
         let mut out = Recovery::default();
+        let mut retries: Vec<Retry> = Vec::new();
         let runs: BTreeSet<RunId> = disk.registered.union(&disk.journaled).copied().collect();
         for run in runs {
             let (reg, unread) = self.registration_of(run);
             let scan = match self.journals.read_run(run) {
                 Ok(Some(s)) => s,
-                Ok(None) => {
-                    self.journals.status_line(&format!("NO-JOURNAL run={run}"));
-                    self.respond_unsettled(run, reg, "RESPOND-UNJOURNALED", respond);
-                    out.unjournaled.push(run);
-                    self.remember(run, reg, None, None);
-                    continue;
-                }
-                Err(e) => {
-                    self.journals.status_line(&format!(
-                        "RECOVER-UNREADABLE run={run} errno={}",
-                        e.raw_os_error().unwrap_or(libc::EIO)
-                    ));
-                    self.respond_unsettled(run, reg, "RESPOND-UNJOURNALED", respond);
+                missing => {
+                    self.journals.status_line(&match missing {
+                        Err(e) => format!(
+                            "RECOVER-UNREADABLE run={run} errno={}",
+                            e.raw_os_error().unwrap_or(libc::EIO)
+                        ),
+                        Ok(_) => format!("NO-JOURNAL run={run}"),
+                    });
+                    retries.push(Retry::new(run, reg, "RESPOND-UNJOURNALED", None));
                     out.unjournaled.push(run);
                     self.remember(run, reg, None, None);
                     continue;
@@ -2260,7 +2408,8 @@ impl Collector {
                     .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
                     .collect();
                 if !super::respond::settled(responded.iter().map(String::as_str)) {
-                    self.respond_unsettled(run, reg, "RESPOND-RETRY", respond);
+                    let last = super::respond::step_of(responded.iter().map(String::as_str));
+                    retries.push(Retry::new(run, reg, "RESPOND-RETRY", last));
                 }
                 self.remember(run, reg, open, None);
                 out.settled.push(run);
@@ -2298,11 +2447,32 @@ impl Collector {
                 out.epoch_lost.push(run);
             }
         }
+        self.retry_in_turn(retries, respond);
         self.journals.flush_all();
         if let Some(f) = self.journals.failure() {
             return Err(CollectError::Journal(Error::Failed(f)));
         }
         Ok(out)
+    }
+
+    /// Retries the responses of `retries`, after the runs lost at this
+    /// start: those whose last step was no try first, then those whose last
+    /// try did not settle them, each set in run order
+    /// ([`Collector::recover_bounded`]; review R2 of bn-9e1y).
+    fn retry_in_turn(
+        &mut self,
+        mut retries: Vec<Retry>,
+        respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
+    ) {
+        for r in &mut retries {
+            if let Some(step) = self.journals.retried(r.run) {
+                r.last = Some(step);
+            }
+        }
+        retries.sort_by_key(|r| (super::respond::tried(r.last.as_deref()), r.run.0));
+        for r in retries {
+            self.respond_unsettled(r.run, r.reg, r.word, respond);
+        }
     }
 
     /// Responds to a registered run that nothing can observe now and whose
@@ -2362,6 +2532,9 @@ impl Collector {
             let _ = self
                 .journals
                 .put_answered(run, format!("PPANS1 run={run}\n").as_bytes());
+        } else if let Some(step) = super::respond::step_of(lines.iter().map(String::as_str)) {
+            // Which runs had their turn, for the next start's order.
+            let _ = self.journals.put_retried(run, step);
         }
     }
 

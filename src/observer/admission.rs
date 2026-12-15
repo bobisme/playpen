@@ -780,20 +780,127 @@ fn root_shape(rules: &Rules, t: &RootTask) -> Result<(), String> {
     Ok(())
 }
 
+/// How [`group_origin`] reads `/proc`: [`ProcTasks`] in the service; a
+/// test's own, to show what a listing that misses a thread does.
+pub trait TaskSource {
+    /// The TIDs one pass over `/proc/<pid>/task` lists.
+    ///
+    /// # Errors
+    ///
+    /// When the directory cannot be read.
+    fn list(&self, pid: i32) -> io::Result<Vec<i32>>;
+    /// The text of `/proc/<tid>/status`.
+    ///
+    /// # Errors
+    ///
+    /// When it cannot be read.
+    fn status(&self, tid: i32) -> io::Result<String>;
+}
+
+/// `/proc` itself.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcTasks;
+
+impl TaskSource for ProcTasks {
+    fn list(&self, pid: i32) -> io::Result<Vec<i32>> {
+        let mut out = Vec::new();
+        for t in std::fs::read_dir(format!("/proc/{pid}/task"))? {
+            if let Some(tid) = t?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) {
+                out.push(tid);
+            }
+        }
+        Ok(out)
+    }
+
+    fn status(&self, tid: i32) -> io::Result<String> {
+        std::fs::read_to_string(format!("/proc/{tid}/status"))
+    }
+}
+
+/// How many times [`thread_list`] lists a group before it gives up.
+pub const LISTINGS: usize = 8;
+
+/// A status text's `name` field as a number.
+fn status_number(text: &str, name: &str) -> io::Result<i64> {
+    proc_field(text, name)
+        .and_then(|v| v.parse().ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("a status with no {name}"),
+            )
+        })
+}
+
+/// The threads of the group led by `pid`, sorted: a listing of
+/// `/proc/<pid>/task` that the next listing repeats, whose length is the
+/// group's `Threads:` count read before the first and after the second.
+///
+/// One pass can miss a live thread: the directory is read by position in
+/// the group's thread list, so a thread before it that exits while it is
+/// read moves it back past the reader (review FR3 of bn-1yt3: 4,045 of
+/// 7.5 million listings on the host). A thread missed in a listing whose
+/// length still matches the count needs another thread listed that the
+/// count does not hold, in two listings alike.
+///
+/// # Errors
+///
+/// A read's error; `EAGAIN` when no two listings agree with the count in
+/// [`LISTINGS`] tries.
+fn thread_list(src: &dyn TaskSource, pid: i32) -> io::Result<Vec<i32>> {
+    let threads = || status_number(&src.status(pid)?, "Threads");
+    let sorted = || {
+        src.list(pid).map(|mut v| {
+            v.sort_unstable();
+            v
+        })
+    };
+    for _ in 0..LISTINGS {
+        let before = threads()?;
+        let first = sorted()?;
+        let second = sorted()?;
+        let after = threads()?;
+        if first == second
+            && before == after
+            && i64::try_from(first.len()).is_ok_and(|n| n == before)
+        {
+            return Ok(first);
+        }
+    }
+    // EAGAIN, so the refusal names it (review R6 of bn-9e1y).
+    Err(io::Error::from_raw_os_error(libc::EAGAIN))
+}
+
 /// The origin of any thread of the process whose pidfd is `pidfd`.
 ///
-/// It asks `lookup` for the leader first, then for each thread listed in
-/// `/proc/<pid>/task`, by a `PIDFD_THREAD` pidfd of its own. `SCM_PIDFD`
-/// names the thread-group leader whichever thread sent; a worker thread
-/// can carry an origin its leader does not (review th-18qxsq). A thread
-/// that exits between the listing and its pidfd is skipped: it can no
-/// longer act.
+/// It asks `lookup` for the leader first, then for each thread of the
+/// group, by a `PIDFD_THREAD` pidfd of its own. `SCM_PIDFD` names the
+/// thread-group leader whichever thread sent; a worker thread can carry an
+/// origin its leader does not (review th-18qxsq). The threads are those of
+/// two listings that agree with the group's count ([`thread_list`]); a
+/// group whose threads do not settle is refused, not judged by a listing
+/// that may have missed one. A thread that exits between the listing and
+/// its pidfd is skipped: it can no longer act. A thread whose status
+/// cannot be read while it lives is an error.
 ///
 /// # Errors
 ///
 /// A lookup's error, or `/proc` that cannot be read while the process
-/// lives.
+/// lives, or a thread list that does not settle.
 pub fn group_origin(
+    pidfd: BorrowedFd<'_>,
+    lookup: &dyn Fn(BorrowedFd<'_>) -> io::Result<Option<Origin>>,
+) -> io::Result<Option<Origin>> {
+    group_origin_in(&ProcTasks, pidfd, lookup)
+}
+
+/// [`group_origin`], reading `/proc` through `src`.
+///
+/// # Errors
+///
+/// As for [`group_origin`].
+pub fn group_origin_in(
+    src: &dyn TaskSource,
     pidfd: BorrowedFd<'_>,
     lookup: &dyn Fn(BorrowedFd<'_>) -> io::Result<Option<Origin>>,
 ) -> io::Result<Option<Origin>> {
@@ -807,20 +914,17 @@ pub fn group_origin(
     if pid <= 0 {
         return Ok(None);
     }
-    let tasks = match std::fs::read_dir(format!("/proc/{pid}/task")) {
+    let tasks = match thread_list(src, pid) {
         Ok(t) => t,
-        // Gone: the liveness check that follows refuses it.
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) => return Ok(None),
+        // Gone: the liveness check that follows the decision refuses it.
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT) && !alive(pidfd)? => return Ok(None),
         Err(e) => return Err(e),
     };
     // The listing is of the sender's group only while its pidfd is live.
     if !alive(pidfd)? {
         return Ok(None);
     }
-    for t in tasks {
-        let Some(tid) = t?.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
-            continue;
-        };
+    for tid in tasks {
         if tid == pid {
             continue;
         }
@@ -835,12 +939,16 @@ pub fn group_origin(
         }
         // SAFETY: a new descriptor this process owns.
         let fd = unsafe { OwnedFd::from_raw_fd(i32::try_from(r).unwrap_or(-1)) };
+        // A status that cannot be read is an error while the thread lives;
+        // a thread that exited can no longer act.
+        let status = match src.status(tid) {
+            Ok(s) => s,
+            Err(_) if !alive(fd.as_fd())? => continue,
+            Err(e) => return Err(e),
+        };
         // The thread is of this group only while the group lives: a TID
         // reused by another process after it is not the sender's.
-        let mine = std::fs::read_to_string(format!("/proc/{tid}/status"))
-            .ok()
-            .and_then(|st| proc_field(&st, "Tgid").and_then(|v| v.parse::<i32>().ok()))
-            == Some(pid);
+        let mine = status_number(&status, "Tgid")? == i64::from(pid);
         if !mine || !alive(pidfd)? {
             continue;
         }
@@ -1387,6 +1495,22 @@ pub fn run_boundary(
     }
 }
 
+/// The status line of a run whose live detector holds all it can.
+///
+/// The service writes it once when run `id`'s detector `d`, on slot
+/// `slot`, held [`super::evaluate::MAX_HELD`] sends: a send past them goes
+/// unjudged live, so the line names the run, which makes its verdict
+/// incomplete (review S1 and FR2 of bn-1yt3).
+#[must_use]
+pub fn watch_overflow_line(id: RunId, slot: u64, d: &super::evaluate::Detector) -> String {
+    format!(
+        "WATCH-OVERFLOW run={id} slot={slot} held={} peers={} evicted={}",
+        d.held(),
+        d.peers(),
+        d.evicted()
+    )
+}
+
 /// The first line of a verdict file.
 pub const VERDICT_MAGIC: &str = "playpen-verdict 1";
 
@@ -1906,7 +2030,26 @@ impl Admission {
         // An ENROLL request's policy and cgroup, checked before anything is
         // enrolled.
         let mut observed = self.enrollment(root.as_fd(), enroll)?;
+        let holder = nix::sys::stat::fstat(root.as_fd())
+            .map_err(|e| Refusal::Root(format!("fstat {e}")))?
+            .st_ino;
+        // An observed run's enclosing boundary, for a response once its
+        // lineage is lost: the PID namespace its root is PID 1 of
+        // (bn-1yt3). Without one the run is refused before the root is
+        // enrolled, so a refused root carries no origin, and nothing it does
+        // reaches another run (review FR1 of bn-1yt3); and so before the
+        // guard takes its cgroup and before anything is registered (review
+        // th-q0gtf2). A task's PID namespace, and its number there, never
+        // change, so the boundary read now is the enrolled root's.
+        let pidns = match (self.observing.as_mut(), observed.is_some()) {
+            (Some(o), true) => Some(run_boundary(o.boot, || o.walker.boundary(holder))?),
+            _ => None,
+        };
         let (slot, enrolled) = self.enroll_free(t, root.as_fd())?;
+        // Until it is registered, what the enrolled root does is no run's:
+        // its records are counted, not charged to the open runs (review FR1
+        // of bn-1yt3). A refusal from here on leaves it so.
+        t.c.stray(slot, enrolled.counters().seq);
         // A thread the root made between the check above and its
         // enrollment carries no origin; one made after carries the run's.
         // So the root must still be alone now.
@@ -1914,22 +2057,6 @@ impl Admission {
             self.orphans.push(enrolled);
             return Err(Refusal::Root(why));
         }
-        let holder = enrolled.origin().pidfs;
-        // An observed run's enclosing boundary, for a response once its
-        // lineage is lost: the PID namespace its root is PID 1 of
-        // (bn-1yt3). Without one the run is refused, before the guard
-        // takes its cgroup and before anything is registered (review
-        // th-q0gtf2).
-        let pidns = match (self.observing.as_mut(), observed.is_some()) {
-            (Some(o), true) => match run_boundary(o.boot, || o.walker.boundary(holder)) {
-                Ok(b) => Some(b),
-                Err(why) => {
-                    self.orphans.push(enrolled);
-                    return Err(why);
-                }
-            },
-            _ => None,
-        };
         // The run's cgroup is the guard's before the reply, and so before
         // the launcher releases the root: an enrolled task may not open,
         // make or remove anything in it (comment 2 of bn-1szh).
@@ -2085,12 +2212,7 @@ impl Admission {
         // (review S1 of bn-1yt3).
         if obs.detector.overflowed() && !obs.overflow_told {
             obs.overflow_told = true;
-            t.c.status_line(&format!(
-                "WATCH-OVERFLOW run={id} slot={slot} held={} peers={} evicted={}",
-                obs.detector.held(),
-                obs.detector.peers(),
-                obs.detector.evicted()
-            ));
+            t.c.status_line(&watch_overflow_line(id, slot, &obs.detector));
         }
         // The evidence first, durable before anything is done (9.5).
         let Some((ending, evidence)) = respond::evidence(found.as_ref(), obs.detector.unjudged())

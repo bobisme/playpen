@@ -188,40 +188,90 @@ fn a_malformed_range_line_for_an_operator_refuses_the_install() {
     }
 }
 
-/// Writes a journal for `run` holding records of `kinds`, in order.
+/// The service's UID as these tests make its files: the test's own.
+fn me() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+/// Writes `bytes` to `path` as the service writes its files: mode 0600.
+fn private(path: &Path, bytes: &[u8]) {
+    std::fs::write(path, bytes).expect("write a file");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+}
+
+/// A well-formed `CLOSE` payload: complete, nothing dropped, no detail.
+const CLOSE: [u8; 16] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Writes a journal for `run` holding records of `kinds`, in order; a
+/// `CLOSE` is a well-formed one.
 fn journal(dir: &Path, run: RunId, kinds: &[Kind]) {
+    let records: Vec<(Kind, &[u8])> = kinds
+        .iter()
+        .map(|&k| {
+            (
+                k,
+                if k == Kind::Close {
+                    &CLOSE[..]
+                } else {
+                    &[0_u8; 8][..]
+                },
+            )
+        })
+        .collect();
+    journal_of(dir, run, &records);
+}
+
+/// Writes a journal for `run` holding `records` (kind, payload), in order.
+fn journal_of(dir: &Path, run: RunId, records: &[(Kind, &[u8])]) {
     let mut out = Vec::new();
-    for (n, &k) in (0_u64..).zip(kinds) {
-        encode(&mut out, n, run, k, &[0; 8]);
+    for (n, &(k, payload)) in (0_u64..).zip(records) {
+        encode(&mut out, n, run, k, payload);
     }
-    std::fs::write(dir.join(format!("run-{run}.journal")), out).expect("write a journal");
+    private(&dir.join(format!("run-{run}.journal")), &out);
 }
 
 /// Open runs are those whose journal neither ends with `CLOSE` nor holds
-/// `EPOCHLOST`; a journal that cannot be read is open; other files are
-/// not runs.
+/// `EPOCHLOST`, or holds `EPOCHLOST` with a response not settled; a
+/// journal that cannot be read is open, and so is a registration with no
+/// journal that is not well-formed; other files are not runs.
 #[test]
 fn a_run_is_open_until_it_closes_or_its_epoch_is_lost() {
     let d = scratch("open");
     journal(&d, RunId(1), &[Kind::Open, Kind::Event, Kind::Close]);
     journal(&d, RunId(2), &[Kind::Open, Kind::Event]);
+    // Lost, its response answered at a later start.
     journal(&d, RunId(3), &[Kind::Open, Kind::Resume, Kind::EpochLost]);
+    private(&d.join("run-0000000000000003.answered"), b"PPANS1\n");
     journal(&d, RunId(4), &[Kind::Open, Kind::Stop]);
     journal(&d, RunId(5), &[Kind::Open, Kind::Close, Kind::Event]);
-    std::fs::write(d.join("run-0000000000000006.reg"), b"x").expect("a registration");
+    private(&d.join("run-0000000000000006.reg"), b"x");
     std::fs::write(d.join("reserve"), b"x").expect("a reserve");
     let unreadable = d.join("run-0000000000000007.journal");
     std::fs::create_dir(&unreadable).expect("a directory where a journal would be");
-    let open = open_runs(&d).expect("the directory lists");
+    let open = open_runs(&d, me()).expect("the directory lists");
     let runs: Vec<u64> = open.iter().map(|o| o.run.0).collect();
-    assert_eq!(runs, vec![2, 4, 5, 7], "{open:?}");
-    assert!(open[3].why.contains("cannot be read"), "{open:?}");
-    assert_eq!(open_runs(&d.join("missing")).expect("none"), Vec::new());
+    assert_eq!(runs, vec![2, 4, 5, 6, 7], "{open:?}");
+    assert!(
+        open[3].file == "run-0000000000000006.reg"
+            && open[3].why == "its registration is not well-formed"
+            && !open[3].readable,
+        "{open:?}"
+    );
+    assert!(open[4].why.contains("cannot be read"), "{open:?}");
+    assert_eq!(
+        open_runs(&d.join("missing"), me()).expect("none"),
+        Vec::new()
+    );
     // Root lists a bounded number of entries, journals or not, and reads a
-    // bounded number of bytes (review: R9, th-2wz39a): eight entries here.
-    assert_eq!(open_runs_within(&d, 8, 1 << 20).expect("eight").len(), 4);
-    let e = open_runs_within(&d, 7, 1 << 20).expect_err("past seven entries");
-    assert!(e.to_string().contains("more than 7 entries"), "{e}");
+    // bounded number of bytes (review: R9, th-2wz39a): nine entries here
+    // (five journals, run 3's answered marker, run 6's registration, the
+    // reserve and the directory in run 7's journal's place).
+    assert_eq!(
+        open_runs_within(&d, me(), 9, 1 << 20).expect("nine").len(),
+        5
+    );
+    let e = open_runs_within(&d, me(), 8, 1 << 20).expect_err("past eight entries");
+    assert!(e.to_string().contains("more than 8 entries"), "{e}");
     let bytes: u64 = (1..=5)
         .map(|r| {
             std::fs::metadata(d.join(format!("run-{}.journal", RunId(r))))
@@ -229,9 +279,14 @@ fn a_run_is_open_until_it_closes_or_its_epoch_is_lost() {
                 .len()
         })
         .sum();
-    assert_eq!(open_runs_within(&d, 8, bytes).expect("all bytes").len(), 4);
+    assert_eq!(
+        open_runs_within(&d, me(), 9, bytes)
+            .expect("all bytes")
+            .len(),
+        5
+    );
     assert!(
-        open_runs_within(&d, 8, bytes - 1).is_err(),
+        open_runs_within(&d, me(), 9, bytes - 1).is_err(),
         "past the bytes"
     );
     // Entries that are not journals count too.
@@ -241,13 +296,430 @@ fn a_run_is_open_until_it_closes_or_its_epoch_is_lost() {
         std::fs::write(others.join(format!("x{n}")), b"").expect("a file");
     }
     assert!(
-        open_runs_within(&others, 2, 1 << 20).is_err(),
+        open_runs_within(&others, me(), 2, 1 << 20).is_err(),
         "three files"
     );
     assert_eq!(
-        open_runs_within(&others, 3, 1 << 20).expect("three"),
+        open_runs_within(&others, me(), 3, 1 << 20).expect("three"),
         Vec::new()
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A well-formed registration of run `run`, recording no boundary.
+fn registration_of(run: u64) -> Vec<u8> {
+    use crate::observer::collect::Role;
+    use crate::observer::registry::{Registration, State};
+    Registration {
+        run: RunId(run),
+        epoch: 7,
+        slot: 1,
+        role: Role::Run,
+        holder: 4242,
+        start: 17,
+        pidns: None,
+        state: State::Open,
+    }
+    .encode()
+}
+
+/// The lost runs of [`a_lost_run_whose_response_is_not_settled_is_open`],
+/// in `d`: runs 1 to 14, each with its response's steps, registration and
+/// markers.
+fn lost_runs(d: &Path) {
+    let lost = |run: u64, steps: &[&str]| {
+        let mut records: Vec<(Kind, &[u8])> =
+            vec![(Kind::Open, &[0; 8]), (Kind::EpochLost, &[0; 16])];
+        records.extend(steps.iter().map(|l| (Kind::Respond, l.as_bytes())));
+        journal_of(d, RunId(run), &records);
+        private(
+            &d.join(format!("run-{}.reg", RunId(run))),
+            &registration_of(run),
+        );
+    };
+    let retried = |run: u64, step: &str| {
+        private(
+            &d.join(format!("run-{}.retried", RunId(run))),
+            format!("PPRTY1 run={} {step}\n", RunId(run)).as_bytes(),
+        );
+    };
+    let deferred = "pidns-kill status=unknown reason=deferred";
+    let failed = "pidns-kill status=failed reason=walk-failed";
+    lost(1, &[]);
+    lost(2, &["pidns-kill status=confirmed pidns=4/1"]);
+    lost(3, &["pidns-kill status=unknown reason=registration-unread"]);
+    lost(4, &["pidns-kill status=unknown reason=other-boot"]);
+    lost(5, &[failed]);
+    lost(
+        6,
+        &[
+            "pidns-kill status=confirmed pidns=4/1",
+            "pidns-kill status=failed",
+        ],
+    );
+    lost(
+        7,
+        &["pidns-kill status=unknown reason=no-boundary-recorded"],
+    );
+    lost(8, &[]);
+    private(&d.join("run-0000000000000008.answered"), b"PPANS1\n");
+    lost(9, &[]);
+    std::os::unix::fs::symlink("/etc/hostname", d.join("run-0000000000000009.answered"))
+        .expect("symlink");
+    lost(10, &[]);
+    let others = d.join("run-000000000000000a.answered");
+    private(&others, b"PPANS1\n");
+    std::fs::set_permissions(&others, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+    // Its registration did not read, and still does not.
+    lost(
+        11,
+        &["pidns-kill status=unknown reason=registration-unread"],
+    );
+    private(&d.join("run-000000000000000b.reg"), b"x");
+    // No registration at all.
+    lost(12, &[deferred]);
+    std::fs::remove_file(d.join("run-000000000000000c.reg")).expect("rm");
+    // The retried marker, a later start's step, over the journal's.
+    lost(13, &[deferred]);
+    retried(13, failed);
+    lost(14, &[failed]);
+    retried(14, deferred);
+}
+
+/// A lost run whose response is not settled is open: each start of the
+/// service retries it, and an uninstall or a move that took its journal
+/// would drop the retry (review FN6 of bn-1yt3). Its response is settled
+/// by its journal's last step (the namespace confirmed emptied, or no
+/// boundary, or another boot) or by an answered marker recovery accepts:
+/// a regular file of the service's UID with no group or other permission
+/// (review cr-3ibwhf).
+///
+/// Which start settles it is by its registration and its last step, the
+/// retried marker's when there is one, else its journal's (review R3 of
+/// bn-9e1y, a deliberate change: these runs had all read as settled by
+/// the next start). With no registration recovery can respond from (none,
+/// or one that does not read, as after `registration-unread`) none does,
+/// and it is unreadable; with its namespace not emptied in this boot
+/// (`status=failed`) the first start after a reboot does; otherwise the
+/// next start.
+#[test]
+fn a_lost_run_whose_response_is_not_settled_is_open() {
+    let d = scratch("open-lost");
+    lost_runs(&d);
+    let open = open_runs(&d, me()).expect("the directory lists");
+    let seen: Vec<(u64, bool, bool)> = open
+        .iter()
+        .map(|o| (o.run.0, o.readable, o.reboot))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (1, true, false),
+            (3, true, false),
+            (5, true, true),
+            (6, true, true),
+            (9, true, false),
+            (10, true, false),
+            (11, false, false),
+            (12, false, false),
+            (13, true, true),
+            (14, true, false),
+        ],
+        "{open:?}"
+    );
+    let why = |run: u64| open.iter().find(|o| o.run.0 == run).map(|o| o.why.as_str());
+    assert_eq!(why(1), Some("EPOCHLOST with its response not settled"));
+    assert_eq!(
+        why(5),
+        Some("EPOCHLOST, its PID namespace not emptied in this boot")
+    );
+    assert_eq!(
+        why(11),
+        Some("EPOCHLOST with its response not settled, and its registration is not well-formed")
+    );
+    assert_eq!(
+        why(12),
+        Some("EPOCHLOST with its response not settled, and it has no registration")
+    );
+    // Each kind gets its own advice.
+    let refusal = no_open_runs(&d, me(), false).expect_err("open runs");
+    for want in [
+        "run-0000000000000001.journal",
+        "start it once",
+        "reboot, start the service once",
+        "move them out of",
+    ] {
+        assert!(
+            refusal.message.contains(want),
+            "{want}: {}",
+            refusal.message
+        );
+    }
+    // Files of another UID's than the service's settle nothing: every
+    // journal is refused, as recovery refuses it, and open.
+    let open = open_runs(&d, me().wrapping_add(1)).expect("the directory lists");
+    let runs: Vec<u64> = open.iter().map(|o| o.run.0).collect();
+    assert_eq!(runs, (1..=14).collect::<Vec<u64>>(), "{open:?}");
+    assert!(open.iter().all(|o| !o.readable), "{open:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// With no configuration and no service user, uninstall checks the
+/// journal directory's files as root's: its refusal names their owner as
+/// why the service's closed journals read as ones that cannot be read
+/// (review R9 of bn-9e1y).
+#[test]
+fn a_refusal_checked_as_root_names_the_owner_as_the_cause() {
+    let d = scratch("as-root");
+    journal(&d, RunId(1), &[Kind::Open, Kind::Close]);
+    let refusal = || no_open_runs(&d, me().wrapping_add(1), false).expect_err("another UID's");
+    let plain = owner_cause(refusal(), false).message;
+    assert!(plain.contains("cannot be read"), "{plain}");
+    assert_eq!(plain, refusal().message);
+    let named = owner_cause(refusal(), true).message;
+    assert!(named.starts_with(&plain), "{named}");
+    assert!(
+        named.contains("the service's UID is not known")
+            && named.contains("for its owner, not its contents"),
+        "{named}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run open for each reason alone gets only that reason's advice: the
+/// next start; a reboot and a start; or moving its files out (review R3
+/// of bn-9e1y).
+#[test]
+fn an_open_run_gets_the_advice_that_settles_it() {
+    let advice = |name: &str, steps: &[&str], reg: bool| {
+        let d = scratch(name);
+        let mut records: Vec<(Kind, &[u8])> =
+            vec![(Kind::Open, &[0; 8]), (Kind::EpochLost, &[0; 16])];
+        records.extend(steps.iter().map(|l| (Kind::Respond, l.as_bytes())));
+        journal_of(&d, RunId(1), &records);
+        if reg {
+            private(&d.join("run-0000000000000001.reg"), &registration_of(1));
+        }
+        let m = no_open_runs(&d, me(), false).expect_err("open").message;
+        let _ = std::fs::remove_dir_all(&d);
+        let has = |s: &str| m.contains(s);
+        (
+            has("start it once"),
+            has("reboot, start the service once"),
+            has("move them out of"),
+        )
+    };
+    let deferred = "pidns-kill status=unknown reason=deferred";
+    assert_eq!(
+        advice("advice-start", &[deferred], true),
+        (true, false, false)
+    );
+    assert_eq!(
+        advice("advice-reboot", &["pidns-kill status=failed"], true),
+        (false, true, false)
+    );
+    assert_eq!(
+        advice("advice-move", &[deferred], false),
+        (false, false, true)
+    );
+}
+
+/// A run is closed only by a last record recovery reads as a `CLOSE`, and
+/// named only by recovery's rule for a run's file name (lower-case hex):
+/// a journal whose last record is a `CLOSE` too short to decode is open,
+/// so is a closed one recovery refuses to read (another UID's, or one
+/// others can read),
+/// and a journal named in upper case is no run's, so it neither hides the
+/// registration of the run recovery reads by that number nor counts as
+/// open itself (review cr-3ibwhf).
+#[test]
+fn only_what_recovery_reads_as_closed_or_as_a_run_counts() {
+    use crate::observer::collect::Role;
+    use crate::observer::registry::{Registration, State};
+    let d = scratch("open-as-recovery");
+    let short: &[u8] = &[1, 0, 0, 0, 0, 0, 0, 0];
+    journal_of(
+        &d,
+        RunId(1),
+        &[
+            (Kind::Open, &[0; 8]),
+            (Kind::EpochLost, &[0; 16]),
+            (Kind::Close, short),
+        ],
+    );
+    // Registered, so a start can respond for it (review R3 of bn-9e1y).
+    private(&d.join("run-0000000000000001.reg"), &registration_of(1));
+    journal_of(&d, RunId(2), &[(Kind::Open, &[0; 8]), (Kind::Close, short)]);
+    journal_of(
+        &d,
+        RunId(3),
+        &[
+            (Kind::Open, &[0; 8]),
+            (Kind::EpochLost, &[0; 16]),
+            (Kind::Close, &CLOSE),
+        ],
+    );
+    // Run 10's registration, and a closed journal by an upper-case name.
+    let reg = Registration {
+        run: RunId(10),
+        epoch: 7,
+        slot: 1,
+        role: Role::Run,
+        holder: 4242,
+        start: 17,
+        pidns: None,
+        state: State::Open,
+    };
+    private(&d.join("run-000000000000000a.reg"), &reg.encode());
+    journal_of(
+        &d,
+        RunId(10),
+        &[(Kind::Open, &[0; 8]), (Kind::Close, &CLOSE)],
+    );
+    std::fs::rename(
+        d.join("run-000000000000000a.journal"),
+        d.join("run-000000000000000A.journal"),
+    )
+    .expect("rename");
+    // Closed journals recovery refuses to read: others can read one, and
+    // another is another UID's (below). Open, and unreadable.
+    journal(&d, RunId(12), &[Kind::Open, Kind::Close]);
+    let shared = d.join("run-000000000000000c.journal");
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    // An upper-case journal with no CLOSE is no run's either.
+    journal(&d, RunId(11), &[Kind::Open]);
+    std::fs::rename(
+        d.join("run-000000000000000b.journal"),
+        d.join("run-000000000000000B.journal"),
+    )
+    .expect("rename");
+    let open = open_runs(&d, me()).expect("the directory lists");
+    let seen: Vec<(u64, &str, &str)> = open
+        .iter()
+        .map(|o| (o.run.0, o.file.as_str(), o.why.as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (
+                1,
+                "run-0000000000000001.journal",
+                "EPOCHLOST with its response not settled"
+            ),
+            (
+                2,
+                "run-0000000000000002.journal",
+                "no CLOSE and no EPOCHLOST"
+            ),
+            (
+                10,
+                "run-000000000000000a.reg",
+                "registered with no journal, its response not settled"
+            ),
+            (
+                12,
+                "run-000000000000000c.journal",
+                "its journal cannot be read: Operation not permitted (os error 1)"
+            ),
+        ],
+        "{open:?}"
+    );
+    // Every journal of another UID's than the service's is refused, a
+    // closed one included (run 3's).
+    let open = open_runs(&d, me().wrapping_add(1)).expect("the directory lists");
+    assert!(
+        open.iter().any(|o| o.run == RunId(3) && !o.readable),
+        "{open:?}"
+    );
+    assert!(
+        open.iter()
+            .filter(|o| o.file.ends_with(".journal"))
+            .all(|o| !o.readable && o.why.contains("cannot be read")),
+        "{open:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run with a registration and no journal is open: recovery retries its
+/// response at each start until one is answered (`RESPOND-UNJOURNALED`),
+/// and an uninstall or a move that took the registration would drop the
+/// retry and the boundary it holds (review cr-3ibwhf). An answered marker
+/// recovery accepts settles it; one readable by others does not. A
+/// registration that cannot be read, or is not well-formed, is open and
+/// unreadable: no start responds for it.
+#[test]
+fn a_registration_with_no_journal_is_open_until_answered() {
+    use crate::observer::collect::Role;
+    use crate::observer::registry::{Registration, State};
+    let d = scratch("open-registered");
+    let reg = |run: u64| Registration {
+        run: RunId(run),
+        epoch: 7,
+        slot: 1,
+        role: Role::Run,
+        holder: 4242,
+        start: 17,
+        pidns: None,
+        state: State::Open,
+    };
+    private(&d.join("run-0000000000000001.reg"), &reg(1).encode());
+    // Another run's registration under this run's name.
+    private(&d.join("run-0000000000000002.reg"), &reg(9).encode());
+    let shared = d.join("run-0000000000000003.reg");
+    private(&shared, &reg(3).encode());
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    // With its journal, the journal says whether it is open.
+    private(&d.join("run-0000000000000004.reg"), &reg(4).encode());
+    journal(&d, RunId(4), &[Kind::Open, Kind::Close]);
+    let open = open_runs(&d, me()).expect("the directory lists");
+    let seen: Vec<(u64, &str, bool)> = open
+        .iter()
+        .map(|o| (o.run.0, o.file.as_str(), o.readable))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (1, "run-0000000000000001.reg", true),
+            (2, "run-0000000000000002.reg", false),
+            (3, "run-0000000000000003.reg", false),
+        ],
+        "{open:?}"
+    );
+    assert_eq!(
+        open[0].why, "registered with no journal, its response not settled",
+        "{open:?}"
+    );
+    assert!(open[2].why.contains("cannot be read"), "{open:?}");
+    let refusal = no_open_runs(&d, me(), false).expect_err("open runs");
+    assert!(
+        refusal
+            .message
+            .contains("run-0000000000000001.reg (registered")
+            && !refusal.message.contains(".journal ("),
+        "{}",
+        refusal.message
+    );
+    // Unreadable to the service's UID: open for good.
+    let open = open_runs(&d, me().wrapping_add(1)).expect("the directory lists");
+    assert!(open.iter().all(|o| !o.readable), "{open:?}");
+    // A marker recovery refuses leaves it open; one it accepts settles it.
+    let marker = d.join("run-0000000000000001.answered");
+    private(&marker, b"PPANS1\n");
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o604)).expect("chmod");
+    let runs = |euid: u32| -> Vec<u64> {
+        open_runs(&d, euid)
+            .expect("the directory lists")
+            .iter()
+            .map(|o| o.run.0)
+            .collect()
+    };
+    assert_eq!(runs(me()), vec![1, 2, 3]);
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(runs(me()), vec![2, 3]);
+    std::fs::remove_file(d.join("run-0000000000000002.reg")).expect("rm");
+    std::fs::remove_file(&shared).expect("rm");
+    assert_eq!(runs(me()), Vec::<u64>::new());
+    assert!(no_open_runs(&d, me(), false).is_ok());
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -425,17 +897,19 @@ fn a_journal_that_is_not_a_small_regular_file_is_open_and_unreadable() {
     fifo(&d.join("run-0000000000000002.journal"));
     std::os::unix::fs::symlink("/dev/zero", d.join("run-0000000000000003.journal"))
         .expect("symlink");
-    std::fs::File::create(d.join("run-0000000000000004.journal"))
+    let big = d.join("run-0000000000000004.journal");
+    std::fs::File::create(&big)
         .and_then(|f| f.set_len(super::super::evaluate::MAX_JOURNAL_BYTES + 1))
         .expect("a sparse file");
-    let open = open_runs(&d).expect("the directory lists");
+    std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let open = open_runs(&d, me()).expect("the directory lists");
     let runs: Vec<(u64, bool)> = open.iter().map(|o| (o.run.0, o.readable)).collect();
     assert_eq!(runs, vec![(2, false), (3, false), (4, false)], "{open:?}");
     assert!(
         open.iter().all(|o| o.why.contains("cannot be read")),
         "{open:?}"
     );
-    let refusal = no_open_runs(&d, false).expect_err("open runs");
+    let refusal = no_open_runs(&d, me(), false).expect_err("open runs");
     assert!(
         refusal
             .message

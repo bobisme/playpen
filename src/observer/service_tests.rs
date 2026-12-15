@@ -273,6 +273,19 @@ fn the_unit_waits_for_the_runs_and_kills_only_its_own_cgroup() {
     assert_eq!(modes, vec!["control-group"]);
 }
 
+/// The unit sets its own start timeout, room for recovery's responses and
+/// a minute for the sensor's load and the probe run, so a host's lower
+/// default cannot cut a start short (review R9 of bn-9e1y).
+#[test]
+fn the_unit_gives_the_start_recoverys_time_and_more() {
+    let start: Vec<&str> = UNIT
+        .lines()
+        .filter_map(|l| l.strip_prefix("TimeoutStartSec="))
+        .collect();
+    assert_eq!(start, vec![START_TIMEOUT.as_secs().to_string().as_str()]);
+    assert!(START_TIMEOUT >= RECOVERY_RESPONSES + Duration::from_secs(60));
+}
+
 /// `/proc/PID/status` of a process dropped to 990/991, abridged.
 const DROPPED: &str = "\
 Name:\tplaypen

@@ -92,7 +92,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 28] = [
+const CASES: [(&str, Case); 29] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -201,6 +201,10 @@ const CASES: [(&str, Case); 28] = [
     (
         "a_lost_runs_registration_that_did_not_read_is_used_by_a_later_recovery",
         lost_run_unread_registration,
+    ),
+    (
+        "a_root_another_operator_sends_that_is_refused_leaves_an_open_run_clean",
+        refused_root_of_another_operator,
     ),
 ];
 
@@ -596,10 +600,10 @@ impl Setup {
         self.dir.join("op")
     }
 
-    fn operator_socket(&self) -> PathBuf {
+    fn operator_socket_of(&self, uid: u32) -> PathBuf {
         self.runtime
             .join("operator")
-            .join(OPERATOR.to_string())
+            .join(uid.to_string())
             .join(admission::SOCKET)
     }
 
@@ -1540,8 +1544,13 @@ fn pidfd_open(pid: libc::pid_t) -> OwnedFd {
 /// with the cgroup `cg`'s directory, `cgroup.freeze` and `cgroup.kill` and
 /// an empty policy; the reply, as `enrolled <run>` or `not <reply>`.
 fn enroll_root(s: &Setup, root_fd: &OwnedFd, cg: &str) -> String {
+    enroll_root_as(s, OPERATOR, root_fd, cg)
+}
+
+/// [`enroll_root`], as operator `uid`, on its own socket.
+fn enroll_root_as(s: &Setup, uid: u32, root_fd: &OwnedFd, cg: &str) -> String {
     let (op_r, op_w) = pipe();
-    let sock = s.operator_socket();
+    let sock = s.operator_socket_of(uid);
     let cgs = cg.to_owned();
     let root_raw = root_fd.as_raw_fd();
     // SAFETY: the test is single-threaded; the child ends with _exit.
@@ -1550,7 +1559,7 @@ fn enroll_root(s: &Setup, root_fd: &OwnedFd, cg: &str) -> String {
     if op == 0 {
         drop(op_r);
         let code = std::panic::catch_unwind(|| {
-            become_user(OPERATOR, OPERATOR).expect("become");
+            become_user(uid, uid).expect("become");
             let netns = std::fs::metadata("/proc/self/ns/net").expect("netns").ino();
             let doc = PolicyDoc::new(
                 Vec::new(),
@@ -1605,9 +1614,14 @@ fn enroll_root(s: &Setup, root_fd: &OwnedFd, cg: &str) -> String {
 
 /// A run cgroup of the operator's, as a delegation makes it.
 fn operator_cgroup(cg: &str) {
+    operator_cgroup_of(cg, OPERATOR);
+}
+
+/// A run cgroup of operator `uid`'s, as a delegation makes it.
+fn operator_cgroup_of(cg: &str, uid: u32) {
     std::fs::create_dir_all(cg).expect("mkdir the run cgroup");
     for f in ["", "/cgroup.procs", "/cgroup.freeze", "/cgroup.kill"] {
-        chown(&format!("{cg}{f}"), OPERATOR, OPERATOR);
+        chown(&format!("{cg}{f}"), uid, uid);
     }
 }
 
@@ -2322,8 +2336,9 @@ fn net_fail(what: &str) -> ! {
 ///   then a `SOCK_DGRAM` socket bound at `dgram.sock` in the working
 ///   directory, and another connected to it once (as glibc's syslog(3)
 ///   connects to `/dev/log`), N datagrams sent on it and each received;
-///   then one byte on the stream pair. Each datagram is a connection
-///   record of a new serial.
+///   then one byte on the stream pair, and a sleep of 3 s, so that the
+///   service judges that send while the run lives. Each datagram is a
+///   connection record of a new serial.
 /// - `dgram-pair`: the same over a `SOCK_DGRAM` socket pair.
 /// - `connects`: N loopback TCP connections to a listener of its own,
 ///   each accepted and closed with nothing sent: two serials each.
@@ -2446,6 +2461,10 @@ fn datagrams(pair: bool, n: u64) {
             net_fail("recv on the stream pair");
         }
     }
+    // The service judges a run's records only while it has a task: the
+    // stream send is judged live, not after the run has ended (review FN4
+    // of bn-1yt3).
+    std::thread::sleep(Duration::from_secs(3));
 }
 
 /// The service's peak resident memory (`VmHWM`), in KiB.
@@ -2576,10 +2595,10 @@ impl HelperRun {
     }
 
     /// The run ran to its end, was not ended by the service, and its
-    /// verdict reads incomplete for nothing of the detector's: it is clean,
-    /// or incomplete only for ring loss (`loss-…`), which a paced run can
-    /// still meet on a busy guest; then its journal holds at least `n`
-    /// records of `kind`.
+    /// verdict reads clean; its journal holds at least `n` records of
+    /// `kind`. (A ring loss would read incomplete for `loss-`, `gap-`,
+    /// `close-` and `isolate` reasons together: the allowance for `loss-`
+    /// alone matched none, review FN5 of bn-1yt3.)
     #[track_caller]
     fn ran_on(&self, kind: u16, n: u64) {
         let name = &self.name;
@@ -2596,22 +2615,16 @@ impl HelperRun {
         }
         let reasons = reasons_of(&self.r);
         let verdict = &self.r["native"]["observer"]["verdict"];
-        assert!(
-            verdict == "clean"
-                || (verdict == "incomplete" && reasons.iter().all(|w| w.starts_with("loss-"))),
-            "{name}: verdict {verdict}, reasons {reasons:?}"
-        );
+        assert_eq!(verdict, "clean", "{name}: reasons {reasons:?}");
         let (events, steps) = self.journal(kind);
         show(&format!(
             "{name}: {events} records of kind {kind}; verdict {verdict} {reasons:?}"
         ));
         assert!(steps.is_empty(), "{name}: {steps:#?}");
-        if verdict == "clean" {
-            assert!(
-                events as u64 >= n,
-                "{name}: {events} records of kind {kind}"
-            );
-        }
+        assert!(
+            events as u64 >= n,
+            "{name}: {events} records of kind {kind}"
+        );
     }
 }
 
@@ -2626,8 +2639,8 @@ const K_INET_CONNECT: u16 = 66;
 /// detector's table at its send, so the run runs to its end, its stream
 /// pair, silent since its start, still judged. The plant that keeps
 /// datagrams' serials evicts the stream pair's and answers its send as
-/// unjudged (`RESPOND … why=unjudged`); the send is the run's last act,
-/// so the run has ended by then.
+/// unjudged (`RESPOND … why=unjudged`), in the 3 s the helper lives after
+/// it (review FN4 of bn-1yt3).
 fn many_datagrams_connected() {
     let h = helper_run("dgramc", &["--net", "dgram-connected", "100000"]);
     h.ran_on(K_UNIX_DGRAM, 100_000);
@@ -3040,4 +3053,188 @@ fn lost_run_unread_registration() {
         retried[0]
     );
     assert_ne!(code, 0, "the run was not ended");
+}
+
+// ---- case: a refused root of another operator (review FR1 of bn-1yt3) ----
+
+/// A second operator, not the first's subordinate.
+const OTHER_OPERATOR: u32 = 1002;
+
+/// A root of `uid`'s that is not PID 1 of a PID namespace. On `go` it
+/// writes a file and makes a directory in `dir` and says what each gave;
+/// then it waits for another line and exits.
+fn acting_root(dir: &Path, uid: u32) -> Party {
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let dir = dir.to_owned();
+    let pid = fork_into(false);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(uid, uid).expect("become");
+            say(&b_w, "parked");
+            if line_of(&a_r) != "go" {
+                return 3;
+            }
+            let res = |r: io::Result<()>| {
+                r.map_or_else(
+                    |e| format!("errno={}", e.raw_os_error().unwrap_or(0)),
+                    |()| "ok".to_owned(),
+                )
+            };
+            let wrote = res(std::fs::write(dir.join("refused-file"), b"x"));
+            let made = res(std::fs::create_dir(dir.join("refused-dir")));
+            say(&b_w, &format!("write={wrote} mkdir={made}"));
+            let _ = line_of(&a_r);
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let p = Party {
+        pid,
+        from: b_r,
+        to: a_w,
+    };
+    assert_eq!(line_of(&p.from), "parked");
+    p
+}
+
+/// Waits until `n` observed runs are admitted on `s`.
+fn admitted_runs(s: &Setup, svc: &Svc, n: usize) {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let status = s.status_log();
+        let got = status
+            .lines()
+            .filter(|l| l.starts_with("ADMIT admitted=") && l.contains(" policy="))
+            .count();
+        if got >= n {
+            return;
+        }
+        assert!(
+            Instant::now() < end,
+            "run {n} not admitted:\n{status}\nservice: {}",
+            svc.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// While the first operator's run is open, a second operator sends
+/// `ENROLL` for a process of its own that is not PID 1 of a PID
+/// namespace. It is refused for its boundary before it is enrolled: it
+/// carries no origin, so what it does then is no record of the sensor's,
+/// and the first operator's run reads clean, with no rejection; nothing is
+/// a stray. Before the fix the refused root kept the origin its
+/// enrollment gave it, and its records were rejected into every open run
+/// (review FR1 of bn-1yt3).
+fn refused_root_of_another_operator() {
+    let s = Setup::new("refused");
+    let mut conf = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&s.config)
+        .expect("the configuration");
+    io::Write::write_all(
+        &mut conf,
+        format!("operator_uid={OTHER_OPERATOR}\n").as_bytes(),
+    )
+    .expect("a second operator");
+    drop(conf);
+    let svc = start(&s);
+    // The victim: the first operator's run, open throughout.
+    let rep = s.op().join("victim.json");
+    let err = s.dir.join("victim.stderr");
+    let mut victim = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sleep", "6"],
+        Io::default(),
+        &err,
+    );
+    admitted_runs(&s, &svc, 1);
+    // The second operator's root, its cgroup and its directory.
+    let cg = "/sys/fs/cgroup/obs-refused";
+    operator_cgroup_of(cg, OTHER_OPERATOR);
+    let dir = s.dir.join("other");
+    make_dir(&dir, OTHER_OPERATOR, 0o755);
+    let root = acting_root(&dir, OTHER_OPERATOR);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root_as(&s, OTHER_OPERATOR, &root_fd, cg);
+    show(&format!(
+        "ENROLL by uid {OTHER_OPERATOR} of pid {}: {reply}",
+        root.pid
+    ));
+    assert!(
+        reply.starts_with("not ") && reply.contains("boundary root-not-pid-1"),
+        "{reply}; service: {}",
+        svc.stderr()
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    say(&root.to, "go");
+    let did = line_of(&root.from);
+    show(&format!("the refused root did: {did}"));
+    assert_eq!(did, "write=ok mkdir=ok");
+    // The victim's run was still open when the refused root acted, so its
+    // clean verdict below says something (review R5 of bn-9e1y).
+    assert!(
+        victim.try_wait().expect("try_wait").is_none(),
+        "the victim ended before the refused root acted: {}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    );
+    let code = wait(&mut victim, Duration::from_secs(120));
+    let r = report(&rep);
+    let run = run_of(&r);
+    let scan = closed(&s, run);
+    let rejects = scan
+        .records
+        .iter()
+        .filter(|x| x.kind == Kind::Reject)
+        .count();
+    let v = s.verdict(run);
+    let status = s.status_log();
+    for l in status
+        .lines()
+        .filter(|l| l.starts_with("ADMIT") || l.starts_with("STRAY") || l.starts_with("LATE"))
+    {
+        show(&format!("status: {l}"));
+    }
+    show(&format!(
+        "victim: exit {code}; run {run}; {rejects} Reject records; {}",
+        verdict_line(&v)
+    ));
+    // SAFETY: ending and reaping our own child.
+    unsafe {
+        libc::kill(root.pid, libc::SIGKILL);
+        libc::waitpid(root.pid, std::ptr::null_mut(), 0);
+    }
+    drop(root_fd);
+    let _ = std::fs::remove_dir(cg);
+    assert!(
+        status.lines().any(|l| l.starts_with("ADMIT-REFUSE ")
+            && l.contains(&format!(" uid={OTHER_OPERATOR} "))
+            && l.ends_with(" reason=boundary-root-not-pid-1")),
+        "{status}"
+    );
+    assert_eq!(rejects, 0, "the refused root's records reached run {run}");
+    assert_eq!(
+        code,
+        0,
+        "{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    );
+    assert_eq!(
+        verdict_line(&v),
+        format!("VERDICT run={run} class=clean findings=0 reasons=-")
+    );
+    assert_eq!(r["native"]["observer"]["verdict"], "clean", "{r}");
+    // The refused root was never enrolled: none of its records came.
+    assert!(
+        !status.lines().any(|l| l.starts_with("STRAY ")),
+        "the refused root carried an origin:\n{status}"
+    );
 }

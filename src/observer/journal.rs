@@ -1181,6 +1181,109 @@ fn open_reserve(dir: &File, euid: u32) -> io::Result<File> {
     open_in(dir, RESERVE, OFlag::O_WRONLY | OFlag::O_TRUNC, euid)
 }
 
+/// Opens the journal directory `path` to read its files with
+/// [`answered_at`] and [`registration_at`], from outside the service
+/// (install and uninstall), without following a link at its last part.
+///
+/// # Errors
+///
+/// When it cannot be opened, or is not a directory.
+pub fn open_dir(path: &Path) -> io::Result<File> {
+    use nix::fcntl::OFlag;
+    Ok(File::from(nix::fcntl::open(
+        path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )?))
+}
+
+/// Whether the journal directory `dir` holds `run`'s answered marker.
+///
+/// It must be a file of `euid`'s that passes the checks of every file
+/// there ([`open_in`]). Recovery ([`Journals::answered`]) and install read it
+/// with this one check, so a marker recovery refuses settles nothing for
+/// either (review cr-3ibwhf).
+///
+/// # Errors
+///
+/// When it is there and cannot be opened, or fails the checks.
+pub fn answered_at(dir: &File, run: RunId, euid: u32) -> io::Result<bool> {
+    match open_in(dir, &answered_name(run), nix::fcntl::OFlag::O_RDONLY, euid) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Opens `run`'s journal in the journal directory `dir` to be read, as a
+/// file of `euid`'s that passes the checks of every file there.
+///
+/// Recovery ([`Journals::read_run`]) and install's open-run gate open it
+/// with this one check, so a journal recovery refuses (another UID's, or
+/// one others can read or write) is closed for neither (review
+/// cr-3ibwhf).
+///
+/// # Errors
+///
+/// When it cannot be opened, or fails the checks.
+pub fn open_journal_at(dir: &File, run: RunId, euid: u32) -> io::Result<File> {
+    open_in(dir, &journal_name(run), nix::fcntl::OFlag::O_RDONLY, euid)
+}
+
+/// The step `run`'s retried marker in the journal directory `dir` holds
+/// ([`Journals::put_retried`]), a file of `euid`'s that passes the checks
+/// of every file there.
+///
+/// `None` when there is none, or it is not a line of the marker's for this
+/// run ending in a `pidns-kill` step. Recovery orders its retries by it,
+/// and install's open-run gate gives its advice by it.
+///
+/// # Errors
+///
+/// When it is there and cannot be opened or read, or fails the checks.
+pub fn retried_at(dir: &File, run: RunId, euid: u32) -> io::Result<Option<String>> {
+    let f = match open_in(dir, &retried_name(run), nix::fcntl::OFlag::O_RDONLY, euid) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.take(4096).read_to_end(&mut bytes)?;
+    let prefix = format!("{RETRIED_TAG} run={run} ");
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|t| t.strip_suffix('\n'))
+        .and_then(|t| t.strip_prefix(prefix.as_str()))
+        .filter(|step| step.starts_with("pidns-kill ") && !step.contains('\n'))
+        .map(str::to_owned))
+}
+
+/// The bytes of `run`'s registration in the journal directory `dir`.
+///
+/// It must be a file of `euid`'s that passes the checks of every file
+/// there; it is read up to one byte past a registration's bound; `None` when there is none. As for
+/// [`answered_at`], recovery and install read it with this one check.
+///
+/// # Errors
+///
+/// When it is there and cannot be opened or read, or fails the checks.
+pub fn registration_at(dir: &File, run: RunId, euid: u32) -> io::Result<Option<Vec<u8>>> {
+    let f = match open_in(
+        dir,
+        &registration_name(run),
+        nix::fcntl::OFlag::O_RDONLY,
+        euid,
+    ) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    f.take(super::registry::MAX_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
 /// The reserve file's name in the journal directory.
 const RESERVE: &str = "reserve";
 
@@ -1200,9 +1303,20 @@ fn answered_name(run: RunId) -> String {
     format!("run-{run}.answered")
 }
 
+fn retried_name(run: RunId) -> String {
+    format!("run-{run}.retried")
+}
+
+/// The tag of a retried marker's line ([`Journals::put_retried`]).
+const RETRIED_TAG: &str = "PPRTY1";
+
 /// The run id of a name's `<16 hex>` part, if it is exactly that (lower
 /// case, as [`RunId`] displays).
-fn parse_run_name(id: &[u8]) -> Option<RunId> {
+///
+/// Install's open-run gate names runs by it too, so a name recovery does not read as a run's (`run-<16 HEX>`) is
+/// no run's for either (review cr-3ibwhf).
+#[must_use]
+pub fn parse_run_name(id: &[u8]) -> Option<RunId> {
     if id.len() != 16
         || !id
             .iter()
@@ -1881,6 +1995,27 @@ impl Journals {
         self.put_whole(run, &answered_name(run), bytes)
     }
 
+    /// Writes `run`'s retried marker: the step of the last response a start
+    /// tried for it that did not settle it, or [`super::respond::DEFERRED`]
+    /// when one reached it too late, so the next start knows which runs
+    /// had their turn (review R2 of bn-9e1y). By a temporary file,
+    /// `fsync`, `renameat` and a directory `fsync`, over the last one.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Journals::put_registration`].
+    pub fn put_retried(&mut self, run: RunId, step: &str) -> Result<(), Error> {
+        let line = format!("{RETRIED_TAG} run={run} {step}\n");
+        self.put_whole(run, &retried_name(run), line.as_bytes())
+    }
+
+    /// The step `run`'s retried marker holds ([`retried_at`]); `None` when
+    /// there is none or it cannot be read or is not well-formed.
+    #[must_use]
+    pub fn retried(&self, run: RunId) -> Option<String> {
+        retried_at(&self.dir, run, self.euid).ok().flatten()
+    }
+
     /// Whether `run` has the marker [`Journals::put_answered`] writes.
     /// Opened in the checked directory with the checks of every file
     /// there.
@@ -1889,16 +2024,7 @@ impl Journals {
     ///
     /// When it is there and cannot be opened, or fails the checks.
     pub fn answered(&self, run: RunId) -> io::Result<bool> {
-        match open_in(
-            &self.dir,
-            &answered_name(run),
-            nix::fcntl::OFlag::O_RDONLY,
-            self.euid,
-        ) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
-        }
+        answered_at(&self.dir, run, self.euid)
     }
 
     /// Writes `bytes` as the file `name` of `run` in the journal
@@ -1952,20 +2078,7 @@ impl Journals {
     ///
     /// When it is there and cannot be opened or read, or fails the checks.
     pub fn registration(&self, run: RunId) -> io::Result<Option<Vec<u8>>> {
-        let f = match open_in(
-            &self.dir,
-            &registration_name(run),
-            nix::fcntl::OFlag::O_RDONLY,
-            self.euid,
-        ) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let mut bytes = Vec::new();
-        f.take(super::registry::MAX_LEN as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Ok(Some(bytes))
+        registration_at(&self.dir, run, self.euid)
     }
 
     /// `run`'s journal as it is on disk, scanned, or `None` when it has
@@ -1976,12 +2089,7 @@ impl Journals {
     ///
     /// When it is there and cannot be opened or read, or fails the checks.
     pub fn read_run(&self, run: RunId) -> io::Result<Option<Scan>> {
-        let mut f = match open_in(
-            &self.dir,
-            &journal_name(run),
-            nix::fcntl::OFlag::O_RDONLY,
-            self.euid,
-        ) {
+        let mut f = match open_journal_at(&self.dir, run, self.euid) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),

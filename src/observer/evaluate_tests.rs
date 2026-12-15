@@ -3078,7 +3078,10 @@ fn each_send_is_judged_against_the_peer_its_connection_names() {
 /// A send whose record comes before its connection's (review th-3ifjhc):
 /// the sensor's order never gives one (a connection's record is in the
 /// ring before its socket holds the serial), but a lost record leaves a
-/// send in the same state, and the detector does not rest on the order.
+/// send in the same state, and the detector does not rest on the order of
+/// records. It does rest on serials rising over time: a send on a serial
+/// the table lacks at or below its eviction mark, with no send on it held
+/// already, is not held but unjudged (review FN3 of bn-1yt3).
 /// It holds the send until a record binds its serial, then finds what
 /// the evaluator finds in the same records. The
 /// plant that judges each send at once, with the peers seen so far, finds
@@ -3180,6 +3183,37 @@ fn a_send_before_its_connection_record_is_found_live_when_the_record_comes() {
     // bn-1yt3).
     assert!(d.unjudged().is_none());
     assert_eq!(crate::observer::respond::evidence(None, d.unjudged()), None);
+    held_overflow_is_incomplete(&d);
+}
+
+/// The line the service writes for detector `d`'s held overflow makes the
+/// run's verdict incomplete, though its journal is complete (review FR2 of
+/// bn-1yt3).
+fn held_overflow_is_incomplete(d: &Detector) {
+    let told = crate::observer::admission::watch_overflow_line(RunId(0x51), 2, d);
+    assert!(told.starts_with("WATCH-OVERFLOW "), "{told}");
+    let verdict = |name: &str, line: Option<&str>| {
+        let disk = disk(name);
+        let mut j = start(&disk.cfg);
+        write_run(&mut j, RunId(0x51), &clean(EVENTS, None));
+        if let Some(l) = line {
+            j.status_line(l);
+        }
+        let _ = j.finish();
+        disk.verdict(RunId(0x51))
+    };
+    let v = verdict("overflow-line", Some(&told));
+    assert_incomplete(
+        "a held overflow",
+        &v,
+        &[Reason::Status(b"WATCH-OVERFLOW".to_vec())],
+    );
+    assert_eq!(v.reasons.len(), 1, "{}", v.render());
+    // The control: the same journal with no line is clean; another run's
+    // line leaves it clean too.
+    assert_eq!(verdict("overflow-none", None).class, Class::Clean);
+    let other = crate::observer::admission::watch_overflow_line(RunId(0x52), 2, d);
+    assert_eq!(verdict("overflow-other", Some(&other)).class, Class::Clean);
 }
 
 /// A `K_UNIX_MAY_SEND` record of thread `pid`: its datagram's peer was
@@ -3360,6 +3394,63 @@ fn the_detectors_table_evicts_past_its_cap_and_a_stale_send_is_unjudged() {
     let plant = fill(Detector::unbounded(judge()));
     assert_eq!(plant.peers(), 3 * MAX_PEERS);
     assert_eq!(plant.evicted(), 0);
+}
+
+/// A connection whose record was lost, sent on before and after the mark
+/// passes its serial: its serial has sends held, so it was never in the
+/// table, never evicted; the later send is held as a lost record's too,
+/// not unjudged, and the run is not ended for it. When the record comes,
+/// both sends are judged with it (review FN1 of bn-1yt3).
+#[test]
+fn a_lost_records_serial_past_the_mark_is_still_held() {
+    let lost = 10;
+    let loopback = v4([127, 0, 0, 1], 7000);
+    let mut d = Detector::new(judge());
+    for serial in 1..lost {
+        assert!(
+            d.event(&inet_conn(serial, loopback, NETNS, 0).bytes())
+                .is_none()
+        );
+    }
+    assert!(d.event(&send(K_TCP, lost, 16).bytes()).is_none());
+    assert_eq!(d.held(), 1);
+    let newest = lost + MAX_PEERS as u64 + 100;
+    for serial in lost + 1..=newest {
+        assert!(
+            d.event(&inet_conn(serial, loopback, NETNS, 0).bytes())
+                .is_none()
+        );
+    }
+    assert!(d.evicted() > lost, "{}", d.evicted());
+    assert!(d.event(&send(K_TCP, lost, 16).bytes()).is_none());
+    assert!(d.unjudged().is_none(), "a lost record's send was unjudged");
+    assert_eq!(d.held(), 2);
+    // An evicted serial with no held send is still unjudged.
+    assert!(d.event(&send(K_TCP, 1, 16).bytes()).is_none());
+    let u = d.unjudged().expect("the evicted serial's send is unjudged");
+    assert_eq!(u.event.a2, 1);
+    assert!(
+        u.mark > lost,
+        "the mark {} did not pass the lost serial",
+        u.mark
+    );
+    // The lost record, late, binds the serial: both sends are judged.
+    let mut d2 = Detector::new(judge());
+    assert!(d2.event(&send(K_TCP, lost, 16).bytes()).is_none());
+    for serial in lost + 1..=newest {
+        assert!(
+            d2.event(&inet_conn(serial, loopback, NETNS, 0).bytes())
+                .is_none()
+        );
+    }
+    assert!(d2.event(&send(K_TCP, lost, 16).bytes()).is_none());
+    assert!(d2.unjudged().is_none());
+    let found = d2.event(&inet_conn(lost, v4([10, 0, 0, 1], 80), NETNS, 0).bytes());
+    assert!(
+        found.is_some(),
+        "the held sends were not judged with their peer"
+    );
+    assert_eq!(d2.held(), 0);
 }
 
 /// The connection records decode to the peer the sensor wrote: an IPv4

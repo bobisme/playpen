@@ -1328,6 +1328,14 @@ pub fn boundary(
 /// th-2xbjoc of bn-1yt3).
 pub const REGISTRATION_UNREAD: &str = "pidns-kill status=unknown reason=registration-unread";
 
+/// The step recovery journals for a lost run it reached too late.
+///
+/// It stands in place of a response by boundary for a run recovery reached
+/// after its time for responses ran out
+/// ([`super::collect::Collector::recover_bounded`]): it settles nothing
+/// ([`settled`]), so a later start responds (review FN7 of bn-1yt3).
+pub const DEFERRED: &str = "pidns-kill status=unknown reason=deferred";
+
 /// Whether the lines of a response by boundary ([`boundary`]) settle the
 /// run.
 ///
@@ -1340,20 +1348,49 @@ pub const REGISTRATION_UNREAD: &str = "pidns-kill status=unknown reason=registra
 /// th-2xbjoc of bn-1yt3).
 #[must_use]
 pub fn settled<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    step_of(lines).is_some_and(|l| {
+        let mut words = l.split(' ').skip(1);
+        match (words.next(), words.next()) {
+            (Some("status=confirmed"), _) => true,
+            (Some("status=unknown"), Some(why)) => {
+                why == "reason=no-boundary-recorded" || why == "reason=other-boot"
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The step of a response by boundary's `lines`: the last `pidns-kill`
+/// line, if any.
+#[must_use]
+pub fn step_of<'a>(lines: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     lines
         .into_iter()
         .filter(|l| l.starts_with("pidns-kill "))
         .last()
-        .is_some_and(|l| {
-            let mut words = l.split(' ').skip(1);
-            match (words.next(), words.next()) {
-                (Some("status=confirmed"), _) => true,
-                (Some("status=unknown"), Some(why)) => {
-                    why == "reason=no-boundary-recorded" || why == "reason=other-boot"
-                }
-                _ => false,
-            }
-        })
+}
+
+/// Whether `step` was a response tried.
+///
+/// It was when it is there and neither [`DEFERRED`] nor
+/// [`REGISTRATION_UNREAD`], which stand in place of one. Recovery
+/// tries a run whose last step was no try before one whose last try did
+/// not settle it, so that runs that do not settle cannot keep the others
+/// from their turn (review R2 of bn-9e1y).
+#[must_use]
+pub fn tried(step: Option<&str>) -> bool {
+    step.is_some_and(|s| s != DEFERRED && s != REGISTRATION_UNREAD)
+}
+
+/// Whether `step` says the run's PID namespace could not be emptied.
+///
+/// That is `status=failed`: a walk or a signal failed, or tasks were left. In
+/// this boot a start may fail again, and the first start after a reboot
+/// settles the run, its boundary being of another boot (review R3 of
+/// bn-9e1y).
+#[must_use]
+pub fn failed(step: Option<&str>) -> bool {
+    step.is_some_and(|s| s.split(' ').nth(1) == Some("status=failed"))
 }
 
 /// The journal line of a violation, written and synced before the

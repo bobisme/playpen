@@ -1965,6 +1965,332 @@ fn a_lost_run_whose_response_did_not_settle_it_is_responded_to_again() {
     assert_eq!(v.class, Class::Incomplete, "{}", v.render());
 }
 
+/// The boundary the tests record for a run of theirs.
+fn a_boundary() -> Boundary {
+    use crate::observer::respond::{BootId, PidNs};
+    Boundary {
+        ns: PidNs::new(9, 1).expect("a namespace"),
+        boot: BootId(0x1234),
+    }
+}
+
+/// Runs `runs` (slot, id), registered with a boundary and written to, left
+/// open by a service that was killed: the next start finds them lost. The
+/// source of that start, and the time of the writes.
+fn lost_with_boundaries(dir: &TestDir, runs: &[(u64, u64)]) -> (Fake, Instant) {
+    let mut src = Fake::default();
+    let mut c =
+        Collector::new(EPOCH, journals(dir), Config::default(), &src.misses).expect("collector");
+    for &(slot, id) in runs {
+        let enrolled = counters(0, 1);
+        src.counters.insert(slot, enrolled);
+        c.register_bounded(
+            slot,
+            RunId(id),
+            Role::Run,
+            holder(slot),
+            Some(a_boundary()),
+            &enrolled,
+            &mut src,
+            Instant::now(),
+        )
+        .unwrap_or_else(|e| panic!("register {slot}: {e}"));
+    }
+    let t = Instant::now();
+    for &(slot, _) in runs {
+        src.writes(slot, 2);
+    }
+    c.poll(&mut src, t);
+    killed(c);
+    let next = Fake {
+        other_epoch: Some(EPOCH ^ 0x5a5a),
+        ..Fake::default()
+    };
+    (next, t)
+}
+
+/// The `Respond` steps of run `run`'s journal.
+fn steps(c: &Collector, run: u64) -> Vec<String> {
+    read(c, run)
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect()
+}
+
+/// Recovery responds to lost runs only until its time for them is over:
+/// here run 11's response ends it, so run 12, reached after, gets the
+/// deferred step, which settles nothing, and no response is tried for it.
+/// The next start responds to run 12 alone, its step in the status log
+/// (`RESPOND-RETRY`), and the one after to neither. The service's start,
+/// which recovery runs in, has a timeout (review FN7 of bn-1yt3). The time
+/// is over by a flag the response sets, not by the clock, so a loaded
+/// host cannot use it up first (review R1 of bn-9e1y).
+#[test]
+fn a_lost_run_reached_after_recoverys_time_is_responded_to_at_the_next_start() {
+    use crate::observer::respond::{DEFERRED, settled};
+    let dir = tmpdir("epochlost-deferred");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    let e2 = EPOCH ^ 0x5a5a;
+    let confirmed = "pidns-kill status=confirmed pidns=9/1 signalled=0";
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let mut asked = Vec::new();
+    let over = std::cell::Cell::new(false);
+    let rec = c
+        .recover_bounded(&src, t, &|| over.get(), &mut |run, _| {
+            asked.push(run);
+            // Run 11's response uses up the time.
+            over.set(true);
+            vec![confirmed.to_owned()]
+        })
+        .expect("recover");
+    assert_eq!(rec.epoch_lost, [RunId(11), RunId(12)]);
+    assert_eq!(asked, [RunId(11)], "a response after the time");
+    assert_eq!(steps(&c, 11), [confirmed]);
+    assert_eq!(steps(&c, 12), [DEFERRED]);
+    assert!(!settled([DEFERRED]));
+    c.finish().expect("finish");
+    // The next start responds to run 12; the one after, to neither.
+    for (start, want) in [(2, vec![RunId(12)]), (3, vec![])] {
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let mut asked = Vec::new();
+        let rec = c
+            .recover_bounded(&src, t, &|| false, &mut |run, _| {
+                asked.push(run);
+                vec![confirmed.to_owned()]
+            })
+            .expect("recover");
+        assert_eq!(rec.settled, [RunId(11), RunId(12)], "start {start}");
+        assert_eq!(asked, want, "start {start}");
+        c.finish().expect("finish");
+    }
+    let retried: Vec<String> = status_log(&dir)
+        .lines()
+        .filter(|l| l.starts_with("RESPOND-RETRY "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        retried,
+        [format!(
+            "RESPOND-RETRY run={} {confirmed} rows=0",
+            RunId(12)
+        )]
+    );
+    let vs = verdicts(&dir);
+    for run in [11, 12] {
+        assert_eq!(verdict_of(&vs, run).class, Class::Incomplete, "run {run}");
+    }
+}
+
+/// A run whose namespace never empties, its response using up recovery's
+/// time at every start, does not keep another run from its turn: a start
+/// tries first the runs whose last step was no try (deferred), then the
+/// ones whose last try did not settle them, so runs 11 and 12 take turns,
+/// each start's step kept in the run's retried marker (review R2 of
+/// bn-9e1y, its X3).
+#[test]
+fn runs_that_do_not_settle_take_turns_with_the_others() {
+    use crate::observer::respond::DEFERRED;
+    let dir = tmpdir("retry-turns");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    let e2 = EPOCH ^ 0x5a5a;
+    let failed =
+        "pidns-kill status=failed pidns=9/1 signalled=1 failed=0 exiting=0 walks=64 left=1";
+    let mut all = Vec::new();
+    for _ in 1..=6 {
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let mut asked = Vec::new();
+        let over = std::cell::Cell::new(false);
+        c.recover_bounded(&src, t, &|| over.get(), &mut |run, _| {
+            asked.push(run);
+            // No namespace empties, and each response uses up the time.
+            over.set(true);
+            vec![failed.to_owned()]
+        })
+        .expect("recover");
+        c.finish().expect("finish");
+        all.push(asked);
+    }
+    let (a, b) = (vec![RunId(11)], vec![RunId(12)]);
+    assert_eq!(all, [a.clone(), b.clone(), a.clone(), b.clone(), a, b]);
+    let c = Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    assert_eq!(c.journals().retried(RunId(11)).as_deref(), Some(DEFERRED));
+    assert_eq!(c.journals().retried(RunId(12)).as_deref(), Some(failed));
+    let lines: Vec<String> = status_log(&dir)
+        .lines()
+        .filter(|l| l.starts_with("RESPOND-RETRY "))
+        .map(|l| l.split(" rows=").next().unwrap_or(l).to_owned())
+        .collect();
+    let (r11, r12) = (RunId(11), RunId(12));
+    assert_eq!(
+        lines,
+        [
+            format!("RESPOND-RETRY run={r12} {failed}"),
+            format!("RESPOND-RETRY run={r11} {DEFERRED}"),
+            format!("RESPOND-RETRY run={r11} {failed}"),
+            format!("RESPOND-RETRY run={r12} {DEFERRED}"),
+            format!("RESPOND-RETRY run={r12} {failed}"),
+            format!("RESPOND-RETRY run={r11} {DEFERRED}"),
+            format!("RESPOND-RETRY run={r11} {failed}"),
+            format!("RESPOND-RETRY run={r12} {DEFERRED}"),
+            format!("RESPOND-RETRY run={r12} {failed}"),
+            format!("RESPOND-RETRY run={r11} {DEFERRED}"),
+        ]
+    );
+}
+
+/// A lost run with no registration is never deferred, even when recovery
+/// reaches it after its time: its response has no boundary to act on and
+/// settles it (`no-boundary-recorded`), where a deferred step would
+/// settle nothing and no start could respond for it. Install's gate,
+/// reading the same files, then counts only run 11 open, its namespace
+/// not emptied in this boot (review R3 of bn-9e1y, its X2).
+#[test]
+fn a_lost_run_with_no_registration_is_not_deferred() {
+    let dir = tmpdir("no-reg-not-deferred");
+    let (src, t) = lost_with_boundaries(&dir, &[(1, 11), (2, 12)]);
+    std::fs::remove_file(dir.path.join(format!("run-{}.reg", RunId(12)))).expect("rm");
+    let e2 = EPOCH ^ 0x5a5a;
+    let failed =
+        "pidns-kill status=failed pidns=9/1 signalled=1 failed=0 exiting=0 walks=64 left=1";
+    let none = "pidns-kill status=unknown reason=no-boundary-recorded";
+    let mut c =
+        Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let mut asked = Vec::new();
+    let over = std::cell::Cell::new(false);
+    c.recover_bounded(&src, t, &|| over.get(), &mut |run, b| {
+        asked.push((run, b.is_some()));
+        over.set(true);
+        vec![if b.is_some() { failed } else { none }.to_owned()]
+    })
+    .expect("recover");
+    assert_eq!(asked, [(RunId(11), true), (RunId(12), false)]);
+    assert_eq!(steps(&c, 12), [none]);
+    c.finish().expect("finish");
+    let open = crate::observer::install::open_runs(&dir.path, nix::unistd::geteuid().as_raw())
+        .expect("the gate lists");
+    let seen: Vec<(u64, bool, bool)> = open
+        .iter()
+        .map(|o| (o.run.0, o.readable, o.reboot))
+        .collect();
+    assert_eq!(seen, [(11, true, true)], "{open:?}");
+}
+
+/// A closed run of a slot that made no record (its fence at its start),
+/// then an enrollment of the slot at the same counter refused after it:
+/// the refused root's records are the stray's, not late events of the
+/// closed run, which stays clean (review R4 of bn-9e1y, its X4).
+#[test]
+fn a_stray_at_a_closed_runs_counter_is_still_a_stray() {
+    let dir = tmpdir("stray-at-closed");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    register(&mut c, &mut src, 2, 22, 0);
+    c.stray(1, 0);
+    src.counters.insert(1, counters(0, 1));
+    src.writes(1, 3);
+    let w = src.writes(2, 2);
+    c.poll(&mut src, t);
+    assert_eq!((c.stats().stray, c.stats().late), (3, 0));
+    assert!(closed(&mut c, &mut src, 2, t).complete);
+    assert_clean(&c, 22, &w);
+    c.finish().expect("finish");
+    let vs = verdicts(&dir);
+    for run in [11, 22] {
+        assert_eq!(verdict_of(&vs, run).class, Class::Clean, "run {run}");
+    }
+    assert!(
+        !status_log(&dir).lines().any(|l| l.starts_with("LATE")),
+        "{}",
+        status_log(&dir)
+    );
+}
+
+/// A lost run whose response is not settled, with a `CLOSE` appended to
+/// its journal: recovery retries its response unless the `CLOSE` decodes
+/// and the journal passes recovery's checks (a file others can read is
+/// refused), and install's open-run gate, reading the same files, counts
+/// it open in just the same cases (review cr-3ibwhf: a `CLOSE` too short to decode had
+/// let a move or an uninstall take the retry away).
+#[test]
+fn recovery_and_the_install_gate_agree_on_a_lost_runs_close() {
+    let failed = "pidns-kill status=failed reason=walk-failed";
+    let after_close = |name: &str, close: &[u8], mode: u32| -> (Vec<RunId>, Vec<u64>) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tmpdir(name);
+        let mut src = Fake::default();
+        let c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        killed(c);
+        let e2 = EPOCH ^ 0x5a5a;
+        let src = Fake {
+            other_epoch: Some(e2),
+            ..Fake::default()
+        };
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let rec = c
+            .recover_with(&src, Instant::now(), &mut |_, _| vec![failed.to_owned()])
+            .expect("recover");
+        assert_eq!(rec.epoch_lost, [RunId(11)], "{name}");
+        c.finish().expect("finish");
+        let path = dir.path.join(format!("run-{}.journal", RunId(11)));
+        let mut bytes = std::fs::read(&path).expect("the journal");
+        let scan = journal::scan(&bytes, RunId(11));
+        assert_eq!(scan.defect, None, "{name}: {scan:?}");
+        bytes.truncate(usize::try_from(scan.valid_len).expect("a length"));
+        journal::encode(
+            &mut bytes,
+            scan.records.len() as u64,
+            RunId(11),
+            Kind::Close,
+            close,
+        );
+        std::fs::write(&path, &bytes).expect("append the CLOSE");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let gate: Vec<u64> =
+            crate::observer::install::open_runs(&dir.path, nix::unistd::geteuid().as_raw())
+                .expect("the gate lists")
+                .iter()
+                .map(|o| o.run.0)
+                .collect();
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let mut asked = Vec::new();
+        c.recover_with(&src, Instant::now(), &mut |run, _| {
+            asked.push(run);
+            vec![failed.to_owned()]
+        })
+        .expect("recover");
+        c.finish().expect("finish");
+        (asked, gate)
+    };
+    let whole = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let short = after_close("close-short", &whole[..8], 0o600);
+    assert_eq!(
+        short,
+        (vec![RunId(11)], vec![11]),
+        "a CLOSE too short to decode"
+    );
+    assert_eq!(
+        after_close("close-whole", &whole, 0o600),
+        (vec![], vec![]),
+        "a well-formed CLOSE"
+    );
+    // Recovery refuses to read a journal others can read: it responds from
+    // the registration, and the gate counts the run open.
+    assert_eq!(
+        after_close("close-shared", &whole, 0o644),
+        (vec![RunId(11)], vec![11]),
+        "a well-formed CLOSE in a journal others can read"
+    );
+}
+
 /// A lost run whose registration is there but does not read at the start
 /// that finds its epoch lost (here its mode is wrong) is not responded to
 /// as one with no boundary, which would settle it: the step journaled says
@@ -2525,4 +2851,120 @@ fn a_full_journal_keeps_the_violation_and_the_response() {
         assert!(kept < 10_000, "the room has no bound");
     }
     assert!(kept > 0);
+}
+
+// ---- enrollments never registered (review FR1 of bn-1yt3) ----
+
+/// The `STRAY` lines of the status log.
+fn stray_lines(dir: &TestDir) -> Vec<String> {
+    status_log(dir)
+        .lines()
+        .filter(|l| l.starts_with("STRAY "))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The records of an enrollment admission refused, which was never
+/// registered, are charged to no run: another slot's open run closes
+/// clean, the records are counted, and the status log names the
+/// enrollment once, by slot, naming no run. Without the mark the same
+/// records are of an unknown run, rejected in every open run.
+#[test]
+fn a_never_registered_enrollments_records_are_charged_to_no_run() {
+    let dir = tmpdir("stray");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 2, 22);
+    let t = Instant::now();
+    c.stray(3, 0);
+    src.writes(3, 4);
+    let w = src.writes(2, 2);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().stray, 4);
+    assert_eq!(c.stats().rejected, 0);
+    assert!(closed(&mut c, &mut src, 2, t).complete);
+    assert_clean(&c, 22, &w);
+    c.finish().expect("finish");
+    assert_eq!(stray_lines(&dir), ["STRAY slot=3 enrolled=0"]);
+    assert_eq!(class_of(&dir, 22), Class::Clean);
+
+    // The control: no mark.
+    let dir = tmpdir("stray-control");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 2, 22);
+    src.writes(3, 4);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().stray, 0);
+    assert_eq!(
+        rejects(&read(&c, 22)),
+        [1, 2, 3, 4].map(|s| (Reject::UnknownRun, s))
+    );
+    assert!(!closed(&mut c, &mut src, 2, t).complete);
+    c.finish().expect("finish");
+    assert_eq!(stray_lines(&dir), Vec::<String>::new());
+    assert_eq!(class_of(&dir, 22), Class::Incomplete);
+}
+
+/// A stray's records that the full queue drops are no open run's drops
+/// either.
+#[test]
+fn a_strays_dropped_records_are_no_runs_drops() {
+    let dir = tmpdir("stray-queue");
+    let mut src = Fake::default();
+    let cfg = Config {
+        queue: 2,
+        ..Config::default()
+    };
+    let mut c = Collector::new(EPOCH, journals(&dir), cfg, &src.misses).expect("collector");
+    register(&mut c, &mut src, 1, 11, 0);
+    c.stray(9, 0);
+    src.writes(9, 4);
+    let t = Instant::now();
+    assert_eq!(c.fill(&mut src, 100), 4);
+    c.check(&src, t);
+    assert_eq!(c.stats().queue_drops, 2);
+    assert_eq!(c.stats().stray, 2);
+    c.process(&src, 100, t);
+    assert_eq!(c.stats().stray, 4);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    assert_clean(&c, 11, &[]);
+}
+
+/// A stray's numbers end where the next enrollment of its slot that was
+/// registered starts: a late record of the stray, numbered at or below
+/// that run's start, is no run's, while the run is open and after it
+/// closed; a number above the run's fence that no interval holds fails
+/// closed as before, to the slot's run, though the stray is below it.
+#[test]
+fn a_strays_numbers_end_where_the_slots_next_run_starts() {
+    let dir = tmpdir("stray-next");
+    let mut src = Fake::default();
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let t = Instant::now();
+    c.stray(1, 0);
+    assert_eq!(src.writes(1, 2), [1, 2]);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().stray, 2);
+    // The stray's tasks are gone; the slot is enrolled again, at 2, and
+    // registered.
+    register(&mut c, &mut src, 1, 11, 2);
+    let w = src.writes(1, 2);
+    src.put(1, 2);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().stray, 3);
+    assert!(closed(&mut c, &mut src, 1, t).complete);
+    assert_clean(&c, 11, &w);
+    src.put(1, 1);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().stray, 4);
+    assert_eq!(c.stats().late, 0);
+    // 5 is above run 11's fence (4): no interval holds it, and the stray
+    // at 0 is not its owner, run 11 being enrolled after it.
+    src.put(1, 5);
+    c.poll(&mut src, t);
+    assert_eq!(c.stats().stray, 4);
+    assert_eq!(c.stats().late, 1);
+    c.finish().expect("finish");
+    assert_eq!(stray_lines(&dir), ["STRAY slot=1 enrolled=0"]);
+    assert_eq!(class_of(&dir, 11), Class::Incomplete);
 }

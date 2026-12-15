@@ -632,38 +632,207 @@ fn a_root_leads_its_group_and_is_alone() {
     t.join().expect("join");
 }
 
+/// A worker thread of this process, parked until it is dropped, with a
+/// `PIDFD_THREAD` pidfd of its own.
+struct Worker {
+    tid: i32,
+    fd: OwnedFd,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let join = std::thread::spawn(move || {
+            // SAFETY: gettid takes no argument.
+            tx.send(unsafe { libc::gettid() }).expect("send");
+            let _ = stop_rx.recv();
+        });
+        let tid = rx.recv().expect("tid");
+        // SAFETY: pidfd_open with PIDFD_THREAD (O_EXCL).
+        let r = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL) };
+        assert!(r >= 0, "pidfd_open: {}", io::Error::last_os_error());
+        // SAFETY: a new descriptor this test owns.
+        let fd = unsafe { OwnedFd::from_raw_fd(i32::try_from(r).expect("fd")) };
+        Self {
+            tid,
+            fd,
+            stop: Some(stop_tx),
+            join: Some(join),
+        }
+    }
+
+    fn ino(&self) -> u64 {
+        nix::sys::stat::fstat(self.fd.as_fd())
+            .expect("fstat")
+            .st_ino
+    }
+
+    /// A lookup that finds origin `run` on this worker only.
+    fn lookup(&self, run: u64) -> impl Fn(BorrowedFd<'_>) -> io::Result<Option<Origin>> {
+        let worker = self.ino();
+        move |fd: BorrowedFd<'_>| {
+            let ino = nix::sys::stat::fstat(fd).map_err(io::Error::from)?.st_ino;
+            Ok((ino == worker).then(|| origin(run)))
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// This process as a group of two, its leader and `worker`, whatever other
+/// threads the test harness runs: the listings it gives are `listings` in
+/// turn, then both threads; a status read of a TID in `unreadable` fails
+/// with `EACCES`.
+struct View {
+    pid: i32,
+    worker: i32,
+    listings: std::cell::RefCell<std::collections::VecDeque<Vec<i32>>>,
+    unreadable: Vec<i32>,
+    lists: std::cell::Cell<usize>,
+}
+
+impl View {
+    fn new(worker: &Worker, listings: Vec<Vec<i32>>, unreadable: Vec<i32>) -> Self {
+        Self {
+            pid: i32::try_from(std::process::id()).expect("pid"),
+            worker: worker.tid,
+            listings: std::cell::RefCell::new(listings.into()),
+            unreadable,
+            lists: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl TaskSource for View {
+    fn list(&self, pid: i32) -> io::Result<Vec<i32>> {
+        assert_eq!(pid, self.pid);
+        self.lists.set(self.lists.get() + 1);
+        Ok(self
+            .listings
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| vec![self.worker, self.pid]))
+    }
+
+    fn status(&self, tid: i32) -> io::Result<String> {
+        if self.unreadable.contains(&tid) {
+            return Err(io::Error::from_raw_os_error(libc::EACCES));
+        }
+        assert!(tid == self.pid || tid == self.worker, "{tid}");
+        Ok(format!(
+            "Name:\tt\nTgid:\t{}\nPid:\t{tid}\nThreads:\t2\n",
+            self.pid
+        ))
+    }
+}
+
 /// An origin on any thread of the sender's process refuses it, though
-/// `SCM_PIDFD` names its leader, which has none (review th-18qxsq).
+/// `SCM_PIDFD` names its leader, which has none (review th-18qxsq). The
+/// real `/proc` of a process whose threads do not come and go: this test,
+/// run alone in a process of its own by the next one.
 #[test]
-fn an_origin_on_a_worker_thread_is_the_senders() {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    let t = std::thread::spawn(move || {
-        // SAFETY: gettid takes no argument.
-        tx.send(unsafe { libc::gettid() }).expect("send");
-        let _ = stop_rx.recv();
-    });
-    let tid = rx.recv().expect("tid");
+#[ignore = "run alone, in a process of its own, by an_origin_on_a_worker_thread_is_the_senders"]
+fn an_origin_on_a_worker_thread_alone() {
+    let w = Worker::new();
     let me = own_pidfd();
     let leader_ino = nix::sys::stat::fstat(me.as_fd()).expect("fstat").st_ino;
-    // The worker's origin, found by its own pidfs inode.
-    // SAFETY: pidfd_open with PIDFD_THREAD (O_EXCL).
-    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL) };
-    assert!(r >= 0, "pidfd_open: {}", io::Error::last_os_error());
-    // SAFETY: a new descriptor this test owns.
-    let wfd = unsafe { OwnedFd::from_raw_fd(i32::try_from(r).expect("fd")) };
-    let worker_ino = nix::sys::stat::fstat(wfd.as_fd()).expect("fstat").st_ino;
-    assert_ne!(worker_ino, leader_ino);
-    let lookup = |fd: BorrowedFd<'_>| {
-        let ino = nix::sys::stat::fstat(fd).map_err(io::Error::from)?.st_ino;
-        Ok((ino == worker_ino).then(|| origin(7)))
-    };
-    let got = group_origin(me.as_fd(), &lookup).expect("lookup");
+    assert_ne!(w.ino(), leader_ino);
+    let got = group_origin(me.as_fd(), &w.lookup(7)).expect("lookup");
     assert_eq!(got.map(|o| o.run), Some(7));
     let nothing = |_: BorrowedFd<'_>| Ok(None);
     assert_eq!(group_origin(me.as_fd(), &nothing).expect("lookup"), None);
-    stop_tx.send(()).expect("stop");
-    t.join().expect("join");
+    println!("worker origin found through /proc");
+}
+
+/// The test above, in a process of its own: in this one, other tests'
+/// threads exit while `/proc/<pid>/task` is read, and a listing then
+/// misses a live thread or does not settle (review FR3 of bn-1yt3).
+#[test]
+fn an_origin_on_a_worker_thread_is_the_senders() {
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "observer::admission::tests::an_origin_on_a_worker_thread_alone",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run the test binary: {e}"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("worker origin found through /proc"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("test result: ok. 1 passed"), "{stdout}");
+}
+
+/// A listing that misses a live thread is not the thread list: the group
+/// is listed again until two listings agree with its `Threads:` count, and
+/// the missed worker's origin is found (review FR3 of bn-1yt3).
+#[test]
+fn a_listing_that_misses_a_live_thread_is_listed_again() {
+    let w = Worker::new();
+    let me = own_pidfd();
+    let pid = i32::try_from(std::process::id()).expect("pid");
+    // The first listing misses the worker; then the second and third
+    // disagree; then two agree.
+    let view = View::new(&w, vec![vec![pid], vec![pid, w.tid], vec![pid]], Vec::new());
+    let got = group_origin_in(&view, me.as_fd(), &w.lookup(7)).expect("lookup");
+    assert_eq!(got.map(|o| o.run), Some(7));
+    assert_eq!(view.lists.get(), 6, "three tries of two listings each");
+    // Listings that agree but miss the worker do not match the count.
+    let view = View::new(&w, vec![vec![pid], vec![pid]], Vec::new());
+    let got = group_origin_in(&view, me.as_fd(), &w.lookup(7)).expect("lookup");
+    assert_eq!(got.map(|o| o.run), Some(7));
+    assert_eq!(view.lists.get(), 4);
+}
+
+/// A group whose listings never agree with its count is refused, not
+/// judged by one of them (review FR3 of bn-1yt3).
+#[test]
+fn a_thread_list_that_never_settles_refuses() {
+    let w = Worker::new();
+    let me = own_pidfd();
+    let pid = i32::try_from(std::process::id()).expect("pid");
+    let view = View::new(&w, vec![vec![pid]; 2 * LISTINGS], Vec::new());
+    let e = group_origin_in(&view, me.as_fd(), &w.lookup(7)).expect_err("refused");
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+    // The number the refusal prints (review R6 of bn-9e1y).
+    assert_eq!(e.raw_os_error(), Some(libc::EAGAIN), "{e}");
+    assert_eq!(view.lists.get(), 2 * LISTINGS);
+}
+
+/// A live thread whose status cannot be read is an error, not a thread
+/// skipped; so is a leader whose status cannot be read (review FR3 of
+/// bn-1yt3).
+#[test]
+fn an_unreadable_status_of_a_live_thread_refuses() {
+    let w = Worker::new();
+    let me = own_pidfd();
+    let pid = i32::try_from(std::process::id()).expect("pid");
+    for unreadable in [w.tid, pid] {
+        let view = View::new(&w, Vec::new(), vec![unreadable]);
+        let e = group_origin_in(&view, me.as_fd(), &w.lookup(7)).expect_err("refused");
+        assert_eq!(e.raw_os_error(), Some(libc::EACCES), "{unreadable}: {e}");
+    }
+    // The control: readable, the worker's origin is found.
+    let view = View::new(&w, Vec::new(), Vec::new());
+    let got = group_origin_in(&view, me.as_fd(), &w.lookup(7)).expect("lookup");
+    assert_eq!(got.map(|o| o.run), Some(7));
 }
 
 /// bn-1szh: `ENROLL <label> <policy digest>\n` names a label as `ADMIT`

@@ -2082,8 +2082,10 @@ fn check_event(
 /// mark cannot be judged live: its binding may be one evicted. The
 /// detector says so ([`Detector::unjudged`]), and the service ends the run
 /// as at a violation (fail closed: review th-1dwr1k). A serial above the
-/// mark that the table lacks is a lost record's, held as above. The
-/// verdict is still the evaluator's, from the journal.
+/// mark that the table lacks is a lost record's, held as above; so is one
+/// at or below it with sends held already, which was never in the table
+/// (review FN1 of bn-1yt3). The verdict is still the evaluator's, from the
+/// journal.
 ///
 /// A stacked filesystem's violation counts as found at once: the
 /// evaluator lists it, or the same violation of the task's next call.
@@ -2141,9 +2143,12 @@ pub const MAX_HELD: usize = 4096;
 /// run's (some 213 bytes a peer), and the order of their use.
 pub const MAX_PEERS: usize = 65_536;
 
-/// The most threads' pending datagram serials a [`Detector`] keeps: the
-/// sensor's own map (`unix_peer`) keeps no more for every run. Past it
-/// the oldest thread's is let go, and its serial ages out of the table.
+/// The most threads' pending datagram serials a [`Detector`] keeps.
+///
+/// The sensor's own map (`unix_peer`) keeps no more for every run. Past
+/// it the entry of the lowest thread key (thread group << 32 | PID) is
+/// let go, not the oldest, and its serial ages out of the table (review
+/// FN2 of bn-1yt3).
 pub const MAX_PENDING: usize = 4096;
 
 impl std::fmt::Debug for Detector {
@@ -2289,7 +2294,13 @@ impl Detector {
         let send = matches!(e.kind, k::TCP | k::UNIX_STREAM | k::UNIX_DGRAM);
         if send && e.a2 != 0 && !self.channels.peers.knows(e.a2) {
             let mark = self.channels.peers.mark();
-            if self.plant != Plant::Unmarked && e.a2 <= mark {
+            // A serial with sends held already was never in the table: a
+            // send is held only on a serial above the mark that the table
+            // lacks, its binding releases the held sends, and an eviction
+            // moves the mark past the serial. So it is a lost record's
+            // whatever the mark, and its send is held too, not unjudged
+            // (review FN1 of bn-1yt3).
+            if self.plant != Plant::Unmarked && e.a2 <= mark && !self.held.contains_key(&e.a2) {
                 if moved(&e) && self.unjudged.is_none() {
                     self.unjudged = Some(Unjudged { event: e, mark });
                 }

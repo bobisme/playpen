@@ -42,6 +42,14 @@
 //!   too, until a start reconciles it (`EPOCHLOST`); then uninstall goes
 //!   through and the run reads incomplete. An install that would move the
 //!   journals away from that open run is refused too, changing nothing.
+//! - `a_run_with_only_its_registration_is_open_until_answered`: a run a
+//!   killed service left with its registration and no journal (taken
+//!   away, as a failed journal creation leaves it) is retried by each
+//!   start until its response is answered (`RESPOND-UNJOURNALED`), so
+//!   uninstall, `--purge` and a move are refused naming its registration,
+//!   with no answered marker and with one recovery would refuse (readable
+//!   by others), changing nothing; a start answers it, and then
+//!   `--purge` goes through (review cr-3ibwhf).
 //! - `install_fails_closed_on_subordinate_ranges_it_cannot_read`: with
 //!   `/etc/subuid` unreadable, or holding a malformed line for the
 //!   operator, install refuses before it writes the configuration or the
@@ -165,7 +173,7 @@
 #[path = "common/lifecycle.rs"]
 mod lifecycle;
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -192,7 +200,7 @@ const RELEASE: &str = "/etc/guest/playpen-release";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 22] = [
+const CASES: [(&str, Case); 23] = [
     (
         "install_run_clean_uninstall_leaves_nothing",
         install_run_clean_uninstall_leaves_nothing,
@@ -208,6 +216,10 @@ const CASES: [(&str, Case); 22] = [
     (
         "uninstall_with_an_open_run_is_refused",
         uninstall_with_an_open_run_is_refused,
+    ),
+    (
+        "a_run_with_only_its_registration_is_open_until_answered",
+        a_run_with_only_its_registration_is_open_until_answered,
     ),
     (
         "install_fails_closed_on_subordinate_ranges_it_cannot_read",
@@ -938,6 +950,95 @@ fn uninstall_with_an_open_run_is_refused() {
     uninstall(&["--purge"]);
     assert!(!cfg.state_dir.exists(), "--purge left the state directory");
     root.exit();
+}
+
+/// A run with its registration and no journal is open until a start
+/// answers its response; an answered marker recovery would refuse does
+/// not settle it (review cr-3ibwhf). See the module documentation.
+fn a_run_with_only_its_registration_is_open_until_answered() {
+    put_binary(PLAYPEN);
+    install();
+    let cfg = config();
+    let mut root = Root::start(Path::new("/tmp/run-registered"));
+    let a = admit(&cfg, &root);
+    root.write(2);
+    wait_journal(&cfg, a.run, "held 2 writes", |s| {
+        writes_to(s, root.ino) == 2
+    });
+    assert!(
+        systemctl(&["kill", "--signal=SIGKILL", UNIT])
+            .status
+            .success()
+    );
+    wait_state(&["failed", "inactive"], Duration::from_secs(30));
+    let dir = cfg.journal_dir();
+    let reg = format!("run-{}.reg", a.run);
+    assert!(dir.join(&reg).exists(), "no {reg} in {}", dir.display());
+    // Out of the journal directory, on its filesystem (the guest has no
+    // /var/tmp).
+    let kept = Path::new("/var/lib/playpen-kept-registered.journal");
+    std::fs::rename(dir.join(format!("run-{}.journal", a.run)), kept)
+        .expect("take the journal away");
+    let moved = "/var/lib/playpen/moved";
+    let refuses = |what: &str| {
+        let before = std::fs::read_to_string(CONFIG).expect("the configuration");
+        for args in [
+            &["uninstall"][..],
+            &["uninstall", "--purge"],
+            &["install", "--operator", "op", "--state-dir", moved],
+        ] {
+            let out = observer(args);
+            show(&format!("{args:?} {what}: {}", said(&out)));
+            assert_eq!(out.status.code(), Some(2), "{what}: {}", said(&out));
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains(&reg),
+                "{what}: {}",
+                said(&out)
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(CONFIG).expect("the configuration"),
+            before,
+            "{what}: a refusal changed the configuration"
+        );
+        assert!(
+            exists(UNIT_FILE) && dir.join(&reg).exists() && !exists(moved),
+            "{what}: a refusal changed files"
+        );
+    };
+    refuses("with no journal");
+    let marker = dir.join(format!("run-{}.answered", a.run));
+    std::fs::write(&marker, format!("PPANS1 run={}\n", a.run)).expect("a marker");
+    std::os::unix::fs::chown(&marker, Some(cfg.service_uid), Some(cfg.service_gid))
+        .expect("chown the marker");
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644))
+        .expect("chmod the marker");
+    refuses("with a marker others can read");
+    std::fs::remove_file(&marker).expect("remove the marker");
+    let out = systemctl(&["start", UNIT]);
+    assert!(out.status.success(), "{}", said(&out));
+    let end = Instant::now() + Duration::from_secs(30);
+    while !marker.exists() {
+        assert!(
+            Instant::now() < end,
+            "no start answered {}: {}",
+            a.run,
+            status_log(&cfg)
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let log = status_log(&cfg);
+    show(&format!("the status log after the start: {log}"));
+    for want in [
+        format!("NO-JOURNAL run={}", a.run),
+        format!("RESPOND-UNJOURNALED run={}", a.run),
+    ] {
+        assert!(log.contains(&want), "no {want:?} in {log}");
+    }
+    uninstall(&["--purge"]);
+    assert!(!cfg.state_dir.exists(), "--purge left the state directory");
+    root.exit();
+    let _ = std::fs::remove_file(kept);
 }
 
 /// The service's IDs cannot be checked against ranges install cannot read:

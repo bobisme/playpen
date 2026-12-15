@@ -1229,7 +1229,22 @@ fn config_to_start(config: &Path) -> Result<Config, ServeError> {
     Ok(cfg)
 }
 
-/// Recovery ([`Collector::recover_with`]): a run whose lineage is lost
+/// How long recovery responds to lost runs at a start.
+///
+/// It runs before `READY=1`, under the unit's start timeout
+/// ([`START_TIMEOUT`]), which also covers the sensor's load and the probe
+/// run; a run reached after this is responded to at the next start (review
+/// FN7 of bn-1yt3).
+pub const RECOVERY_RESPONSES: Duration = Duration::from_secs(45);
+
+/// The packaged unit's `TimeoutStartSec`.
+///
+/// It is recovery's time for responses ([`RECOVERY_RESPONSES`]) and a
+/// minute and more for the rest of the start. Set in the unit, so a host whose default start timeout is lower
+/// cannot cut recovery short (review R9 of bn-9e1y).
+pub const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Recovery ([`Collector::recover_bounded`]): a run whose lineage is lost
 /// (its sensor load is gone) is responded to by its enclosing boundary,
 /// its PID namespace emptied, when that was recorded in this boot, `boot`
 /// (bn-1yt3; docs/sandbox-plan.md 9.6).
@@ -1239,13 +1254,20 @@ fn recover(
     walker: &mut Walker,
     boot: Option<respond::BootId>,
 ) -> Result<collect::Recovery, ServeError> {
-    c.recover_with(src, Instant::now(), &mut |_, recorded| {
-        let mut lines = Vec::new();
-        respond::boundary(&Procedure::SERVICE, walker, recorded, boot, &mut |l| {
-            lines.push(l.to_owned());
-        });
-        lines
-    })
+    let now = Instant::now();
+    let deadline = now + RECOVERY_RESPONSES;
+    c.recover_bounded(
+        src,
+        now,
+        &|| Instant::now() >= deadline,
+        &mut |_, recorded| {
+            let mut lines = Vec::new();
+            respond::boundary(&Procedure::SERVICE, walker, recorded, boot, &mut |l| {
+                lines.push(l.to_owned());
+            });
+            lines
+        },
+    )
     .map_err(|e| failed(format!("recovery: {e}")))
 }
 

@@ -17,6 +17,10 @@ After=local-fs.target
 # main process (the same PID before and after the drop).
 Type=notify
 NotifyAccess=main
+# The start, to READY=1, may take this long whatever the host's default:
+# recovery spends at most 45 s responding to lost runs, the rest is for the
+# sensor's load and the probe run (review R9 of bn-9e1y).
+TimeoutStartSec=120
 ExecStart=/usr/local/bin/playpen observer serve --config /etc/playpen/observer.conf
 # After its drop the service cannot remove its own pins. Once it has stopped,
 # for whatever reason, this removes them as root under the single-instance
