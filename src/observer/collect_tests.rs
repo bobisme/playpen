@@ -1456,6 +1456,7 @@ fn a_run_is_registered_on_disk_before_register_returns() {
             role: Role::Run,
             holder: holder(3),
             start: 0,
+            pidns: None,
             state: State::Open,
         })
     );
@@ -1782,6 +1783,280 @@ fn a_stale_record_of_a_lost_epoch_is_never_the_new_runs_event() {
     assert_eq!(verdict_of(&vs, 12).class, Class::Incomplete);
 }
 
+/// A registered run whose journal is missing (run 41), or does not read
+/// (run 42), is responded to by the boundary its registration recorded
+/// (review F11 of bn-1yt3): nothing can observe it now. The status log
+/// gets the step's line, naming the run, with the count of its task rows,
+/// those past the response's cap included, not the rows (review S3), and
+/// the run is incomplete. A run whose response settled it (41: confirmed)
+/// is marked answered, and a later start does not respond again; one whose
+/// response did not (42: the boot not known) is responded to at the next
+/// start, and once that settles it, never again (review th-2prr8u).
+#[test]
+fn a_registered_run_with_no_journal_is_responded_to_until_settled() {
+    use crate::observer::respond::{BootId, Boundary, PidNs};
+    let dir = tmpdir("nojournal-respond");
+    let src = Fake::default();
+    let mut j = journals(&dir);
+    let boundary = Boundary {
+        ns: PidNs::new(4_026_532_001, 1).expect("a namespace"),
+        boot: BootId(0x1234),
+    };
+    for (run, slot) in [(RunId(41), 6), (RunId(42), 7)] {
+        let reg = Registration {
+            run,
+            epoch: EPOCH ^ 1,
+            slot,
+            role: Role::Run,
+            holder: holder(slot),
+            start: 0,
+            pidns: Some(boundary),
+            state: State::Open,
+        };
+        j.put_registration(run, &reg.encode()).expect("register");
+    }
+    // Run 42's journal is there but does not read: a directory in its place.
+    std::fs::create_dir(dir.path.join(format!("run-{}.journal", RunId(42))))
+        .expect("an unreadable journal");
+    // Three task rows for run 41; two and five past the cap for run 42,
+    // whose first response finds no boot ID.
+    let response = |asked: &mut Vec<RunId>, start: u32, run: RunId| {
+        asked.push(run);
+        let rows = if run == RunId(41) { 3 } else { 2 };
+        let mut lines: Vec<String> = (0..rows)
+            .map(|i| format!("pidns-task pid={i} ret=0"))
+            .collect();
+        if run == RunId(42) {
+            lines.push("rows-omitted step=pidns-kill rows=5".to_owned());
+        }
+        lines.push(if run == RunId(42) && start == 1 {
+            "pidns-kill status=unknown reason=boot-unknown".to_owned()
+        } else {
+            format!("pidns-kill status=confirmed asked={run}")
+        });
+        lines
+    };
+    let responded = |log: &str| -> Vec<String> {
+        log.lines()
+            .filter(|l| l.starts_with("RESPOND-UNJOURNALED "))
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut asked = Vec::new();
+    for start in 1..=3 {
+        let mut c = Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses)
+            .expect("collector");
+        let mut now = Vec::new();
+        let rec = c
+            .recover_with(&src, Instant::now(), &mut |run, b| {
+                assert_eq!(b, Some(boundary));
+                response(&mut now, start, run)
+            })
+            .expect("recover");
+        assert_eq!(rec.unjournaled, [RunId(41), RunId(42)]);
+        c.finish().expect("finish");
+        asked.push(now);
+    }
+    assert_eq!(
+        asked,
+        [vec![RunId(41), RunId(42)], vec![RunId(42)], vec![]],
+        "answered at each start until settled, then never"
+    );
+    let log = status_log(&dir);
+    assert_eq!(
+        responded(&log),
+        [
+            format!(
+                "RESPOND-UNJOURNALED run={} pidns-kill status=confirmed asked={} rows=3",
+                RunId(41),
+                RunId(41)
+            ),
+            format!(
+                "RESPOND-UNJOURNALED run={} pidns-kill status=unknown reason=boot-unknown rows=7",
+                RunId(42)
+            ),
+            format!(
+                "RESPOND-UNJOURNALED run={} pidns-kill status=confirmed asked={} rows=7",
+                RunId(42),
+                RunId(42)
+            ),
+        ],
+        "{log}"
+    );
+    assert!(!log.contains("pidns-task"), "{log}");
+    let vs = verdicts(&dir);
+    for run in [RunId(41), RunId(42)] {
+        let v = verdict_of(&vs, run.0);
+        assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    }
+}
+
+/// A run lost at one start whose response there did not settle it (the
+/// walk failed) is responded to again at the next, though its journal has
+/// `EPOCHLOST` already, its step in the status log (`RESPOND-RETRY`);
+/// once a response settles it, later starts leave it be (review th-2prr8u
+/// of bn-1yt3). Its journal is not written again, and it stays
+/// incomplete.
+#[test]
+fn a_lost_run_whose_response_did_not_settle_it_is_responded_to_again() {
+    let dir = tmpdir("epochlost-retry");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let t = Instant::now();
+    src.writes(1, 3);
+    c.poll(&mut src, t);
+    killed(c);
+    let e2 = EPOCH ^ 0x5a5a;
+    let src = Fake {
+        other_epoch: Some(e2),
+        ..Fake::default()
+    };
+    let mut asked = Vec::new();
+    let mut records = 0;
+    for start in 1..=4 {
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let mut now = Vec::new();
+        let rec = c
+            .recover_with(&src, t, &mut |run, _| {
+                now.push(run);
+                vec![match start {
+                    1 => "pidns-kill status=failed pidns=9/1 failed=1".to_owned(),
+                    2 => "pidns-kill status=unknown reason=boot-unknown".to_owned(),
+                    _ => "pidns-kill status=confirmed pidns=9/1 signalled=0".to_owned(),
+                }]
+            })
+            .expect("recover");
+        if start == 1 {
+            assert_eq!(rec.epoch_lost, [RunId(11)]);
+            records = read(&c, 11).records.len();
+        } else {
+            assert_eq!(rec.settled, [RunId(11)]);
+            assert_eq!(read(&c, 11).records.len(), records, "start {start}");
+        }
+        c.finish().expect("finish");
+        asked.push(now);
+    }
+    assert_eq!(
+        asked,
+        [vec![RunId(11)], vec![RunId(11)], vec![RunId(11)], vec![]],
+        "responded to at each start until settled, then never"
+    );
+    let retried: Vec<String> = status_log(&dir)
+        .lines()
+        .filter(|l| l.starts_with("RESPOND-RETRY "))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        retried,
+        [
+            format!(
+                "RESPOND-RETRY run={} pidns-kill status=unknown reason=boot-unknown rows=0",
+                RunId(11)
+            ),
+            format!(
+                "RESPOND-RETRY run={} pidns-kill status=confirmed pidns=9/1 signalled=0 rows=0",
+                RunId(11)
+            ),
+        ]
+    );
+    let vs = verdicts(&dir);
+    let v = verdict_of(&vs, 11);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+}
+
+/// A lost run whose registration is there but does not read at the start
+/// that finds its epoch lost (here its mode is wrong) is not responded to
+/// as one with no boundary, which would settle it: the step journaled says
+/// the registration did not read and settles nothing, and the next start,
+/// which reads it, responds by the boundary it recorded; once that settles
+/// the run, later starts leave it be (review th-2xbjoc of bn-1yt3).
+#[test]
+fn a_lost_run_whose_registration_did_not_read_is_responded_to_once_it_reads() {
+    use crate::observer::respond::{BootId, Boundary, PidNs, REGISTRATION_UNREAD};
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tmpdir("epochlost-unread");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 12);
+    let t = Instant::now();
+    src.writes(1, 3);
+    c.poll(&mut src, t);
+    killed(c);
+    // The run's registration, with the boundary admission records.
+    let boundary = Boundary {
+        ns: PidNs::new(4_026_532_009, 1).expect("a namespace"),
+        boot: BootId(0x1234),
+    };
+    let path = journals(&dir).registration_path(RunId(12));
+    let mut reg = Registration::decode(&std::fs::read(&path).expect("read")).expect("whole");
+    reg.pidns = Some(boundary);
+    std::fs::write(&path, reg.encode()).expect("rewrite the registration");
+    let mode = |m: u32| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    let e2 = EPOCH ^ 0x5a5a;
+    let src = Fake {
+        other_epoch: Some(e2),
+        ..Fake::default()
+    };
+    let mut asked = Vec::new();
+    for start in 1..=3 {
+        // At the first start the registration does not read.
+        mode(if start == 1 { 0o640 } else { 0o600 });
+        let mut c =
+            Collector::new(e2, journals(&dir), Config::default(), &src.misses).expect("collector");
+        let mut now = Vec::new();
+        let rec = c
+            .recover_with(&src, t, &mut |run, pidns| {
+                now.push((run, pidns));
+                vec!["pidns-kill status=confirmed pidns=9/1 signalled=1".to_owned()]
+            })
+            .expect("recover");
+        if start == 1 {
+            assert_eq!(rec.epoch_lost, [RunId(12)]);
+        } else {
+            assert_eq!(rec.settled, [RunId(12)]);
+        }
+        c.finish().expect("finish");
+        asked.push(now);
+    }
+    assert_eq!(
+        asked,
+        [vec![], vec![(RunId(12), Some(boundary))], vec![]],
+        "not responded to while its registration did not read; then by its boundary, once"
+    );
+    let responded: Vec<String> = read_journal(&journals(&dir).path(RunId(12)), RunId(12))
+        .expect("the journal")
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect();
+    assert_eq!(responded, [REGISTRATION_UNREAD]);
+    assert!(!crate::observer::respond::settled([REGISTRATION_UNREAD]));
+    let log = status_log(&dir);
+    assert!(
+        log.lines().any(|l| l
+            == format!(
+                "REGISTRATION-UNREADABLE run={} errno={}",
+                RunId(12),
+                libc::EPERM
+            )),
+        "{log}"
+    );
+    let retried: Vec<&str> = log
+        .lines()
+        .filter(|l| l.starts_with("RESPOND-RETRY "))
+        .collect();
+    assert_eq!(
+        retried,
+        [format!(
+            "RESPOND-RETRY run={} pidns-kill status=confirmed pidns=9/1 signalled=1 rows=0",
+            RunId(12)
+        )]
+    );
+}
+
 /// A registered run with no journal (the service stopped between the two)
 /// is found at recovery, named in the status log, and reported incomplete
 /// by the evaluator from the journal directory alone.
@@ -1797,6 +2072,7 @@ fn a_registered_run_with_no_journal_is_reported_incomplete() {
         role: Role::Run,
         holder: holder(5),
         start: 0,
+        pidns: None,
         state: State::Open,
     };
     j.put_registration(RunId(31), &reg.encode())
@@ -2005,6 +2281,7 @@ fn a_record_no_interval_holds_or_one_of_an_uncertain_run_fails_closed() {
         role: Role::Run,
         holder: holder(2),
         start: 0,
+        pidns: None,
         state: State::Open,
     };
     c.finish().expect("finish");
@@ -2197,4 +2474,55 @@ fn lost_file_owner_records_make_every_run_open_while_above_0_incomplete() {
             v.render()
         );
     }
+}
+
+/// A run that filled its journal before it violated (review th-3qksqy):
+/// every admitted event is still judged, and the violation and the
+/// response's steps are kept and on disk, in the room the bound keeps for
+/// them, until that room too is full, which the response is told.
+#[test]
+fn a_full_journal_keeps_the_violation_and_the_response() {
+    let dir = tmpdir("respond-full");
+    let mut cfg = JournalConfig::new(dir.path.clone(), dir.logs.join("status.log"));
+    cfg.reserve_bytes = 16 * 1024;
+    cfg.flush_bytes = 4096;
+    cfg.max_run_bytes = 64 * 1024;
+    let j = Journals::start(cfg).unwrap_or_else(|e| panic!("start: {e}"));
+    let mut src = Fake::default();
+    let mut c = Collector::new(EPOCH, j, Config::default(), &src.misses).expect("collector");
+    register(&mut c, &mut src, 1, 31, 0);
+    c.watch(1, true);
+    let issued = src.writes(1, 1000);
+    for _ in 0..50 {
+        c.poll(&mut src, Instant::now());
+    }
+    assert_eq!(
+        c.take_watched(1).len(),
+        issued.len(),
+        "every event is judged"
+    );
+    let line = "violation seq=1000 kind=1 rule=file.write pidfs=99 ts=1000 detect_us=1";
+    assert!(c.respond(1, line), "the violation was dropped");
+    assert!(c.sync(1));
+    assert!(c.respond(1, "freeze status=confirmed"));
+    assert!(c.sync(1));
+    let s = read(&c, 31);
+    assert!(
+        (events(&s).len() as u64) < 1000,
+        "the bound did not drop events"
+    );
+    let steps: Vec<&[u8]> = s
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| r.payload.as_slice())
+        .collect();
+    assert_eq!(steps, [line.as_bytes(), b"freeze status=confirmed"]);
+    // The room has a bound of its own, and a step past it is not kept.
+    let mut kept = 0;
+    while c.respond(1, line) {
+        kept += 1;
+        assert!(kept < 10_000, "the room has no bound");
+    }
+    assert!(kept > 0);
 }

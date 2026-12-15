@@ -1,0 +1,1464 @@
+//! The response: what the service does to a run whose first violation it
+//! has seen, and to a run whose lineage is lost (docs/sandbox-plan.md 9.1,
+//! 9.5, 9.6, 14.16, 14.17; bn-1yt3).
+//!
+//! **A violation** ([`violation`]). The caller journals the violation and
+//! syncs the journal before it calls (the evidence is latched first); then,
+//! in this order, each step journaled with its status:
+//!
+//! 1. *Revoke* the run's broker authority. Its scope is the brokers
+//!    registered with the observer for the run, and none can be registered
+//!    yet (bn-285i registers the pass broker), so the step says so with
+//!    `brokers=0` and claims nothing beyond that scope.
+//! 2. *Freeze* the run's cgroup by writing its `cgroup.freeze` through the
+//!    descriptor the launcher passed at enrollment (kernfs checked the
+//!    permission when the launcher opened it), and confirm it by reading
+//!    `frozen 1` in the cgroup's `cgroup.events` within
+//!    [`Procedure::freeze_wait`]; the response does not wait longer before
+//!    it kills (9.5). If the kernel refuses the write, the launcher is asked
+//!    to freeze ([`Launcher`]), and the step names it as the actuator.
+//! 3. *Kill by origin*: the sensor's task walk ([`Walker`], `iter/task`)
+//!    sends `SIGKILL` with `bpf_send_signal_task` to every task whose origin
+//!    is the run, wherever it is, in its cgroup or not, and the journal gets
+//!    one row per task with the helper's return ([`TASK_ROW`]). A task is
+//!    counted signalled only when that return is 0; a task whose every
+//!    signal failed is counted failed, never killed (S05). A walk does not
+//!    reach a task created after it passed the task's place, so the response
+//!    walks again, without signalling, until it finds no task of the origin
+//!    that is not exiting, and walks with the signal again whenever one it
+//!    has not signalled appears (a fork storm), up to [`MAX_WALKS`] walks
+//!    within [`Procedure::kill_wait`].
+//! 4. *`cgroup.kill`*, through the passed descriptor (or the launcher), and
+//!    confirmed by `populated 0` in `cgroup.events`.
+//!
+//! A cgroup can be removed only once no live task is left in it, and the
+//! launcher removes the run's when its root has ended, which kill by
+//! origin can bring about before a later step reads `cgroup.events`. A
+//! freeze or `cgroup.kill` that finds the cgroup removed (`removed=1`:
+//! `cgroup.events` is gone through the directory's descriptor) is
+//! therefore confirmed.
+//!
+//! **Lost lineage** ([`boundary`]). Once a run's epoch is lost (the sensor
+//! load that held its origins is gone, §14.14 `restart`), no walk can find
+//! its tasks by origin, and an empty cgroup proves nothing (9.6). The
+//! enclosing boundary of `native` is the run's PID namespace, whose PID 1 is
+//! the run's init: the service found it at enrollment by the walk
+//! ([`Walker::boundary`]) and recorded it in the run's registration. The
+//! response then signals every task in that namespace or one below it, one
+//! row per task ([`BOUNDARY_ROW`]), and confirms the namespace emptied
+//! when a walk finds no task in it that is not exiting (a zombie waits for
+//! its parent to reap it, which may be outside). A run whose root was not PID 1 of a
+//! namespace of its own has no boundary, and the response says it cannot
+//! act rather than signal a larger one.
+//!
+//! The namespace's ID (`NS_GET_ID`) comes from a 64-bit counter that only
+//! grows within a boot and starts again at the next (`kernel/nstree.c`),
+//! so within one boot it names one namespace for good, and in another
+//! boot it may name any. The registration therefore records the boot's ID
+//! ([`BootId`]) with it, and the response acts only when the recovering
+//! service's boot is the recorded one: a run of an earlier boot (its tasks
+//! died with that boot) stays incomplete with nothing signalled. Within
+//! the boot, the ID and the level suffice: the namespace's inode number is
+//! weaker (the kernel reuses it), and requiring the root alive as PID 1
+//! would add no identity the ID lacks, while a namespace whose PID 1 has
+//! died is emptied by the kernel itself.
+//!
+//! **Status** (9.1). Every step is `requested`, `confirmed`, `failed` or
+//! `unknown` ([`Status`]). Kill by origin is confirmed when no task of the
+//! origin is left that is not exiting; failed when a task whose every
+//! signal failed is left at the deadline; unknown otherwise. Green does not
+//! prove that data already sent is recalled: it is not.
+//!
+//! The service runs [`Procedure::SERVICE`]; the other values of
+//! [`Procedure`] are the planted responses the guest tests show their
+//! checks catch.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io;
+use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use aya::maps::{Array, MapData};
+
+use super::load::Sensor;
+
+/// The first word of a kill-by-origin row: one per task per walk.
+pub const TASK_ROW: &str = "kill-task ";
+
+/// The first word of a boundary row: one per task per walk.
+pub const BOUNDARY_ROW: &str = "pidns-task ";
+
+/// The most walks with the signal one step makes.
+pub const MAX_WALKS: u32 = 16;
+
+/// The most task rows a step journals.
+///
+/// Past them, one `rows-omitted` line counts the rest, so the response's
+/// records fit the journal's room for them (`journal::respond_room`). The
+/// step's counts are of every task.
+pub const MAX_ROWS: u64 = 4096;
+
+/// A step's task rows, journaled up to [`MAX_ROWS`].
+struct RowLog<'a> {
+    prefix: &'a str,
+    journaled: u64,
+    omitted: u64,
+}
+
+impl<'a> RowLog<'a> {
+    const fn new(prefix: &'a str) -> Self {
+        Self {
+            prefix,
+            journaled: 0,
+            omitted: 0,
+        }
+    }
+
+    /// Journals walk `walk`'s rows, or counts them past the cap.
+    fn log(&mut self, rows: &[Row], walk: u32, journal: &mut dyn FnMut(&str)) {
+        for r in rows {
+            if self.journaled < MAX_ROWS {
+                self.journaled += 1;
+                journal(&format!("{}{}", self.prefix, r.words(walk)));
+            } else {
+                self.omitted += 1;
+            }
+        }
+    }
+
+    /// Journals the count of rows past the cap, if any were.
+    fn finish(&self, action: &str, journal: &mut dyn FnMut(&str)) {
+        if self.omitted > 0 {
+            journal(&format!("rows-omitted step={action} rows={}", self.omitted));
+        }
+    }
+}
+
+/// The link of the sensor's walk, as pinned by the load.
+pub const LINK_PIN: &str = "link-respond";
+
+/// The walk's settings map.
+const MAP: &str = "resp";
+
+// `resp` slots and modes (`R_*`, `RM_*` in the sensor).
+const R_MODE: u32 = 0;
+const R_TARGET: u32 = 1;
+const R_LEVEL: u32 = 2;
+const R_SIGNAL: u32 = 3;
+const RM_NONE: u64 = 0;
+const RM_RUN: u64 = 1;
+const RM_PIDNS: u64 = 2;
+const RM_PIDFS: u64 = 3;
+
+/// `RESP_MAGIC`, "PRSP".
+const ROW_MAGIC: u32 = 0x5053_5250;
+
+/// The length of a row (`struct resp_row`).
+pub const ROW_LEN: usize = 72;
+
+/// Row flags (`RF_*` in the sensor).
+pub mod flag {
+    /// The task is exiting (`PF_EXITING`).
+    pub const EXITING: u32 = 1;
+    /// A kernel thread.
+    pub const KTHREAD: u32 = 2;
+    /// A signal was sent; `err` is the helper's return.
+    pub const SIGNAL: u32 = 4;
+    /// Test builds: the error was forced and nothing was sent.
+    pub const FORCED: u32 = 8;
+    /// The task's PID namespace is deeper than the walk reads.
+    pub const DEEP: u32 = 16;
+}
+
+/// A PID namespace, by its ID (`NS_GET_ID`, never reused in a boot) and
+/// its level (1 or more: never the initial namespace).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PidNs {
+    /// Its ID.
+    pub id: u64,
+    /// Its level.
+    pub level: u32,
+}
+
+impl PidNs {
+    /// The namespace `id` at `level`: `None` for ID 0, the initial
+    /// namespace's level 0, or a level the walk cannot read (past 31).
+    #[must_use]
+    pub const fn new(id: u64, level: u32) -> Option<Self> {
+        if id == 0 || level == 0 || level > 31 {
+            None
+        } else {
+            Some(Self { id, level })
+        }
+    }
+}
+
+/// A boot of the kernel: its `boot_id`, 128 random bits the kernel makes
+/// at each boot.
+///
+/// A PID namespace's ID comes from a counter that starts again at each
+/// boot, so an ID recorded in one boot may name another namespace in the
+/// next; a recorded boundary is acted on only in the boot that recorded it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootId(pub u128);
+
+impl BootId {
+    /// Where the kernel gives it.
+    pub const PATH: &str = "/proc/sys/kernel/random/boot_id";
+
+    /// This boot's.
+    ///
+    /// # Errors
+    ///
+    /// When [`Self::PATH`] cannot be read or does not hold one.
+    pub fn current() -> io::Result<Self> {
+        let text = std::fs::read_to_string(Self::PATH)?;
+        Self::parse(text.trim_end_matches('\n')).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} does not hold a boot ID", Self::PATH),
+            )
+        })
+    }
+
+    /// One as the kernel writes it: a UUID, `8-4-4-4-12` lowercase hex
+    /// digits; never all zero.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let groups: Vec<&str> = text.split('-').collect();
+        let lens: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+        if lens != [8, 4, 4, 4, 12] {
+            return None;
+        }
+        Self::from_hex(&groups.concat())
+    }
+
+    /// Its 32 lowercase hex digits, as a registration records it.
+    #[must_use]
+    pub fn hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+
+    /// From [`Self::hex`]: exactly 32 lowercase hex digits, not all zero.
+    #[must_use]
+    pub fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 32
+            || !text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        u128::from_str_radix(text, 16)
+            .ok()
+            .filter(|&v| v != 0)
+            .map(Self)
+    }
+}
+
+/// A run's enclosing boundary as its registration records it: the PID
+/// namespace whose PID 1 its root was, in the boot it was recorded in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boundary {
+    /// The namespace.
+    pub ns: PidNs,
+    /// The boot its ID belongs to.
+    pub boot: BootId,
+}
+
+/// Which tasks a walk matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every task whose origin is the run in this slot.
+    Run(u64),
+    /// Every task in this PID namespace or one below it.
+    PidNs(PidNs),
+    /// The task whose pidfs inode this is.
+    Pidfs(u64),
+}
+
+/// One task a walk matched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Row {
+    /// Its PID and thread-group ID, in the initial namespace.
+    pub pid: u32,
+    /// Its thread group.
+    pub tgid: u32,
+    /// [`flag`] bits.
+    pub flags: u32,
+    /// `bpf_send_signal_task`'s return, when [`flag::SIGNAL`] is set.
+    pub err: i64,
+    /// Its origin's run slot; 0 without one.
+    pub run: u64,
+    /// Its origin's birth; 0 without one.
+    pub birth: u64,
+    /// Its pidfs inode.
+    pub pidfs: u64,
+    /// Its cgroup's ID.
+    pub cgid: u64,
+    /// Its PID namespace's ID.
+    pub ns_id: u64,
+    /// That namespace's level.
+    pub level: u32,
+    /// Its PID in that namespace.
+    pub nr: u32,
+}
+
+fn le_u32(b: &[u8], at: usize) -> u32 {
+    let mut x = [0; 4];
+    x.copy_from_slice(&b[at..at + 4]);
+    u32::from_ne_bytes(x)
+}
+
+fn le_u64(b: &[u8], at: usize) -> u64 {
+    let mut x = [0; 8];
+    x.copy_from_slice(&b[at..at + 8]);
+    u64::from_ne_bytes(x)
+}
+
+impl Row {
+    /// The row in `b`, [`ROW_LEN`] bytes in the kernel's byte order, if it
+    /// is one.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Self> {
+        (b.len() == ROW_LEN && le_u32(b, 0) == ROW_MAGIC).then(|| Self {
+            pid: le_u32(b, 4),
+            tgid: le_u32(b, 8),
+            flags: le_u32(b, 12),
+            err: le_u64(b, 16).cast_signed(),
+            run: le_u64(b, 24),
+            birth: le_u64(b, 32),
+            pidfs: le_u64(b, 40),
+            cgid: le_u64(b, 48),
+            ns_id: le_u64(b, 56),
+            level: le_u32(b, 64),
+            nr: le_u32(b, 68),
+        })
+    }
+
+    /// The row's bytes, as the sensor writes them (for tests).
+    #[must_use]
+    pub fn encode(&self) -> [u8; ROW_LEN] {
+        let mut b = [0; ROW_LEN];
+        for (at, v) in [
+            (0, ROW_MAGIC),
+            (4, self.pid),
+            (8, self.tgid),
+            (12, self.flags),
+            (64, self.level),
+            (68, self.nr),
+        ] {
+            b[at..at + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        for (at, v) in [
+            (16, self.err.cast_unsigned()),
+            (24, self.run),
+            (32, self.birth),
+            (40, self.pidfs),
+            (48, self.cgid),
+            (56, self.ns_id),
+        ] {
+            b[at..at + 8].copy_from_slice(&v.to_ne_bytes());
+        }
+        b
+    }
+
+    /// Whether the task is exiting.
+    #[must_use]
+    pub const fn exiting(&self) -> bool {
+        self.flags & flag::EXITING != 0
+    }
+
+    /// The row as journal words.
+    fn words(&self, walk: u32) -> String {
+        format!(
+            "walk={walk} pid={} tgid={} pidfs={} birth={} cgid={} pidns={}/{} nr={} err={} exiting={} forced={}",
+            self.pid,
+            self.tgid,
+            self.pidfs,
+            self.birth,
+            self.cgid,
+            self.ns_id,
+            self.level,
+            self.nr,
+            self.err,
+            u8::from(self.exiting()),
+            u8::from(self.flags & flag::FORCED != 0),
+        )
+    }
+}
+
+/// A walk over the host's tasks.
+pub trait Walk {
+    /// Walks every task `scope` matches, sending each `SIGKILL` first when
+    /// `kill` is set; a row per task.
+    ///
+    /// # Errors
+    ///
+    /// When the walk cannot be made or read.
+    fn walk(&mut self, scope: Scope, kill: bool) -> io::Result<Vec<Row>>;
+}
+
+/// The sensor's walk (`iter/task respond`), through the link and settings
+/// map the service takes from the load before its drop.
+pub struct Walker {
+    link: OwnedFd,
+    resp: Array<MapData, u64>,
+}
+
+impl std::fmt::Debug for Walker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Walker")
+            .field("link", &self.link.as_raw_fd())
+            .finish_non_exhaustive()
+    }
+}
+
+const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_ITER_CREATE: libc::c_long = 33;
+
+/// The `BPF_OBJ_*` member of `union bpf_attr`.
+#[repr(C)]
+struct ObjAttr {
+    pathname: u64,
+    bpf_fd: u32,
+    file_flags: u32,
+    path_fd: i32,
+    pad: u32,
+}
+
+/// The `iter_create` member of `union bpf_attr`.
+#[repr(C)]
+struct IterAttr {
+    link_fd: u32,
+    flags: u32,
+}
+
+fn bpf<A>(cmd: libc::c_long, attr: &A) -> io::Result<OwnedFd> {
+    // SAFETY: a `union bpf_attr` member of the size passed, read by the
+    // kernel before the call returns.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            std::ptr::from_ref(attr),
+            std::mem::size_of::<A>(),
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = i32::try_from(r).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+    // SAFETY: a new descriptor the kernel gave this process.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+impl Walker {
+    /// Takes the walk out of `sensor`: its `resp` map, and its link opened
+    /// from the pin (as root, before the drop).
+    ///
+    /// # Errors
+    ///
+    /// When the sensor has no such map or pin, or it was taken already.
+    pub fn take(sensor: &mut Sensor) -> Result<Self, String> {
+        let pin = sensor.pin_dir().join(LINK_PIN);
+        let link = Self::open_link(&pin)?;
+        let map = sensor
+            .ebpf_mut()
+            .take_map(MAP)
+            .ok_or_else(|| format!("the sensor has no {MAP} map"))?;
+        let resp = Array::try_from(map).map_err(|e| format!("the {MAP} map: {e}"))?;
+        Ok(Self { link, resp })
+    }
+
+    fn open_link(pin: &Path) -> Result<OwnedFd, String> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let path = std::ffi::CString::new(pin.as_os_str().as_bytes())
+            .map_err(|_| format!("{} holds a NUL", pin.display()))?;
+        bpf(
+            BPF_OBJ_GET,
+            &ObjAttr {
+                pathname: path.as_ptr() as u64,
+                bpf_fd: 0,
+                file_flags: 0,
+                path_fd: 0,
+                pad: 0,
+            },
+        )
+        .map_err(|e| format!("the walk's link {}: {e}", pin.display()))
+    }
+
+    fn set(&mut self, mode: u64, target: u64, level: u64, signal: u64) -> io::Result<()> {
+        let map_err = |e: aya::maps::MapError| io::Error::other(e.to_string());
+        // The mode last: a walk with a half-written setting matches nothing.
+        self.resp.set(R_MODE, &RM_NONE, 0).map_err(map_err)?;
+        self.resp.set(R_TARGET, &target, 0).map_err(map_err)?;
+        self.resp.set(R_LEVEL, &level, 0).map_err(map_err)?;
+        self.resp.set(R_SIGNAL, &signal, 0).map_err(map_err)?;
+        self.resp.set(R_MODE, &mode, 0).map_err(map_err)
+    }
+
+    fn read_walk(&self) -> io::Result<Vec<Row>> {
+        let fd = bpf(
+            BPF_ITER_CREATE,
+            &IterAttr {
+                link_fd: u32::try_from(self.link.as_raw_fd())
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?,
+                flags: 0,
+            },
+        )?;
+        let mut bytes = Vec::new();
+        let mut buf = vec![0_u8; 64 * ROW_LEN];
+        loop {
+            match nix::unistd::read(&fd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+            }
+        }
+        if bytes.len() % ROW_LEN != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the walk gave {} bytes, not whole rows", bytes.len()),
+            ));
+        }
+        bytes
+            .chunks(ROW_LEN)
+            .map(|c| {
+                Row::decode(c).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "a walk row without its magic")
+                })
+            })
+            .collect()
+    }
+
+    /// The PID namespace whose PID 1 is the task with pidfs inode `pidfs`
+    /// (a run's root), when it is the leader of its thread group and PID 1
+    /// of a namespace other than the initial one; `None` otherwise.
+    ///
+    /// # Errors
+    ///
+    /// When the walk fails.
+    pub fn boundary(&mut self, pidfs: u64) -> io::Result<Option<PidNs>> {
+        Ok(boundary_of(&self.walk(Scope::Pidfs(pidfs), false)?))
+    }
+
+    /// The row of the task whose pidfs inode is `pidfs`, when one walk
+    /// finds it alone: its cgroup and PID namespace as the kernel holds
+    /// them now.
+    ///
+    /// # Errors
+    ///
+    /// When the walk fails.
+    pub fn task(&mut self, pidfs: u64) -> io::Result<Option<Row>> {
+        Ok(match self.walk(Scope::Pidfs(pidfs), false)?.as_slice() {
+            [r] => Some(*r),
+            _ => None,
+        })
+    }
+}
+
+/// The namespace the one row of a root's walk is PID 1 of.
+const fn boundary_of(rows: &[Row]) -> Option<PidNs> {
+    let [r] = rows else {
+        return None;
+    };
+    if r.pid != r.tgid || r.nr != 1 || r.flags & (flag::DEEP | flag::KTHREAD) != 0 {
+        return None;
+    }
+    PidNs::new(r.ns_id, r.level)
+}
+
+impl Walk for Walker {
+    fn walk(&mut self, scope: Scope, kill: bool) -> io::Result<Vec<Row>> {
+        let (mode, target, level) = match scope {
+            Scope::Run(slot) => (RM_RUN, slot, 0),
+            Scope::PidNs(n) => (RM_PIDNS, n.id, u64::from(n.level)),
+            Scope::Pidfs(ino) => (RM_PIDFS, ino, 0),
+        };
+        if target == 0 {
+            return Ok(Vec::new());
+        }
+        self.set(mode, target, level, if kill { 9 } else { 0 })?;
+        let rows = self.read_walk();
+        let reset = self.set(RM_NONE, 0, 0, 0);
+        let rows = rows?;
+        reset?;
+        Ok(rows)
+    }
+}
+
+/// A step's status (9.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// Asked for; not seen done.
+    Requested,
+    /// Seen done.
+    Confirmed,
+    /// Refused, or seen not done.
+    Failed,
+    /// Not known.
+    Unknown,
+    /// Nothing to do: the step has no object (a revocation with no broker
+    /// registered for the run).
+    NotApplicable,
+}
+
+impl Status {
+    /// The word in the journal and the report.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::Confirmed => "confirmed",
+            Self::Failed => "failed",
+            Self::Unknown => "unknown",
+            Self::NotApplicable => "not-applicable",
+        }
+    }
+}
+
+/// Who wrote a cgroup file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Actuator {
+    /// The service, through the descriptor passed at enrollment.
+    Service,
+    /// The launcher, on the service's request.
+    Launcher,
+    /// Nobody: neither could.
+    None,
+}
+
+impl Actuator {
+    const fn word(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Launcher => "launcher",
+            Self::None => "none",
+        }
+    }
+}
+
+/// What the service asks the launcher to write, when the kernel refuses
+/// the service's own write through the passed descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// `cgroup.freeze`.
+    Freeze,
+    /// `cgroup.kill`.
+    Kill,
+}
+
+impl Ask {
+    /// The request's word on the enrollment connection.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Freeze => "FREEZE",
+            Self::Kill => "KILL",
+        }
+    }
+}
+
+/// The run's launcher, which writes the run's cgroup files on request.
+pub trait Launcher {
+    /// Asks the launcher to write `what`; `Err` with the errno it
+    /// answered, or of the request itself.
+    ///
+    /// # Errors
+    ///
+    /// When the launcher could not, or did not answer.
+    fn ask(&mut self, what: Ask) -> Result<(), i32>;
+}
+
+/// A run's cgroup, through the descriptors the launcher passed.
+#[derive(Clone, Copy, Debug)]
+pub struct Cgroup<'a> {
+    /// Its directory.
+    pub dir: BorrowedFd<'a>,
+    /// Its `cgroup.freeze`, open for writing.
+    pub freeze: BorrowedFd<'a>,
+    /// Its `cgroup.kill`, open for writing.
+    pub kill: BorrowedFd<'a>,
+}
+
+/// How kill by origin is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kill {
+    /// By origin, walking until no task of it is left (the service's).
+    Origin,
+    /// Planted: only the tasks a walk listed before the freeze, each by
+    /// its pidfs inode, as a response that takes a task list first would.
+    Snapshot,
+    /// Planted: none; the freeze and `cgroup.kill` only.
+    None,
+}
+
+/// The response's procedure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Procedure {
+    /// How kill by origin is done.
+    pub kill: Kill,
+    /// Planted when set: every row counts as a task killed, its return
+    /// unread (the bug S05's review found).
+    pub count_errors: bool,
+    /// Whether lost lineage empties the run's PID namespace.
+    pub boundary: bool,
+    /// Whether the boundary is acted on only in the boot that recorded it;
+    /// planted when not.
+    pub check_boot: bool,
+    /// How long the freeze may take to be confirmed before the response
+    /// goes on.
+    pub freeze_wait: Duration,
+    /// How long kill by origin, and then `cgroup.kill`, may take to be
+    /// confirmed.
+    pub kill_wait: Duration,
+}
+
+impl Procedure {
+    /// The service's procedure.
+    pub const SERVICE: Self = Self {
+        kill: Kill::Origin,
+        count_errors: false,
+        boundary: true,
+        check_boot: true,
+        freeze_wait: Duration::from_millis(250),
+        kill_wait: Duration::from_secs(2),
+    };
+}
+
+/// One cgroup write and its confirmation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Write {
+    /// Its status.
+    pub status: Status,
+    /// Who wrote it.
+    pub actuator: Actuator,
+    /// The service's write's errno (0: it wrote), and the launcher's when
+    /// it was asked and refused.
+    pub errno: i32,
+    /// From the step's start to its confirmation, or to its end.
+    pub ms: f64,
+}
+
+/// A step that signals tasks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tasks {
+    /// Its status.
+    pub status: Status,
+    /// Tasks with a signal that returned 0.
+    pub signalled: u64,
+    /// Tasks every signal to which failed, none of them seen exiting.
+    pub failed: u64,
+    /// Tasks every signal to which failed, seen exiting: ending already,
+    /// not by this step (the helper refuses an exiting task).
+    pub exiting: u64,
+    /// Walks with the signal.
+    pub walks: u32,
+    /// Tasks still there that are not exiting, at the end.
+    pub left: u64,
+    /// The walk's errno, when a walk failed.
+    pub errno: i32,
+    /// From the step's start to its end.
+    pub ms: f64,
+}
+
+/// What [`violation`] did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outcome {
+    /// The broker revocation.
+    pub revoke: Status,
+    /// The freeze.
+    pub freeze: Write,
+    /// Kill by origin.
+    pub kill: Tasks,
+    /// `cgroup.kill`.
+    pub cgroup_kill: Write,
+}
+
+impl Outcome {
+    /// The summary words of the report (`revoke=… freeze=… …`).
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "summary revoke={} freeze={} freeze_actuator={} kill_by_origin={} cgroup_kill={} cgroup_kill_actuator={}",
+            self.revoke.word(),
+            self.freeze.status.word(),
+            self.freeze.actuator.word(),
+            self.kill.status.word(),
+            self.cgroup_kill.status.word(),
+            self.cgroup_kill.actuator.word(),
+        )
+    }
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1e3
+}
+
+fn errno_of(e: &io::Error) -> i32 {
+    e.raw_os_error().unwrap_or(libc::EIO)
+}
+
+/// Writes `1` to `fd`.
+fn write_one(fd: BorrowedFd<'_>) -> Result<(), i32> {
+    loop {
+        match nix::unistd::write(fd, b"1") {
+            Ok(1) => return Ok(()),
+            Ok(_) => return Err(libc::EIO),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => return Err(e as i32),
+        }
+    }
+}
+
+/// The value of `key` in the cgroup's `cgroup.events`, read now.
+fn event(dir: BorrowedFd<'_>, key: &str) -> io::Result<Option<u64>> {
+    let name = c"cgroup.events";
+    // SAFETY: openat beneath a directory descriptor with a NUL-terminated
+    // name; the result is checked.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor this function owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut text = Vec::new();
+    let mut buf = [0_u8; 256];
+    loop {
+        match nix::unistd::read(&fd, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => text.extend_from_slice(&buf[..n]),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
+        }
+        if text.len() > 4096 {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&text).lines().find_map(|l| {
+        l.strip_prefix(key)
+            .and_then(|v| v.strip_prefix(' '))
+            .and_then(|v| v.trim().parse().ok())
+    }))
+}
+
+/// Polls `cgroup.events` until `key` reads `want`, within `wait`.
+fn confirm(dir: BorrowedFd<'_>, key: &str, want: u64, within: Duration) -> (Status, i32) {
+    let until = Instant::now() + within;
+    loop {
+        match event(dir, key) {
+            Ok(Some(v)) if v == want => return (Status::Confirmed, 0),
+            Ok(_) => {}
+            Err(e) => return (Status::Unknown, errno_of(&e)),
+        }
+        if Instant::now() >= until {
+            return (Status::Unknown, 0);
+        }
+        std::thread::sleep(Duration::from_micros(500));
+    }
+}
+
+/// Writes one cgroup file through `fd`, or has the launcher write it, then
+/// confirms `key` reaching `want` within `wait`; journals `action`.
+#[expect(clippy::too_many_arguments, reason = "the step's parts")]
+fn cgroup_write(
+    action: &str,
+    fd: BorrowedFd<'_>,
+    dir: BorrowedFd<'_>,
+    ask: Ask,
+    launcher: &mut Option<&mut dyn Launcher>,
+    key: &str,
+    want: u64,
+    within: Duration,
+    unconfirmed: Status,
+    journal: &mut dyn FnMut(&str),
+) -> Write {
+    let t = Instant::now();
+    let (actuator, errno, launcher_errno) = match write_one(fd) {
+        Ok(()) => (Actuator::Service, 0, 0),
+        Err(e) => match launcher.as_deref_mut().map(|l| l.ask(ask)) {
+            Some(Ok(())) => (Actuator::Launcher, e, 0),
+            Some(Err(le)) => (Actuator::None, e, le),
+            None => (Actuator::None, e, 0),
+        },
+    };
+    // A cgroup is removed only once no live task is left in it (its
+    // launcher removes it when the run's root has ended), so a removed one
+    // is as good as frozen and emptied: its `cgroup.events` is then gone
+    // (ENOENT) through the directory's descriptor, which still names it.
+    let (status, read_errno) = if actuator == Actuator::None {
+        match event(dir, key) {
+            Err(e) if errno_of(&e) == libc::ENOENT => (Status::Confirmed, libc::ENOENT),
+            _ => (Status::Failed, 0),
+        }
+    } else {
+        match confirm(dir, key, want, within) {
+            (Status::Confirmed, _) => (Status::Confirmed, 0),
+            (_, libc::ENOENT) => (Status::Confirmed, libc::ENOENT),
+            (_, e) => (unconfirmed, e),
+        }
+    };
+    let w = Write {
+        status,
+        actuator,
+        errno,
+        ms: ms_since(t),
+    };
+    // The cgroup the step is of, by its ID (its directory's inode number):
+    // the one the root was in at enrollment, which the launcher may have
+    // emptied or removed since (review F3 of bn-1yt3).
+    let cgroup = nix::sys::stat::fstat(dir).map_or(0, |st| st.st_ino);
+    journal(&format!(
+        "{action} status={} actuator={} errno={errno} launcher_errno={launcher_errno} events_errno={read_errno} removed={} cgroup={cgroup} ms={:.3}",
+        status.word(),
+        actuator.word(),
+        u8::from(read_errno == libc::ENOENT),
+        w.ms
+    ));
+    w
+}
+
+/// What a signalling step knows of one task.
+#[derive(Clone, Copy, Default)]
+struct Known {
+    /// A signal to it returned 0.
+    ok: bool,
+    /// It was seen exiting.
+    exiting: bool,
+}
+
+/// What a signalling step knows of each task, by pidfs inode.
+#[derive(Default)]
+struct Seen {
+    tasks: BTreeMap<u64, Known>,
+}
+
+/// The counts of a step: signalled, failed, exiting.
+struct Counts {
+    signalled: u64,
+    failed: u64,
+    exiting: u64,
+}
+
+impl Seen {
+    fn add(&mut self, rows: &[Row]) {
+        for r in rows {
+            let e = self.tasks.entry(r.pidfs).or_default();
+            e.ok |= r.flags & flag::SIGNAL != 0 && r.err == 0;
+            e.exiting |= r.exiting();
+        }
+    }
+
+    fn ok(&self, pidfs: u64) -> bool {
+        self.tasks.get(&pidfs).is_some_and(|k| k.ok)
+    }
+
+    fn counts(&self, count_errors: bool) -> Counts {
+        let all = self.tasks.len() as u64;
+        if count_errors {
+            return Counts {
+                signalled: all,
+                failed: 0,
+                exiting: 0,
+            };
+        }
+        let signalled = self.tasks.values().filter(|k| k.ok).count() as u64;
+        let exiting = self.tasks.values().filter(|k| !k.ok && k.exiting).count() as u64;
+        Counts {
+            signalled,
+            failed: all - signalled - exiting,
+            exiting,
+        }
+    }
+}
+
+/// Signals every task `scope` matches, walking again until none is left
+/// (`left` decides what is left), within `wait`; journals one `row` line
+/// per task per walk and the step's `action` line with `extra`.
+#[expect(clippy::too_many_arguments, reason = "the step's parts")]
+fn signal_all(
+    w: &mut dyn Walk,
+    scope: Scope,
+    row: &str,
+    action: &str,
+    extra: &str,
+    left: fn(&Row) -> bool,
+    count_errors: bool,
+    wait: Duration,
+    journal: &mut dyn FnMut(&str),
+) -> Tasks {
+    let t = Instant::now();
+    let until = t + wait;
+    let mut seen = Seen::default();
+    let mut walks = 0;
+    let mut errno = 0;
+    let mut remaining = 0;
+    let mut done = false;
+    let mut log = RowLog::new(row);
+    'walks: while walks < MAX_WALKS {
+        walks += 1;
+        match w.walk(scope, true) {
+            Ok(rows) => {
+                log.log(&rows, walks, journal);
+                seen.add(&rows);
+            }
+            Err(e) => {
+                errno = errno_of(&e);
+                break;
+            }
+        }
+        loop {
+            let rows = match w.walk(scope, false) {
+                Ok(rows) => rows,
+                Err(e) => {
+                    errno = errno_of(&e);
+                    break 'walks;
+                }
+            };
+            let live: Vec<&Row> = rows.iter().filter(|r| left(r)).collect();
+            remaining = live.len() as u64;
+            if live.is_empty() {
+                done = true;
+                break 'walks;
+            }
+            if Instant::now() >= until {
+                break 'walks;
+            }
+            // A task never signalled: created since the last walk.
+            if live.iter().any(|r| !seen.tasks.contains_key(&r.pidfs)) && walks < MAX_WALKS {
+                continue 'walks;
+            }
+            // Only tasks whose signal failed are left: walk again for them,
+            // while walks remain.
+            if live.iter().all(|r| !seen.ok(r.pidfs)) && walks < MAX_WALKS {
+                std::thread::sleep(Duration::from_millis(1));
+                continue 'walks;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+    }
+    // After the walks run out, wait out the deadline for what is left.
+    if !done && errno == 0 {
+        loop {
+            match w.walk(scope, false) {
+                Ok(rows) => {
+                    remaining = rows.iter().filter(|r| left(r)).count() as u64;
+                    if remaining == 0 {
+                        done = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    errno = errno_of(&e);
+                    break;
+                }
+            }
+            if Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    log.finish(action, journal);
+    let Counts {
+        signalled,
+        failed,
+        exiting,
+    } = seen.counts(count_errors);
+    let status = if errno != 0 {
+        Status::Failed
+    } else if done {
+        Status::Confirmed
+    } else if failed > 0 {
+        Status::Failed
+    } else {
+        Status::Unknown
+    };
+    let out = Tasks {
+        status,
+        signalled,
+        failed,
+        exiting,
+        walks,
+        left: remaining,
+        errno,
+        ms: ms_since(t),
+    };
+    journal(&format!(
+        "{action} status={} {extra}signalled={signalled} failed={failed} exiting={exiting} walks={walks} left={remaining} errno={errno} ms={:.3}",
+        status.word(),
+        out.ms
+    ));
+    out
+}
+
+/// A task that is still there and not exiting (an exiting task cannot
+/// return to user space, and a zombie is no task that runs).
+const fn alive(r: &Row) -> bool {
+    !r.exiting()
+}
+
+/// The planted [`Kill::Snapshot`]: signals each task listed before the
+/// freeze by its pidfs inode, once, and waits for those.
+fn signal_snapshot(
+    w: &mut dyn Walk,
+    slot: u64,
+    listed: &[Row],
+    count_errors: bool,
+    wait: Duration,
+    journal: &mut dyn FnMut(&str),
+) -> Tasks {
+    let t = Instant::now();
+    let mut seen = Seen::default();
+    let mut errno = 0;
+    for r in listed {
+        match w.walk(Scope::Pidfs(r.pidfs), true) {
+            Ok(rows) => {
+                for x in &rows {
+                    journal(&format!("{TASK_ROW}{}", x.words(1)));
+                }
+                seen.add(&rows);
+            }
+            Err(e) => errno = errno_of(&e),
+        }
+    }
+    let until = t + wait;
+    let mut remaining;
+    loop {
+        remaining = w.walk(Scope::Run(slot), false).map_or(0, |rows| {
+            rows.iter()
+                .filter(|r| alive(r) && seen.tasks.contains_key(&r.pidfs))
+                .count() as u64
+        });
+        if remaining == 0 || Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Counts {
+        signalled,
+        failed,
+        exiting,
+    } = seen.counts(count_errors);
+    let status = if remaining == 0 && errno == 0 {
+        Status::Confirmed
+    } else {
+        Status::Unknown
+    };
+    let out = Tasks {
+        status,
+        signalled,
+        failed,
+        exiting,
+        walks: 1,
+        left: remaining,
+        errno,
+        ms: ms_since(t),
+    };
+    journal(&format!(
+        "kill-by-origin status={} signalled={signalled} failed={failed} exiting={exiting} walks=1 left={remaining} errno={errno} ms={:.3}",
+        status.word(),
+        out.ms
+    ));
+    out
+}
+
+/// Responds to the first violation of the run in `slot`, whose cgroup is
+/// `cg`.
+///
+/// Revoke, freeze, kill by origin, `cgroup.kill`, each journaled
+/// through `journal` with its status. The caller has journaled the
+/// violation and synced the journal. `launcher`, when the run has one to
+/// ask, writes a cgroup file the kernel refuses the service.
+pub fn violation(
+    p: &Procedure,
+    w: &mut dyn Walk,
+    slot: u64,
+    cg: &Cgroup<'_>,
+    mut launcher: Option<&mut dyn Launcher>,
+    journal: &mut dyn FnMut(&str),
+) -> Outcome {
+    // No broker can be registered for a run yet (bn-285i), and
+    // `observed-native` refuses `--pass-broker` until then: the scope is
+    // empty, so there is nothing to revoke, and the step says so rather
+    // than claim a revocation (review F4 of bn-1yt3).
+    journal("revoke status=not-applicable scope=registered-brokers brokers=0");
+    let listed = if p.kill == Kill::Snapshot {
+        w.walk(Scope::Run(slot), false).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let freeze = cgroup_write(
+        "freeze",
+        cg.freeze,
+        cg.dir,
+        Ask::Freeze,
+        &mut launcher,
+        "frozen",
+        1,
+        p.freeze_wait,
+        Status::Unknown,
+        journal,
+    );
+    let kill = match p.kill {
+        Kill::Origin => signal_all(
+            w,
+            Scope::Run(slot),
+            TASK_ROW,
+            "kill-by-origin",
+            "",
+            alive,
+            p.count_errors,
+            p.kill_wait,
+            journal,
+        ),
+        Kill::Snapshot => signal_snapshot(w, slot, &listed, p.count_errors, p.kill_wait, journal),
+        Kill::None => {
+            journal("kill-by-origin status=unknown reason=not-done");
+            Tasks {
+                status: Status::Unknown,
+                signalled: 0,
+                failed: 0,
+                exiting: 0,
+                walks: 0,
+                left: 0,
+                errno: 0,
+                ms: 0.0,
+            }
+        }
+    };
+    let cgroup_kill = cgroup_write(
+        "cgroup-kill",
+        cg.kill,
+        cg.dir,
+        Ask::Kill,
+        &mut launcher,
+        "populated",
+        0,
+        p.kill_wait,
+        Status::Requested,
+        journal,
+    );
+    let out = Outcome {
+        revoke: Status::NotApplicable,
+        freeze,
+        kill,
+        cgroup_kill,
+    };
+    journal(&out.summary());
+    out
+}
+
+/// Empties the PID namespace of `recorded`, the enclosing boundary of a
+/// run whose lineage is lost, when it was recorded in this boot (`boot`).
+///
+/// `None`, with a journal line saying why, for a run with no boundary
+/// recorded, one recorded in another boot (its namespace ID may now name
+/// any namespace), or when this boot's ID is not known. Journals each row
+/// and the step.
+pub fn boundary(
+    p: &Procedure,
+    w: &mut dyn Walk,
+    recorded: Option<Boundary>,
+    boot: Option<BootId>,
+    journal: &mut dyn FnMut(&str),
+) -> Option<Tasks> {
+    let refuse = |journal: &mut dyn FnMut(&str), why: &str| {
+        journal(&format!("pidns-kill status=unknown reason={why}"));
+    };
+    if !p.boundary {
+        refuse(journal, "not-done");
+        return None;
+    }
+    let Some(recorded) = recorded else {
+        refuse(journal, "no-boundary-recorded");
+        return None;
+    };
+    if p.check_boot {
+        match boot {
+            None => {
+                refuse(journal, "boot-unknown");
+                return None;
+            }
+            Some(b) if b != recorded.boot => {
+                refuse(
+                    journal,
+                    &format!(
+                        "other-boot recorded_boot={} boot={}",
+                        recorded.boot.hex(),
+                        b.hex()
+                    ),
+                );
+                return None;
+            }
+            Some(_) => {}
+        }
+    }
+    let ns = recorded.ns;
+    let extra = format!("pidns={}/{} ", ns.id, ns.level);
+    let out = signal_all(
+        w,
+        Scope::PidNs(ns),
+        BOUNDARY_ROW,
+        "pidns-kill",
+        &extra,
+        alive,
+        p.count_errors,
+        p.kill_wait,
+        journal,
+    );
+    Some(out)
+}
+
+/// The step recovery journals, in place of a response by boundary, for a
+/// lost run whose registration is there but did not read.
+///
+/// The boundary may be in it (or it was not whole), so the step settles
+/// nothing ([`settled`]) and a later start that reads it responds (review
+/// th-2xbjoc of bn-1yt3).
+pub const REGISTRATION_UNREAD: &str = "pidns-kill status=unknown reason=registration-unread";
+
+/// Whether the lines of a response by boundary ([`boundary`]) settle the
+/// run.
+///
+/// They do when its step says the namespace was confirmed emptied, or that no
+/// later start could do more (no boundary was recorded, or it was
+/// recorded in another boot). A boot not known, a walk or signal that
+/// failed or was unknown, a registration that did not read
+/// ([`REGISTRATION_UNREAD`]), or no step at all, does not settle it: a
+/// later start in the same boot tries again (reviews th-2prr8u and
+/// th-2xbjoc of bn-1yt3).
+#[must_use]
+pub fn settled<'a>(lines: impl IntoIterator<Item = &'a str>) -> bool {
+    lines
+        .into_iter()
+        .filter(|l| l.starts_with("pidns-kill "))
+        .last()
+        .is_some_and(|l| {
+            let mut words = l.split(' ').skip(1);
+            match (words.next(), words.next()) {
+                (Some("status=confirmed"), _) => true,
+                (Some("status=unknown"), Some(why)) => {
+                    why == "reason=no-boundary-recorded" || why == "reason=other-boot"
+                }
+                _ => false,
+            }
+        })
+}
+
+/// The journal line of a violation, written and synced before the
+/// response.
+///
+/// It holds the record's sequence number, kind, rule and task, and the
+/// time from the event to now in microseconds (`detect_us`, by
+/// `CLOCK_MONOTONIC`, the clock of the sensor's `ts`).
+#[must_use]
+pub fn violation_line(seq: u64, kind: u16, rule: &str, pidfs: u64, ts: u64) -> String {
+    let now = monotonic_ns();
+    let mut s = format!("violation seq={seq} kind={kind} rule={rule} pidfs={pidfs} ts={ts}");
+    let _ = write!(s, " detect_us={}", now.saturating_sub(ts) / 1000);
+    s
+}
+
+/// Why the service ends a run (bn-1yt3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The live detector found a violation.
+    Violation,
+    /// The live detector could not judge a send that had an effect: its
+    /// connection's serial may be one the detector's table evicted (review
+    /// B1 of bn-1yt3), so a violation may be among the run's sends.
+    Unjudged,
+}
+
+impl Ending {
+    /// Its word, in the launcher's notice and the `RESPOND` status line.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Violation => "violation",
+            Self::Unjudged => "unjudged",
+        }
+    }
+
+    /// The ending of `word` ([`Ending::word`]).
+    #[must_use]
+    pub fn of_word(word: &[u8]) -> Option<Self> {
+        [Self::Violation, Self::Unjudged]
+            .into_iter()
+            .find(|e| e.word().as_bytes() == word)
+    }
+}
+
+/// What the response to a run begins with, and its evidence line.
+///
+/// After the run's detector judged the events admitted (bn-1yt3): the
+/// violation `found`, else the send the detector could not judge
+/// (`unjudged`), with the line to journal and sync first; `None`: nothing
+/// to respond to.
+///
+/// A send held past what the detector holds is not one: the record it
+/// waits for was lost, maybe by another run, and a loss makes a run
+/// incomplete, not ended (the user's decision of 2026-12-14; review S1).
+#[must_use]
+pub fn evidence(
+    found: Option<&super::evaluate::Finding>,
+    unjudged: Option<&super::evaluate::Unjudged>,
+) -> Option<(Ending, String)> {
+    if let Some(f) = found {
+        let e = &f.event;
+        return Some((
+            Ending::Violation,
+            violation_line(e.seq, e.kind, f.decision.rule.name(), e.pidfs, e.ts),
+        ));
+    }
+    unjudged.map(|u| (Ending::Unjudged, unjudged_line(u)))
+}
+
+/// The evidence line of a response to a send the detector could not
+/// judge (review B1 of bn-1yt3).
+///
+/// It holds the record's sequence number, kind, serial and task, the
+/// highest serial the detector's table had evicted (`mark`), and the time
+/// from the event to now (`detect_us`).
+#[must_use]
+pub fn unjudged_line(u: &super::evaluate::Unjudged) -> String {
+    let e = &u.event;
+    let now = monotonic_ns();
+    format!(
+        "unjudged reason=evicted seq={} kind={} serial={} mark={} pidfs={} ts={} detect_us={}",
+        e.seq,
+        e.kind,
+        e.a2,
+        u.mark,
+        e.pidfs,
+        e.ts,
+        now.saturating_sub(e.ts) / 1000
+    )
+}
+
+/// `CLOCK_MONOTONIC` in nanoseconds, the clock of the sensor's `ts`.
+#[must_use]
+pub fn monotonic_ns() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut t) };
+    u64::try_from(t.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(t.tv_nsec).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[path = "respond_tests.rs"]
+mod tests;

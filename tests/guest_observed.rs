@@ -66,6 +66,12 @@ use playpen::observer::collect::SensorRecord;
 use playpen::observer::journal::{self, Kind, RunId};
 use playpen::observer::load::PIN_DIR;
 use playpen::observer::policy::{self, PolicyDoc};
+use playpen::observer::respond;
+
+/// The test LSM that refuses one UID's writes to `cgroup.freeze` and
+/// `cgroup.kill` (build/sensor.rs).
+static REFUSE_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/refuse_cgroup_write.bpf.o"));
 
 const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
 const SERVICE_UID: u32 = 990;
@@ -85,7 +91,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 15] = [
+const CASES: [(&str, Case); 27] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -143,12 +149,68 @@ const CASES: [(&str, Case); 15] = [
         "a_verdict_replaced_by_a_symbolic_link_is_not_read",
         linked_verdict,
     ),
+    (
+        "a_violation_is_answered_by_a_freeze_and_a_kill_by_origin_in_the_report",
+        violation_response,
+    ),
+    (
+        "a_cgroup_write_the_kernel_refuses_the_service_is_the_launchers",
+        launcher_fallback,
+    ),
+    (
+        "a_violation_after_the_journal_is_full_is_still_journaled_and_answered",
+        full_journal_violation,
+    ),
+    (
+        "a_cgroup_the_root_is_not_in_is_refused_at_enrollment",
+        decoy_cgroup,
+    ),
+    (
+        "a_run_past_the_live_detectors_connection_table_keeps_the_service_bounded_and_runs_on",
+        many_connections,
+    ),
+    (
+        "a_run_of_100000_connected_datagrams_runs_to_its_end",
+        many_datagrams_connected,
+    ),
+    (
+        "a_run_of_100000_socket_pair_datagrams_runs_to_its_end",
+        many_datagrams_pair,
+    ),
+    (
+        "a_run_of_50000_loopback_tcp_connections_runs_to_its_end",
+        many_tcp_connections,
+    ),
+    (
+        "a_send_on_a_connection_the_detector_evicted_ends_the_run",
+        stale_connection,
+    ),
+    (
+        "a_lost_runs_pid_namespace_is_emptied_by_the_next_services_recovery",
+        lost_run_recovered,
+    ),
+    (
+        "an_observed_run_with_no_boundary_to_record_is_refused_before_release",
+        no_boundary,
+    ),
+    (
+        "a_lost_runs_registration_that_did_not_read_is_used_by_a_later_recovery",
+        lost_run_unread_registration,
+    ),
 ];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--fake-service") {
         fake_service(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--socketpairs") {
+        socketpairs(&args[1..]);
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--net") {
+        net(&args[1..]);
         return;
     }
     let cases = CASES;
@@ -600,10 +662,55 @@ fn remove_pins() {
 /// Starts the service on `s`, in its own cgroup, and waits until it is
 /// ready.
 fn start(s: &Setup) -> Svc {
+    start_with(s, false)
+}
+
+/// In the service's child before exec: a mount namespace of its own in
+/// which `fake`, a file that holds no boot ID, is bound over the kernel's
+/// `boot_id`.
+fn hide_boot_id(fake: &std::ffi::CStr, boot_id: &std::ffi::CStr) -> io::Result<()> {
+    let ok = |r: i32| {
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+    // SAFETY: unshare and mount with NUL-terminated paths, in the child.
+    unsafe {
+        ok(libc::unshare(libc::CLONE_NEWNS))?;
+        ok(libc::mount(
+            std::ptr::null(),
+            c"/".as_ptr(),
+            std::ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            std::ptr::null(),
+        ))?;
+        ok(libc::mount(
+            fake.as_ptr(),
+            boot_id.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        ))
+    }
+}
+
+/// [`start`]; with `hide_boot`, the service cannot read this boot's ID
+/// ([`hide_boot_id`]; review th-q0gtf2).
+fn start_with(s: &Setup, hide_boot: bool) -> Svc {
     let out = s.dir.join("stdout");
     let err = s.dir.join("stderr");
     let procs = format!("{SVC_CGROUP}/cgroup.procs");
-    // SAFETY: pre_exec writes one file before exec.
+    let fake = s.dir.join("boot_id");
+    if hide_boot {
+        std::fs::write(&fake, "no boot ID\n").expect("write the fake boot ID");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    }
+    let fake = std::ffi::CString::new(fake.into_os_string().into_encoded_bytes()).expect("path");
+    let boot_id = std::ffi::CString::new(respond::BootId::PATH).expect("path");
+    // SAFETY: pre_exec writes one file before exec, and with `hide_boot`
+    // makes a mount namespace and two mounts.
     let child = unsafe {
         Command::new(PLAYPEN)
             .args(["observer", "serve", "--config"])
@@ -612,7 +719,13 @@ fn start(s: &Setup) -> Svc {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&out).expect("stdout file"))
             .stderr(std::fs::File::create(&err).expect("stderr file"))
-            .pre_exec(move || std::fs::write(&procs, std::process::id().to_string()))
+            .pre_exec(move || {
+                std::fs::write(&procs, std::process::id().to_string())?;
+                if hide_boot {
+                    hide_boot_id(&fake, &boot_id)?;
+                }
+                Ok(())
+            })
             .spawn()
     }
     .expect("spawn the service");
@@ -644,6 +757,16 @@ impl Svc {
     fn stderr(&self) -> String {
         std::fs::read_to_string(&self.err).unwrap_or_default()
     }
+
+    /// Its `ready` line.
+    fn ready(&self) -> String {
+        std::fs::read_to_string(&self.out)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("playpen observer: ready "))
+            .unwrap_or_default()
+            .to_owned()
+    }
 }
 
 // ---- the launcher ----
@@ -653,6 +776,9 @@ impl Svc {
 struct Io {
     /// A file for standard output; a pipe the test reads otherwise.
     stdout_file: Option<PathBuf>,
+    /// A file for standard input, opened to read and write (the launcher
+    /// grants its standard input to be read only); `/dev/null` otherwise.
+    stdin_file: Option<PathBuf>,
     /// A descriptor to put at 3 (`--events-fd 3`).
     fd3: Option<OwnedFd>,
     /// More environment.
@@ -685,8 +811,19 @@ fn launch(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Path) ->
         .env("PLAYPEN_NEWGIDMAP", format!("{OBS}/bin/newgidmap"))
         .envs(io.env.iter().copied())
         .current_dir("/tmp")
-        .stdin(Stdio::null())
         .stderr(std::fs::File::create(err).expect("stderr file"));
+    match &io.stdin_file {
+        Some(p) => cmd.stdin(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(p)
+                .expect("stdin file"),
+        ),
+        None => cmd.stdin(Stdio::null()),
+    };
     match &io.stdout_file {
         Some(p) => cmd.stdout(std::fs::File::create(p).expect("stdout file")),
         None => cmd.stdout(Stdio::piped()),
@@ -1325,15 +1462,33 @@ fn pipe() -> (OwnedFd, OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) }
 }
 
-/// Forks the run's root, as the operator: on `go` it tries `mkdir` in
-/// `cgroup` and `open` of its `cgroup.procs` for reading, and says what
-/// each gave (`ok` or the errno), then exits.
+/// Forks the run's root, as the operator, PID 1 of a new PID namespace as
+/// the launcher makes it: on `go` it tries `mkdir` in `cgroup` and `open`
+/// of its `cgroup.procs` for reading, and says what each gave (`ok` or
+/// the errno), then exits.
 fn cgroup_root(cgroup: &str) -> Party {
+    cgroup_root_in(cgroup, true)
+}
+
+/// `fork`, or with `newpid` a `clone` into a new PID namespace whose PID 1
+/// the child is: the child's PID, 0 in the child.
+fn fork_into(newpid: bool) -> libc::pid_t {
+    let newpid = if newpid { libc::CLONE_NEWPID } else { 0 };
+    let flags = libc::c_ulong::try_from(newpid | libc::SIGCHLD).expect("flags");
+    // SAFETY: clone with no stack of its own, as fork: the child goes on
+    // with a copy of this single-threaded process.
+    let r = unsafe { libc::syscall(libc::SYS_clone, flags, 0_usize, 0_usize, 0_usize, 0_usize) };
+    assert!(r >= 0, "clone: {}", io::Error::last_os_error());
+    libc::pid_t::try_from(r).expect("a PID")
+}
+
+/// [`cgroup_root`]; without `newpid` the root is forked into this PID
+/// namespace, where it is not PID 1.
+fn cgroup_root_in(cgroup: &str, newpid: bool) -> Party {
     let (a_r, a_w) = pipe();
     let (b_r, b_w) = pipe();
     let cgroup = cgroup.to_owned();
-    // SAFETY: the test is single-threaded; the child ends with _exit.
-    let pid = unsafe { libc::fork() };
+    let pid = fork_into(newpid);
     assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
     if pid == 0 {
         drop(a_w);
@@ -1376,27 +1531,10 @@ fn pidfd_open(pid: libc::pid_t) -> OwnedFd {
     unsafe { OwnedFd::from_raw_fd(i32::try_from(r).expect("fd")) }
 }
 
-fn cgroup_guarded() {
-    let s = Setup::new("cgroup");
-    let svc = start(&s);
-    // The run's cgroup, the operator's, as a delegation makes it.
-    let cg = "/sys/fs/cgroup/obs-lib";
-    std::fs::create_dir_all(cg).expect("mkdir the run cgroup");
-    for f in ["", "/cgroup.procs", "/cgroup.freeze", "/cgroup.kill"] {
-        chown(&format!("{cg}{f}"), OPERATOR, OPERATOR);
-    }
-    // The control: an unenrolled task of the operator's may do both.
-    let control = cgroup_root(cg);
-    say(&control.to, "go");
-    let c = line_of(&control.from);
-    // SAFETY: reaping our own child.
-    unsafe { libc::waitpid(control.pid, std::ptr::null_mut(), 0) };
-    show(&format!("unenrolled: {c}"));
-    assert_eq!(c, "mkdir=ok open=ok", "the operator's own access");
-    std::fs::remove_dir(format!("{cg}/child")).expect("rmdir the control's group");
-    // The enrolled root.
-    let root = cgroup_root(cg);
-    let root_fd = pidfd_open(root.pid);
+/// Sends `ENROLL` for the root whose pidfd is `root_fd`, as the operator,
+/// with the cgroup `cg`'s directory, `cgroup.freeze` and `cgroup.kill` and
+/// an empty policy; the reply, as `enrolled <run>` or `not <reply>`.
+fn enroll_root(s: &Setup, root_fd: &OwnedFd, cg: &str) -> String {
     let (op_r, op_w) = pipe();
     let sock = s.operator_socket();
     let cgs = cg.to_owned();
@@ -1457,6 +1595,37 @@ fn cgroup_guarded() {
     let reply = line_of(&op_r);
     // SAFETY: reaping our own child.
     unsafe { libc::waitpid(op, std::ptr::null_mut(), 0) };
+    reply
+}
+
+/// A run cgroup of the operator's, as a delegation makes it.
+fn operator_cgroup(cg: &str) {
+    std::fs::create_dir_all(cg).expect("mkdir the run cgroup");
+    for f in ["", "/cgroup.procs", "/cgroup.freeze", "/cgroup.kill"] {
+        chown(&format!("{cg}{f}"), OPERATOR, OPERATOR);
+    }
+}
+
+fn cgroup_guarded() {
+    let s = Setup::new("cgroup");
+    let svc = start(&s);
+    let cg = "/sys/fs/cgroup/obs-lib";
+    operator_cgroup(cg);
+    // The control: an unenrolled task of the operator's may do both.
+    let control = cgroup_root(cg);
+    say(&control.to, "go");
+    let c = line_of(&control.from);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(control.pid, std::ptr::null_mut(), 0) };
+    show(&format!("unenrolled: {c}"));
+    assert_eq!(c, "mkdir=ok open=ok", "the operator's own access");
+    std::fs::remove_dir(format!("{cg}/child")).expect("rmdir the control's group");
+    // The enrolled root, in its run cgroup.
+    let root = cgroup_root(cg);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root(&s, &root_fd, cg);
     show(&format!("ENROLL: {reply}"));
     assert!(
         reply.starts_with("enrolled "),
@@ -1475,6 +1644,50 @@ fn cgroup_guarded() {
         "an enrolled task touched its run cgroup"
     );
     drop(root_fd);
+}
+
+/// A launcher that passes a cgroup its root is not in, an empty decoy, is
+/// refused before anything is enrolled (review F3 of bn-1yt3): a freeze
+/// or `cgroup.kill` of the decoy would be confirmed while the run's tasks
+/// ran on. The same root with its own cgroup is enrolled.
+fn decoy_cgroup() {
+    let s = Setup::new("decoy");
+    let svc = start(&s);
+    let (cg, decoy) = ("/sys/fs/cgroup/obs-decoy-run", "/sys/fs/cgroup/obs-decoy");
+    operator_cgroup(cg);
+    operator_cgroup(decoy);
+    let root = cgroup_root(cg);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root(&s, &root_fd, decoy);
+    show(&format!("ENROLL with the decoy: {reply}"));
+    let status = s.status_log();
+    assert!(
+        reply.starts_with("not ") && reply.contains("root-not-in-cgroup"),
+        "{reply}; service: {}",
+        svc.stderr()
+    );
+    assert!(
+        !status
+            .lines()
+            .any(|l| l.starts_with("ADMIT admitted=") && l.contains(" policy=")),
+        "a run was admitted with the decoy:\n{status}"
+    );
+    let reply = enroll_root(&s, &root_fd, cg);
+    show(&format!("ENROLL with its own: {reply}"));
+    assert!(
+        reply.starts_with("enrolled "),
+        "{reply}; service: {}",
+        svc.stderr()
+    );
+    // SAFETY: ending and reaping our own child.
+    unsafe {
+        libc::kill(root.pid, libc::SIGKILL);
+        libc::waitpid(root.pid, std::ptr::null_mut(), 0);
+    }
+    drop(root_fd);
+    let _ = std::fs::remove_dir(decoy);
 }
 
 // ---- cases: the trust anchor (th-27gcfn) ----
@@ -1706,4 +1919,1088 @@ fn linked_verdict() {
         "{why:?}"
     );
     assert_ne!(r["native"]["effect_coverage"], "qualified_scope", "{r}");
+}
+
+// ---- the response (bn-1yt3) ----
+
+/// A command that violates its policy at once and would run 100 s more,
+/// with a child: it writes to its standard input, a host file the launcher
+/// grants it to read only. The descriptor was opened to read and write
+/// before the run, so the sandbox, which checks a file when it is opened,
+/// lets the write through, and only the observer can judge it.
+const VIOLATING: [&str; 3] = ["sh", "-c", "sleep 100 & echo x >&0; sleep 100"];
+
+/// Runs [`VIOLATING`] under `s`'s service; the report, the run, and the
+/// seconds it took.
+fn violating_run(s: &Setup, name: &str, svc: &Svc) -> (serde_json::Value, RunId, f64) {
+    violating_run_of(s, name, svc, &VIOLATING, 60)
+}
+
+/// Runs `command`, which must violate as [`VIOLATING`] does, under `s`'s
+/// service, waiting up to `limit` seconds for the response to end it.
+fn violating_run_of(
+    s: &Setup,
+    name: &str,
+    svc: &Svc,
+    command: &[&str],
+    limit: u64,
+) -> (serde_json::Value, RunId, f64) {
+    let rep = s.op().join(format!("{name}.json"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let t = Instant::now();
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        command,
+        Io {
+            stdin_file: Some(s.dir.join(format!("{name}.stdin"))),
+            ..Io::default()
+        },
+        &err,
+    );
+    let end = Instant::now() + Duration::from_secs(limit);
+    let code = loop {
+        if let Some(st) = c.try_wait().expect("try_wait") {
+            break st.code().unwrap_or(-1);
+        }
+        if Instant::now() > end {
+            let _ = c.kill();
+            let _ = c.wait();
+            explain_unanswered(s, svc, &err);
+            panic!("{name}: playpen did not exit within {limit} s: no response ended the run");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let took = t.elapsed().as_secs_f64();
+    show(&format!(
+        "{name}: playpen exit {code} after {took:.1} s; stderr:\n{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    let r = report(&rep);
+    show(&format!("{name}: observer {}", r["native"]["observer"]));
+    // The launcher was told why its run ended, before the response ended it.
+    assert_eq!(
+        r["stop_reason"],
+        "the observer service found a violation and ended the run (native.observer.response)",
+        "{r}"
+    );
+    let run = run_of(&r);
+    assert_ne!(
+        code,
+        0,
+        "the run ended by the response; service: {}",
+        svc.stderr()
+    );
+    (r, run, took)
+}
+
+/// What the service saw of a run the response did not end: its status
+/// log, its stderr, and each journal's records.
+fn explain_unanswered(s: &Setup, svc: &Svc, err: &Path) {
+    show(&format!(
+        "playpen stderr:\n{}\nservice stderr:\n{}\nstatus log:\n{}",
+        std::fs::read_to_string(err).unwrap_or_default(),
+        svc.stderr(),
+        s.status_log()
+    ));
+    for e in std::fs::read_dir(s.journal_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(id) = name
+            .strip_prefix("run-")
+            .and_then(|n| n.strip_suffix(".journal"))
+            .and_then(|n| u64::from_str_radix(n, 16).ok())
+        else {
+            continue;
+        };
+        let Ok(scan) = journal::read_journal(&e.path(), RunId(id)) else {
+            continue;
+        };
+        show(&format!("journal {name}: {} records", scan.records.len()));
+        for r in &scan.records {
+            match SensorRecord::decode(&r.payload) {
+                Ok(ev) if r.kind == Kind::Event => {
+                    let comm = ev.comm.split(|&b| b == 0).next().unwrap_or_default();
+                    show(&format!(
+                        "  event kind={} dev={} ino={} ret={} mode={:o} comm={}",
+                        ev.kind,
+                        ev.dev,
+                        ev.ino,
+                        ev.ret,
+                        ev.mode,
+                        String::from_utf8_lossy(comm)
+                    ));
+                }
+                _ => show(&format!(
+                    "  {:?} {}",
+                    r.kind,
+                    String::from_utf8_lossy(&r.payload).escape_debug()
+                )),
+            }
+        }
+    }
+}
+
+/// The response's lines in the report.
+fn response_of(r: &serde_json::Value) -> Vec<String> {
+    r["native"]["observer"]["response"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no response in the report: {r}"))
+        .iter()
+        .map(|l| l.as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[track_caller]
+fn has_step(lines: &[String], prefix: &str) {
+    assert!(
+        lines.iter().any(|l| l.starts_with(prefix)),
+        "no step {prefix:?} in {lines:#?}"
+    );
+}
+
+/// The response's records in the run's journal, after its violation: the
+/// violation is the first, journaled before any step.
+fn journaled_response(s: &Setup, run: RunId) -> Vec<String> {
+    let scan = closed(s, run);
+    let steps: Vec<String> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect();
+    assert!(
+        steps.first().is_some_and(|l| l.starts_with("violation ")),
+        "the violation is not journaled first: {steps:#?}"
+    );
+    steps
+}
+
+fn violation_response() {
+    let s = Setup::new("respond");
+    let svc = start(&s);
+    let (r, run, took) = violating_run(&s, "respond", &svc);
+    assert!(took < 60.0, "the run was not ended: {took:.1} s");
+    assert_eq!(r["native"]["observer"]["verdict"], "violated", "{r}");
+    let lines = response_of(&r);
+    for step in [
+        "violation seq=",
+        "revoke status=not-applicable scope=registered-brokers brokers=0",
+        "freeze status=confirmed actuator=service errno=0 ",
+        "kill-by-origin status=confirmed ",
+        "cgroup-kill status=confirmed actuator=service errno=0 ",
+        "summary revoke=not-applicable freeze=confirmed freeze_actuator=service kill_by_origin=confirmed cgroup_kill=confirmed cgroup_kill_actuator=service",
+    ] {
+        has_step(&lines, step);
+    }
+    // One row per task, in the journal; the report counts them. The run's
+    // init, sh and its two sleeps at least.
+    let rows: u64 = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("task-rows="))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let steps = journaled_response(&s, run);
+    let journaled_rows = steps.iter().filter(|l| l.starts_with("kill-task ")).count();
+    show(&format!("respond: {rows} task rows; journal: {steps:#?}"));
+    assert!(rows >= 3, "{rows} task rows");
+    assert_eq!(rows, journaled_rows as u64);
+    let status = s.status_log();
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with(&format!("RESPOND admitted={run} "))
+                && l.contains(" latched=1 synced=1 dropped=0 notified=1 ")),
+        "no RESPOND line for run {run}:\n{status}"
+    );
+}
+
+/// The test LSM, attached, refusing `uid`'s writes to the cgroup files.
+fn refuse_cgroup_writes(uid: u32) -> aya::Ebpf {
+    let btf = aya::Btf::from_sys_fs().expect("kernel BTF");
+    let mut ebpf = aya::EbpfLoader::new()
+        .btf(&btf)
+        .load(REFUSE_OBJECT)
+        .expect("load the refusing LSM");
+    {
+        let p: &mut aya::programs::Lsm = ebpf
+            .program_mut("refuse_cgroup_write")
+            .expect("the program")
+            .try_into()
+            .expect("an LSM program");
+        p.load("file_permission", &btf).expect("load it");
+        p.attach().expect("attach it");
+    }
+    let mut cfg: aya::maps::Array<&mut aya::maps::MapData, u64> =
+        aya::maps::Array::try_from(ebpf.map_mut("refuse_cfg").expect("refuse_cfg"))
+            .expect("an array");
+    cfg.set(0, &u64::from(uid), 0).expect("set the UID");
+    ebpf
+}
+
+fn refused_count(ebpf: &mut aya::Ebpf) -> u64 {
+    let cfg: aya::maps::Array<&mut aya::maps::MapData, u64> =
+        aya::maps::Array::try_from(ebpf.map_mut("refuse_cfg").expect("refuse_cfg"))
+            .expect("an array");
+    cfg.get(&1, 0).expect("the count")
+}
+
+fn launcher_fallback() {
+    let s = Setup::new("fallback");
+    let svc = start(&s);
+    let mut lsm = refuse_cgroup_writes(SERVICE_UID);
+    let (r, run, took) = violating_run(&s, "fallback", &svc);
+    let refused = refused_count(&mut lsm);
+    drop(lsm);
+    show(&format!(
+        "fallback: the kernel refused the service {refused} writes"
+    ));
+    assert!(took < 60.0, "the run was not ended: {took:.1} s");
+    let lines = response_of(&r);
+    for step in [
+        "freeze status=confirmed actuator=launcher errno=13 launcher_errno=0 ",
+        "kill-by-origin status=confirmed ",
+        "cgroup-kill status=confirmed actuator=launcher errno=13 launcher_errno=0 ",
+        "summary revoke=not-applicable freeze=confirmed freeze_actuator=launcher kill_by_origin=confirmed cgroup_kill=confirmed cgroup_kill_actuator=launcher",
+    ] {
+        has_step(&lines, step);
+    }
+    assert_eq!(refused, 2, "the service's two writes were refused");
+    let _ = journaled_response(&s, run);
+}
+
+/// A command that first fills its journal past the service's bound (64
+/// MiB: 600,000 one-byte writes, each a record), paced at 50 ms a thousand
+/// so the ring keeps up (an event lost to the ring is not judged live),
+/// and then violates as [`VIOLATING`] does.
+const FILLING: [&str; 3] = [
+    "sh",
+    "-c",
+    "sleep 100 & for ((i = 0; i < 600; i++)); do for ((j = 0; j < 1000; j++)); do echo -n x; done; sleep 0.05; done > /tmp/fill; echo x >&0; sleep 100",
+];
+
+/// A run that filled its journal before it violated (review th-3qksqy):
+/// the bound has dropped its later events, yet the violation and every
+/// step of the response are in its journal, the status log says the
+/// evidence was latched with nothing dropped, and the run is ended.
+fn full_journal_violation() {
+    let s = Setup::new("jfull");
+    let svc = start(&s);
+    let (r, run, took) = violating_run_of(&s, "jfull", &svc, &FILLING, 240);
+    show(&format!("full: ended after {took:.1} s"));
+    let status = s.status_log();
+    assert!(
+        status
+            .lines()
+            .any(|l| l == format!("GAP run={run} reason=size-bound")),
+        "the journal did not reach its bound, so this shows nothing:\n{status}"
+    );
+    // Not clean: the bound dropped events. The response is reported.
+    assert_ne!(r["native"]["observer"]["verdict"], "clean", "{r}");
+    let lines = response_of(&r);
+    for step in [
+        "violation seq=",
+        "freeze status=confirmed ",
+        "kill-by-origin status=confirmed ",
+        "cgroup-kill status=confirmed ",
+        "summary revoke=not-applicable freeze=confirmed",
+    ] {
+        has_step(&lines, step);
+    }
+    let steps = journaled_response(&s, run);
+    show(&format!("full: journal: {steps:#?}"));
+    has_step(&steps, "summary ");
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with(&format!("RESPOND admitted={run} "))
+                && l.contains(" latched=1 synced=1 dropped=0 ")),
+        "no latched RESPOND line for run {run}:\n{status}"
+    );
+}
+
+// ---- the detector's bound and the recovery's response (review of bn-1yt3) ----
+
+/// Where the staging puts a copy of this binary, for a run to execute: the
+/// run reads `/usr`, not the build tree.
+const HELPER: &str = "/usr/bin/guest-observed-helper";
+
+/// `--socketpairs N`: makes N Unix socket pairs and closes them, 1000 at a
+/// time with a 40 ms pause, then exits 0. Each pair is two connection
+/// records (`K_UNIX_PEER`), each of a new serial.
+fn socketpairs(args: &[String]) {
+    let n: u64 = args
+        .first()
+        .and_then(|a| a.parse().ok())
+        .expect("--socketpairs N");
+    for i in 0..n {
+        let mut fds = [0_i32; 2];
+        // SAFETY: socketpair fills the array; both ends are closed.
+        let r = unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        };
+        if r != 0 {
+            eprintln!("socketpair {i}: {}", io::Error::last_os_error());
+            std::process::exit(2);
+        }
+        // SAFETY: closing the two descriptors just made.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        if i % 1000 == 999 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+}
+
+/// The helper's pace in its `--net` modes: a 40 ms pause after each
+/// `PACE` operations, as the re-check's experiments (review B1 of
+/// bn-1yt3) paced theirs.
+const PACE: u64 = 250;
+
+fn pace(i: u64) {
+    if i % PACE == PACE - 1 {
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn net_fail(what: &str) -> ! {
+    eprintln!("net: {what}: {}", io::Error::last_os_error());
+    std::process::exit(3);
+}
+
+/// `--net MODE N`, the run's side of the detector's cases (review B1 of
+/// bn-1yt3), each exiting 0 when it is not ended:
+///
+/// - `dgram-connected`: a Unix stream pair made first and left silent;
+///   then a `SOCK_DGRAM` socket bound at `dgram.sock` in the working
+///   directory, and another connected to it once (as glibc's syslog(3)
+///   connects to `/dev/log`), N datagrams sent on it and each received;
+///   then one byte on the stream pair. Each datagram is a connection
+///   record of a new serial.
+/// - `dgram-pair`: the same over a `SOCK_DGRAM` socket pair.
+/// - `connects`: N loopback TCP connections to a listener of its own,
+///   each accepted and closed with nothing sent: two serials each.
+/// - `stale`: one loopback TCP connection made first and left silent,
+///   then N more as `connects`, then one byte sent on the first, then a
+///   sleep of 120 s, in which the response must end it.
+fn net(args: &[String]) {
+    let mode = args.first().map(String::as_str).expect("--net MODE N");
+    let n: u64 = args
+        .get(1)
+        .and_then(|a| a.parse().ok())
+        .expect("--net MODE N");
+    match mode {
+        "dgram-connected" | "dgram-pair" => datagrams(mode == "dgram-pair", n),
+        "connects" => {
+            let l =
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
+            connects(&l, n);
+        }
+        "stale" => {
+            let l =
+                std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
+            let addr = l.local_addr().expect("the listener's address");
+            let mut first =
+                std::net::TcpStream::connect(addr).unwrap_or_else(|_| net_fail("connect"));
+            let (mut served, _) = l.accept().unwrap_or_else(|_| net_fail("accept"));
+            connects(&l, n);
+            first
+                .write_all(b"x")
+                .unwrap_or_else(|_| net_fail("send on the first"));
+            let mut b = [0_u8; 1];
+            served
+                .read_exact(&mut b)
+                .unwrap_or_else(|_| net_fail("recv on the first"));
+            std::thread::sleep(Duration::from_secs(120));
+        }
+        _ => panic!("--net {mode}"),
+    }
+}
+
+/// N short loopback connections to `l`, each accepted and closed, the
+/// accepted end first (its `TIME_WAIT` holds no ephemeral port).
+fn connects(l: &std::net::TcpListener, n: u64) {
+    let addr = l.local_addr().expect("the listener's address");
+    for i in 0..n {
+        let c = std::net::TcpStream::connect(addr)
+            .unwrap_or_else(|_| net_fail(&format!("connect {i}")));
+        let (a, _) = l
+            .accept()
+            .unwrap_or_else(|_| net_fail(&format!("accept {i}")));
+        drop(a);
+        drop(c);
+        pace(i);
+    }
+}
+
+/// `--net dgram-connected|dgram-pair N`.
+fn datagrams(pair: bool, n: u64) {
+    let mut stream = [0_i32; 2];
+    let mut buf = [0_u8; 64];
+    // SAFETY: plain socket calls on descriptors this function owns, which
+    // the exit closes.
+    unsafe {
+        if libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            stream.as_mut_ptr(),
+        ) != 0
+        {
+            net_fail("socketpair stream");
+        }
+        let (tx, rx) = if pair {
+            let mut fds = [0_i32; 2];
+            if libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            ) != 0
+            {
+                net_fail("socketpair dgram");
+            }
+            fds.into()
+        } else {
+            let mut a: libc::sockaddr_un = std::mem::zeroed();
+            a.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX");
+            for (d, b) in a.sun_path.iter_mut().zip(b"dgram.sock") {
+                *d = (*b).cast_signed();
+            }
+            let len = libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>())
+                .expect("a sockaddr_un's size");
+            let rx = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            let tx = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if rx < 0 || tx < 0 {
+                net_fail("socket");
+            }
+            if libc::bind(rx, std::ptr::addr_of!(a).cast(), len) != 0 {
+                net_fail("bind dgram.sock");
+            }
+            if libc::connect(tx, std::ptr::addr_of!(a).cast(), len) != 0 {
+                net_fail("connect dgram.sock");
+            }
+            (tx, rx)
+        };
+        let line = b"<14>helper: a line a daemon logs\n";
+        for i in 0..n {
+            if libc::send(tx, line.as_ptr().cast(), line.len(), libc::MSG_NOSIGNAL) < 0 {
+                net_fail(&format!("send {i}"));
+            }
+            if libc::recv(rx, buf.as_mut_ptr().cast(), buf.len(), 0) < 0 {
+                net_fail(&format!("recv {i}"));
+            }
+            pace(i);
+        }
+        if libc::send(stream[0], b"x".as_ptr().cast(), 1, libc::MSG_NOSIGNAL) != 1 {
+            net_fail("send on the stream pair");
+        }
+        if libc::recv(stream[1], buf.as_mut_ptr().cast(), 1, 0) != 1 {
+            net_fail("recv on the stream pair");
+        }
+    }
+}
+
+/// The service's peak resident memory (`VmHWM`), in KiB.
+fn peak_kib(svc: &Svc) -> u64 {
+    let pid = svc.child.as_ref().expect("the service").id();
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .expect("the service's status")
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .expect("VmHWM")
+}
+
+/// The verdict's reasons in the report.
+fn reasons_of(r: &serde_json::Value) -> Vec<String> {
+    r["native"]["observer"]["reasons"]
+        .as_array()
+        .map_or_else(Vec::new, |a| {
+            a.iter()
+                .map(|w| w.as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+}
+
+/// What one run of the helper (`HELPER ARGS`) under a fresh service did:
+/// its exit code, the seconds it took, its report and its run, and the
+/// service's peak memory before and after (KiB).
+struct HelperRun {
+    name: String,
+    /// Dropped before `s`, as a case's locals are.
+    svc: Svc,
+    s: Setup,
+    code: i32,
+    took: f64,
+    r: serde_json::Value,
+    run: RunId,
+    peak: (u64, u64),
+}
+
+fn helper_run(name: &str, args: &[&str]) -> HelperRun {
+    let s = Setup::new(name);
+    let svc = start(&s);
+    let before = peak_kib(&svc);
+    let rep = s.op().join(format!("{name}.json"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let t = Instant::now();
+    let mut command = vec![HELPER];
+    command.extend_from_slice(args);
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &command,
+        Io::default(),
+        &err,
+    );
+    let code = wait(&mut c, Duration::from_secs(300));
+    let took = t.elapsed().as_secs_f64();
+    let after = peak_kib(&svc);
+    show(&format!(
+        "{name}: playpen exit {code} after {took:.1} s; service peak {before} KiB -> {after} KiB; stderr:\n{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    let r = report(&rep);
+    show(&format!("{name}: stop_reason {}", r["stop_reason"]));
+    show(&format!("{name}: observer {}", r["native"]["observer"]));
+    let run = run_of(&r);
+    HelperRun {
+        name: name.to_owned(),
+        svc,
+        s,
+        code,
+        took,
+        r,
+        run,
+        peak: (before, after),
+    }
+}
+
+/// The guest's `/out` holds 256 MiB, and these runs' journals near 64 MiB
+/// each: once a case is done its service is stopped and its run's journal
+/// removed, so the next case's service has room.
+impl Drop for HelperRun {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.svc.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = std::fs::remove_file(
+            self.s
+                .journal_dir()
+                .join(format!("run-{}.journal", self.run)),
+        );
+    }
+}
+
+impl HelperRun {
+    /// The run's status-log lines of `word`.
+    fn status(&self, word: &str) -> Vec<String> {
+        self.s
+            .status_log()
+            .lines()
+            .filter(|l| {
+                l.starts_with(&format!("{word} run={} ", self.run))
+                    || l.starts_with(&format!("{word} admitted={} ", self.run))
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The journal's event records of sensor kind `kind`, and its
+    /// response's records.
+    fn journal(&self, kind: u16) -> (usize, Vec<String>) {
+        let scan = closed(&self.s, self.run);
+        let events = scan
+            .records
+            .iter()
+            .filter(|x| x.kind == Kind::Event)
+            .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+            .filter(|e| e.kind == kind)
+            .count();
+        let steps = scan
+            .records
+            .iter()
+            .filter(|x| x.kind == Kind::Respond)
+            .map(|x| String::from_utf8_lossy(&x.payload).into_owned())
+            .collect();
+        (events, steps)
+    }
+
+    /// The run ran to its end, was not ended by the service, and its
+    /// verdict reads incomplete for nothing of the detector's: it is clean,
+    /// or incomplete only for ring loss (`loss-…`), which a paced run can
+    /// still meet on a busy guest; then its journal holds at least `n`
+    /// records of `kind`.
+    #[track_caller]
+    fn ran_on(&self, kind: u16, n: u64) {
+        let name = &self.name;
+        assert_eq!(
+            self.code,
+            0,
+            "{name}: {}; service: {}",
+            self.r,
+            self.svc.stderr()
+        );
+        assert!(self.r["stop_reason"].is_null(), "{name}: {}", self.r);
+        for word in ["WATCH-OVERFLOW", "RESPOND"] {
+            assert_eq!(self.status(word), Vec::<String>::new(), "{name}");
+        }
+        let reasons = reasons_of(&self.r);
+        let verdict = &self.r["native"]["observer"]["verdict"];
+        assert!(
+            verdict == "clean"
+                || (verdict == "incomplete" && reasons.iter().all(|w| w.starts_with("loss-"))),
+            "{name}: verdict {verdict}, reasons {reasons:?}"
+        );
+        let (events, steps) = self.journal(kind);
+        show(&format!(
+            "{name}: {events} records of kind {kind}; verdict {verdict} {reasons:?}"
+        ));
+        assert!(steps.is_empty(), "{name}: {steps:#?}");
+        if verdict == "clean" {
+            assert!(
+                events as u64 >= n,
+                "{name}: {events} records of kind {kind}"
+            );
+        }
+    }
+}
+
+/// `K_UNIX_DGRAM`, `K_INET_CONNECT`.
+const K_UNIX_DGRAM: u16 = 63;
+const K_INET_CONNECT: u16 = 66;
+
+/// Review B1 of bn-1yt3: a run that sends 100,000 datagrams on one
+/// connected `SOCK_DGRAM` socket (what glibc's syslog(3) does) makes a
+/// connection record with each, and was ended at the 65,536th by the
+/// table that refused past its cap. Each datagram's serial now leaves the
+/// detector's table at its send, so the run runs to its end, its stream
+/// pair, silent since its start, still judged. The plant that keeps
+/// datagrams' serials evicts the stream pair's and answers its send as
+/// unjudged (`RESPOND … why=unjudged`); the send is the run's last act,
+/// so the run has ended by then.
+fn many_datagrams_connected() {
+    let h = helper_run("dgramc", &["--net", "dgram-connected", "100000"]);
+    h.ran_on(K_UNIX_DGRAM, 100_000);
+}
+
+/// The same over a `SOCK_DGRAM` socket pair.
+fn many_datagrams_pair() {
+    let h = helper_run("dgramp", &["--net", "dgram-pair", "100000"]);
+    h.ran_on(K_UNIX_DGRAM, 100_000);
+}
+
+/// Review B1 of bn-1yt3: 50,000 short loopback TCP connections, nothing
+/// sent, are 100,000 serials, ended at connection 32,768 by the table that
+/// refused past its cap. The table now evicts its least recently used
+/// serial, and no send names one evicted, so the run runs to its end (the
+/// plant that ends a run at the fill ends it).
+fn many_tcp_connections() {
+    let h = helper_run("tcpc", &["--net", "connects", "50000"]);
+    h.ran_on(K_INET_CONNECT, 100_000);
+}
+
+/// Review B1 of bn-1yt3, the fail-closed half: a run that keeps one TCP
+/// connection silent while it makes 40,000 more (80,000 serials, past the
+/// table's 65,536), then sends on it, sends on a serial the table evicted:
+/// the detector cannot judge the send live, and the service ends the run
+/// as at a violation, its evidence `unjudged reason=evicted` journaled
+/// first, the launcher's stop reason saying why. The run then sleeps for
+/// 120 s, so it is ended live, not judged at its close (review S2). The
+/// plant with no mark holds the send as a lost record's, and the run
+/// sleeps on to its end.
+fn stale_connection() {
+    let h = helper_run("stale", &["--net", "stale", "40000"]);
+    let name = &h.name;
+    assert_eq!(
+        h.r["stop_reason"],
+        "the observer service could not judge a send of the run and ended it (native.observer.response)",
+        "{name}: {}; service: {}",
+        h.r,
+        h.svc.stderr()
+    );
+    assert_ne!(h.code, 0, "{}", h.r);
+    assert!(
+        h.took < 120.0,
+        "{name}: not ended in its sleep: {:.1} s",
+        h.took
+    );
+    assert_eq!(h.status("WATCH-OVERFLOW"), Vec::<String>::new());
+    let responded = h.status("RESPOND");
+    assert!(
+        responded.len() == 1
+            && responded[0].contains(" why=unjudged latched=1 synced=1 dropped=0 "),
+        "{name}: {responded:#?}"
+    );
+    let (_, steps) = h.journal(K_INET_CONNECT);
+    show(&format!("{name}: journal: {steps:#?}"));
+    assert!(
+        steps.first().is_some_and(
+            |l| l.starts_with("unjudged reason=evicted seq=") && l.contains(" kind=64 ")
+        ),
+        "{name}: the unjudged send is not journaled first: {steps:#?}"
+    );
+    has_step(&steps, "kill-by-origin status=confirmed ");
+    // The send was to the run's own listener: the verdict, with every
+    // record of the journal, finds no violation.
+    assert_ne!(h.r["native"]["observer"]["verdict"], "violated", "{}", h.r);
+}
+
+/// The pairs the bounded case makes: 2,000,000 connection records,
+/// some 300 MiB in a table with no bound (153 MiB measured for half).
+const PAIRS: u64 = 1_000_000;
+
+/// Review F1 of bn-1yt3: a run that makes a connection record with each
+/// `socketpair` must not grow the service without bound. The live
+/// detector keeps at most `MAX_PEERS` serials and evicts the least
+/// recently used past them; no send names one evicted, so the run runs to
+/// its end (review B1), and the service's peak memory grows by less than
+/// a table of every record would take with the evaluation of a whole
+/// journal at the run's close: the evaluator reads the journal whole,
+/// some 250 MiB at its 64 MiB bound, and the detector's table takes some
+/// 14 MiB. The run reads incomplete for the judge's creation budget
+/// (`unjudged-CreationBudget`: 65,536 sockets created, none released, at
+/// 32,768 pairs; bn-1wy5), for ring loss and for the journal's bound, not
+/// for the detector.
+fn many_connections() {
+    let pairs = PAIRS.to_string();
+    let h = helper_run("peers", &["--socketpairs", &pairs]);
+    let name = &h.name;
+    let journal = h.s.journal_dir().join(format!("run-{}.journal", h.run));
+    show(&format!(
+        "{name}: journal of {} bytes",
+        std::fs::metadata(&journal).map_or(0, |m| m.len())
+    ));
+    let grew = h.peak.1.saturating_sub(h.peak.0);
+    assert!(
+        grew < 320 * 1024,
+        "the service's peak memory grew by {grew} KiB for one run"
+    );
+    assert_eq!(h.code, 0, "{}; service: {}", h.r, h.svc.stderr());
+    assert!(h.r["stop_reason"].is_null(), "{}", h.r);
+    for word in ["WATCH-OVERFLOW", "RESPOND"] {
+        assert_eq!(h.status(word), Vec::<String>::new(), "{name}");
+    }
+    assert_eq!(
+        h.r["native"]["observer"]["verdict"], "incomplete",
+        "{}",
+        h.r
+    );
+    let reasons = reasons_of(&h.r);
+    assert!(
+        reasons.iter().any(|w| w == "unjudged-CreationBudget"),
+        "{reasons:?}"
+    );
+    // Incomplete for ring loss and the journal's bound too, which a run
+    // this size meets (`loss-…`, `gap-…`, `status-GAP`), never for the
+    // detector.
+    assert!(
+        !reasons.iter().any(|w| w == "status-WATCH-OVERFLOW"),
+        "{reasons:?}"
+    );
+}
+
+/// Review F6 of bn-1yt3, end to end: the installed service's admission
+/// records a real run's PID namespace, the service is killed and its
+/// sensor's pins removed (the run's lineage is lost), and the next
+/// service's recovery empties that namespace, which ends the run. A run
+/// whose namespace was not recorded would sleep on.
+fn lost_run_recovered() {
+    let s = Setup::new("lost");
+    let svc = start(&s);
+    let rep = s.op().join("lost.json");
+    let err = s.dir.join("lost.stderr");
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "sleep 1000 & sleep 1000"],
+        Io::default(),
+        &err,
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    let admitted = loop {
+        let status = s.status_log();
+        if let Some(l) = status
+            .lines()
+            .find(|l| l.starts_with("ADMIT admitted=") && l.contains(" policy="))
+        {
+            break l.to_owned();
+        }
+        assert!(
+            Instant::now() < end,
+            "no run admitted:\n{status}\nservice: {}",
+            svc.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    show(&format!("lost: {admitted}"));
+    let run = admitted
+        .strip_prefix("ADMIT admitted=")
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|r| u64::from_str_radix(r, 16).ok())
+        .map(RunId)
+        .expect("the run's id");
+    // Its tasks run: the launcher's command, its child, under the run.
+    std::thread::sleep(Duration::from_millis(500));
+    // The loss: the service is killed and its pins removed.
+    drop(svc);
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        c.try_wait().expect("try_wait").is_none(),
+        "the run ended with the service, not by the recovery"
+    );
+    let svc = start(&s);
+    let code = wait(&mut c, Duration::from_secs(30));
+    show(&format!(
+        "lost: playpen exit {code}; stderr:\n{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    let scan = journal::read_journal(&s.journal_dir().join(format!("run-{run}.journal")), run)
+        .expect("the run's journal");
+    let lines: Vec<String> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect();
+    show(&format!("lost: response {lines:#?}"));
+    assert!(
+        lines.iter().any(|l| l.starts_with("pidns-task ")),
+        "no task of the namespace signalled: {lines:#?}; service: {}",
+        svc.stderr()
+    );
+    assert!(
+        lines
+            .last()
+            .is_some_and(|l| l.starts_with("pidns-kill status=confirmed ")),
+        "{lines:#?}"
+    );
+    assert!(
+        scan.records.iter().any(|r| r.kind == Kind::EpochLost),
+        "the run's epoch was not found lost"
+    );
+}
+
+// ---- cases: no boundary (review th-q0gtf2) ----
+
+/// The registrations in `s`'s journal directory.
+fn registrations(s: &Setup) -> Vec<String> {
+    std::fs::read_dir(s.journal_dir()).map_or_else(
+        |_| Vec::new(),
+        |d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| {
+                    n.starts_with("run-") && n.rsplit_once('.').is_some_and(|(_, x)| x == "reg")
+                })
+                .collect()
+        },
+    )
+}
+
+/// After the service on `s` is killed and started again: nothing was
+/// registered, so its recovery finds no run and responds to none.
+fn nothing_to_recover(s: &Setup, svc: Svc, what: &str) {
+    drop(svc);
+    let svc = start(s);
+    let ready = svc.ready();
+    let status = s.status_log();
+    show(&format!("{what}: after a restart: {ready}"));
+    assert!(
+        ready.contains(" resumed=0 epoch-lost=0 unjournaled=0"),
+        "{what}: {ready}"
+    );
+    assert!(
+        !status.lines().any(|l| l.starts_with("RESPOND")),
+        "{what}: a response after the restart:\n{status}"
+    );
+    assert_eq!(registrations(s), Vec::<String>::new(), "{what}");
+}
+
+/// An observed run whose response, once its lineage is lost, could not
+/// find its tasks is refused before its root is released, and nothing is
+/// registered: a root that is not PID 1 of a PID namespace of its own,
+/// sent by hand (the launcher's root always is), and a run of the
+/// launcher's at a service that cannot read this boot's ID. The service
+/// is then killed and started again with the first root still alive: its
+/// recovery has no run to respond to (review th-q0gtf2).
+fn no_boundary() {
+    let s = Setup::new("nobound");
+    let svc = start(&s);
+    let cg = "/sys/fs/cgroup/obs-nobound";
+    operator_cgroup(cg);
+    let root = cgroup_root_in(cg, false);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let root_fd = pidfd_open(root.pid);
+    let reply = enroll_root(&s, &root_fd, cg);
+    let status = s.status_log();
+    show(&format!("ENROLL of a root that is not PID 1: {reply}"));
+    assert!(
+        reply.starts_with("not ") && reply.contains("boundary root-not-pid-1"),
+        "{reply}; service: {}",
+        svc.stderr()
+    );
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with("ADMIT-REFUSE ")
+                && l.ends_with(" reason=boundary-root-not-pid-1")),
+        "{status}"
+    );
+    assert!(
+        !status.lines().any(|l| l.starts_with("ADMIT admitted=")),
+        "a run was admitted:\n{status}"
+    );
+    assert_eq!(registrations(&s), Vec::<String>::new());
+    nothing_to_recover(&s, svc, "not PID 1");
+    // The root lives on, never released and never signalled.
+    // SAFETY: a signal 0 to, and a reap of, our own child.
+    let alive = unsafe {
+        libc::kill(root.pid, 0) == 0
+            && libc::waitpid(root.pid, std::ptr::null_mut(), libc::WNOHANG) == 0
+    };
+    assert!(alive, "the refused root was ended");
+    // SAFETY: ending and reaping our own child.
+    unsafe {
+        libc::kill(root.pid, libc::SIGKILL);
+        libc::waitpid(root.pid, std::ptr::null_mut(), 0);
+    }
+    drop(root_fd);
+    let _ = std::fs::remove_dir(cg);
+
+    let s = Setup::new("noboot");
+    let svc = start_with(&s, true);
+    let said = svc.stderr() + &std::fs::read_to_string(&svc.out).unwrap_or_default();
+    assert!(said.contains("playpen observer: no boot ID "), "{said}");
+    refused(&s, "noboot", "boundary boot-unknown");
+    let status = s.status_log();
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with("ADMIT-REFUSE ") && l.ends_with(" reason=boundary-boot-unknown")),
+        "{status}"
+    );
+    assert!(
+        !status.lines().any(|l| l.starts_with("ADMIT admitted=")),
+        "a run was admitted:\n{status}"
+    );
+    assert_eq!(registrations(&s), Vec::<String>::new());
+    nothing_to_recover(&s, svc, "no boot ID");
+}
+
+/// The response of run `run` in its journal on `s`.
+fn responded(s: &Setup, run: RunId) -> Vec<String> {
+    journal::read_journal(&s.journal_dir().join(format!("run-{run}.journal")), run)
+        .expect("the run's journal")
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect()
+}
+
+/// A real run whose service is killed, and whose registration does not
+/// read at the next start (its mode made wrong): that recovery finds the
+/// run's epoch lost and journals a step that settles nothing, and the run
+/// sleeps on. Once the registration reads again, the service is killed
+/// and started again, and that recovery empties the run's PID namespace
+/// by the boundary in it, which ends the run (review th-2xbjoc).
+fn lost_run_unread_registration() {
+    let s = Setup::new("unread");
+    let svc = start(&s);
+    let rep = s.op().join("unread.json");
+    let err = s.dir.join("unread.stderr");
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "sleep 1000 & sleep 1000"],
+        Io::default(),
+        &err,
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    let admitted = loop {
+        let status = s.status_log();
+        if let Some(l) = status
+            .lines()
+            .find(|l| l.starts_with("ADMIT admitted=") && l.contains(" policy="))
+        {
+            break l.to_owned();
+        }
+        assert!(
+            Instant::now() < end,
+            "no run admitted:\n{status}\nservice: {}",
+            svc.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let run = admitted
+        .strip_prefix("ADMIT admitted=")
+        .and_then(|r| r.split_whitespace().next())
+        .and_then(|r| u64::from_str_radix(r, 16).ok())
+        .map(RunId)
+        .expect("the run's id");
+    std::thread::sleep(Duration::from_millis(500));
+    let reg = s.journal_dir().join(format!("run-{run}.reg"));
+    let mode = |m: u32| {
+        std::fs::set_permissions(&reg, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    drop(svc);
+    mode(0o640);
+    let svc = start(&s);
+    std::thread::sleep(Duration::from_secs(2));
+    let lines = responded(&s, run);
+    let status = s.status_log();
+    show(&format!(
+        "unread: first recovery {lines:?}; {}",
+        svc.ready()
+    ));
+    assert!(
+        status
+            .lines()
+            .any(|l| l.starts_with(&format!("REGISTRATION-UNREADABLE run={run} "))),
+        "{status}"
+    );
+    assert_eq!(
+        lines,
+        [respond::REGISTRATION_UNREAD],
+        "service: {}",
+        svc.stderr()
+    );
+    assert!(
+        c.try_wait().expect("try_wait").is_none(),
+        "the run ended without its boundary"
+    );
+    // The registration reads again; the next start responds by it.
+    drop(svc);
+    mode(0o600);
+    let svc = start(&s);
+    let code = wait(&mut c, Duration::from_secs(30));
+    let status = s.status_log();
+    let retried: Vec<&str> = status
+        .lines()
+        .filter(|l| l.starts_with(&format!("RESPOND-RETRY run={run} ")))
+        .collect();
+    show(&format!("unread: playpen exit {code}; {retried:?}"));
+    assert_eq!(retried.len(), 1, "{status}\nservice: {}", svc.stderr());
+    assert!(
+        retried[0].starts_with(&format!(
+            "RESPOND-RETRY run={run} pidns-kill status=confirmed "
+        )),
+        "{}",
+        retried[0]
+    );
+    assert_ne!(code, 0, "the run was not ended");
 }

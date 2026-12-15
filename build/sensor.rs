@@ -34,6 +34,7 @@ pub const INPUTS: &[&str] = &[
     "src/observer/bpf/include/bpf/bpf_endian.h",
     "tests/bpf/verdict_unix_send.bpf.c",
     "tests/bpf/inject.bpf.c",
+    "tests/bpf/refuse_cgroup_write.bpf.c",
 ];
 
 /// The test-only sensors: their defines and object names (see [`build`]).
@@ -152,7 +153,11 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   into `out/sensor_dio_done1.bpf.o`;
 /// - for `tests/guest_guard.rs` (bn-37h7): a sensor whose guard programs
 ///   attach and refuse nothing (`SENSOR_PLANT_NO_GUARD`) into
-///   `out/sensor_no_guard.bpf.o`.
+///   `out/sensor_no_guard.bpf.o`;
+/// - for `tests/guest_observed.rs` (bn-1yt3):
+///   `tests/bpf/refuse_cgroup_write.bpf.c`, an LSM program that refuses
+///   one UID's writes to `cgroup.freeze` and `cgroup.kill`, into
+///   `out/refuse_cgroup_write.bpf.o`.
 ///
 /// The sensor refuses each of those seventeen defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
@@ -200,6 +205,12 @@ pub fn build(root: &Path, out: &Path) -> Result<(), String> {
         "tests/bpf/inject.bpf.c",
         &[],
         &out.join("inject.bpf.o"),
+    )?;
+    compile(
+        root,
+        "tests/bpf/refuse_cgroup_write.bpf.c",
+        &[],
+        &out.join("refuse_cgroup_write.bpf.o"),
     )?;
     compile(
         root,

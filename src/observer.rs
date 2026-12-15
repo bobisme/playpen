@@ -12,6 +12,7 @@ pub mod load;
 pub mod origin;
 pub mod policy;
 pub mod registry;
+pub mod respond;
 pub mod service;
 
 #[cfg(test)]

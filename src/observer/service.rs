@@ -66,6 +66,7 @@ use super::collect::{self, CollectError, Collector, Live, Role, SensorRecord};
 use super::journal::{self, Journals, Kind, RunId};
 use super::load::{PIN_DIR, Sensor};
 use super::origin::Origins;
+use super::respond::{self, Procedure, Walker};
 
 /// The service's configuration file.
 pub const CONFIG: &str = "/etc/playpen/observer.conf";
@@ -1165,20 +1166,31 @@ pub fn serve_with(config: &Path, rules: &Rules) -> i32 {
 }
 
 /// The handles kept for after the drop: the guard's registry, through
-/// which each enrolled run's cgroup is registered (bn-1szh), and the
-/// enrollment handle.
-fn handles(sensor: &mut Sensor) -> Result<(super::guard::Registry, Origins), String> {
+/// which each enrolled run's cgroup is registered (bn-1szh), the
+/// enrollment handle, and the response's task walk (bn-1yt3), whose link
+/// only root can open from its pin.
+fn handles(sensor: &mut Sensor) -> Result<(super::guard::Registry, Origins, Walker), String> {
     let registry =
         super::guard::Registry::take(sensor).map_err(|e| format!("the guard's registry: {e}"))?;
     let origins = Origins::of(sensor).map_err(|e| format!("the enrollment handle: {e}"))?;
-    Ok((registry, origins))
+    let walker = Walker::take(sensor).map_err(|e| format!("the response's walk: {e}"))?;
+    Ok((registry, origins, walker))
 }
 
 /// What admission needs to enroll runs (bn-1szh): the guard's registry,
 /// the epoch, and how many LSM programs this sensor has attached.
-fn observing(cfg: &Config, sensor: &Sensor, guard: super::guard::Registry) -> Observing {
+fn observing(
+    cfg: &Config,
+    sensor: &Sensor,
+    guard: super::guard::Registry,
+    walker: Walker,
+    boot: Option<respond::BootId>,
+) -> Observing {
     Observing {
         guard,
+        walker,
+        boot,
+        procedure: Procedure::SERVICE,
         epoch: sensor.epoch(),
         lsm: sensor
             .programs()
@@ -1191,6 +1203,22 @@ fn observing(cfg: &Config, sensor: &Sensor, guard: super::guard::Registry) -> Ob
     }
 }
 
+/// This boot's ID, which a recorded boundary must be of to be acted on;
+/// `None` when it is not known, and then no boundary is acted on and every
+/// `ENROLL` is refused ([`super::admission::run_boundary`], review
+/// th-q0gtf2).
+fn boot_id() -> Option<respond::BootId> {
+    match respond::BootId::current() {
+        Ok(b) => Some(b),
+        Err(e) => {
+            sayln!(
+                "playpen observer: no boot ID ({e}): no run is enrolled and no run's PID namespace is emptied"
+            );
+            None
+        }
+    }
+}
+
 /// The configuration at `config`, refused when it is the installed one
 /// and its evidence roots are not the ones install made
 /// ([`super::install::evidence_at_start`], review cr-1xkapb): checked
@@ -1199,6 +1227,26 @@ fn config_to_start(config: &Path) -> Result<Config, ServeError> {
     let cfg = read_config(config)?;
     super::install::evidence_at_start(config, &cfg).map_err(refused)?;
     Ok(cfg)
+}
+
+/// Recovery ([`Collector::recover_with`]): a run whose lineage is lost
+/// (its sensor load is gone) is responded to by its enclosing boundary,
+/// its PID namespace emptied, when that was recorded in this boot, `boot`
+/// (bn-1yt3; docs/sandbox-plan.md 9.6).
+fn recover(
+    c: &mut Collector,
+    src: &Live<'_>,
+    walker: &mut Walker,
+    boot: Option<respond::BootId>,
+) -> Result<collect::Recovery, ServeError> {
+    c.recover_with(src, Instant::now(), &mut |_, recorded| {
+        let mut lines = Vec::new();
+        respond::boundary(&Procedure::SERVICE, walker, recorded, boot, &mut |l| {
+            lines.push(l.to_owned());
+        });
+        lines
+    })
+    .map_err(|e| failed(format!("recovery: {e}")))
 }
 
 fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
@@ -1225,7 +1273,7 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         super::load::remove_pins(Path::new(PIN_DIR));
         return Err(failed(format!("the guard's protected inodes: {e}")));
     }
-    let (registry, origins) = match handles(&mut sensor) {
+    let (registry, origins, mut walker) = match handles(&mut sensor) {
         Ok(t) => t,
         Err(e) => {
             drop(sensor);
@@ -1279,9 +1327,8 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         &misses,
     )
     .map_err(|e| failed(e.to_string()))?;
-    let recovery = c
-        .recover(&src, Instant::now())
-        .map_err(|e| failed(format!("recovery: {e}")))?;
+    let boot = boot_id();
+    let recovery = recover(&mut c, &src, &mut walker, boot)?;
     if let Some(n) = &notify {
         n.send("READY=1")
             .map_err(|e| failed(format!("cannot tell the service manager it is ready: {e}")))?;
@@ -1298,7 +1345,7 @@ fn run(config: &Path, rules: &Rules) -> Result<i32, ServeError> {
         recovery.unjournaled.len()
     );
     let adm = Admission::new(listeners, *rules, cfg.operators.clone())
-        .observing(observing(&cfg, &sensor, registry));
+        .observing(observing(&cfg, &sensor, registry, walker, boot));
     Ok(serve_ready(
         c,
         &mut src,
@@ -1347,8 +1394,8 @@ pub const OPEN_RUNS_EXIT_CODE: u8 = 4;
 /// service keeps its whole collection loop running (`wind_down`) until
 /// every run it admitted has ended (its root exited) and closed (nothing
 /// of it live), however long that takes: the user's stop policy
-/// (bn-j1by, 2026-12-08). The service does not end runs itself (that is
-/// kill by origin, bn-1yt3). The packaged unit sets
+/// (bn-j1by, 2026-12-08). A stop does not end runs: the service ends a
+/// run only at its violation (the response, bn-1yt3). The packaged unit sets
 /// `TimeoutStopSec=infinity`, so systemd never kills it during the wait;
 /// a `SIGKILL` from elsewhere leaves the waited-for runs' journals with no
 /// `CLOSE` and no `STOP`, so they read incomplete. It exits 0 with

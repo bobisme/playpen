@@ -3,7 +3,8 @@
 //!
 //! The sensor is `src/observer/bpf/sensor.bpf.c`, compiled by `build.rs`
 //! and embedded as [`SENSOR_OBJECT`]. Each program's ELF section names its
-//! attach point as `KIND/TARGET` (`fentry`, `fexit`, `tp_btf` or `lsm`);
+//! attach point as `KIND/TARGET` (`fentry`, `fexit`, `tp_btf`, `lsm`, or
+//! `iter` for the response's task iterator, bn-1yt3);
 //! [`programs`] reads them. [`Sensor::load`] runs as root (the service's
 //! start, 14.17) and refuses, naming the reason, when:
 //!
@@ -61,6 +62,9 @@ pub enum Kind {
     TpBtf,
     /// `lsm/HOOK`.
     Lsm,
+    /// `iter/TYPE`: an iterator the service runs (`iter/task`, the
+    /// response's walk, bn-1yt3). It hooks nothing.
+    Iter,
 }
 
 impl Kind {
@@ -70,6 +74,7 @@ impl Kind {
             "fexit" => Some(Self::FExit),
             "tp_btf" => Some(Self::TpBtf),
             "lsm" => Some(Self::Lsm),
+            "iter" => Some(Self::Iter),
             _ => None,
         }
     }
@@ -82,14 +87,16 @@ impl Kind {
             Self::FExit => "fexit",
             Self::TpBtf => "tp_btf",
             Self::Lsm => "lsm",
+            Self::Iter => "iter",
         }
     }
 
     /// A tracing program, which the kernel's recursion guard can skip
-    /// (14.13); LSM programs are not guarded.
+    /// (14.13); LSM programs are not guarded, and an iterator runs only
+    /// when the service reads it.
     #[must_use]
     pub const fn is_tracing(self) -> bool {
-        !matches!(self, Self::Lsm)
+        !matches!(self, Self::Lsm | Self::Iter)
     }
 }
 
@@ -233,7 +240,7 @@ pub fn programs(object: &[u8]) -> Result<Vec<ProgramSpec>, LoadError> {
             .filter(|(_, t)| !t.is_empty());
         let Some((kind, target)) = parsed else {
             return Err(LoadError::Object(format!(
-                "program {name} is in section {section}, not fentry/, fexit/, tp_btf/ or lsm/ with a target"
+                "program {name} is in section {section}, not fentry/, fexit/, tp_btf/, lsm/ or iter/ with a target"
             )));
         };
         found.push(ProgramSpec {
@@ -519,6 +526,12 @@ fn attach(ebpf: &mut Ebpf, spec: &ProgramSpec, btf: &Btf) -> Result<FdLink, Stri
             let link = p.take_link(id).map_err(|e| chain(&e))?;
             Ok(FdLink::from(link))
         }
+        (Kind::Iter, Program::Iter(p)) => {
+            p.load(target, btf).map_err(|e| chain(&e))?;
+            let id = p.attach().map_err(|e| chain(&e))?;
+            let link = p.take_link(id).map_err(|e| chain(&e))?;
+            FdLink::try_from(link).map_err(|e| chain(&e))
+        }
         (kind, other) => Err(format!(
             "the section says {}, the loader read a {:?} program",
             kind.as_str(),
@@ -781,7 +794,11 @@ mod tests {
                 "{want} missing from {sections:?}"
             );
         }
-        assert_eq!(specs.len(), 77, "{sections:?}");
+        assert!(
+            sections.iter().any(|s| s == "iter/task"),
+            "the response's walk missing from {sections:?}"
+        );
+        assert_eq!(specs.len(), 78, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();

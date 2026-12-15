@@ -81,6 +81,7 @@ use super::collect::{CollectError, Collector, Role, Source};
 use super::journal::{self, RunId};
 use super::judge::{Clocks, Judge};
 use super::origin::{EnrollError, Enrolled, MAX_RUN, Origin, Origins};
+use super::respond::{self, Ask, Procedure, Walker};
 use super::service::Config;
 
 /// The file name of each admission socket in its directory.
@@ -563,6 +564,9 @@ pub enum Refusal {
     Cgroup(String),
     /// The run's cgroup could not be registered with the guard.
     Guard(String),
+    /// An observed run has no boundary to record for its response once
+    /// its lineage is lost ([`run_boundary`], review th-q0gtf2).
+    Boundary(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -583,6 +587,7 @@ impl std::fmt::Display for Refusal {
             Self::Policy(why) => write!(f, "policy {}", words(why)),
             Self::Cgroup(why) => write!(f, "cgroup {}", words(why)),
             Self::Guard(why) => write!(f, "guard {}", words(why)),
+            Self::Boundary(why) => write!(f, "boundary {}", words(why)),
         }
     }
 }
@@ -606,6 +611,7 @@ impl Refusal {
             Self::Policy(_) => "policy",
             Self::Cgroup(_) => "cgroup",
             Self::Guard(_) => "guard",
+            Self::Boundary(_) => "boundary",
         }
     }
 }
@@ -1300,16 +1306,27 @@ struct Admitted {
     observed: Option<RunObserved>,
 }
 
-/// An enrolled run's policy and cgroup (bn-1szh).
+/// An enrolled run's policy and cgroup (bn-1szh), and its response
+/// (bn-1yt3).
 #[derive(Debug)]
 struct RunObserved {
     judge: Judge,
     policy: String,
     /// The cgroup directory's device and inode, registered with the guard.
     cgroup: (u64, u64),
-    /// Its descriptors, kept for the response (bn-1yt3): the directory,
+    /// Its descriptors, kept for the response: the directory,
     /// `cgroup.freeze` and `cgroup.kill`.
-    _fds: [OwnedFd; 3],
+    fds: [OwnedFd; 3],
+    /// The run's events judged as they are admitted, until the first
+    /// violation.
+    detector: super::evaluate::Detector,
+    /// The response ran.
+    responded: bool,
+    /// The detector's overflow is on the status log.
+    overflow_told: bool,
+    /// The `ENROLL` connection, kept open: the launcher writes the run's
+    /// cgroup files when the kernel refuses the service ([`LauncherLink`]).
+    link: Option<OwnedFd>,
 }
 
 /// What the service needs to take `ENROLL` requests (bn-1szh).
@@ -1332,6 +1349,42 @@ pub struct Observing {
     /// The reports directory, where `run-<id>.verdict` is written
     /// ([`verdict_path`]).
     pub reports_dir: PathBuf,
+    /// The sensor's task walk, for the response (bn-1yt3).
+    pub walker: Walker,
+    /// This boot's ID, recorded with each run's boundary; `None`: not
+    /// known, and every `ENROLL` is refused ([`run_boundary`]).
+    pub boot: Option<respond::BootId>,
+    /// The response's procedure: [`Procedure::SERVICE`] but in tests of
+    /// planted responses.
+    pub procedure: Procedure,
+}
+
+/// The boundary an observed run is registered with: the PID namespace its
+/// root is PID 1 of, as `walk` finds it, in this boot (`boot`).
+///
+/// Once the run's lineage is lost (the service killed, the run's journal
+/// unreadable), recovery finds the run's tasks only through this
+/// boundary. So an observed run without one is refused before its root
+/// is released (review th-q0gtf2): when this boot's ID is not known (the
+/// walk is then not tried), when the walk fails, or when the root is not
+/// PID 1 of a namespace other than the initial one. The launcher makes
+/// each root PID 1 of a new PID namespace ([`crate::hold`]).
+///
+/// # Errors
+///
+/// [`Refusal::Boundary`], naming which of the three it was.
+pub fn run_boundary(
+    boot: Option<respond::BootId>,
+    walk: impl FnOnce() -> io::Result<Option<respond::PidNs>>,
+) -> Result<respond::Boundary, Refusal> {
+    let Some(boot) = boot else {
+        return Err(Refusal::Boundary("boot-unknown".to_owned()));
+    };
+    match walk() {
+        Ok(Some(ns)) => Ok(respond::Boundary { ns, boot }),
+        Ok(None) => Err(Refusal::Boundary("root-not-pid-1".to_owned())),
+        Err(e) => Err(Refusal::Boundary(format!("walk-failed {e}"))),
+    }
 }
 
 /// The first line of a verdict file.
@@ -1683,6 +1736,13 @@ impl Admission {
             Reply::Refused(_) => self.count(pool, "refused"),
         }
         send_reply(conn.fd.as_fd(), &reply);
+        // An enrolled run's connection stays open for the response's
+        // requests to its launcher (bn-1yt3).
+        if let Reply::Enrolled { slot, .. } = reply
+            && let Some(obs) = self.runs.get_mut(&slot).and_then(|r| r.observed.as_mut())
+        {
+            obs.link = Some(conn.fd);
+        }
         false
     }
 
@@ -1788,6 +1848,26 @@ impl Admission {
         Err(Refusal::Enroll("no-free-slot".to_owned()))
     }
 
+    /// An `ENROLL` request's policy and cgroup, checked; `None` for
+    /// `ADMIT`. The response freezes and kills the cgroup the launcher
+    /// passed, and reports those steps, so it must be the root's (review F3
+    /// of bn-1yt3).
+    fn enrollment(
+        &mut self,
+        root: BorrowedFd<'_>,
+        enroll: Option<(String, Vec<OwnedFd>)>,
+    ) -> Result<Option<Checked>, Refusal> {
+        let Some((digest, fds)) = enroll else {
+            return Ok(None);
+        };
+        let Some(o) = self.observing.as_mut() else {
+            return Err(Refusal::NoEnroll);
+        };
+        let checked = observed_of(&digest, fds)?;
+        root_in_cgroup(&mut o.walker, root, checked.fds[0].as_fd())?;
+        Ok(Some(checked))
+    }
+
     /// Registers an enrolled run's cgroup directory with the guard.
     fn guard_cgroup(&mut self, observed: Option<&mut Checked>) -> Result<(), Refusal> {
         if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed) {
@@ -1825,11 +1905,7 @@ impl Admission {
         root_shape(&self.rules, &task).map_err(Refusal::Root)?;
         // An ENROLL request's policy and cgroup, checked before anything is
         // enrolled.
-        let mut observed = match enroll {
-            Some(_) if self.observing.is_none() => return Err(Refusal::NoEnroll),
-            Some((digest, fds)) => Some(observed_of(&digest, fds)?),
-            None => None,
-        };
+        let mut observed = self.enrollment(root.as_fd(), enroll)?;
         let (slot, enrolled) = self.enroll_free(t, root.as_fd())?;
         // A thread the root made between the check above and its
         // enrollment carries no origin; one made after carries the run's.
@@ -1838,6 +1914,22 @@ impl Admission {
             self.orphans.push(enrolled);
             return Err(Refusal::Root(why));
         }
+        let holder = enrolled.origin().pidfs;
+        // An observed run's enclosing boundary, for a response once its
+        // lineage is lost: the PID namespace its root is PID 1 of
+        // (bn-1yt3). Without one the run is refused, before the guard
+        // takes its cgroup and before anything is registered (review
+        // th-q0gtf2).
+        let pidns = match (self.observing.as_mut(), observed.is_some()) {
+            (Some(o), true) => match run_boundary(o.boot, || o.walker.boundary(holder)) {
+                Ok(b) => Some(b),
+                Err(why) => {
+                    self.orphans.push(enrolled);
+                    return Err(why);
+                }
+            },
+            _ => None,
+        };
         // The run's cgroup is the guard's before the reply, and so before
         // the launcher releases the root: an enrolled task may not open,
         // make or remove anything in it (comment 2 of bn-1szh).
@@ -1845,26 +1937,33 @@ impl Admission {
             self.orphans.push(enrolled);
             return Err(why);
         }
-        let holder = enrolled.origin().pidfs;
         let mut last = None;
         for _ in 0..4 {
             let id = RunId(fresh_id());
-            match t.c.register(
+            match t.c.register_bounded(
                 slot,
                 id,
                 Role::Run,
                 holder,
+                pidns,
                 enrolled.counters(),
                 &mut *t.src,
                 Instant::now(),
             ) {
                 Ok(()) => {
                     let observed = observed.take().map(|o| RunObserved {
+                        detector: super::evaluate::Detector::new(o.judge.clone()),
                         judge: o.judge,
                         policy: o.policy,
                         cgroup: o.cgroup,
-                        _fds: o.fds,
+                        fds: o.fds,
+                        responded: false,
+                        overflow_told: false,
+                        link: None,
                     });
+                    if observed.is_some() {
+                        t.c.watch(slot, true);
+                    }
                     self.runs.insert(
                         slot,
                         Admitted {
@@ -1903,6 +2002,7 @@ impl Admission {
     fn lifecycle(&mut self, t: &mut Turn<'_, '_>) {
         let slots: Vec<u64> = self.runs.keys().copied().collect();
         for slot in slots {
+            self.watch(t, slot);
             let Some(r) = self.runs.get_mut(&slot) else {
                 continue;
             };
@@ -1955,6 +2055,90 @@ impl Admission {
                 self.orphans.push(u.enrolled);
             }
         }
+    }
+
+    /// Judges the events admitted to the enrolled run on `slot` since the
+    /// last turn; at its first violation, runs the response (bn-1yt3).
+    fn watch(&mut self, t: &mut Turn<'_, '_>, slot: u64) {
+        let Some(run) = self.runs.get_mut(&slot) else {
+            return;
+        };
+        let id = run.id;
+        let Some(obs) = run.observed.as_mut().filter(|o| !o.responded) else {
+            return;
+        };
+        // The first violation, or the first send the detector could not
+        // judge; the events after either are not judged live.
+        let found =
+            t.c.take_watched(slot)
+                .iter()
+                .find_map(|p| {
+                    obs.detector
+                        .event(p)
+                        .map(Some)
+                        .or_else(|| obs.detector.unjudged().map(|_| None))
+                })
+                .flatten();
+        // Sends past what the detector holds for their connection's lost
+        // record may go unjudged live: the run cannot be called complete,
+        // and is not ended for it, since the loss may be another run's
+        // (review S1 of bn-1yt3).
+        if obs.detector.overflowed() && !obs.overflow_told {
+            obs.overflow_told = true;
+            t.c.status_line(&format!(
+                "WATCH-OVERFLOW run={id} slot={slot} held={} peers={} evicted={}",
+                obs.detector.held(),
+                obs.detector.peers(),
+                obs.detector.evicted()
+            ));
+        }
+        // The evidence first, durable before anything is done (9.5).
+        let Some((ending, evidence)) = respond::evidence(found.as_ref(), obs.detector.unjudged())
+        else {
+            return;
+        };
+        obs.responded = true;
+        t.c.watch(slot, false);
+        let Some(observing) = self.observing.as_mut() else {
+            return;
+        };
+        // Latched: the record was kept (not dropped by the journal's bound
+        // or a failure) and is on disk. The response goes on either way.
+        let kept = t.c.respond(slot, &evidence);
+        let latched = t.c.sync(slot) && kept;
+        let cg = respond::Cgroup {
+            dir: obs.fds[0].as_fd(),
+            freeze: obs.fds[1].as_fd(),
+            kill: obs.fds[2].as_fd(),
+        };
+        let mut launcher = obs.link.as_ref().map(|fd| LauncherLink(fd.as_fd()));
+        // The launcher learns why its run ends before anything ends it.
+        let notified = launcher
+            .as_ref()
+            .is_some_and(|l| l.send(&launcher_notice(ending)).is_ok());
+        let c = &mut *t.c;
+        let mut dropped = 0_u64;
+        let out = respond::violation(
+            &observing.procedure,
+            &mut observing.walker,
+            slot,
+            &cg,
+            launcher.as_mut().map(|l| l as &mut dyn respond::Launcher),
+            &mut |step| {
+                if !c.respond(slot, step) {
+                    dropped += 1;
+                }
+            },
+        );
+        let synced = c.sync(slot) && dropped == 0;
+        c.status_line(&format!(
+            "RESPOND admitted={id} slot={slot} why={} latched={} synced={} dropped={dropped} notified={} {}",
+            ending.word(),
+            u8::from(latched),
+            u8::from(synced),
+            u8::from(notified),
+            out.summary()
+        ));
     }
 
     /// An `ENROLL`ed run has closed: its cgroup leaves the guard, and the
@@ -2020,6 +2204,144 @@ impl Admission {
                 let _ = write!(line, " {k}={v}");
             }
             c.status_line(&line);
+        }
+    }
+}
+
+/// How long the service waits for its launcher's answer to a request.
+pub const LAUNCHER_WAIT: Duration = Duration::from_millis(500);
+
+/// The service's request to a launcher on the `ENROLL` connection.
+///
+/// It is sent only when the kernel refused the service's own write to
+/// the run's cgroup: `ASK FREEZE` or `ASK KILL`, a line. The launcher answers `DONE
+/// <word> <errno>`, 0 when it wrote the file ([`launcher_answer`]).
+#[must_use]
+pub fn launcher_request(what: Ask) -> String {
+    format!("ASK {}\n", what.word())
+}
+
+/// The launcher's answer to `request`: `DONE <word> <errno>`.
+#[must_use]
+pub fn launcher_answer(what: Ask, errno: i32) -> String {
+    format!("DONE {} {errno}\n", what.word())
+}
+
+/// The service's notice to a launcher, `RESPONDING <why>`, sent before
+/// the response's first step.
+///
+/// The service found a violation (`violation`), or its detector could not
+/// judge a send (`unjudged`, review B1 of bn-1yt3), and is ending the run.
+/// It asks for nothing; the launcher's report says why the run ended,
+/// even when its root was killed before it could report the command's
+/// status.
+#[must_use]
+pub fn launcher_notice(why: respond::Ending) -> String {
+    format!("RESPONDING {}\n", why.word())
+}
+
+/// A line a launcher was sent on the `ENROLL` connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToLauncher {
+    /// `ASK FREEZE` or `ASK KILL` ([`launcher_request`]).
+    Ask(Ask),
+    /// `RESPONDING <why>` ([`launcher_notice`]).
+    Responding(respond::Ending),
+}
+
+/// Reads a line a launcher was sent, without its newline.
+#[must_use]
+pub fn parse_launcher_request(line: &[u8]) -> Option<ToLauncher> {
+    match line {
+        b"ASK FREEZE" => Some(ToLauncher::Ask(Ask::Freeze)),
+        b"ASK KILL" => Some(ToLauncher::Ask(Ask::Kill)),
+        _ => line
+            .strip_prefix(b"RESPONDING ")
+            .and_then(respond::Ending::of_word)
+            .map(ToLauncher::Responding),
+    }
+}
+
+/// A run's launcher, through its `ENROLL` connection.
+struct LauncherLink<'a>(BorrowedFd<'a>);
+
+impl LauncherLink<'_> {
+    /// Sends `line` whole without waiting; the errno otherwise.
+    fn send(&self, line: &str) -> Result<(), i32> {
+        // SAFETY: send from a live buffer, no SIGPIPE.
+        let n = unsafe {
+            libc::send(
+                self.0.as_raw_fd(),
+                line.as_ptr().cast(),
+                line.len(),
+                libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+            )
+        };
+        if usize::try_from(n).ok() == Some(line.len()) {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO))
+        }
+    }
+}
+
+impl respond::Launcher for LauncherLink<'_> {
+    fn ask(&mut self, what: Ask) -> Result<(), i32> {
+        self.send(&launcher_request(what))?;
+        let want = format!("DONE {} ", what.word());
+        let until = Instant::now() + LAUNCHER_WAIT;
+        let mut got = Vec::new();
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(libc::ETIMEDOUT);
+            }
+            let mut p = libc::pollfd {
+                fd: self.0.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(500);
+            // SAFETY: one pollfd.
+            if unsafe { libc::poll(&raw mut p, 1, ms) } <= 0 {
+                continue;
+            }
+            let mut b = [0_u8; 64];
+            // SAFETY: recv into a live buffer, without waiting.
+            let n = unsafe {
+                libc::recv(
+                    self.0.as_raw_fd(),
+                    b.as_mut_ptr().cast(),
+                    b.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            let Ok(n) = usize::try_from(n) else {
+                let e = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EIO);
+                if e == libc::EAGAIN || e == libc::EINTR {
+                    continue;
+                }
+                return Err(e);
+            };
+            if n == 0 {
+                return Err(libc::EPIPE);
+            }
+            got.extend_from_slice(&b[..n]);
+            if let Some(end) = got.iter().position(|&c| c == b'\n') {
+                let line = String::from_utf8_lossy(&got[..end]).into_owned();
+                return match line.strip_prefix(&want).and_then(|e| e.parse::<i32>().ok()) {
+                    Some(0) => Ok(()),
+                    Some(e) => Err(e),
+                    None => Err(libc::EPROTO),
+                };
+            }
+            if got.len() > 64 {
+                return Err(libc::EPROTO);
+            }
         }
     }
 }
@@ -2102,6 +2424,37 @@ fn read_policy(fd: BorrowedFd<'_>) -> Result<Vec<u8>, String> {
         at += n;
     }
     Ok(buf)
+}
+
+/// Whether the root, whose pidfd is `root`, is in the cgroup whose
+/// directory is `dir`, by the kernel's own word: the sensor's walk reads
+/// the task's cgroup ID, which is that directory's inode number. A
+/// launcher that passed another cgroup, an empty decoy say, is refused, so
+/// a freeze or `cgroup.kill` confirmed is of the cgroup the run's root was
+/// in when it was enrolled.
+fn root_in_cgroup(
+    w: &mut Walker,
+    root: BorrowedFd<'_>,
+    dir: BorrowedFd<'_>,
+) -> Result<(), Refusal> {
+    let ino = |fd: BorrowedFd<'_>| {
+        nix::sys::stat::fstat(fd)
+            .map(|st| st.st_ino)
+            .map_err(|e| Refusal::Cgroup(format!("fstat {e}")))
+    };
+    let (pidfs, cgroup) = (ino(root)?, ino(dir)?);
+    match w.task(pidfs) {
+        Ok(Some(r)) if r.cgid == cgroup => Ok(()),
+        Ok(Some(r)) => Err(Refusal::Cgroup(format!(
+            "root-not-in-cgroup root_cgroup={} cgroup={cgroup}",
+            r.cgid
+        ))),
+        Ok(None) => Err(Refusal::Cgroup("root-not-found".to_owned())),
+        Err(e) => Err(Refusal::Cgroup(format!(
+            "root-walk errno={}",
+            e.raw_os_error().unwrap_or(libc::EIO)
+        ))),
+    }
 }
 
 /// Whether `dir` is a directory of the cgroup2 filesystem, and `freeze`

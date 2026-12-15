@@ -38,6 +38,74 @@ fn a_frame_is_admit_a_label_and_one_newline() {
     assert_eq!(parse_frame(oversize.as_bytes()), Err(Malformed::Oversize));
 }
 
+/// The launcher's notice says why the service ends the run (review N1 of
+/// bn-1yt3), so the report's stop reason can: each ending reads back as
+/// itself, and a bare or unknown notice does not read.
+#[test]
+fn the_launchers_notice_names_why_the_run_ends() {
+    use crate::observer::respond::Ending;
+    for why in [Ending::Violation, Ending::Unjudged] {
+        let notice = launcher_notice(why);
+        let line = notice.strip_suffix('\n').expect("one line");
+        assert_eq!(
+            parse_launcher_request(line.as_bytes()),
+            Some(ToLauncher::Responding(why)),
+            "{notice:?}"
+        );
+    }
+    assert_ne!(
+        launcher_notice(Ending::Violation),
+        launcher_notice(Ending::Unjudged)
+    );
+    for bad in [
+        b"RESPONDING".as_slice(),
+        b"RESPONDING ",
+        b"RESPONDING overflow",
+        b"RESPONDING violation ",
+        b"RESPONDING  violation",
+    ] {
+        assert_eq!(parse_launcher_request(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn an_observed_run_is_refused_without_a_boundary_to_record() {
+    use crate::observer::respond::{BootId, Boundary, PidNs};
+    let boot = BootId(0x2a);
+    let ns = PidNs::new(7, 1).expect("a namespace");
+    let walked = std::cell::Cell::new(0);
+    let walk = |r: io::Result<Option<PidNs>>| {
+        let walked = &walked;
+        move || {
+            walked.set(walked.get() + 1);
+            r
+        }
+    };
+    assert_eq!(
+        run_boundary(Some(boot), walk(Ok(Some(ns)))).map_err(|r| r.to_string()),
+        Ok(Boundary { ns, boot })
+    );
+    // This boot's ID not known: refused, and the walk is not tried.
+    walked.set(0);
+    let why = run_boundary(None, walk(Ok(Some(ns)))).expect_err("no boot ID");
+    assert_eq!(why.to_string(), "boundary boot-unknown");
+    assert_eq!(walked.get(), 0, "walked with no boot ID");
+    // The root not PID 1 of a namespace of its own.
+    let why = run_boundary(Some(boot), walk(Ok(None))).expect_err("not PID 1");
+    assert_eq!(why.to_string(), "boundary root-not-pid-1");
+    // The walk failed.
+    let why = run_boundary(
+        Some(boot),
+        walk(Err(io::Error::from_raw_os_error(libc::EIO))),
+    )
+    .expect_err("the walk failed");
+    assert!(
+        why.to_string().starts_with("boundary walk-failed "),
+        "{why}"
+    );
+    assert_eq!(why.key(), "boundary");
+}
+
 #[test]
 fn replies_round_trip_and_nothing_else_parses() {
     for r in [

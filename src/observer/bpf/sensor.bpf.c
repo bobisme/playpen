@@ -6,8 +6,8 @@
 // The programs are the completion hooks the claims of 14.17 rely on, as S05 and S07 attached them on
 // 7.3.6, and the origin propagation of S06 (14.13, bn-6awx). A program emits one record for a task
 // that has an origin in task storage (`origin`), with the run's next sequence number taken before the
-// ring reservation (S08). The guard, the mapping refusals and the kill iterator are added by their own
-// bones; each effect bone refines the fields of its family.
+// ring reservation (S08). The guard, the mapping refusals and the response's task iterator (`respond`,
+// bn-1yt3) are added by their own bones; each effect bone refines the fields of its family.
 //
 // Origin (S06). The service enrolls a run's root by writing its origin into task storage through a
 // pidfd (src/observer/origin.rs). `lsm/task_alloc` copies the creator's origin into the child's task
@@ -170,8 +170,9 @@ struct {
 #ifdef SENSOR_TEST
 // tcfg (array, u64), test builds only: [T_FAIL_STORAGE] a thread group ID whose new tasks get no task
 // storage; [T_SKIP_STAGE2] one whose new tasks skip the second stage; [T_SLOW_FREE] one whose
-// task_free spins between removing the lineage entry and the rest, to widen that window.
-enum { T_FAIL_STORAGE, T_SKIP_STAGE2, T_SLOW_FREE, T_N = 4 };
+// task_free spins between removing the lineage entry and the rest, to widen that window;
+// [T_SIGNAL_FAIL] one whose tasks the response's walk does not signal, reporting an error (bn-1yt3).
+enum { T_FAIL_STORAGE, T_SKIP_STAGE2, T_SLOW_FREE, T_SIGNAL_FAIL, T_N = 4 };
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, T_N);
@@ -2575,4 +2576,152 @@ int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned
 	if (ret || !guarded() || !prot_file(file))
 		return ret;
 	return ret ? ret : deny(GD_MMAP);
+}
+
+// ---- the response (bn-1yt3) ----
+//
+// iter/task respond: one walk over every task of the host, run by the service through the link it
+// kept before its drop (src/observer/respond.rs). resp[R_MODE] says which tasks it matches:
+//
+// - RM_RUN: every task whose origin is the run in slot resp[R_TARGET], wherever it is, in its
+//   cgroup or not (kill by origin, S05);
+// - RM_PIDNS: every task in the PID namespace whose ID (NS_GET_ID) is resp[R_TARGET] and whose
+//   level is resp[R_LEVEL], or in a namespace below it: the run's enclosing boundary once its
+//   lineage is lost (S08, 9.6);
+// - RM_PIDFS: the task whose pidfs inode is resp[R_TARGET]; its row names its PID namespace, and
+//   the service learns the run root's boundary this way.
+//
+// It writes one row (struct resp_row) per task matched. With resp[R_SIGNAL] set (SIGKILL only), it
+// first sends the signal to the task's thread group with bpf_send_signal_task, which needs no
+// signal permission (14.17), and the row holds the helper's return: a task counts as signalled only
+// when that is 0 (S05). The helper refuses an exiting task (-EPERM), among others. A walk reaches a
+// task created after it passed the task's place only in a later walk, so the service walks again
+// until a walk finds no live task.
+//
+// In test builds, tcfg[T_SIGNAL_FAIL] names a thread group whose tasks the walk does not signal and
+// whose rows hold -EBUSY (a return the helper gives when its deferred work is busy), with
+// RF_FORCED: a signal error the service must report failed and never count as killed.
+extern int bpf_send_signal_task(struct task_struct *task, int sig, enum pid_type type, u64 value) __ksym;
+
+enum { R_MODE, R_TARGET, R_LEVEL, R_SIGNAL, R_N = 8 };
+enum { RM_NONE, RM_RUN = 1, RM_PIDNS = 2, RM_PIDFS = 3 };
+
+#define RESP_MAGIC 0x50535250u // "PRSP"
+#define SIGKILL_ 9
+#define PF_EXITING_ 0x00000004
+#define PF_KTHREAD_ 0x00200000
+#define RF_EXITING 1  // PF_EXITING: the task is past the point of return to user space
+#define RF_KTHREAD 2  // a kernel thread
+#define RF_SIGNAL 4   // a signal was sent (err is the helper's return)
+#define RF_FORCED 8   // test builds: the error was forced, nothing was sent
+#define RF_DEEP 16    // the task's PID namespace is deeper than the walk can read
+#define EBUSY_ 16
+#define EINVAL_ 22
+
+struct resp_row {
+	u32 magic, pid, tgid, flags;
+	s64 err;
+	u64 run, birth; // its origin; 0 without
+	u64 pidfs;      // its pidfs inode (thread_pid)
+	u64 cgid;       // its cgroup
+	u64 ns_id;      // its PID namespace (NS_GET_ID)
+	u32 level, nr;  // that namespace's level, and the task's PID there
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, R_N);
+	__type(key, u32);
+	__type(value, u64);
+} resp SEC(".maps");
+
+static __always_inline u64 respv(u32 k)
+{
+	u64 *v = bpf_map_lookup_elem(&resp, &k);
+	return v ? *v : 0;
+}
+
+#ifdef SENSOR_TEST
+static __always_inline int test_tgid_is(u32 k, u32 tgid)
+{
+	u64 *v = bpf_map_lookup_elem(&tcfg, &k);
+	return v && *v && *v == tgid;
+}
+#endif
+
+// The ID of the PID namespace at `level` of `p`, or 0 when `p` has none there.
+static __always_inline u64 pidns_at(struct pid *p, u32 level, u32 *nr)
+{
+	struct upid up = {};
+	if (level > 31 || bpf_probe_read_kernel(&up, sizeof(up), &p->numbers[level & 31]) || !up.ns)
+		return 0;
+	if (nr)
+		*nr = (u32)up.nr;
+	return BPF_CORE_READ((struct pid_namespace___pp *)up.ns, ns.ns_id);
+}
+
+SEC("iter/task")
+int respond(struct bpf_iter__task *ctx)
+{
+	struct task_struct *t = ctx->task;
+	if (!t)
+		return 0;
+	u64 mode = respv(R_MODE), target = respv(R_TARGET);
+	if (mode == RM_NONE || !target)
+		return 0;
+	struct pid *p = BPF_CORE_READ(t, thread_pid);
+	if (!p)
+		return 0;
+	u32 level = BPF_CORE_READ(p, level);
+	struct origin *o = origin_of(t);
+	if (mode == RM_RUN) {
+		if (!o || o->run != target)
+			return 0;
+	} else if (mode == RM_PIDNS) {
+		u32 at = respv(R_LEVEL);
+		if (at == 0 || level < at || pidns_at(p, at, NULL) != target)
+			return 0;
+	} else if (mode == RM_PIDFS) {
+		if (BPF_CORE_READ(p, ino) != target)
+			return 0;
+	} else {
+		return 0;
+	}
+	struct resp_row r = {.magic = RESP_MAGIC};
+	r.pid = BPF_CORE_READ(t, pid);
+	r.tgid = BPF_CORE_READ(t, tgid);
+	u32 pf = BPF_CORE_READ(t, flags);
+	if (pf & PF_EXITING_)
+		r.flags |= RF_EXITING;
+	if (pf & PF_KTHREAD_)
+		r.flags |= RF_KTHREAD;
+	if (o) {
+		r.run = o->run;
+		r.birth = o->birth;
+	}
+	r.pidfs = BPF_CORE_READ(p, ino);
+	r.cgid = BPF_CORE_READ(t, cgroups, dfl_cgrp, kn, id);
+	r.level = level;
+	if (level > 31)
+		r.flags |= RF_DEEP;
+	else
+		r.ns_id = pidns_at(p, level, &r.nr);
+	u64 sig = respv(R_SIGNAL);
+	if (sig) {
+		r.flags |= RF_SIGNAL;
+		if (sig != SIGKILL_ || (pf & PF_KTHREAD_)) {
+			r.err = -EINVAL_;
+		} else {
+#ifdef SENSOR_TEST
+			u32 k = T_SIGNAL_FAIL;
+			if (test_tgid_is(k, r.tgid)) {
+				r.err = -EBUSY_;
+				r.flags |= RF_FORCED;
+			} else
+#endif
+				r.err = bpf_send_signal_task(t, SIGKILL_, PIDTYPE_TGID, 0);
+		}
+	}
+	bpf_seq_write(ctx->meta->seq, &r, sizeof(r));
+	return 0;
 }

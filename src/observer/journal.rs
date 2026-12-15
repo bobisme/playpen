@@ -34,9 +34,14 @@
 //!   closes complete.
 //! - Each journal has a size bound, [`Config::max_run_bytes`], and no
 //!   journal file ever grows past it. The collector's records and gaps may
-//!   fill it up to [`TAIL_ROOM`] before the end. A record that would go
-//!   further is dropped (counted in [`Close::dropped`]); the first one writes
-//!   a [`GapReason::SIZE_BOUND`] gap, and the run never closes complete.
+//!   fill it up to [`TAIL_ROOM`] and [`respond_room`] before the end. A
+//!   record that would go further is dropped (counted in
+//!   [`Close::dropped`]); the first one writes a [`GapReason::SIZE_BOUND`]
+//!   gap, and the run never closes complete. The response's records
+//!   ([`Kind::Respond`]) may also fill the response's room, even after the
+//!   bound dropped other records, so a run that filled its journal before
+//!   it violated still has the violation and the response's steps on disk
+//!   (review th-3qksqy).
 //!   Collector gaps after that point, or after a failure, are not written
 //!   one by one: they are counted, and the close writes one
 //!   [`GapReason::COALESCED`] gap with the records they lost.
@@ -80,7 +85,11 @@
 //! - Each run's registration (`run-<id>.reg`, [`super::registry`]) is
 //!   written beside its journal by [`Journals::put_registration`]: a new
 //!   temporary file, synced, renamed over the registration, and the
-//!   directory synced, so it is on disk whole or not at all.
+//!   directory synced, so it is on disk whole or not at all. A registered
+//!   run whose journal is missing or does not read, and which recovery
+//!   has responded to by its boundary, gets a marker beside it the same
+//!   way (`run-<id>.answered`, [`Journals::put_answered`]), so a later
+//!   start does not respond again (review S3 of bn-1yt3).
 //! - A journal failure is sticky. After any failed write, `fsync`,
 //!   truncation, create or directory sync, every open journal is cut back
 //!   to its last synced record and gets a gap and [`Kind::JournalFail`];
@@ -186,6 +195,10 @@ pub enum Kind {
     Close = 12,
     /// The collector stopped while the run was open.
     Stop = 13,
+    /// A step of the response to the run's violation or lost lineage, and
+    /// its status (bn-1yt3; [`super::respond`]): ASCII words, the action
+    /// first.
+    Respond = 14,
 }
 
 impl Kind {
@@ -206,6 +219,7 @@ impl Kind {
             11 => Self::JournalFail,
             12 => Self::Close,
             13 => Self::Stop,
+            14 => Self::Respond,
             _ => return None,
         })
     }
@@ -602,6 +616,21 @@ pub const CLOSED_REMEMBERED: usize = 4096;
 /// Room kept at the end of each journal's size bound for the journal's own
 /// records: gaps, `JOURNAL-FAIL` and `CLOSE`.
 pub const TAIL_ROOM: u64 = 8 * 1024;
+
+/// Room kept before [`TAIL_ROOM`] in a journal of bound `max` for the
+/// response's records ([`Kind::Respond`]), which other records cannot use.
+///
+/// A sixteenth of the bound, at most 4 MiB (64 MiB journals). The response
+/// journals at most `respond::MAX_ROWS` rows a step, so its records fit.
+#[must_use]
+pub const fn respond_room(max: u64) -> u64 {
+    let r = max / 16;
+    if r > 4 * 1024 * 1024 {
+        4 * 1024 * 1024
+    } else {
+        r
+    }
+}
 
 /// The refused records of one run that each get a `RECORD-REFUSED` status
 /// line; the rest are counted in one `RECORD-REFUSED-COALESCED` line (see
@@ -1167,6 +1196,10 @@ fn registration_name(run: RunId) -> String {
     format!("run-{run}.reg")
 }
 
+fn answered_name(run: RunId) -> String {
+    format!("run-{run}.answered")
+}
+
 /// The run id of a name's `<16 hex>` part, if it is exactly that (lower
 /// case, as [`RunId`] displays).
 fn parse_run_name(id: &[u8]) -> Option<RunId> {
@@ -1497,14 +1530,20 @@ impl Journals {
         let failed = self.failure.is_some();
         let (max, flush_bytes) = (self.cfg.max_run_bytes, self.cfg.flush_bytes);
         let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
-        if failed || j.bounded {
+        // The response's records have room of their own, which the bound on
+        // the others leaves free.
+        let respond = kind == Kind::Respond;
+        if failed || (j.bounded && !respond) {
             j.dropped += 1;
             return Ok(Appended::Dropped);
         }
+        let room = TAIL_ROOM + if respond { 0 } else { respond_room(max) };
         let size = j.synced_len + j.buf.len() as u64 + record_len(payload.len()) as u64;
-        if size + TAIL_ROOM > max {
+        if size + room > max {
             j.dropped += 1;
-            self.hit_bound(run, 1);
+            if !j.bounded {
+                self.hit_bound(run, 1);
+            }
             return Ok(Appended::Dropped);
         }
         j.push(run, kind, payload);
@@ -1515,7 +1554,7 @@ impl Journals {
     }
 
     /// Writes a gap record of the collector's into `run`'s journal now, if
-    /// it fits before [`TAIL_ROOM`]. Past that (the run is then bounded) or
+    /// it fits before [`respond_room`] and [`TAIL_ROOM`]. Past that (the run is then bounded) or
     /// after a failure, the gap is only counted, and the close writes one
     /// [`GapReason::COALESCED`] gap for all of them. The run will not close
     /// complete.
@@ -1531,7 +1570,7 @@ impl Journals {
         }
         let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
         j.gapped = true;
-        let fits = j.size() + record_len(16) as u64 + TAIL_ROOM <= max;
+        let fits = j.size() + record_len(16) as u64 + TAIL_ROOM + respond_room(max) <= max;
         if failed || j.bounded || !fits {
             j.coalesced_gaps += 1;
             j.coalesced_lost = j.coalesced_lost.saturating_add(gap.count);
@@ -1585,6 +1624,18 @@ impl Journals {
             count: dropped,
         };
         self.write_own(run, Kind::Gap, &gap.encode());
+    }
+
+    /// Writes and syncs `run`'s buffer now: `true` when every record
+    /// appended to it is on disk (the response latches its evidence before
+    /// it acts, bn-1yt3); `false` after any journal failure, or when the
+    /// run has no open journal.
+    pub fn sync(&mut self, run: RunId) -> bool {
+        if !self.runs.contains_key(&run) {
+            return false;
+        }
+        self.flush_run(run);
+        self.failure.is_none()
     }
 
     /// Writes and syncs every open journal's buffer.
@@ -1815,11 +1866,50 @@ impl Journals {
     /// and the rename, [`Op::Write`], [`Op::Fsync`] or [`Op::SyncDir`]):
     /// the registration may be missing or the earlier one, never torn.
     pub fn put_registration(&mut self, run: RunId, bytes: &[u8]) -> Result<(), Error> {
+        self.put_whole(run, &registration_name(run), bytes)
+    }
+
+    /// Marks the registered `run`, which has no journal that reads, as
+    /// answered by recovery's response (`run-<id>.answered`, holding
+    /// `bytes`), whole or not at all as [`Journals::put_registration`]
+    /// writes, with its failures.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Journals::put_registration`].
+    pub fn put_answered(&mut self, run: RunId, bytes: &[u8]) -> Result<(), Error> {
+        self.put_whole(run, &answered_name(run), bytes)
+    }
+
+    /// Whether `run` has the marker [`Journals::put_answered`] writes.
+    /// Opened in the checked directory with the checks of every file
+    /// there.
+    ///
+    /// # Errors
+    ///
+    /// When it is there and cannot be opened, or fails the checks.
+    pub fn answered(&self, run: RunId) -> io::Result<bool> {
+        match open_in(
+            &self.dir,
+            &answered_name(run),
+            nix::fcntl::OFlag::O_RDONLY,
+            self.euid,
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Writes `bytes` as the file `name` of `run` in the journal
+    /// directory, by a temporary file, `fsync`, `renameat` and a directory
+    /// `fsync`.
+    fn put_whole(&mut self, run: RunId, name: &str, bytes: &[u8]) -> Result<(), Error> {
         use nix::fcntl::OFlag;
         if let Some(f) = self.failure {
             return Err(Error::Failed(f));
         }
-        let tmp = format!("{}.tmp", registration_name(run));
+        let tmp = format!("{name}.tmp");
         match nix::unistd::unlinkat(
             &self.dir,
             tmp.as_str(),
@@ -1844,12 +1934,7 @@ impl Journals {
             return Err(self.fail(Op::Fsync, errno(&e), Some(run)));
         }
         drop(f);
-        if let Err(e) = nix::fcntl::renameat(
-            &self.dir,
-            tmp.as_str(),
-            &self.dir,
-            registration_name(run).as_str(),
-        ) {
+        if let Err(e) = nix::fcntl::renameat(&self.dir, tmp.as_str(), &self.dir, name) {
             return Err(self.fail(Op::Create, e as i32, Some(run)));
         }
         if let Err(e) = sync_opened_dir(&self.dir, &self.cfg.dir) {

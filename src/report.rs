@@ -113,7 +113,13 @@ pub struct ObserverReport {
     pub reasons: Vec<String>,
     /// The violations the service found.
     pub findings: u64,
-    /// The service's lines, `VERDICT` and one `FINDING` per finding.
+    /// The service's response to the run's first violation, step by step
+    /// with each step's status (`requested`, `confirmed`, `failed` or
+    /// `unknown`), as its journal holds them (bn-1yt3); empty when there
+    /// was none. It does not change the verdict.
+    pub response: Vec<String>,
+    /// The service's lines: `VERDICT`, its `RESPONSE` lines and one
+    /// `FINDING` per finding.
     pub lines: Vec<String>,
     /// Why there is no verdict.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -679,6 +679,53 @@ fn ten_thousand_gaps_after_the_bound_are_one_coalesced_gap_within_it() {
     assert_eq!(j.finish(), Ok(()));
 }
 
+/// A run that filled its journal before it violated still has the
+/// violation and the response's steps on disk (review th-3qksqy): the
+/// response's records have room the bound keeps from the others, events
+/// and gaps alike, and they too stop at the bound.
+#[test]
+fn the_responses_records_have_room_the_bound_keeps_from_events() {
+    let dir = tmpdir("respond-room");
+    let mut cfg = config(&dir);
+    cfg.max_run_bytes = 64 * 1024;
+    let mut j = start(&cfg);
+    let run = RunId(22);
+    j.create(run).unwrap_or_else(|e| panic!("{e}"));
+    let buffered = events(&mut j, run, 2000);
+    assert!(buffered < 2000, "the bound was reached");
+    for _ in 0..100 {
+        j.gap(run, LOSS).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let step =
+        |i: u64| format!("violation seq={i} kind=1 rule=file.write pidfs=7 ts=1 detect_us=1");
+    let mut kept = 0_u64;
+    for i in 0..10_000 {
+        match j.append(run, Kind::Respond, step(i).as_bytes()) {
+            Ok(Appended::Buffered) => kept += 1,
+            Ok(Appended::Dropped) => break,
+            Err(e) => panic!("append: {e}"),
+        }
+    }
+    // The room holds a response's worth of lines, and no more than it.
+    let room = respond_room(cfg.max_run_bytes);
+    assert!(kept * 60 >= room / 2, "only {kept} lines in {room} bytes");
+    assert!(kept < 10_000, "the room has its own bound");
+    assert!(j.sync(run));
+    let c = j.close(run, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!c.complete);
+    assert!(file_len(&j, run) <= cfg.max_run_bytes);
+    let s = read(&j, run);
+    assert_eq!(s.defect, None);
+    assert_eq!(count(&s, Kind::Respond), kept);
+    let first = s
+        .records
+        .iter()
+        .find(|r| r.kind == Kind::Respond)
+        .map(|r| r.payload.clone());
+    assert_eq!(first, Some(step(0).into_bytes()));
+    assert_eq!(j.finish(), Ok(()));
+}
+
 #[test]
 fn gaps_alone_fill_the_journal_only_up_to_the_bound() {
     let dir = tmpdir("gaps-only");

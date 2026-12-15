@@ -24,3 +24,6 @@ for m in "${order[@]}"; do
 done
 printf 'op:100000:65536\n' > "$R/etc/subuid"
 printf 'op:100000:65536\n' > "$R/etc/subgid"
+# A copy of the test binary in /usr/bin, which a run reads, for the cases whose command is the binary's
+# own helper mode (`--socketpairs`).
+put "$bin" "$R/usr/bin/guest-observed-helper"

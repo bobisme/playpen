@@ -50,6 +50,7 @@ const MAPS: &[&str] = &[
     "guard_counts",
     "guard_fown",
     "guard_allow",
+    "resp",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not
@@ -85,7 +86,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         show(&format!("attached {} {}", spec.section(), spec.name));
     }
     assert_eq!(sensor.programs(), specs.as_slice());
-    assert_eq!(specs.len(), 77);
+    assert_eq!(specs.len(), 78);
     assert_ne!(sensor.epoch(), 0);
 
     let active = std::fs::read_to_string(load::LSM_LIST).expect("read the LSM list");

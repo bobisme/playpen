@@ -459,6 +459,86 @@ fn notes_and_end_records_leave_a_run_clean() {
     assert_eq!(v.class, Class::Clean, "{}", v.render());
 }
 
+// ---- the response (bn-1yt3) ----
+
+#[test]
+fn the_response_is_reported_beside_the_class_and_its_rows_are_counted() {
+    let mut steps = clean(EVENTS, Some(SEQ0 + 3));
+    let at = before_close(&steps);
+    let lines: [&[u8]; 6] = [
+        b"violation seq=3 kind=1 rule=file-write pidfs=9 ts=1 detect_ms=0.1",
+        b"revoke status=not-applicable scope=registered-brokers brokers=0",
+        b"freeze status=confirmed actuator=service errno=0",
+        b"kill-task walk=1 pid=7 err=0",
+        b"kill-task walk=1 pid=8 err=-3",
+        b"kill-by-origin status=failed signalled=1 failed=1 hostile=\x1b]0;\n",
+    ];
+    for (i, l) in lines.iter().enumerate() {
+        steps.insert(at + i, Step::Rec(Kind::Respond, l.to_vec()));
+    }
+    let v = verdict_of("response", &steps);
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.reasons, [], "a response record is no gap");
+    assert_eq!(v.response_rows, 2);
+    assert_eq!(v.response.len(), 4, "{:?}", v.response);
+    assert_eq!(
+        v.response[1],
+        "revoke status=not-applicable scope=registered-brokers brokers=0"
+    );
+    let out = v.render();
+    assert!(
+        out.chars().all(|c| c == '\n' || (' '..='~').contains(&c)),
+        "{out:?}"
+    );
+    assert!(
+        out.contains("RESPONSE run=0000000000000051 task-rows=2\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains("RESPONSE run=0000000000000051 kill-by-origin status=failed signalled=1 failed=1 hostile=\\x1b]0;\\x0a\n"),
+        "{out}"
+    );
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("RESPONSE ")).count(),
+        5
+    );
+}
+
+#[test]
+fn the_live_detector_finds_what_the_evaluator_finds() {
+    // The same events, judged one at a time as the collector admits them.
+    let events: Vec<SensorRecord> = (SEQ0 + 1..=SEQ0 + EVENTS)
+        .map(|s| {
+            if s == SEQ0 + 5 {
+                forbidden(s)
+            } else {
+                permitted(s)
+            }
+        })
+        .collect();
+    let mut d = Detector::new(judge());
+    let found: Vec<(usize, Finding)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| d.event(&e.bytes()).map(|f| (i, f)))
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, 4, "found at the event itself");
+    let v = verdict_of("detector", &run_of(&events));
+    assert_eq!(v.findings.len(), 1);
+    assert_eq!(found[0].1.event, v.findings[0].event);
+    assert_eq!(found[0].1.decision, v.findings[0].decision);
+    let mut d = Detector::new(judge());
+    assert!(
+        events
+            .iter()
+            .filter(|e| e.seq != SEQ0 + 5)
+            .all(|e| d.event(&e.bytes()).is_none()),
+        "no violation in permitted events"
+    );
+    assert!(d.event(b"not a record").is_none());
+}
+
 // ---- the effect families (bn-2ffy) ----
 
 /// A run whose events are `events`, numbered from `SEQ0 + 1` in the order
@@ -843,6 +923,8 @@ fn the_report_escapes_hostile_bytes_from_records() {
             Reason::CloseBasis(b"x\x1b]0;y".to_vec()),
         ],
         more_reasons: 0,
+        response: Vec::new(),
+        response_rows: 0,
     }
     .render();
     assert_eq!(line.lines().count(), 1, "{line}");
@@ -1596,7 +1678,7 @@ fn a_torn_or_corrupt_journal_is_incomplete() {
                 let mut b = good.clone();
                 let at = offset_of(&good, run, 3);
                 let end = at + journal::record_len(scan(&good, run).records[3].payload.len());
-                b[at + 5] = 14;
+                b[at + 5] = 15;
                 b[at + 12..at + 16].fill(0);
                 let crc = journal::crc32(0, &b[at..end]);
                 b[at + 12..at + 16].copy_from_slice(&crc.to_le_bytes());
@@ -1604,7 +1686,7 @@ fn a_torn_or_corrupt_journal_is_incomplete() {
             },
             vec![
                 Reason::Torn {
-                    defect: Some(Defect::Kind(14)),
+                    defect: Some(Defect::Kind(15)),
                     tail: (good.len() - offset_of(&good, run, 3)) as u64,
                 },
                 Reason::NoClose,
@@ -2590,6 +2672,7 @@ const K_FIFO: u16 = 69;
 const K_TCP: u16 = 64;
 const K_UNIX_STREAM: u16 = 65;
 const K_UNIX_DGRAM: u16 = 63;
+const K_UNIX_MAY_SEND: u16 = 62;
 const K_INET_CONNECT: u16 = 66;
 const K_UNIX_PEER: u16 = 67;
 const K_UNIX_NEW: u16 = 68;
@@ -2990,6 +3073,293 @@ fn each_send_is_judged_against_the_peer_its_connection_names() {
         let v = verdict_of("peers-none", &run_of(&events));
         assert_incomplete(case, &v, &[Reason::Unjudged(Unknown::NoPeer)]);
     }
+}
+
+/// A send whose record comes before its connection's (review th-3ifjhc):
+/// the sensor's order never gives one (a connection's record is in the
+/// ring before its socket holds the serial), but a lost record leaves a
+/// send in the same state, and the detector does not rest on the order.
+/// It holds the send until a record binds its serial, then finds what
+/// the evaluator finds in the same records. The
+/// plant that judges each send at once, with the peers seen so far, finds
+/// nothing. A send whose binding never comes finds nothing live, and the
+/// verdict is incomplete.
+#[test]
+fn a_send_before_its_connection_record_is_found_live_when_the_record_comes() {
+    let numbered = |events: &[SensorRecord]| -> Vec<SensorRecord> {
+        events
+            .iter()
+            .zip(SEQ0 + 1..)
+            .map(|(e, seq)| SensorRecord { seq, ..*e })
+            .collect()
+    };
+    let live = |d: &mut Detector, events: &[SensorRecord]| -> Vec<(usize, Finding)> {
+        events
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| d.event(&e.bytes()).map(|f| (i, f)))
+            .collect()
+    };
+    let denied = [
+        (
+            "TCP to another address",
+            vec![
+                send(K_TCP, 5, 16),
+                inet_conn(5, v4([10, 0, 0, 1], 80), NETNS, 0),
+            ],
+        ),
+        (
+            "a Unix stream to a host socket not exposed",
+            vec![
+                send(K_UNIX_STREAM, 6, 16),
+                unix_peer(6, 40, 0, Some((HOST_FS, 3, OTHER_MOUNT))),
+            ],
+        ),
+        (
+            "a Unix datagram to a host socket, after a permitted event",
+            vec![
+                send(K_UNIX_DGRAM, 8, 16),
+                inet_conn(5, v4([127, 0, 0, 1], 7000), NETNS, 0),
+                send(K_TCP, 5, 16),
+                unix_peer(8, 42, 0, Some((HOST_FS, 4, OTHER_MOUNT))),
+            ],
+        ),
+    ];
+    for (case, events) in denied {
+        let events = numbered(&events);
+        let v = verdict_of("held", &run_of(&events));
+        assert_eq!(v.class, Class::Violated, "{case}: {}", v.render());
+        assert_eq!(v.findings.len(), 1, "{case}: {}", v.render());
+        let mut d = Detector::new(judge());
+        let found = live(&mut d, &events);
+        assert_eq!(found.len(), 1, "{case}: {found:?}");
+        assert_eq!(found[0].0, events.len() - 1, "{case}: found at the binding");
+        assert_eq!(found[0].1.event, v.findings[0].event, "{case}");
+        assert_eq!(found[0].1.decision, v.findings[0].decision, "{case}");
+        // The plant: the send was judged with no peer, unknown, and the
+        // run's violation is never found live.
+        let mut plant = Detector::unheld(judge());
+        assert_eq!(
+            live(&mut plant, &events).len(),
+            0,
+            "{case}: the plant found it"
+        );
+    }
+    // A permitted send held until its binding: nothing found, none left.
+    let events = numbered(&[
+        send(K_TCP, 5, 16),
+        inet_conn(5, v4([127, 0, 0, 1], 7000), NETNS, 0),
+    ]);
+    let mut d = Detector::new(judge());
+    assert_eq!(live(&mut d, &events).len(), 0);
+    assert_eq!(d.held(), 0);
+    assert_eq!(
+        verdict_of("held-clean", &run_of(&events)).class,
+        Class::Clean
+    );
+    // Never bound: nothing found live; the verdict is incomplete.
+    let events = numbered(&[send(K_TCP, 9, 16)]);
+    let mut d = Detector::new(judge());
+    assert_eq!(live(&mut d, &events).len(), 0);
+    assert_eq!(d.held(), 1);
+    assert!(!d.overflowed());
+    assert_incomplete(
+        "a send never bound",
+        &verdict_of("held-never", &run_of(&events)),
+        &[Reason::Unjudged(Unknown::NoPeer)],
+    );
+    // Past the cap, the detector says so.
+    let mut d = Detector::new(judge());
+    for serial in 1..=MAX_HELD as u64 + 1 {
+        assert!(d.event(&send(K_TCP, serial, 16).bytes()).is_none());
+    }
+    assert_eq!(d.held(), MAX_HELD);
+    assert!(d.overflowed());
+    // A held overflow is a loss, not a send the detector could not judge:
+    // the run is incomplete (WATCH-OVERFLOW) and not ended (review S1 of
+    // bn-1yt3).
+    assert!(d.unjudged().is_none());
+    assert_eq!(crate::observer::respond::evidence(None, d.unjudged()), None);
+}
+
+/// A `K_UNIX_MAY_SEND` record of thread `pid`: its datagram's peer was
+/// given `serial` (0: the check refused it).
+fn may_send(serial: u64, pid: u32) -> SensorRecord {
+    SensorRecord {
+        a1: 2,
+        a2: SOCK_FS << 32 | 0x2a,
+        a3: serial,
+        pid,
+        ..event(0, K_UNIX_MAY_SEND)
+    }
+}
+
+/// One Unix datagram as the sensor writes it, by thread `pid`: the peer's
+/// record (`K_UNIX_PEER`, a socket bound in the workspace: permitted),
+/// `K_UNIX_MAY_SEND`, and the send (`K_UNIX_DGRAM`), all of `serial`.
+fn datagram(serial: u64, pid: u32) -> [SensorRecord; 3] {
+    [
+        SensorRecord {
+            pid,
+            ..unix_peer(serial, 42, 0, Some((WORK_FS, 4, 0)))
+        },
+        may_send(serial, pid),
+        SensorRecord {
+            pid,
+            ..send(K_UNIX_DGRAM, serial, 16)
+        },
+    ]
+}
+
+/// Judges `events` live; the findings.
+fn live_all(d: &mut Detector, events: &[SensorRecord]) -> Vec<Finding> {
+    events.iter().filter_map(|e| d.event(&e.bytes())).collect()
+}
+
+/// A datagram's serial leaves the live detector's table at its send
+/// (review B1 of bn-1yt3): the sensor keeps it only from `unix_may_send`
+/// to the send's exit, by thread, so no later record can name it. A run
+/// that sends 3 × `MAX_PEERS` datagrams, from two threads, after a
+/// datagram connect (whose serial no send names) keeps the table at its
+/// one stream connection, evicts nothing, and its stream send, silent
+/// since the start, is still judged with its peer. The plant that keeps
+/// each datagram's serial fills the table, evicts the stream connection,
+/// and cannot judge that send.
+#[test]
+fn a_datagrams_serial_leaves_the_detector_at_its_send() {
+    let n = 3 * MAX_PEERS as u64;
+    let stream = unix_peer(1, 40, 0, Some((HOST_FS, 3, OTHER_MOUNT)));
+    let run = |mut d: Detector| {
+        assert_eq!(
+            live_all(&mut d, &[stream, may_send(2, 42)]),
+            Vec::<Finding>::new()
+        );
+        for i in 0..n / 2 {
+            let (a, b) = (10 + 2 * i, 11 + 2 * i);
+            let [pa, ma, sa] = datagram(a, 42);
+            let [pb, mb, sb] = datagram(b, 43);
+            // Interleaved as two threads' records may be.
+            assert_eq!(
+                live_all(&mut d, &[pa, ma, pb, mb, sa, sb]),
+                Vec::<Finding>::new()
+            );
+        }
+        d
+    };
+    let mut d = run(Detector::new(judge()));
+    assert_eq!(d.peers(), 1, "only the stream connection is kept");
+    assert_eq!(d.evicted(), 0);
+    assert!(d.unjudged().is_none());
+    assert_eq!(d.held(), 0);
+    let found = d.event(&send(K_UNIX_STREAM, 1, 16).bytes());
+    assert_eq!(
+        found.map(|f| f.decision.rule),
+        Some(Rule::NetStream),
+        "the silent stream connection was not judged with its peer"
+    );
+    assert!(d.unjudged().is_none());
+    // A refused check (serial 0) clears the thread's pending serial, which
+    // leaves the table.
+    let mut d = Detector::new(judge());
+    let [p, m, _] = datagram(5, 42);
+    assert_eq!(
+        live_all(&mut d, &[p, m, may_send(0, 42)]),
+        Vec::<Finding>::new()
+    );
+    assert_eq!(d.peers(), 0);
+    // The plant: every datagram's serial stays, the stream connection is
+    // evicted, and its send cannot be judged.
+    let mut plant = run(Detector::unfreed(judge()));
+    assert_eq!(plant.peers(), MAX_PEERS);
+    assert!(plant.evicted() > 0);
+    assert!(plant.event(&send(K_UNIX_STREAM, 1, 16).bytes()).is_none());
+    assert_eq!(
+        plant.unjudged().map(|u| u.event.a2),
+        Some(1),
+        "the plant judged the evicted connection's send"
+    );
+}
+
+/// Past `MAX_PEERS` connections the live detector evicts the least
+/// recently used serial and remembers the highest it evicted (review B1 of
+/// bn-1yt3; F1 bounds the table). A run of 3 × `MAX_PEERS` short TCP
+/// connections is not ended for it: nothing is unjudged, nothing is held.
+/// A connection sent on now and then is kept and judged. A send that had
+/// an effect on a connection evicted, silent while `MAX_PEERS` newer ones
+/// were made, cannot be judged live and is [`Detector::unjudged`], even
+/// to a permitted peer; one that failed sent nothing and is not. A send on
+/// a serial the table lacks above the mark is a lost record's, held.
+///
+/// The plants: with no mark the stale send is held, never unjudged; the
+/// table that cannot judge once full (b5be4d78's) calls the benign run
+/// unjudged at its first eviction; with no bound the table keeps every
+/// serial.
+#[test]
+fn the_detectors_table_evicts_past_its_cap_and_a_stale_send_is_unjudged() {
+    let n = 3 * MAX_PEERS as u64;
+    let loopback = v4([127, 0, 0, 1], 7000);
+    let fill = |mut d: Detector| {
+        let early = [
+            inet_conn(1, loopback, NETNS, 0),
+            inet_conn(2, loopback, NETNS, 0),
+        ];
+        assert_eq!(live_all(&mut d, &early), Vec::<Finding>::new());
+        for serial in 3..=n {
+            let c = inet_conn(serial, loopback, NETNS, 0);
+            assert!(d.event(&c.bytes()).is_none());
+            // Connection 2 is used now and then; 1 never.
+            if serial % 10_000 == 0 {
+                assert!(d.event(&send(K_TCP, 2, 16).bytes()).is_none());
+            }
+        }
+        d
+    };
+    let mut d = fill(Detector::new(judge()));
+    assert_eq!(d.peers(), MAX_PEERS);
+    assert!(d.evicted() > 2 * MAX_PEERS as u64 - 10, "{}", d.evicted());
+    assert!(d.unjudged().is_none(), "a benign run was called unjudged");
+    assert!(!d.overflowed());
+    assert_eq!(d.held(), 0);
+    // A recent connection and the one in use are judged.
+    for serial in [n, 2] {
+        assert!(d.event(&send(K_TCP, serial, 16).bytes()).is_none());
+        assert!(d.unjudged().is_none(), "serial {serial}");
+    }
+    // Above the mark, absent: a lost record's; held.
+    assert!(d.event(&send(K_TCP, n + 100, 16).bytes()).is_none());
+    assert_eq!(d.held(), 1);
+    assert!(d.unjudged().is_none());
+    // A failed send on the evicted connection sent nothing.
+    assert!(d.event(&send(K_TCP, 1, -32).bytes()).is_none());
+    assert!(d.unjudged().is_none());
+    // The stale send.
+    assert!(d.event(&send(K_TCP, 1, 16).bytes()).is_none());
+    let u = d.unjudged().expect("the stale send is unjudged");
+    assert_eq!(u.event.a2, 1);
+    assert!(u.mark >= 1 && u.mark < n, "{u:?}");
+    let (ending, line) =
+        crate::observer::respond::evidence(None, d.unjudged()).expect("the run is ended");
+    assert_eq!(ending, crate::observer::respond::Ending::Unjudged);
+    assert!(
+        line.starts_with(&format!(
+            "unjudged reason=evicted seq=0 kind={K_TCP} serial=1 mark={} ",
+            u.mark
+        )),
+        "{line}"
+    );
+    // The plants.
+    let mut plant = fill(Detector::unmarked(judge()));
+    assert!(plant.event(&send(K_TCP, 1, 16).bytes()).is_none());
+    assert!(plant.unjudged().is_none(), "the unmarked plant ended it");
+    assert_eq!(plant.held(), 1);
+    let plant = fill(Detector::ending_at_fill(judge()));
+    assert!(
+        plant.unjudged().is_some(),
+        "the plant that ends at the fill did not"
+    );
+    let plant = fill(Detector::unbounded(judge()));
+    assert_eq!(plant.peers(), 3 * MAX_PEERS);
+    assert_eq!(plant.evicted(), 0);
 }
 
 /// The connection records decode to the peer the sensor wrote: an IPv4

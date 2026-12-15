@@ -70,6 +70,11 @@
 //!   effect the judge could not decide (unknown), or effects and no policy
 //!   to judge them by.
 //!
+//! A `RESPOND` record (the response's steps, bn-1yt3; [`super::respond`])
+//! makes no run incomplete and changes no class: the response is its own
+//! dimension (9.1). The verdict carries its steps ([`Verdict::response`],
+//! `RESPONSE` lines) and counts its per-task rows.
+//!
 //! # The collector's payloads
 //!
 //! The collector (bn-iei2, `src/observer/collect.rs`) defines its payloads;
@@ -921,12 +926,64 @@ impl Peer {
 /// The connections a run's records bind, by serial (bn-14b9). A serial
 /// is given once per sensor load; one that two records bind is bound to
 /// neither.
+///
+/// The evaluator's table has no bound of its own: the journal's size bound
+/// bounds its records. The live [`Detector`]'s is [`Peers::capped`], since
+/// the detector judges every admitted event, after the journal's bound too.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Peers {
     by_serial: BTreeMap<u64, Option<Peer>>,
+    /// The most serials kept; `None`: no bound.
+    cap: Option<usize>,
+    /// Capped: each serial's last use ([`Peers::touch`]), and the serials
+    /// by it, the least recently used first.
+    used: BTreeMap<u64, u64>,
+    order: BTreeMap<u64, u64>,
+    uses: u64,
+    /// The highest serial evicted; 0: none was.
+    mark: u64,
+    /// How many serials were evicted.
+    evicted: u64,
 }
 
 impl Peers {
+    /// A table that keeps at most `cap` serials. Past them the binding of
+    /// a new serial evicts the least recently used one (bound or touched
+    /// longest ago), and the table remembers the highest serial it evicted
+    /// ([`Peers::mark`]): a send on a serial at or below it that the table
+    /// lacks may be on one it evicted, and is not judged with its peer.
+    #[must_use]
+    pub fn capped(cap: usize) -> Self {
+        Self {
+            cap: Some(cap),
+            ..Self::default()
+        }
+    }
+
+    /// The highest serial evicted ([`Peers::capped`]); 0 when none was.
+    #[must_use]
+    pub const fn mark(&self) -> u64 {
+        self.mark
+    }
+
+    /// How many serials were evicted.
+    #[must_use]
+    pub const fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    /// How many serials the table keeps.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.by_serial.len()
+    }
+
+    /// Whether the table keeps none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.by_serial.is_empty()
+    }
+
     /// The connections `records` bind.
     pub fn of<'a>(records: impl IntoIterator<Item = &'a SensorRecord>) -> Self {
         let mut p = Self::default();
@@ -936,14 +993,62 @@ impl Peers {
         p
     }
 
-    /// Adds the connection `r` binds, if it binds one.
+    /// Adds the connection `r` binds, if it binds one. In a capped table
+    /// the binding is a use of the serial, and a new serial past the cap
+    /// evicts the least recently used one.
     pub fn add(&mut self, r: &SensorRecord) {
-        if let Some((serial, peer)) = Peer::of(r).filter(|(s, _)| *s != 0) {
-            self.by_serial
-                .entry(serial)
-                .and_modify(|p| *p = None)
-                .or_insert(Some(peer));
+        let Some((serial, peer)) = Peer::of(r).filter(|(s, _)| *s != 0) else {
+            return;
+        };
+        if let Some(p) = self.by_serial.get_mut(&serial) {
+            *p = None;
+        } else {
+            if self.cap.is_some_and(|cap| self.by_serial.len() >= cap) {
+                self.evict();
+            }
+            self.by_serial.insert(serial, Some(peer));
         }
+        self.touch(serial);
+    }
+
+    /// Counts a use of `serial`, kept, in a capped table: it is evicted
+    /// after every serial used before it.
+    pub fn touch(&mut self, serial: u64) {
+        if self.cap.is_none() || !self.by_serial.contains_key(&serial) {
+            return;
+        }
+        if let Some(at) = self.used.insert(serial, self.uses) {
+            self.order.remove(&at);
+        }
+        self.order.insert(self.uses, serial);
+        self.uses += 1;
+    }
+
+    /// Drops `serial` from the table: no later record can name it (a
+    /// datagram's, once its send is judged). It is not evicted, and does
+    /// not move the mark.
+    pub fn forget(&mut self, serial: u64) {
+        self.by_serial.remove(&serial);
+        if let Some(at) = self.used.remove(&serial) {
+            self.order.remove(&at);
+        }
+    }
+
+    /// Evicts the least recently used serial.
+    fn evict(&mut self) {
+        let Some((_, serial)) = self.order.pop_first() else {
+            return;
+        };
+        self.used.remove(&serial);
+        self.by_serial.remove(&serial);
+        self.mark = self.mark.max(serial);
+        self.evicted += 1;
+    }
+
+    /// Whether a record has bound `serial`, once or more.
+    #[must_use]
+    pub fn knows(&self, serial: u64) -> bool {
+        self.by_serial.contains_key(&serial)
     }
 
     /// The peer bound to `serial`.
@@ -1404,6 +1509,12 @@ pub struct Verdict {
     pub reasons: Vec<Reason>,
     /// Reasons not kept past [`MAX_REASONS`].
     pub more_reasons: u64,
+    /// The response's actions as the journal holds them (bn-1yt3): each
+    /// `RESPOND` record but the per-task rows, in order. The response is
+    /// its own dimension (9.1): it does not change the class.
+    pub response: Vec<String>,
+    /// The response's per-task rows the journal holds.
+    pub response_rows: u64,
 }
 
 /// The most distinct reasons kept per run; the rest are counted.
@@ -1430,8 +1541,10 @@ pub fn escape(bytes: &[u8]) -> String {
 }
 
 impl Verdict {
-    /// The report: one `VERDICT` line, then one `FINDING` line per finding.
-    /// Every byte from a record is escaped ([`escape`]).
+    /// The report: one `VERDICT` line, one `RESPONSE` line per action of
+    /// the response and one with the number of its per-task rows, then one
+    /// `FINDING` line per finding. Every byte from a record is escaped
+    /// ([`escape`]).
     #[must_use]
     pub fn render(&self) -> String {
         use std::fmt::Write as _;
@@ -1451,6 +1564,16 @@ impl Verdict {
             let _ = write!(out, " more_reasons={}", self.more_reasons);
         }
         out.push('\n');
+        for line in &self.response {
+            let _ = writeln!(out, "RESPONSE run={} {line}", self.run);
+        }
+        if self.response_rows > 0 {
+            let _ = writeln!(
+                out,
+                "RESPONSE run={} task-rows={}",
+                self.run, self.response_rows
+            );
+        }
         for f in &self.findings {
             let e = &f.event;
             let comm = e.comm.split(|&b| b == 0).next().unwrap_or_default();
@@ -1589,9 +1712,17 @@ pub fn evaluate_journal(
 ) -> Verdict {
     let mut why = Reasons::default();
     let mut findings = Vec::new();
+    let mut response = Response::default();
     match journal {
         Ok(bytes) => {
-            check_journal(run, bytes, &mut judge, &mut why, &mut findings);
+            check_journal(
+                run,
+                bytes,
+                &mut judge,
+                &mut why,
+                &mut findings,
+                &mut response,
+            );
         }
         Err(r) => why.why(r),
     }
@@ -1619,6 +1750,32 @@ pub fn evaluate_journal(
         findings,
         reasons: why.list,
         more_reasons: why.more,
+        response: response.lines,
+        response_rows: response.rows,
+    }
+}
+
+/// The response's records of a journal (bn-1yt3).
+#[derive(Default)]
+struct Response {
+    lines: Vec<String>,
+    rows: u64,
+}
+
+/// The most response lines a verdict carries; the rest are counted as
+/// rows.
+const MAX_RESPONSE_LINES: usize = 64;
+
+impl Response {
+    fn add(&mut self, payload: &[u8]) {
+        let row = payload.starts_with(super::respond::TASK_ROW.as_bytes())
+            || payload.starts_with(super::respond::BOUNDARY_ROW.as_bytes());
+        if row || self.lines.len() >= MAX_RESPONSE_LINES {
+            self.rows += 1;
+        } else {
+            let words: Vec<String> = payload.split(|&b| b == b' ').map(escape).collect();
+            self.lines.push(words.join(" "));
+        }
     }
 }
 
@@ -1887,6 +2044,358 @@ fn check_event(
     }
 }
 
+/// The evaluator's judging of events, one admitted event at a time.
+///
+/// The response acts on a run's first violation while the run is live
+/// (bn-1yt3). It is the code [`evaluate_journal`] runs for each event
+/// ([`check_event`]), with its own copy of the run's judge, so it finds
+/// what the evaluator finds in the same events.
+///
+/// The evaluator reads every connection record of the journal before it
+/// judges a send. The sensor writes a connection's record before the
+/// socket holds its serial, and one ring carries both in the order they
+/// were reserved, so a send never comes before the record of its
+/// connection; but that record may be lost (the ring full), and then the
+/// send names a serial no record binds. Such a send is held, not judged,
+/// and is judged if a record binds its serial (review th-3ifjhc): a send
+/// judged with no peer is only unknown, and would never be a violation
+/// here while the verdict finds one. A send whose binding never comes
+/// stays held; the evaluator judges it unknown, and the run is
+/// incomplete. At most [`MAX_HELD`] sends are held; past them the
+/// detector says it has overflowed ([`Detector::overflowed`]), and the
+/// service makes the run incomplete. A lost record does not end a run,
+/// since the loss may be another run's (the user's decision of
+/// 2026-12-14, review S1 of bn-1yt3).
+///
+/// The detector judges every admitted event, after the journal's bound
+/// too, so its connection table is capped at [`MAX_PEERS`] serials (review
+/// F1 of bn-1yt3). A datagram's serial lives only until its send: the
+/// sensor keeps it for the thread from `unix_may_send` to the send's exit,
+/// and no later record names it. The detector mirrors that, by thread: a
+/// `K_UNIX_MAY_SEND` replaces the thread's pending serial (0 clears it),
+/// a `K_UNIX_DGRAM` clears it once judged, and the serial replaced or
+/// cleared leaves the table. A connection's serial lives as long as its
+/// socket, of which no record tells the end; past the cap the table
+/// evicts the least recently used one (bound or sent on longest ago) and
+/// remembers the highest serial it evicted (review B1 of bn-1yt3). A send
+/// that had an effect and names a serial the table lacks at or below that
+/// mark cannot be judged live: its binding may be one evicted. The
+/// detector says so ([`Detector::unjudged`]), and the service ends the run
+/// as at a violation (fail closed: review th-1dwr1k). A serial above the
+/// mark that the table lacks is a lost record's, held as above. The
+/// verdict is still the evaluator's, from the journal.
+///
+/// A stacked filesystem's violation counts as found at once: the
+/// evaluator lists it, or the same violation of the task's next call.
+pub struct Detector {
+    judge: Judge,
+    stacked: Stacked,
+    channels: Channels,
+    events: u64,
+    /// Sends waiting for a record to bind their serial, by serial.
+    held: BTreeMap<u64, Vec<Vec<u8>>>,
+    /// How many sends are held.
+    held_len: usize,
+    /// A send was not held, because [`MAX_HELD`] were.
+    overflowed: bool,
+    /// By thread (the sensor's key: its thread group << 32 | its PID), the
+    /// serial its last `unix_may_send` was given, until its datagram's
+    /// record.
+    pending: BTreeMap<u64, u64>,
+    /// The first send that could not be judged live.
+    unjudged: Option<Unjudged>,
+    /// The detector's defect, in tests ([`Plant`]).
+    plant: Plant,
+}
+
+/// A planted defect of a [`Detector`], for the tests that must catch it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Plant {
+    /// None: the service's detector.
+    None,
+    /// Sends are judged at once, never held (the detector before
+    /// th-3ifjhc).
+    Unheld,
+    /// A datagram's serial stays in the table after its send.
+    Unfreed,
+    /// The first eviction is unjudged, as when the table refused past its
+    /// cap (b5be4d78).
+    EndsAtFill,
+    /// No mark: a send on an evicted serial is held as a lost record's.
+    Unmarked,
+}
+
+/// A send the live detector could not judge ([`Detector::unjudged`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unjudged {
+    /// The send's record.
+    pub event: SensorRecord,
+    /// The highest serial the table had evicted.
+    pub mark: u64,
+}
+
+/// The most sends a [`Detector`] holds.
+pub const MAX_HELD: usize = 4096;
+
+/// The most connections' serials a [`Detector`] keeps: about 14 MiB of a
+/// run's (some 213 bytes a peer), and the order of their use.
+pub const MAX_PEERS: usize = 65_536;
+
+/// The most threads' pending datagram serials a [`Detector`] keeps: the
+/// sensor's own map (`unix_peer`) keeps no more for every run. Past it
+/// the oldest thread's is let go, and its serial ages out of the table.
+pub const MAX_PENDING: usize = 4096;
+
+impl std::fmt::Debug for Detector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Detector")
+            .field("events", &self.events)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether the send `e` had an effect, as the judge reads its result: a
+/// Unix datagram that returned 0 or more, any other send that sent bytes.
+const fn moved(e: &SensorRecord) -> bool {
+    if e.kind == k::UNIX_DGRAM {
+        e.ret >= 0
+    } else {
+        e.ret > 0
+    }
+}
+
+impl Detector {
+    /// A detector judging by `judge`.
+    #[must_use]
+    pub fn new(judge: Judge) -> Self {
+        Self {
+            judge,
+            stacked: Stacked::default(),
+            channels: Channels {
+                peers: Peers::capped(MAX_PEERS),
+                fifo: BTreeMap::new(),
+            },
+            events: 0,
+            held: BTreeMap::new(),
+            held_len: 0,
+            overflowed: false,
+            pending: BTreeMap::new(),
+            unjudged: None,
+            plant: Plant::None,
+        }
+    }
+
+    /// The plant: a detector that judges a send at once, with the peers
+    /// seen so far, as the first one did.
+    #[cfg(test)]
+    pub(crate) fn unheld(judge: Judge) -> Self {
+        Self {
+            plant: Plant::Unheld,
+            ..Self::new(judge)
+        }
+    }
+
+    /// The plant: a detector whose connection table has no bound, as the
+    /// first one's (review F1).
+    #[cfg(test)]
+    pub(crate) fn unbounded(judge: Judge) -> Self {
+        let mut d = Self::new(judge);
+        d.channels.peers = Peers::default();
+        d
+    }
+
+    /// The plant: a detector that keeps a datagram's serial after its send
+    /// (review B1, step 1.1 undone).
+    #[cfg(test)]
+    pub(crate) fn unfreed(judge: Judge) -> Self {
+        Self {
+            plant: Plant::Unfreed,
+            ..Self::new(judge)
+        }
+    }
+
+    /// The plant: a detector that cannot judge the run once its table is
+    /// full, as b5be4d78's (review B1).
+    #[cfg(test)]
+    pub(crate) fn ending_at_fill(judge: Judge) -> Self {
+        Self {
+            plant: Plant::EndsAtFill,
+            ..Self::new(judge)
+        }
+    }
+
+    /// The plant: a detector with no mark, which holds a send on an
+    /// evicted serial as on a lost one (review B1, step 1.3 undone).
+    #[cfg(test)]
+    pub(crate) fn unmarked(judge: Judge) -> Self {
+        Self {
+            plant: Plant::Unmarked,
+            ..Self::new(judge)
+        }
+    }
+
+    /// Whether a send could not be held ([`MAX_HELD`]): a judgement may
+    /// have been missed live, on a connection whose record was lost.
+    #[must_use]
+    pub const fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    /// The first send that had an effect on a serial the table may have
+    /// evicted: the detector cannot judge the run from then on.
+    #[must_use]
+    pub const fn unjudged(&self) -> Option<&Unjudged> {
+        self.unjudged.as_ref()
+    }
+
+    /// How many connections' serials the detector keeps.
+    #[must_use]
+    pub fn peers(&self) -> usize {
+        self.channels.peers.len()
+    }
+
+    /// How many serials the detector's table evicted.
+    #[must_use]
+    pub const fn evicted(&self) -> u64 {
+        self.channels.peers.evicted()
+    }
+
+    /// How many sends wait for their serial's binding.
+    #[must_use]
+    pub const fn held(&self) -> usize {
+        self.held_len
+    }
+
+    /// Judges one event, the sensor's record as the collector admitted it,
+    /// and the sends it binds the serial of; the first violation found, if
+    /// one is. A finding's `jseq` counts the events judged, not the
+    /// journal's records. A send that cannot be judged is not a finding:
+    /// [`Detector::unjudged`] holds it.
+    pub fn event(&mut self, payload: &[u8]) -> Option<Finding> {
+        let e = SensorRecord::decode(payload)?;
+        self.channels.peers.add(&e);
+        if self.plant == Plant::EndsAtFill
+            && self.channels.peers.evicted() > 0
+            && self.unjudged.is_none()
+        {
+            self.unjudged = Some(Unjudged {
+                event: e,
+                mark: self.channels.peers.mark(),
+            });
+        }
+        if e.kind == k::UNIX_MAY_SEND && self.plant != Plant::Unfreed {
+            self.pend(&e);
+        }
+        let send = matches!(e.kind, k::TCP | k::UNIX_STREAM | k::UNIX_DGRAM);
+        if send && e.a2 != 0 && !self.channels.peers.knows(e.a2) {
+            let mark = self.channels.peers.mark();
+            if self.plant != Plant::Unmarked && e.a2 <= mark {
+                if moved(&e) && self.unjudged.is_none() {
+                    self.unjudged = Some(Unjudged { event: e, mark });
+                }
+                self.sent(&e);
+                return None;
+            }
+            if self.plant != Plant::Unheld {
+                if self.held_len < MAX_HELD {
+                    self.held.entry(e.a2).or_default().push(payload.to_vec());
+                    self.held_len += 1;
+                } else {
+                    self.overflowed = true;
+                }
+                self.sent(&e);
+                return None;
+            }
+        }
+        let found = self.judge_one(&e, payload);
+        self.sent(&e);
+        if found.is_some() {
+            return found;
+        }
+        let serial = Peer::of(&e).map(|(s, _)| s)?;
+        let sends = self.held.remove(&serial)?;
+        self.held_len -= sends.len();
+        sends.into_iter().find_map(|p| {
+            let e = SensorRecord::decode(&p)?;
+            let found = self.judge_one(&e, &p);
+            self.sent(&e);
+            found
+        })
+    }
+
+    /// A `K_UNIX_MAY_SEND` of a thread: its serial (`a3`) replaces the
+    /// thread's pending one, which leaves the table, as the sensor's map
+    /// entry is replaced.
+    fn pend(&mut self, e: &SensorRecord) {
+        let thread = u64::from(e.tgid) << 32 | u64::from(e.pid);
+        let old = if e.a3 == 0 {
+            self.pending.remove(&thread)
+        } else {
+            if !self.pending.contains_key(&thread) && self.pending.len() >= MAX_PENDING {
+                self.pending.pop_first();
+            }
+            self.pending.insert(thread, e.a3)
+        };
+        if let Some(old) = old.filter(|&o| o != 0 && o != e.a3) {
+            self.channels.peers.forget(old);
+        }
+    }
+
+    /// After the send `e` was judged, held or found unjudged: its serial
+    /// was used. A datagram's serial, and the thread's pending one, leave
+    /// the table, since no later record names them.
+    fn sent(&mut self, e: &SensorRecord) {
+        if e.kind == k::UNIX_DGRAM && self.plant != Plant::Unfreed {
+            if e.a2 != 0 {
+                self.channels.peers.forget(e.a2);
+            }
+            let thread = u64::from(e.tgid) << 32 | u64::from(e.pid);
+            if let Some(p) = self.pending.remove(&thread).filter(|&p| p != e.a2) {
+                self.channels.peers.forget(p);
+            }
+        } else if matches!(e.kind, k::TCP | k::UNIX_STREAM | k::UNIX_DGRAM) && e.a2 != 0 {
+            self.channels.peers.touch(e.a2);
+        }
+    }
+
+    /// Judges `e`, whose record is `payload`, now.
+    fn judge_one(&mut self, e: &SensorRecord, payload: &[u8]) -> Option<Finding> {
+        let r = journal::Record {
+            jseq: self.events,
+            run: RunId(0),
+            kind: Kind::Event,
+            payload: payload.to_vec(),
+        };
+        self.events += 1;
+        let pending = |s: &Stacked| s.pending.get(&e.birth).map_or(0, Vec::len);
+        let before = pending(&self.stacked);
+        let (mut why, mut seqs, mut effects, mut found) =
+            (Reasons::default(), Vec::new(), false, Vec::new());
+        check_event(
+            &r,
+            None,
+            &mut Some(&mut self.judge),
+            &mut seqs,
+            &mut effects,
+            &mut why,
+            &mut self.stacked,
+            &mut self.channels,
+            &mut found,
+        );
+        if let Some(f) = found.into_iter().next() {
+            return Some(f);
+        }
+        (pending(&self.stacked) > before)
+            .then(|| {
+                self.stacked
+                    .pending
+                    .get(&e.birth)
+                    .and_then(|p| p.last().cloned())
+            })
+            .flatten()
+    }
+}
+
 /// The rules on the journal's own bytes.
 fn check_journal(
     run: RunId,
@@ -1894,6 +2403,7 @@ fn check_journal(
     judge: &mut Option<&mut Judge>,
     why: &mut Reasons,
     findings: &mut Vec<Finding>,
+    response: &mut Response,
 ) {
     let scan = journal::scan(bytes, run);
     let ends_closed = scan.records.last().is_some_and(|r| r.kind == Kind::Close);
@@ -1962,6 +2472,7 @@ fn check_journal(
             Kind::Reject => why.why(Reason::Reject),
             Kind::HelperUnreadable => why.why(Reason::HelperUnreadable),
             Kind::JournalFail => why.why(Reason::JournalFail),
+            Kind::Respond => response.add(&r.payload),
             Kind::Close => {
                 closed = true;
                 fence = check_close(r, open.as_ref(), why);

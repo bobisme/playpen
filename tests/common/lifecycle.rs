@@ -388,6 +388,22 @@ fn fork_child(f: impl FnOnce() -> i32) -> libc::pid_t {
     pid
 }
 
+/// [`fork_child`], the child PID 1 of a new PID namespace.
+fn clone_child_newpid(f: impl FnOnce() -> i32) -> libc::pid_t {
+    let flags = libc::c_ulong::try_from(libc::CLONE_NEWPID | libc::SIGCHLD).expect("flags");
+    // SAFETY: clone with no stack of its own, as fork: the test is
+    // single-threaded; the child ends with _exit.
+    let r = unsafe { libc::syscall(libc::SYS_clone, flags, 0_usize, 0_usize, 0_usize, 0_usize) };
+    assert!(r >= 0, "clone: {}", io::Error::last_os_error());
+    let pid = libc::pid_t::try_from(r).expect("a PID");
+    if pid == 0 {
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    pid
+}
+
 /// In a forked child: takes descriptor `fd`, inherited from the parent.
 fn own(fd: i32) -> OwnedFd {
     // SAFETY: the child's copy of a descriptor the parent holds open; the
@@ -561,9 +577,11 @@ pub fn admit(cfg: &Config, root: &Root) -> Admitted {
     }
 }
 
-/// Forks the operator's root of an enrolled run into cgroup `cg`: parked in
-/// poll until its go pipe is readable (no read, no write once enrolled),
-/// then it exits. Its PID and the go pipe's write end.
+/// Forks the operator's root of an enrolled run into cgroup `cg`, PID 1 of
+/// a new PID namespace as the launcher makes it (the service refuses an
+/// observed root that is not: review th-q0gtf2): parked in poll until its
+/// go pipe is readable (no read, no write once enrolled), then it exits.
+/// Its PID and the go pipe's write end.
 fn park_in(cg: &str) -> (libc::pid_t, OwnedFd) {
     let (go_r, go_w) = pipe();
     let (b_r, b_w) = pipe();
@@ -573,7 +591,7 @@ fn park_in(cg: &str) -> (libc::pid_t, OwnedFd) {
         b_r.as_raw_fd(),
         b_w.as_raw_fd(),
     );
-    let pid = fork_child(move || {
+    let pid = clone_child_newpid(move || {
         close(fds.1);
         close(fds.2);
         let go = own(fds.0);

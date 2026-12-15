@@ -66,6 +66,7 @@ use crate::observer::admission::{self, EnrollFds, Reply};
 use crate::observer::journal::RunId;
 use crate::observer::judge::{Access, Identity, ObjectId, PlaceKind};
 use crate::observer::policy::{self, Grant, PolicyDoc};
+use crate::observer::respond::Ask;
 use crate::observer::service::Config;
 
 /// How long the launcher waits for the service's reply to `ENROLL`.
@@ -903,9 +904,96 @@ fn open_at(path: &Path, flags: libc::c_int) -> Result<OwnedFd, String> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Enrolls the run whose root (I, parked) is `root`, in the cgroup
-/// directory `cgroup`, under `doc`, with `service`; returns what the
-/// service answered. The caller releases the root only on `Ok`.
+/// The launcher's end of an enrolled run's `ENROLL` connection.
+///
+/// The service keeps it open (bn-1yt3): when the kernel refuses the service's own
+/// write to the run's `cgroup.freeze` or `cgroup.kill`, the service asks
+/// the launcher to write it ([`admission::launcher_request`]), and the
+/// launcher answers with its own write's errno.
+#[derive(Debug)]
+pub struct Link {
+    stream: UnixStream,
+    /// The run's `cgroup.freeze` and `cgroup.kill`, opened for writing at
+    /// enrollment (the descriptors the service was passed copies of).
+    freeze: std::fs::File,
+    kill: std::fs::File,
+    got: Vec<u8>,
+    /// The requests answered, each with its errno.
+    pub answered: Vec<(Ask, i32)>,
+    /// The service said it is ending the run, and why
+    /// ([`admission::launcher_notice`]).
+    pub responding: Option<crate::observer::respond::Ending>,
+}
+
+impl Link {
+    /// The connection, to poll for reading.
+    #[must_use]
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+
+    /// Reads everything the service has sent, without waiting, and answers
+    /// each request; `false` once the connection is closed or broken (the
+    /// run has concluded, or the service is gone), or the service sent
+    /// something else.
+    pub fn serve(&mut self) -> bool {
+        use std::io::Read as _;
+        loop {
+            let mut b = [0_u8; 64];
+            match (&self.stream).read(&mut b) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.got.extend_from_slice(&b[..n]);
+                    if !self.answer() {
+                        return false;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return e.kind() == std::io::ErrorKind::WouldBlock,
+            }
+        }
+    }
+
+    /// Answers each whole line received; `false` on one that is not a
+    /// request or notice, or a line longer than any.
+    fn answer(&mut self) -> bool {
+        use std::io::Write as _;
+        while let Some(end) = self.got.iter().position(|&c| c == b'\n') {
+            let line: Vec<u8> = self.got.drain(..=end).collect();
+            let what = match admission::parse_launcher_request(&line[..end]) {
+                Some(admission::ToLauncher::Ask(what)) => what,
+                Some(admission::ToLauncher::Responding(why)) => {
+                    self.responding = Some(why);
+                    continue;
+                }
+                None => return false,
+            };
+            let mut file = match what {
+                Ask::Freeze => &self.freeze,
+                Ask::Kill => &self.kill,
+            };
+            let errno = match file.write(b"1") {
+                Ok(1) => 0,
+                Ok(_) => libc::EIO,
+                Err(e) => e.raw_os_error().unwrap_or(libc::EIO),
+            };
+            self.answered.push((what, errno));
+            if (&self.stream)
+                .write_all(admission::launcher_answer(what, errno).as_bytes())
+                .is_err()
+            {
+                return false;
+            }
+        }
+        self.got.len() <= 64
+    }
+}
+
+/// Enrolls the run whose root (I, parked) is `root` with `service`.
+///
+/// The run is in the cgroup directory `cgroup`, under `doc`. Returns what
+/// the service answered, and the connection, which the service keeps open
+/// for its requests ([`Link`]). The caller releases the root only on `Ok`.
 ///
 /// # Errors
 ///
@@ -917,7 +1005,7 @@ pub fn enroll(
     root: BorrowedFd<'_>,
     cgroup: &Path,
     doc: &PolicyDoc,
-) -> Result<Enrolled, String> {
+) -> Result<(Enrolled, Link), String> {
     let operator = nix::unistd::getuid().as_raw();
     let text = doc.encode();
     let digest = policy::digest(text.as_bytes());
@@ -961,12 +1049,25 @@ pub fn enroll(
                     "the observer service has {lsm} of the sensor's {expected} LSM programs attached, so its guard is not whole"
                 ));
             }
-            Ok(Enrolled {
-                run,
-                slot,
-                epoch,
-                policy: digest,
-            })
+            stream
+                .set_nonblocking(true)
+                .map_err(|e| format!("cannot keep the observer service's connection: {e}"))?;
+            Ok((
+                Enrolled {
+                    run,
+                    slot,
+                    epoch,
+                    policy: digest,
+                },
+                Link {
+                    stream,
+                    freeze: std::fs::File::from(freeze),
+                    kill: std::fs::File::from(kill),
+                    got: Vec::new(),
+                    answered: Vec::new(),
+                    responding: None,
+                },
+            ))
         }
         Reply::Admitted { .. } => Err(
             "the observer service admitted the run without enrolling its policy and cgroup".into(),
@@ -984,6 +1085,9 @@ pub struct Verdict {
     pub findings: u64,
     /// Why the run is incomplete; empty unless it is.
     pub reasons: Vec<String>,
+    /// The response's steps, each `RESPONSE` line's words after the run
+    /// (bn-1yt3).
+    pub response: Vec<String>,
     /// The verdict's lines as the service wrote them, from `VERDICT` on.
     pub lines: Vec<String>,
 }
@@ -1030,10 +1134,16 @@ pub fn parse_verdict(text: &str, e: &Enrolled) -> Result<Verdict, String> {
     if !matches!(class.as_str(), "clean" | "violated" | "incomplete") {
         return Err(format!("the VERDICT line's class {class:?} is not one"));
     }
+    let prefix = format!("RESPONSE run={} ", e.run);
+    let response = rest
+        .iter()
+        .filter_map(|l| l.strip_prefix(&prefix).map(str::to_owned))
+        .collect();
     Ok(Verdict {
         class,
         findings: findings.ok_or("the VERDICT line has no findings count")?,
         reasons,
+        response,
         lines: rest,
     })
 }
@@ -1347,5 +1457,90 @@ mod tests {
         ] {
             assert!(parse_verdict(&bad, &e).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_verdict_files_response_lines_are_its_runs_only() {
+        let e = enrolled();
+        let text = format!(
+            "{}\nepoch 0000000000001234\npolicy {}\n\
+             VERDICT run=00000000000000ab class=violated findings=1 reasons=-\n\
+             RESPONSE run=00000000000000ab freeze status=confirmed actuator=service\n\
+             RESPONSE run=00000000000000ac freeze status=failed actuator=none\n\
+             RESPONSE run=00000000000000ab task-rows=3\n\
+             FINDING run=00000000000000ab jseq=4\n",
+            admission::VERDICT_MAGIC,
+            "f".repeat(64)
+        );
+        let v = parse_verdict(&text, &e).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(
+            v.response,
+            ["freeze status=confirmed actuator=service", "task-rows=3"]
+        );
+        assert_eq!(v.lines.len(), 5);
+    }
+
+    /// A pair of connected streams: the service's end and a launcher's
+    /// [`Link`], with files standing for the cgroup's.
+    fn link_pair(freeze: std::fs::File, kill: std::fs::File) -> (UnixStream, Link) {
+        let (service, launcher) = UnixStream::pair().unwrap_or_else(|e| panic!("{e}"));
+        launcher
+            .set_nonblocking(true)
+            .unwrap_or_else(|e| panic!("{e}"));
+        (
+            service,
+            Link {
+                stream: launcher,
+                freeze,
+                kill,
+                got: Vec::new(),
+                answered: Vec::new(),
+                responding: None,
+            },
+        )
+    }
+
+    #[test]
+    fn the_launcher_writes_what_the_service_asks_and_answers_its_errno() {
+        use std::io::{Read as _, Write as _};
+        let dir = std::env::temp_dir().join(format!("pp-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let path = dir.join("freeze");
+        let freeze = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{e}"));
+        // Read-only: the write fails with EBADF, which is answered.
+        let kill = std::fs::File::open(&path).unwrap_or_else(|e| panic!("{e}"));
+        let (mut service, mut link) = link_pair(freeze, kill);
+        assert!(link.serve(), "nothing to read yet");
+        assert_eq!(link.responding, None);
+        // The notice and two requests, read in one call however they came.
+        service
+            .write_all(b"RESPONDING unjudged\nASK FREEZE\nASK KILL\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(link.serve());
+        assert_eq!(
+            link.responding,
+            Some(crate::observer::respond::Ending::Unjudged),
+            "the notice was not taken"
+        );
+        assert_eq!(link.answered, [(Ask::Freeze, 0), (Ask::Kill, libc::EBADF)]);
+        assert_eq!(std::fs::read(&path).unwrap_or_default(), b"1");
+        let mut got = [0_u8; 64];
+        let n = service.read(&mut got).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            &got[..n],
+            format!("DONE FREEZE 0\nDONE KILL {}\n", libc::EBADF).as_bytes()
+        );
+        // Anything else ends the link, as does the service closing it.
+        service
+            .write_all(b"ASK MORE\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(!link.serve());
+        drop(service);
+        let freeze = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{e}"));
+        let kill = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{e}"));
+        let (service, mut link) = link_pair(freeze, kill);
+        drop(service);
+        assert!(!link.serve());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

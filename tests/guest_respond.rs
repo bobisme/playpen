@@ -1,0 +1,1221 @@
+//! The response against a loaded sensor (bn-1yt3; docs/sandbox-plan.md
+//! 9.1, 9.5, 9.6, 14.17, 19.2 LIFE-03, LIFE-04, LIFE-05). Run as root in a
+//! disposable KVM guest booted with `bpf` in its LSM list:
+//! `tests/guest/run.sh guest_respond`.
+//!
+//! Each case runs the service's procedure ([`Procedure::SERVICE`]) and
+//! then a planted one against the same workload, through the same check:
+//! the service's must pass and the plant must fail it, which shows the
+//! check catches what the plant leaves out. The ground truth is the
+//! kernel's, not the sensor's: a cgroup's `populated` and `frozen` in its
+//! `cgroup.events`, its `cgroup.procs`, and whether a task's pidfd says it
+//! exited.
+//!
+//! - A violating run is frozen and every task of its origin killed, in
+//!   its cgroup or not: a child moved to another cgroup (by the test: the
+//!   guard refuses a task of the run any cgroup-file write), its child,
+//!   and a thread. The plant kills by cgroup only (`Kill::None`): the
+//!   tasks outside survive.
+//! - A fork storm runs in the run's cgroup and outside it through the
+//!   freeze and the kill: every task of the origin is gone. The plant
+//!   signals the tasks a walk listed before the freeze (`Kill::Snapshot`):
+//!   the storm's later tasks survive.
+//! - A task whose signal fails (the test sensor's forced `-EBUSY`) is
+//!   reported failed and never counted killed, and it is alive. The plant
+//!   counts every row as killed (`count_errors`).
+//! - Lineage lost (the sensor that held the run's origins is gone, as at a
+//!   restart): the run's registration holds its PID namespace, and the
+//!   recovery of a new load empties it, a nested namespace and a task
+//!   outside the cgroup included, while a task outside it lives; the run
+//!   stays incomplete (LIFE-05). The plant does not empty it.
+//! - The same, with the registration's boundary recorded in another boot
+//!   (its boot ID not this boot's) while this boot's live namespace has
+//!   the recorded ID: nothing is signalled, and the run stays incomplete.
+//!   The plant does not check the boot (`check_boot` false) and kills the
+//!   live namespace.
+//!
+//! What is not shown here: the service's wiring (live detection and the
+//! response through admission) is `guest_observed`'s; the launcher's
+//! fallback for a refused write is `guest_observed`'s too.
+//!
+//! The parties are forked from the main thread, so this target has no
+//! libtest harness, as `guest_observed`.
+
+#![allow(
+    clippy::disallowed_macros,
+    reason = "test code may print with the std macros"
+)]
+
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use aya::maps::Array;
+use playpen::observer::collect::{self, Collector, Live, Role};
+use playpen::observer::evaluate::{self, Class};
+use playpen::observer::journal::{self, Journals, Kind, RunId};
+use playpen::observer::load::{SENSOR_OBJECT, Sensor};
+use playpen::observer::origin::Origins;
+use playpen::observer::respond::{
+    self, BOUNDARY_ROW, BootId, Boundary, Kill, Procedure, Scope, Status, TASK_ROW, Walk as _,
+    Walker,
+};
+
+/// The sensor with `SENSOR_TEST`: its `tcfg` map forces a signal error.
+static SENSOR_TEST_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sensor_test.bpf.o"));
+
+/// `tcfg[T_SIGNAL_FAIL]` of the test build.
+const T_SIGNAL_FAIL: u32 = 3;
+
+/// The run's slot in each case.
+const SLOT: u64 = 2;
+
+type Case = fn();
+
+const CASES: [(&str, Case); 5] = [
+    (
+        "a_violation_freezes_the_run_and_kills_every_task_of_its_origin",
+        positive,
+    ),
+    (
+        "a_fork_storm_through_the_freeze_leaves_no_task_of_the_origin",
+        fork_storm,
+    ),
+    (
+        "a_signal_that_fails_is_reported_failed_and_never_counted_killed",
+        signal_error,
+    ),
+    (
+        "lost_lineage_empties_the_runs_pid_namespace_at_recovery",
+        lineage_lost,
+    ),
+    (
+        "a_boundary_recorded_in_another_boot_is_not_signalled",
+        other_boot,
+    ),
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--list") {
+        for (name, _) in CASES {
+            println!("{name}: test");
+        }
+        return;
+    }
+    let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let chosen: Vec<_> = CASES
+        .iter()
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .collect();
+    let filtered = CASES.len() - chosen.len();
+    println!("\nrunning {} tests", chosen.len());
+    let in_guest = std::env::var_os("PLAYPEN_GUEST").is_some_and(|v| v == "1")
+        && nix::unistd::geteuid().is_root()
+        && args
+            .iter()
+            .any(|a| a == "--include-ignored" || a == "--ignored");
+    if !in_guest {
+        for (name, _) in &chosen {
+            println!(
+                "test {name} ... ignored, needs root in a disposable guest: tests/guest/run.sh guest_respond"
+            );
+        }
+        println!(
+            "\ntest result: ok. 0 passed; 0 failed; {} ignored; 0 measured; {filtered} filtered out",
+            chosen.len()
+        );
+        return;
+    }
+    // Orphans of the workloads come here, and are reaped.
+    // SAFETY: prctl with integer arguments.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0
+    );
+    let mut failed = 0;
+    for (name, case) in &chosen {
+        println!("--- {name}");
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(e) => {
+                failed += 1;
+                let why = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_default();
+                println!("test {name} ... FAILED\n{why}\n");
+            }
+        }
+        reap();
+    }
+    println!(
+        "\ntest result: {}. {} passed; {failed} failed; 0 ignored; 0 measured; {filtered} filtered out",
+        if failed > 0 { "FAILED" } else { "ok" },
+        chosen.len() - failed
+    );
+    if failed > 0 {
+        std::process::exit(101);
+    }
+}
+
+// ---- the kernel's side ----
+
+/// A sensor loaded with its pins in a directory of the case's.
+struct Loaded {
+    sensor: Sensor,
+    dir: PathBuf,
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn load(object: &[u8], name: &str) -> Loaded {
+    let dir = PathBuf::from(format!("/sys/fs/bpf/playpen-respond-{name}"));
+    let sensor = Sensor::load_object(object, &dir).unwrap_or_else(|e| panic!("load: {e}"));
+    Loaded { sensor, dir }
+}
+
+/// A cgroup of the test's, killed and removed when dropped.
+struct Cg(PathBuf);
+
+impl Cg {
+    fn new(name: &str) -> Self {
+        let path = PathBuf::from(format!("/sys/fs/cgroup/{name}"));
+        if path.exists() {
+            Self(path.clone()).kill_all();
+            let _ = std::fs::remove_dir(&path);
+        }
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("mkdir {}: {e}", path.display()));
+        Self(path)
+    }
+
+    fn open(&self, file: &str, flags: libc::c_int) -> OwnedFd {
+        let c = std::ffi::CString::new(self.0.join(file).into_os_string().into_encoded_bytes())
+            .expect("a path");
+        // SAFETY: open with a NUL-terminated path; checked.
+        let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) };
+        assert!(fd >= 0, "open {file}: {}", std::io::Error::last_os_error());
+        // SAFETY: a new descriptor.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    }
+
+    fn event(&self, key: &str) -> u64 {
+        let text = std::fs::read_to_string(self.0.join("cgroup.events")).unwrap_or_default();
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok())
+            .unwrap_or(u64::MAX)
+    }
+
+    fn populated(&self) -> bool {
+        self.event("populated") != 0
+    }
+
+    fn procs(&self) -> Vec<i32> {
+        std::fs::read_to_string(self.0.join("cgroup.procs"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    fn threads(&self) -> Vec<i32> {
+        std::fs::read_to_string(self.0.join("cgroup.threads"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect()
+    }
+
+    fn kill_all(&self) {
+        let _ = std::fs::write(self.0.join("cgroup.kill"), "1");
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.populated() && Instant::now() < until {
+            reap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+impl Drop for Cg {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.0.join("cgroup.freeze"), "0");
+        self.kill_all();
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+/// Reaps every child that has exited, without waiting.
+fn reap() {
+    let mut st = 0;
+    // SAFETY: waitpid with WNOHANG on any child.
+    while unsafe { libc::waitpid(-1, &raw mut st, libc::WNOHANG) } > 0 {}
+}
+
+fn exit(code: i32) -> ! {
+    // SAFETY: ends the process.
+    unsafe { libc::_exit(code) }
+}
+
+fn sleep_forever() -> ! {
+    loop {
+        // SAFETY: pause takes nothing.
+        unsafe { libc::pause() };
+    }
+}
+
+/// Counters shared by the workload's tasks and the test: a page of
+/// `MAP_SHARED` memory, inherited.
+struct Shared(*mut AtomicU64);
+
+const READY: usize = 0;
+const FORKS: usize = 1;
+const LIVE: usize = 2;
+const POSTED: usize = 3;
+const MAX_LEAVERS: usize = 8;
+const MOVE_PID: usize = 8;
+const MOVED: usize = MOVE_PID + MAX_LEAVERS;
+
+impl Shared {
+    fn new() -> Self {
+        // SAFETY: a new anonymous shared mapping, checked.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(p, libc::MAP_FAILED, "mmap");
+        Self(p.cast())
+    }
+
+    fn at(&self, i: usize) -> &AtomicU64 {
+        // SAFETY: a zeroed page of AtomicU64s, mapped for the process's life.
+        unsafe { &*self.0.add(i) }
+    }
+
+    fn ready(&self) {
+        self.at(READY).fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Forks a task that runs `f`.
+fn spawn(f: impl FnOnce() -> !) -> libc::pid_t {
+    // SAFETY: the child runs f, which never returns.
+    let pid = unsafe { libc::fork() };
+    if pid == 0 {
+        f();
+    }
+    pid
+}
+
+/// Asks the test to move the calling process out of the run's cgroup,
+/// and waits until it has: the guard refuses a task of the run any write
+/// to a cgroup file, so the test, outside the run, moves it, as any party
+/// outside could. The PID is the initial namespace's: `/proc` is its.
+fn leave(shared: &Shared) {
+    let Some(pid) = std::fs::read_link("/proc/self")
+        .ok()
+        .and_then(|p| p.to_str()?.parse::<u64>().ok())
+    else {
+        exit(7);
+    };
+    let k = usize::try_from(shared.at(POSTED).fetch_add(1, Ordering::SeqCst)).unwrap_or(0);
+    if k >= MAX_LEAVERS {
+        exit(7);
+    }
+    shared.at(MOVE_PID + k).store(pid, Ordering::SeqCst);
+    while shared.at(MOVED + k).load(Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Moves the `n` tasks that asked ([`leave`]) into `out`.
+fn move_out(shared: &Shared, out: &Cg, n: u64) -> Result<(), String> {
+    wait_for("the tasks ask to leave", Duration::from_secs(10), || {
+        shared.at(POSTED).load(Ordering::SeqCst) >= n
+            && (0..usize::try_from(n).unwrap_or(0))
+                .all(|k| shared.at(MOVE_PID + k).load(Ordering::SeqCst) != 0)
+    })?;
+    for k in 0..usize::try_from(n).unwrap_or(0) {
+        let pid = shared.at(MOVE_PID + k).load(Ordering::SeqCst);
+        std::fs::write(out.0.join("cgroup.procs"), pid.to_string())
+            .map_err(|e| format!("move {pid} out: {e}"))?;
+        shared.at(MOVED + k).store(1, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// The run's root: started in a cgroup by `clone3`, waiting for its go
+/// byte, then running its work.
+struct Root {
+    pidfd: OwnedFd,
+    go: OwnedFd,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+const CLONE_PIDFD: u64 = 0x1000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+/// `clone3` into the cgroup `cg` (and a new PID namespace with `newpid`):
+/// the child's PID (0 in the child) and, in the parent, its pidfd.
+fn clone_into(cg: BorrowedFd<'_>, newpid: bool) -> (libc::pid_t, Option<OwnedFd>) {
+    let mut pidfd: i32 = -1;
+    let args = CloneArgs {
+        flags: CLONE_PIDFD | CLONE_INTO_CGROUP | if newpid { CLONE_NEWPID } else { 0 },
+        pidfd: std::ptr::from_mut(&mut pidfd) as u64,
+        exit_signal: libc::SIGCHLD as u64,
+        cgroup: u64::try_from(cg.as_raw_fd()).expect("fd"),
+        ..CloneArgs::default()
+    };
+    // SAFETY: clone3 with a whole clone_args; the child continues as after
+    // fork in a single-threaded process.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            std::ptr::from_ref(&args),
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    assert!(r >= 0, "clone3: {}", std::io::Error::last_os_error());
+    if r == 0 {
+        return (0, None);
+    }
+    // SAFETY: the pidfd clone3 wrote.
+    (
+        libc::pid_t::try_from(r).expect("pid"),
+        Some(unsafe { OwnedFd::from_raw_fd(pidfd) }),
+    )
+}
+
+impl Root {
+    /// Starts the root in `cg` (as PID 1 of a new PID namespace with
+    /// `newpid`) holding only the descriptors in `keep` of the test's
+    /// (none of the sensor's, as a real run's root); once released it runs
+    /// `work`, then reaps its children for ever.
+    fn start(cg: &Cg, newpid: bool, keep: &[i32], work: impl FnOnce()) -> Self {
+        let dir = cg.open(".", libc::O_RDONLY | libc::O_DIRECTORY);
+        let mut p = [0_i32; 2];
+        // SAFETY: pipe2 fills the array.
+        assert_eq!(unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let (pid, pidfd) = clone_into(dir.as_fd(), newpid);
+        if pid == 0 {
+            // SAFETY: closing the write end in the child, reading the go
+            // byte, and becoming the subreaper of what it starts.
+            unsafe {
+                for fd in 3..4096 {
+                    if fd != p[0] && !keep.contains(&fd) {
+                        libc::close(fd);
+                    }
+                }
+                let mut b = 0_u8;
+                if libc::read(p[0], std::ptr::from_mut(&mut b).cast(), 1) != 1 {
+                    exit(2);
+                }
+                libc::close(p[0]);
+                libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+            }
+            work();
+            loop {
+                let mut st = 0;
+                // SAFETY: reaping any child.
+                if unsafe { libc::waitpid(-1, &raw mut st, 0) } < 0 {
+                    // SAFETY: pause takes nothing.
+                    unsafe { libc::pause() };
+                }
+            }
+        }
+        // SAFETY: the read end is the child's.
+        unsafe { libc::close(p[0]) };
+        Self {
+            pidfd: pidfd.expect("a pidfd"),
+            // SAFETY: the write end, this process's.
+            go: unsafe { OwnedFd::from_raw_fd(p[1]) },
+        }
+    }
+
+    fn release(&self) {
+        assert_eq!(nix::unistd::write(&self.go, b"g").expect("release"), 1);
+    }
+
+    fn pidfs(&self) -> u64 {
+        nix::sys::stat::fstat(self.pidfd.as_fd())
+            .expect("fstat the pidfd")
+            .st_ino
+    }
+
+    fn exited(&self) -> bool {
+        let mut p = libc::pollfd {
+            fd: self.pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polling one pidfd without waiting.
+        unsafe { libc::poll(&raw mut p, 1, 0) == 1 }
+    }
+}
+
+/// Waits up to `limit` for `done`, reaping meanwhile.
+fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Result<(), String> {
+    let until = Instant::now() + limit;
+    loop {
+        reap();
+        if done() {
+            return Ok(());
+        }
+        if Instant::now() >= until {
+            return Err(format!("{what}: not within {limit:?}"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the process `pid` exists (a zombie counts as gone).
+fn alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            s.rsplit_once(')').and_then(|(_, rest)| {
+                rest.split_whitespace()
+                    .next()
+                    .map(|st| st != "Z" && st != "X")
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// One of the response's task rows: `pid=`, `tgid=`, `err=`, `exiting=`.
+#[derive(Debug, Clone, Copy)]
+struct TaskRow {
+    pid: i32,
+    tgid: i32,
+    err: i64,
+    exiting: bool,
+}
+
+/// The response's task rows with `prefix` (`kill-task `, `pidns-task `).
+fn task_rows(lines: &[String], prefix: &str) -> Vec<TaskRow> {
+    lines
+        .iter()
+        .filter_map(|l| l.strip_prefix(prefix))
+        .filter_map(|l| {
+            let word = |k: &str| l.split(' ').find_map(|w| w.strip_prefix(k));
+            Some(TaskRow {
+                pid: word("pid=")?.parse().ok()?,
+                tgid: word("tgid=")?.parse().ok()?,
+                err: word("err=")?.parse().ok()?,
+                exiting: word("exiting=")? == "1",
+            })
+        })
+        .collect()
+}
+
+/// Whether the rows show `pid` sent `SIGKILL`: a row of its own with 0,
+/// or, for a thread found exiting, a row with 0 for another task of its
+/// thread group (the signal is sent to the whole group, so a thread walked
+/// after its group was signalled is exiting already, and refused).
+fn reached(rows: &[TaskRow], pid: i32) -> bool {
+    rows.iter().any(|r| r.pid == pid && r.err == 0)
+        || rows.iter().any(|r| {
+            r.pid == pid && r.exiting && rows.iter().any(|g| g.tgid == r.tgid && g.err == 0)
+        })
+}
+
+fn cgroup_of(cg: &Cg) -> [OwnedFd; 3] {
+    [
+        cg.open(".", libc::O_PATH | libc::O_DIRECTORY),
+        cg.open("cgroup.freeze", libc::O_WRONLY),
+        cg.open("cgroup.kill", libc::O_WRONLY),
+    ]
+}
+
+/// Runs `check` with the service's procedure, which must pass, and with
+/// `plant`, which must fail it with an error containing `caught`.
+fn service_and_plant(
+    plant: Procedure,
+    caught: &str,
+    check: impl Fn(&str, &Procedure) -> Result<String, String>,
+) {
+    match check("service", &Procedure::SERVICE) {
+        Ok(s) => println!("service: {s}"),
+        Err(e) => panic!("the service's procedure: {e}"),
+    }
+    match check("plant", &plant) {
+        Ok(s) => panic!("the plant passed the check, which therefore catches nothing: {s}"),
+        Err(e) => {
+            println!("plant: caught: {e}");
+            assert!(
+                e.contains(caught),
+                "the plant failed for another reason: {e}"
+            );
+        }
+    }
+}
+
+// ---- the cases ----
+
+/// The workload of the positive case: the root, a child A in the run's
+/// cgroup with a second thread, a child B that moves to `out` and forks
+/// B1 there, and a child C in the cgroup. Six tasks; five processes
+/// report ready.
+fn positive_work(shared: &Shared) {
+    spawn(|| {
+        std::thread::spawn(|| sleep_forever());
+        shared.ready();
+        sleep_forever()
+    });
+    spawn(|| {
+        leave(shared);
+        spawn(|| {
+            shared.ready();
+            sleep_forever()
+        });
+        shared.ready();
+        sleep_forever()
+    });
+    spawn(|| {
+        shared.ready();
+        sleep_forever()
+    });
+    shared.ready();
+}
+
+fn positive() {
+    service_and_plant(
+        Procedure {
+            kill: Kill::None,
+            ..Procedure::SERVICE
+        },
+        "outside its cgroup survived",
+        |name, p| {
+            let mut l = load(SENSOR_OBJECT, &format!("pos-{name}"));
+            let origins = Origins::of(&l.sensor).map_err(|e| e.to_string())?;
+            let mut walker = Walker::take(&mut l.sensor)?;
+            let r = Cg::new("respond-run");
+            let out = Cg::new("respond-out");
+            let shared = Shared::new();
+            let root = Root::start(&r, false, &[], || positive_work(&shared));
+            let _enrolled = origins
+                .enroll(SLOT, root.pidfd.as_fd())
+                .map_err(|e| e.to_string())?;
+            root.release();
+            move_out(&shared, &out, 1)?;
+            wait_for("the workload is ready", Duration::from_secs(10), || {
+                shared.at(READY).load(Ordering::SeqCst) == 5
+            })?;
+            let (in_r, in_out) = (r.threads(), out.threads());
+            if in_r.len() != 4 || in_out.len() != 2 {
+                return Err(format!(
+                    "workload: {in_r:?} in the run's cgroup, {in_out:?} outside"
+                ));
+            }
+            let fds = cgroup_of(&r);
+            let mut lines = Vec::new();
+            let o = respond::violation(
+                p,
+                &mut walker,
+                SLOT,
+                &respond::Cgroup {
+                    dir: fds[0].as_fd(),
+                    freeze: fds[1].as_fd(),
+                    kill: fds[2].as_fd(),
+                },
+                None,
+                &mut |s| lines.push(s.to_owned()),
+            );
+            for s in &lines {
+                println!("  {s}");
+            }
+            let gone = wait_for("every task gone", Duration::from_secs(2), || {
+                !r.populated() && !out.populated() && root.exited()
+            });
+            let survivors: Vec<i32> = in_out.iter().copied().filter(|&p| alive(p)).collect();
+            if !survivors.is_empty() {
+                return Err(format!(
+                    "tasks of the run outside its cgroup survived the response: {survivors:?}"
+                ));
+            }
+            gone?;
+            if o.freeze.status != Status::Confirmed {
+                return Err(format!("the freeze was not confirmed: {:?}", o.freeze));
+            }
+            // Six tasks, each signalled, or a thread exiting already by its
+            // group's signal; none failed.
+            if o.kill.status != Status::Confirmed
+                || o.kill.failed != 0
+                || o.kill.signalled + o.kill.exiting != 6
+                || o.kill.signalled < 5
+            {
+                return Err(format!("kill by origin: {:?}, six tasks to kill", o.kill));
+            }
+            let rows = task_rows(&lines, TASK_ROW);
+            for pid in in_r.iter().chain(&in_out) {
+                if !reached(&rows, *pid) {
+                    return Err(format!("no row signalled task {pid} with 0: {rows:?}"));
+                }
+            }
+            if o.cgroup_kill.status != Status::Confirmed {
+                return Err(format!(
+                    "cgroup.kill was not confirmed: {:?}",
+                    o.cgroup_kill
+                ));
+            }
+            if !lines[0]
+                .starts_with("revoke status=not-applicable scope=registered-brokers brokers=0")
+            {
+                return Err(format!(
+                    "the first step is not the revocation: {}",
+                    lines[0]
+                ));
+            }
+            Ok(o.summary())
+        },
+    );
+}
+
+/// The live tasks the storm keeps.
+const STORM_CAP: u64 = 96;
+
+/// A storm task: forks while fewer than [`STORM_CAP`] storm tasks live;
+/// at the cap it forks its replacement and exits, so the storm's tasks
+/// keep changing. Each fork is counted.
+fn storm(shared: &Shared) -> ! {
+    loop {
+        let live = shared.at(LIVE);
+        let replace = live.fetch_add(1, Ordering::SeqCst) >= STORM_CAP;
+        if replace {
+            live.fetch_sub(1, Ordering::SeqCst);
+        }
+        // SAFETY: fork in a single-threaded task; the child loops here.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            shared.at(FORKS).fetch_add(1, Ordering::SeqCst);
+            continue;
+        }
+        if pid < 0 {
+            if !replace {
+                live.fetch_sub(1, Ordering::SeqCst);
+            }
+        } else if replace {
+            exit(0);
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
+}
+
+fn fork_storm() {
+    service_and_plant(
+        Procedure {
+            kill: Kill::Snapshot,
+            ..Procedure::SERVICE
+        },
+        "outside its cgroup survived",
+        |name, p| {
+            let mut l = load(SENSOR_OBJECT, &format!("storm-{name}"));
+            let origins = Origins::of(&l.sensor).map_err(|e| e.to_string())?;
+            let mut walker = Walker::take(&mut l.sensor)?;
+            let r = Cg::new("respond-run");
+            let out = Cg::new("respond-out");
+            let shared = Shared::new();
+            let root = Root::start(&r, false, &[], || {
+                // Two storms in the run's cgroup, two outside it.
+                for outside in [false, false, true, true] {
+                    let s = &shared;
+                    spawn(move || {
+                        if outside {
+                            leave(s);
+                        }
+                        storm(s)
+                    });
+                }
+            });
+            let _enrolled = origins
+                .enroll(SLOT, root.pidfd.as_fd())
+                .map_err(|e| e.to_string())?;
+            root.release();
+            move_out(&shared, &out, 2)?;
+            wait_for("the storm reaches its cap", Duration::from_secs(20), || {
+                shared.at(LIVE).load(Ordering::SeqCst) >= STORM_CAP
+            })?;
+            if out.procs().is_empty() {
+                return Err("no storm outside the run's cgroup".into());
+            }
+            let forks_before = shared.at(FORKS).load(Ordering::SeqCst);
+            let fds = cgroup_of(&r);
+            let mut lines = Vec::new();
+            let o = respond::violation(
+                p,
+                &mut walker,
+                SLOT,
+                &respond::Cgroup {
+                    dir: fds[0].as_fd(),
+                    freeze: fds[1].as_fd(),
+                    kill: fds[2].as_fd(),
+                },
+                None,
+                &mut |s| lines.push(s.to_owned()),
+            );
+            let forks_during = shared.at(FORKS).load(Ordering::SeqCst) - forks_before;
+            for s in lines.iter().filter(|s| !s.starts_with(TASK_ROW)) {
+                println!("  {s}");
+            }
+            println!(
+                "  forks during the response: {forks_during}; rows: {}",
+                lines.iter().filter(|s| s.starts_with(TASK_ROW)).count()
+            );
+            // Settle: anything left is not ending.
+            let _ = wait_for("the storm ends", Duration::from_secs(2), || {
+                !out.populated() && !r.populated()
+            });
+            let survivors = out.procs();
+            if forks_during == 0 {
+                return Err("the storm did not fork during the response".into());
+            }
+            if !survivors.is_empty() {
+                return Err(format!(
+                    "{} storm tasks outside its cgroup survived the response",
+                    survivors.len()
+                ));
+            }
+            if o.kill.status != Status::Confirmed {
+                return Err(format!("kill by origin: {:?}", o.kill));
+            }
+            if r.populated() {
+                return Err("the run's cgroup is not empty".into());
+            }
+            Ok(format!("{}; forks during it {forks_during}", o.summary()))
+        },
+    );
+}
+
+fn signal_error() {
+    service_and_plant(
+        Procedure {
+            count_errors: true,
+            ..Procedure::SERVICE
+        },
+        "counted killed",
+        |name, p| {
+            let mut l = load(SENSOR_TEST_OBJECT, &format!("sigerr-{name}"));
+            let origins = Origins::of(&l.sensor).map_err(|e| e.to_string())?;
+            let mut walker = Walker::take(&mut l.sensor)?;
+            let r = Cg::new("respond-run");
+            let out = Cg::new("respond-out");
+            let shared = Shared::new();
+            let root = Root::start(&r, false, &[], || {
+                // A, in the cgroup, and S, outside it, whose signal fails.
+                spawn(|| {
+                    shared.ready();
+                    sleep_forever()
+                });
+                spawn(|| {
+                    leave(&shared);
+                    shared.ready();
+                    sleep_forever()
+                });
+            });
+            let _enrolled = origins
+                .enroll(SLOT, root.pidfd.as_fd())
+                .map_err(|e| e.to_string())?;
+            root.release();
+            move_out(&shared, &out, 1)?;
+            wait_for("the workload is ready", Duration::from_secs(10), || {
+                shared.at(READY).load(Ordering::SeqCst) == 2
+            })?;
+            let [s] = out.procs()[..] else {
+                return Err(format!("S is not alone outside: {:?}", out.procs()));
+            };
+            {
+                let mut tcfg: Array<&mut aya::maps::MapData, u64> =
+                    Array::try_from(l.sensor.ebpf_mut().map_mut("tcfg").ok_or("no tcfg map")?)
+                        .map_err(|e| e.to_string())?;
+                tcfg.set(T_SIGNAL_FAIL, &u64::try_from(s).expect("pid"), 0)
+                    .map_err(|e| e.to_string())?;
+            }
+            let fds = cgroup_of(&r);
+            let mut lines = Vec::new();
+            let o = respond::violation(
+                p,
+                &mut walker,
+                SLOT,
+                &respond::Cgroup {
+                    dir: fds[0].as_fd(),
+                    freeze: fds[1].as_fd(),
+                    kill: fds[2].as_fd(),
+                },
+                None,
+                &mut |s| lines.push(s.to_owned()),
+            );
+            for s in &lines {
+                println!("  {s}");
+            }
+            let _ = wait_for("the cgroup empties", Duration::from_secs(2), || {
+                !r.populated()
+            });
+            let s_alive = alive(s);
+            let rows = task_rows(&lines, TASK_ROW);
+            if !s_alive {
+                return Err(format!(
+                    "S ({s}) did not survive: the forced error did not hold"
+                ));
+            }
+            if !rows.iter().any(|r| r.pid == s) || rows.iter().any(|r| r.pid == s && r.err == 0) {
+                return Err(format!("S's rows do not all hold its error: {rows:?}"));
+            }
+            // The ground truth: S lives, the root and A do not.
+            if o.kill.signalled != 2 || o.kill.failed != 1 {
+                return Err(format!(
+                    "kill by origin counted killed {} and failed {}, with S alive and two tasks gone: {:?}",
+                    o.kill.signalled, o.kill.failed, o.kill
+                ));
+            }
+            if o.kill.status != Status::Failed {
+                return Err(format!("kill by origin is not failed: {:?}", o.kill));
+            }
+            Ok(o.summary())
+        },
+    );
+}
+
+/// The journals of a case: in `/out/respond-NAME`, the status log on
+/// `/tiny`.
+fn journal_config(name: &str) -> (journal::Config, PathBuf) {
+    let dir = PathBuf::from(format!("/out/respond-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("make the journal directory");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let logs = PathBuf::from(format!("/tiny/respond-{name}"));
+    let _ = std::fs::remove_dir_all(&logs);
+    std::fs::create_dir(&logs).expect("make the status log's directory");
+    let status = logs.join("status.log");
+    (journal::Config::new(dir, status.clone()), status)
+}
+
+fn collector(cfg: &journal::Config, sensor: &Sensor) -> Result<Collector, String> {
+    let j = Journals::start(cfg.clone()).map_err(|e| e.to_string())?;
+    let misses = sensor.recursion_misses().map_err(|e| e.to_string())?;
+    Collector::new(sensor.epoch(), j, collect::Config::default(), &misses)
+        .map_err(|e| e.to_string())
+}
+
+/// The first load of the lineage cases: the run, PID 1 of a namespace of
+/// its own, enrolled and registered with its boundary as of boot `boot`,
+/// with a task in the cgroup, one outside it and one in a namespace below;
+/// its boundary and its tasks. The load, its collector and its handles go
+/// when it returns.
+fn lineage_first(
+    name: &str,
+    cfg: &journal::Config,
+    id: RunId,
+    boot: BootId,
+    r: &Cg,
+    out: &Cg,
+) -> Result<(Option<Boundary>, Vec<i32>), String> {
+    let shared = Shared::new();
+    let mut a = load(SENSOR_OBJECT, &format!("lineage-a-{name}"));
+    let origins = Origins::of(&a.sensor).map_err(|e| e.to_string())?;
+    let mut walker = Walker::take(&mut a.sensor)?;
+    let mut src = Live::open(&a.sensor, &origins).map_err(|e| e.to_string())?;
+    let mut c = collector(cfg, &a.sensor)?;
+    let root = Root::start(r, true, &[], || {
+        // A, in the cgroup; B outside it; G in a namespace
+        // below the run's, outside the cgroup too.
+        spawn(|| {
+            shared.ready();
+            sleep_forever()
+        });
+        spawn(|| {
+            leave(&shared);
+            // SAFETY: unshare with a flag; the next child is
+            // PID 1 of a new namespace.
+            if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+                exit(8);
+            }
+            spawn(|| {
+                shared.ready();
+                sleep_forever()
+            });
+            shared.ready();
+            sleep_forever()
+        });
+    });
+    let enrolled = origins
+        .enroll(SLOT, root.pidfd.as_fd())
+        .map_err(|e| e.to_string())?;
+    let ns = walker.boundary(root.pidfs()).map_err(|e| e.to_string())?;
+    let Some(n) = ns else {
+        return Err("the root is not PID 1 of a namespace of its own".into());
+    };
+    if n.level != 1 {
+        return Err(format!("the run's namespace is at level {}", n.level));
+    }
+    let ns = Some(Boundary { ns: n, boot });
+    c.register_bounded(
+        SLOT,
+        id,
+        Role::Run,
+        enrolled.origin().pidfs,
+        ns,
+        enrolled.counters(),
+        &mut src,
+        Instant::now(),
+    )
+    .map_err(|e| e.to_string())?;
+    root.release();
+    move_out(&shared, out, 1)?;
+    wait_for("the workload is ready", Duration::from_secs(10), || {
+        shared.at(READY).load(Ordering::SeqCst) == 3
+    })?;
+    for _ in 0..20 {
+        c.poll(&mut src, Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let in_ns = [r.threads(), out.threads()].concat();
+    if in_ns.len() != 4 {
+        return Err(format!("workload: {in_ns:?}"));
+    }
+    let by_origin = walker
+        .walk(Scope::Run(SLOT), false)
+        .map_err(|e| e.to_string())?;
+    if by_origin.len() != 4 {
+        return Err(format!(
+            "the first load sees {} tasks of the run",
+            by_origin.len()
+        ));
+    }
+    // The loss: the collector, the handles and the load go, with
+    // the pins, when this returns (a restart that lost the maps, S08's
+    // `restart`).
+    Ok((ns, in_ns))
+}
+
+/// What the second load's recovery did to the lineage cases' run.
+struct Recovered {
+    /// The run's tasks still alive.
+    survivors: Vec<i32>,
+    /// Its tasks.
+    in_ns: Vec<i32>,
+    /// Whether the tasks in no run live: one in the initial namespace, and
+    /// one in a namespace beside the run's.
+    bystander_alive: bool,
+    /// The run's response records.
+    lines: Vec<String>,
+    /// Its verdict.
+    verdict: evaluate::Verdict,
+}
+
+/// The lineage cases: the first load registers the run with its boundary
+/// as of `recorded`, its lineage is lost, and the second load, in this
+/// boot, recovers it with procedure `p`.
+fn lineage_recover(name: &str, p: &Procedure, recorded: BootId) -> Result<Recovered, String> {
+    let boot = BootId::current().map_err(|e| e.to_string())?;
+    let (cfg, status) = journal_config(name);
+    let r = Cg::new("respond-run");
+    let out = Cg::new("respond-out");
+    let bystanders = Cg::new("respond-bystander");
+    // Tasks in no run, which must outlive the response: one in the
+    // initial PID namespace, and one that is PID 1 of a namespace beside
+    // the run's, at the same level (1), so a walk that matched the level
+    // and not the namespace's ID would signal it (review F6 of bn-1yt3).
+    let bystanders_of = |newpid: bool| {
+        let dir = bystanders.open(".", libc::O_RDONLY | libc::O_DIRECTORY);
+        let (pid, fd) = clone_into(dir.as_fd(), newpid);
+        if pid == 0 {
+            sleep_forever();
+        }
+        drop(fd);
+        pid
+    };
+    let bystander = bystanders_of(false);
+    let sibling = bystanders_of(true);
+    let level = std::fs::read_to_string(format!("/proc/{sibling}/status"))
+        .map_err(|e| e.to_string())?
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .map_or(0, |v| v.split_whitespace().count());
+    if level != 2 {
+        return Err(format!(
+            "the sibling bystander is at level {}, not 1",
+            level.saturating_sub(1)
+        ));
+    }
+    let id = RunId(0x7e57_0000_0000_0000 | SLOT);
+    let (ns, in_ns) = lineage_first(name, &cfg, id, recorded, &r, &out)?;
+    let mut b = load(SENSOR_OBJECT, &format!("lineage-b-{name}"));
+    let origins = Origins::of(&b.sensor).map_err(|e| e.to_string())?;
+    let mut walker = Walker::take(&mut b.sensor)?;
+    let src = Live::open(&b.sensor, &origins).map_err(|e| e.to_string())?;
+    if !walker
+        .walk(Scope::Run(SLOT), false)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+    {
+        return Err("the new load sees tasks of the run by origin".into());
+    }
+    let mut c = collector(&cfg, &b.sensor)?;
+    let mut asked = Vec::new();
+    let rec = c
+        .recover_with(&src, Instant::now(), &mut |run, pidns| {
+            asked.push((run, pidns));
+            let mut lines = Vec::new();
+            respond::boundary(p, &mut walker, pidns, Some(boot), &mut |l: &str| {
+                lines.push(l.to_owned());
+            });
+            lines
+        })
+        .map_err(|e| e.to_string())?;
+    if rec.epoch_lost != [id] || asked != [(id, ns)] {
+        return Err(format!("recovery: {rec:?}, asked {asked:?}"));
+    }
+    let _ = c.finish();
+    let _ = wait_for("the namespace empties", Duration::from_secs(1), || {
+        !r.populated() && !out.populated()
+    });
+    let survivors: Vec<i32> = in_ns.iter().copied().filter(|&p| alive(p)).collect();
+    let bystander_alive = alive(bystander) && alive(sibling);
+    if !alive(sibling) {
+        println!("  the bystander in a sibling namespace at level 1 was killed");
+    }
+    // SAFETY: ending the bystanders.
+    unsafe {
+        libc::kill(bystander, libc::SIGKILL);
+        libc::kill(sibling, libc::SIGKILL);
+    }
+    let journal =
+        std::fs::read(cfg.dir.join(format!("run-{id}.journal"))).map_err(|e| e.to_string())?;
+    let scan = journal::scan(&journal, id);
+    let lines: Vec<String> = scan
+        .records
+        .iter()
+        .filter(|x| x.kind == Kind::Respond)
+        .map(|x| String::from_utf8_lossy(&x.payload).into_owned())
+        .collect();
+    for s in &lines {
+        println!("  {s}");
+    }
+    let verdict = evaluate::evaluate_run(&cfg.dir, id, &evaluate::Status::read(&status), None);
+    println!("  {}", verdict.render().replace('\n', "\n  "));
+    Ok(Recovered {
+        survivors,
+        in_ns,
+        bystander_alive,
+        lines,
+        verdict,
+    })
+}
+
+fn lineage_lost() {
+    service_and_plant(
+        Procedure {
+            boundary: false,
+            ..Procedure::SERVICE
+        },
+        "survived the loss",
+        |name, p| {
+            let boot = BootId::current().map_err(|e| e.to_string())?;
+            let got = lineage_recover(name, p, boot)?;
+            if !got.survivors.is_empty() {
+                return Err(format!(
+                    "tasks of the run survived the loss of its lineage: {:?}",
+                    got.survivors
+                ));
+            }
+            if !got.bystander_alive {
+                return Err("a task outside the run's namespace was killed".into());
+            }
+            let rows = task_rows(&got.lines, BOUNDARY_ROW);
+            for pid in &got.in_ns {
+                if !reached(&rows, *pid) {
+                    return Err(format!("no boundary row signalled {pid}: {rows:?}"));
+                }
+            }
+            let last = got.lines.last().cloned().unwrap_or_default();
+            if !last.starts_with("pidns-kill status=confirmed ") {
+                return Err(format!("the boundary step: {last}"));
+            }
+            if got.verdict.class != Class::Incomplete
+                || !got
+                    .verdict
+                    .response
+                    .iter()
+                    .any(|l| l.starts_with("pidns-kill status=confirmed"))
+            {
+                return Err(format!("the verdict: {}", got.verdict.render()));
+            }
+            Ok(last)
+        },
+    );
+}
+
+/// The run's boundary recorded in another boot: this boot's ID with one
+/// bit changed, while the namespace with the recorded ID is live in this
+/// boot (it is the run's own, which stands for any namespace the ID names
+/// now). Nothing of it may be signalled.
+fn other_boot() {
+    service_and_plant(
+        Procedure {
+            check_boot: false,
+            ..Procedure::SERVICE
+        },
+        "recorded in another boot was signalled",
+        |name, p| {
+            let boot = BootId::current().map_err(|e| e.to_string())?;
+            let got = lineage_recover(name, p, BootId(boot.0 ^ 1))?;
+            if got.survivors != got.in_ns {
+                return Err(format!(
+                    "the namespace recorded in another boot was signalled: of {:?}, {:?} live",
+                    got.in_ns, got.survivors
+                ));
+            }
+            if !got.bystander_alive {
+                return Err("a task outside the run's namespace was killed".into());
+            }
+            if got.lines.iter().any(|l| l.starts_with(BOUNDARY_ROW)) {
+                return Err(format!("rows of a walk: {:?}", got.lines));
+            }
+            let want = format!(
+                "pidns-kill status=unknown reason=other-boot recorded_boot={} boot={}",
+                BootId(boot.0 ^ 1).hex(),
+                boot.hex()
+            );
+            if got.lines != [want.clone()] {
+                return Err(format!("the step: {:?}, not {want}", got.lines));
+            }
+            if got.verdict.class != Class::Incomplete || !got.verdict.response.contains(&want) {
+                return Err(format!("the verdict: {}", got.verdict.render()));
+            }
+            Ok(want)
+        },
+    );
+}

@@ -1213,6 +1213,7 @@ fn observer_report(
         },
         reasons: verdict.as_ref().map_or_default(|v| v.reasons.clone()),
         findings: verdict.as_ref().map_or(0, |v| v.findings),
+        response: verdict.as_ref().map_or_default(|v| v.response.clone()),
         lines: verdict.as_ref().map_or_default(|v| v.lines.clone()),
         verdict: verdict.map(|v| v.class),
         verdict_error,
@@ -1453,6 +1454,11 @@ fn native_refusals(args: &RunArgs) -> Result<(), String> {
                 args.workspace_copy.is_some() || args.workspace_overlay.is_some(),
                 "a workspace",
                 "the observer cannot yet tell the workspace's filesystem from the host's",
+            ),
+            (
+                args.pass_broker,
+                "--pass-broker",
+                "the observer service cannot revoke a broker no run has registered with it (bn-285i), so a response would leave the broker serving",
             ),
         ] {
             if given {
@@ -3491,6 +3497,19 @@ fn own_files(from_pass: Option<&pass::FromPass>, report: Option<&ReportFile>) ->
     out
 }
 
+/// The report's stop reason for a run the observer service ended, by why
+/// it said it ended it (bn-1yt3).
+const fn observer_stop_reason(ending: crate::observer::respond::Ending) -> &'static str {
+    match ending {
+        crate::observer::respond::Ending::Violation => {
+            "the observer service found a violation and ended the run (native.observer.response)"
+        }
+        crate::observer::respond::Ending::Unjudged => {
+            "the observer service could not judge a send of the run and ended it (native.observer.response)"
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "a linear sequence of steps, each mapping to a report field"
@@ -3993,6 +4012,11 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         report.stopped_by_pass = true;
         report.stop_reason = Some(why);
     }
+    if let Some(ending) = result.stopped_by_observer {
+        let why = observer_stop_reason(ending);
+        sayln!("playpen: {why}");
+        report.stop_reason = Some(why.into());
+    }
     let code = match result.status {
         CommandStatus::Exited(c) => {
             report.startup_evidence = StartupEvidence::ExecAndExit;
@@ -4240,6 +4264,33 @@ mod tests {
         assert_eq!(none, None);
         assert!(why.is_some());
         assert_eq!(limits_reached(Some(&usage(Some(0), None))).0, None);
+    }
+
+    /// `--profile observed-native` refuses `--pass-broker` (review F4 of
+    /// bn-1yt3): the response cannot revoke a broker the service does not
+    /// know, so its revoke step would claim what it did not do. `native`
+    /// takes it.
+    #[test]
+    fn observed_native_refuses_the_pass_broker() {
+        let refusal = |profile: &str, broker: bool| {
+            let mut argv = vec!["playpen", "run", "--profile", profile, "--pass", "/p"];
+            if broker {
+                argv.push("--pass-broker");
+            }
+            argv.extend_from_slice(&["--", "true"]);
+            let cli = Cli::try_parse_from(argv).map_err(|e| e.to_string())?;
+            let Some(Cmd::Run(run)) = cli.command else {
+                return Err("not a run".to_owned());
+            };
+            native_refusals(&run)
+        };
+        let e = refusal("observed-native", true).expect_err("refused");
+        assert!(
+            e.starts_with("--profile observed-native does not take --pass-broker yet: "),
+            "{e}"
+        );
+        assert_eq!(refusal("observed-native", false), Ok(()));
+        assert_eq!(refusal("native", true), Ok(()));
     }
 
     /// `--write-max`: given, or the memory ceiling, or 8G with no

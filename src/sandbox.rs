@@ -472,6 +472,9 @@ pub struct RunResult {
     pub reported: Reported,
     /// Under `--profile observed-native`: the run the service enrolled.
     pub observed: Option<crate::observed::Enrolled>,
+    /// Under `--profile observed-native`: the service said it was ending
+    /// the run, and why (bn-1yt3).
+    pub stopped_by_observer: Option<crate::observer::respond::Ending>,
 }
 
 /// What the sandbox's stages reported setting up for a native run, each
@@ -1918,6 +1921,11 @@ fn parent(
     // Observed: I has built the root and parked; the service enrolls it,
     // and only then is it released (bn-1szh).
     let mut observed = None;
+    // The service's connection, for its requests to write the run's cgroup
+    // files (bn-1yt3).
+    let mut service_link: Option<crate::observed::Link> = None;
+    // The service said it was ending the run, and why.
+    let mut stopped_by_observer = None;
     if let Some(obs) = &plan.observe {
         match enroll_parked(
             obs,
@@ -1927,10 +1935,11 @@ fn parent(
             held_init.as_ref(),
             cgroup.as_deref(),
         ) {
-            Ok(e) => {
+            Ok((e, l)) => {
                 send_byte(&down_w, RELEASE);
                 events.released(time::OffsetDateTime::now_utc());
                 observed = Some(e);
+                service_link = Some(l);
             }
             Err(why) => {
                 // Never released: I is killed by its pidfd, and the rest of
@@ -2029,12 +2038,16 @@ fn parent(
                 .clamp(1, 10_000),
         )
         .unwrap_or(10_000);
-        let up_ready = {
+        let (up_ready, link_ready) = {
             let backlog = events.backlog();
             let mut fds = vec![
                 PollFd::new(up_r.as_fd(), PollFlags::POLLIN),
                 PollFd::new(sigfd.as_fd(), PollFlags::POLLIN),
             ];
+            let link_at = service_link.as_ref().map(|l| {
+                fds.push(PollFd::new(l.fd(), PollFlags::POLLIN));
+                fds.len() - 1
+            });
             if let Some(w) = &witness {
                 fds.push(PollFd::new(w.answers.as_fd(), PollFlags::POLLIN));
             }
@@ -2049,10 +2062,21 @@ fn parent(
                     return Err(RunError::Failed(format!("poll failed: {e}")));
                 }
             }
-            fds[0].revents().is_some_and(|r| !r.is_empty())
+            (
+                fds[0].revents().is_some_and(|r| !r.is_empty()),
+                link_at.is_some_and(|i| fds[i].revents().is_some_and(|r| !r.is_empty())),
+            )
         };
         if up_ready {
             st.pump(up_r);
+        }
+        // Done before anything else: the service waits for the answer.
+        if link_ready && let Some(l) = service_link.as_mut() {
+            let open = l.serve();
+            stopped_by_observer = stopped_by_observer.or(l.responding);
+            if !open {
+                service_link = None;
+            }
         }
         events.flush();
         if !st.own.is_empty() {
@@ -2197,6 +2221,12 @@ fn parent(
     }
     drop(down_w);
     drop(witness);
+    // The service's notice comes before its response ends anything, so a
+    // run it ended has it waiting here if the loop did not read it.
+    if let Some(l) = service_link.as_mut() {
+        l.serve();
+        stopped_by_observer = stopped_by_observer.or(l.responding);
+    }
     st.report_uncounted(events);
     st.report_denied(events);
     events.ended(st.ended_at.unwrap_or_else(time::OffsetDateTime::now_utc));
@@ -2230,7 +2260,11 @@ fn parent(
     }
     let status = match st.status {
         Some(s) => s,
-        None if shutdown.killed => CommandStatus::Signaled(Signal::SIGKILL as i32),
+        // The service's response kills every task of the run with
+        // SIGKILL, I among them, possibly before I reported the command.
+        None if shutdown.killed || stopped_by_observer.is_some() => {
+            CommandStatus::Signaled(Signal::SIGKILL as i32)
+        }
         None => {
             return Err(RunError::Failed(
                 "the sandbox ended without reporting the command's exit status".into(),
@@ -2263,6 +2297,7 @@ fn parent(
         resources: None,
         reported: st.reported,
         observed,
+        stopped_by_observer,
     })
 }
 
@@ -2277,7 +2312,7 @@ fn enroll_parked(
     up_r: &OwnedFd,
     root: Option<&OwnedFd>,
     cgroup: Option<&Path>,
-) -> Result<crate::observed::Enrolled, String> {
+) -> Result<(crate::observed::Enrolled, crate::observed::Link), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !st.parked.done && st.failure.is_none() && !st.eof {
         if !wait_readable(up_r, deadline) {

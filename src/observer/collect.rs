@@ -44,6 +44,18 @@
 //! also journals the configured isolation request ([`Kind::Isolate`],
 //! [`Isolation`]) and queues it for the response, which takes it with
 //! [`Collector::take_isolations`]. The collector itself freezes nothing.
+//! The service does not act on those requests yet: freezing a run at a
+//! loss that may not be its own (a host-wide ring loss) is a decision of
+//! the user's (bn-1yt3).
+//!
+//! **The response** (bn-1yt3, [`super::respond`]). A watched run's
+//! admitted events are kept for the service's live judging
+//! ([`Collector::watch`], [`Collector::take_watched`]); the response's
+//! steps go in its journal ([`Collector::respond`], [`Kind::Respond`]),
+//! synced on request ([`Collector::sync`]). A registration can hold the
+//! run's enclosing boundary ([`Collector::register_bounded`]), and a
+//! recovery responds to each run whose lineage is lost before it lets its
+//! journal go ([`Collector::recover_with`]).
 //!
 //! **Registration** (S08, bn-2g38). [`Collector::register`] writes the
 //! run's registration ([`super::registry`]) durably in the journal
@@ -112,6 +124,7 @@ use super::journal::{self, Closure, Error, Failure, Gap, GapReason, Journals, Ki
 use super::load::{Misses, Sensor};
 use super::origin::{MAX_RUN, Origins, RunCounters};
 use super::registry::{Registration, State};
+use super::respond::Boundary;
 
 /// The length of a sensor record (`struct ev`).
 pub const RECORD_LEN: usize = 152;
@@ -1065,6 +1078,12 @@ struct Slot {
     gaps: u64,
     /// The isolation request was made.
     isolated: bool,
+    /// The PID namespace whose PID 1 is the run's root, found at
+    /// enrollment: the run's enclosing boundary ([`super::respond`]).
+    pidns: Option<Boundary>,
+    /// The events admitted since the last [`Collector::take_watched`],
+    /// while the run is watched ([`Collector::watch`]).
+    watched: Option<Vec<Vec<u8>>>,
 }
 
 /// What [`Collector::recover`] found on disk and did, by run.
@@ -1362,6 +1381,32 @@ impl Collector {
         src: &mut dyn Source,
         now: Instant,
     ) -> Result<(), CollectError> {
+        self.register_bounded(slot, id, role, holder, None, enrolled, src, now)
+    }
+
+    /// [`Collector::register`], with the run's enclosing boundary: the PID
+    /// namespace whose PID 1 is its root ([`super::respond::Walker::boundary`]),
+    /// kept in its registration so that a later service can empty it once
+    /// the run's lineage is lost ([`Collector::recover_with`]).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Collector::register`].
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the run's identity, claim, boundary and enrollment, and the source"
+    )]
+    pub fn register_bounded(
+        &mut self,
+        slot: u64,
+        id: RunId,
+        role: Role,
+        holder: u64,
+        pidns: Option<Boundary>,
+        enrolled: &RunCounters,
+        src: &mut dyn Source,
+        now: Instant,
+    ) -> Result<(), CollectError> {
         if slot == 0 || slot >= MAX_RUN {
             return Err(CollectError::Slot(slot));
         }
@@ -1390,6 +1435,7 @@ impl Collector {
             role,
             holder,
             start: enrolled.seq,
+            pidns,
             state: State::Open,
         };
         // A run id is used once: an earlier run's registration is never
@@ -1427,6 +1473,8 @@ impl Collector {
                 rejected: 0,
                 gaps: 0,
                 isolated: false,
+                pidns,
+                watched: None,
             },
         );
         // A lost record is no run's in particular: one lost before this
@@ -1569,6 +1617,9 @@ impl Collector {
             return;
         }
         r.admitted += 1;
+        if let Some(w) = r.watched.as_mut() {
+            w.push(bytes.to_vec());
+        }
         let id = r.id;
         self.stats.admitted += 1;
         let _ = self.journals.append(id, Kind::Event, bytes);
@@ -1713,6 +1764,48 @@ impl Collector {
     /// The isolation requests made since the last call, in order.
     pub fn take_isolations(&mut self) -> Vec<RunId> {
         std::mem::take(&mut self.isolations)
+    }
+
+    /// Starts (`on`) or stops keeping the events the run on `slot` is
+    /// admitted, for [`Collector::take_watched`]: the response's live
+    /// judging (bn-1yt3). Stopping drops what was kept.
+    pub fn watch(&mut self, slot: u64, on: bool) {
+        if let Some(r) = self.open.get_mut(&slot) {
+            r.watched = on.then(Vec::new);
+        }
+    }
+
+    /// The events admitted to the run on `slot` since the last call, in
+    /// the order its journal holds them, while it is watched.
+    pub fn take_watched(&mut self, slot: u64) -> Vec<Vec<u8>> {
+        self.open
+            .get_mut(&slot)
+            .and_then(|r| r.watched.as_mut())
+            .map_or_default(std::mem::take)
+    }
+
+    /// Appends one step of the response to the journal of the run on
+    /// `slot` ([`Kind::Respond`]); whether it is in the journal's buffer,
+    /// to be written (not dropped by the size bound or a failure).
+    pub fn respond(&mut self, slot: u64, line: &str) -> bool {
+        let Some(r) = self.open.get(&slot) else {
+            return false;
+        };
+        let id = r.id;
+        matches!(
+            self.journals.append(id, Kind::Respond, line.as_bytes()),
+            Ok(journal::Appended::Buffered)
+        )
+    }
+
+    /// Writes the journal of the run on `slot` out and syncs it: whether
+    /// every record appended so far is durable.
+    pub fn sync(&mut self, slot: u64) -> bool {
+        let Some(r) = self.open.get(&slot) else {
+            return false;
+        };
+        let id = r.id;
+        self.journals.sync(id)
     }
 
     /// Accounts for the losses seen since the last check: records that did
@@ -1940,6 +2033,7 @@ impl Collector {
             role: r.role,
             holder: r.holder,
             start: r.start,
+            pidns: r.pidns,
             state: State::Ended,
         };
         let id = r.id;
@@ -2067,7 +2161,9 @@ impl Collector {
     /// - a journal ending in `CLOSE`: nothing. A run of this epoch is
     ///   remembered by slot, so a record of it still in the ring is a late
     ///   event, not a rejection in every open run;
-    /// - a journal with `EPOCHLOST` (an earlier recovery's): nothing;
+    /// - a journal with `EPOCHLOST` (an earlier recovery's): nothing in
+    ///   it; a registered run whose response there did not settle it is
+    ///   responded to again ([`Collector::recover_with`]);
     /// - any other journal is resumed: the torn tail cut and `RESUME`
     ///   appended ([`Journals::resume`]). A run of this load's epoch with a
     ///   registration, read through a source of the same epoch, is open
@@ -2086,6 +2182,32 @@ impl Collector {
     /// [`CollectError::Journal`] when a journal cannot be resumed or
     /// written (the journals' sticky failure).
     pub fn recover(&mut self, src: &dyn Source, now: Instant) -> Result<Recovery, CollectError> {
+        self.recover_with(src, now, &mut |_, _| Vec::new())
+    }
+
+    /// [`Collector::recover`], responding to each run whose lineage is
+    /// lost: before its journal is let go, `respond` is called with the
+    /// run and its enclosing boundary from its registration (`None` when
+    /// it has none, or no registration that reads), and each line it
+    /// returns is appended as a [`Kind::Respond`] record (the service
+    /// empties the boundary, [`super::respond::boundary`]). A registered
+    /// run whose journal is missing or does not read is responded to too,
+    /// its step in the status log as `RESPOND-UNJOURNALED run=… rows=…`;
+    /// and a run lost at an earlier start whose response did not settle it
+    /// (the boot not known, a walk that failed) is responded to again, its
+    /// step in the status log as `RESPOND-RETRY run=… rows=…`. Each is
+    /// answered at every start until a response settles it
+    /// ([`super::respond::settled`]), then never again.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Collector::recover`].
+    pub fn recover_with(
+        &mut self,
+        src: &dyn Source,
+        now: Instant,
+        respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
+    ) -> Result<Recovery, CollectError> {
         if !self.open.is_empty() {
             return Err(CollectError::Recovered);
         }
@@ -2096,11 +2218,12 @@ impl Collector {
         let mut out = Recovery::default();
         let runs: BTreeSet<RunId> = disk.registered.union(&disk.journaled).copied().collect();
         for run in runs {
-            let reg = self.registration_of(run);
+            let (reg, unread) = self.registration_of(run);
             let scan = match self.journals.read_run(run) {
                 Ok(Some(s)) => s,
                 Ok(None) => {
                     self.journals.status_line(&format!("NO-JOURNAL run={run}"));
+                    self.respond_unsettled(run, reg, "RESPOND-UNJOURNALED", respond);
                     out.unjournaled.push(run);
                     self.remember(run, reg, None, None);
                     continue;
@@ -2110,6 +2233,7 @@ impl Collector {
                         "RECOVER-UNREADABLE run={run} errno={}",
                         e.raw_os_error().unwrap_or(libc::EIO)
                     ));
+                    self.respond_unsettled(run, reg, "RESPOND-UNJOURNALED", respond);
                     out.unjournaled.push(run);
                     self.remember(run, reg, None, None);
                     continue;
@@ -2127,6 +2251,17 @@ impl Collector {
                 continue;
             }
             if scan.records.iter().any(|r| r.kind == Kind::EpochLost) {
+                // Lost before: its response is tried again until one
+                // settles it (review th-2prr8u).
+                let responded: Vec<String> = scan
+                    .records
+                    .iter()
+                    .filter(|r| r.kind == Kind::Respond)
+                    .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+                    .collect();
+                if !super::respond::settled(responded.iter().map(String::as_str)) {
+                    self.respond_unsettled(run, reg, "RESPOND-RETRY", respond);
+                }
                 self.remember(run, reg, open, None);
                 out.settled.push(run);
                 continue;
@@ -2149,7 +2284,16 @@ impl Collector {
                     .map(|r| r.epoch)
                     .or_else(|| open.map(|o| o.epoch))
                     .unwrap_or(0);
-                self.lose(run, lost)?;
+                // A registration that is there but did not read may hold
+                // the run's boundary: no response is tried without it, and
+                // the step it journals settles nothing, so a later start
+                // that reads it responds (review th-2xbjoc).
+                let lines = if unread {
+                    vec![super::respond::REGISTRATION_UNREAD.to_owned()]
+                } else {
+                    respond(run, reg.and_then(|r| r.pidns))
+                };
+                self.lose(run, lost, &lines)?;
                 self.remember(run, reg, open, None);
                 out.epoch_lost.push(run);
             }
@@ -2159,6 +2303,66 @@ impl Collector {
             return Err(CollectError::Journal(Error::Failed(f)));
         }
         Ok(out)
+    }
+
+    /// Responds to a registered run that nothing can observe now and whose
+    /// journal cannot take the response, by the boundary its registration
+    /// recorded, with the same check of the boot: a run whose journal is
+    /// missing or does not read (`RESPOND-UNJOURNALED`, review F11 of
+    /// bn-1yt3), or one lost at an earlier start whose response there did
+    /// not settle it (`RESPOND-RETRY`, review th-2prr8u). The status log
+    /// gets the step's line under `word`, naming the run, with the count of
+    /// its task rows (`rows=`), not the rows (review S3); the run is
+    /// incomplete already. Once a response settles the run
+    /// ([`super::respond::settled`]: the namespace confirmed emptied, or
+    /// nothing more to do, in this boot or a later one) it is marked
+    /// answered ([`Journals::put_answered`]) and a later start writes
+    /// nothing for it; until then each start tries again. A marker that
+    /// cannot be read is no marker. A run whose registration did not read
+    /// gets nothing and no marker, so a later start that reads it responds
+    /// (review th-2xbjoc).
+    fn respond_unsettled(
+        &mut self,
+        run: RunId,
+        reg: Option<Registration>,
+        word: &str,
+        respond: &mut dyn FnMut(RunId, Option<Boundary>) -> Vec<String>,
+    ) {
+        let Some(r) = reg else {
+            return;
+        };
+        if matches!(self.journals.answered(run), Ok(true)) {
+            return;
+        }
+        let lines = respond(run, r.pidns);
+        let omitted = |l: &str| {
+            l.strip_prefix("rows-omitted ")
+                .and_then(|w| w.split(' ').find_map(|w| w.strip_prefix("rows=")))
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        let rows = lines
+            .iter()
+            .map(|l| {
+                if l.starts_with(super::respond::BOUNDARY_ROW) {
+                    1
+                } else {
+                    omitted(l).unwrap_or(0)
+                }
+            })
+            .sum::<u64>();
+        for line in lines
+            .iter()
+            .filter(|l| !l.starts_with(super::respond::BOUNDARY_ROW) && omitted(l).is_none())
+        {
+            self.journals
+                .status_line(&format!("{word} run={run} {line} rows={rows}"));
+        }
+        if super::respond::settled(lines.iter().map(String::as_str)) {
+            // A failure is the journals' sticky one, which recovery returns.
+            let _ = self
+                .journals
+                .put_answered(run, format!("PPANS1 run={run}\n").as_bytes());
+        }
     }
 
     /// Keeps `run`, not open here, as a run of its slot when it is of this
@@ -2192,33 +2396,35 @@ impl Collector {
         });
     }
 
-    /// `run`'s registration, if it has one that reads whole; a status-log
-    /// line names a run whose registration is there and does not.
-    fn registration_of(&mut self, run: RunId) -> Option<Registration> {
+    /// `run`'s registration, if it has one that reads whole, and whether
+    /// one is there that does not (unreadable, or not whole): a status-log
+    /// line names that run. A registration not read is not one with no
+    /// boundary: the boundary may be in it (review th-2xbjoc).
+    fn registration_of(&mut self, run: RunId) -> (Option<Registration>, bool) {
         match self.journals.registration(run) {
-            Ok(None) => None,
+            Ok(None) => (None, false),
             Ok(Some(b)) => {
                 let r = Registration::decode(&b).filter(|r| r.run == run);
                 if r.is_none() {
                     self.journals
                         .status_line(&format!("REGISTRATION-BAD run={run}"));
                 }
-                r
+                (r, r.is_none())
             }
             Err(e) => {
                 self.journals.status_line(&format!(
                     "REGISTRATION-UNREADABLE run={run} errno={}",
                     e.raw_os_error().unwrap_or(libc::EIO)
                 ));
-                None
+                (None, true)
             }
         }
     }
 
     /// Marks the resumed `run`, of epoch `lost`, as lost: `EPOCHLOST`, a
-    /// status-log line, the isolation request, and its journal let go
-    /// without `CLOSE`.
-    fn lose(&mut self, run: RunId, lost: u64) -> Result<(), CollectError> {
+    /// status-log line, the isolation request, the response's `lines`, and
+    /// its journal let go without `CLOSE`.
+    fn lose(&mut self, run: RunId, lost: u64, lines: &[String]) -> Result<(), CollectError> {
         self.journals
             .append(run, Kind::EpochLost, &encode_epoch_lost(lost, self.epoch))?;
         self.journals.status_line(&format!(
@@ -2232,6 +2438,9 @@ impl Collector {
                 &encode_isolate(self.cfg.isolation, cause::EPOCH_LOST),
             )?;
             self.isolations.push(run);
+        }
+        for line in lines {
+            self.journals.append(run, Kind::Respond, line.as_bytes())?;
         }
         self.journals.release(run)?;
         Ok(())
@@ -2291,6 +2500,8 @@ impl Collector {
                 rejected,
                 gaps,
                 isolated: false,
+                pidns: r.pidns,
+                watched: None,
             },
         );
     }
