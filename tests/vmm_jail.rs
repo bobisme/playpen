@@ -826,6 +826,9 @@ fn landlock_in_the_vsock_directory(host: &Host) -> Result<(), String> {
     for (key, want) in [
         ("PROBE mkreg ", "refused errno=13"),
         ("PROBE mksock ", "created removed=true"),
+        // The jail's own check before the program ran: it starts no VMM
+        // without both refusals.
+        ("SUP checked ", "landlock EACCES tunsetpersist EPERM"),
         // No UDP port is granted (Landlock ABI 10).
         ("PROBE udp ", "socket=ok sendto errno=13 connect errno=13"),
         // Read by the supervisor after the probe ended.
@@ -854,6 +857,7 @@ fn tunsetpersist_is_refused(host: &Host) -> Result<(), String> {
     for (key, want) in [
         ("SUP tap_before ", "present"),
         ("PROBE tun ", "attached TUNSETPERSIST rc=-1 errno=1"),
+        ("SUP checked ", "landlock EACCES tunsetpersist EPERM"),
         // x32's ioctl reaches the same driver; this kernel has x32
         // (CONFIG_X86_X32_ABI), so ENOSYS here is the filter's.
         ("PROBE tun_x32 ", "TUNSETPERSIST rc=-1 errno=38"),
@@ -1686,6 +1690,7 @@ fn supervise(args: &[String]) -> Result<(), String> {
         Err(e) if mode == "killkeeper" => println!("SUP spawn_error {e}"),
         Err(e) => return Err(e.into()),
         Ok(jailed) => {
+            println!("SUP checked {}", jailed.checked);
             println!("SUP vmm {}", jailed.vmm);
             let _ = std::io::stdout().flush();
             if firecracker {

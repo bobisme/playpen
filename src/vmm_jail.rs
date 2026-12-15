@@ -210,12 +210,16 @@ pub struct Spec<'a> {
 }
 
 /// A running jail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Jailed {
     /// K, the keeper: the jail's process outside the PID namespace.
     pub keeper: Pid,
     /// V, the VMM, as the caller's PID namespace numbers it.
     pub vmm: Pid,
+    /// What V's check of its own restrictions saw, just before the program
+    /// ran ([`self_check`]): `landlock EACCES tunsetpersist EPERM`, or
+    /// `landlock none …` for a spec with no vsock directory.
+    pub checked: String,
 }
 
 /// Where V builds its root. Its own mount namespace covers the host's
@@ -408,18 +412,30 @@ fn started(keeper: Pid, status: &OwnedFd) -> Result<Jailed, JailError> {
     let mut vmm = None;
     let mut failed = None;
     let mut device = None;
+    let mut checked = None;
     for line in text.lines() {
         if let Some(p) = line.strip_prefix("vmm ") {
             vmm = p.trim().parse().ok().map(Pid::from_raw);
+        } else if let Some(c) = line.strip_prefix("checked ") {
+            checked = Some(c.to_owned());
         } else if let Some(why) = line.strip_prefix("error ") {
             failed.get_or_insert_with(|| why.to_owned());
         } else if let Some(d) = line.strip_prefix("device ") {
             device = device.or_else(|| device_line(d));
         }
     }
-    match (vmm, failed, device) {
-        (Some(vmm), None, None) => Ok(Jailed { keeper, vmm }),
-        (_, failed, device) => {
+    match (vmm, failed, device, checked) {
+        (Some(vmm), None, None, Some(checked)) => Ok(Jailed {
+            keeper,
+            vmm,
+            checked,
+        }),
+        (_, failed, device, checked) => {
+            let failed = failed.or_else(|| {
+                checked
+                    .is_none()
+                    .then(|| err("start", "the jail's check of its restrictions did not report"))
+            });
             while waitpid(keeper, None) == Err(Errno::EINTR) {}
             Err(device.unwrap_or_else(|| {
                 JailError::Jail(
@@ -587,10 +603,75 @@ fn vmm(
     crate::landlock::restrict_vmm(&rules).map_err(|e| err("Landlock", e))?;
     let filter = crate::seccomp::tunsetpersist_program()?;
     crate::seccomp::install(&filter).map_err(|e| err("seccomp", e))?;
+    self_check(spec.entries, status)?;
     open_devices(spec.entries, status)?;
     let env: [CString; 0] = [];
     let e = nix::unistd::execve(program, args, &env).unwrap_err();
     Err(err(&format!("exec {}", program.to_string_lossy()), e))
+}
+
+/// What the self-check makes in the vsock directory, if Landlock lets it.
+const LANDLOCK_PROBE: &str = ".playpen-landlock-probe";
+
+/// V's check of its own restrictions, once both are in place and before
+/// the program runs (bn-3ngg, Mythos F4; S16 C09 and C12): a regular file
+/// made in the vsock directory, which V's own IDs may write to, must be
+/// refused by the Landlock domain (`EACCES`), and `TUNSETPERSIST` must be
+/// refused by the filter (`EPERM`). The ioctl goes to the status pipe,
+/// which no TUN driver serves: without the filter the kernel answers
+/// `ENOTTY`, so the probe changes nothing either way. Anything else, a
+/// file made included (it is removed), refuses the VMM. Writes
+/// `checked …` for [`started`], which takes no VMM without it.
+fn self_check(entries: &[Entry], status: &OwnedFd) -> Result<(), String> {
+    let landlock = match entries.iter().find(|e| e.access == Access::Sockets) {
+        None => "none",
+        Some(dir) => {
+            let probe = dir.target.join(LANDLOCK_PROBE);
+            match open(
+                &probe,
+                OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_WRONLY
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NOFOLLOW,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Err(Errno::EACCES) => "EACCES",
+                Ok(fd) => {
+                    drop(fd);
+                    let _ = nix::unistd::unlink(&probe);
+                    return Err(err(
+                        "check the restrictions",
+                        format!(
+                            "a file could be made in the vsock directory {}: no Landlock domain holds the VMM",
+                            dir.target.display()
+                        ),
+                    ));
+                }
+                Err(e) => {
+                    return Err(err(
+                        "check the restrictions",
+                        format!(
+                            "making a file in the vsock directory gave {e}, where Landlock refuses with EACCES"
+                        ),
+                    ));
+                }
+            }
+        }
+    };
+    // SAFETY: an ioctl with an integer argument on a descriptor V owns.
+    let r = unsafe { libc::ioctl(status.as_raw_fd(), libc::TUNSETPERSIST as _, 0) };
+    let e = Errno::last();
+    if r != -1 || e != Errno::EPERM {
+        return Err(err(
+            "check the restrictions",
+            format!(
+                "TUNSETPERSIST was not refused by the filter: it returned {r} ({e}), not EPERM"
+            ),
+        ));
+    }
+    write_line(status, &format!("checked landlock {landlock} tunsetpersist EPERM"));
+    Ok(())
 }
 
 /// Opens each device entry for reading and writing, as the VMM will, and

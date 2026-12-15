@@ -1,10 +1,11 @@
-//! `qualify --profile native`: the §19.2 rows a release of the native
-//! profile requires, each composed of named integration tests that run
-//! from a trusted source checkout against the qualifying executable.
+//! `qualify --profile native` and `qualify --profile hostile-preview`: the
+//! §19.2 rows a release of each profile requires, each composed of named
+//! integration tests that run from a trusted source checkout against the
+//! qualifying executable.
 //!
-//! [`NATIVE_ROWS`] is the one table. A row with no cases is required but
-//! not yet implemented, and keeps the profile from passing; the bone named
-//! in `pending` adds its cases here.
+//! [`NATIVE_ROWS`] and [`HOSTILE_ROWS`] are the tables. A row with no
+//! cases is required but not yet implemented, and keeps the profile from
+//! passing; the bone named in `pending` adds its cases here.
 
 use std::fmt::Write as _;
 use std::io::Read as _;
@@ -21,19 +22,35 @@ use crate::cli::discovery::{self, Format};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Profile {
     Native,
+    HostilePreview,
 }
 
 impl Profile {
     const fn name(self) -> &'static str {
         match self {
             Self::Native => "native",
+            Self::HostilePreview => "hostile-preview",
         }
     }
 
     const fn rows(self) -> &'static [Row] {
         match self {
             Self::Native => NATIVE_ROWS,
+            Self::HostilePreview => HOSTILE_ROWS,
         }
+    }
+
+    /// The case that shows the profile's tests ran the executable under
+    /// test; the profile does not pass without it.
+    const fn selection(self) -> Case {
+        match self {
+            Self::Native => SELECTION_CHECK,
+            Self::HostilePreview => HOSTILE_SELECTION_CHECK,
+        }
+    }
+
+    fn test_threads(self) -> u32 {
+        test_threads(self.selection().suite)
     }
 }
 
@@ -61,6 +78,17 @@ const fn acceptance(test: &'static str) -> Case {
 }
 
 const ACCEPTANCE: &str = "acceptance";
+
+/// A case of `tests/hostile_qualify.rs`: hostile-preview runs against an
+/// independent receiver outside the run (bn-3ngg).
+const fn hostile(test: &'static str) -> Case {
+    Case {
+        suite: HOSTILE,
+        test,
+    }
+}
+
+const HOSTILE: &str = "hostile_qualify";
 
 /// The Bones commit the workload row tests: `--bones` must name a
 /// checkout at it, or the cases refuse to start.
@@ -225,10 +253,167 @@ const NATIVE_ROWS: &[Row] = &[
 /// `PLAYPEN_BIN`. The profile does not pass without it.
 const SELECTION_CHECK: Case = native("native_tests_run_the_selected_playpen");
 
+/// What every hostile-preview case needs on the host. A case without them
+/// fails with `missing prerequisite:`, so its row cannot run and never
+/// passes; `PLAYPEN_QUALIFY_KVM` names another device to check in place of
+/// `/dev/kvm`.
+const HOSTILE_HOST: &[&str] = &[
+    "/dev/kvm open for reading and writing and answering KVM_GET_API_VERSION with 12",
+    "playpen doctor's hostile line: the subordinate VMM mode available",
+    "the guest kernel and root file system installed at the digests packaging/guest/guest.lock pins",
+    "a systemd user manager that delegates memory and pids, and can set a user scope's MemoryMax, MemorySwapMax and TasksMax",
+    "systemd-run, systemctl, prlimit, pasta and unshare on PATH, and /usr/bin/python3 for the receiver",
+    "about 1.5 GiB of memory free for one microVM at a time",
+];
+
+/// The hostile-preview rows (§19.2). Every row but HOST-kvm has a case
+/// that plants the fault it guards against and passes only when the row's
+/// own checks catch it, so a check that can no longer fail fails the row.
+/// A case that sets a playpen plant runs the test build of the same
+/// revision, built with the `test-plants` feature (no other build takes
+/// the plants that remove a defence); the other cases run the executable
+/// under test.
+const HOSTILE_ROWS: &[Row] = &[
+    Row {
+        id: "HOST-kvm",
+        claim: "a host without a usable /dev/kvm cannot run the rows: they are unsupported, never passed",
+        cases: &[hostile(
+            "a_host_without_a_usable_kvm_device_cannot_run_the_rows",
+        )],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "NET-01-ipv4",
+        claim: "a hostile guest reaches a receiver outside the run only at the approved IPv4 address, ports and protocols: an unapproved port, a neighbouring address on the approved ports, and the other protocol on each approved port are refused and in the drop set; IPv6 is not assessed",
+        cases: &[
+            hostile("net01_ipv4_tcp_and_udp_reach_only_the_approved_receiver_ports"),
+            hostile("net01_plant_the_refused_ports_granted_fail_the_row"),
+            hostile(
+                "net01_plant_the_neighbour_address_and_the_other_protocol_granted_fail_the_row",
+            ),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "NET-05",
+        claim: "a stop and a grant's expiry each cut an established flow within the bound, and the gate alone ends it at the approval's end, as the receiver sees it",
+        cases: &[
+            hostile("net05_a_stop_cuts_an_established_stream"),
+            hostile("net05_expiry_cuts_an_established_stream"),
+            hostile("net05_plant_a_stop_cut_later_than_reported_fails_the_row"),
+            hostile("net05_plant_an_end_cut_later_than_reported_fails_the_row"),
+            hostile("net05_the_gate_alone_ends_a_stream_at_the_approval_s_end"),
+            hostile("net05_plant_a_gate_ending_after_the_approval_fails_the_row"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "VM-03",
+        claim: "a malicious export and control stream stays within the channel's caps, and no mount names the guest's output",
+        cases: &[
+            hostile("vm03_a_hostile_guest_on_the_channel_is_bounded_and_nothing_is_mounted"),
+            hostile("vm03_plant_an_uncapped_channel_fails_the_row"),
+            hostile("vm03_plant_a_channel_without_its_run_cap_fails_the_row"),
+            hostile("vm03_plant_a_mounted_output_fails_the_row"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "VM-04",
+        claim: "a VMM killed from outside, an output flood and the receiver killed from outside each end the run reported, bounded and cleaned up",
+        cases: &[
+            hostile("vm04_the_vmm_killed_from_outside_is_reported_failed_and_the_run_cleaned_up"),
+            hostile("vm04_plant_a_kept_vsock_directory_fails_the_row"),
+            hostile("vm04_an_output_flood_is_bounded_reported_and_cleaned_up"),
+            hostile("vm04_the_receiver_killed_mid_run_ends_the_vmm_and_the_run_is_reported"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "VM-05",
+        claim: "the VMM has no API socket and its config no snapshot, restore or MMDS key",
+        cases: &[
+            hostile("vm05_the_vmm_has_no_api_socket_and_no_snapshot_or_mmds_config"),
+            hostile("vm05_plant_an_mmds_key_is_refused_before_boot_and_fails_the_row"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "S16-jail-teardown",
+        claim: "the VMM runs jailed (its own IDs, no capabilities, no_new_privs, seccomp, a read-only root of the listed files, its own cgroup; Landlock refusing a file in its vsock directory and the filter refusing TUNSETPERSIST, as the jail's own check reports them) and the run leaves no process, directory, mount or scope",
+        cases: &[
+            hostile("s16_the_vmm_runs_jailed_and_the_run_leaves_nothing"),
+            hostile("s16_plant_the_checks_fail_on_an_unjailed_process_of_the_run"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "S16-receiver-bounds",
+        claim: "the independent receiver stays within its caps and its scope's limits under a guest's flood, and counts it (S16 C19/C20)",
+        cases: &[
+            hostile("receiver_plant_a_guest_flood_fails_the_row_and_the_receiver_stays_bounded"),
+            hostile("receiver_plant_without_its_caps_the_same_flood_passes_the_cap"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "WORKLOAD-python",
+        claim: "a real non-Ward workload, a Python package's build and unit tests from the image, runs in the guest and its archive comes back intact",
+        cases: &[
+            hostile("workload_a_python_package_builds_and_its_tests_pass_in_the_guest"),
+            hostile("workload_plant_a_failing_unit_test_fails_the_row"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+    Row {
+        id: "PLANTS-refused",
+        claim: "the executable under test is no test build: it refuses every plant the test build of its revision takes, and the removed and unknown names, with nothing run",
+        cases: &[
+            hostile("plants_the_executable_under_test_refuses_every_test_plant"),
+            hostile("plants_plant_a_test_build_under_test_fails_the_row"),
+        ],
+        pending: None,
+        prerequisites: &[],
+    },
+];
+
+/// The hostile-preview selection check: the launcher a hostile run
+/// started, read from `/proc/PID/exe` while it ran, is `PLAYPEN_BIN`.
+const HOSTILE_SELECTION_CHECK: Case = hostile("hostile_rows_run_the_selected_playpen");
+
 /// How many tests of a suite run at once. Each native case holds one or
 /// two of the 64 subordinate-ID slots, and other suites may share the
 /// host.
 const TEST_THREADS: u32 = 4;
+
+/// How many tests of `suite` run at once: one for the acceptance and
+/// hostile suites (a Bones build, or a microVM, each), else
+/// [`TEST_THREADS`].
+fn test_threads(suite: &str) -> u32 {
+    if suite == ACCEPTANCE || suite == HOSTILE {
+        1
+    } else {
+        TEST_THREADS
+    }
+}
+
+/// What the cases of `suite` need on the host.
+fn host_prerequisites(suite: &str) -> &'static [&'static str] {
+    if suite == HOSTILE {
+        HOSTILE_HOST
+    } else {
+        NATIVE_HOST
+    }
+}
 
 /// The result of one case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -299,10 +484,15 @@ fn row_descriptor(row: &Row) -> Value {
     let mut prerequisites: Vec<&str> = Vec::new();
     if !row.cases.is_empty() {
         prerequisites.push("trusted --source checkout of playpen");
-        for suite in suites(row.cases) {
+        let suites = suites(row.cases);
+        for suite in &suites {
             prerequisites.push(fixture(suite));
         }
-        prerequisites.extend(NATIVE_HOST);
+        for need in suites.iter().flat_map(|s| host_prerequisites(s)) {
+            if !prerequisites.contains(need) {
+                prerequisites.push(need);
+            }
+        }
     }
     prerequisites.extend(row.prerequisites);
     json!({
@@ -321,6 +511,9 @@ fn fixture(suite: &str) -> &'static str {
     match suite {
         "native" => "tests/native.rs in the source",
         ACCEPTANCE => "tests/acceptance.rs in the source",
+        HOSTILE => {
+            "tests/hostile_qualify.rs, tests/hostile_receiver.py and packaging/guest/guest.lock in the source, and its test-plants feature"
+        }
         _ => "the suite's tests/SUITE.rs in the source",
     }
 }
@@ -335,8 +528,8 @@ fn suites(cases: &[Case]) -> Vec<&'static str> {
     suites
 }
 
-fn selection_descriptor() -> Value {
-    json!({"suite": SELECTION_CHECK.suite, "test": SELECTION_CHECK.test})
+fn selection_descriptor(check: Case) -> Value {
+    json!({"suite": check.suite, "test": check.test})
 }
 
 /// `qualify --profile P --list`: the table only. Starts nothing and reads
@@ -348,8 +541,8 @@ pub fn list(profile: Profile, format: Format) -> i32 {
             "{}",
             json!({
                 "profile": profile.name(),
-                "selection_check": selection_descriptor(),
-                "test_threads": TEST_THREADS,
+                "selection_check": selection_descriptor(profile.selection()),
+                "test_threads": profile.test_threads(),
                 "rows": rows,
                 "advice": [],
             })
@@ -603,7 +796,7 @@ impl Identity {
         })?;
         if path.file_name().and_then(|n| n.to_str()) != Some("playpen") {
             return Err(format!(
-                "the executable under test {} is not named playpen; the native tests need that name",
+                "the executable under test {} is not named playpen; the tests need that name",
                 path.display()
             ));
         }
@@ -688,7 +881,22 @@ const DIRTY_PATHS_SHOWN: usize = 20;
 /// tests run from an export of HEAD; `modified` and `dirty_paths` say how
 /// the working tree differs from HEAD (untracked and ignored files
 /// included, except `target/`).
+/// The caller's `PLAYPEN_*` variables, which the tests inherit: tool
+/// overrides (`PLAYPEN_NFT`, `PLAYPEN_PASTA`, `PLAYPEN_NEWUIDMAP`, …) and
+/// settings a release would otherwise decide for itself. Recorded in the
+/// report, and named in its advice, so a qualification made with a
+/// substitute tool does not read as one made without (Mythos F9).
+fn playpen_environment(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> std::collections::BTreeMap<String, String> {
+    vars.into_iter()
+        .map(|(n, v)| (n.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .filter(|(n, _)| n.starts_with("PLAYPEN_"))
+        .collect()
+}
+
 fn driver(
+    threads: u32,
     source: Option<&Path>,
     commit: Option<&str>,
     cache: Option<&Path>,
@@ -697,7 +905,8 @@ fn driver(
     let Some(source) = source else {
         return json!({"source": null, "revision": null, "tested": null, "export_tree": null,
             "export_dir": null, "build_cache": null, "toolchain_config": null, "modified": null,
-            "dirty_paths": [], "dirty_count": null, "test_threads": TEST_THREADS});
+            "dirty_paths": [], "dirty_count": null, "test_threads": threads,
+            "environment": playpen_environment(std::env::vars_os())});
     };
     let revision = commit.map(str::to_owned);
     let tree = mirror.map(|m| m.tree.clone());
@@ -720,7 +929,8 @@ fn driver(
         "modified": dirty.as_ref().map(|d| !d.is_empty()),
         "dirty_paths": dirty.as_ref().map_or_else(Vec::new, |d| d.iter().take(DIRTY_PATHS_SHOWN).cloned().collect()),
         "dirty_count": dirty.as_ref().map(Vec::len),
-        "test_threads": TEST_THREADS,
+        "test_threads": threads,
+        "environment": playpen_environment(std::env::vars_os()),
     })
 }
 
@@ -730,6 +940,8 @@ fn driver(
 /// a `cargo test` of its own, so one case's failure does not fail the
 /// others, with `--ignored`, against the Bones checkout `bones` at
 /// [`BONES_REVISION`], with `PLAYPEN_ACCEPTANCE_BIN` set to the executable.
+/// Each hostile case boots a microVM and also runs in a `cargo test` of its
+/// own: a case that fails, or cannot run on the host, fails only itself.
 fn run_suite(
     export: &Export,
     exe: &Path,
@@ -738,7 +950,7 @@ fn run_suite(
     cases: &[&str],
     apparmor: &TestLabel,
 ) -> Vec<(CaseStatus, String)> {
-    if suite == ACCEPTANCE {
+    if suite == ACCEPTANCE || suite == HOSTILE {
         cases
             .iter()
             .flat_map(|case| cargo_test(export, exe, bones, suite, &[case], apparmor))
@@ -773,7 +985,13 @@ fn cargo_test(
         .env("CARGO_TARGET_DIR", &export.build)
         .args(["test", "--locked", "--offline", "--manifest-path"])
         .arg(export.dir.join("Cargo.toml"))
-        .args(["--test", suite, "--", "--exact", "--show-output"]);
+        .args(["--test", suite]);
+    if suite == HOSTILE {
+        // Its planted cases run a playpen with the test plants, which no
+        // other build takes (Cargo.toml, `test-plants`).
+        cmd.args(["--features", "test-plants"]);
+    }
+    cmd.args(["--", "--exact", "--show-output"]);
     if suite == ACCEPTANCE {
         cmd.env("PLAYPEN_ACCEPTANCE_BIN", exe)
             .env("PLAYPEN_ACCEPTANCE_BONES_REVISION", BONES_REVISION)
@@ -783,7 +1001,7 @@ fn cargo_test(
             None => cmd.env_remove("PLAYPEN_ACCEPTANCE_BONES"),
         };
     } else {
-        cmd.arg(format!("--test-threads={TEST_THREADS}"));
+        cmd.arg(format!("--test-threads={}", test_threads(suite)));
     }
     let output = cmd.args(cases).current_dir(&export.dir).output();
     match output {
@@ -1433,6 +1651,68 @@ struct Export {
     /// The cargo target directory the tests build in: a cache, not input.
     build: PathBuf,
     revision: String,
+    /// Held from before the first cargo call in `build` until the export
+    /// is dropped, after the last test ran.
+    _lock: BuildLock,
+}
+
+/// The name of the lock file in the build cache.
+const BUILD_LOCK: &str = ".playpen-qualify.lock";
+
+/// An exclusive `flock` on [`BUILD_LOCK`] in a build cache, held while one
+/// qualify run builds and runs its tests there, so two overlapping runs
+/// never build into, or run the tests of, the same directory at once
+/// (Mythos F3: one could run the other's test binaries). A second run
+/// waits for the first, and says so. Released when dropped, or when the
+/// process ends.
+struct BuildLock {
+    _file: std::fs::File,
+}
+
+impl BuildLock {
+    fn acquire(build: &Path) -> Result<Self, Refusal> {
+        Self::acquire_with(build, || {
+            sayln!(
+                "playpen: qualify: another qualify run is using the build cache {}; waiting for it to end",
+                build.display()
+            );
+        })
+    }
+
+    /// As [`BuildLock::acquire`], calling `waiting` once if the lock is
+    /// held.
+    fn acquire_with(build: &Path, waiting: impl FnOnce()) -> Result<Self, Refusal> {
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let failed = |what: &str, e: std::io::Error| {
+            refuse(
+                "export-failed",
+                format!("cannot {what} the build cache's lock in {}: {e}", build.display()),
+            )
+        };
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(build)
+            .map_err(|e| failed("make", e))?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(build.join(BUILD_LOCK))
+            .map_err(|e| failed("open", e))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                waiting();
+                file.lock().map_err(|e| failed("take", e))?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(failed("take", e)),
+        }
+        Ok(Self { _file: file })
+    }
 }
 
 impl Drop for Export {
@@ -1826,12 +2106,15 @@ impl Export {
             "ls-tree",
         )?)?;
         mirror.check_listing(&files)?;
+        let build = cache.join("build");
+        let lock = BuildLock::acquire(&build)?;
         let dir = private_dir(cache, "src")?;
         // From here on Drop removes the directory.
         let export = Self {
             dir,
-            build: cache.join("build"),
+            build,
             revision: mirror.commit.clone(),
+            _lock: lock,
         };
         export.extract(mirror, &files)?;
         export.check(mirror, &files)?;
@@ -2160,6 +2443,9 @@ fn missing_input(export: &Export, suite: &str) -> Option<String> {
     if export.dir.join("build.rs").exists() {
         inputs.push("build.rs");
     }
+    if suite == HOSTILE {
+        inputs.extend(["tests/hostile_receiver.py", "packaging/guest/guest.lock"]);
+    }
     inputs
         .into_iter()
         .find(|input| !export.dir.join(input).is_file())
@@ -2274,6 +2560,7 @@ fn suite_outcome(
 
 /// Runs every implemented row's cases, and the selection check, by suite.
 fn execute(
+    check: Case,
     rows: &[Row],
     export: Option<&Result<Export, Refusal>>,
     bones: Option<&Path>,
@@ -2286,7 +2573,7 @@ fn execute(
     // report its path, commit, working-tree differences and digest.
     let bones = bones.map(|b| std::path::absolute(b).unwrap_or_else(|_| b.to_path_buf()));
     let bones = bones.as_deref();
-    let mut all: Vec<Case> = vec![SELECTION_CHECK];
+    let mut all: Vec<Case> = vec![check];
     for row in rows {
         all.extend(row.cases.iter().copied());
     }
@@ -2323,7 +2610,7 @@ fn execute(
             detail,
         }
     };
-    let mut selection = confirm_selection(case_result(&SELECTION_CHECK), exe, &identity.dev_ino());
+    let mut selection = confirm_selection(case_result(&check), exe, &identity.dev_ino());
     // The file must still be what was hashed after the last suite, and
     // watched all along.
     if let Some(why) = export.and_then(|_| identity.drift()) {
@@ -2414,14 +2701,14 @@ fn row_detail(row: &Row, status: RowStatus, results: &[CaseResult]) -> String {
     }
 }
 
-/// The selection check compares the launcher the native tests started with
+/// The selection check compares the launcher its suite's tests started with
 /// `PLAYPEN_BIN`; it passes here only when the playpen it saw run is the
 /// file under test: the path, and the device and inode, it printed.
 fn confirm_selection(mut check: CaseResult, exe: &Path, dev_ino: &str) -> CaseResult {
     if check.status != CaseStatus::Passed {
         return check;
     }
-    if let Some(why) = selection_mismatch(&check.detail, exe, dev_ino, "the native tests") {
+    if let Some(why) = selection_mismatch(&check.detail, exe, dev_ino, "the tests") {
         check.status = CaseStatus::Failed;
         check.detail = why;
     }
@@ -2486,6 +2773,42 @@ fn advise_pending(rows: &[RowResult], advice: &mut Vec<Value>) {
     }
 }
 
+/// What the driver record says the tests did not run as given: from HEAD
+/// rather than a modified working tree, and with the caller's `PLAYPEN_*`
+/// variables ([`playpen_environment`]).
+fn driver_advice(driver: &Value, advice: &mut Vec<Value>) {
+    if driver["modified"] == true {
+        push_advice(
+            advice,
+            "modified-source",
+            &format!(
+                "the working tree of {} differs from HEAD in {} paths; the tests ran from HEAD ({}), not from those changes",
+                driver["source"].as_str().unwrap_or_default(),
+                driver["dirty_count"],
+                driver["revision"].as_str().unwrap_or("unknown")
+            ),
+        );
+    }
+    let Some(vars) = driver["environment"].as_object() else {
+        return;
+    };
+    if vars.is_empty() {
+        return;
+    }
+    let named: Vec<String> = vars
+        .iter()
+        .map(|(n, v)| format!("{n}={}", v.as_str().unwrap_or_default()))
+        .collect();
+    push_advice(
+        advice,
+        "environment-overrides",
+        &format!(
+            "the tests ran with the caller's {}: the result holds with those tools and settings, not with the ones playpen finds by itself",
+            named.join(", ")
+        ),
+    );
+}
+
 fn push_advice(advice: &mut Vec<Value>, kind: &str, message: &str) {
     let entry = json!({"type": kind, "message": message});
     if !advice.contains(&entry) {
@@ -2546,6 +2869,7 @@ pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format
             Mirror::new(source, commit.clone(), cache)
         });
     let mut driver = driver(
+        profile.test_threads(),
         source.as_deref(),
         commit
             .as_ref()
@@ -2568,6 +2892,7 @@ pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format
     let apparmor = host_apparmor();
     driver["apparmor"] = apparmor.report;
     let (selection, rows) = execute(
+        profile.selection(),
         profile.rows(),
         export.as_ref(),
         bones,
@@ -2577,18 +2902,7 @@ pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format
     );
     drop(export);
     drop(mirror);
-    if driver["modified"] == true {
-        push_advice(
-            &mut advice,
-            "modified-source",
-            &format!(
-                "the working tree of {} differs from HEAD in {} paths; the tests ran from HEAD ({}), not from those changes",
-                driver["source"].as_str().unwrap_or_default(),
-                driver["dirty_count"],
-                driver["revision"].as_str().unwrap_or("unknown")
-            ),
-        );
-    }
+    driver_advice(&driver, &mut advice);
     let statuses: Vec<RowStatus> = rows.iter().map(|r| r.status).collect();
     let ok = profile_ok(selection.status, &statuses);
     advise_pending(&rows, &mut advice);
@@ -2698,7 +3012,10 @@ fn print_text(
     if driver["source"].is_null() {
         outln!("driver: none (no --source)");
     } else {
-        outln!("driver: tests from {source} at {revision}, {TEST_THREADS} at a time");
+        outln!(
+            "driver: tests from {source} at {revision}, {} at a time",
+            profile.test_threads()
+        );
         if driver["modified"] == true {
             let paths: Vec<&str> = driver["dirty_paths"]
                 .as_array()
@@ -2757,11 +3074,13 @@ fn print_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        CaseResult, CaseStatus, NATIVE_ROWS, Profile, RowStatus, SELECTION_CHECK, TestLabel,
-        classify, confirm_selection, profile_ok, row_descriptor, row_status, safe_path, test_label,
+        BuildLock, CaseResult, CaseStatus, HOSTILE_ROWS, NATIVE_ROWS, Profile, RowStatus, SELECTION_CHECK,
+        TestLabel, classify, confirm_selection, profile_ok, row_descriptor, row_status, safe_path,
+        test_label,
     };
     use proptest::prelude::*;
     use std::path::Path;
+    use std::time::Duration;
 
     use CaseStatus::{Failed, Ignored, NotRun, Passed, Skipped, Unsupported, Unverified};
 
@@ -2879,6 +3198,129 @@ mod tests {
             assert!(!row.cases.contains(&SELECTION_CHECK), "{}", row.id);
         }
         assert_eq!(Profile::Native.rows().len(), NATIVE_ROWS.len());
+    }
+
+    /// Every `PLAYPEN_*` variable of the caller, and nothing else, is what
+    /// the report records as the tests' environment (Mythos F9).
+    #[test]
+    fn the_report_records_every_playpen_variable_of_the_caller() {
+        let vars = [
+            ("PLAYPEN_NFT", "/opt/other/nft"),
+            ("PATH", "/usr/bin"),
+            ("PLAYPEN_PASTA", "/tmp/pasta"),
+            ("XPLAYPEN_NFT", "x"),
+            ("PLAYPEN_NEWUIDMAP", "/tmp/newuidmap"),
+        ]
+        .map(|(n, v)| (n.into(), v.into()));
+        let got = super::playpen_environment(vars);
+        let want: Vec<(&str, &str)> = vec![
+            ("PLAYPEN_NEWUIDMAP", "/tmp/newuidmap"),
+            ("PLAYPEN_NFT", "/opt/other/nft"),
+            ("PLAYPEN_PASTA", "/tmp/pasta"),
+        ];
+        assert_eq!(
+            got.iter()
+                .map(|(n, v)| (n.as_str(), v.as_str()))
+                .collect::<Vec<_>>(),
+            want
+        );
+    }
+
+    /// Two qualify runs never use one build cache at once (Mythos F3): a
+    /// second run's lock on the same build directory waits, and says so,
+    /// until the first run's is dropped.
+    #[test]
+    fn a_second_run_waits_for_the_build_cache_lock() {
+        use std::sync::mpsc;
+        let build = std::env::temp_dir().join(format!(
+            "playpen-qualify-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let first = BuildLock::acquire_with(&build, || panic!("the first run waited"))
+            .unwrap_or_else(|r| panic!("the first lock: {}", r.why));
+        let (tx, rx) = mpsc::channel();
+        let waiting = tx.clone();
+        let second_build = build.clone();
+        let second = std::thread::spawn(move || {
+            let lock = BuildLock::acquire_with(&second_build, move || {
+                waiting.send("waiting").expect("send");
+            })
+            .unwrap_or_else(|r| panic!("the second lock: {}", r.why));
+            tx.send("held").expect("send");
+            drop(lock);
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("waiting"));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the second run took the lock while the first held it"
+        );
+        drop(first);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("held"));
+        second.join().expect("the second run");
+        let _ = std::fs::remove_dir_all(&build);
+    }
+
+    /// The hostile-preview table: its rows, each case a test of
+    /// `tests/hostile_qualify.rs`, and every row but the host check with a
+    /// plant case, which passes only when the row's checks catch its fault.
+    #[test]
+    fn the_hostile_table_names_its_tests_and_every_row_has_a_plant() {
+        const SOURCE: &str = include_str!("../../tests/hostile_qualify.rs");
+        let ids: Vec<&str> = HOSTILE_ROWS.iter().map(|r| r.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "HOST-kvm",
+                "NET-01-ipv4",
+                "NET-05",
+                "VM-03",
+                "VM-04",
+                "VM-05",
+                "S16-jail-teardown",
+                "S16-receiver-bounds",
+                "WORKLOAD-python",
+                "PLANTS-refused",
+            ]
+        );
+        let check = Profile::HostilePreview.selection();
+        let mut named = vec![check.test];
+        for row in HOSTILE_ROWS {
+            assert!(!row.cases.is_empty(), "{}", row.id);
+            assert!(row.pending.is_none(), "{}", row.id);
+            assert!(!row.cases.contains(&check), "{}", row.id);
+            assert!(
+                row.id == "HOST-kvm" || row.cases.iter().any(|c| c.test.contains("_plant_")),
+                "{} has no plant",
+                row.id
+            );
+            for case in row.cases {
+                assert_eq!(case.suite, super::HOSTILE, "{}", case.test);
+                assert!(!named.contains(&case.test), "{} twice", case.test);
+                named.push(case.test);
+            }
+        }
+        // Every test of the suite is in the table, and every case is a
+        // test of the suite.
+        let mut tests: Vec<&str> = SOURCE
+            .split("#[test]\n")
+            .skip(1)
+            .filter_map(|t| t.strip_prefix("fn ")?.split('(').next())
+            .collect();
+        tests.sort_unstable();
+        named.sort_unstable();
+        assert_eq!(tests, named);
+        assert_eq!(Profile::HostilePreview.test_threads(), 1);
+        assert_eq!(Profile::Native.test_threads(), super::TEST_THREADS);
+        let listed = row_descriptor(&HOSTILE_ROWS[1]);
+        let needs: Vec<&str> = listed["prerequisites"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert!(needs.iter().any(|n| n.contains("/dev/kvm")), "{needs:?}");
+        assert!(!needs.iter().any(|n| n.contains("Landlock")), "{needs:?}");
     }
 
     #[test]

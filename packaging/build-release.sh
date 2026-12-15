@@ -28,7 +28,8 @@
 # commit time as every mtime, owner 0, gzip without a name or time), and the
 # build paths are remapped out of the binary. Before packing, it runs the
 # binary it just built (`playpen version`, which must name the Cargo
-# version). After packing, it runs packaging/verify-release.sh with the
+# version, and runs it with every hostile test plant value, each of which
+# it must refuse). After packing, it runs packaging/verify-release.sh with the
 # digest it computed and the revision, and prints the digest last.
 #
 # The digest printed here is what a verifier trusts: it comes from this
@@ -109,6 +110,23 @@ chmod 0755 "$stage" "$stage/apparmor"
 # The builder's own binary, run from staging; the verifier never runs it.
 said=$("$stage/playpen" version) || die "the built playpen failed to run 'playpen version'"
 [ "$said" = "playpen $version" ] || die "the built playpen printed '$said', expected 'playpen $version'"
+# A release refuses every hostile test plant: only a test build takes one
+# (bn-3ngg). The refusal comes before anything of a run, and the run gives
+# no --allow, so a build that took a plant would be refused for that
+# instead: it fails this check and still runs nothing. The old NET-05 plant
+# names and a value that is no plant are refused the same way.
+for plant in writable-input keep-vsock-dir kill-vmm unreadable-proc unreadable-mountinfo \
+    no-netns-link fail-signalfd stall-supervisor mount-export uncapped-channel uncapped-total extra-vm-key \
+    no-cut no-cut-no-end no-such-plant; do
+    if said=$(PLAYPEN_TEST_HOSTILE_PLANT=$plant "$stage/playpen" run --profile hostile-preview \
+        --experimental-hostile-preview -- true 2>&1); then
+        die "the built playpen ran with the test plant $plant"
+    fi
+    case $said in
+    *"PLAYPEN_TEST_HOSTILE_PLANT=\"$plant\" is refused: every test plant exists only in a test build"*) ;;
+    *) die "the built playpen did not refuse the test plant $plant: $said" ;;
+    esac
+done
 
 tarball=$out/$name.tar.gz
 tar --create --directory="$tmp/stage" --sort=name --format=gnu \

@@ -1743,7 +1743,13 @@ runs with the caller's own IDs and groups in the same jail and is labelled
 TAP and the vsock directory belong to the VMM's IDs in subordinate mode,
 and to the caller's (0 in the run's user namespace) in caller-mapped mode;
 the VMM is refused a TAP of the other mode. The jail limits core dumps to
-1 byte (`RLIMIT_CORE` 1, so a piped core handler never runs).
+1 byte (`RLIMIT_CORE` 1, so a piped core handler never runs). Once its
+Landlock domain and system call filter are in place, and before the VMM
+runs, the jail checks both as the VMM's IDs: a regular file made in the
+vsock directory must be refused by Landlock (`EACCES`), and
+`TUNSETPERSIST` by the filter (`EPERM`). The jail starts no VMM
+otherwise, and the run fails with what the check saw;
+`hostile.vmm_jail_checked` records `landlock EACCES tunsetpersist EPERM`.
 
 **What the guest has.** 512 MiB and 2 vCPUs. The VMM's leaf has
 `memory.max` 768 MiB and `pids.max` 128. Every drive is read-only and bound read-only:
@@ -1808,7 +1814,13 @@ GUEST_PATH` (absolute, at most 4) declares an artifact; it needs
 `--artifacts DIR`, a new directory, which then holds `stdout`, `stderr`,
 `serial.log` and `exports/INDEX.bin`. The host keeps an export only when
 it got exactly the size the guest declared, and reports the guest's claim
-apart from the size and SHA-256 it measured (`hostile.channel`).
+apart from the size and SHA-256 it measured (`hostile.channel`). When
+the receiver closes the guest's control connection before DONE (an
+overflow, a bad frame, a timeout) or the guest ends it, the guest can no
+longer report, so playpen ends the VMM at once (its leaf killed) and the
+run fails, instead of waiting for the guest's command to end on its own.
+So it does when the receiver itself ends while the VMM runs (it failed or
+was killed), since nothing then takes the guest's output (bn-3ngg).
 
 **Teardown.** After the VMM exits, playpen checks that the VMM's leaf is
 empty, waiting at most 5 s, then kills what is left and waits again. Then the TAP, the receiver's leaf and
@@ -1831,7 +1843,7 @@ untrusted. `hostile` holds `profile` (`"hostile-preview"`), `label`
 (`"experimental"`), `observation` (`"outer boundary"`: every measurement in
 the record is the host's), `not_assessed` (`["guest_process_attribution",
 "ipv6", "inbound"]`), `kvm` (the `/dev/kvm` mode and why),
-`vmm_host_ids`, `firecracker`, `images` (name, path, pin, and the SHA-256
+`vmm_host_ids`, `vmm_jail_checked`, `firecracker`, `images` (name, path, pin, and the SHA-256
 before and after: the kernel, the root image, Firecracker, the input and
 request images), `channel` (the receiver's counts, the guest's claims in
 `guest`, the streams, exports and serial log's counters as the host
@@ -2167,6 +2179,8 @@ playpen qualify --list [--format text|pretty|json]
 playpen qualify [--source TRUSTED_PATH] [--require SCENARIO]... [--format text|pretty|json]
 playpen qualify --profile native --list [--format text|pretty|json]
 playpen qualify --profile native [--source TRUSTED_PATH] [--bones PATH] [--format text|pretty|json]
+playpen qualify --profile hostile-preview --list [--format text|pretty|json]
+playpen qualify --profile hostile-preview [--source TRUSTED_PATH] [--format text|pretty|json]
 ```
 
 `--list` prints the scenario catalog and prerequisites without executing checks.
@@ -2419,7 +2433,9 @@ rev-parse C^{tree}`), `export_dir` (null when no export was made),
 `build_cache`, `toolchain_config` (the `path` and `sha256` of each of
 `CARGO_HOME/config` and `config.toml` that exists, for information),
 `modified`, `dirty_paths`,
-`dirty_count`, `test_threads` and `apparmor`: `restricts_userns` (the
+`dirty_count`, `test_threads`, `environment` (every `PLAYPEN_*` variable
+of the caller's, which the tests inherit, name and value) and
+`apparmor`: `restricts_userns` (the
 setting above, null when absent), `label` (qualify's own AppArmor
 profile, null when unreadable), `test_profile` ("playpen-qualify") and
 `test_profile_state`: "not needed", "loaded", "not loaded" or
@@ -2430,7 +2446,10 @@ files other than `target/` (`git status --ignored=matching
 --untracked-files=all`). When the working tree differs, advice of type
 `modified-source` says "the working tree differs from HEAD in N paths; the
 tests ran from HEAD, not from those changes". It does not fail the
-profile. Each row has `id`,
+profile. When `environment` is not empty, advice of type
+`environment-overrides` names its variables: the result holds with those
+tools and settings (a substitute `nft` or `pasta`, say), not with the ones
+playpen finds by itself. Each row has `id`,
 `claim`, `required`, `implementation`, `pending` (the bone that adds its
 cases), `evidence`, `prerequisites` and `cases`, as `--list` prints them,
 then `status`, `detail` and `results`, one per case. Advice of type
@@ -2441,6 +2460,50 @@ missing.
 with `selection_check` and `test_threads`. It starts no process and reads
 no file. An executable not named `playpen` exits 1 before anything runs;
 an invalid `--source` exits 2.
+
+qualify holds an exclusive `flock` on `.playpen-qualify.lock` in the build
+cache from before its first cargo call there until its last test ran. A
+second qualify meanwhile says that it waits, and waits, so two runs never
+build into the cache at once or run each other's tests.
+
+#### Hostile-preview qualification
+
+`--profile hostile-preview` runs the rows a release of the experimental
+hostile preview requires (docs/sandbox-plan.md §19.2, §14.18) the same way,
+from `tests/hostile_qualify.rs` of the `--source` checkout's HEAD, built
+with `--features test-plants`, each case in a `cargo test` of its own and
+one microVM at a time. The rows are `HOST-kvm`, `NET-01-ipv4`, `NET-05`,
+`VM-03`, `VM-04`, `VM-05`, `S16-jail-teardown`, `S16-receiver-bounds`,
+`WORKLOAD-python` and `PLANTS-refused`; `--list` prints each with its
+claim and cases. Every row but `HOST-kvm` has a plant case that passes
+only when the row's own checks catch the fault it plants. The selection
+check reads the launcher's `/proc/PID/exe` and inode while a hostile run is
+under way.
+
+Each case first checks the host: `/dev/kvm` opens for reading and writing
+and answers `KVM_GET_API_VERSION` with 12, `playpen doctor`'s hostile line
+names the subordinate VMM, the guest images match their pins, a systemd
+user manager can set a user scope's limits, and `systemd-run`,
+`systemctl`, `prlimit`, `pasta`, `unshare` and `/usr/bin/python3` are
+present. A case whose check fails reports `missing prerequisite:`, so its
+row is `unsupported`, never passed, and the profile fails.
+`PLAYPEN_QUALIFY_KVM` names a device for that check in place of
+`/dev/kvm`: with `PLAYPEN_QUALIFY_KVM=/dev/null` the selection check and
+the eight rows that boot a guest are unsupported; `HOST-kvm` and
+`PLANTS-refused`, which boot none, pass but are incomplete, since no
+selection check ran; and qualify exits 1.
+
+The cases run the executable under test (`PLAYPEN_BIN`), except these,
+which run the test build of the same revision that cargo builds in the
+export: the cases that set `PLAYPEN_TEST_HOSTILE_PLANT` (VM-03's
+`uncapped-channel`, `uncapped-total` and `mount-export`, VM-04's `keep-vsock-dir` and VM-05's
+`extra-vm-key`), and `PLANTS-refused`'s plant. Each names the executable
+it ran in its `detail`. `PLANTS-refused` passes only when the executable
+under test refuses, as only a test build's and with nothing run, every
+plant that the test build of its revision takes (it reads the list from
+that build's refusal of an unknown value), and `no-cut`, `no-cut-no-end`
+and an unknown name. A test build installed in place of the release
+therefore fails the profile.
 
 Read qualification as evidence for the named host scenarios only. The
 ordinary Rust unit and integration tests remain useful on constrained hosts,
@@ -3033,7 +3096,26 @@ Not part of the stable interface, hidden from `--help`:
   (each reported not cleaned), and `fail-signalfd` makes the signalfd for
   the stop signals with the descriptor limit lowered so the call fails
   (refused before anything starts, and cleaned), and `stall-supervisor`
-  makes the supervisor stage stop answering at the cut. Any other value is refused.
+  makes the supervisor stage stop answering at the cut. The qualify rows'
+  plants (bn-3ngg) remove a defence: `mount-export` bind-mounts the
+  guest's output in the run's mount
+  namespace, `uncapped-channel` lifts the channel's connection caps,
+  `uncapped-total` lifts only its cap on connections in a run, and
+  `extra-vm-key` adds an `mmds-config` key to the VM config (refused before
+  boot). Every plant exists only in a test build, one built with the cargo
+  feature `test-plants`: any other build, the default `cargo build` and
+  `cargo run` and the release among them, refuses every value, named,
+  before anything of the host is decided, whatever the grants, so an
+  inherited value can neither weaken a real run nor leave anything behind,
+  and `packaging/build-release.sh` checks that its build does. In a test
+  build each records a planted fault, so such a run fails, and the four
+  that remove a defence are refused unless every grant lies in
+  198.51.100.0/24 (TEST-NET-2). The `qualify` rows build their planted
+  cases' playpen with the feature, from the revision they qualify. No build
+  has a plant that skips the cut or the approval's end: a test build is a
+  standalone executable too, and NET-05's plants judge a defended run as if
+  its cut came late instead. A test build refuses any other value, and
+  names the plants it takes.
 - `run --pass-recheck-ms MS` re-reads the pass every `MS` milliseconds
   instead of every 2 seconds. Clamped to 50 ms .. 2 s, so it can only make
   the re-read more frequent. Used by the tests.

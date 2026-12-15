@@ -231,6 +231,153 @@ fn without_the_opt_in_the_profile_is_refused_naming_it() {
     assert!(r.get("hostile").is_none(), "{r}");
 }
 
+/// Every plant value (`PLAYPEN_TEST_HOSTILE_PLANT`), and what is no plant,
+/// is refused, with nothing run, on any grant, by a build without the
+/// `test-plants` feature, as `cargo build`, `cargo run` and this suite's
+/// default build make it (bn-3ngg F8: no plant, whether it weakens a
+/// defence or leaves state behind, is reachable in a shipped build).
+#[test]
+#[cfg_attr(
+    feature = "test-plants",
+    ignore = "this build has the test plants; the refusal is a default build's"
+)]
+fn a_default_build_refuses_every_plant() {
+    let dir = scratch("plant-default");
+    for plant in [
+        "writable-input",
+        "keep-vsock-dir",
+        "kill-vmm",
+        "unreadable-proc",
+        "unreadable-mountinfo",
+        "no-netns-link",
+        "fail-signalfd",
+        "stall-supervisor",
+        "mount-export",
+        "uncapped-channel",
+        "uncapped-total",
+        "extra-vm-key",
+        "no-such-plant",
+    ] {
+        let r = dir.join(format!("{plant}.json"));
+        let out = playpen(
+            &dir,
+            &[
+                "--experimental-hostile-preview",
+                "--allow",
+                "198.51.100.7:80/tcp",
+                "--report",
+                r.to_str().expect("utf-8"),
+                "--",
+                "true",
+            ],
+            Some(plant),
+        )
+        .output()
+        .expect("playpen");
+        assert_eq!(out.status.code(), Some(2), "{plant}: {}", show(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "PLAYPEN_TEST_HOSTILE_PLANT={plant:?} is refused: every test plant exists only in a test build"
+            )) && stderr.contains("nothing was run"),
+            "{plant}: {stderr}"
+        );
+        let r = report(&r);
+        assert_eq!(r["outcome"], "refused", "{plant}: {r}");
+        assert!(r.get("hostile").is_none(), "{plant}: {r}");
+    }
+}
+
+/// No build, a test build included, takes a plant that skips the cut or
+/// the approval's end (review cr-xx0e0y): with a grant inside TEST-NET-2,
+/// where a test build takes its plants, `no-cut` and `no-cut-no-end` are
+/// refused with nothing run: as unknown values in a test build, and as
+/// every value is in any other.
+#[test]
+fn no_build_takes_a_plant_that_skips_the_cut() {
+    let dir = scratch("plant-no-cut");
+    for plant in ["no-cut", "no-cut-no-end"] {
+        let r = dir.join(format!("{plant}.json"));
+        let out = playpen(
+            &dir,
+            &[
+                "--experimental-hostile-preview",
+                "--allow",
+                "198.51.100.7:80/tcp",
+                "--report",
+                r.to_str().expect("utf-8"),
+                "--",
+                "true",
+            ],
+            Some(plant),
+        )
+        .output()
+        .expect("playpen");
+        assert_eq!(out.status.code(), Some(2), "{plant}: {}", show(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let refused = if cfg!(feature = "test-plants") {
+            stderr.contains("PLAYPEN_TEST_HOSTILE_PLANT takes only") && !stderr.contains("no-cut")
+        } else {
+            stderr.contains("exists only in a test build")
+        };
+        assert!(
+            refused && stderr.contains("nothing was run"),
+            "{plant}: {stderr}"
+        );
+        let r = report(&r);
+        assert_eq!(r["outcome"], "refused", "{plant}: {r}");
+        assert!(r.get("hostile").is_none(), "{plant}: {r}");
+    }
+}
+
+/// In a build with the `test-plants` feature, a plant that removes a
+/// defence is also refused, with nothing run, when a grant lies outside
+/// TEST-NET-2 (bn-3ngg).
+#[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
+fn a_plant_that_removes_a_defence_is_refused_for_a_grant_outside_test_net_2() {
+    let dir = scratch("plant-refused");
+    for plant in [
+        "mount-export",
+        "uncapped-channel",
+        "uncapped-total",
+        "extra-vm-key",
+    ] {
+        let r = dir.join(format!("{plant}.json"));
+        let out = playpen(
+            &dir,
+            &[
+                "--experimental-hostile-preview",
+                "--allow",
+                "198.51.100.7:80/tcp",
+                "--allow",
+                "203.0.113.5:443/tcp",
+                "--report",
+                r.to_str().expect("utf-8"),
+                "--",
+                "true",
+            ],
+            Some(plant),
+        )
+        .output()
+        .expect("playpen");
+        assert_eq!(out.status.code(), Some(2), "{plant}: {}", show(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("TEST-NET-2")
+                && stderr.contains("203.0.113.5/32")
+                && stderr.contains("nothing was run"),
+            "{plant}: {stderr}"
+        );
+        let r = report(&r);
+        assert_eq!(r["outcome"], "refused", "{plant}: {r}");
+        assert!(r.get("hostile").is_none(), "{plant}: {r}");
+    }
+}
+
 /// The positive run: Python reaches the approved destination and is
 /// refused a second (a real listener too, which takes no connection), reads
 /// its read-only input, writes an artifact that comes back, and the run
@@ -874,6 +1021,10 @@ fn c07_expiry_during_a_stream_cuts_it_and_no_data_crosses_after() {
 
 /// A writable input drive is refused before boot: no VMM ran.
 #[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
 fn a_writable_input_drive_is_refused_before_boot() {
     if !images_or_skip() {
         return;
@@ -919,6 +1070,10 @@ fn a_writable_input_drive_is_refused_before_boot() {
 
 /// A teardown that leaves the vsock directory is reported not cleaned.
 #[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
 fn a_teardown_that_leaves_the_vsock_directory_is_reported_not_cleaned() {
     if !images_or_skip() {
         return;
@@ -972,6 +1127,10 @@ fn a_teardown_that_leaves_the_vsock_directory_is_reported_not_cleaned() {
 /// VM-04: the VMM killed mid-run is reported failed, and the run is
 /// cleaned up.
 #[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
 fn a_vmm_killed_mid_run_is_reported_failed_and_cleaned_up() {
     if !images_or_skip() {
         return;
@@ -1095,6 +1254,10 @@ fn a_workspace_that_is_or_holds_the_home_or_the_cache_is_refused_before_anything
 /// th-3ezj3s: a teardown whose process or mount scan could not run is not
 /// reported clean.
 #[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
 fn a_teardown_whose_scans_could_not_run_is_not_reported_clean() {
     if !images_or_skip() {
         return;
@@ -1150,6 +1313,10 @@ fn a_teardown_whose_scans_could_not_run_is_not_reported_clean() {
 /// the run is refused before anything starts and cleaned up; without the
 /// fd the stop signals would stay blocked and could never cut the gate.
 #[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
 fn a_run_whose_stop_signals_cannot_be_watched_is_refused_and_cleaned() {
     if !images_or_skip() {
         return;
@@ -1467,6 +1634,10 @@ fn a_cut_whose_nft_leaves_its_pipe_held_does_not_block_the_run() {
 /// the run failed and not cleaned. Bounds: VMM gone within 0.9 s, playpen
 /// exited within 20 s of the stop.
 #[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
 fn a_supervisor_that_stops_answering_does_not_hold_playpen() {
     if !images_or_skip() {
         return;

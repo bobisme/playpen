@@ -42,6 +42,14 @@ flate2 = { version = "1.1.11", default-features = false, features = ["rust_backe
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 
+[features]
+# Every hostile test plant (PLAYPEN_TEST_HOSTILE_PLANT; src/hostile.rs
+# Plant::parse) exists only in a build that names this feature: a default
+# build, `cargo run` and the release refuse every value. `qualify --profile
+# hostile-preview` builds its planted cases' playpen with it, and
+# tests/hostile.rs runs its plant cases only with it (bn-3ngg).
+test-plants = []
+
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
@@ -106,3 +114,10 @@ harness = false
 [[test]]
 name = "guest_reboot"
 harness = false
+
+# The hostile-preview qualify rows (bn-3ngg): their planted cases need a
+# playpen built with the test plants, so the suite builds only with
+# --features test-plants, as qualify runs it.
+[[test]]
+name = "hostile_qualify"
+required-features = ["test-plants"]

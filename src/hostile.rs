@@ -184,6 +184,19 @@ pub enum Plant {
     FailSignalfd,
     /// S stops answering at the cut: it neither cuts nor reports.
     StallSupervisor,
+    /// S bind-mounts the guest's output directory onto itself in the
+    /// run's mount namespace (VM-03's host-mount plant).
+    MountExport,
+    /// The receiver serves with no cap on open or accepted connections
+    /// (VM-03's bound plant).
+    UncappedChannel,
+    /// The receiver serves with no cap on the connections it accepts in a
+    /// run, its open cap kept (VM-03's lifetime-cap plant, review
+    /// cr-xx0e0y th-3k24x3).
+    UncappedTotal,
+    /// The VM config gets an `mmds-config` key, which the check before
+    /// boot must refuse (VM-05's plant).
+    ExtraVmKey,
 }
 
 /// What [`Plant::UnreadableProc`] and [`Plant::UnreadableMountinfo`] read.
@@ -196,25 +209,126 @@ impl Plant {
     /// From [`PLANT_VAR`].
     ///
     /// # Errors
-    /// On a value it does not know.
+    /// On a value it does not know, and, in a release build, on a plant
+    /// that removes a defence (see [`Plant::parse`]).
     pub fn from_env() -> Result<Self, String> {
-        match std::env::var_os(PLANT_VAR)
-            .as_deref()
-            .map(std::ffi::OsStr::to_str)
-        {
-            None => Ok(Self::None),
-            Some(Some("writable-input")) => Ok(Self::WritableInput),
-            Some(Some("keep-vsock-dir")) => Ok(Self::KeepVsockDir),
-            Some(Some("kill-vmm")) => Ok(Self::KillVmm),
-            Some(Some("unreadable-proc")) => Ok(Self::UnreadableProc),
-            Some(Some("unreadable-mountinfo")) => Ok(Self::UnreadableMountinfo),
-            Some(Some("no-netns-link")) => Ok(Self::NoNetnsLink),
-            Some(Some("fail-signalfd")) => Ok(Self::FailSignalfd),
-            Some(Some("stall-supervisor")) => Ok(Self::StallSupervisor),
-            Some(_) => Err(format!(
-                "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd or stall-supervisor"
-            )),
+        std::env::var_os(PLANT_VAR).map_or(Ok(Self::None), |v| {
+            Self::parse(v.to_str().unwrap_or_default(), TEST_BUILD)
+        })
+    }
+
+    /// The plant `value` names. Every plant exists only in a test build
+    /// (`test_build`, [`TEST_BUILD`] in [`Plant::from_env`]: the
+    /// `test-plants` feature): any other binary refuses every value, known
+    /// or not, before anything starts and whatever the run's grants, so a
+    /// value a real invocation inherits can neither weaken a defence nor
+    /// leave state behind (bn-3ngg). No plant skips the cut or the
+    /// approval's end in any build: NET-05's plants judge a defended run as
+    /// if its cut came late (`tests/hostile_qualify.rs`). The qualify rows
+    /// run their plants on a test build of the revision they qualify.
+    ///
+    /// # Errors
+    /// On any value outside a test build; in one, on a value it does not
+    /// know.
+    pub fn parse(value: &str, test_build: bool) -> Result<Self, String> {
+        if !test_build {
+            return Err(format!(
+                "{PLANT_VAR}={value:?} is refused: every test plant exists only in a test build of playpen (the test-plants feature), not in this one"
+            ));
         }
+        let plant = match value {
+            "writable-input" => Self::WritableInput,
+            "keep-vsock-dir" => Self::KeepVsockDir,
+            "kill-vmm" => Self::KillVmm,
+            "unreadable-proc" => Self::UnreadableProc,
+            "unreadable-mountinfo" => Self::UnreadableMountinfo,
+            "no-netns-link" => Self::NoNetnsLink,
+            "fail-signalfd" => Self::FailSignalfd,
+            "stall-supervisor" => Self::StallSupervisor,
+            "mount-export" => Self::MountExport,
+            "uncapped-channel" => Self::UncappedChannel,
+            "uncapped-total" => Self::UncappedTotal,
+            "extra-vm-key" => Self::ExtraVmKey,
+            _ => {
+                return Err(format!(
+                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
+                ));
+            }
+        };
+        Ok(plant)
+    }
+
+    /// The failure S records for a plant that removes a defence, so that a
+    /// run with it never passes, whatever else it shows; `None` for the
+    /// plants whose own effect already fails the run.
+    #[must_use]
+    pub const fn failure(self) -> Option<&'static str> {
+        match self {
+            Self::MountExport => {
+                Some("planted fault mount-export: the guest's output was bind-mounted")
+            }
+            Self::UncappedChannel => {
+                Some("planted fault uncapped-channel: the receiver's connection caps were removed")
+            }
+            Self::UncappedTotal => Some(
+                "planted fault uncapped-total: the receiver's cap on connections in a run was removed",
+            ),
+            Self::ExtraVmKey => Some("planted fault extra-vm-key: the VM config has mmds-config"),
+            Self::None
+            | Self::WritableInput
+            | Self::KeepVsockDir
+            | Self::KillVmm
+            | Self::UnreadableProc
+            | Self::UnreadableMountinfo
+            | Self::NoNetnsLink
+            | Self::FailSignalfd
+            | Self::StallSupervisor => None,
+        }
+    }
+
+    /// Why a run with this plant and `approval` is refused, if it is. A
+    /// plant that removes a defence (one with a [`Plant::failure`]), which
+    /// only a test build takes ([`Plant::parse`]), also runs only when
+    /// every grant lies in [`PLANT_NET`].
+    #[must_use]
+    pub fn refusal(self, approval: &Approval) -> Option<String> {
+        let failure = self.failure()?;
+        let outside: Vec<String> = approval
+            .rules()
+            .iter()
+            .filter(|r| !in_plant_net(r.net))
+            .map(|r| format!("{}/{}", r.net.addr(), r.net.prefix()))
+            .collect();
+        (!outside.is_empty()).then(|| {
+            format!(
+                "{PLANT_VAR} is set ({failure}); a plant that removes a defence runs only when every grant is in {}/{} (TEST-NET-2), and {} is not",
+                PLANT_NET.0,
+                PLANT_NET.1,
+                outside.join(", ")
+            )
+        })
+    }
+}
+
+/// Whether this is a test build, one with the `test-plants` feature.
+///
+/// Only a test build takes a plant: a default build, `cargo run` and the
+/// release refuse every value, and packaging/build-release.sh checks that
+/// its release does.
+pub const TEST_BUILD: bool = cfg!(feature = "test-plants");
+
+/// TEST-NET-2 (RFC 5737), the documentation network the hostile tests
+/// grant: on a host it reaches only what a test's pasta mapping makes of
+/// it, so a defence planted away there exposes nothing real.
+pub const PLANT_NET: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 51, 100, 0), 24);
+
+/// Whether all of `net` lies in [`PLANT_NET`].
+fn in_plant_net(net: crate::approval::Net) -> bool {
+    match net.addr() {
+        std::net::IpAddr::V4(a) => {
+            net.prefix() >= PLANT_NET.1 && (u32::from(a) >> 8) == (u32::from(PLANT_NET.0) >> 8)
+        }
+        std::net::IpAddr::V6(_) => false,
     }
 }
 
@@ -680,6 +794,13 @@ pub struct HostileReport {
     /// the caller-mapped VMM.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vmm_host_ids: Option<(u32, u32)>,
+    /// What the VMM's jail saw when it checked its own restrictions, as
+    /// the VMM's own IDs, just before the VMM ran: a file made in the vsock
+    /// directory refused by Landlock, and `TUNSETPERSIST` refused by the
+    /// filter (`landlock EACCES tunsetpersist EPERM`). The jail starts no
+    /// VMM otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vmm_jail_checked: Option<String>,
     /// Firecracker's version.
     pub firecracker: &'static str,
     /// The files the guest reads, and their SHA-256s.
@@ -1144,6 +1265,10 @@ struct SupReport {
     refused_before_boot: Option<String>,
     /// The VMM's exec, wall clock.
     vmm_started_at: Option<f64>,
+    /// What the jail's check of its own restrictions saw before the VMM ran
+    /// (`vmm_jail::Jailed::checked`).
+    #[serde(default)]
+    jail_checked: Option<String>,
     /// Its exit status and when S saw it.
     vmm_exit: Option<i32>,
     vmm_exited_at: Option<f64>,
@@ -1274,6 +1399,9 @@ fn writer_alive(alive: &OwnedFd) -> bool {
 )]
 fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupReport {
     let mut rep = SupReport::default();
+    if let Some(why) = s.plan.plant.failure() {
+        rep.errors.push(why.to_owned());
+    }
     if let Err(e) = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL) {
         rep.errors.push(format!("PR_SET_PDEATHSIG: {e}"));
         return rep;
@@ -1382,12 +1510,23 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
                 break 'run;
             }
         };
+        // The receiver tells S when the guest's control connection ended
+        // before DONE, and closes it when it ends: either way, while the
+        // VMM runs, S then ends the VMM.
+        let (lost_r, lost_w) = match pipe2(OFlag::O_CLOEXEC) {
+            Ok(p) => p,
+            Err(e) => {
+                rep.errors.push(format!("pipe: {e}"));
+                break 'run;
+            }
+        };
         let report_file = s.channel_report.clone();
         let receiver = match fork_checked() {
             Ok(ForkResult::Child) => {
                 drop(serial_w);
                 drop(stop_w);
-                receive(s, listeners, serial_r, stop_r, &report_file)
+                drop(lost_r);
+                receive(s, listeners, serial_r, stop_r, lost_w, &report_file)
             }
             Ok(ForkResult::Parent { child }) => child,
             Err(e) => {
@@ -1398,6 +1537,24 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
         drop(listeners);
         drop(serial_r);
         drop(stop_r);
+        drop(lost_w);
+        if s.plan.plant == Plant::MountExport {
+            // The receiver makes the output directory: the plant waits for
+            // it, at most 10 s.
+            let until = Instant::now() + Duration::from_secs(10);
+            while !s.out.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if let Err(e) = mount(
+                Some(&s.out),
+                &s.out,
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            ) {
+                rep.errors.push(format!("the mount-export plant: {e}"));
+            }
+        }
         // The VMM: its config and jail checked first.
         let args: Vec<OsString> = VMM_ARGS.iter().map(OsString::from).collect();
         let checked = fs::read(&s.config)
@@ -1424,6 +1581,7 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
             }) {
                 Ok(Ok(j)) => {
                     rep.vmm_started_at = Some(wall());
+                    rep.jail_checked = Some(j.checked.clone());
                     write_line(up, "vmm");
                     jailed = Some(j);
                 }
@@ -1436,7 +1594,7 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
         }
         drop(serial_w);
         if let Some(j) = jailed {
-            supervise_vmm(s, j, down, up, &mut rep);
+            supervise_vmm(s, &j, down, up, &lost_r, &mut rep);
             match j.wait() {
                 Ok(code) => rep.vmm_exit = Some(code),
                 Err(e) => rep.errors.push(e),
@@ -1538,13 +1696,44 @@ fn with_serial<T>(serial: &OwnedFd, f: impl FnOnce() -> T) -> Result<T, String> 
     Ok(r)
 }
 
+/// S: the receiver wrote to `lost` (the guest's control connection ended
+/// before DONE, so the guest can no longer report or be answered), or
+/// closed it. The receiver closes it only when it ends, and it is told to
+/// end only after the VMM has (and its leaf is empty), so an end of file
+/// while the VMM runs means it ended early: it failed or was killed, and
+/// nothing takes the guest's output. Either way S ends the VMM and records
+/// why: a guest that cannot report would otherwise keep the run going,
+/// perhaps for ever.
+fn end_on_lost_control(setup: &Setup<'_>, lost: &OwnedFd, rep: &mut SupReport) {
+    let mut byte = [0u8; 1];
+    let why = loop {
+        match read(lost, &mut byte) {
+            Err(Errno::EINTR) => {}
+            Ok(1) => {
+                break "the guest's control connection ended before DONE, so the guest could no longer report".to_owned();
+            }
+            Ok(_) => {
+                break "the receiver ended while the VMM ran, so nothing took the guest's output"
+                    .to_owned();
+            }
+            Err(e) => break format!("the receiver's signal could not be read ({e})"),
+        }
+    };
+    let killed = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1");
+    rep.errors.push(match killed {
+        Ok(()) => format!("{why}: the VMM was ended"),
+        Err(e) => format!("{why}, and the VMM's leaf could not be killed: {e}"),
+    });
+}
+
 /// While the VMM runs: P's requests on `down` (`c` cut, `k` kill the
 /// VMM's leaf), until K, the jail's keeper, ends.
 fn supervise_vmm(
     setup: &Setup<'_>,
-    jailed: crate::vmm_jail::Jailed,
+    jailed: &crate::vmm_jail::Jailed,
     down: &OwnedFd,
     up: &OwnedFd,
+    lost: &OwnedFd,
     rep: &mut SupReport,
 ) {
     let keeper = match crate::hold::watch(jailed.keeper) {
@@ -1556,10 +1745,15 @@ fn supervise_vmm(
         }
     };
     let mut down_open = true;
+    let mut lost_open = true;
     loop {
         let mut fds = vec![PollFd::new(keeper.as_fd(), PollFlags::POLLIN)];
         if down_open {
             fds.push(PollFd::new(down.as_fd(), PollFlags::POLLIN));
+        }
+        let lost_at = fds.len();
+        if lost_open {
+            fds.push(PollFd::new(lost.as_fd(), PollFlags::POLLIN));
         }
         match poll(&mut fds, PollTimeout::NONE) {
             Ok(_) | Err(Errno::EINTR) => {}
@@ -1573,10 +1767,15 @@ fn supervise_vmm(
                 .and_then(PollFd::revents)
                 .is_some_and(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP))
         };
-        let (keeper_ended, asked) = (ready(0), ready(1));
+        let (keeper_ended, asked) = (ready(0), down_open && ready(1));
+        let lost_now = lost_open && ready(lost_at);
         drop(fds);
         if keeper_ended {
             return;
+        }
+        if lost_now {
+            lost_open = false;
+            end_on_lost_control(setup, lost, rep);
         }
         if asked {
             let mut byte = [0u8; 1];
@@ -1634,12 +1833,27 @@ fn receive(
     listeners: Listeners,
     serial: OwnedFd,
     stop: OwnedFd,
+    lost: OwnedFd,
     report_file: &Path,
 ) -> ! {
     let _ = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
-    let code = match guest_channel::join_leaf(&s.rcv_leaf)
-        .and_then(|()| serve_channel(listeners, serial, stop, &s.out, s.declared))
-    {
+    let code = match guest_channel::join_leaf(&s.rcv_leaf).and_then(|()| {
+        let uncapped = Limits {
+            active: 1 << 20,
+            total: 1 << 20,
+            ..Limits::PREVIEW
+        };
+        let uncapped_total = Limits {
+            total: 1 << 20,
+            ..Limits::PREVIEW
+        };
+        let limits = match s.plan.plant {
+            Plant::UncappedChannel => &uncapped,
+            Plant::UncappedTotal => &uncapped_total,
+            _ => &Limits::PREVIEW,
+        };
+        serve_channel(listeners, serial, stop, lost, &s.out, s.declared, limits)
+    }) {
         Ok(report) => serde_json::to_vec(&report)
             .map_or(1, |json| fs::write(report_file, json).map_or(1, |()| 0)),
         Err(e) => {
@@ -1654,18 +1868,21 @@ fn serve_channel(
     listeners: Listeners,
     serial: OwnedFd,
     stop: OwnedFd,
+    lost: OwnedFd,
     out: &Path,
     declared: usize,
+    limits: &Limits,
 ) -> Result<guest_channel::Report, String> {
     guest_channel::serve(
         Channel {
             listeners,
             serial: Some(serial),
             stop,
+            lost: Some(lost),
         },
         out,
         declared,
-        &Limits::PREVIEW,
+        limits,
     )
 }
 
@@ -1932,8 +2149,11 @@ fn prepare(
         access: Access::Read,
     });
     let config = dirs.run.join("vm.json");
-    let text = serde_json::to_vec_pretty(&vm_config(&drives, TAP_NAME))
-        .map_err(|e| format!("the VM config: {e}"))?;
+    let mut vm = vm_config(&drives, TAP_NAME);
+    if plan.plant == Plant::ExtraVmKey {
+        vm["mmds-config"] = serde_json::json!({"network_interfaces": ["eth0"]});
+    }
+    let text = serde_json::to_vec_pretty(&vm).map_err(|e| format!("the VM config: {e}"))?;
     fs::write(&config, text).map_err(|e| format!("cannot write {}: {e}", config.display()))?;
     fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o444))
         .map_err(|e| format!("chmod {}: {e}", config.display()))?;
@@ -2620,6 +2840,7 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
         return l;
     };
     l.started |= sup.vmm_started_at.is_some();
+    report.vmm_jail_checked.clone_from(&sup.jail_checked);
     l.teardown.tap_removed = sup.tap_removed;
     if !sup.tap_removed {
         l.teardown.problems.push("the TAP was not removed".into());
@@ -2697,6 +2918,117 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every plant value, with the plant it names in a test build.
+    const PLANTS: [(&str, Plant); 12] = [
+        ("writable-input", Plant::WritableInput),
+        ("keep-vsock-dir", Plant::KeepVsockDir),
+        ("kill-vmm", Plant::KillVmm),
+        ("unreadable-proc", Plant::UnreadableProc),
+        ("unreadable-mountinfo", Plant::UnreadableMountinfo),
+        ("no-netns-link", Plant::NoNetnsLink),
+        ("fail-signalfd", Plant::FailSignalfd),
+        ("stall-supervisor", Plant::StallSupervisor),
+        ("mount-export", Plant::MountExport),
+        ("uncapped-channel", Plant::UncappedChannel),
+        ("uncapped-total", Plant::UncappedTotal),
+        ("extra-vm-key", Plant::ExtraVmKey),
+    ];
+
+    /// A release build refuses every plant value, and what is no plant,
+    /// naming the value and the test build (bn-3ngg F8: nothing that can
+    /// weaken a defence or leave state behind is reachable in a shipped
+    /// build); a test build takes each plant and refuses what is no plant.
+    #[test]
+    fn a_release_build_refuses_every_plant() {
+        for (name, plant) in PLANTS {
+            assert_eq!(Plant::parse(name, true), Ok(plant), "{name}");
+            let why = Plant::parse(name, false).expect_err(name);
+            assert!(
+                why.contains(&format!("{PLANT_VAR}={name:?}"))
+                    && why.contains("exists only in a test build"),
+                "{why}"
+            );
+        }
+        for value in ["no-such-plant", ""] {
+            let why = Plant::parse(value, false).expect_err(value);
+            assert!(why.contains("exists only in a test build"), "{why}");
+            let why = Plant::parse(value, true).expect_err(value);
+            assert!(why.contains("takes only"), "{why}");
+        }
+        for (_, plant) in &PLANTS[8..] {
+            assert!(plant.failure().is_some(), "{plant:?}");
+        }
+        // The test build's refusal of an unknown value lists every plant:
+        // qualify's PLANTS-refused row reads its list from there (Mythos
+        // F6).
+        let why = Plant::parse("no-such-plant", true).expect_err("unknown");
+        let listed = why
+            .split_once("takes only ")
+            .map_or_else(String::new, |(_, l)| l.replace(" or ", ", "));
+        let listed: Vec<&str> = listed.split(", ").collect();
+        assert_eq!(listed, PLANTS.map(|(name, _)| name), "{why}");
+        assert_eq!(TEST_BUILD, cfg!(feature = "test-plants"));
+    }
+
+    /// No build has a plant that skips the cut or the approval's end
+    /// (review cr-xx0e0y, th-3tw2i5): a test build is a standalone
+    /// executable too, and one that reported a cut it did not make would
+    /// let a guest's stream go on after its stop or expiry. The names the
+    /// NET-05 plants once had are refused in both kinds of build: a test
+    /// build knows no such plant, and lists none.
+    #[test]
+    fn no_build_has_a_plant_that_skips_the_cut_or_the_end() {
+        for name in ["no-cut", "no-cut-no-end"] {
+            assert!(Plant::parse(name, false).is_err(), "{name}");
+            let why = Plant::parse(name, true).expect_err(name);
+            assert!(why.contains("takes only"), "{name}: {why}");
+            assert!(!why.contains("no-cut"), "{name}: {why}");
+        }
+    }
+
+    /// A plant that removes a defence runs only on grants inside
+    /// TEST-NET-2; the plants that remove none, and no plant, run on any.
+    #[test]
+    fn a_plant_that_removes_a_defence_is_refused_outside_test_net_2() {
+        let approval = |specs: &[&str]| {
+            Approval::new(
+                specs
+                    .iter()
+                    .map(|s| crate::approval::parse_allow(s).expect("rule"))
+                    .collect(),
+                None,
+            )
+        };
+        let inside = approval(&["198.51.100.1:80/tcp", "198.51.100.0/24:53/udp"]);
+        let outside = approval(&["198.51.100.1:80/tcp", "203.0.113.5:443/tcp"]);
+        let wider = approval(&["198.51.0.0/16:80/tcp"]);
+        let v6 = approval(&["[2001:db8::1]:80/tcp"]);
+        let none = approval(&[]);
+        for plant in [
+            Plant::MountExport,
+            Plant::UncappedChannel,
+            Plant::UncappedTotal,
+            Plant::ExtraVmKey,
+        ] {
+            assert_eq!(plant.refusal(&inside), None, "{plant:?}");
+            assert_eq!(plant.refusal(&none), None, "{plant:?}");
+            let why = plant.refusal(&outside).expect("refused");
+            assert!(
+                why.contains("203.0.113.5/32") && !why.contains("198.51.100.1/32"),
+                "{why}"
+            );
+            assert!(
+                why.contains(PLANT_VAR) && why.contains("TEST-NET-2"),
+                "{why}"
+            );
+            assert!(plant.refusal(&wider).is_some(), "{plant:?}");
+            assert!(plant.refusal(&v6).is_some(), "{plant:?}");
+        }
+        for plant in [Plant::None, Plant::KillVmm, Plant::KeepVsockDir] {
+            assert_eq!(plant.refusal(&outside), None, "{plant:?}");
+        }
+    }
 
     fn drives(read_only: bool) -> Vec<Drive> {
         vec![

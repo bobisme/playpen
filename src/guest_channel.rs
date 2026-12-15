@@ -401,6 +401,15 @@ pub struct Channel {
     /// Readable (a byte, or end of file) when the launcher ends the run,
     /// after the VMM has exited.
     pub stop: OwnedFd,
+    /// Written once (one byte) when the control connection ends before the
+    /// guest's DONE, whoever ended it: a cap, a bad frame, a deadline or
+    /// the guest. The guest can then no longer send its output, its exit
+    /// status or DONE, nor get the answers to its exports, so whoever holds
+    /// the other end ends the VMM rather than wait for a guest that may
+    /// never exit (bn-3ngg: an output flood left the run running). It is
+    /// closed when the receiver ends, so its end of file before the stop
+    /// says the receiver ended early.
+    pub lost: Option<OwnedFd>,
 }
 
 /// Every refusal, timeout and overflow, and the connection high-water mark.
@@ -884,6 +893,8 @@ struct Receiver<'a> {
     buf: Vec<u8>,
     /// The control connection, for the answers to exports.
     control: Option<UnixStream>,
+    /// [`Channel::lost`], until it has been written.
+    lost: Option<OwnedFd>,
 }
 
 /// Reads the channel until the stop, within `limits`, into the new
@@ -903,8 +914,10 @@ pub fn serve(
         listeners,
         serial,
         stop,
+        lost,
     } = channel;
     let mut rx = Receiver::new(out, declared, limits)?;
+    rx.lost = lost;
     let mut console = match serial {
         Some(fd) => {
             let path = out.join("serial.log");
@@ -1052,6 +1065,7 @@ impl<'a> Receiver<'a> {
             tried: BTreeSet::new(),
             buf: vec![0; EXPORT_CHUNK],
             control: None,
+            lost: None,
         })
     }
 
@@ -1479,7 +1493,10 @@ impl<'a> Receiver<'a> {
             busy = true;
             match self.on_readable(&mut conns[i]) {
                 Next::Keep => i += 1,
-                Next::Close => drop(conns.remove(i)),
+                Next::Close => {
+                    let c = conns.remove(i);
+                    self.ended(&c);
+                }
             }
         }
         busy
@@ -1493,10 +1510,23 @@ impl<'a> Receiver<'a> {
             if now >= conns[i].deadline {
                 self.report.counts.timeouts += 1;
                 let c = conns.remove(i);
+                self.ended(&c);
                 self.abandon(c, "the deadline passed");
             } else {
                 i += 1;
             }
+        }
+    }
+
+    /// A connection is over while the channel is served: if it was the
+    /// control connection and the guest had not said DONE, [`Channel::lost`]
+    /// is told, once.
+    fn ended(&mut self, c: &Conn) {
+        if matches!(c.state, State::Control(_))
+            && !self.report.guest.done
+            && let Some(fd) = self.lost.take()
+        {
+            let _ = nix::unistd::write(&fd, b"l");
         }
     }
 
@@ -1704,6 +1734,7 @@ mod tests {
                     listeners,
                     serial: None,
                     stop: stop_r,
+                    lost: None,
                 },
                 &out,
                 declared,
@@ -1926,6 +1957,96 @@ mod tests {
             ]
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// [`start`], with [`Channel::lost`]; its read end.
+    fn start_lost(name: &str, limits: Limits) -> (Served, OwnedFd) {
+        let dir = scratch(name);
+        let listeners = Listeners::bind(&dir, None).expect("bind");
+        let (stop_r, stop_w) = nix::unistd::pipe().expect("pipe");
+        let (lost_r, lost_w) = nix::unistd::pipe().expect("pipe");
+        let out = dir.join("out");
+        let thread = thread::spawn(move || {
+            serve(
+                Channel {
+                    listeners,
+                    serial: None,
+                    stop: stop_r,
+                    lost: Some(lost_w),
+                },
+                &out,
+                0,
+                &limits,
+            )
+        });
+        (
+            Served {
+                dir,
+                stop: Some(stop_w),
+                thread,
+            },
+            lost_r,
+        )
+    }
+
+    /// The first byte on `fd` within `wait`, if one came.
+    fn byte_within(fd: &OwnedFd, wait: Duration) -> Option<u8> {
+        let mut fds = [PollFd::new(fd.as_fd(), PollFlags::POLLIN)];
+        let n = poll(&mut fds, PollTimeout::try_from(wait).expect("wait")).expect("poll");
+        let mut b = [0u8; 1];
+        (n == 1 && nix::unistd::read(fd, &mut b) == Ok(1)).then_some(b[0])
+    }
+
+    /// Everything left on `fd` until its end (its writer is gone).
+    fn rest(fd: &OwnedFd) -> Vec<u8> {
+        let mut all = Vec::new();
+        let mut b = [0u8; 64];
+        while let Ok(n @ 1..) = nix::unistd::read(fd, &mut b) {
+            all.extend_from_slice(&b[..n]);
+        }
+        all
+    }
+
+    /// bn-3ngg: a control connection that ends before DONE is told on
+    /// `lost`, once, whether the host closed it (a stream over its cap) or
+    /// the guest did; one that ends after DONE is not. Without it a guest
+    /// whose control connection the host had closed kept its run going.
+    #[test]
+    fn a_control_connection_that_ends_before_done_is_told_once_and_after_done_not() {
+        let limits = Limits {
+            stdout_max: 10,
+            ..Limits::PREVIEW
+        };
+        let (served, lost) = start_lost("lost-cap", limits);
+        let mut ctl = served.connect(CONTROL_PORT);
+        ctl.write_all(&frame(b'R', b"r")).expect("r");
+        ctl.write_all(&frame(b'O', b"0123456789ab")).expect("o");
+        assert_eq!(byte_within(&lost, Duration::from_secs(5)), Some(b'l'));
+        let _ = ctl.write_all(&frame(b'O', b"more"));
+        drop(ctl);
+        let r = served.finish();
+        assert_eq!(r.counts.stream_overflow, 1, "{:?}", r.counts);
+        assert_eq!(rest(&lost), b"");
+        // The guest ends it before DONE.
+        let (served, lost) = start_lost("lost-eof", Limits::PREVIEW);
+        let mut ctl = served.connect(CONTROL_PORT);
+        ctl.write_all(&frame(b'R', b"r")).expect("r");
+        drop(ctl);
+        assert_eq!(byte_within(&lost, Duration::from_secs(5)), Some(b'l'));
+        let _ = served.finish();
+        assert_eq!(rest(&lost), b"");
+        // After DONE: nothing.
+        let (served, lost) = start_lost("lost-done", Limits::PREVIEW);
+        let mut ctl = served.connect(CONTROL_PORT);
+        for f in [frame(b'R', b"r"), frame(b'X', b"exit 0"), frame(b'D', b"")] {
+            ctl.write_all(&f).expect("frame");
+        }
+        assert!(ok(&mut ctl));
+        drop(ctl);
+        assert_eq!(byte_within(&lost, Duration::from_millis(500)), None);
+        let r = served.finish();
+        assert!(r.guest.done, "{:?}", r.guest);
+        assert_eq!(rest(&lost), b"");
     }
 
     #[test]

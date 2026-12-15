@@ -631,3 +631,22 @@ fn resolve_is_a_public_command_that_prints_only_and_refuses_bad_input() {
     assert_eq!(port.status.code(), Some(2));
     assert_eq!(port.stdout, b"");
 }
+
+/// qualify's help names the hostile profile, the cases that run the test
+/// build rather than the executable under test, the KVM override and the
+/// recorded environment (Mythos F7).
+#[test]
+fn qualify_help_describes_the_hostile_profile() {
+    let text = String::from_utf8(invoke(&["qualify", "--help"], None).stdout).expect("help");
+    for want in [
+        "playpen qualify --profile hostile-preview --source",
+        "playpen qualify --profile hostile-preview --list",
+        "PLAYPEN_QUALIFY_KVM",
+        "run the test build of the same revision",
+        "PLANTS-refused",
+        "driver.environment",
+        "but for the planted cases of the hostile profile",
+    ] {
+        assert!(text.contains(want), "qualify --help lacks {want:?}:\n{text}");
+    }
+}

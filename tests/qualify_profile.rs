@@ -1902,3 +1902,106 @@ fn the_workload_row_without_cargo_names_cargo_as_the_missing_prerequisite() {
     );
     assert!(advice_of(&ran, "export-failed").is_empty(), "{ran}");
 }
+
+/// Each hostile-preview case runs in a `cargo test` of its own, one test
+/// at a time: the third run (the first NET-01 case) fails, and only it and
+/// its row fail; every other case, the selection check and the host row
+/// pass on their own runs.
+#[test]
+fn each_hostile_case_runs_alone_so_one_failure_fails_only_its_row() {
+    let listed = json(&qualify(
+        Path::new("/nonexistent"),
+        &["--profile", "hostile-preview", "--list", "--format", "json"],
+    ));
+    assert_eq!(listed["test_threads"], 1, "{listed}");
+    let names = cases(&listed);
+    assert_eq!(listed["selection_check"]["test"], names[0].as_str());
+    let third = names[2].clone();
+    assert_eq!(rows(&listed)[1]["id"], "NET-01-ipv4");
+    assert_eq!(rows(&listed)[1]["cases"][0]["test"], third.as_str());
+    let dir = scratch("hostile-alone");
+    let ok = all_ok(&names, None);
+    let bin = fake_cargo(&dir, &ok, 0);
+    let src = fake_source(&dir, true);
+    for (file, text) in [
+        ("tests/hostile_qualify.rs", ""),
+        ("tests/hostile_receiver.py", ""),
+        ("packaging/guest/guest.lock", ""),
+    ] {
+        let path = src.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, text).expect("write fixture");
+    }
+    git_in(&src, &["add", "-A"]);
+    git_in(&src, &["commit", "-q", "-m", "hostile"]);
+    let failed = format!(
+        "\nrunning 1 test\ntest {third} ... FAILED\n\nfailures:\n\n---- {third} stdout ----\nthread 'x' (1) panicked at tests/hostile_qualify.rs:9:5:\nNET-01 failed: the refused TCP port was reached\n\n\nfailures:\n    {third}\n\ntest result: FAILED. 0 passed; 1 failed\n"
+    );
+    let dir_file = |f: &str| format!("\"$(dirname \"$0\")/{f}\"");
+    let hook = format!(
+        "#!/bin/sh\nn=$(grep -c '^PLAYPEN_BIN=' {log})\nif [ \"$n\" -eq 3 ]; then cp {failed} {out}; echo 101 > {status}; else cp {ok} {out}; rm -f {status}; fi\n",
+        log = dir_file("cargo.log"),
+        failed = dir_file("failed"),
+        ok = dir_file("ok"),
+        out = dir_file("stdout"),
+        status = dir_file("status"),
+    );
+    write_executable(&dir.join("hook"), &hook);
+    std::fs::write(dir.join("failed"), &failed).expect("failed");
+    std::fs::write(dir.join("ok"), &ok).expect("ok");
+    let out = qualify(
+        &bin,
+        &[
+            "--profile",
+            "hostile-preview",
+            "--source",
+            src.to_str().expect("utf-8"),
+            "--format",
+            "json",
+        ],
+    );
+    let log = std::fs::read_to_string(dir.join("cargo.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1));
+    let ran = json(&out);
+    assert_eq!(ran["selection_check"]["status"], "passed", "{ran}");
+    assert_eq!(
+        log.matches("PLAYPEN_BIN=").count(),
+        names.len(),
+        "not one cargo test per case:\n{log}"
+    );
+    assert_eq!(
+        log.lines().filter(|l| *l == "--test-threads=1").count(),
+        names.len(),
+        "{log}"
+    );
+    // Each builds the suite with the test plants (Cargo.toml).
+    assert_eq!(
+        log.lines().filter(|l| *l == "test-plants").count(),
+        names.len(),
+        "{log}"
+    );
+    for name in &names {
+        assert_eq!(
+            log.lines().filter(|l| l == name).count(),
+            1,
+            "{name} is not run exactly once:\n{log}"
+        );
+    }
+    for row in rows(&ran) {
+        let results = row["results"].as_array().expect("results");
+        if row["id"] == "NET-01-ipv4" {
+            assert_eq!(row["status"], "failed", "{row}");
+            assert_eq!(results[0]["status"], "failed", "{row}");
+            assert!(
+                results[0]["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("the refused TCP port was reached")),
+                "{row}"
+            );
+            assert_eq!(results[1]["status"], "passed", "{row}");
+        } else {
+            assert_eq!(row["status"], "passed", "{row}");
+        }
+    }
+}

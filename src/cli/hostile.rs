@@ -179,6 +179,9 @@ fn check(args: &RunArgs, stdout_report: bool) -> Result<Plan, String> {
             return Err(format!("--profile {PROFILE} does not take {option}: {why}"));
         }
     }
+    // First of what the host decides, so a release build's refusal of a
+    // test-build plant needs nothing of the host (build-release.sh).
+    let plant = Plant::from_env()?;
     let (approval, from_pass) = approval_of(args, OffsetDateTime::now_utc())?;
     let limits = crate::guest_channel::Limits::PREVIEW;
     if args.export.len() > limits.exports_max {
@@ -250,7 +253,9 @@ fn check(args: &RunArgs, stdout_report: bool) -> Result<Plan, String> {
         crate::tools::nft().ok_or("nft (nftables) was not found; install it or set PLAYPEN_NFT")?;
     let pasta = crate::tools::pasta()
         .ok_or("pasta (from the passt package) was not found; install it or set PLAYPEN_PASTA")?;
-    let plant = Plant::from_env()?;
+    if let Some(why) = plant.refusal(&approval) {
+        return Err(why);
+    }
     let recheck = from_pass
         .as_ref()
         .map_or(crate::pass::RECHECK_INTERVAL, |p| p.watch.interval);

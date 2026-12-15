@@ -721,7 +721,7 @@ fn entries(probe: &Path) -> Vec<Entry> {
 }
 
 /// Waits for K, then for the leaf to empty (up to 10 s), and removes it.
-fn end_vmm(jailed: playpen::vmm_jail::Jailed, leaf: &Path) -> Result<(), String> {
+fn end_vmm(jailed: &playpen::vmm_jail::Jailed, leaf: &Path) -> Result<(), String> {
     let code = jailed.wait()?;
     say(&format!("SUP vmm_exit {code}"));
     let end = Instant::now() + Duration::from_secs(10);
@@ -805,7 +805,7 @@ fn full(probe: &Path, nft: &Path) -> Result<(), String> {
         Ok(_) => say("SUP second_start started"),
         Err(e) => say(&format!("SUP second_start {e}")),
     }
-    end_vmm(jailed, &leaf)?;
+    end_vmm(&jailed, &leaf)?;
     match gated.teardown() {
         Ok(()) => say("SUP teardown ok"),
         Err(e) => say(&format!("SUP teardown {e}")),
@@ -876,7 +876,7 @@ fn vmmfirst(probe: &Path, nft: &Path) -> Result<(), String> {
     // The refused gate tore the TAP down.
     say(&format!("SUP tap_after_refusal {}", tap_absent()));
     // The VMM ends when the driver closes standard input.
-    end_vmm(jailed, &leaf)?;
+    end_vmm(&jailed, &leaf)?;
     Ok(())
 }
 

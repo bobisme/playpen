@@ -991,6 +991,7 @@ fn host(args: &[String]) -> Result<(), String> {
                 listeners,
                 serial: Some(serial_r),
                 stop: stop_r,
+                lost: None,
             };
             receive(dir, &leaf, channel, &out, declared, &limits)
         }
