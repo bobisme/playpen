@@ -24,7 +24,7 @@
 //! ([`crate::slots`]); [`resolve`] checks the top ones, and the slot taken
 //! is checked again with [`usable`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The workload's user and group ID inside C's user namespace.
 pub const INNER: u32 = 1000;
@@ -82,19 +82,77 @@ pub fn all_ranges(text: &str, name: &str, uid: u32) -> Vec<(u32, u32)> {
 }
 
 /// The caller's subordinate ranges, every entry: user IDs, then group IDs.
-/// A file that cannot be read gives none.
-#[must_use]
-pub fn caller_all_ranges() -> crate::observed::Ranges {
+///
+/// It fails closed (bn-etm4), as the observer's install does: only a file
+/// that does not exist gives no ranges. A file that exists but cannot be
+/// read, a line that names the caller but does not parse
+/// ([`crate::observer::install::ranges_refusal`]), and a user lookup that
+/// fails or finds no entry ([`caller_name`]) each refuse, since a range
+/// they hide could hold the observer service's IDs.
+///
+/// # Errors
+///
+/// One sentence that names the file, or the lookup, and why.
+pub fn caller_all_ranges() -> Result<crate::observed::Ranges, String> {
     let uid = nix::unistd::getuid();
-    let name = nix::unistd::User::from_uid(uid)
-        .ok()
-        .flatten()
-        .map_or_else(String::new, |u| u.name);
-    let of = |path: &str| {
-        std::fs::read_to_string(path)
-            .map_or_else(|_| Vec::new(), |t| all_ranges(&t, &name, uid.as_raw()))
+    let name = caller_name(
+        uid.as_raw(),
+        nix::unistd::User::from_uid(uid).map(|u| u.map(|u| u.name)),
+    )?;
+    Ok((
+        file_ranges(Path::new("/etc/subuid"), &name, uid.as_raw())?,
+        file_ranges(Path::new("/etc/subgid"), &name, uid.as_raw())?,
+    ))
+}
+
+/// The caller's user name from its lookup (`lookup`).
+///
+/// For [`caller_all_ranges`]. Ranges are given by name as well as by UID, so
+/// without the name the ranges by name could not be found: a lookup that
+/// fails and one that finds no entry both refuse (review cr-mzja2m), as
+/// install refuses an operator without a user entry.
+///
+/// # Errors
+///
+/// One sentence naming the UID and why.
+pub fn caller_name(uid: u32, lookup: nix::Result<Option<String>>) -> Result<String, String> {
+    const WHY: &str = "--profile observed-native cannot check the observer service's IDs against your subordinate ranges";
+    match lookup {
+        Ok(Some(name)) => Ok(name),
+        Ok(None) => Err(format!(
+            "{WHY}: your UID {uid} has no user entry, so its subordinate ranges by name cannot be found; run playpen as a user of this host"
+        )),
+        Err(e) => Err(format!(
+            "{WHY}: the lookup of your user (UID {uid}) failed: {e}"
+        )),
+    }
+}
+
+/// Every range the subordinate-ID file at `path` gives the user `name` or
+/// `uid`, for [`caller_all_ranges`]: none when the file does not exist.
+///
+/// # Errors
+///
+/// When the file exists but cannot be read, or has a line for the user
+/// that does not parse.
+pub fn file_ranges(path: &Path, name: &str, uid: u32) -> Result<Vec<(u32, u32)>, String> {
+    let why = |what: String| {
+        format!(
+            "--profile observed-native cannot check the observer service's IDs against your subordinate ranges: {what}"
+        )
     };
-    (of("/etc/subuid"), of("/etc/subgid"))
+    let file = path.display().to_string();
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(why(format!("{file} cannot be read: {e}"))),
+    };
+    if let Some(bad) =
+        crate::observer::install::ranges_refusal(&text, &file, &[(uid, name.to_owned())])
+    {
+        return Err(why(bad));
+    }
+    Ok(all_ranges(&text, name, uid))
 }
 
 /// The ID a native run uses from a range: the last one, which is the least
@@ -490,6 +548,107 @@ mod tests {
             vec![(100_000, 65_536), (300_000, 10), (600_000, 5)]
         );
         assert_eq!(all_ranges(text, "nobody", 7), Vec::new());
+    }
+
+    /// A scratch directory of this test's own.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("playpen-subid-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("scratch directory");
+        d
+    }
+
+    /// Only a missing file means no ranges (bn-etm4).
+    #[test]
+    fn a_missing_subordinate_file_gives_no_ranges() {
+        let d = scratch("missing");
+        assert_eq!(file_ranges(&d.join("subuid"), "op", 1000), Ok(Vec::new()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_readable_subordinate_file_gives_every_range_of_the_user() {
+        let d = scratch("readable");
+        let f = d.join("subuid");
+        std::fs::write(
+            &f,
+            "op:100000:65536\nother:200000:10\n# op:x\n1000:300000:5\n",
+        )
+        .expect("write");
+        assert_eq!(
+            file_ranges(&f, "op", 1000),
+            Ok(vec![(100_000, 65_536), (300_000, 5)])
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that exists but cannot be read refuses, naming the file and
+    /// the error, where it once gave no ranges and let the check pass.
+    #[test]
+    fn an_unreadable_subordinate_file_refuses() {
+        let d = scratch("unreadable");
+        // A directory in the file's place: EISDIR, whoever runs the test.
+        let dir = d.join("subuid");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let e = file_ranges(&dir, "op", 1000).expect_err("a directory passed");
+        assert!(
+            e.contains(&format!("{} cannot be read", dir.display())),
+            "{e}"
+        );
+        assert!(e.contains("Is a directory"), "{e}");
+        // A file of mode 000: EACCES, unless the test runs as root.
+        let locked = d.join("subgid");
+        std::fs::write(&locked, "op:100000:65536\n").expect("write");
+        std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .expect("chmod");
+        if !nix::unistd::geteuid().is_root() {
+            let e = file_ranges(&locked, "op", 1000).expect_err("an unreadable file passed");
+            assert!(
+                e.contains(&format!("{} cannot be read", locked.display())),
+                "{e}"
+            );
+            assert!(e.contains("Permission denied"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A line for the user that does not parse refuses: what it grants is
+    /// not known. A bad line for another user is not the caller's concern.
+    #[test]
+    fn a_line_for_the_user_that_does_not_parse_refuses() {
+        let d = scratch("malformed");
+        let f = d.join("subuid");
+        for (bad, line) in [
+            ("op:100000:65536\nop:x:10\n", 2),
+            ("1000:100000\n", 1),
+            ("op:4294967295:2\n", 1),
+            ("op:1:2:3\n", 1),
+        ] {
+            std::fs::write(&f, bad).expect("write");
+            let e = file_ranges(&f, "op", 1000).expect_err(bad);
+            assert!(
+                e.contains(&format!("{} line {line}, for operator 1000", f.display())),
+                "{bad:?}: {e}"
+            );
+        }
+        std::fs::write(&f, "other:x:10\n2000:1\nop:100000:0\nop:7:1\n").expect("write");
+        assert_eq!(file_ranges(&f, "op", 1000), Ok(vec![(7, 1)]));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Without its name a user's ranges by name cannot be found: no entry
+    /// and a failed lookup both refuse (review cr-mzja2m).
+    #[test]
+    fn a_caller_without_a_user_entry_is_refused() {
+        assert_eq!(caller_name(1000, Ok(Some("op".into()))), Ok("op".into()));
+        let none = caller_name(1000, Ok(None)).expect_err("no entry passed");
+        assert!(none.contains("UID 1000 has no user entry"), "{none}");
+        let failed =
+            caller_name(1000, Err(nix::errno::Errno::EIO)).expect_err("a failed lookup passed");
+        assert!(
+            failed.contains("the lookup of your user (UID 1000) failed"),
+            "{failed}"
+        );
     }
 
     #[test]

@@ -660,7 +660,7 @@ pub fn preflight(config: &Path, workload: Option<(u32, u32)>) -> Result<Service,
             config.display()
         ));
     }
-    let ranges = crate::identity::caller_all_ranges();
+    let ranges = crate::identity::caller_all_ranges()?;
     distinct_ids(
         (cfg.service_uid, cfg.service_gid),
         (operator, &groups),

@@ -39,7 +39,8 @@
 //! and a listener under a subordinate UID answering with a whole
 //! sensor), a writable directory above the configuration, a symbolic
 //! link in its path, a service UID that is the command's or in the
-//! operator's subordinate range, and a socket root did not make listen;
+//! operator's subordinate range, an `/etc/subuid` line of the operator's
+//! that does not parse (bn-etm4), and a socket root did not make listen;
 //! and a verdict replaced by a symbolic link, which is not read
 //! (`PLAYPEN_TEST_STOP_BEFORE_VERDICT`). The stand-in service binds the
 //! shared socket in a tree the test makes as the installed service would.
@@ -91,7 +92,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 27] = [
+const CASES: [(&str, Case); 28] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -140,6 +141,10 @@ const CASES: [(&str, Case); 27] = [
     (
         "refused_before_release_when_the_service_uid_is_a_subordinate_id",
         subordinate_uid,
+    ),
+    (
+        "refused_before_release_when_a_subuid_line_of_the_operators_does_not_parse",
+        malformed_subuid,
     ),
     (
         "refused_before_release_when_root_did_not_make_the_socket_listen",
@@ -1819,6 +1824,38 @@ fn subordinate_uid() {
         &s,
         "subuid",
         "UID 100005 is in your subordinate range 100000-165535 (/etc/subuid)",
+    );
+}
+
+/// The operator's `/etc/subuid` has a second line for it that does not
+/// parse (bn-etm4). The native identity takes the first, good line, so
+/// only the observer check reads the second: what it grants is not
+/// known, and the launcher refuses before release rather than skip it.
+/// The file is bound over `/etc/subuid` for this case only (the root disk
+/// is read-only).
+fn malformed_subuid() {
+    struct Unbind;
+    impl Drop for Unbind {
+        fn drop(&mut self) {
+            nix::mount::umount("/etc/subuid").expect("umount /etc/subuid");
+        }
+    }
+    let s = Setup::new("badsub");
+    let file = s.dir.join("subuid");
+    write(file.to_str().expect("path"), "op:100000:65536\nop:x:10\n");
+    nix::mount::mount(
+        Some(&file),
+        "/etc/subuid",
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .expect("bind /etc/subuid");
+    let _unbind = Unbind;
+    refused(
+        &s,
+        "badsub",
+        "/etc/subuid line 2, for operator 1000, is not OWNER:START:COUNT",
     );
 }
 
