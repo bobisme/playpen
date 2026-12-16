@@ -31,6 +31,7 @@ mod forked_tests;
 mod grant_use;
 pub mod grants;
 pub mod guest_channel;
+pub mod guest_image;
 pub mod guest_net;
 pub mod hallpass_local;
 pub mod hold;

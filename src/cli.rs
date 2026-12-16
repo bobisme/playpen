@@ -181,6 +181,16 @@ enum HostileCmd {
         #[arg(long, value_name = "FILE")]
         tarball: Option<PathBuf>,
     },
+    /// Check the guest kernel (vmlinux) and root image (rootfs.ext4) in DIR
+    /// against the SHA-256s compiled into playpen, and install them in the
+    /// guest directory of playpen's cache, where a hostile run takes them.
+    /// DIR is what packaging/guest/build-guest.sh build wrote (OUT). Nothing
+    /// is installed unless both match; nothing is downloaded.
+    InstallGuest {
+        /// The directory that holds vmlinux and rootfs.ext4.
+        #[arg(value_name = "DIR")]
+        from: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -680,6 +690,9 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Hostile {
             what: HostileCmd::Fetch { tarball },
         } => hostile_fetch(tarball.as_deref(), format),
+        Cmd::Hostile {
+            what: HostileCmd::InstallGuest { from },
+        } => hostile_install_guest(&from, format),
         Cmd::Observer {
             what: ObserverCmd::Serve { config },
         } => crate::observer::service::serve(&config),
@@ -739,6 +752,54 @@ fn hostile_fetch(tarball: Option<&Path>, format: Format) -> i32 {
         Err(e) if e.is_refusal() => {
             discovery::error(format, "refused", &format!("refused: {e}"), EXIT_REFUSED)
         }
+        Err(e) => discovery::error(format, "error", &e.to_string(), EXIT_ERROR),
+    }
+}
+
+/// `playpen hostile install-guest DIR`: the guest images, checked against
+/// the compiled-in pins and installed ([`crate::guest_image`]).
+fn hostile_install_guest(from: &Path, format: Format) -> i32 {
+    use crate::firecracker::{Cache, hex};
+    let result = Cache::from_env().and_then(|cache| crate::guest_image::install(&cache, from));
+    match result {
+        Ok(installed) => {
+            if format == Format::Json {
+                let images: Vec<_> = installed
+                    .iter()
+                    .map(|i| {
+                        serde_json::json!({
+                            "name": i.name,
+                            "path": i.path.display().to_string(),
+                            "sha256": hex(&i.sha256),
+                        })
+                    })
+                    .collect();
+                outln!(
+                    "{}",
+                    serde_json::json!({
+                        "images": images,
+                        "source": from.display().to_string(),
+                        "advice": [],
+                    })
+                );
+            } else {
+                for i in &installed {
+                    outln!(
+                        "playpen: {} checked against its pin and installed at {} (SHA-256 {})",
+                        i.name,
+                        i.path.display(),
+                        hex(&i.sha256)
+                    );
+                }
+            }
+            0
+        }
+        Err(e) if e.is_refusal() => discovery::error(
+            format,
+            "refused",
+            &format!("refused: {e}; nothing was installed"),
+            EXIT_REFUSED,
+        ),
         Err(e) => discovery::error(format, "error", &e.to_string(), EXIT_ERROR),
     }
 }

@@ -1726,8 +1726,22 @@ other profile. Every report of the profile carries `hostile.label:
 `~/.cache/playpen/guest`). Their SHA-256 must equal the `output` pins of
 `packaging/guest/guest.lock`, which playpen compiles in. A missing or
 different image is refused with a message that names the directory, the
-pins and `packaging/guest/build-guest.sh`; no playpen command downloads
-them yet. Firecracker is the verified copy that `playpen doctor` fetches
+pins, `packaging/guest/build-guest.sh` and `playpen hostile install-guest`.
+`playpen hostile install-guest DIR` installs the two from DIR (what
+`build-guest.sh build` wrote): each is copied into a new file beside its
+place, synced, hashed from that file, and renamed into place only when both
+equal their pins; otherwise it exits 2, names the file and both digests, and
+installs nothing (plan 14.18, "Installing the guest images"). The images
+are mode 0444 whatever the umask. A run holds a shared lock on the
+directory from its check of the images until it hashes them after the VMM,
+and `install-guest` exits 2 and installs nothing while any run holds it,
+naming the holder. The lock holds off `install-guest` only; a change by
+any other writer is caught by the hash after the VMM, which fails the
+run. A run that finds an install's lock says so and waits for it at most
+30 s, then refuses. A run refuses an image that is not a regular file of
+the operator's, writable by no one else, with one link. No playpen
+command downloads the images. Firecracker is the verified copy that
+`playpen hostile fetch` fetches
 (`$XDG_CACHE_HOME/playpen/firecracker/v1.18.0`): each run copies it into
 its own directory from the verified file. The kernel, root image,
 Firecracker, the run's input image and its request image are hashed

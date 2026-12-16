@@ -3081,13 +3081,25 @@ fn s16_plant_the_checks_fail_on_an_unjailed_process_of_the_run() {
     // only the identity checks differ.
     let launcher = r.seen.launcher.clone().expect("the launcher was read");
     let planted = VmmSeen {
-        root: v.root,
+        root: v.root.clone(),
         ..launcher
     };
-    let f = jail_failures(&planted, uid.expect("host IDs"), operator_uid());
+    let uid = uid.expect("host IDs");
+    let f = jail_failures(&planted, uid, operator_uid());
+    // S16's plants as-root (IDs), keep-groups, no-seccomp, no-pidns and
+    // no-cgroup, each a check of its own here.
+    assert_caught("S16 jail", &f, ": IDs ", &r);
     assert_caught("S16 jail", &f, "groups", &r);
     assert_caught("S16 jail", &f, "NoNewPrivs", &r);
+    assert_caught("S16 jail", &f, "seccomp", &r);
     assert_caught("S16 jail", &f, "not PID 1 of its namespace", &r);
+    assert_caught("S16 jail", &f, "not the run's leaf", &r);
+    // S16's extra-bind: the VMM as it ran, with one more entry in its root.
+    let mut root = v.root.clone();
+    root.insert("art".to_owned());
+    let planted = VmmSeen { root, ..v };
+    let f = jail_failures(&planted, uid, operator_uid());
+    assert_caught("S16 jail", &f, "the VMM's root holds", &r);
 }
 
 // ---- The real non-Ward workload: a Python build and test ----

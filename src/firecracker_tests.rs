@@ -703,9 +703,11 @@ fn curl_is_asked_for_https_only_and_no_curlrc() {
     );
 }
 
-/// The compiled-in pin is the one S16 checked (docs/spikes/s16/fetch.sh).
+/// The compiled-in pin is the one S16 checked against the release's
+/// published `.sha256.txt` (plan §14.18, "Pinned artifacts"), and the one
+/// `packaging/guest/test-guest.sh` boots its images with.
 #[test]
-fn the_pin_is_s16s() {
+fn the_pin_is_the_checked_release() {
     assert_eq!(FIRECRACKER.version(), "v1.18.0");
     assert_eq!(
         hex(&FIRECRACKER.tarball_sha256),
@@ -715,22 +717,16 @@ fn the_pin_is_s16s() {
         hex(FIRECRACKER.binary_sha256()),
         "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
     );
-    let script = include_str!("../docs/spikes/s16/fetch.sh");
-    for want in [
-        format!("FC_VER={}", FIRECRACKER.version()),
-        format!("FC_TGZ_SHA={}", hex(&FIRECRACKER.tarball_sha256)),
-        format!("FC_BIN_SHA={}", hex(FIRECRACKER.binary_sha256())),
-    ] {
-        assert!(
-            script.lines().any(|l| l == want),
-            "fetch.sh has no line {want}"
-        );
-    }
-    assert!(FIRECRACKER.url().ends_with(&format!(
-        "/{}/firecracker-{}-x86_64.tgz",
-        FIRECRACKER.version(),
-        FIRECRACKER.version()
-    )));
+    let script = include_str!("../packaging/guest/test-guest.sh");
+    let want = format!("FIRECRACKER_SHA256={}", hex(FIRECRACKER.binary_sha256()));
+    assert!(
+        script.lines().any(|l| l == want),
+        "test-guest.sh has no line {want}"
+    );
+    assert_eq!(
+        FIRECRACKER.url(),
+        "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz"
+    );
 }
 
 #[test]

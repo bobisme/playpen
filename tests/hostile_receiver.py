@@ -2,7 +2,7 @@
 
 It is the ground truth for NET-01 and NET-05: it runs on the host outside every namespace of the run, and
 what reaches it went through the forward gate and pasta. What it receives is the guest's to choose, so it is
-bounded as S16's listeners were (docs/spikes/s16/host/listen.py), and the qualify tests run it in a transient
+bounded as S16's host listeners were (plan 14.18, "Host TCP listener"), and the qualify tests run it in a transient
 user scope of its own (MemoryMax, MemorySwapMax 0, TasksMax) under prlimit --nofile.
 
 - One thread and a selector; nothing the guest sends starts a thread or a process.

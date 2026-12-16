@@ -1,2 +1,0 @@
-vmmjail: Landlock ABI 11 applied, 10 rules
-PROBE mkreg /run/vsock/probe-regular-file refused errno=13 Permission denied

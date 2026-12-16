@@ -1167,7 +1167,7 @@ pub(crate) fn refuse_not_durable(f: &File, what: &str, path: &Path) -> io::Resul
 /// or the status log: owned by `euid` or root, and writable by no one else
 /// unless it is root's and sticky (as `/tmp`). The rule of the scratch base
 /// in tests/guest/runner.sh.
-const fn dir_is_safe(uid: u32, mode: u32, euid: u32) -> bool {
+pub(crate) const fn dir_is_safe(uid: u32, mode: u32, euid: u32) -> bool {
     (uid == euid || uid == 0) && (mode & 0o022 == 0 || (uid == 0 && mode & 0o1000 != 0))
 }
 
@@ -1185,7 +1185,7 @@ const fn status_file_is_safe(uid: u32, mode: u32, euid: u32) -> bool {
     uid == euid && mode & 0o022 == 0
 }
 
-fn unsafe_dir(what: &str, path: &Path, m: &std::fs::Metadata) -> io::Error {
+pub(crate) fn unsafe_dir(what: &str, path: &Path, m: &std::fs::Metadata) -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
         format!(

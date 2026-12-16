@@ -9,8 +9,8 @@
 //! Firecracker publishes a SHA-256 file beside each release tarball and no
 //! signature, and the `v1.18.0` tag is unsigned. The trust root is
 //! therefore the tarball's SHA-256 compiled in here ([`FIRECRACKER`]),
-//! taken from S16's `fetch.sh` and checked there against the published
-//! `.sha256.txt`. That file is not fetched again: it comes from the same
+//! which S16 checked against the published `.sha256.txt` on 2026-12-04
+//! (plan §14.18, "Pinned artifacts"). That file is not fetched again: it comes from the same
 //! place as the tarball and can say nothing the pin does not. Then each
 //! member must match the release's own `SHA256SUMS`, and the binary must
 //! match its own pin too.
@@ -54,7 +54,7 @@ use nix::sys::stat::{Mode, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 use sha2::{Digest as _, Sha256};
 
-use crate::observer::journal::{open_safe_dir, refuse_not_durable};
+use crate::observer::journal::{dir_is_safe, open_safe_dir, refuse_not_durable, unsafe_dir};
 
 /// A SHA-256 digest.
 pub type Sha256Digest = [u8; 32];
@@ -72,8 +72,8 @@ pub struct Pin {
     binary_sha256: Sha256Digest,
 }
 
-/// Firecracker v1.18.0 for x86-64, as S16 fetched and checked it
-/// (`docs/spikes/s16/fetch.sh`, plan §14.18).
+/// Firecracker v1.18.0 for x86-64, as S16 fetched and checked it (plan
+/// §14.18, "Pinned artifacts").
 pub const FIRECRACKER: Pin = Pin {
     version: "v1.18.0",
     url: "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz",
@@ -282,8 +282,45 @@ impl Cache {
     /// Opens `pin`'s version directory, making what is missing if `create`;
     /// see the module's documentation for the checks.
     fn open_dir(&self, pin: &Pin, create: bool) -> Result<File, Error> {
+        let not_fetched = |path: &Path| {
+            Error::Refused(format!(
+                "{} is not there: Firecracker {} has not been fetched; run `playpen hostile fetch`",
+                path.display(),
+                pin.version
+            ))
+        };
+        self.open_chain(
+            &["playpen", "firecracker", pin.version],
+            create,
+            "the Firecracker cache",
+            &not_fetched,
+        )
+        .map(|(dir, _)| dir)
+    }
+
+    /// Opens `names` beneath the cache home, making what is missing (mode
+    /// 0700) if `create`, and returns the last directory and its path.
+    ///
+    /// Every directory from `/` to the cache home is checked as the
+    /// journals' are; then each of `names` is opened with `O_NOFOLLOW`
+    /// beneath the one before. The first (`playpen`, which also holds the
+    /// run directories) must be the operator's and writable by no one
+    /// else, each later one the operator's with mode exactly 0700. The
+    /// last must be on a durable local filesystem (`what` names it in the
+    /// refusal). `missing` makes the refusal for a path that is not there
+    /// when `create` is false.
+    pub(crate) fn open_chain(
+        &self,
+        names: &[&str],
+        create: bool,
+        what: &str,
+        missing: &dyn Fn(&Path) -> Error,
+    ) -> Result<(File, PathBuf), Error> {
         let euid = nix::unistd::geteuid().as_raw();
         if create {
+            // The directories that exist are checked before any is made, so
+            // a refused cache makes nothing.
+            existing_ancestors_are_safe(&self.home, euid)?;
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -295,25 +332,15 @@ impl Cache {
                     ))
                 })?;
         }
-        let not_fetched = |path: &Path| {
-            Error::Refused(format!(
-                "{} is not there: Firecracker {} has not been fetched; run `playpen hostile fetch`",
-                path.display(),
-                pin.version
-            ))
-        };
         let mut dir = open_safe_dir(&self.home, euid).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound && !create {
-                not_fetched(&self.home)
+                missing(&self.home)
             } else {
                 Error::Refused(format!("the cache home {}: {e}", self.home.display()))
             }
         })?;
         let mut path = self.home.clone();
-        for (k, name) in ["playpen", "firecracker", pin.version]
-            .into_iter()
-            .enumerate()
-        {
+        for (k, name) in names.iter().copied().enumerate() {
             path.push(name);
             if create {
                 match mkdirat(&dir, name, Mode::from_bits_truncate(0o700)) {
@@ -334,7 +361,7 @@ impl Cache {
             )
             .map(File::from)
             .map_err(|e| match e {
-                Errno::ENOENT => not_fetched(&path),
+                Errno::ENOENT => missing(&path),
                 Errno::ELOOP | Errno::ENOTDIR => Error::Refused(format!(
                     "{} is a symbolic link or not a directory; the cache may have neither",
                     path.display()
@@ -345,7 +372,7 @@ impl Cache {
                 .metadata()
                 .map_err(|e| Error::Failed(format!("{}: {e}", path.display())))?;
             let mode = m.mode() & 0o7777;
-            // `playpen` also holds the run directories; the two below are
+            // `playpen` also holds the run directories; those below are
             // this cache's own.
             let safe = m.uid() == euid
                 && if k == 0 {
@@ -367,10 +394,48 @@ impl Cache {
             }
             dir = sub;
         }
-        refuse_not_durable(&dir, "the Firecracker cache", &path)
-            .map_err(|e| Error::Refused(e.to_string()))?;
-        Ok(dir)
+        refuse_not_durable(&dir, what, &path).map_err(|e| Error::Refused(e.to_string()))?;
+        Ok((dir, path))
     }
+}
+
+/// Checks each directory of `home` that exists, from `/` down, as
+/// [`open_safe_dir`] checks the ancestors of a directory (no symbolic link;
+/// the operator's or root's, writable by no one else unless root's and
+/// sticky); `home` itself, if it exists, is checked by [`open_safe_dir`]
+/// after. Missing ones are left to be made.
+fn existing_ancestors_are_safe(home: &Path, euid: u32) -> Result<(), Error> {
+    let abs = if home.is_absolute() {
+        home.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| Error::Failed(format!("the current directory: {e}")))?
+            .join(home)
+    };
+    let mut prefixes: Vec<&Path> = abs.ancestors().skip(1).collect();
+    prefixes.reverse();
+    for p in prefixes {
+        let m = match std::fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::Failed(format!("{}: {e}", p.display()))),
+        };
+        if m.file_type().is_symlink() {
+            return Err(Error::Refused(format!(
+                "the cache home {}: {} is a symbolic link; the paths playpen keeps its state under may have none",
+                home.display(),
+                p.display()
+            )));
+        }
+        if !dir_is_safe(m.uid(), m.mode(), euid) {
+            return Err(Error::Refused(format!(
+                "the cache home {}: {}",
+                home.display(),
+                unsafe_dir("the directory", p, &m)
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Where a fetch takes the tarball from.
@@ -628,7 +693,7 @@ fn copy_tarball(path: &Path, out: &mut File) -> Result<(), Error> {
 }
 
 /// The SHA-256 of what `r` gives, to its end.
-fn sha256_of(r: &mut impl Read) -> io::Result<Sha256Digest> {
+pub(crate) fn sha256_of(r: &mut impl Read) -> io::Result<Sha256Digest> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 << 10];
     loop {

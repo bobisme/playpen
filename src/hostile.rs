@@ -406,28 +406,38 @@ impl ImageCheck {
 
 /// Finds the guest images in `dir` and checks each against its pin.
 ///
+/// Each must be a regular file of the operator's that no one else may
+/// write, with one link (as `install-guest` makes them), and its SHA-256
+/// the pin.
+///
 /// # Errors
-/// Naming the file, where it must be and why it is refused: missing, or
-/// another SHA-256 than the pin. Nothing downloads them yet.
+/// Naming the file, where it must be and why it is refused: missing, not
+/// such a file, or another SHA-256 than the pin. `playpen hostile install-guest` puts
+/// them there ([`crate::guest_image`]); nothing downloads them.
 pub fn find_images(dir: &Path) -> Result<Vec<ImageCheck>, String> {
+    use std::os::unix::fs::MetadataExt as _;
     let mut out = Vec::new();
     for name in IMAGES {
         let pin = pinned(name).ok_or_else(|| format!("this playpen pins no {name}"))?;
         let path = dir.join(name);
-        let where_ = || {
-            format!(
-                "the hostile preview needs the guest kernel vmlinux and root image rootfs.ext4 in {}, each with the SHA-256 this playpen pins (packaging/guest/guest.lock: vmlinux {}, rootfs.ext4 {}). No playpen command downloads them yet: build them with packaging/guest/build-guest.sh build (reproducible), or copy the release's files there",
-                dir.display(),
-                pinned("vmlinux").unwrap_or("?"),
-                pinned("rootfs.ext4").unwrap_or("?"),
-            )
-        };
+        let where_ = || images_help(dir);
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("{} is not usable ({e}): {}", path.display(), where_()))?;
         if !meta.file_type().is_file() {
             return Err(format!(
                 "{} is not a regular file: {}",
                 path.display(),
+                where_()
+            ));
+        }
+        let euid = nix::unistd::geteuid().as_raw();
+        if meta.uid() != euid || meta.mode() & 0o022 != 0 || meta.nlink() != 1 {
+            return Err(format!(
+                "{} (UID {}, mode {:04o}, {} links) must be the operator's (UID {euid}), writable by no one else, with one link: {}",
+                path.display(),
+                meta.uid(),
+                meta.mode() & 0o7777,
+                meta.nlink(),
                 where_()
             ));
         }
@@ -448,6 +458,95 @@ pub fn find_images(dir: &Path) -> Result<Vec<ImageCheck>, String> {
         });
     }
     Ok(out)
+}
+
+/// What the images must be and where, and how to put them there.
+fn images_help(dir: &Path) -> String {
+    format!(
+        "the hostile preview needs the guest kernel vmlinux and root image rootfs.ext4 in {}, each with the SHA-256 this playpen pins (packaging/guest/guest.lock: vmlinux {}, rootfs.ext4 {}). Build them with packaging/guest/build-guest.sh build DL OUT (reproducible), then install them with playpen hostile install-guest OUT",
+        dir.display(),
+        pinned("vmlinux").unwrap_or("?"),
+        pinned("rootfs.ext4").unwrap_or("?"),
+    )
+}
+
+/// Opens the guest images' directory and takes a shared `flock` on it.
+///
+/// The directory in `cache` is opened as `playpen hostile install-guest`
+/// opens it (no symbolic link, no directory another user may change,
+/// `guest` the operator's with mode 0700). `install-guest` takes the lock
+/// exclusive and refuses while any run holds it, so no install replaces an
+/// image between a run's check of its pins and the end of its VMM: a run
+/// keeps the returned lock until it has hashed the images again after the
+/// VMM. The lock is advisory: another writer of the operator's (a plain
+/// `mv`) is not held off, and only that second hash reports what it
+/// changed. While an install holds the lock, a run says so and waits for it
+/// up to [`crate::guest_image::LOCK_WAIT`], then refuses, naming the holder.
+///
+/// # Errors
+/// When the directory is missing or breaks a rule, or cannot be locked.
+pub fn lock_images(
+    cache: &crate::firecracker::Cache,
+) -> Result<(crate::guest_image::DirLock, PathBuf), String> {
+    lock_images_within(cache, crate::guest_image::LOCK_WAIT, &mut |line| {
+        sayln!("{line}");
+    })
+}
+
+/// [`lock_images`], waiting at most `wait`, with each line for the operator
+/// given to `say`.
+pub(crate) fn lock_images_within(
+    cache: &crate::firecracker::Cache,
+    wait: std::time::Duration,
+    say: &mut dyn FnMut(&str),
+) -> Result<(crate::guest_image::DirLock, PathBuf), String> {
+    use crate::guest_image::{DirLock, describe_holders, lock_holders};
+    use std::fs::TryLockError;
+    let dir = cache.home().join("playpen/guest");
+    let missing = |p: &Path| {
+        crate::firecracker::Error::Refused(format!(
+            "{} is not there: {}",
+            p.display(),
+            images_help(&dir)
+        ))
+    };
+    let (f, path) = cache
+        .open_chain(
+            &crate::guest_image::DIRS,
+            false,
+            "the guest image cache",
+            &missing,
+        )
+        .map_err(|e| e.to_string())?;
+    let fail = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
+    match f.try_lock_shared() {
+        Ok(()) => return Ok((DirLock::held(f), path)),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(e)) => return Err(fail(e)),
+    }
+    say(&format!(
+        "playpen: waiting up to {} s for {}, which install-guest holds while it installs: it is locked by {}",
+        wait.as_secs(),
+        path.display(),
+        describe_holders(&lock_holders(&f))
+    ));
+    let start = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        match f.try_lock_shared() {
+            Ok(()) => return Ok((DirLock::held(f), path)),
+            Err(TryLockError::WouldBlock) if start.elapsed() < wait => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!(
+                    "{} is still locked by {} after {} s; install-guest holds this lock while it installs. End that process or let it finish, then run again",
+                    path.display(),
+                    describe_holders(&lock_holders(&f)),
+                    wait.as_secs()
+                ));
+            }
+            Err(TryLockError::Error(e)) => return Err(fail(e)),
+        }
+    }
 }
 
 /// One drive of the VM.
@@ -1924,11 +2023,21 @@ pub fn run(plan: &Plan) -> Outcome {
         }
         Err(e) => return refuse(report, e),
     }
-    // The images and Firecracker, verified.
-    match guest_dir().and_then(|d| find_images(&d)) {
-        Ok(i) => report.images = i,
+    // The images and Firecracker, verified. The images' lock is held until
+    // the run has hashed them again after the VMM ([`lock_images`]).
+    let images_lock = match crate::firecracker::Cache::from_env()
+        .map_err(|e| e.to_string())
+        .and_then(|cache| lock_images(&cache))
+    {
+        Ok((lock, dir)) => match find_images(&dir) {
+            Ok(i) => {
+                report.images = i;
+                lock
+            }
+            Err(e) => return refuse(report, e),
+        },
         Err(e) => return refuse(report, e),
-    }
+    };
     let verified = match crate::firecracker::Cache::from_env()
         .and_then(|cache| crate::firecracker::lookup(&crate::firecracker::FIRECRACKER, &cache))
     {
@@ -1966,6 +2075,7 @@ pub fn run(plan: &Plan) -> Outcome {
         out.message.get_or_insert(e);
         out.exit_status = 1;
     }
+    drop(images_lock);
     out
 }
 
@@ -3317,11 +3427,39 @@ mod tests {
         fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         let e = find_images(&dir).expect_err("missing");
         assert!(e.contains(&dir.display().to_string()), "{e}");
-        assert!(e.contains("No playpen command downloads them yet"), "{e}");
+        assert!(e.contains("playpen hostile install-guest OUT"), "{e}");
+        assert!(e.contains("packaging/guest/build-guest.sh build"), "{e}");
         assert!(e.contains(pinned("vmlinux").unwrap_or("?")), "{e}");
         fs::write(dir.join("vmlinux"), b"not the kernel").unwrap_or_else(|e| panic!("{e}"));
         let e = find_images(&dir).expect_err("changed");
         assert!(e.contains("not the pinned"), "{e}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// F7: an image someone else may write, or with a second link, is
+    /// refused before it is hashed, naming the file and its mode and links.
+    #[test]
+    fn images_others_may_write_or_with_another_link_are_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir =
+            std::env::temp_dir().join(format!("playpen-hostile-imgmode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+        let k = dir.join("vmlinux");
+        fs::write(&k, b"not the kernel").unwrap_or_else(|e| panic!("{e}"));
+        let e = find_images(&dir).expect_err("changed");
+        assert!(e.contains("not the pinned"), "{e}");
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o664))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let e = find_images(&dir).expect_err("group-writable");
+        assert!(e.contains(&format!("{} (UID", k.display())), "{e}");
+        assert!(e.contains("mode 0664, 1 links"), "{e}");
+        assert!(e.contains("writable by no one else, with one link"), "{e}");
+        fs::set_permissions(&k, fs::Permissions::from_mode(0o444))
+            .unwrap_or_else(|e| panic!("{e}"));
+        fs::hard_link(&k, dir.join("elsewhere")).unwrap_or_else(|e| panic!("{e}"));
+        let e = find_images(&dir).expect_err("two links");
+        assert!(e.contains("mode 0444, 2 links"), "{e}");
         let _ = fs::remove_dir_all(&dir);
     }
 

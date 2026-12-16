@@ -1594,6 +1594,157 @@ These cases are not tested and not claimed:
   tested);
 - a freeze racing a kill or the command's exit.
 
+## The hostile preview (experimental)
+
+`--profile hostile-preview` runs the command in a disposable Firecracker
+guest instead of on the host. It is a preview: it is experimental, it is
+off unless you pass `--experimental-hostile-preview`, and it claims only
+what this section says was qualified. It claims no protection against a
+bug in Firecracker or KVM: a guest that escapes the VMM holds what the
+VMM holds (its subordinate ID, its jail, `/dev/kvm`, the TAP, the
+read-only images and the vsock sockets). [docs/spec.md](docs/spec.md),
+"The hostile preview", says exactly what a run does, and
+[docs/sandbox-plan.md](docs/sandbox-plan.md) §14.18 records how it was
+built and tested.
+
+What the guest gets from the host: the guest kernel and a read-only root
+image with Python 3.13, a read-only copy of `--workspace-copy DIR` as its
+input at `/run/input`, a writable `/tmp` in the guest's own memory,
+`eth0` behind the same kind of firewall as a native run (only the
+approved IPv4 addresses, ports and protocols pass, and every other packet
+is dropped and counted), and a vsock channel that brings back its output
+and the `--export` files you name. Nothing of the host is mounted
+writable in the guest.
+
+### Set up
+
+The commands below are those of the hidden `playpen hostile` group.
+
+1. Fetch the pinned Firecracker (v1.18.0, x86-64). It is checked against
+   the SHA-256 compiled into playpen and kept where only you can write:
+
+   ```sh
+   playpen hostile fetch
+   ```
+
+2. Build the guest kernel and root image from a checkout of the revision
+   your playpen was built from (its `REVISION`), and install them. The
+   build downloads about 230 MB of pinned, signature-checked sources,
+   needs `bash`, `bwrap` (unprivileged user namespaces), `curl`, `gpgv`,
+   `gpg`, `xz`, `sha256sum` and `python3`, and about 2 GB of disk, and is
+   reproducible: it
+   fails unless both outputs equal the pins in
+   `packaging/guest/guest.lock`. `install-guest` checks them again against
+   the pins compiled into playpen, and installs nothing unless both
+   match. It also refuses while a hostile run is using the images, naming
+   the process; run it again once the run ends. A run that finds an
+   install going on waits for it, up to 30 s:
+
+   ```sh
+   packaging/guest/build-guest.sh fetch /var/tmp/guest-dl
+   nice packaging/guest/build-guest.sh build /var/tmp/guest-dl /var/tmp/guest-out
+   playpen hostile install-guest /var/tmp/guest-out
+   ```
+
+   No release carries the two images yet, and no playpen command
+   downloads them.
+
+3. Run:
+
+   ```sh
+   playpen run --profile hostile-preview --experimental-hostile-preview \
+     --allow 192.0.2.10:443/tcp --workspace-copy . \
+     --export /tmp/out.txt --artifacts ./artifacts \
+     -- python3 job.py
+   ```
+
+`playpen doctor`'s `hostile: /dev/kvm access` line says which VMM identity
+a run would get on this host.
+
+### The `/dev/kvm` modes
+
+- **World-accessible `/dev/kvm` (`0666`, as on the Arch host below).** The VMM runs as
+  an ID from your subordinate range, with no groups and no capability.
+  This is the only mode that was qualified.
+- **Group-restricted `/dev/kvm` (`0660 root:kvm`, Ubuntu's default).** That
+  ID cannot open the device, so the run is refused, naming the cause.
+  `--accept-weaker-vmm` admits a VMM that keeps your own UID and groups
+  in the same jail. That mode is not qualified on any host, and this
+  README does not claim it.
+
+### Where it was tested
+
+| Host | Kernel | `/dev/kvm` | Result |
+| --- | --- | --- | --- |
+| Arch Linux, AMD Ryzen Threadripper 9970X | 7.3.8-arch1-1 | `0666 root:kvm` | `qualify --profile hostile-preview` passed all 10 rows in 28 cases |
+
+On 2026-12-15 the release bundle of `7f58295` (built by
+`packaging/build-release.sh` from a clean checkout of that commit) was
+unpacked, and with a new, empty cache home it fetched Firecracker,
+installed the guest images that `build-guest.sh` had built, and ran
+`qualify --profile hostile-preview` against itself: all 10 rows in 28
+cases. The bundles of three earlier commits of this work (`be79806`,
+`173853f`, `978f7b0`) had passed the same profile. The other tools were
+pasta `2026_12_04.a39d958` and nftables 1.1.7, with Landlock ABI 11 and
+LSMs `capability,landlock,lockdown,yama,bpf`. Every case ran against the
+bundle's binary (its digests are below; qualify checked by `/proc/PID/exe`
+and inode that it was the one that ran), except six planted cases, which
+run the test build of the same revision. The rows: HOST-kvm; NET-01 for IPv4 TCP and UDP (only the approved ports reached the
+receiver, and a refused port, the neighbouring address and the other
+protocol on each approved port were dropped and counted); NET-05 (a stop's
+and an expiry's cut of an established stream, and the firewall's own end
+of it with playpen held stopped); VM-03 and VM-04 (a hostile guest on the
+vsock channel, a killed VMM, a killed receiver and an output flood were
+bounded, reported and cleaned up); VM-05 (no API socket, snapshot or
+MMDS); the VMM's jail and the teardown; an independent receiver's bounds
+under a flood; a Python package built and tested in the guest; and
+PLANTS-refused (the binary is no test build). Each row but HOST-kvm has a
+planted fault, which failed it. The qualify report and the logs are kept
+outside the repository; plan §14.18 names the test behind each check.
+
+### Artifact digests
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Release candidate tarball `playpen-0.2.1-x86_64-linux-musl.tar.gz` (`7f58295`) | `c3cc3fb6f0337a17a317cf7eec93dac7d247a81c3928c83964111842078d94a0` |
+| Its `playpen` binary | `07052371dbdf69c35a276ce99e4a8e0a3dfad88a4ae2bfd8c605a6557e6db558` |
+| Firecracker `firecracker-v1.18.0-x86_64.tgz` (pinned) | `1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd` |
+| Its `firecracker` binary (pinned) | `b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba` |
+| Guest kernel `vmlinux`, Linux 6.1.194 (pinned) | `9fd986001b0cb623591bd40152e9d28c0f263ff15c83aec5c6bf18228f58b3d9` |
+| Guest root image `rootfs.ext4` (pinned) | `62b5c7cebafc0fd29a3621722381033fd613412039fc3d96c023228d86783880` |
+
+The release candidate is not a published release: a release is built again
+from its own commit, and its digests differ.
+
+### What the hostile preview does not cover
+
+Not covered, and not claimed:
+
+- resistance to a VMM or KVM exploit: no test exercised a Firecracker or
+  KVM bug;
+- which process in the guest did what: the guest's processes are not
+  attributed, and the guest's own statements (its exit status, the hashes
+  it claims) are reported as claims;
+- IPv6 (the guest kernel has none; the report says `not_assessed`);
+- inbound connections to the guest;
+- snapshots, the API socket and MMDS, which are off in every run;
+- the group-restricted `/dev/kvm` mode (`--accept-weaker-vmm`), above;
+- any host but the one in the table, and any other kernel, distribution or
+  architecture;
+- a real host without KVM (qualify was shown to fail on a device that
+  cannot be used, not on a host that has none);
+- a pass revoked while a run goes on;
+- the address playpen gives pasta's `--map-host-loopback`: the tests
+  replace it to reach their receiver;
+- a measurement from outside the run of the vsock channel's and the output
+  flood's bounds (the rows read the run's own counts);
+- for the installed binary, the VMM's Landlock network rules and scopes and
+  the filter's x32 and `PR_SET_PDEATHSIG` rules, which the jail's own check
+  does not probe; `tests/vmm_jail.rs` shows them on a source build only;
+- the kernel and host tool versions in qualify's report, which does not
+  record them (they are given above);
+- workloads but Python: no Rust, Node or shell toolchain is in the image.
+
 ## Threat model
 
 playpen guards against:
