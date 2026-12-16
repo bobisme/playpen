@@ -85,6 +85,11 @@
 //! `many_connections`) run on that planted service, since releases now
 //! keep their tables small.
 //!
+//! bn-31ov (review O1 of bn-1wy5): a run of this binary's `--net mptcp`
+//! mode under the profile's filter is refused an MPTCP socket and
+//! `TCP_ULP` with `EPERM`, and its plain TCP send beside them is recorded
+//! once and reads clean.
+//!
 //! The service must start single-threaded and the parties are forked, so
 //! this target has no libtest harness, as `guest_admission`.
 
@@ -137,7 +142,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 38] = [
+const CASES: [(&str, Case); 39] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -286,6 +291,10 @@ const CASES: [(&str, Case); 38] = [
     (
         "a_stop_whose_drain_timed_out_never_leaves_a_run_reading_stopped_only",
         stop_undrained,
+    ),
+    (
+        "an_mptcp_socket_and_tcp_ulp_are_refused_and_a_tcp_send_beside_them_is_recorded",
+        mptcp_refused,
     ),
 ];
 
@@ -2546,6 +2555,7 @@ fn net(args: &[String]) {
     match mode {
         "dgram-connected" | "dgram-pair" => datagrams(mode == "dgram-pair", n),
         "race" => race(n),
+        "mptcp" => mptcp_probe(),
         "connects" => {
             let l =
                 std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
@@ -2870,6 +2880,76 @@ fn race_round(i: u64, tx: i32, rx: i32, dat: i32) {
     }
 }
 
+/// The bytes the MPTCP probe would send, and its plain TCP send.
+const MPTCP_LEN: usize = 7777;
+const PLAIN_LEN: usize = 7778;
+
+/// `--net mptcp N` (bn-31ov): an MPTCP socket (protocol 262), and if it is
+/// made, `MPTCP_LEN` bytes sent on it to a loopback listener of the
+/// helper's; then a plain TCP connection to the listener, `TCP_ULP` "tls"
+/// asked for on it, and `PLAIN_LEN` bytes sent on it and received. Each
+/// step says on standard error what it got: `mptcp: socket: errno N` or
+/// `mptcp: the listener received N bytes`, `tcp_ulp: errno N` or
+/// `tcp_ulp: set`, and `tcp: N bytes received`.
+fn mptcp_probe() {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
+    let addr = l.local_addr().expect("the listener's address");
+    let std::net::SocketAddr::V4(v4) = addr else {
+        net_fail("the listener's address is not IPv4");
+    };
+    let big = [b'm'; PLAIN_LEN];
+    let mut sink = [0_u8; 2 * PLAIN_LEN];
+    // SAFETY: plain socket calls on a descriptor this block owns.
+    unsafe {
+        let m = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 262);
+        if m < 0 {
+            let e = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            eprintln!("mptcp: socket: errno {e}");
+        } else {
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET");
+            sa.sin_port = v4.port().to_be();
+            sa.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+            let len = libc::socklen_t::try_from(std::mem::size_of_val(&sa)).expect("short");
+            if libc::connect(m, (&raw const sa).cast(), len) != 0 {
+                net_fail("connect mptcp");
+            }
+            let (mut a, _) = l.accept().unwrap_or_else(|_| net_fail("accept mptcp"));
+            let sent = libc::send(m, big.as_ptr().cast(), MPTCP_LEN, libc::MSG_NOSIGNAL);
+            libc::close(m);
+            let mut got = 0;
+            if sent > 0 {
+                while let Ok(k @ 1..) = a.read(&mut sink) {
+                    got += k;
+                }
+            }
+            eprintln!("mptcp: the listener received {got} bytes");
+        }
+    }
+    let mut c = std::net::TcpStream::connect(addr).unwrap_or_else(|_| net_fail("connect tcp"));
+    let (mut a, _) = l.accept().unwrap_or_else(|_| net_fail("accept tcp"));
+    // SAFETY: setsockopt on a live socket with a live 3-byte name.
+    let ulp = unsafe {
+        libc::setsockopt(
+            c.as_raw_fd(),
+            libc::SOL_TCP,
+            libc::TCP_ULP,
+            c"tls".as_ptr().cast(),
+            3,
+        )
+    };
+    if ulp == 0 {
+        eprintln!("tcp_ulp: set");
+    } else {
+        let e = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        eprintln!("tcp_ulp: errno {e}");
+    }
+    c.write_all(&big).unwrap_or_else(|_| net_fail("send tcp"));
+    a.read_exact(&mut sink[..PLAIN_LEN])
+        .unwrap_or_else(|_| net_fail("recv tcp"));
+    eprintln!("tcp: {PLAIN_LEN} bytes received");
+}
+
 /// `--net dgram-connected|dgram-pair N`.
 fn datagrams(pair: bool, n: u64) {
     let mut stream = [0_i32; 2];
@@ -3109,9 +3189,60 @@ impl HelperRun {
     }
 }
 
-/// `K_UNIX_DGRAM`, `K_INET_CONNECT`.
+/// `K_UNIX_DGRAM`, `K_TCP`, `K_INET_CONNECT`.
 const K_UNIX_DGRAM: u16 = 63;
+const K_TCP: u16 = 64;
 const K_INET_CONNECT: u16 = 66;
+
+/// bn-31ov (review O1 of bn-1wy5): under the profile's filter a run's
+/// MPTCP socket, whose sends no hook records, is refused with `EPERM`, and
+/// so is `TCP_ULP` (kernel TLS sends through no hook either; the guest has
+/// no `tls` module, so without the refusal the call fails with `ENOENT`).
+/// The plain TCP send beside them is recorded once, on its connection, and
+/// the run reads clean. A filter that allows protocol 262 fails the case:
+/// the MPTCP socket is made and its bytes reach the listener.
+fn mptcp_refused() {
+    let h = helper_run("mptcp", &["--net", "mptcp", "1"]);
+    let name = &h.name;
+    let err = std::fs::read_to_string(h.s.dir.join(format!("{name}.stderr"))).unwrap_or_default();
+    for want in [
+        format!("mptcp: socket: errno {}", libc::EPERM),
+        format!("tcp_ulp: errno {}", libc::EPERM),
+        format!("tcp: {PLAIN_LEN} bytes received"),
+    ] {
+        assert!(
+            err.lines().any(|l| l == want),
+            "{name}: no line {want:?} in its standard error:\n{err}"
+        );
+    }
+    h.ran_on(K_TCP, 1);
+    let sends: Vec<SensorRecord> = closed(&h.s, h.run)
+        .records
+        .iter()
+        .filter(|x| x.kind == Kind::Event)
+        .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+        .filter(|e| e.kind == K_TCP && e.ret > 0)
+        .collect();
+    show(&format!("{name}: K_TCP records that sent bytes: {sends:?}"));
+    let plain: Vec<&SensorRecord> = sends
+        .iter()
+        .filter(|e| usize::try_from(e.a1) == Ok(PLAIN_LEN))
+        .collect();
+    assert_eq!(plain.len(), 1, "{name}: {sends:?}");
+    assert_eq!(
+        i64::try_from(PLAIN_LEN),
+        Ok(plain[0].ret),
+        "{name}: {plain:?}"
+    );
+    assert_ne!(
+        plain[0].a2, 0,
+        "{name}: the send names no connection: {plain:?}"
+    );
+    assert!(
+        sends.iter().all(|e| usize::try_from(e.a1) != Ok(MPTCP_LEN)),
+        "{name}: {sends:?}"
+    );
+}
 
 /// Review B1 of bn-1yt3: a run that sends 100,000 datagrams on one
 /// connected `SOCK_DGRAM` socket (what glibc's syslog(3) does) makes a

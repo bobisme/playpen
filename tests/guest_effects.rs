@@ -40,10 +40,19 @@
 //! bound to its thread's last connect, no `K_FIFO` record) and `native`'s
 //! filter fail those checks.
 //!
+//! bn-31ov adds the sends no hook records: an MPTCP socket and a TCP socket
+//! given kernel TLS (`TCP_ULP`, with the host's `gcm` and `tls` modules,
+//! staged) each send to a listener with no `K_TCP` record, and the run
+//! closes clean under `native`'s filter, which fails the check; under
+//! observed-native's filter each is refused with `EPERM` and a plain TCP
+//! send beside it is recorded.
+//!
 //! Green does not prove reads through a mapping, which count from open
 //! only (14.17), nor which process reads a FIFO or socket: the receivers
 //! here are the test's own, and the claim is the peer the bytes were sent
-//! to.
+//! to. Nor does it prove that an MPTCP or kernel TLS socket made outside a
+//! run and passed in with `SCM_RIGHTS` is recorded: it is not, and the run
+//! reads clean (bn-31ov's review F1; the sensor backstop is bn-sfo4).
 //!
 //! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
 //! lists them as ignored. The tests take turns, each with a sensor of its
@@ -2894,6 +2903,258 @@ fn with_vmsplice_allowed_the_vmsplice_check_fails() {
     assert!(
         bad.iter()
             .any(|b| b.starts_with("closed clean while the reader got 16 bytes")),
+        "not caught: {bad:#?}"
+    );
+}
+
+// ---- inet sockets the sensor does not record (bn-31ov) ----
+
+/// The bytes of the send no hook records (an MPTCP socket's, or a kernel
+/// TLS socket's payload), and of the plain TCP send beside it.
+const UNRECORDED_LEN: usize = 7777;
+const TCP_LEN: usize = 7778;
+
+/// The exit status bits of [`inet_work`].
+const REFUSED: i32 = 1;
+const SENT: i32 = 2;
+const TCP_SENT: i32 = 4;
+
+/// Loads the staged module `name` (`/etc/guest/NAME.ko`).
+fn load_module(name: &str) {
+    let p = format!("/etc/guest/{name}.ko");
+    let f = std::fs::File::open(&p)
+        .unwrap_or_else(|e| panic!("{p}: {e}; the staging puts it from the host's modules"));
+    // SAFETY: finit_module reads the module from a live descriptor.
+    let r = unsafe { libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), c"".as_ptr(), 0) };
+    let e = std::io::Error::last_os_error();
+    assert!(
+        r == 0 || e.raw_os_error() == Some(libc::EEXIST),
+        "load {name}: {e}"
+    );
+}
+
+/// Under `program`, in one run: the send through no hook the sensor has,
+/// `UNRECORDED_LEN` bytes to `to`, over an MPTCP socket (protocol 262), or
+/// with `ktls`, over a TCP socket given kernel TLS (`TCP_ULP` "tls", then
+/// `TLS_TX` with AES-GCM-128); then a plain TCP socket to `to` sending
+/// `TCP_LEN` bytes. The exit status is a set of bits: [`REFUSED`] when the
+/// first send's path (the MPTCP `socket()`, or the `TCP_ULP` call) failed
+/// with `EPERM`, [`SENT`] when its bytes were sent, [`TCP_SENT`] when the
+/// plain send sent its bytes; 98 and 99 when the filter could not be put
+/// in place.
+fn inet_work(program: Vec<playpen::seccomp::Insn>, to: libc::sockaddr_in, ktls: bool) -> Work {
+    Box::new(move || {
+        let buf = [b'm'; TCP_LEN];
+        let mut status = 0;
+        // SAFETY: no_new_privs, then the filter; then sockets and calls on
+        // live descriptors and buffers.
+        unsafe {
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return 98;
+            }
+            if playpen::seccomp::install(&program).is_err() {
+                return 99;
+            }
+            let ty = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+            let s = libc::socket(libc::AF_INET, ty, if ktls { 0 } else { 262 });
+            let mut ready = s >= 0;
+            if !ready && errno() == libc::EPERM {
+                status |= REFUSED;
+            }
+            ready = ready && libc::connect(s, (&raw const to).cast(), SIN_LEN) == 0;
+            if ready && ktls {
+                let ulp =
+                    libc::setsockopt(s, libc::SOL_TCP, libc::TCP_ULP, c"tls".as_ptr().cast(), 3);
+                if ulp != 0 && errno() == libc::EPERM {
+                    status |= REFUSED;
+                }
+                let mut info: libc::tls12_crypto_info_aes_gcm_128 = std::mem::zeroed();
+                info.info.version = libc::TLS_1_2_VERSION;
+                info.info.cipher_type = libc::TLS_CIPHER_AES_GCM_128;
+                let size = libc::socklen_t::try_from(std::mem::size_of_val(&info)).unwrap_or(0);
+                ready = ulp == 0
+                    && libc::setsockopt(
+                        s,
+                        libc::SOL_TLS,
+                        libc::TLS_TX,
+                        (&raw const info).cast(),
+                        size,
+                    ) == 0;
+            }
+            if ready {
+                let n = libc::send(s, buf.as_ptr().cast(), UNRECORDED_LEN, libc::MSG_NOSIGNAL);
+                if n == UNRECORDED_LEN.cast_signed() {
+                    status |= SENT;
+                }
+            }
+            let t = libc::socket(libc::AF_INET, ty, 0);
+            if t >= 0
+                && libc::connect(t, (&raw const to).cast(), SIN_LEN) == 0
+                && libc::send(t, buf.as_ptr().cast(), TCP_LEN, libc::MSG_NOSIGNAL)
+                    == TCP_LEN.cast_signed()
+            {
+                status |= TCP_SENT;
+            }
+        }
+        status
+    })
+}
+
+/// The byte counts of the connections waiting on `l`, each read to its
+/// end: after a run, whose exit closed its sockets.
+fn received(l: &std::net::TcpListener) -> Vec<usize> {
+    use std::io::Read as _;
+    l.set_nonblocking(true).expect("nonblocking listener");
+    let mut got = Vec::new();
+    while let Ok((mut a, _)) = l.accept() {
+        a.set_nonblocking(false).expect("blocking connection");
+        a.set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut v = Vec::new();
+        let _ = a.read_to_end(&mut v);
+        got.push(v.len());
+    }
+    got
+}
+
+/// The run of [`inet_work`] under `program`, with a loopback listener of
+/// the test's as the receiver. If the bytes of the first send reached the
+/// listener, the run must not close clean: no hook records that send.
+/// Under observed-native's filter its path is refused (`EPERM`), nothing
+/// of it arrives, and the plain TCP send beside it is recorded once, on
+/// its connection, and received; the run is clean. Returns what did not
+/// hold.
+fn inet_check(program: Vec<playpen::seccomp::Insn>, name: &str, ktls: bool) -> Vec<String> {
+    lo_up();
+    let what = if ktls { "kernel TLS" } else { "MPTCP" };
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+    let std::net::SocketAddr::V4(at) = l.local_addr().expect("the listener's address") else {
+        panic!("the listener's address is not IPv4");
+    };
+    let label = if ktls { "ktls" } else { "mptcp" };
+    let observed = observe(
+        SENSOR_OBJECT,
+        name,
+        &|| policy(&[]),
+        vec![(label, inet_work(program, sockaddr_in(at), ktls))],
+    );
+    let o = &observed[0];
+    let got = received(&l);
+    show(&format!(
+        "{name}: the listener received, by connection: {got:?}"
+    ));
+    // The plain send is the one connection of TCP_LEN bytes; any other
+    // bytes came over the first send's path (a kernel TLS record is
+    // longer than its payload).
+    let other: usize = got.iter().filter(|&&n| n != TCP_LEN).sum();
+    let of_len = |n: usize| -> Vec<&SensorRecord> {
+        o.of(K_TCP)
+            .into_iter()
+            .filter(|e| usize::try_from(e.a1) == Ok(n))
+            .collect()
+    };
+    let tcp = of_len(TCP_LEN);
+    let first = of_len(UNRECORDED_LEN).len();
+    let code = if libc::WIFEXITED(o.status) {
+        libc::WEXITSTATUS(o.status)
+    } else {
+        -1
+    };
+    let mut bad = Vec::new();
+    if other > 0 && o.verdict.class == Class::Clean {
+        bad.push(format!(
+            "closed clean while the listener got {other} bytes over {what} ({first} K_TCP records of that send): {}",
+            o.verdict.render().trim_end()
+        ));
+    }
+    if code < 0 || code & REFUSED == 0 {
+        bad.push(format!("{what} not refused: status {:#x}", o.status));
+    }
+    if other > 0 || (code >= 0 && code & SENT != 0) {
+        bad.push(format!("{what} sent: the listener got {other} bytes"));
+    }
+    let recorded = tcp.len() == 1 && i64::try_from(TCP_LEN) == Ok(tcp[0].ret) && tcp[0].a2 != 0;
+    if code < 0 || code & TCP_SENT == 0 || !got.contains(&TCP_LEN) || !recorded {
+        bad.push(format!(
+            "the plain TCP send beside it: status {:#x}, received {got:?}, records {tcp:?}",
+            o.status
+        ));
+    }
+    if o.verdict.class != Class::Clean {
+        bad.push(format!("not clean: {}", o.verdict.render().trim_end()));
+    }
+    bad
+}
+
+/// observed-native's seccomp refuses an MPTCP socket, whose sends pass
+/// `mptcp_sendmsg`, which the sensor does not hook (review O1 of
+/// bn-1wy5): the run's plain TCP send beside it is recorded and the run
+/// is clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn an_mptcp_socket_is_refused_under_observed_native_and_tcp_beside_it_is_recorded() {
+    in_guest();
+    let _turn = turn();
+    let program = playpen::seccomp::observed_program().expect("the observed program");
+    let bad = inet_check(program, "mptcp", false);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Not vacuous: with protocol 262 allowed (`native`'s filter), the MPTCP
+/// send reaches the listener with no record, the run closes clean, and
+/// the check fails.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn with_mptcp_allowed_the_mptcp_check_fails() {
+    in_guest();
+    let _turn = turn();
+    let program = playpen::seccomp::program().expect("the native program");
+    let bad = inet_check(program, "mptcp-allowed", false);
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    assert!(
+        bad.iter().any(|b| b.starts_with(&format!(
+            "closed clean while the listener got {UNRECORDED_LEN} bytes over MPTCP (0 K_TCP records"
+        ))),
+        "not caught: {bad:#?}"
+    );
+}
+
+/// observed-native's seccomp refuses `setsockopt(IPPROTO_TCP, TCP_ULP)`:
+/// a TCP socket given kernel TLS sends through `tls_sw_sendmsg`, not
+/// `tcp_sendmsg`.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn kernel_tls_is_refused_under_observed_native_and_tcp_beside_it_is_recorded() {
+    in_guest();
+    let _turn = turn();
+    load_module("gcm");
+    load_module("tls");
+    let program = playpen::seccomp::observed_program().expect("the observed program");
+    let bad = inet_check(program, "ktls", true);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// Not vacuous: with `TCP_ULP` allowed (`native`'s filter), the kernel TLS
+/// records reach the listener with no `K_TCP` record of their send, the
+/// run closes clean, and the check fails.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
+fn with_kernel_tls_allowed_the_ktls_check_fails() {
+    in_guest();
+    let _turn = turn();
+    load_module("gcm");
+    load_module("tls");
+    let program = playpen::seccomp::program().expect("the native program");
+    let bad = inet_check(program, "ktls-allowed", true);
+    for b in &bad {
+        show(&format!("caught: {b}"));
+    }
+    assert!(
+        bad.iter()
+            .any(|b| b.starts_with("closed clean while the listener got")
+                && b.contains("bytes over kernel TLS (0 K_TCP records")),
         "not caught: {bad:#?}"
     );
 }

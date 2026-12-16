@@ -135,6 +135,19 @@ pub struct ObserverReport {
 }
 
 /// The effect families `observed-native` claims (plan 14.17).
+///
+/// The TCP and UDP sends are those of the only `AF_INET` and `AF_INET6`
+/// sockets the profile's filter lets a run make (stream with protocol 0 or
+/// TCP, datagram with 0 or UDP, `seccomp::OBSERVED_INET`), with no TCP
+/// upper-layer protocol (`TCP_ULP` refused): every other inet protocol and
+/// kernel TLS send through no hook the sensor has (bn-31ov). The filter
+/// judges only the run's own `socket()` and `setsockopt()`, so these are
+/// not every inet send of a run: a socket of another protocol or with an
+/// upper-layer protocol made outside the run and passed in by `SCM_RIGHTS`
+/// (an MPTCP or kernel TLS send then reads clean; a plain TCP one reads
+/// incomplete), or turned into another protocol by a host program on
+/// `update_socket_protocol` (host root), sends with no record. The sensor
+/// backstop for both is bn-sfo4; [`OBSERVED_NOT_CLAIMED`] names them.
 pub const OBSERVED_CLAIMED: &[&str] = &[
     "file content written, truncated or allocated",
     "file metadata changed",
@@ -153,6 +166,7 @@ pub const OBSERVED_NOT_CLAIMED: &[&str] = &[
     "delivery to a peer",
     "durability without fsync or O_SYNC",
     "attempts refused by landlock, yama or seccomp",
+    "sends on a socket of an inet protocol other than tcp and udp (mptcp, sctp, ping, raw) or with a tcp upper-layer protocol (kernel tls, espintcp): seccomp refuses a run's own socket() and TCP_ULP; such a socket received from outside the run, or made by a host that rewrites the protocol, sends with no record",
     "regular-file creation",
     "ipv6 tcp sends",
     "host root or a compromised kernel",

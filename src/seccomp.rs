@@ -38,7 +38,42 @@
 //!   through no `udp_sendmsg`; `sendmmsg`; and `sendto` or `sendmsg` with
 //!   `MSG_MORE` in its flags (`send` is `sendto` on `x86_64`). Seccomp cannot
 //!   tell a UDP socket from another, so `MSG_MORE` is refused on every
-//!   socket, as the plan says.
+//!   socket, as the plan says;
+//! - `socket()` with `AF_INET` or `AF_INET6` unless it makes a socket whose
+//!   sends the sensor records: a stream socket with protocol 0 or
+//!   `IPPROTO_TCP` (`tcp_sendmsg`), or a datagram socket with protocol 0
+//!   or `IPPROTO_UDP` (`udp_sendmsg`, `udpv6_sendmsg`). The type is
+//!   compared without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`; any other bit
+//!   in it is refused too (the kernel would refuse it with `EINVAL`).
+//!   MPTCP, SCTP, SMC, UDP-Lite, L2TP, ping and raw sockets, and
+//!   `SOCK_PACKET` (which the kernel turns into `AF_PACKET`), each send
+//!   through a function the sensor does not hook (bn-31ov: an MPTCP send
+//!   was recorded by nothing, and its run read clean). Protocol 0 is TCP
+//!   for a stream socket and UDP for a datagram socket: the kernel picks
+//!   the first entry of its protocol list for the type, and TCP and UDP
+//!   are registered first, as permanent entries;
+//! - `setsockopt(IPPROTO_TCP, TCP_ULP)`: an upper-layer protocol replaces
+//!   the socket's send function (kernel TLS sends through `tls_sw_sendmsg`,
+//!   not `tcp_sendmsg`), so its sends would go unrecorded too. The name is
+//!   not compared: `espintcp` is built into the reference kernel and needs
+//!   no module, and is refused the same way.
+//!
+//! These two refusals judge only the run's own calls. They do not make
+//! every inet send of a run pass a hook: an MPTCP or kernel TLS socket made
+//! outside the run and passed in with `SCM_RIGHTS` sends with no record and
+//! its run reads clean (a plain TCP socket passed the same way reads
+//! incomplete), and a host BPF program on `update_socket_protocol` (host
+//! root) can turn an allowed `socket()` into MPTCP. The sensor backstop
+//! that would catch both at the send is bn-sfo4.
+//!
+//! `AF_UNIX` stays open in every type the kernel makes: stream sends pass
+//! `unix_stream_sendmsg`, datagram and seqpacket sends `unix_dgram_sendmsg`
+//! (a seqpacket send names no peer, and makes the run incomplete).
+//! `NETLINK_ROUTE` sends reach the kernel, or another netlink socket of the
+//! run's network namespace only with `CAP_NET_ADMIN`, which the command
+//! does not have. `socketpair()` makes `AF_UNIX` pairs only, in both
+//! profiles. `native` refuses none of these: it records no sends, and the
+//! namespace's nft table applies to every packet whatever its protocol.
 //!
 //! `io_uring` is in the baseline already.
 //!
@@ -68,6 +103,8 @@ const JMP_JEQ_K: u16 = 0x05 | 0x10;
 const JMP_JGE_K: u16 = 0x05 | 0x30;
 const JMP_JSET_K: u16 = 0x05 | 0x40;
 const RET_K: u16 = 0x06;
+/// `BPF_ALU | BPF_AND | BPF_K`.
+const ALU_AND_K: u16 = 0x04 | 0x50;
 
 // Offsets in `struct seccomp_data`.
 const OFF_NR: u32 = 0;
@@ -111,6 +148,25 @@ const IPPROTO_UDP: u32 = 17;
 const UDP_CORK: u32 = 1;
 /// `MSG_MORE`.
 const MSG_MORE: u32 = 0x8000;
+/// `IPPROTO_TCP`, which is also `SOL_TCP`.
+const IPPROTO_TCP: u32 = 6;
+/// `TCP_ULP` (`include/uapi/linux/tcp.h`).
+const TCP_ULP: u32 = 31;
+/// `SOCK_STREAM` and `SOCK_DGRAM`.
+const SOCK_STREAM: u32 = 1;
+const SOCK_DGRAM: u32 = 2;
+/// `SOCK_NONBLOCK | SOCK_CLOEXEC`: the flags `socket()` takes in its type.
+const SOCK_FLAGS: u32 = 0o4000 | 0o2_000_000;
+
+/// The `AF_INET` and `AF_INET6` sockets `observed-native` lets a run make,
+/// as (type, protocol): those whose sends the sensor records. Every other
+/// type or protocol of the two families is refused with `EPERM`.
+pub const OBSERVED_INET: [(&str, u32, u32); 4] = [
+    ("stream", SOCK_STREAM, 0),
+    ("stream", SOCK_STREAM, IPPROTO_TCP),
+    ("datagram", SOCK_DGRAM, 0),
+    ("datagram", SOCK_DGRAM, IPPROTO_UDP),
+];
 
 /// The system calls `observed-native` refuses besides the baseline's.
 ///
@@ -229,8 +285,10 @@ pub fn program() -> Result<Vec<Insn>, String> {
 ///
 /// The baseline, refusing as well, with `EPERM`, each path that completes
 /// an effect through no hook the observer has: the `ioctl` requests of [`OBSERVED_IOCTLS`], the
-/// calls of [`OBSERVED_CALLS`], `setsockopt(IPPROTO_UDP, UDP_CORK)`, and
-/// `sendto` and `sendmsg` with `MSG_MORE`.
+/// calls of [`OBSERVED_CALLS`], `setsockopt(IPPROTO_UDP, UDP_CORK)` and
+/// `setsockopt(IPPROTO_TCP, TCP_ULP)`, `sendto` and `sendmsg` with
+/// `MSG_MORE`, and an `AF_INET` or `AF_INET6` `socket()` other than those
+/// of [`OBSERVED_INET`] (bn-31ov).
 ///
 /// Each refusal lifts only when its completion hook and its control land:
 /// the `ioctl` requests, `vmsplice` and kernel AIO with the write family
@@ -269,12 +327,16 @@ fn build(ioctls: &[u32], observed: bool) -> Vec<Insn> {
             p.push(ins(JMP_JEQ_K, 0, 1, nr(call)));
             p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
         }
-        // setsockopt(fd, level, optname, ...): not IPPROTO_UDP's UDP_CORK.
-        p.push(ins(JMP_JEQ_K, 0, 6, nr(libc::SYS_setsockopt)));
+        // setsockopt(fd, level, optname, ...): not IPPROTO_UDP's UDP_CORK,
+        // not IPPROTO_TCP's TCP_ULP.
+        p.push(ins(JMP_JEQ_K, 0, 9, nr(libc::SYS_setsockopt)));
         p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(1)));
-        p.push(ins(JMP_JEQ_K, 0, 3, IPPROTO_UDP));
+        p.push(ins(JMP_JEQ_K, 0, 2, IPPROTO_UDP));
         p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(2)));
-        p.push(ins(JMP_JEQ_K, 0, 1, UDP_CORK));
+        p.push(ins(JMP_JEQ_K, 3, 4, UDP_CORK));
+        p.push(ins(JMP_JEQ_K, 0, 3, IPPROTO_TCP));
+        p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(2)));
+        p.push(ins(JMP_JEQ_K, 0, 1, TCP_ULP));
         p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
         p.push(ins(RET_K, 0, 0, RET_ALLOW));
         // sendto(fd, buf, len, flags, ...) and sendmsg(fd, msg, flags): no
@@ -314,18 +376,48 @@ fn build(ioctls: &[u32], observed: bool) -> Vec<Insn> {
     p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
     p.push(ins(RET_K, 0, 0, RET_ALLOW));
 
-    // socket(domain, type, protocol).
+    // socket(domain, type, protocol). With `observed`, AF_INET and AF_INET6
+    // go on to the type and protocol checks after the refusal (`inet`
+    // instructions); without, they are allowed as AF_UNIX is.
     let family = |f: i32| u32::try_from(f).unwrap_or(u32::MAX);
-    p.push(ins(JMP_JEQ_K, 0, 9, nr(libc::SYS_socket)));
+    let inet: u8 = if observed { 12 } else { 0 };
+    p.push(ins(JMP_JEQ_K, 0, 9 + inet, nr(libc::SYS_socket)));
     p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(0)));
     p.push(ins(JMP_JEQ_K, 5, 0, family(libc::AF_UNIX)));
-    p.push(ins(JMP_JEQ_K, 4, 0, family(libc::AF_INET)));
-    p.push(ins(JMP_JEQ_K, 3, 0, family(libc::AF_INET6)));
+    p.push(ins(
+        JMP_JEQ_K,
+        4 + 2 * u8::from(observed),
+        0,
+        family(libc::AF_INET),
+    ));
+    p.push(ins(
+        JMP_JEQ_K,
+        3 + 2 * u8::from(observed),
+        0,
+        family(libc::AF_INET6),
+    ));
     p.push(ins(JMP_JEQ_K, 0, 3, family(libc::AF_NETLINK)));
     p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(2)));
     p.push(ins(JMP_JEQ_K, 0, 1, NETLINK_ROUTE));
     p.push(ins(RET_K, 0, 0, RET_ALLOW));
     p.push(ins(RET_K, 0, 0, errno(libc::EAFNOSUPPORT)));
+    if observed {
+        // The type without its flags: a stream with protocol 0 or TCP, or
+        // a datagram with protocol 0 or UDP ([`OBSERVED_INET`]); anything
+        // else EPERM.
+        p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(1)));
+        p.push(ins(ALU_AND_K, 0, 0, !SOCK_FLAGS));
+        p.push(ins(JMP_JEQ_K, 0, 3, SOCK_STREAM));
+        p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(2)));
+        p.push(ins(JMP_JEQ_K, 6, 0, 0));
+        p.push(ins(JMP_JEQ_K, 5, 4, IPPROTO_TCP));
+        p.push(ins(JMP_JEQ_K, 0, 3, SOCK_DGRAM));
+        p.push(ins(LD_W_ABS, 0, 0, off_arg_lo(2)));
+        p.push(ins(JMP_JEQ_K, 2, 0, 0));
+        p.push(ins(JMP_JEQ_K, 1, 0, IPPROTO_UDP));
+        p.push(ins(RET_K, 0, 0, errno(libc::EPERM)));
+        p.push(ins(RET_K, 0, 0, RET_ALLOW));
+    }
 
     // socketpair(domain, ...).
     p.push(ins(JMP_JEQ_K, 0, 4, nr(libc::SYS_socketpair)));
@@ -496,6 +588,10 @@ pub fn decide(program: &[Insn], arch: u32, nr: u32, args: [u64; 6]) -> Result<u3
             JMP_JEQ_K => jump(acc == i.k),
             JMP_JGE_K => jump(acc >= i.k),
             JMP_JSET_K => jump(acc & i.k != 0),
+            ALU_AND_K => {
+                acc &= i.k;
+                pc + 1
+            }
             RET_K => return Ok(i.k),
             c => return Err(format!("unknown instruction {c:#x} at {pc}")),
         };
@@ -536,7 +632,12 @@ mod tests {
             libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K
         );
         assert_eq!(u32::from(RET_K), libc::BPF_RET | libc::BPF_K);
+        assert_eq!(
+            u32::from(ALU_AND_K),
+            libc::BPF_ALU | libc::BPF_AND | libc::BPF_K
+        );
         assert_eq!(RET_ALLOW, libc::SECCOMP_RET_ALLOW);
+        assert_eq!(RET_TRACE, libc::SECCOMP_RET_TRACE);
         assert_eq!(RET_ERRNO, libc::SECCOMP_RET_ERRNO);
         assert_eq!(RET_KILL_PROCESS, libc::SECCOMP_RET_KILL_PROCESS);
         assert_eq!(
@@ -858,17 +959,33 @@ mod tests {
         }
     }
 
+    /// What observed-native answers `socket(family, ty, protocol)` when it
+    /// differs from native: `EPERM` for an `AF_INET` or `AF_INET6` socket
+    /// not in [`OBSERVED_INET`], compared on the low words, the type
+    /// without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
+    fn observed_socket(family: u64, ty: u64, protocol: u64) -> Option<u32> {
+        let low = |v: u64| u32::try_from(v & 0xffff_ffff).unwrap_or(u32::MAX);
+        let inet = [libc::AF_INET, libc::AF_INET6].map(i32::cast_unsigned);
+        if !inet.contains(&low(family)) {
+            return None;
+        }
+        let made = (low(ty) & !SOCK_FLAGS, low(protocol));
+        let recorded = OBSERVED_INET.iter().any(|&(_, t, p)| (t, p) == made);
+        (!recorded).then_some(err(libc::EPERM))
+    }
+
     /// Apart from its refusals, observed-native decides every call as
     /// native does.
     #[test]
-    fn observed_native_is_native_besides_the_ioctls() {
+    fn observed_native_is_native_besides_its_refusals() {
         let native = program().unwrap_or_else(|e| panic!("{e}"));
         let obs = observed_program().unwrap_or_else(|e| panic!("{e}"));
-        // The ioctl requests, two instructions per call, seven for
-        // setsockopt and five each for sendto and sendmsg.
+        // The ioctl requests, two instructions per call, ten for
+        // setsockopt, five each for sendto and sendmsg, and twelve for the
+        // inet sockets.
         assert_eq!(
             obs.len(),
-            native.len() + OBSERVED_IOCTLS.len() + 2 * OBSERVED_CALLS.len() + 7 + 2 * 5
+            native.len() + OBSERVED_IOCTLS.len() + 2 * OBSERVED_CALLS.len() + 10 + 2 * 5 + 12
         );
         let mut calls: Vec<libc::c_long> = EPERM_CALLS.to_vec();
         calls.extend([
@@ -894,11 +1011,29 @@ mod tests {
                 0x7E02_0000,
             ] {
                 let args = [arg, arg, arg, 0, 0, 0];
+                let native_answer = decide(&native, AUDIT_ARCH, super::nr(call), args);
+                let want = match observed_socket(arg, arg, arg) {
+                    Some(refused) if call == libc::SYS_socket => Ok(refused),
+                    _ => native_answer,
+                };
                 assert_eq!(
                     decide(&obs, AUDIT_ARCH, super::nr(call), args),
-                    decide(&native, AUDIT_ARCH, super::nr(call), args),
+                    want,
                     "call {call} arg {arg:#x}"
                 );
+            }
+        }
+        // Every socket() of the grid below that observed-native does not
+        // refuse, it decides as native does.
+        for family in [0, 1, 2, 10, 16, 40, 0xdead_0000_0002] {
+            for ty in [0, 1, 2, 3, 5, 0x80801, 0x1_0000_0001] {
+                for protocol in [0, 6, 17, 262] {
+                    let args = [family, ty, protocol, 0, 0, 0];
+                    let call = super::nr(libc::SYS_socket);
+                    let n = decide(&native, AUDIT_ARCH, call, args);
+                    let want = observed_socket(family, ty, protocol).map_or(n, Ok);
+                    assert_eq!(decide(&obs, AUDIT_ARCH, call, args), want, "{args:x?}");
+                }
             }
         }
         assert_eq!(decide(&obs, 0x4000_0003, 0, [0; 6]), Ok(RET_KILL_PROCESS));
@@ -981,6 +1116,15 @@ mod tests {
         assert_eq!(i64::from(IPPROTO_UDP), i64::from(libc::SOL_UDP));
         assert_eq!(i64::from(UDP_CORK), i64::from(libc::UDP_CORK));
         assert_eq!(i64::from(MSG_MORE), i64::from(libc::MSG_MORE));
+        assert_eq!(i64::from(IPPROTO_TCP), i64::from(libc::IPPROTO_TCP));
+        assert_eq!(i64::from(IPPROTO_TCP), i64::from(libc::SOL_TCP));
+        assert_eq!(i64::from(TCP_ULP), i64::from(libc::TCP_ULP));
+        assert_eq!(i64::from(SOCK_STREAM), i64::from(libc::SOCK_STREAM));
+        assert_eq!(i64::from(SOCK_DGRAM), i64::from(libc::SOCK_DGRAM));
+        assert_eq!(
+            i64::from(SOCK_FLAGS),
+            i64::from(libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC)
+        );
     }
 
     /// observed-native refuses the calls whose effects complete through no
@@ -1020,8 +1164,29 @@ mod tests {
         let high = sso((0xdead_u64 << 32) | udp, (0xbeef_u64 << 32) | 1);
         assert_eq!(observed(libc::SYS_setsockopt, high), err(libc::EPERM));
         assert_eq!(run(libc::SYS_setsockopt, sso(udp, 1)), ALLOW, "native");
-        // UDP_ENCAP, TCP_NODELAY (level 6, option 1), SO_DEBUG (1, 1).
-        for (level, opt) in [(udp, 100), (6, 1), (1, 1)] {
+        // TCP_ULP (bn-31ov): an upper-layer protocol such as kernel TLS
+        // sends through its own function, not tcp_sendmsg.
+        let tcp = u64::from(IPPROTO_TCP);
+        let ulp = u64::from(TCP_ULP);
+        assert_eq!(
+            observed(libc::SYS_setsockopt, sso(tcp, ulp)),
+            err(libc::EPERM)
+        );
+        let high = sso((0xdead_u64 << 32) | tcp, (0xbeef_u64 << 32) | ulp);
+        assert_eq!(observed(libc::SYS_setsockopt, high), err(libc::EPERM));
+        assert_eq!(run(libc::SYS_setsockopt, sso(tcp, ulp)), ALLOW, "native");
+        // UDP_ENCAP, UDP's option 31, TCP_NODELAY (level 6, option 1),
+        // TCP_CONGESTION (6, 13), SO_DEBUG (1, 1), SO_ATTACH_FILTER (1, 26),
+        // option 31 of SOL_SOCKET (SO_PASSSEC).
+        for (level, opt) in [
+            (udp, 100),
+            (udp, ulp),
+            (6, 1),
+            (6, 13),
+            (1, 1),
+            (1, 26),
+            (1, ulp),
+        ] {
             assert_eq!(observed(libc::SYS_setsockopt, sso(level, opt)), ALLOW);
         }
         let more = u64::from(MSG_MORE);
@@ -1041,6 +1206,97 @@ mod tests {
         }
     }
 
+    /// observed-native lets a run make only the `AF_INET` and `AF_INET6`
+    /// sockets whose sends the sensor records: a stream socket with
+    /// protocol 0 or `IPPROTO_TCP`, a datagram socket with protocol 0 or
+    /// `IPPROTO_UDP`, with or without `SOCK_NONBLOCK` and `SOCK_CLOEXEC`.
+    /// Every other type or protocol is `EPERM`: MPTCP (262), SCTP (132),
+    /// SMC (256), UDP-Lite (136), L2TP (115), ping (`IPPROTO_ICMP`,
+    /// `IPPROTO_ICMPV6`), raw, seqpacket and `SOCK_PACKET` (bn-31ov).
+    /// Arguments are compared on their low words. Native allows each, and
+    /// `AF_UNIX`, `NETLINK_ROUTE` and `socketpair()` are as native has them.
+    #[test]
+    fn observed_native_allows_only_the_inet_sockets_the_sensor_records() {
+        let flags = [
+            0,
+            libc::SOCK_NONBLOCK,
+            libc::SOCK_CLOEXEC,
+            libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+        ];
+        let args = |f: i32, t: i32, p: i32| {
+            let [f, t, p] = [f, t, p].map(|v| u64::from(v.cast_unsigned()));
+            [f, t, p, 0, 0, 0]
+        };
+        let types = [
+            libc::SOCK_STREAM,
+            libc::SOCK_DGRAM,
+            libc::SOCK_RAW,
+            libc::SOCK_RDM,
+            libc::SOCK_SEQPACKET,
+            6,  // SOCK_DCCP
+            10, // SOCK_PACKET
+        ];
+        let protocols = [0, 1, 6, 17, 58, 115, 132, 136, 255, 256, 262];
+        let mut allowed = 0;
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            for ty in types {
+                for flag in flags {
+                    for protocol in protocols {
+                        let a = args(family, ty | flag, protocol);
+                        let want = match (ty, protocol) {
+                            (libc::SOCK_STREAM, 0 | 6) | (libc::SOCK_DGRAM, 0 | 17) => ALLOW,
+                            _ => err(libc::EPERM),
+                        };
+                        allowed += usize::from(want == ALLOW);
+                        let name = format!("socket({family}, {ty} | {flag:#x}, {protocol})");
+                        assert_eq!(observed(libc::SYS_socket, a), want, "{name}");
+                        assert_eq!(run(libc::SYS_socket, a), ALLOW, "native, {name}");
+                    }
+                }
+            }
+        }
+        assert_eq!(allowed, 2 * OBSERVED_INET.len() * flags.len());
+        // The low words: a high word on the type or the protocol changes
+        // nothing; another flag bit in the type is refused.
+        let high = 0xdead_u64 << 32;
+        let mptcp = [2, high | 1, 262, 0, 0, 0];
+        assert_eq!(observed(libc::SYS_socket, mptcp), err(libc::EPERM));
+        let tcp = [10, high | 1, high | 6, 0, 0, 0];
+        assert_eq!(observed(libc::SYS_socket, tcp), ALLOW);
+        let odd = args(libc::AF_INET, libc::SOCK_STREAM | 0x100, 0);
+        assert_eq!(observed(libc::SYS_socket, odd), err(libc::EPERM));
+        // Unix sockets of every type and protocol are native's decision.
+        for ty in types {
+            for protocol in [0, 1, 2, 262] {
+                let a = args(libc::AF_UNIX, ty | libc::SOCK_CLOEXEC, protocol);
+                assert_eq!(observed(libc::SYS_socket, a), ALLOW, "unix {ty} {protocol}");
+                assert_eq!(
+                    observed(libc::SYS_socketpair, a),
+                    ALLOW,
+                    "pair {ty} {protocol}"
+                );
+            }
+        }
+        assert_eq!(
+            observed(libc::SYS_socket, args(libc::AF_NETLINK, 3, 0)),
+            ALLOW
+        );
+        assert_eq!(
+            observed(libc::SYS_socket, args(libc::AF_NETLINK, 3, 9)),
+            err(libc::EAFNOSUPPORT)
+        );
+        assert_eq!(
+            observed(libc::SYS_socket, args(libc::AF_VSOCK, 1, 0)),
+            err(libc::EAFNOSUPPORT)
+        );
+        for family in [libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                observed(libc::SYS_socketpair, args(family, 1, 0)),
+                err(libc::EAFNOSUPPORT)
+            );
+        }
+    }
+
     /// Native's program is byte for byte the one before bn-2ffy: its
     /// digest as computed from `src/seccomp.rs` at commit 2b8ab2d.
     #[test]
@@ -1057,10 +1313,19 @@ mod tests {
     /// a child under program `p`, and returns each one's errno (0 for
     /// success). The child allocates nothing.
     fn errnos_under(p: &[Insn], calls: &[(libc::c_long, [u64; 6])]) -> Vec<i32> {
-        let prog = libc::sock_fprog {
-            len: u16::try_from(p.len()).expect("short"),
-            filter: p.as_ptr().cast_mut().cast::<libc::sock_filter>(),
-        };
+        errnos_under_filters(&[p], calls)
+    }
+
+    /// As [`errnos_under`], under each filter of `filters`, installed in
+    /// that order.
+    fn errnos_under_filters(filters: &[&[Insn]], calls: &[(libc::c_long, [u64; 6])]) -> Vec<i32> {
+        let progs: Vec<libc::sock_fprog> = filters
+            .iter()
+            .map(|p| libc::sock_fprog {
+                len: u16::try_from(p.len()).expect("short"),
+                filter: p.as_ptr().cast_mut().cast::<libc::sock_filter>(),
+            })
+            .collect();
         let mut fds = [0_i32; 2];
         // Close-on-exec, so a process another test starts meanwhile does
         // not keep the write end open (bn-3lv9).
@@ -1070,13 +1335,22 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0);
         if pid == 0 {
-            // SAFETY: as above; `prog` and `calls` outlive the calls, and
-            // each argument is what the caller prepared.
+            // SAFETY: as above; `progs`, their filters and `calls` outlive
+            // the calls, and each argument is what the caller prepared.
             unsafe {
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                    || libc::syscall(libc::SYS_seccomp, SET_MODE_FILTER, 0, &raw const prog) != 0
-                {
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
                     libc::_exit(2);
+                }
+                for prog in &progs {
+                    if libc::syscall(
+                        libc::SYS_seccomp,
+                        SET_MODE_FILTER,
+                        0,
+                        std::ptr::from_ref(prog),
+                    ) != 0
+                    {
+                        libc::_exit(2);
+                    }
                 }
                 for (nr, a) in calls {
                     let r = libc::syscall(*nr, a[0], a[1], a[2], a[3], a[4], a[5]);
@@ -1150,6 +1424,144 @@ mod tests {
             assert_eq!(*n, want_native, "native, {name}");
         }
         assert_eq!((obs.len(), native.len()), (calls.len(), calls.len()));
+    }
+
+    /// `SECCOMP_RET_TRACE`.
+    const RET_TRACE: u32 = 0x7ff0_0000;
+
+    /// A filter for the tests, installed after the program under test:
+    /// every `socket()` and `setsockopt()` gets `SECCOMP_RET_TRACE`, every
+    /// other call is allowed. With no tracer the kernel executes no such
+    /// call and fails it with `ENOSYS`; `SECCOMP_RET_ERRNO` outranks
+    /// `SECCOMP_RET_TRACE`, so a call the program under test refuses still
+    /// fails with its errno. Either way the call never reaches the kernel's
+    /// socket code, and loads no protocol's module.
+    fn no_socket_code() -> Vec<Insn> {
+        vec![
+            ins(LD_W_ABS, 0, 0, OFF_NR),
+            ins(JMP_JEQ_K, 2, 0, super::nr(libc::SYS_socket)),
+            ins(JMP_JEQ_K, 1, 0, super::nr(libc::SYS_setsockopt)),
+            ins(RET_K, 0, 0, RET_ALLOW),
+            ins(RET_K, 0, 0, RET_TRACE),
+        ]
+    }
+
+    /// The kernel applies the inet refusals (bn-31ov), and the test loads
+    /// no module on the host running it, whatever the filter does (review
+    /// F5): in a child under observed-native's program and then
+    /// [`no_socket_code`], an MPTCP, SCTP, UDP-Lite, ping or raw socket
+    /// (raw with protocol 255 or TCP), `SOCK_PACKET`, a type with another
+    /// flag bit, and `setsockopt(IPPROTO_TCP, TCP_ULP)` each fail with
+    /// `EPERM`, the high words of their arguments set or not; TCP and UDP
+    /// sockets of both families, flags in the type or not, a Unix
+    /// seqpacket socket, `NETLINK_ROUTE` and `TCP_NODELAY` are allowed, so
+    /// [`no_socket_code`] answers them, `ENOSYS`. Under native's program
+    /// every one of them is `ENOSYS`. A regression that opens the filter
+    /// turns a refusal into `ENOSYS` here, never into a socket. TCP and UDP
+    /// sockets, built into every kernel the profile runs on, are also made
+    /// under observed-native's program alone.
+    #[test]
+    fn the_kernel_refuses_unrecorded_inet_sockets_under_the_observed_program() {
+        let bad = u64::MAX; // descriptor -1
+        let hi = 0xdead_u64 << 32;
+        let s = |f: i32, t: i32, p: i32| {
+            (
+                libc::SYS_socket,
+                [
+                    u64::from(f.cast_unsigned()),
+                    u64::from((t | libc::SOCK_CLOEXEC).cast_unsigned()),
+                    u64::from(p.cast_unsigned()),
+                    0,
+                    0,
+                    0,
+                ],
+            )
+        };
+        let opt = |level: u64, name: u64| (libc::SYS_setsockopt, [bad, level, name, 0, 0, 0]);
+        let (tcp, ulp) = (u64::from(IPPROTO_TCP), u64::from(TCP_ULP));
+        let refused = [
+            ("mptcp", s(libc::AF_INET, libc::SOCK_STREAM, 262)),
+            ("mptcp6", s(libc::AF_INET6, libc::SOCK_STREAM, 262)),
+            (
+                "mptcp, high words",
+                // AF_INET, SOCK_STREAM, IPPROTO_MPTCP (262).
+                (libc::SYS_socket, [hi | 2, hi | 1, hi | 0x106, 0, 0, 0]),
+            ),
+            ("sctp", s(libc::AF_INET, libc::SOCK_STREAM, 132)),
+            (
+                "sctp6 seqpacket",
+                s(libc::AF_INET6, libc::SOCK_SEQPACKET, 132),
+            ),
+            ("udplite", s(libc::AF_INET, libc::SOCK_DGRAM, 136)),
+            (
+                "ping",
+                s(libc::AF_INET, libc::SOCK_DGRAM, libc::IPPROTO_ICMP),
+            ),
+            (
+                "ping6",
+                s(libc::AF_INET6, libc::SOCK_DGRAM, libc::IPPROTO_ICMPV6),
+            ),
+            ("raw", s(libc::AF_INET, libc::SOCK_RAW, 255)),
+            ("raw tcp", s(libc::AF_INET, libc::SOCK_RAW, 6)),
+            ("raw6 udp", s(libc::AF_INET6, libc::SOCK_RAW, 17)),
+            ("packet", s(libc::AF_INET, 10, 0x0300)),
+            (
+                "stream with another flag bit",
+                s(libc::AF_INET, libc::SOCK_STREAM | 0x100, 0),
+            ),
+            ("tcp_ulp", opt(tcp, ulp)),
+            ("tcp_ulp, high words", opt(hi | tcp, hi | ulp)),
+        ];
+        let allowed = [
+            ("tcp", s(libc::AF_INET, libc::SOCK_STREAM, 0)),
+            (
+                "tcp6",
+                s(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 6),
+            ),
+            (
+                "tcp, high words",
+                (libc::SYS_socket, [hi | 2, hi | 1, hi, 0, 0, 0]),
+            ),
+            ("udp", s(libc::AF_INET, libc::SOCK_DGRAM, 17)),
+            ("udp6", s(libc::AF_INET6, libc::SOCK_DGRAM, 0)),
+            ("unix seqpacket", s(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0)),
+            ("netlink route", s(libc::AF_NETLINK, libc::SOCK_RAW, 0)),
+            ("tcp_nodelay", opt(tcp, 1)),
+        ];
+        let calls: Vec<(libc::c_long, [u64; 6])> =
+            refused.iter().chain(&allowed).map(|&(_, c)| c).collect();
+        let layer = no_socket_code();
+        let obs_program = observed_program().unwrap_or_else(|e| panic!("{e}"));
+        let native_program = program().unwrap_or_else(|e| panic!("{e}"));
+        // First, with a TCP socket only, which loads nothing: under native's
+        // program the layer must answer it, not the kernel's socket code
+        // (which would make the socket), before any kind that could load a
+        // module is asked for.
+        assert_eq!(
+            errnos_under_filters(&[&native_program, &layer], &[allowed[0].1]),
+            [libc::ENOSYS],
+            "the layer did not stop a socket() before the kernel's socket code"
+        );
+        let obs = errnos_under_filters(&[&obs_program, &layer], &calls);
+        assert_eq!(obs.len(), calls.len());
+        for ((name, _), e) in refused.iter().zip(&obs) {
+            assert_eq!(*e, libc::EPERM, "observed-native, {name}");
+        }
+        for ((name, _), e) in allowed.iter().zip(&obs[refused.len()..]) {
+            assert_eq!(*e, libc::ENOSYS, "observed-native, {name}");
+        }
+        let native = errnos_under_filters(&[&native_program, &layer], &calls);
+        assert_eq!(native.len(), calls.len());
+        for ((name, _), e) in refused.iter().chain(&allowed).zip(&native) {
+            assert_eq!(*e, libc::ENOSYS, "native, {name}");
+        }
+        let made = [
+            s(libc::AF_INET, libc::SOCK_STREAM, 0),
+            s(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_NONBLOCK, 6),
+            s(libc::AF_INET, libc::SOCK_DGRAM, 17),
+            s(libc::AF_INET6, libc::SOCK_DGRAM, 0),
+        ];
+        assert_eq!(errnos_under(&obs_program, &made), [0; 4]);
     }
 
     /// A new unlinked regular file in `dir`, open for reading and writing.
