@@ -606,6 +606,64 @@ pub fn try_admit(cfg: &Config, root: &Root) -> String {
     line
 }
 
+/// `CLOCK_MONOTONIC` in microseconds, as systemd gives a unit's
+/// `ActiveEnterTimestampMonotonic`.
+pub fn monotonic_us() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime fills a live struct.
+    check(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut t) },
+        "clock_gettime",
+    );
+    u64::try_from(t.tv_sec).expect("seconds") * 1_000_000
+        + u64::try_from(t.tv_nsec).expect("nanoseconds") / 1000
+}
+
+/// [`try_admit`] as soon as the operator's socket takes a connection,
+/// trying again each millisecond for up to `limit` while it does not (a
+/// service that is starting binds it before its recovery, and answers
+/// only once it is ready): `AT REPLY`, `AT` the monotonic time in
+/// microseconds when the connection was made ([`monotonic_us`]) and
+/// `REPLY` as [`try_admit`]'s.
+pub fn race_admit(cfg: &Config, root: &Root, limit: Duration) -> String {
+    let sock = admission::operator_socket(cfg, OPERATOR);
+    let raw = root.pidfd.as_raw_fd();
+    let (r, w) = pipe();
+    let fds = (r.as_raw_fd(), w.as_raw_fd());
+    let pid = fork_child(move || {
+        close(fds.0);
+        let w = own(fds.1);
+        become_user(OPERATOR, OPERATOR).expect("become the operator");
+        let end = Instant::now() + limit;
+        let stream = loop {
+            match UnixStream::connect(&sock) {
+                Ok(s) => break s,
+                Err(e) if Instant::now() > end => {
+                    say(&w, &format!("0 connect {}: {e}", sock.display()));
+                    return 0;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let at = monotonic_us();
+        // SAFETY: the root's pidfd, inherited across fork.
+        let root = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+        let reply = match admission::request(&stream, "racer", root) {
+            Ok(Reply::Admitted { run, slot }) => format!("ok {run} {slot}"),
+            other => format!("not {other:?}"),
+        };
+        say(&w, &format!("{at} {reply}"));
+        0
+    });
+    drop(w);
+    let line = line_of(&r);
+    assert_eq!(reap(pid), 0, "the operator's exit status");
+    line
+}
+
 /// [`try_admit`], which must admit.
 pub fn admit(cfg: &Config, root: &Root) -> Admitted {
     let line = try_admit(cfg, root);

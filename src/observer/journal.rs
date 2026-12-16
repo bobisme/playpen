@@ -1073,6 +1073,80 @@ pub(crate) fn fs_type(f: &File) -> io::Result<i64> {
     Ok(i64::try_from(raw).unwrap_or(i64::MIN))
 }
 
+/// The filesystem `f` is on: the device of its superblock, as
+/// `/proc/self/mountinfo` gives it for `f`'s mount (its mount ID from
+/// `statx`), `MAJOR:MINOR`.
+///
+/// Two files are on one filesystem when these are equal (bn-mjx1). Neither
+/// `st_dev` nor `statfs`'s `f_fsid` tells it for btrfs: every subvolume
+/// has a device number of its own (`btrfs_getattr` gives the subvolume
+/// root's anonymous device), and `btrfs_statfs` mixes the subvolume's root
+/// ID into `f_fsid`; the subvolumes of one btrfs have one superblock, and
+/// mountinfo shows its `s_dev` (Linux v7.3.8, `fs/btrfs/inode.c`,
+/// `fs/btrfs/super.c`, `fs/proc_namespace.c`). A bind mount shows the
+/// device of the filesystem it is of.
+///
+/// # Errors
+///
+/// When the kernel does not give the mount ID, or the mount is not in
+/// mountinfo; then whether two files share a filesystem is not known.
+pub(crate) fn filesystem_of(f: &File) -> io::Result<(u32, u32)> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: statx fills a zeroed struct statx.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor, an empty NUL-terminated path with
+    // AT_EMPTY_PATH, and a live struct.
+    let r = unsafe {
+        libc::statx(
+            f.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_MNT_ID,
+            &raw mut st,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(io::Error::other(
+            "the kernel does not say which mount it is on",
+        ));
+    }
+    let text = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| io::Error::new(e.kind(), format!("/proc/self/mountinfo: {e}")))?;
+    superblock_of(&text, st.stx_mnt_id).ok_or_else(|| {
+        io::Error::other(format!(
+            "its mount ({}) is not in /proc/self/mountinfo",
+            st.stx_mnt_id
+        ))
+    })
+}
+
+/// The superblock device (`MAJOR:MINOR`, the third field) of mount `id` in
+/// the mountinfo text `mountinfo`, if a well-formed line has it.
+#[must_use]
+pub fn superblock_of(mountinfo: &str, id: u64) -> Option<(u32, u32)> {
+    mountinfo.lines().find_map(|line| {
+        let mut f = line.split(' ');
+        if f.next()?.parse::<u64>().ok()? != id {
+            return None;
+        }
+        let (major, minor) = f.nth(1)?.split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    })
+}
+
+/// Whether `a` and `b` are on one filesystem ([`filesystem_of`]); a file
+/// whose filesystem is not known errs.
+///
+/// # Errors
+///
+/// As [`filesystem_of`].
+pub(crate) fn one_filesystem(a: &File, b: &File) -> io::Result<bool> {
+    Ok(a.metadata()?.dev() == b.metadata()?.dev() || filesystem_of(a)? == filesystem_of(b)?)
+}
+
 /// Refuses `f`, the `what` at `path`, unless it is on one of
 /// [`DURABLE_FILESYSTEMS`].
 pub(crate) fn refuse_not_durable(f: &File, what: &str, path: &Path) -> io::Result<()> {
@@ -1612,14 +1686,15 @@ impl Journals {
         // another filesystem than the journals: a full or failing journal
         // disk must not take the record of its own failure with it.
         refuse_not_durable(&parent, "the status log", &cfg.status_log)?;
-        let journal_dev = dir.metadata()?.dev();
         let same_fs = || {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the status log is on the journals' filesystem",
             )
         };
-        if parent.metadata()?.dev() == journal_dev {
+        // By the filesystem, not the device number: two subvolumes of one
+        // btrfs have two (bn-mjx1).
+        if one_filesystem(&parent, &dir)? {
             return Err(same_fs());
         }
         let status = File::from(nix::fcntl::openat(
@@ -1653,7 +1728,7 @@ impl Journals {
                 ),
             ));
         }
-        if m.dev() == journal_dev {
+        if one_filesystem(&status, &dir)? {
             return Err(same_fs());
         }
         refuse_not_durable(&status, "the status log", &cfg.status_log)?;

@@ -187,8 +187,8 @@ use lifecycle::{
     wait_journal, wait_no_sensor_programs, wait_state, writes_to,
 };
 use playpen::observer::install::{
-    BIN, EVIDENCE_FILE, MADE_FILE, ROOTS_FILE, SYSUSERS_FILE, SYSUSERS_TEXT, TMPFILES_FILE, UNIT,
-    UNIT_FILE, UNIT_TEXT, USER,
+    BIN, EVIDENCE_FILE, KEPT_FILE, MADE_FILE, ROOTS_FILE, SYSUSERS_FILE, SYSUSERS_TEXT,
+    TMPFILES_FILE, TMPFILES_STAGED, UNIT, UNIT_FILE, UNIT_TEXT, USER,
 };
 use playpen::observer::journal::{self, Kind};
 use playpen::observer::load::PIN_DIR;
@@ -202,7 +202,7 @@ const RELEASE: &str = "/etc/guest/playpen-release";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 23] = [
+const CASES: [(&str, Case); 36] = [
     (
         "install_run_clean_uninstall_leaves_nothing",
         install_run_clean_uninstall_leaves_nothing,
@@ -294,6 +294,58 @@ const CASES: [(&str, Case); 23] = [
     (
         "install_refuses_paths_tmpfiles_would_misread",
         install_refuses_paths_tmpfiles_would_misread,
+    ),
+    (
+        "install_keeps_each_status_log_with_its_journals",
+        install_keeps_each_status_log_with_its_journals,
+    ),
+    (
+        "two_moves_do_not_join_old_journals_to_a_new_status_log",
+        two_moves_do_not_join_old_journals_to_a_new_status_log,
+    ),
+    (
+        "a_purge_finds_the_default_roots_beside_other_roots",
+        a_purge_finds_the_default_roots_beside_other_roots,
+    ),
+    (
+        "a_damaged_record_of_made_directories_refuses_before_any_change",
+        a_damaged_record_of_made_directories_refuses_before_any_change,
+    ),
+    (
+        "a_purge_that_fails_after_an_evidence_id_went_is_run_again",
+        a_purge_that_fails_after_an_evidence_id_went_is_run_again,
+    ),
+    (
+        "install_refuses_before_any_change_and_fails_after_one",
+        install_refuses_before_any_change_and_fails_after_one,
+    ),
+    (
+        "a_purge_after_an_uninstall_finds_the_kept_roots",
+        a_purge_after_an_uninstall_finds_the_kept_roots,
+    ),
+    (
+        "a_reinstall_that_changes_nothing_keeps_the_configuration",
+        a_reinstall_that_changes_nothing_keeps_the_configuration,
+    ),
+    (
+        "a_purge_that_fails_midway_finishes_the_uninstall",
+        a_purge_that_fails_midway_finishes_the_uninstall,
+    ),
+    (
+        "unused_roots_that_hold_anything_else_are_kept",
+        unused_roots_that_hold_anything_else_are_kept,
+    ),
+    (
+        "a_recorded_root_not_there_keeps_its_record",
+        a_recorded_root_not_there_keeps_its_record,
+    ),
+    (
+        "a_purge_that_fails_after_the_status_root_went_is_run_again",
+        a_purge_that_fails_after_the_status_root_went_is_run_again,
+    ),
+    (
+        "a_directory_install_cannot_mark_is_made_said_and_kept",
+        a_directory_install_cannot_mark_is_made_said_and_kept,
     ),
 ];
 
@@ -395,8 +447,14 @@ fn reset() {
         (KEPT_JOURNAL, false),
         (STICKY_UP, true),
         ("/var/lib/pp-custom", true),
+        (STATE_AWAY, true),
         ("/var/log/playpen/pp-custom", true),
         (ROOTS_FILE, false),
+        (KEPT_FILE, false),
+        (TMPFILES_STAGED, false),
+        (PROBE_SRC, false),
+        (PROBE_VICTIM, false),
+        (MOUNT_SRC, true),
         (MADE_BLOCK, true),
         (ROOTS_BLOCK, true),
         (AGAIN_UP, true),
@@ -1612,8 +1670,10 @@ const VICTIM: &str = "/var/lib/playpen-rt-victim";
 /// Uninstall removes only the runtime directory install writes, and only
 /// with nothing mounted there (review cr-1xkapb): an installed
 /// configuration edited to name another runtime directory, or a bind mount
-/// at the runtime directory, refuses uninstall before it changes anything,
-/// and what is there is kept.
+/// at the runtime directory or at any depth below it, refuses uninstall
+/// before it changes anything, and what is there is kept; a tree below it
+/// 3000 directories deep goes with an open-file limit of 64 (review: N3 of
+/// bn-24co).
 fn uninstall_removes_only_the_installed_runtime_directory() {
     put_binary(PLAYPEN);
     install();
@@ -1647,13 +1707,101 @@ fn uninstall_removes_only_the_installed_runtime_directory() {
     refused(&["uninstall"], "is a mount point");
     unmount(RUNTIME);
     kept();
-    uninstall(&["--purge"]);
+    // A mount deep below it (review: N3 of bn-24co): the walk that checks
+    // the tree finds it at any depth.
+    let deep = format!("{RUNTIME}/a/b/c");
+    std::fs::create_dir_all(&deep).expect("mkdir");
+    bind(VICTIM, &deep);
+    refused(&["uninstall"], "(c) is a mount point or on another mount");
+    unmount(&deep);
+    kept();
+    // A file mounted below it, and a file a removal started before the
+    // check would take first: the check finds the file mount too, before
+    // any change (review cr-2hz8t9).
+    let first = format!("{RUNTIME}/a/0-first");
+    let file = format!("{RUNTIME}/a/b/file");
+    std::fs::write(&first, b"first").expect("write");
+    std::fs::write(&file, b"file").expect("write");
+    bind(&format!("{VICTIM}/precious"), &file);
+    refused(
+        &["uninstall"],
+        "an entry below it (file) is a mount point or on another mount",
+    );
+    unmount(&file);
+    assert!(exists(&first), "uninstall removed {first}");
+    kept();
+    // A tree deeper than the open-file limit uninstall runs with, and than
+    // a path can name: removed with a few descriptors.
+    deep_tree(&format!("{RUNTIME}/a"), 3000);
+    with_file_limit(64, || uninstall(&["--purge"]));
     assert!(!exists(RUNTIME), "uninstall left {RUNTIME}");
     assert_eq!(
         std::fs::read(format!("{VICTIM}/precious")).expect("uninstall removed precious"),
         b"keep"
     );
     std::fs::remove_dir_all(VICTIM).expect("rm");
+}
+
+/// Makes a tree `depth` directories deep below `top`, each named `d` and
+/// holding a file, by `openat` one level at a time.
+fn deep_tree(top: &str, depth: usize) {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    let mut fd = OwnedFd::from(std::fs::File::open(top).expect("open"));
+    for _ in 0..depth {
+        // SAFETY: a live directory descriptor and NUL-terminated names;
+        // openat returns a descriptor that nothing else owns.
+        fd = unsafe {
+            assert_eq!(
+                libc::mkdirat(fd.as_raw_fd(), c"d".as_ptr(), 0o700),
+                0,
+                "mkdirat"
+            );
+            let f = libc::openat(
+                fd.as_raw_fd(),
+                c"f".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC,
+                0o600,
+            );
+            assert!(f >= 0, "a file");
+            libc::close(f);
+            let d = libc::openat(
+                fd.as_raw_fd(),
+                c"d".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            );
+            assert!(d >= 0, "down");
+            OwnedFd::from_raw_fd(d)
+        };
+    }
+}
+
+/// Runs `f` with this process's open-file limit, which the commands it
+/// runs take, lowered to `limit`, and puts the limit back.
+fn with_file_limit(limit: u64, f: impl FnOnce()) {
+    let mut was = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: a live struct.
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut was) },
+        0
+    );
+    let low = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: was.rlim_max,
+    };
+    // SAFETY: a live struct.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const low) },
+        0
+    );
+    f();
+    // SAFETY: a live struct.
+    assert_eq!(
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const was) },
+        0
+    );
 }
 
 /// Another path to the installed configuration.
@@ -2014,24 +2162,57 @@ const AGAIN_UP: &str = "/var/log/playpen/pp-again";
 /// A directory made again where one install made was is not install's,
 /// though ext4 gives it the same inode: `--purge` keeps it (review: R1).
 fn purge_keeps_a_directory_made_again_where_install_made_one() {
+    const AGAIN_STATE: &str = "/var/lib/playpen/again";
     put_binary(PLAYPEN);
-    install_with(&["--status-dir", &format!("{AGAIN_UP}/observer")]);
+    install_with(&[
+        "--state-dir",
+        AGAIN_STATE,
+        "--status-dir",
+        &format!("{AGAIN_UP}/observer"),
+    ]);
     let ino = std::fs::metadata(AGAIN_UP).expect("stat").ino();
-    // A status-only move: the earlier status directory is kept.
+    // A move of both roots (a status-only move would part the status log
+    // from its journals): the earlier ones are kept.
     assert!(systemctl(&["stop", UNIT]).status.success());
     install_with(&[]);
     // The administrator removes the earlier status tree, and makes the
-    // directory again for something else.
+    // directory again for something else: ext4 gives it the inode freed
+    // (review: N1 of bn-3d7x: a check by inode would take it for
+    // install's). Made again until it does, as another directory made
+    // meanwhile can take that inode.
     std::fs::remove_dir_all(AGAIN_UP).expect("remove the earlier status tree");
     std::fs::create_dir(AGAIN_UP).expect("the administrator's directory");
-    let again = std::fs::metadata(AGAIN_UP).expect("stat").ino();
+    let mut again = std::fs::metadata(AGAIN_UP).expect("stat").ino();
+    for _ in 0..200 {
+        if again == ino {
+            break;
+        }
+        std::fs::remove_dir(AGAIN_UP).expect("rmdir");
+        std::fs::create_dir(AGAIN_UP).expect("mkdir");
+        again = std::fs::metadata(AGAIN_UP).expect("stat").ino();
+    }
     show(&format!(
         "{AGAIN_UP}: inode {ino}, made again: inode {again}"
     ));
-    uninstall(&["--purge"]);
+    assert_eq!(
+        again, ino,
+        "the directory made again did not get the inode freed"
+    );
+    std::fs::remove_dir_all(AGAIN_STATE).expect("remove the earlier state tree");
+    let out = observer(&["uninstall", "--purge"]);
+    show(&format!("uninstall --purge: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
     assert!(
         Path::new(AGAIN_UP).is_dir(),
         "--purge removed {AGAIN_UP}, which the administrator made again"
+    );
+    // Uninstall says why it keeps it (review: S1 of bn-3d7x).
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "kept {AGAIN_UP}: install made a directory there, but this one does not hold its mark"
+        )),
+        "{}",
+        said(&out)
     );
     std::fs::remove_dir(AGAIN_UP).expect("remove the administrator's directory");
 }
@@ -2105,7 +2286,9 @@ impl Drop for ChownAtResetFailed {
 
 /// `--purge` refused by its last check, after the service's files went,
 /// keeps the evidence, says what uninstall removed, and fails; it leaves
-/// no lock and no record (review: R6).
+/// no lock (review: R6), and keeps the record of the directories install
+/// made above the evidence, so that `--purge` run again once the cause is
+/// gone removes them with it (review: S3 of bn-3d7x).
 fn a_purge_refused_after_the_service_went_says_what_it_removed() {
     put_binary(PLAYPEN);
     install();
@@ -2116,7 +2299,7 @@ fn a_purge_refused_after_the_service_went_says_what_it_removed() {
     show(&format!("uninstall --purge, refused late: {}", said(&out)));
     assert_eq!(out.status.code(), Some(1), "{}", said(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for f in [UNIT_FILE, CONFIG, EVIDENCE_FILE, MADE_FILE, LOCK] {
+    for f in [UNIT_FILE, CONFIG, EVIDENCE_FILE, LOCK] {
         assert!(
             stdout.contains(f),
             "it does not say it removed {f}: {}",
@@ -2124,8 +2307,11 @@ fn a_purge_refused_after_the_service_went_says_what_it_removed() {
         );
         assert!(!exists(f), "it left {f}");
     }
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("remove them as root"),
+        stderr.contains(
+            "uninstall --purge again once only root can change the directories above them"
+        ) && stderr.contains("the service is uninstalled"),
         "{}",
         said(&out)
     );
@@ -2133,9 +2319,21 @@ fn a_purge_refused_after_the_service_went_says_what_it_removed() {
         cfg.journal_dir().is_dir() && cfg.status_dir.join("status.log").exists(),
         "the refused purge removed the evidence"
     );
+    assert!(
+        std::fs::read_to_string(MADE_FILE)
+            .is_ok_and(|t| t.lines().any(|l| l.ends_with(" /var/lib/playpen"))),
+        "{MADE_FILE} does not keep /var/lib/playpen, which install made above the kept evidence"
+    );
     std::os::unix::fs::lchown("/var/lib/playpen", Some(0), Some(0)).expect("chown back");
-    std::fs::remove_dir_all("/var/lib/playpen").expect("remove the kept evidence");
-    std::fs::remove_dir_all(&cfg.status_dir).expect("remove the kept status log");
+    uninstall(&["--purge"]);
+    for d in [
+        "/var/lib/playpen",
+        "/var/log/playpen/observer",
+        MADE_FILE,
+        "/etc/playpen",
+    ] {
+        assert!(!exists(d), "--purge run again left {d}");
+    }
 }
 
 /// The repairs uninstall names for a damaged record and for a status
@@ -2176,7 +2374,8 @@ const CUSTOM_STATE: &str = "/var/lib/pp-custom/observer";
 const CUSTOM_STATUS: &str = "/var/log/playpen/pp-custom/observer";
 
 /// `/usr/bin/systemd-tmpfiles` wrapped: after the real one makes the trees
-/// of the installed tmpfiles file, a directory is made at
+/// of the staged tmpfiles file (install moves it into place only once the
+/// configuration names the roots; review: N9 of bn-3d7x), a directory is made at
 /// `evidence-id` in [`CUSTOM_STATE`], so that install fails as it reads the
 /// state directory's evidence ID: after the roots are made, before the
 /// configuration names them. Dropping it puts the real one back.
@@ -2192,7 +2391,7 @@ impl FaultAfterTmpfiles {
         std::fs::write(
             "/usr/bin/systemd-tmpfiles",
             format!(
-                "#!/usr/bin/bash\n/usr/bin/systemd-tmpfiles.real \"$@\" || exit\nif [ \"$*\" = \"--create {TMPFILES_FILE}\" ]; then\n\t/usr/bin/install -d {CUSTOM_STATE}/evidence-id\nfi\n"
+                "#!/usr/bin/bash\n/usr/bin/systemd-tmpfiles.real \"$@\" || exit\nif [ \"$*\" = \"--create {TMPFILES_STAGED}\" ]; then\n\t/usr/bin/install -d {CUSTOM_STATE}/evidence-id\nfi\n"
             ),
         )
         .expect("write the wrapper");
@@ -2247,6 +2446,12 @@ fn fail_after_tmpfiles() {
         exists(ROOTS_FILE),
         "the failed install left no record ({ROOTS_FILE}) of the roots it made"
     );
+    // The tmpfiles file in place names no root the configuration does not
+    // (review: N9 of bn-3d7x): a boot would make them again otherwise.
+    assert!(
+        std::fs::read_to_string(TMPFILES_FILE).map_or(true, |t| !t.contains(CUSTOM_STATE)),
+        "the failed install put a tmpfiles file naming {CUSTOM_STATE} in place"
+    );
     std::fs::remove_dir(format!("{CUSTOM_STATE}/evidence-id")).expect("undo the fault");
 }
 
@@ -2256,8 +2461,9 @@ const MADE_BLOCK: &str = "/etc/playpen/.observer.made.playpen-new";
 /// The same for [`ROOTS_FILE`].
 const ROOTS_BLOCK: &str = "/etc/playpen/.observer.roots.playpen-new";
 
-/// Install with `block` at a record's temporary name and `args`: it fails,
-/// and says it removed `unmade`, the directory it had just made, again.
+/// Install with `block` at a record's temporary name and `args`: it fails
+/// as it writes the record of `unmade`, which it records before it makes
+/// it (review: N3 of bn-3d7x), so it never makes `unmade`.
 fn install_failing_to_record(block: &str, args: &[&str], unmade: &str) {
     std::fs::create_dir_all(block).expect("block the record");
     let mut a = vec!["install", "--operator", "op"];
@@ -2266,19 +2472,21 @@ fn install_failing_to_record(block: &str, args: &[&str], unmade: &str) {
     std::fs::remove_dir(block).expect("unblock the record");
     show(&format!("install with {block} in the way: {}", said(&out)));
     assert!(!out.status.success(), "{}", said(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains(&format!("{unmade} was removed again")),
-        "install did not say it removed {unmade} again: {}",
+        stderr.contains(&format!("{block}: remove")) && !stderr.contains("removed again"),
+        "install did not fail on the record before it made {unmade}: {}",
         said(&out)
     );
     assert!(
         !exists(unmade),
-        "install left {unmade}, which no record names"
+        "install made {unmade}, which no record names"
     );
 }
 
-/// A directory install makes is removed again when its record cannot be
-/// written, so that none is left that no record names (review: th-2seaco):
+/// A directory install makes is not made when its record cannot be
+/// written, so that none is left that no record names (review: th-2seaco,
+/// N3 of bn-3d7x):
 /// first the record of the directories made (here `/usr/local/lib`, the
 /// first install makes), then the record of the evidence roots (here
 /// [`CUSTOM_STATE`], after `/var/lib/pp-custom` above it was recorded).
@@ -2379,10 +2587,1128 @@ fn roots_an_install_made_before_it_failed_are_removed() {
         "uninstall did not say why it kept {CUSTOM_STATUS}: {}",
         said(&out)
     );
-    for d in ["/var/lib/pp-custom", ROOTS_FILE] {
-        assert!(!exists(d), "uninstall left {d}");
-    }
+    assert!(
+        !exists("/var/lib/pp-custom"),
+        "uninstall left /var/lib/pp-custom"
+    );
+    // The kept root keeps its record, and so does the directory install
+    // made above it, so that a later uninstall finds both (review: S2 of
+    // bn-3d7x); uninstall says why it keeps that directory.
+    let kept_up = "/var/log/playpen/pp-custom";
+    assert!(
+        std::fs::read_to_string(ROOTS_FILE)
+            .is_ok_and(|t| t.lines().any(|l| l.ends_with(&format!(" {CUSTOM_STATUS}")))),
+        "{ROOTS_FILE} does not keep {CUSTOM_STATUS}"
+    );
+    assert!(
+        std::fs::read_to_string(MADE_FILE)
+            .is_ok_and(|t| t.lines().any(|l| l.ends_with(&format!(" {kept_up}")))),
+        "{MADE_FILE} does not keep {kept_up}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "kept {kept_up}: install made it, and it is above an evidence root uninstall kept"
+        )),
+        "uninstall did not say why it kept {kept_up}: {}",
+        said(&out)
+    );
+    // Removed by hand, the kept root is not there, which uninstall cannot
+    // tell from a filesystem not mounted: it keeps the record, and the
+    // directory above, until its line is deleted as it says (review
+    // cr-2hz8t9).
     std::fs::remove_dir(CUSTOM_STATUS).expect("remove the kept root");
-    std::fs::remove_dir("/var/log/playpen/pp-custom").expect("remove the directory above it");
+    let out = observer(&["uninstall"]);
+    show(&format!("uninstall, the kept root removed: {}", said(&out)));
+    assert!(out.status.success(), "uninstall: {}", said(&out));
+    let want = format!(
+        "kept the record of {CUSTOM_STATUS} in {ROOTS_FILE}: an install that did not finish recorded an evidence root there, and it is not there now"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&want),
+        "want {want:?} in {}",
+        said(&out)
+    );
+    assert!(exists(kept_up), "uninstall removed {kept_up}");
+    let roots = std::fs::read_to_string(ROOTS_FILE).expect("the record of the roots");
+    assert_eq!(roots.lines().count(), 1, "{roots}");
+    assert!(roots.contains(CUSTOM_STATUS), "{roots}");
+    std::fs::remove_file(ROOTS_FILE).expect("delete the line, the only one");
+    uninstall(&[]);
     gone();
+    assert!(!exists(MADE_FILE), "uninstall left {MADE_FILE}");
+}
+
+/// A file the cases bind over a status log.
+const PROBE_SRC: &str = "/var/lib/probe-log";
+/// A file of root's a link in an evidence root names.
+const PROBE_VICTIM: &str = "/var/lib/probe-victim";
+/// A tree the cases bind over an evidence root.
+const MOUNT_SRC: &str = "/var/lib/pp-mount-src";
+/// Another status directory.
+const N2_STATUS: &str = "/var/log/playpen/n2/observer";
+
+/// Install keeps each status log with the journals of its runs, and checks
+/// it before it changes anything (review: N2 of bn-24co): a move of the
+/// status directory alone, away from a status log that names runs, is
+/// refused; after an uninstall kept the evidence, an install with another
+/// status directory beside the kept journals is refused; and so is one
+/// whose roots hold two installs' evidence IDs. Each refusal leaves the
+/// host as it was; the installed roots go through.
+fn install_keeps_each_status_log_with_its_journals() {
+    put_binary(PLAYPEN);
+    install();
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    let config_before = std::fs::read(CONFIG).expect("the configuration");
+    refused(
+        &["install", "--operator", "op", "--status-dir", N2_STATUS],
+        "would be parted from them",
+    );
+    assert_eq!(
+        std::fs::read(CONFIG).expect("the configuration"),
+        config_before,
+        "the refused move changed the configuration"
+    );
+    assert!(
+        !exists("/var/log/playpen/n2"),
+        "the refused move made the directory"
+    );
+    uninstall(&[]);
+    let before = footprint();
+    refused(
+        &["install", "--operator", "op", "--status-dir", N2_STATUS],
+        "holds no evidence ID: it is not the status directory that was beside it",
+    );
+    assert_eq!(footprint(), before, "the refused install changed the host");
+    // A status directory that holds another install's evidence ID.
+    std::fs::create_dir_all(N2_STATUS).expect("mkdir");
+    std::fs::write(
+        format!("{N2_STATUS}/evidence-id"),
+        "0123456789abcdef0123456789abcdef\n",
+    )
+    .expect("write");
+    let before = footprint();
+    refused(
+        &["install", "--operator", "op", "--status-dir", N2_STATUS],
+        "they are two installs' evidence roots",
+    );
+    assert_eq!(footprint(), before, "the refused install changed the host");
+    std::fs::remove_dir_all("/var/log/playpen/n2").expect("rm");
+    // The kept roots, both, go through.
+    install();
+    uninstall(&["--purge"]);
+}
+
+/// A move of both evidence roots gives the new pair an evidence ID of its
+/// own, so that two installs cannot join the first journals to the second
+/// status log: an install that puts the first state directory beside the
+/// moved status directory is refused before any change (review: F5 of
+/// bn-mjx1, Mythos's probe L3). Moving both back goes through.
+fn two_moves_do_not_join_old_journals_to_a_new_status_log() {
+    const S1: &str = "/var/lib/playpen/observer";
+    const L1: &str = "/var/log/playpen/observer";
+    let id = |root: &str| {
+        std::fs::read_to_string(format!("{root}/evidence-id")).expect("an evidence ID")
+    };
+    put_binary(PLAYPEN);
+    install();
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    install_with(&["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS]);
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    let (first, second) = (id(S1), id(CUSTOM_STATE));
+    show(&format!(
+        "the first pair's ID {first:?}, the moved pair's {second:?}"
+    ));
+    assert_eq!(id(L1), first, "the first status directory's ID changed");
+    assert_eq!(id(CUSTOM_STATUS), second, "the moved pair holds two IDs");
+    assert_ne!(
+        first, second,
+        "the move of both kept the installed evidence ID"
+    );
+    assert_eq!(
+        std::fs::read_to_string(EVIDENCE_FILE).expect("the record"),
+        second,
+        "{EVIDENCE_FILE} does not hold the moved pair's ID"
+    );
+    let config = std::fs::read(CONFIG).expect("the configuration");
+    let before = footprint();
+    refused(
+        &[
+            "install",
+            "--operator",
+            "op",
+            "--state-dir",
+            S1,
+            "--status-dir",
+            CUSTOM_STATUS,
+        ],
+        "another install's than the installed evidence's",
+    );
+    assert_eq!(footprint(), before, "the refused install changed the host");
+    assert_eq!(
+        std::fs::read(CONFIG).expect("the configuration"),
+        config,
+        "the refused install changed the configuration"
+    );
+    // Both moved back: the first pair, with its own ID.
+    install_with(&["--state-dir", S1, "--status-dir", L1]);
+    assert_eq!(
+        std::fs::read_to_string(EVIDENCE_FILE).expect("the record"),
+        first,
+        "moving both back did not take the first pair's ID"
+    );
+    reset();
+}
+
+/// `--purge` finds the default evidence roots beside the roots of a kept
+/// record or of the installed configuration, and uninstall never says no
+/// file of the service's is left while they are there (review: F2 of
+/// bn-mjx1, Mythos's probe L4).
+fn a_purge_finds_the_default_roots_beside_other_roots() {
+    const S1: &str = "/var/lib/playpen/observer";
+    const L1: &str = "/var/log/playpen/observer";
+    let custom = ["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS];
+    let all = [
+        CUSTOM_STATE,
+        CUSTOM_STATUS,
+        "/var/lib/pp-custom",
+        "/var/log/playpen/pp-custom",
+        S1,
+        L1,
+        "/var/lib/playpen",
+        KEPT_FILE,
+        MADE_FILE,
+        "/etc/playpen",
+    ];
+    let gone = |what: &str| {
+        for d in all {
+            assert!(!exists(d), "{what} left {d}");
+        }
+    };
+    let none_left = "which no file of the service's owns now";
+    put_binary(PLAYPEN);
+    // A kept record of custom roots, then the default roots installed and
+    // uninstalled: the record names only the custom ones.
+    install_with(&custom);
+    uninstall(&[]);
+    install();
+    let out = observer(&["uninstall"]);
+    show(&format!("uninstall: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
+    let said_out = String::from_utf8_lossy(&out.stdout).into_owned();
+    for d in [S1, L1, CUSTOM_STATE, CUSTOM_STATUS] {
+        assert!(
+            said_out.contains(d),
+            "uninstall did not name {d}: {said_out}"
+        );
+    }
+    assert!(
+        said_out.contains(&format!(
+            "{KEPT_FILE} records {CUSTOM_STATE} {CUSTOM_STATUS}, and --purge removes them all"
+        )),
+        "{said_out}"
+    );
+    let out = observer(&["uninstall", "--purge"]);
+    show(&format!("uninstall --purge: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(none_left),
+        "{}",
+        said(&out)
+    );
+    gone("one --purge after a kept record and an install at the default roots");
+    // The default roots left by a plain uninstall, then custom roots
+    // installed: their --purge removes the default ones too.
+    install();
+    uninstall(&[]);
+    install_with(&custom);
+    let out = observer(&["uninstall", "--purge"]);
+    show(&format!("uninstall --purge: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(none_left),
+        "{}",
+        said(&out)
+    );
+    gone("--purge of custom roots beside the default ones");
+    // Default roots that are not the service's: --purge refuses before any
+    // change and names them; a plain uninstall names them as kept.
+    install_with(&custom);
+    uninstall(&[]);
+    std::fs::create_dir_all(S1).expect("mkdir");
+    std::fs::write(format!("{S1}/not-the-service's"), b"x").expect("write");
+    let before = footprint();
+    refused(&["uninstall", "--purge"], S1);
+    assert_eq!(footprint(), before, "the refused purge changed the host");
+    for d in [CUSTOM_STATE, CUSTOM_STATUS, KEPT_FILE] {
+        assert!(exists(d), "the refused purge removed {d}");
+    }
+    let out = observer(&["uninstall"]);
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "kept the journals, verdicts and status logs in {CUSTOM_STATE} {CUSTOM_STATUS} {S1}"
+        )),
+        "{}",
+        said(&out)
+    );
+    reset();
+}
+
+/// A damaged record of the directories install made (`observer.roots`,
+/// `observer.made`, a state directory's `made-above`) refuses install and
+/// uninstall before any change, names the record and its repair, and is
+/// not removed or written again; the record repaired, uninstall removes
+/// what it named (review: F3 of bn-mjx1, Mythos's probes L1 and L2).
+fn a_damaged_record_of_made_directories_refuses_before_any_change() {
+    let repair = "getfattr -n trusted.playpen.made PATH";
+    // A line that does not parse, or the record cut to nothing, which
+    // install never leaves (review th-2mjpyr).
+    let damage = |record: &str, cut: bool| -> Vec<u8> {
+        let good = std::fs::read(record).expect("the record");
+        assert!(!good.is_empty(), "{record} was empty before it was damaged");
+        let mut bad = if cut { Vec::new() } else { good.clone() };
+        if !cut {
+            bad.extend_from_slice(b"not a line\n");
+        }
+        std::fs::write(record, &bad).expect("damage the record");
+        good
+    };
+    let still_refused = |args: &[&str], record: &str, active: bool| {
+        let bad = std::fs::read(record).expect("the record");
+        let before = footprint();
+        refused(args, record);
+        let out = observer(args);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(repair),
+            "{}",
+            said(&out)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("nothing was changed"),
+            "{}",
+            said(&out)
+        );
+        assert_eq!(footprint(), before, "{args:?} changed the host");
+        assert_eq!(
+            std::fs::read(record).expect("the record"),
+            bad,
+            "{args:?} wrote {record}"
+        );
+        assert_eq!(
+            systemctl(&["is-active", "--quiet", UNIT]).status.success(),
+            active,
+            "{args:?} changed the service's state"
+        );
+    };
+    put_binary(PLAYPEN);
+    // observer.roots, of an install that did not finish (L1).
+    fail_after_tmpfiles();
+    for cut in [false, true] {
+        let good = damage(ROOTS_FILE, cut);
+        for args in [&["uninstall"][..], &["uninstall", "--purge"][..]] {
+            still_refused(args, ROOTS_FILE, false);
+        }
+        for d in [CUSTOM_STATE, CUSTOM_STATUS] {
+            assert!(exists(d), "a refused uninstall removed {d}");
+        }
+        still_refused(&["install", "--operator", "op"], ROOTS_FILE, false);
+        std::fs::write(ROOTS_FILE, &good).expect("repair");
+    }
+    uninstall(&[]);
+    for d in [
+        CUSTOM_STATE,
+        CUSTOM_STATUS,
+        ROOTS_FILE,
+        MADE_FILE,
+        "/etc/playpen",
+    ] {
+        assert!(!exists(d), "uninstall with the record repaired left {d}");
+    }
+    reset();
+    // observer.made, of an installed service (L2).
+    put_binary(PLAYPEN);
+    install();
+    for cut in [false, true] {
+        let good = damage(MADE_FILE, cut);
+        for args in [&["uninstall"][..], &["uninstall", "--purge"][..]] {
+            still_refused(args, MADE_FILE, true);
+        }
+        still_refused(&["install", "--operator", "op"], MADE_FILE, true);
+        std::fs::write(MADE_FILE, &good).expect("repair");
+    }
+    uninstall(&["--purge"]);
+    for d in [
+        "/var/lib/playpen",
+        "/var/log/playpen/observer",
+        MADE_FILE,
+        "/etc/playpen",
+    ] {
+        assert!(!exists(d), "--purge with the record repaired left {d}");
+    }
+    // made-above in a kept state directory: --purge is refused, a plain
+    // uninstall does not read it.
+    install_with(&["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS]);
+    uninstall(&[]);
+    let above = format!("{CUSTOM_STATE}/made-above");
+    for cut in [false, true] {
+        let good = damage(&above, cut);
+        still_refused(&["uninstall", "--purge"], &above, false);
+        std::fs::write(&above, &good).expect("repair");
+    }
+    uninstall(&["--purge"]);
+    for d in [
+        "/var/lib/pp-custom",
+        "/var/log/playpen/pp-custom",
+        KEPT_FILE,
+        MADE_FILE,
+    ] {
+        assert!(!exists(d), "--purge with the record repaired left {d}");
+    }
+    reset();
+}
+
+/// `FS_IOC_SETFLAGS` and the immutable flag.
+const FS_IOC_SETFLAGS: libc::c_ulong = 0x4008_6602;
+const FS_IMMUTABLE_FL: libc::c_long = 0x10;
+
+/// Sets or clears the immutable flag of the directory `p`.
+fn immutable(p: &str, on: bool) {
+    use std::os::fd::AsRawFd as _;
+    let f = std::fs::File::open(p).unwrap_or_else(|e| panic!("open {p}: {e}"));
+    let flags: libc::c_long = if on { FS_IMMUTABLE_FL } else { 0 };
+    // SAFETY: FS_IOC_SETFLAGS reads a long from a live value.
+    let r = unsafe { libc::ioctl(f.as_raw_fd(), FS_IOC_SETFLAGS, &raw const flags) };
+    assert_eq!(r, 0, "chattr {p}: {}", std::io::Error::last_os_error());
+}
+
+/// A kept root that `--purge` cannot remove once its evidence ID went (the
+/// directory above it immutable, so its entry cannot go) gets its ID back:
+/// the purge fails and keeps the record, and run again once the cause is
+/// gone it finds the root the record names and finishes (review
+/// th-ipbwf8).
+fn a_purge_that_fails_after_an_evidence_id_went_is_run_again() {
+    const ABOVE: &str = "/var/log/playpen/pp-custom";
+    put_binary(PLAYPEN);
+    install_with(&["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS]);
+    uninstall(&[]);
+    let id = std::fs::read_to_string(format!("{CUSTOM_STATUS}/evidence-id")).expect("the ID");
+    let record = std::fs::read(KEPT_FILE).expect("the record of the kept roots");
+    immutable(ABOVE, true);
+    let out = observer(&["uninstall", "--purge"]);
+    immutable(ABOVE, false);
+    show(&format!(
+        "uninstall --purge, {ABOVE} immutable: {}",
+        said(&out)
+    ));
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("uninstall --purge again once the cause is gone"),
+        "{}",
+        said(&out)
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{CUSTOM_STATUS}/evidence-id")).ok(),
+        Some(id.clone()),
+        "the status root's evidence ID was not written back"
+    );
+    let m = std::fs::metadata(format!("{CUSTOM_STATUS}/evidence-id")).expect("the ID");
+    assert_eq!(
+        (m.uid(), m.mode() & 0o7777),
+        (0, 0o644),
+        "the ID written back"
+    );
+    assert_eq!(
+        std::fs::read_to_string(format!("{CUSTOM_STATE}/evidence-id")).ok(),
+        Some(id),
+        "the state root's evidence ID changed"
+    );
+    assert_eq!(
+        std::fs::read(KEPT_FILE).expect("the record"),
+        record,
+        "the failed purge changed {KEPT_FILE}"
+    );
+    uninstall(&["--purge"]);
+    for d in [
+        CUSTOM_STATE,
+        CUSTOM_STATUS,
+        "/var/lib/pp-custom",
+        ABOVE,
+        KEPT_FILE,
+        MADE_FILE,
+        "/etc/playpen",
+    ] {
+        assert!(!exists(d), "the purge run again left {d}");
+    }
+    reset();
+}
+
+/// Removes the service user and group from the user database, as
+/// `userdel` would.
+fn delete_service_user() {
+    for f in ["/etc/passwd", "/etc/group", "/etc/shadow", "/etc/gshadow"] {
+        let Ok(text) = std::fs::read_to_string(f) else {
+            continue;
+        };
+        let mut kept = String::new();
+        for l in text.lines().filter(|l| !l.starts_with(&format!("{USER}:"))) {
+            kept.push_str(l);
+            kept.push('\n');
+        }
+        std::fs::write(f, kept).expect("write the user database");
+    }
+    assert!(
+        nix::unistd::User::from_name(USER)
+            .expect("getpwnam")
+            .is_none(),
+        "the user is still there"
+    );
+}
+
+/// Every check install can run before it changes the host runs then
+/// (review: N6 of bn-24co): with the service user there already, an ID of
+/// it in an operator's subordinate range refuses install, which changes
+/// nothing. With no user yet, the range is checked once systemd-sysusers
+/// made it; that late refusal exits 1, not with the refused status, and
+/// says what to run (review: N11 of bn-3d7x), which removes what it made.
+fn install_refuses_before_any_change_and_fails_after_one() {
+    put_binary(PLAYPEN);
+    let saved = std::fs::read_to_string("/etc/subuid").expect("/etc/subuid");
+    let uid = service_user();
+    std::fs::write("/etc/subuid", format!("{saved}op:{uid}:1\n")).expect("write /etc/subuid");
+    let before = footprint();
+    refused(
+        &["install", "--operator", "op"],
+        &format!("the user {USER}'s ID {uid} is in operator 1000's subordinate range {uid}-{uid}"),
+    );
+    assert_eq!(footprint(), before, "the refused install changed the host");
+    delete_service_user();
+    std::fs::write("/etc/subuid", format!("{saved}op:1:999\n")).expect("write /etc/subuid");
+    let out = observer(&["install", "--operator", "op"]);
+    std::fs::write("/etc/subuid", &saved).expect("restore /etc/subuid");
+    show(&format!("install, a range found late: {}", said(&out)));
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("subordinate range")
+            && stderr.contains(&format!(
+                "install had already changed the host (the files and directories it made so far are recorded): run {BIN} observer uninstall"
+            )),
+        "{}",
+        said(&out)
+    );
+    assert!(exists(SYSUSERS_FILE), "the late refusal changed nothing");
+    uninstall(&[]);
+    left_nothing(&before);
+}
+
+/// An uninstall that keeps the evidence of custom roots records them
+/// ([`KEPT_FILE`]), so that a later `--purge`, with no configuration left
+/// to name them, purges them and not the default ones (review: N7 of
+/// bn-24co); a root the record names that is not the kept one any more
+/// refuses it; an install that names the kept roots takes them from the
+/// record.
+fn a_purge_after_an_uninstall_finds_the_kept_roots() {
+    let custom = ["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS];
+    put_binary(PLAYPEN);
+    install_with(&custom);
+    let out = observer(&["uninstall"]);
+    show(&format!("uninstall: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "{KEPT_FILE} records them, and --purge removes them"
+        )),
+        "{}",
+        said(&out)
+    );
+    let record = std::fs::read_to_string(KEPT_FILE).expect("the record of the kept roots");
+    assert!(
+        record.contains(&format!(" {CUSTOM_STATE} {CUSTOM_STATUS}\n")),
+        "{record}"
+    );
+    kept_record_damaged(&record);
+    // A status root put in the kept one's place.
+    std::fs::rename(CUSTOM_STATUS, format!("{CUSTOM_STATUS}.kept")).expect("move");
+    std::fs::create_dir(CUSTOM_STATUS).expect("mkdir");
+    refused(
+        &["uninstall", "--purge"],
+        &format!(
+            "has no evidence ID: it is not the directory an earlier uninstall kept ({KEPT_FILE}); nothing was changed. If the kept directory was moved, put it back; if it was removed and nothing that was in it is wanted, remove the line of {CUSTOM_STATE} {CUSTOM_STATUS} from {KEPT_FILE} as root"
+        ),
+    );
+    // An install that names one directory of the kept pair is refused
+    // before any change (review: N-b of bn-mjx1).
+    std::fs::remove_dir(CUSTOM_STATUS).expect("rmdir");
+    std::fs::rename(format!("{CUSTOM_STATUS}.kept"), CUSTOM_STATUS).expect("move back");
+    let before = footprint();
+    for args in [
+        &["--state-dir", CUSTOM_STATE, "--status-dir", N2_STATUS][..],
+        &[
+            "--state-dir",
+            "/var/lib/pp-other/observer",
+            "--status-dir",
+            CUSTOM_STATUS,
+        ][..],
+        &["--state-dir", CUSTOM_STATUS, "--status-dir", CUSTOM_STATE][..],
+    ] {
+        let mut a = vec!["install", "--operator", "op"];
+        a.extend_from_slice(args);
+        refused(
+            &a,
+            &format!(
+                "{KEPT_FILE} records the journals in {CUSTOM_STATE} and the status log in {CUSTOM_STATUS}, which an earlier uninstall kept together"
+            ),
+        );
+        assert_eq!(footprint(), before, "{a:?} changed the host");
+    }
+    std::fs::rename(CUSTOM_STATUS, format!("{CUSTOM_STATUS}.kept")).expect("move");
+    std::fs::create_dir(CUSTOM_STATUS).expect("mkdir");
+    std::fs::remove_dir(CUSTOM_STATUS).expect("rmdir");
+    std::fs::rename(format!("{CUSTOM_STATUS}.kept"), CUSTOM_STATUS).expect("move back");
+    // A kept root not there, its filesystem perhaps not mounted: --purge
+    // is refused and the record stays (review cr-2hz8t9).
+    let before = std::fs::read(KEPT_FILE).expect("the record");
+    std::fs::rename(CUSTOM_STATUS, format!("{CUSTOM_STATUS}.away")).expect("move");
+    refused(
+        &["uninstall", "--purge"],
+        &format!("--purge: {CUSTOM_STATUS} is not there, though {KEPT_FILE} records it"),
+    );
+    assert_eq!(
+        std::fs::read(KEPT_FILE).expect("the record"),
+        before,
+        "the refused purge changed {KEPT_FILE}"
+    );
+    assert!(
+        exists(&format!("{CUSTOM_STATE}/evidence-id")),
+        "the refused purge changed {CUSTOM_STATE}"
+    );
+    std::fs::rename(format!("{CUSTOM_STATUS}.away"), CUSTOM_STATUS).expect("move back");
+    // Installed again on the kept roots: the record no longer names them.
+    install_with(&custom);
+    assert!(
+        !exists(KEPT_FILE),
+        "install left {KEPT_FILE} naming its own roots"
+    );
+    // With a configuration installed, a damaged record is refused before
+    // the service is stopped, as without one (review cr-2hz8t9).
+    std::fs::write(KEPT_FILE, b"").expect("write");
+    for args in [&["uninstall"][..], &["uninstall", "--purge"][..]] {
+        refused(args, &format!("{KEPT_FILE} is empty"));
+        assert!(
+            systemctl(&["is-active", "--quiet", UNIT]).status.success(),
+            "{args:?} stopped the service"
+        );
+        for f in [UNIT_FILE, CONFIG, KEPT_FILE] {
+            assert!(exists(f), "{args:?} removed {f}");
+        }
+    }
+    std::fs::remove_file(KEPT_FILE).expect("rm");
+    uninstall(&[]);
+    uninstall(&["--purge"]);
+    for d in [
+        CUSTOM_STATE,
+        CUSTOM_STATUS,
+        "/var/lib/pp-custom",
+        "/var/log/playpen/pp-custom",
+        KEPT_FILE,
+        MADE_FILE,
+        "/etc/playpen",
+    ] {
+        assert!(!exists(d), "--purge after an uninstall left {d}");
+    }
+}
+
+/// An install that changes nothing in the configuration does not write it
+/// again (review: N9 of bn-24co): the running service's guard protects the
+/// file's inode, which stays the same.
+fn a_reinstall_that_changes_nothing_keeps_the_configuration() {
+    use std::os::unix::fs::MetadataExt as _;
+    put_binary(PLAYPEN);
+    let pid = install();
+    let before = std::fs::metadata(CONFIG).expect("stat").ino();
+    let out = observer(&["install", "--operator", "op"]);
+    show(&format!("install again: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
+    assert_eq!(
+        std::fs::metadata(CONFIG).expect("stat").ino(),
+        before,
+        "an install with the same options wrote the configuration again"
+    );
+    wait_active(pid, Duration::from_secs(120));
+    uninstall(&["--purge"]);
+}
+
+/// `--purge` that fails midway, after the service's files went, finishes
+/// the uninstall, says what it removed and that the service is
+/// uninstalled, removes the lock, and fails; it keeps what is left of the
+/// evidence with the records of it, so that `--purge` run again once the
+/// cause is gone finishes (review: S3 of bn-3d7x): with the default roots,
+/// and with custom ones, which only the record of the kept roots names
+/// then. The cause here: the status log is a mount point.
+fn a_purge_that_fails_midway_finishes_the_uninstall() {
+    put_binary(PLAYPEN);
+    for (args, state, status) in [
+        (
+            vec![],
+            "/var/lib/playpen/observer",
+            "/var/log/playpen/observer",
+        ),
+        (
+            vec!["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS],
+            CUSTOM_STATE,
+            CUSTOM_STATUS,
+        ),
+    ] {
+        // A file that cannot be removed in the status root, which is
+        // emptied first, then in the state root: both roots are emptied
+        // before either goes, so both are there, marked, for the purge run
+        // again (review cr-2hz8t9).
+        for in_state in [false, true] {
+            install_with(&args);
+            assert!(systemctl(&["stop", UNIT]).status.success());
+            let uid = service_user();
+            std::fs::write(PROBE_SRC, b"a log\n").expect("write");
+            std::os::unix::fs::lchown(PROBE_SRC, Some(uid), Some(uid)).expect("chown");
+            let over = if in_state {
+                let f = format!("{state}/journal/pp-held");
+                std::fs::write(&f, b"held\n").expect("write");
+                std::os::unix::fs::lchown(&f, Some(uid), Some(uid)).expect("chown");
+                f
+            } else {
+                format!("{status}/status.log")
+            };
+            assert!(exists(&over), "nothing at {over}");
+            bind(PROBE_SRC, &over);
+            let out = observer(&["uninstall", "--purge"]);
+            show(&format!(
+                "uninstall --purge, {over} a mount point: {}",
+                said(&out)
+            ));
+            unmount(&over);
+            std::fs::remove_file(PROBE_SRC).expect("rm");
+            assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("uninstall --purge again once the cause is gone")
+                    && stderr.contains("the service is uninstalled"),
+                "{}",
+                said(&out)
+            );
+            for f in [UNIT_FILE, CONFIG, LOCK] {
+                assert!(
+                    stdout.contains(f),
+                    "it does not say it removed {f}: {}",
+                    said(&out)
+                );
+                assert!(!exists(f), "it left {f}");
+            }
+            for r in [state, status] {
+                assert!(
+                    exists(&format!("{r}/evidence-id")),
+                    "the failed purge removed {r} or its evidence ID"
+                );
+            }
+            if !args.is_empty() {
+                assert!(exists(KEPT_FILE), "no record of the kept custom roots");
+            }
+            uninstall(&["--purge"]);
+            for d in [
+                state,
+                status,
+                MADE_FILE,
+                KEPT_FILE,
+                "/etc/playpen",
+                "/var/lib/playpen",
+            ] {
+                assert!(!exists(d), "--purge run again left {d}");
+            }
+        }
+    }
+}
+
+/// The roots of an install that did not finish are removed only when they
+/// hold only what install put there (review: S4 of bn-3d7x): one holding
+/// a file a service would write, one holding a link named as the evidence
+/// ID, one that is a mount point and one below a directory another user
+/// can change are each kept with what they hold, and uninstall says why;
+/// once the cause is gone, an uninstall removes them and the directories
+/// install made above them.
+fn unused_roots_that_hold_anything_else_are_kept() {
+    let done = || {
+        for d in [
+            "/var/lib/pp-custom",
+            "/var/log/playpen/pp-custom",
+            ROOTS_FILE,
+            MADE_FILE,
+        ] {
+            assert!(!exists(d), "uninstall left {d}");
+        }
+    };
+    let kept = |root: &str, why: &str| {
+        let out = observer(&["uninstall"]);
+        show(&format!("uninstall, {why}: {}", said(&out)));
+        assert!(out.status.success(), "{}", said(&out));
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            stdout.contains(&format!("kept {root}: {why}")),
+            "want 'kept {root}: {why}' in {stdout}"
+        );
+        assert!(exists(root), "uninstall removed {root}");
+    };
+    put_binary(PLAYPEN);
+    // Files a service would have written.
+    fail_after_tmpfiles();
+    let uid = service_user();
+    let log = format!("{CUSTOM_STATUS}/status.log");
+    std::fs::write(&log, b"evidence\n").expect("write");
+    std::os::unix::fs::lchown(&log, Some(uid), Some(uid)).expect("chown");
+    let journal = format!("{CUSTOM_STATE}/journal/run-00000000000000aa.journal");
+    std::fs::write(&journal, b"evidence\n").expect("write");
+    std::os::unix::fs::lchown(&journal, Some(uid), Some(uid)).expect("chown");
+    kept(
+        CUSTOM_STATUS,
+        &format!("it holds {log}, which install does not leave there"),
+    );
+    assert!(exists(CUSTOM_STATE), "uninstall removed {CUSTOM_STATE}");
+    assert_eq!(std::fs::read(&log).expect("the log"), b"evidence\n");
+    assert_eq!(std::fs::read(&journal).expect("the journal"), b"evidence\n");
+    std::fs::remove_file(&log).expect("rm");
+    std::fs::remove_file(&journal).expect("rm");
+    uninstall(&[]);
+    done();
+    // A link named as the evidence ID, to a file of root's.
+    fail_after_tmpfiles();
+    std::fs::write(PROBE_VICTIM, b"precious\n").expect("write");
+    let link = format!("{CUSTOM_STATUS}/evidence-id");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(PROBE_VICTIM, &link).expect("symlink");
+    std::os::unix::fs::lchown(&link, Some(uid), Some(uid)).expect("chown");
+    kept(
+        CUSTOM_STATUS,
+        &format!("it holds {link}, which install does not leave there"),
+    );
+    assert_eq!(
+        std::fs::read(PROBE_VICTIM).expect("the file"),
+        b"precious\n"
+    );
+    std::fs::remove_file(&link).expect("rm");
+    std::fs::remove_file(PROBE_VICTIM).expect("rm");
+    uninstall(&[]);
+    done();
+    // A mount point.
+    fail_after_tmpfiles();
+    // Another directory mounted there: its mark is missing, so it is kept
+    // as not the directory install made.
+    std::fs::create_dir_all(MOUNT_SRC).expect("mkdir");
+    std::fs::write(format!("{MOUNT_SRC}/keep"), b"keep").expect("write");
+    bind(MOUNT_SRC, CUSTOM_STATUS);
+    let out = observer(&["uninstall"]);
+    show(&format!("uninstall, a root a mount point: {}", said(&out)));
+    unmount(CUSTOM_STATUS);
+    assert!(out.status.success(), "{}", said(&out));
+    let why = format!("kept {CUSTOM_STATUS}: it is not the directory that install made there");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&why),
+        "want {why:?} in {}",
+        said(&out)
+    );
+    assert_eq!(
+        std::fs::read(format!("{MOUNT_SRC}/keep")).expect("read"),
+        b"keep"
+    );
+    std::fs::remove_dir_all(MOUNT_SRC).expect("rm");
+    assert!(
+        exists(CUSTOM_STATUS),
+        "uninstall removed the root below the mount"
+    );
+    uninstall(&[]);
+    done();
+    // The root mounted on itself: its mark is there, and only the mount
+    // keeps it.
+    fail_after_tmpfiles();
+    bind(CUSTOM_STATUS, CUSTOM_STATUS);
+    kept(CUSTOM_STATUS, "it is a mount point");
+    unmount(CUSTOM_STATUS);
+    uninstall(&[]);
+    done();
+    // Below a directory another user can change.
+    fail_after_tmpfiles();
+    let up = "/var/log/playpen/pp-custom";
+    std::fs::set_permissions(up, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    kept(
+        CUSTOM_STATUS,
+        &format!("{up} (UID 0, mode 0777) can be changed by a user other than root"),
+    );
+    std::fs::set_permissions(up, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    uninstall(&[]);
+    done();
+}
+
+/// A root an install that did not finish recorded and that is not there,
+/// its filesystem perhaps not mounted, keeps its record and the directory
+/// install made above it until it is there again (review cr-2hz8t9); and
+/// a root whose mkdir fails leaves no record.
+fn a_recorded_root_not_there_keeps_its_record() {
+    let done = || {
+        for d in [
+            "/var/lib/pp-custom",
+            "/var/log/playpen/pp-custom",
+            ROOTS_FILE,
+            MADE_FILE,
+        ] {
+            assert!(!exists(d), "uninstall left {d}");
+        }
+    };
+    put_binary(PLAYPEN);
+    // A root not there, its filesystem perhaps not mounted: its record,
+    // and the directory install made above it, stay until it is there
+    // again (review cr-2hz8t9).
+    fail_after_tmpfiles();
+    std::fs::rename(CUSTOM_STATE, STATE_AWAY).expect("move");
+    let out = observer(&["uninstall"]);
+    show(&format!("uninstall, a root not there: {}", said(&out)));
+    assert!(out.status.success(), "{}", said(&out));
+    let want = format!("kept the record of {CUSTOM_STATE} in {ROOTS_FILE}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&want),
+        "want {want:?} in {}",
+        said(&out)
+    );
+    let roots = std::fs::read_to_string(ROOTS_FILE).expect("the record of the roots");
+    assert!(roots.contains(CUSTOM_STATE), "{roots}");
+    assert!(
+        exists("/var/lib/pp-custom"),
+        "uninstall removed the directory install made above a root not there"
+    );
+    let made = std::fs::read_to_string(MADE_FILE).expect("the record of what install made");
+    assert!(made.contains(" /var/lib/pp-custom\n"), "{made}");
+    std::fs::rename(STATE_AWAY, CUSTOM_STATE).expect("move back");
+    uninstall(&[]);
+    done();
+    // A root whose mkdir fails, the directory above it read-only: install
+    // fails, and the record of the root it did not make goes again.
+    let up = "/var/lib/pp-custom";
+    std::fs::create_dir(up).expect("mkdir");
+    bind(up, up);
+    let ro = lifecycle::run("/usr/bin/mount", &["-o", "remount,bind,ro", up]);
+    assert!(ro.status.success(), "remount read-only: {}", said(&ro));
+    let out = observer(&[
+        "install",
+        "--operator",
+        "op",
+        "--state-dir",
+        CUSTOM_STATE,
+        "--status-dir",
+        CUSTOM_STATUS,
+    ]);
+    show(&format!(
+        "install, a root that cannot be made: {}",
+        said(&out)
+    ));
+    unmount(up);
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&format!("{CUSTOM_STATE}: mkdir")),
+        "{}",
+        said(&out)
+    );
+    assert!(
+        std::fs::read_to_string(ROOTS_FILE).map_or(true, |r| !r.contains(CUSTOM_STATE)),
+        "{ROOTS_FILE} records {CUSTOM_STATE}, which install did not make"
+    );
+    std::fs::remove_dir(up).expect("rmdir");
+    uninstall(&[]);
+    done();
+}
+
+/// A record of the kept roots that is damaged (empty, cut short or with a
+/// line that does not parse), or not root's, refuses
+/// `uninstall --purge` and install, changing nothing: uninstall would act
+/// on the default roots otherwise, and lose the record of these (review
+/// cr-2hz8t9). `record` is the record as uninstall wrote it, put back at
+/// the end.
+fn kept_record_damaged(record: &str) {
+    // Old evidence at the default roots, which uninstall would act on with
+    // no record.
+    let mut made = Vec::new();
+    for d in [
+        "/var/lib/playpen",
+        "/var/lib/playpen/observer",
+        "/var/log/playpen/observer",
+    ] {
+        if !exists(d) {
+            std::fs::create_dir(d).expect("mkdir");
+            made.push(d);
+        }
+    }
+    let old = [
+        "/var/lib/playpen/observer/evidence-id",
+        "/var/log/playpen/observer/evidence-id",
+        "/var/log/playpen/observer/status.log",
+    ];
+    for f in old {
+        std::fs::write(f, b"0123456789abcdef0123456789abcdef\n").expect("write");
+    }
+    // The status log the service's, as it writes it, so that a purge
+    // would take this pair for its evidence.
+    let uid = service_user();
+    std::os::unix::fs::lchown(old[2], Some(uid), Some(uid)).expect("chown");
+    let half = &record[..record.len() / 2];
+    for (bad, owner) in [
+        (String::new(), 0),
+        (half.to_owned(), 0),
+        (format!("{record}not a pair\n"), 0),
+        (record.to_owned(), 1000),
+    ] {
+        std::fs::write(KEPT_FILE, &bad).expect("write");
+        std::os::unix::fs::lchown(KEPT_FILE, Some(owner), Some(owner)).expect("chown");
+        for args in [
+            &["uninstall", "--purge"][..],
+            &["install", "--operator", "op"][..],
+        ] {
+            refused(args, KEPT_FILE);
+            assert_eq!(
+                std::fs::read_to_string(KEPT_FILE).expect("the record"),
+                bad,
+                "{args:?} changed the damaged record"
+            );
+            for d in [CUSTOM_STATE, CUSTOM_STATUS] {
+                assert!(exists(&format!("{d}/evidence-id")), "{args:?} changed {d}");
+            }
+            assert!(!exists(CONFIG), "{args:?} installed");
+            for f in old {
+                assert!(exists(f), "{args:?} removed {f}");
+            }
+        }
+    }
+    for f in old {
+        std::fs::remove_file(f).expect("rm");
+    }
+    for d in made.iter().rev() {
+        std::fs::remove_dir(d).expect("rmdir");
+    }
+    std::fs::write(KEPT_FILE, record).expect("write");
+    std::os::unix::fs::lchown(KEPT_FILE, Some(0), Some(0)).expect("chown");
+}
+
+/// A purge that fails after it removed the status root, here on the state
+/// root's evidence ID, records that root as purged: the purge run again
+/// finishes, though the status root is not there, and refuses a directory
+/// made again in its place (review cr-2hz8t9).
+fn a_purge_that_fails_after_the_status_root_went_is_run_again() {
+    put_binary(PLAYPEN);
+    install_with(&["--state-dir", CUSTOM_STATE, "--status-dir", CUSTOM_STATUS]);
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    let id = format!("{CUSTOM_STATE}/evidence-id");
+    bind(&id, &id);
+    let out = observer(&["uninstall", "--purge"]);
+    show(&format!(
+        "uninstall --purge, the state root's evidence ID a mount point: {}",
+        said(&out)
+    ));
+    unmount(&id);
+    assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+    assert!(
+        !exists(CUSTOM_STATUS),
+        "the purge did not remove the status root"
+    );
+    assert!(
+        exists(&id),
+        "the purge removed the state root's evidence ID"
+    );
+    let record = std::fs::read_to_string(KEPT_FILE).expect("the record of the kept roots");
+    assert!(
+        record.contains(&format!(" {CUSTOM_STATE} {CUSTOM_STATUS} status-purged\n")),
+        "{record}"
+    );
+    // A directory made again where the status root was.
+    std::fs::create_dir(CUSTOM_STATUS).expect("mkdir");
+    refused(
+        &["uninstall", "--purge"],
+        "was removed by an earlier --purge, as /etc/playpen/observer.kept records, and a directory is there again",
+    );
+    std::fs::remove_dir(CUSTOM_STATUS).expect("rmdir");
+    uninstall(&["--purge"]);
+    for d in [
+        CUSTOM_STATE,
+        CUSTOM_STATUS,
+        "/var/lib/pp-custom",
+        "/var/log/playpen/pp-custom",
+        KEPT_FILE,
+        MADE_FILE,
+        "/etc/playpen",
+    ] {
+        assert!(!exists(d), "the purge run again left {d}");
+    }
+}
+
+/// Where [`a_recorded_root_not_there_keeps_its_record`] moves a root
+/// so that it is not there.
+const STATE_AWAY: &str = "/var/lib/pp-state-away";
+
+/// A directory install makes where the filesystem has no `trusted.`
+/// attributes (here ramfs at `/usr/local/lib`) is made and kept unmarked
+/// (review: S4 of bn-3d7x): install says so on stderr and goes on, and
+/// takes it out of its record again, as uninstall, which removes only a
+/// directory with its mark, can never remove it; uninstall keeps each.
+fn a_directory_install_cannot_mark_is_made_said_and_kept() {
+    const LIB: &str = "/usr/local/lib";
+    put_binary(PLAYPEN);
+    let made_lib = !exists(LIB);
+    if made_lib {
+        std::fs::create_dir(LIB).expect("mkdir");
+    }
+    let out = lifecycle::run("/usr/bin/mount", &["-t", "ramfs", "none", LIB]);
+    assert!(out.status.success(), "mount ramfs: {}", said(&out));
+    let installed = observer(&["install", "--operator", "op"]);
+    show(&format!("install on ramfs: {}", said(&installed)));
+    if installed.status.success() {
+        wait_active(0, Duration::from_secs(60));
+    }
+    let record = std::fs::read_to_string(MADE_FILE).unwrap_or_default();
+    show(&format!("{MADE_FILE}: {record:?}"));
+    let removed = observer(&["uninstall", "--purge"]);
+    show(&format!("uninstall --purge: {}", said(&removed)));
+    let dirs: Vec<(&str, bool)> = [
+        "/usr/local/lib/sysusers.d",
+        "/usr/local/lib/tmpfiles.d",
+        "/usr/local/lib/systemd/system",
+    ]
+    .into_iter()
+    .map(|p| (p, exists(p)))
+    .collect();
+    for d in ["systemd/system", "systemd", "sysusers.d", "tmpfiles.d"] {
+        let _ = std::fs::remove_dir(format!("{LIB}/{d}"));
+    }
+    unmount(LIB);
+    if made_lib {
+        std::fs::remove_dir(LIB).expect("rmdir");
+    }
+    let _ = systemctl(&["daemon-reload"]);
+    assert!(installed.status.success(), "{}", said(&installed));
+    assert!(
+        String::from_utf8_lossy(&installed.stderr).contains(
+            "playpen observer: made /usr/local/lib/sysusers.d but cannot mark it as install's"
+        ),
+        "{}",
+        said(&installed)
+    );
+    assert!(removed.status.success(), "{}", said(&removed));
+    assert!(
+        dirs.iter().all(|(_, there)| *there),
+        "an unmarked directory was removed: {dirs:?}"
+    );
+    for (d, _) in &dirs {
+        assert!(
+            !record.lines().any(|l| l.ends_with(&format!(" {d}"))),
+            "{MADE_FILE} names {d}, which install could not mark: {record}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&removed.stdout).contains(&format!(" {d} ")),
+            "uninstall says it removed {d}: {}",
+            said(&removed)
+        );
+    }
 }

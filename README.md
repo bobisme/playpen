@@ -1178,6 +1178,7 @@ enables and starts `playpen-observer.service`. The journals
 (`/var/lib/playpen/observer`) and the status log (`/var/log/playpen/observer`)
 must be on two different filesystems, each ext4, xfs, btrfs or f2fs: mount
 another filesystem at `/var/log/playpen`, or name one with `--status-dir`.
+Two subvolumes of one btrfs are one filesystem here.
 A directory named with `--state-dir` or `--status-dir` must be the
 service's own: new, empty, or one an earlier install made. It must be
 below directories only root can change: a sticky directory anyone can
@@ -1188,7 +1189,22 @@ characters that `systemd-tmpfiles` would read as written (`données`, `~`,
 why. It also refuses when the installed journals or status log
 cannot be found (their filesystem not mounted), so that no open run is
 lost and the log is not split, and the service refuses to start then
-too: mount the filesystem and start it again.
+too: mount the filesystem and start it again. Each check that can run
+before install changes the host runs then, so a refusal (exit status 2)
+leaves the host as it was. Those that need the IDs of the user
+`playpen-observer` run with the user's IDs if it is there already, and
+again once `systemd-sysusers` made it; refused then, install exits 1 and
+says to run `observer uninstall`, which removes what it made.
+
+Install keeps each status log with the journals of its runs. A move of
+the status directory alone (`--status-dir` without `--state-dir`), away
+from a status log that names runs, is refused: move both, or neither.
+So is an install whose status directory is not the one beside the
+journals an earlier install left (it has no evidence ID), or whose two
+directories hold two installs' evidence IDs. A move of both gives the new
+pair an evidence ID of its own, so a later install that puts the old
+state directory beside the new status directory, or the new beside the
+old, is refused too.
 
 Install records an evidence ID in the state directory, in the status
 directory and in `/etc/playpen/observer.evidence`; uninstall, an
@@ -1239,21 +1255,54 @@ nothing, a start included: keep a copy of it as that run's evidence and
 move it out of the journal directory, then uninstall. It also refuses
 when the journal directory holds more than 100,000 entries or 16 GiB of
 journals: move closed journals out first. Uninstall keeps the journals, the
-status log and the user that owns them, and removes the empty
+status log and the user that owns them. When they are not at the default
+paths, it records them in `/etc/playpen/observer.kept` before it removes
+the configuration, so that a later `uninstall --purge` purges them and
+not the default paths; an install that names them again takes them back
+from the record. A `--purge` removes the default journal and status
+directories too when they are there beside the configured or recorded
+ones (left by a plain uninstall of an install at them), or refuses,
+changing nothing, and names them; uninstall names every one of these
+directories that is still there, and never says no file of the service's
+is left while one is. A `--purge` refuses, changing nothing, when a
+journal or status directory that the configuration or that record names
+is not there: its filesystem may not be mounted. Mount it and try again,
+or, if it was removed, delete its line from the record. A `--purge`
+that fails midway (a status log that is a mount point, say) finishes
+the uninstall, says what it removed and kept, and exits 1; it empties
+both directories before it removes either, and the record notes a
+directory it removed before it failed, so what is left keeps its
+records, and `uninstall --purge` run again once the cause is gone
+finishes. A record that is there but is not root's or does not parse
+makes install and uninstall refuse, changing nothing, until it is
+restored. So does a damaged record of the directories install made
+(`/etc/playpen/observer.made`, `/etc/playpen/observer.roots`, or
+`made-above` in a state directory): the refusal names it and its
+repair, and it is never removed or written again, which would leave the
+directories it names in no record. Uninstall removes the empty
 directories install made, also those made by an install that was refused
 or failed, and the journal and status directories of an install that
 failed before it wrote its configuration, when they are still the ones it
-made and hold only what install put there; `--purge` removes the journals and the status log too, and
+made and hold only what install put there. Such a directory that is not
+there is kept in its record (`/etc/playpen/observer.roots`), with the
+directories install made above it, until it is there again or its line
+is deleted. `--purge` removes the journals and the status log too, and
 the directories above them that install made, never one that was there
 before. Install marks each directory it makes, journal and status
 directories included, with the extended attribute `trusted.playpen.made`,
 and uninstall removes only a directory that still holds the mark: one
 made again in its place does not, unless root gave it the mark back (a
-copy or restore that keeps extended attributes). Uninstall names the
-evidence roots of an unfinished install that it keeps; any other
-directory it keeps for a missing mark it keeps without a word. On a
-filesystem without `trusted.` attributes, install says so, and uninstall
-keeps the directory. This was tested under systemd in a
+copy or restore that keeps extended attributes). Uninstall names each
+directory install made that it keeps, and why: it is not empty, it does
+not hold the mark, or it is above evidence uninstall kept, whose record
+it keeps for a later uninstall. On a filesystem without `trusted.`
+attributes, install says so and does not record the directory, and
+uninstall keeps it.
+
+An operator can change the group, the mode and the access control list
+of their own directory below `/run/playpen/observer/operator`; the
+service sets them back when it starts, and says so in its log, rather
+than refuse to start. This was tested under systemd in a
 disposable guest only (`tests/guest_lifecycle.rs`, `tests/guest_reboot.rs`),
 not on a distribution's own boot.
 

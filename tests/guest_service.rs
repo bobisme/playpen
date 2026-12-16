@@ -313,15 +313,16 @@ fn start(bin: &str, config: &Path, notify: &Listener) -> (Service, String) {
     }
 }
 
-/// Stops the service with `SIGTERM`; it must exit 0 within 30 s.
-fn stop(s: Service) {
-    stop_by(s, libc::SIGTERM);
+/// Stops the service with `SIGTERM`; it must exit 0 within 30 s. What it
+/// said on stderr.
+fn stop(s: Service) -> String {
+    stop_by(s, libc::SIGTERM)
 }
 
 /// Stops the service with signal `sig`, sent by the raw `kill` system call
 /// (the C libraries refuse their own real-time signals); it must take it
-/// as a stop, say so, and exit 0 within 30 s.
-fn stop_by(mut s: Service, sig: libc::c_int) {
+/// as a stop, say so, and exit 0 within 30 s. What it said on stderr.
+fn stop_by(mut s: Service, sig: libc::c_int) -> String {
     let pid = libc::pid_t::try_from(s.pid).expect("pid");
     // SAFETY: kill sends `sig` to the service's PID, our own child.
     let r = unsafe { libc::syscall(libc::SYS_kill, pid, sig) };
@@ -343,6 +344,7 @@ fn stop_by(mut s: Service, sig: libc::c_int) {
     );
     let said = format!("playpen observer: signal {sig}: stopping");
     assert!(err.contains(&said), "want {said:?} in {err:?}");
+    err
 }
 
 fn wait_within(child: &mut Child, limit: Duration) -> std::process::ExitStatus {
@@ -737,6 +739,174 @@ fn a_second_start_is_refused_by_the_single_instance_lock() {
     assert_eq!(notify_b.got(), Vec::new(), "a refused start told readiness");
     stop(svc);
     remove_pins();
+}
+
+/// The access control list of `path` (`system.posix_acl_access`), if it
+/// has one.
+fn acl_of(path: &Path) -> Option<Vec<u8>> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
+    let mut buf = [0_u8; 256];
+    // SAFETY: NUL-terminated names and a buffer of buf.len() bytes.
+    let n = unsafe {
+        libc::lgetxattr(
+            c.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    usize::try_from(n).ok().map(|n| buf[..n].to_vec())
+}
+
+/// Gives `path` an access control list that lets UID 2000 read, write and
+/// search it, by the kernel's own format (no setfacl in the guest): a
+/// version and entries of tag, permissions and ID, with the mask rwx.
+fn grant_acl(path: &Path) {
+    let mut v = 2_u32.to_le_bytes().to_vec();
+    let undefined = u32::MAX;
+    for (tag, perm, id) in [
+        (0x01_u16, 7_u16, undefined), // ACL_USER_OBJ
+        (0x02, 7, 2000),              // ACL_USER
+        (0x04, 0, undefined),         // ACL_GROUP_OBJ
+        (0x10, 7, undefined),         // ACL_MASK
+        (0x20, 0, undefined),         // ACL_OTHER
+    ] {
+        v.extend_from_slice(&tag.to_le_bytes());
+        v.extend_from_slice(&perm.to_le_bytes());
+        v.extend_from_slice(&id.to_le_bytes());
+    }
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("path");
+    // SAFETY: NUL-terminated names and a buffer of v.len() bytes.
+    let r = unsafe {
+        libc::lsetxattr(
+            c.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            v.as_ptr().cast(),
+            v.len(),
+            0,
+        )
+    };
+    assert_eq!(r, 0, "setxattr: {}", std::io::Error::last_os_error());
+}
+
+/// An operator's directory whose operator changed its group, its mode or
+/// its access control list is set back at the next start, which goes on
+/// (review: N4 of bn-24co): its owner can chmod and chgrp it, and a start
+/// that refused it would let the operator stop every later start. What it
+/// holds is kept as it is, and the start says what it set back. One that
+/// is another UID's is still refused.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_service"]
+fn an_operator_directory_its_operator_changed_is_set_back_at_start() {
+    in_guest();
+    let _turn = turn();
+    let s = setup("opdir", &ids(), 0o644);
+    let notify = listen("opdir", false, &s.state);
+    let (svc, _) = start(PLAYPEN, &s.config, &notify);
+    let err = stop(svc);
+    remove_pins();
+    assert!(
+        !err.contains("set back"),
+        "a directory as made was set back: {err}"
+    );
+    let op = s.runtime.join("operator").join(OPERATOR_UID.to_string());
+    let held = op.join("held");
+    std::fs::write(&held, b"the operator's").expect("write");
+    std::os::unix::fs::lchown(&held, Some(OPERATOR_UID), Some(OPERATOR_UID)).expect("chown");
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    for (gid, mode, acl) in [
+        (OPERATOR_UID, 0o700, false),
+        (0, 0o2755, false),
+        (0, 0o700, true),
+    ] {
+        std::os::unix::fs::lchown(&op, None, Some(gid)).expect("chgrp");
+        std::fs::set_permissions(&op, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        if acl {
+            grant_acl(&op);
+            assert!(acl_of(&op).is_some(), "the ACL was not set");
+        }
+        let (svc, _) = start(PLAYPEN, &s.config, &notify);
+        let err = stop(svc);
+        remove_pins();
+        let said = format!(
+            "playpen observer: {} was GID {gid} mode {:04o}{}; set back to GID 0 mode 0700",
+            op.display(),
+            if acl { 0o770 } else { mode },
+            if acl {
+                " with an access control list"
+            } else {
+                ""
+            }
+        );
+        assert!(err.contains(&said), "want {said:?} in {err:?}");
+        assert_dir(&op, OPERATOR_UID, 0, 0o700);
+        assert_eq!(acl_of(&op), None, "the ACL was kept");
+        let m = std::fs::symlink_metadata(&held).expect("held");
+        assert_eq!(
+            (m.uid(), m.gid(), m.mode() & 0o7777),
+            (OPERATOR_UID, OPERATOR_UID, 0o644),
+            "the start changed what the directory holds"
+        );
+        assert_eq!(std::fs::read(&held).expect("read"), b"the operator's");
+        // Set back, it is left as it is by the next start.
+        let (svc, _) = start(PLAYPEN, &s.config, &notify);
+        let err = stop(svc);
+        remove_pins();
+        assert!(
+            !err.contains("set back"),
+            "a directory set back was set back again: {err}"
+        );
+    }
+    // Another UID's directory in its place: refused, and not changed.
+    std::os::unix::fs::lchown(&op, Some(2000), Some(2000)).expect("chown");
+    std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (code, err) = run_to_end(PLAYPEN, &s.config, &notify);
+    assert_eq!(code, Some(1), "{err}");
+    let want = format!("{} is UID 2000 GID 2000 mode 0755", op.display());
+    assert!(err.contains(&want), "want {want:?} in {err:?}");
+    assert_dir(&op, 2000, 2000, 0o755);
+    remove_pins();
+}
+
+/// A symbolic link at an operator's directory, to a directory the operator
+/// owns elsewhere, is not followed by the repair at start: the directory
+/// the link names keeps its group and mode, and the start fails and names
+/// the link (review: F4 of bn-mjx1; Mythos's probe, adopted). Only root
+/// can put a link there (the directory above is root's, mode 0755): this
+/// is the second line of defence.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_service"]
+fn a_link_at_an_operator_directory_is_not_followed() {
+    in_guest();
+    let _turn = turn();
+    let s = setup("oplink", &ids(), 0o644);
+    let notify = listen("oplink", false, &s.state);
+    let (svc, _) = start(PLAYPEN, &s.config, &notify);
+    let _ = stop(svc);
+    remove_pins();
+    let op = s.runtime.join("operator").join(OPERATOR_UID.to_string());
+    let away = PathBuf::from("/run/svc-oplink/away");
+    let target = PathBuf::from("/run/svc-oplink/target");
+    std::fs::create_dir(&target).expect("mkdir");
+    std::os::unix::fs::lchown(&target, Some(OPERATOR_UID), Some(OPERATOR_UID)).expect("chown");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::rename(&op, &away).expect("move the operator's directory away");
+    std::os::unix::fs::symlink(&target, &op).expect("symlink");
+    std::os::unix::fs::lchown(&op, Some(OPERATOR_UID), Some(OPERATOR_UID)).expect("chown the link");
+    let (code, err) = run_to_end(PLAYPEN, &s.config, &notify);
+    show(&format!(
+        "a start with a link at {}: exit {code:?}: {err}",
+        op.display()
+    ));
+    std::fs::remove_file(&op).expect("remove the link");
+    std::fs::rename(&away, &op).expect("move the operator's directory back");
+    remove_pins();
+    assert_dir(&target, OPERATOR_UID, OPERATOR_UID, 0o755);
+    assert!(
+        code.is_some() && code != Some(0),
+        "the start went on: {err}"
+    );
+    assert!(err.contains(&op.display().to_string()), "{err}");
 }
 
 /// Whether the single-instance lock is free now.

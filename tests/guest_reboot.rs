@@ -20,7 +20,11 @@
 //!   A bystander of boot 2, started before the service with the PID the
 //!   old run's root had (`tests/guest/stage/guest_reboot.sh`), is alive,
 //!   not stopped or frozen, with no signal pending: recovery acted on no
-//!   PID from the earlier boot. Uninstall then goes through.
+//!   PID from the earlier boot. A racer of boot 2, started before the
+//!   service and not waiting for it, connects to the operator's socket
+//!   while the service starts (before it is ready) and asks for
+//!   admission: its `ADMIT` comes after the `EPOCHLOST` (review: N8 of
+//!   bn-24co). Uninstall then goes through.
 //!
 //! The bystander's PID is certain, not raced for (bn-rc0h). Boot 1 forks
 //! the run root at or just above [`ROOT_PID_FLOOR`] (through
@@ -68,6 +72,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == BYSTANDER_MODE) {
         start_bystander();
+        return;
+    }
+    if args.first().is_some_and(|a| a == RACER_MODE) {
+        race();
         return;
     }
     if args.iter().any(|a| a == "--list") {
@@ -291,6 +299,52 @@ fn start_bystander() {
     std::fs::write(BYSTANDER_RAN, format!("{got}\n")).expect("write the bystander's PID");
 }
 
+/// The argument that runs [`race`] instead of the case.
+const RACER_MODE: &str = "--racer";
+
+/// What [`race`] got, once it ran: `AT REPLY` ([`lifecycle::race_admit`]).
+const RACER_RAN: &str = "/run/playpen-guest-racer";
+
+/// `--racer`, run in boot 2 by playpen-guest-racer.service, which starts
+/// before the observer's unit and does not wait for it
+/// (`tests/guest/stage/guest_reboot.sh`): a root of the operator's asks
+/// for admission as soon as the starting service's operator socket takes a
+/// connection, which it does before the service's recovery (review: N8 of
+/// bn-24co). The run admitted ends at once; what the racer got is written
+/// to [`RACER_RAN`].
+fn race() {
+    let cfg = config();
+    let mut root = Root::start(Path::new("/tmp/run-racer"));
+    let line = lifecycle::race_admit(&cfg, &root, Duration::from_secs(120));
+    root.exit();
+    println!("=== racer: {line}");
+    std::fs::write(RACER_RAN, format!("{line}\n")).expect("write what the racer got");
+}
+
+/// What boot 2's racer got: the monotonic time it connected at, in
+/// microseconds, and the run admitted, waited for up to 120 s.
+fn racer() -> (u64, RunId) {
+    let end = std::time::Instant::now() + Duration::from_secs(120);
+    let line = loop {
+        if let Ok(l) = std::fs::read_to_string(RACER_RAN) {
+            break l;
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "boot 2's racer wrote nothing to {RACER_RAN}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let w: Vec<&str> = line.split_whitespace().collect();
+    match w.as_slice() {
+        [at, "ok", run, _slot] => (
+            at.parse().expect("a time"),
+            RunId(u64::from_str_radix(run, 16).expect("a run id")),
+        ),
+        _ => panic!("the racer was not admitted: {line}"),
+    }
+}
+
 /// The bystander of the second boot: a process of this boot with the PID
 /// the first boot's run root had, started before the service (and so
 /// before its recovery). Its PID.
@@ -352,6 +406,28 @@ fn check_bystander(pid: u32) {
     unsafe { libc::kill(libc::pid_t::try_from(pid).expect("pid"), libc::SIGTERM) };
 }
 
+/// Boot 2: the racer connected while the service was starting, before it
+/// was ready (review: N8 of bn-24co), and its run closed; its run. That
+/// its admission waited for the recovery, the order of the status log's
+/// lines shows.
+fn raced(cfg: &playpen::observer::service::Config) -> RunId {
+    let (connected, racer_run) = racer();
+    let ready: u64 = unit(&["ActiveEnterTimestampMonotonic"])["ActiveEnterTimestampMonotonic"]
+        .parse()
+        .expect("the service's ActiveEnterTimestampMonotonic");
+    show(&format!(
+        "boot 2: the racer connected at {connected} us, the service was ready at {ready} us; run {racer_run}"
+    ));
+    assert!(
+        connected > 0 && connected < ready,
+        "the racer connected at {connected} us, not before the service was ready at {ready} us: it did not race the start"
+    );
+    wait_journal(cfg, racer_run, "closed", |s| {
+        s.records.last().is_some_and(|r| r.kind == Kind::Close)
+    });
+    racer_run
+}
+
 /// Boot 2: what the service made of the run the reset cut off.
 fn after_the_reset() {
     let text = std::fs::read_to_string(STATE).expect("boot 1's state");
@@ -368,6 +444,7 @@ fn after_the_reset() {
     show(&format!("boot 2: the service runs as PID {pid}"));
     let bystander = bystander();
     let cfg = config();
+    let racer_run = raced(&cfg);
     let s = scan(&cfg, run);
     show(&format!("boot 2: run {run}'s journal: {:?}", kinds(&s)));
     assert_eq!(open_epoch(&s), epoch);
@@ -414,7 +491,7 @@ fn after_the_reset() {
         format!("EPOCHLOST run={run} epoch={epoch:016x} now={now:016x}"),
     );
     // The status log's admissions: the old run's in boot 1, then, after its
-    // EPOCHLOST, the new one's; none in between.
+    // EPOCHLOST, the racer's and the new one's; none in between.
     let admits: Vec<(usize, &str)> = lines
         .iter()
         .enumerate()
@@ -425,9 +502,17 @@ fn after_the_reset() {
         "boot 2: status log line {lost}: {}; admissions: {admits:?}",
         lines[lost]
     ));
-    let [(first, a_line), (second, b_line)] = admits[..] else {
-        panic!("two admissions expected in {log}");
+    let [(first, a_line), (raced, r_line), (second, b_line)] = admits[..] else {
+        panic!("three admissions expected in {log}");
     };
+    assert!(
+        r_line.starts_with(&format!("ADMIT admitted={racer_run} ")),
+        "{r_line}"
+    );
+    assert!(
+        lost < raced && raced < second,
+        "the racer's run {racer_run} was admitted before run {run} was reconciled: {log}"
+    );
     assert!(
         a_line.starts_with(&format!("ADMIT admitted={run} ")),
         "{a_line}"

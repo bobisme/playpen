@@ -567,10 +567,90 @@ fn make(dir: &Path, uid: u32, gid: u32, mode: u32) -> Result<(), String> {
         .map_err(|e| fail("chmod", &e))
 }
 
+/// Sets an operator's directory `dir`, which `operator` owns, back to GID 0
+/// and mode 0700 with no access control list, when its owner changed them
+/// (review: N4 of bn-24co): its owner can chmod and chgrp it, and so could
+/// make every later start fail. It is opened from the directory above it,
+/// root's and checked before, without following a link, and changed only
+/// if what was opened is a directory `operator` owns; what it holds is not
+/// touched. What it did, if anything.
+fn repair_operator_dir(dir: &Path, operator: u32) -> Result<Option<String>, String> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{}: {what}: {e}", dir.display());
+    let (Some(up), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(format!("{}: not a directory below another", dir.display()));
+    };
+    let up = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(up)
+        .map_err(|e| fail("open the directory above", &e))?;
+    let name = std::ffi::CString::new(name.as_encoded_bytes())
+        .map_err(|_| format!("{}: a NUL byte in its name", dir.display()))?;
+    // SAFETY: a live directory descriptor and a NUL-terminated name.
+    let raw = unsafe {
+        libc::openat(
+            up.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(fail("open", &io::Error::last_os_error()));
+    }
+    // SAFETY: openat returned a new descriptor that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let f = File::from(fd);
+    let m = f.metadata().map_err(|e| fail("fstat", &e))?;
+    if !m.file_type().is_dir() || m.uid() != operator {
+        return Ok(None);
+    }
+    // Whether it has one is asked first: a removal of none succeeds on
+    // some filesystems (tmpfs: the kernel sets no ACL, whatever was there).
+    let mut acl = false;
+    for attr in [c"system.posix_acl_access", c"system.posix_acl_default"] {
+        // SAFETY: a live descriptor, a NUL-terminated name, and no buffer
+        // (size 0 asks only the value's size).
+        if unsafe { libc::fgetxattr(f.as_raw_fd(), attr.as_ptr(), std::ptr::null_mut(), 0) } < 0 {
+            let e = io::Error::last_os_error();
+            if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                continue;
+            }
+            return Err(fail("read its access control list", &e));
+        }
+        acl = true;
+        // SAFETY: a live descriptor and a NUL-terminated name.
+        if unsafe { libc::fremovexattr(f.as_raw_fd(), attr.as_ptr()) } != 0 {
+            let e = io::Error::last_os_error();
+            if !matches!(e.raw_os_error(), Some(libc::ENODATA)) {
+                return Err(fail("remove its access control list", &e));
+            }
+        }
+    }
+    let mode = m.mode() & 0o7777;
+    if m.gid() == 0 && mode == 0o700 && !acl {
+        return Ok(None);
+    }
+    std::os::unix::fs::fchown(&f, None, Some(0)).map_err(|e| fail("chown", &e))?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| fail("chmod", &e))?;
+    Ok(Some(format!(
+        "{} was GID {} mode {mode:04o}{}; set back to GID 0 mode 0700, as the service makes it (its operator can change them)",
+        dir.display(),
+        m.gid(),
+        if acl {
+            " with an access control list"
+        } else {
+            ""
+        }
+    )))
+}
+
 /// Makes or checks the service tree. The directories above each top
 /// directory are made (root's, 0755) where missing; every one must be
 /// root's and writable by no one else. Each directory of the layout is
-/// made with its owner and mode, or must have exactly them already.
+/// made with its owner and mode, or must have exactly them already; an
+/// operator's directory whose operator changed its group, mode or access
+/// control list is set back first ([`repair_operator_dir`]).
 fn make_tree(cfg: &Config) -> Result<(), String> {
     for top in [&cfg.state_dir, &cfg.status_dir, &cfg.runtime_dir] {
         let mut above: Vec<&Path> = top.ancestors().skip(1).collect();
@@ -585,6 +665,11 @@ fn make_tree(cfg: &Config) -> Result<(), String> {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => make(&d.path, uid, gid, d.mode)?,
             Err(e) => return Err(format!("{}: {e}", d.path.display())),
+        }
+        if let Owner::Operator(op) = d.owner
+            && let Some(said) = repair_operator_dir(&d.path, op)?
+        {
+            sayln!("playpen observer: {said}");
         }
         let m =
             std::fs::symlink_metadata(&d.path).map_err(|e| format!("{}: {e}", d.path.display()))?;

@@ -2006,7 +2006,7 @@ fn overlay_refusals_in_a_user_namespace() {
     .unwrap_or_else(|e| panic!("mount the tmpfs root: {e}"));
     for d in [
         "j", "s", "ovl-j", "ovl-s", "l1/lower", "l1/upper", "l1/work", "l2/lower", "l2/upper",
-        "l2/work",
+        "l2/work", "proc",
     ] {
         mkdir_private(&root.join(d));
     }
@@ -2020,6 +2020,16 @@ fn overlay_refusals_in_a_user_namespace() {
         )
         .unwrap_or_else(|e| panic!("bind {}: {e}", src.display()));
     };
+    // The start reads /proc/self/mountinfo to tell two filesystems apart
+    // (bn-mjx1).
+    mount(
+        Some("/proc"),
+        &root.join("proc"),
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .unwrap_or_else(|e| panic!("bind /proc: {e}"));
     bind(&Path::new(journals).join("j-real"), "j");
     bind(&Path::new(logs).join("s-real"), "s");
     for (at, layers) in [("ovl-s", "l1"), ("ovl-j", "l2")] {

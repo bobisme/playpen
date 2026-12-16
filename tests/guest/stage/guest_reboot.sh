@@ -37,3 +37,29 @@ export PATH=/usr/bin
 exec "$(cat /etc/guest/bin)" --bystander
 EOF
 chmod 755 "$R/etc/guest/bystander.sh"
+# Its second boot also starts a racer that does not wait for the observer service:
+# playpen-guest-racer.service (Type=exec, ordered Before= the observer's unit, so it runs while the
+# service starts) runs the test binary as `--racer`, which asks for admission as soon as the operator's
+# socket takes a connection and writes what it got to /run/playpen-guest-racer (review: N8 of bn-24co).
+cat > "$R/etc/systemd/system/playpen-guest-racer.service" << 'EOF'
+[Unit]
+Description=an admission sent while the observer service starts (tests/guest/stage/guest_reboot.sh)
+Before=playpen-observer.service
+ConditionPathExists=/etc/guest/bystander-pid
+
+[Service]
+Type=exec
+ExecStart=/etc/guest/racer.sh
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+EOF
+ln -s ../playpen-guest-racer.service \
+	"$R/etc/systemd/system/multi-user.target.wants/playpen-guest-racer.service"
+cat > "$R/etc/guest/racer.sh" << 'EOF'
+#!/bin/bash
+# The test binary's --racer mode (tests/guest_reboot.rs).
+export PATH=/usr/bin
+exec "$(cat /etc/guest/bin)" --racer
+EOF
+chmod 755 "$R/etc/guest/racer.sh"
