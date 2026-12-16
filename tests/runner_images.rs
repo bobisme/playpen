@@ -1,8 +1,9 @@
 //! The guest runner's image handling (bn-1o5f): `tests/guest/runner-images.sh` runs
 //! `tests/guest/runner.sh` with a fake QEMU, so no guest boots. It checks that a passing run leaves no
 //! image, that a failed read-back keeps `out.img`, that a `SIGKILL`ed run's images are cleared by the
-//! next start once its QEMU is gone, that a live run's images survive another start, and that a start
-//! leaves alone what it cannot prove is an ended run of its own. See the script for each check.
+//! next start once its QEMU is gone, that a live run's images survive another start, that a start
+//! leaves alone what it cannot prove is an ended run of its own, and that the disks an ended run kept
+//! go once kept over `PLAYPEN_GUEST_KEEP_DAYS` days (bn-y01t). See the script for each check.
 //!
 //! The script needs a readable and writable `/dev/kvm` (runner.sh checks it before it stages anything),
 //! `mkfs.ext4`, `debugfs`, `flock`, `timeout`, `pgrep` and `pkill`. Without them it exits 2 and this test

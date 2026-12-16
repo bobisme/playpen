@@ -32,7 +32,15 @@
 #      the copy an earlier read-back put in result/ as it was;
 #   8. a start while another holds the base's sweep lock clears nothing; the next one does;
 #   9. a writable root (guest_root_rw=1, through a copy of tests/guest with a staging script): a passing
-#      run leaves no image, and a failing one keeps root.img with its disks.
+#      run leaves no image, and a failing one keeps root.img with its disks;
+#  10. kept disks (bn-y01t): a start clears those of an ended run kept over 7 days (out.kept or
+#      readback.failed 8 days old, as steps 2 and 6 left them, or with staging trees left too) and keeps
+#      its logs, mark, lock, result/ and kept-reason file; it keeps those kept 6 days, those kept 1 day
+#      in a run started 30 days ago, those of a run whose lock is held (30 days), that a process names,
+#      without the mark, from before bn-1o5f (no lock), whose out.kept is a symlink, or whose
+#      readback.failed is new beside an old out.kept, and says so when it cannot remove them (a
+#      directory it cannot write), clearing them at a later start; PLAYPEN_GUEST_KEEP_DAYS=2 clears 3 days and keeps
+#      1 day, and a start with a bad PLAYPEN_GUEST_KEEP_DAYS refuses to run and clears nothing.
 # The last line counts the failed checks; exit 0 only if none failed.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -143,7 +151,7 @@ status_is() { [ "$1" = "$2" ]; }
 # renv VAR=VALUE... COMMAND...: the command in the runner's environment: the fakes first on PATH, the
 # scratch base, no guest settings from the caller's environment.
 renv() {
-	env -u PLAYPEN_GUEST_LSM -u PLAYPEN_GUEST_APPARMOR -u PLAYPEN_GUEST_ALLOW_SKIP -u PLAYPEN_GUEST_SERIAL_MAX \
+	env -u PLAYPEN_GUEST_KEEP_DAYS -u PLAYPEN_GUEST_LSM -u PLAYPEN_GUEST_APPARMOR -u PLAYPEN_GUEST_ALLOW_SKIP -u PLAYPEN_GUEST_SERIAL_MAX \
 		-u PLAYPEN_GUEST_TIMEOUT -u PLAYPEN_GUEST_WAIT PATH="$F:$PATH" CARGO="$F/cargo" PLAYPEN_GUEST_SCRATCH="$base" \
 		PLAYPEN_GUEST_KERNEL="$T/vmlinuz" "$@"
 }
@@ -424,6 +432,87 @@ D9f=$(rundir rwfail)
 check "9. a failing run of a writable root fails" eval '[ "$st" != 0 ]'
 check "9. it says why in out.kept" has "$D9f/out.kept"
 check "9. it keeps its writable root.img with its disks" eval 'disks_kept "$D9f" && [ -e "$D9f/root.img" ] && trees_cleared "$D9f"'
+
+echo "--- 10. kept disks of ended runs, cleared after PLAYPEN_GUEST_KEEP_DAYS (7) days"
+# kept NAME DAYS [FILE] [lock|nolock|staging-left]: an ended run that kept its disks DAYS days ago:
+# FILE (out.kept by default) DAYS days old, its staging trees and read-only root.img gone (left with
+# staging-left), result/ read back, its mark as old.
+kept() {
+	local n=run.$1 kf=${3:-out.kept} how=${4:-lock} # not f: fill sets it
+	mkd "$n" "$([ "$how" = nolock ] && echo nolock || echo lock)" || return 1
+	[ "$how" = staging-left ] || rm -r -- "${base:?}/$n/root" "$base/$n/eiotree" "$base/$n/root.img"
+	mkdir -p "$base/$n/result"
+	printf 'test one ... ok\n' > "$base/$n/result/test.log"
+	echo "the run failed" > "$base/$n/$kf"
+	touch -d "$2 days ago" "$base/$n/$kf" "$base/$n/.playpen-guest-run"
+}
+kept_cleared() { # DIR: the kept disks gone; logs, mark, lock, result/ and the kept-reason file stay
+	no_images "$1" && [ -f "$1/serial.log" ] && [ -f "$1/.playpen-guest-run" ] && [ -f "$1/.run.lock" ] &&
+		grep -qx 'test one ... ok' "$1/result/test.log" && { [ -f "$1/out.kept" ] || [ -f "$1/readback.failed" ]; }
+}
+kept Kpt8dA 8
+kept Kpt6dA 6
+kept Rbf8dA 8 readback.failed
+kept Stg8dA 8 out.kept staging-left
+kept Mrk30d 1 && touch -d '30 days ago' "$base/run.Mrk30d/.playpen-guest-run"
+kept Live30 30
+kept Name30 30
+kept NoMk30 30 && rm "$base/run.NoMk30/.playpen-guest-run"
+kept Lgcy30 30 out.kept nolock && mkdir -p "$base/run.Lgcy30/root" # a staging tree, so the start looks at it
+kept Lnk30d 30 && rm "$base/run.Lnk30d/out.kept" && echo "the run failed" > "$T/outside/out.kept" &&
+	touch -d '30 days ago' "$T/outside/out.kept" && ln -s "$T/outside/out.kept" "$base/run.Lnk30d/out.kept" && touch -h -d '30 days ago' "$base/run.Lnk30d/out.kept"
+kept Both8d 8 && echo "no read-back" > "$base/run.Both8d/readback.failed"
+kept RoDr8d 8 && chmod 500 "$base/run.RoDr8d" # its disks cannot be removed
+# The runs of step 2 that kept their disks (a failed read-back, a failed test), 8 days on.
+touch -d '8 days ago' "$D2/readback.failed" "$D2f/out.kept"
+(
+	exec 3< "$base/run.Live30/.run.lock"
+	flock 3
+	: > "$T/liveheld"
+	exec sleep 600
+) &
+lvpid=$!
+wait_for "$T/liveheld"
+tail -f "$base/run.Name30/serial.log" > /dev/null &
+tail10=$!
+runner keepdays
+check "10. the start passes" status_is "$st" 0
+check "10. kept 8 days (out.kept): disks cleared; logs, mark, lock, result/ and out.kept stay" kept_cleared "$base/run.Kpt8dA"
+check "10. kept 8 days (readback.failed): disks cleared; readback.failed stays" eval 'kept_cleared "$base/run.Rbf8dA" && [ -f "$base/run.Rbf8dA/readback.failed" ]'
+check "10. kept 8 days with its staging trees left: all cleared" kept_cleared "$base/run.Stg8dA"
+check "10. step 2's failed read-back, kept 8 days: disks cleared, its logs stay" eval 'no_images "$D2" && logs_kept "$D2" && [ -f "$D2/readback.failed" ]'
+check "10. step 2's failed test, kept 8 days: disks cleared, its logs and result/ stay" eval 'no_images "$D2f" && logs_kept "$D2f" && grep -qx "test one ... ok" "$D2f/result/test.log" && [ -f "$D2f/out.kept" ]'
+check "10. kept 6 days: disks kept" disks_kept "$base/run.Kpt6dA"
+check "10. kept 1 day by a run started 30 days ago: disks kept" disks_kept "$base/run.Mrk30d"
+check "10. a run whose lock is held, kept 30 days: disks kept" disks_kept "$base/run.Live30"
+check "10. a run a process names, kept 30 days: disks kept" disks_kept "$base/run.Name30"
+check "10. a directory without the mark, kept 30 days: disks kept" disks_kept "$base/run.NoMk30"
+check "10. a directory from before bn-1o5f, kept 30 days: staging tree cleared, disks kept" eval 'trees_cleared "$base/run.Lgcy30" && disks_kept "$base/run.Lgcy30"'
+check "10. an out.kept that is a symlink, 30 days old: disks kept" disks_kept "$base/run.Lnk30d"
+check "10. an old out.kept beside a new readback.failed: disks kept" disks_kept "$base/run.Both8d"
+check "10. the start says what it cleared" grep -q 'cleared the disk images in .*/run.Kpt8dA: kept over 7 days' "$T/keepdays.log"
+check "10. and counts it" grep -q 'had kept their disks over 7 days' "$T/keepdays.log"
+check "10. kept 8 days in a directory it cannot write: disks kept, and it says they could not be removed" eval 'disks_kept "$base/run.RoDr8d" &&
+	grep -q "run.RoDr8d: kept over 7 days, but they could not all be removed" "$T/keepdays.log" && ! grep -q "cleared the disk images in .*/run.RoDr8d" "$T/keepdays.log"'
+chmod 700 "$base/run.RoDr8d"
+kill "$tail10" 2> /dev/null
+wait "$tail10" 2> /dev/null
+kill "$lvpid"
+wait "$lvpid" 2> /dev/null
+runner afterlive
+check "10. once the run of the held lock is gone, the next start clears its disks" kept_cleared "$base/run.Live30"
+check "10. and those it could not remove before, once it can" kept_cleared "$base/run.RoDr8d"
+kept Kpt3dB 3
+kept Kpt1dB 1
+for bad in 7d -1 007 100000 ' 7'; do
+	runner badkeep PLAYPEN_GUEST_KEEP_DAYS="$bad"
+	check "10. PLAYPEN_GUEST_KEEP_DAYS='$bad': the start refuses" eval '[ "$st" = 2 ] && grep -q "PLAYPEN_GUEST_KEEP_DAYS=.* is not a whole number of days" "$T/badkeep.log"'
+done
+check "10. and clears nothing" eval 'disks_kept "$base/run.Kpt3dB" && disks_kept "$base/run.Kpt6dA"'
+runner keep2 PLAYPEN_GUEST_KEEP_DAYS=2
+check "10. PLAYPEN_GUEST_KEEP_DAYS=2: kept 3 days, disks cleared" kept_cleared "$base/run.Kpt3dB"
+check "10. PLAYPEN_GUEST_KEEP_DAYS=2: kept 1 day, disks kept" disks_kept "$base/run.Kpt1dB"
+check "10. PLAYPEN_GUEST_KEEP_DAYS=2: it says so" grep -q 'run.Kpt3dB: kept over 2 days' "$T/keep2.log"
 
 echo "runner-images: $fails failed of $checks; logs in $T"
 if [ "$fails" = 0 ]; then

@@ -37,14 +37,16 @@
 # A run's images go at its exit: the staging trees always, and root.img when the guest's root was
 # read-only (DIR/root.ro), since it then holds only copies of host files; the disks the guest wrote,
 # out.img, tiny.img, eio.img and a writable root.img, only when the run passed (verify.sh and the host
-# check, after which DIR/passed is written) or no guest booted on them. Otherwise they stay for good
+# check, after which DIR/passed is written) or no guest booted on them. Otherwise they are kept
 # (out.kept or readback.failed says why): they hold what result/ does not, such as /var/log/playpen and
 # what a host check reads, and after a failed read-back the only copy of the results. Logs, serial
 # captures, result/ and the mark stay. A run holds an flock on its directory's .run.lock for its whole
 # life, children included, and each start clears the images of runs whose lock it can take (killed
 # before their exit) by the same rule, reading back the results of a run that booted first; a directory
-# from before this lock only when it has result/ and is over a day old. See sweep below for the exact
-# rule.
+# from before this lock only when it has result/ and is over a day old. A start also clears the kept
+# disks of a run whose lock it can take once they have been kept for over PLAYPEN_GUEST_KEEP_DAYS days
+# (default 7; 0 to 99999), counted from out.kept or readback.failed; out.kept, readback.failed, logs,
+# result/ and the mark stay. See sweep below for the exact rule.
 #
 # The serial console is captured up to PLAYPEN_GUEST_SERIAL_MAX bytes (default 8 MiB). Past that, the
 # capture stops, QEMU is killed, and the run fails, whatever the guest wrote later.
@@ -177,9 +179,13 @@ read_results() {
 # DIR/out.kept saying why: no check gave a verdict, and they hold what result/ lacks, such as
 # /var/log/playpen and what a host check reads. The results are read back into DIR/result/ first if no
 # read-back finished; after a failed read-back (DIR/readback.failed) out.img holds their only copy.
-# Never logs, serial captures, result/, the mark or the lock. Prints a line for kept disks.
+# With a second argument, expired (which only sweep passes, for a run proved gone whose disks were kept
+# over PLAYPEN_GUEST_KEEP_DAYS days), disks kept earlier go too; out.kept and readback.failed stay.
+# Never logs, serial captures, result/, the mark or the lock. Prints a line for kept disks (starting
+# "kept", expired ones it could not remove among them) and for expired disks it clears (starting
+# "cleared").
 clear_images() {
-	local d=$1 f why booted=1
+	local d=$1 expired=${2:-} f why booted=1
 	for f in root eiotree; do
 		[ -L "$d/$f" ] || [ ! -d "$d/$f" ] || rm -r -- "${d:?}/$f"
 	done
@@ -189,7 +195,13 @@ clear_images() {
 	fi
 	[ -e "$d/out.img" ] || [ -e "$d/tiny.img" ] || [ -e "$d/eio.img" ] || [ -e "$d/root.img" ] || return 0
 	if [ -f "$d/readback.failed" ] || [ -f "$d/out.kept" ]; then
-		echo "kept the disk images in $d: kept earlier"
+		if [ "$expired" != expired ]; then
+			echo "kept the disk images in $d: kept earlier"
+		elif rm -f -- "$d/out.img" "$d/tiny.img" "$d/eio.img" "$d/root.img"; then
+			echo "cleared the disk images in $d: kept over $keep_days days"
+		else
+			echo "kept the disk images in $d: kept over $keep_days days, but they could not all be removed"
+		fi
 	elif [ -f "$d/passed" ] || [ -z "$booted" ]; then
 		rm -f -- "$d/out.img" "$d/tiny.img" "$d/eio.img" "$d/root.img"
 	elif [ ! -f "$d/readback.done" ] && ! why=$(read_results "$d"); then
@@ -199,6 +211,23 @@ clear_images() {
 		echo "the run ended before its checks gave a verdict" > "$d/out.kept"
 		echo "kept the disk images in $d: the run ended before its checks gave a verdict"
 	fi
+}
+
+# kept_over DIR: DIR's disks were kept over keep_days days ago: out.kept or readback.failed is there, and
+# each of them that is there is a regular file (not a symlink) last changed over keep_days days before
+# this start (now). Its age is that of the decision to keep the disks, not of the run: a run killed
+# between its boot and its read-back is kept only by the start that reads it back.
+kept_over() {
+	local f mt n=0
+	for f in out.kept readback.failed; do
+		[ -e "$1/$f" ] || [ -L "$1/$f" ] || continue
+		[ -f "$1/$f" ] && [ ! -L "$1/$f" ] || return 1
+		mt=$(stat -c %Y -- "$1/$f") || return 1
+		case $mt in "" | *[!0-9]*) return 1 ;; esac
+		[ $((now - mt)) -gt "$keep_s" ] || return 1
+		n=$((n + 1))
+	done
+	[ "$n" -gt 0 ]
 }
 
 # Clear the images of runs under the base that have ended, killed before their own cleanup ran. A run
@@ -212,12 +241,17 @@ clear_images() {
 #     that runner made only after its QEMU had exited, and its mark must be over a day old (a runner
 #     that far along only reads the results disk and exits). A directory without result/ is never
 #     touched, since its runner may still be waiting, for as long as PLAYPEN_GUEST_WAIT says.
+# Disks kept earlier (out.kept or readback.failed) go only from a directory with a .run.lock whose flock
+# this start holds, as above, and only when kept_over finds them kept over PLAYPEN_GUEST_KEEP_DAYS days:
+# never from a live run, whatever its age, nor from a directory without a lock file.
 # This runner makes the lock file and takes its flock before it writes the mark, so the directory of a
 # live run of this runner never shows the mark without the lock. One start sweeps at a time, holding
 # the base's .sweep.lock (a directory without a lock file has nothing else to keep two starts from
 # reading it back at once); a start that finds it held skips the sweep. Logs and result/ always stay.
 sweep() {
-	local d fd sl procs="" mt old n=0 kept=0 line
+	local d fd sl procs="" mt old n=0 kept=0 cleared=0 line ex now keep_s
+	now=$(date +%s)
+	keep_s=$((keep_days * 86400))
 	exec {sl}>> "$base/.sweep.lock" || return 1
 	if ! flock -n "$sl"; then
 		exec {sl}>&-
@@ -226,16 +260,18 @@ sweep() {
 	fi
 	for d in "$base"/run.??????; do
 		# Builtins only, so directories without images cost no process. One whose only images are
-		# disks kept for good has nothing to clear.
+		# disks kept earlier has nothing to clear unless it has a lock file and kept_over (one stat)
+		# finds them kept long enough; the decision is made again below, under the lock.
 		[ -d "$d/root" ] || [ -d "$d/eiotree" ] || { [ -e "$d/root.img" ] && [ -e "$d/root.ro" ]; } ||
 			{ { [ -e "$d/out.img" ] || [ -e "$d/tiny.img" ] || [ -e "$d/eio.img" ] || [ -e "$d/root.img" ]; } &&
-				[ ! -e "$d/readback.failed" ] && [ ! -e "$d/out.kept" ]; } || continue
+				{ { [ ! -e "$d/readback.failed" ] && [ ! -e "$d/out.kept" ]; } ||
+					{ [ -e "$d/$LOCK" ] && kept_over "$d"; }; }; } || continue
 		[ ! -L "$d" ] && [ -d "$d" ] || continue
 		[ "$(stat -c %u -- "$d")" = "$me" ] || continue
 		[ -f "$d/$MARK" ] && [ ! -L "$d/$MARK" ] && [ "$(head -n 1 -- "$d/$MARK")" = "$MARK_LINE" ] || continue
 		[ -n "$procs" ] || procs=$(ps -ww -eo args=) || { exec {sl}>&-; return 1; }
 		case $procs in *"$d/"*) continue ;; esac
-		fd=
+		fd="" ex=""
 		if [ -e "$d/$LOCK" ] || [ -L "$d/$LOCK" ]; then
 			[ -f "$d/$LOCK" ] && [ ! -L "$d/$LOCK" ] || continue
 			exec {fd}< "$d/$LOCK" || continue
@@ -243,6 +279,7 @@ sweep() {
 				exec {fd}<&-
 				continue
 			fi
+			! kept_over "$d" || ex=expired
 		else
 			[ -d "$d/result" ] && [ ! -L "$d/result" ] || continue
 			mt=$(stat -c %Y -- "$d/$MARK") || continue
@@ -250,14 +287,21 @@ sweep() {
 			old=$(($(date +%s) - mt))
 			[ "$old" -gt 86400 ] || continue
 		fi
-		line=$(clear_images "$d")
+		line=$(clear_images "$d" "$ex")
 		[ -z "$fd" ] || exec {fd}<&-
 		n=$((n + 1))
-		[ -z "$line" ] || { say "$line"; kept=$((kept + 1)); }
+		[ -z "$line" ] || say "$line"
+		case $line in
+		kept*) kept=$((kept + 1)) ;;
+		cleared*) cleared=$((cleared + 1)) ;;
+		esac
 	done
 	exec {sl}>&-
-	[ "$n" = 0 ] || say "cleared the images of $n ended runs under $base ($kept kept out.img)"
+	[ "$n" = 0 ] || say "cleared the images of $n ended runs under $base ($kept kept out.img, $cleared had kept their disks over $keep_days days)"
 }
+# Kept disks of ended runs go after this many days (see kept_over).
+keep_days=${PLAYPEN_GUEST_KEEP_DAYS:-7}
+[[ $keep_days =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "PLAYPEN_GUEST_KEEP_DAYS=$keep_days is not a whole number of days from 0 to 99999" 2
 sweep || say "clearing the images of ended runs under $base failed; continuing"
 
 D=$(mktemp -d -- "$base/run.XXXXXX")
