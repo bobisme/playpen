@@ -417,6 +417,31 @@ fn an_install_refused_by_another_install_names_it() {
     unchanged(&t);
 }
 
+/// In a forked child: closes every descriptor but `keep` (and 0 to 2), so
+/// the child holds no lock another test took through a descriptor it
+/// inherited. System calls only.
+///
+/// # Safety
+/// Closes descriptors the child's copies of Rust objects still name; the
+/// child must use none of them and end by `_exit`.
+unsafe fn keep_only(keep: [i32; 2]) {
+    let (lo, hi) = (keep[0].min(keep[1]), keep[0].max(keep[1]));
+    let spans = [(3, lo - 1), (lo + 1, hi - 1), (hi + 1, i32::MAX)];
+    for (first, last) in spans {
+        if first <= last {
+            // SAFETY: close_range takes integers only.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    first.unsigned_abs(),
+                    last.unsigned_abs(),
+                    0u32,
+                );
+            }
+        }
+    }
+}
+
 /// The holders of a lock are found by the directory's device and inode,
 /// with the kind of each lock, and a lock no one holds has none.
 #[test]
@@ -439,6 +464,381 @@ fn the_holders_of_a_lock_are_named() {
     let excl = open();
     excl.try_lock().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(lock_holders(&probe), vec![(me, true)]);
+}
+
+/// bn-2grs: the holder of a lock is named, once, however many other locks
+/// on the host are taken and dropped meanwhile (`/proc/locks`, read in
+/// pieces, missed or repeated it then), and a second descriptor of the
+/// same open file (a `dup`) is not a second holder.
+#[test]
+fn the_holder_of_a_lock_is_named_once_while_other_locks_come_and_go() {
+    use nix::sched::{CpuSet, sched_getaffinity, sched_setaffinity};
+    use nix::unistd::Pid;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let t = TestDir::new("churn");
+    installed(&t);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let churners: Vec<_> = (0..16)
+        .map(|i| {
+            let files: Vec<std::fs::File> = (0..8)
+                .map(|j| {
+                    let p = t.from().join(format!("churn-{i}-{j}"));
+                    std::fs::File::create(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                })
+                .collect();
+            let stop = std::sync::Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    for f in &files {
+                        let _ = f.lock();
+                    }
+                    for f in &files {
+                        let _ = f.unlock();
+                    }
+                }
+            })
+        })
+        .collect();
+    // The kernel lists each CPU's locks in turn and adds a lock on the
+    // CPU it is taken on: taken on the last CPU this thread may use, the
+    // held lock comes after the churners' locks on every other CPU.
+    let mine = sched_getaffinity(Pid::from_raw(0)).unwrap_or_else(|e| panic!("{e}"));
+    let last = (0..CpuSet::count())
+        .rev()
+        .find(|c| mine.is_set(*c).unwrap_or(false))
+        .unwrap_or_else(|| panic!("no CPU"));
+    let mut one = CpuSet::new();
+    one.set(last).unwrap_or_else(|e| panic!("{e}"));
+    sched_setaffinity(Pid::from_raw(0), &one).unwrap_or_else(|e| panic!("{e}"));
+    let held = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    held.try_lock().unwrap_or_else(|e| panic!("{e}"));
+    sched_setaffinity(Pid::from_raw(0), &mine).unwrap_or_else(|e| panic!("{e}"));
+    let copy = held.try_clone().unwrap_or_else(|e| panic!("{e}"));
+    let probe = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    let me = std::process::id();
+    let tries = 100;
+    let wrong: Vec<_> = (0..tries)
+        .map(|_| lock_holders(&probe))
+        .filter(|h| *h != [(me, true)])
+        .collect();
+    stop.store(true, Ordering::Relaxed);
+    for c in churners {
+        c.join().unwrap_or_else(|_| panic!("churner"));
+    }
+    drop((held, copy));
+    assert!(
+        wrong.is_empty(),
+        "{} of {tries} named other than [({me}, true)]: {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+}
+
+/// bn-2grs review: a holder this process may not inspect (here a child that
+/// is not dumpable, as another user's process would be) is named beside one
+/// it may, from `/proc/locks`, given the time.
+/// The test below, alone in a process of its own: until its forked child
+/// closes what it inherited, it holds a copy of every descriptor of this
+/// test binary, and so the locks the tests beside it take.
+#[test]
+fn a_holder_this_process_may_not_inspect_is_named_beside_one_it_may() {
+    crate::forked_tests::run_alone(
+        "guest_image::tests::a_holder_this_process_may_not_inspect_is_named_beside_one_it_may_alone",
+        std::time::Duration::from_secs(120),
+    );
+}
+
+#[test]
+#[ignore = "run alone, in a process of its own, by a_holder_this_process_may_not_inspect_is_named_beside_one_it_may"]
+fn a_holder_this_process_may_not_inspect_is_named_beside_one_it_may_alone() {
+    use std::os::fd::AsRawFd as _;
+    let t = TestDir::new("hidden");
+    installed(&t);
+    let path =
+        std::ffi::CString::new(t.guest().as_os_str().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let (ready_r, ready_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (go_r, go_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: the child makes system calls only, then `_exit`s
+    // (crate::forked_tests).
+    let child = match unsafe { nix::unistd::fork() } {
+        Ok(nix::unistd::ForkResult::Child) => {
+            // SAFETY: system calls on descriptors and a path of this
+            // process; the child ends by `_exit` whatever they return.
+            unsafe {
+                keep_only([ready_w.as_raw_fd(), go_r.as_raw_fd()]);
+                let hidden = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
+                let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+                let locked = fd >= 0 && libc::flock(fd, libc::LOCK_SH) == 0;
+                let code: u8 = match (hidden, locked) {
+                    (true, true) => 0,
+                    (false, _) => 2,
+                    (true, false) => 3,
+                };
+                libc::write(ready_w.as_raw_fd(), (&raw const code).cast(), 1);
+                let mut x = [0u8; 1];
+                libc::read(go_r.as_raw_fd(), x.as_mut_ptr().cast(), 1);
+                libc::_exit(i32::from(code))
+            }
+        }
+        Ok(nix::unistd::ForkResult::Parent { child }) => child,
+        Err(e) => panic!("fork: {e}"),
+    };
+    drop((ready_w, go_r));
+    let mut b = [9u8; 1];
+    let n = nix::unistd::read(&ready_r, &mut b).unwrap_or_else(|e| panic!("{e}"));
+    let mine = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    mine.try_lock_shared().unwrap_or_else(|e| panic!("{e}"));
+    let probe = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    let hidden = std::fs::read_dir(format!("/proc/{child}/fdinfo")).map(|_| ());
+    // Time enough to read every process and all of /proc/locks: the budget
+    // is the subject of other tests, and one of them (4 000 locks) may run
+    // beside this one and leave too little of it for this test's
+    // /proc/locks reads.
+    let named = lock_holders_by(
+        &probe,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    drop(go_w);
+    let status = crate::forked_tests::wait_bounded(child, std::time::Duration::from_secs(10));
+    assert_eq!((n, b[0]), (1, 0), "the child did not take its lock");
+    assert!(hidden.is_err(), "the child's fdinfo was readable");
+    let me = std::process::id();
+    let child = child.as_raw().unsigned_abs();
+    let mut want = vec![(me, false), (child, false)];
+    want.sort_unstable();
+    assert_eq!(named, want);
+    assert!(
+        matches!(status, Ok(nix::sys::wait::WaitStatus::Exited(_, 0))),
+        "{status:?}"
+    );
+}
+
+/// bn-2grs review: the `fdinfo` walk stops at its deadline, however many
+/// descriptors are open, and covers no process it did not read.
+#[test]
+fn the_fdinfo_walk_stops_at_its_deadline() {
+    let t = TestDir::new("budget");
+    installed(&t);
+    let held = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    held.try_lock().unwrap_or_else(|e| panic!("{e}"));
+    let many: Vec<std::fs::File> = (0..500)
+        .map(|_| std::fs::File::open("/dev/null").unwrap_or_else(|e| panic!("{e}")))
+        .collect();
+    let m = held.metadata().unwrap_or_else(|e| panic!("{e}"));
+    let want = format!(
+        "{:02x}:{:02x}:{}",
+        nix::sys::stat::major(m.dev()),
+        nix::sys::stat::minor(m.dev()),
+        m.ino()
+    );
+    let spent = holders_by_fdinfo(&want, std::time::Instant::now());
+    assert!(
+        spent.found.is_empty() && spent.covered.is_empty(),
+        "{spent:?}"
+    );
+    let ample = holders_by_fdinfo(
+        &want,
+        std::time::Instant::now() + std::time::Duration::from_secs(60),
+    );
+    assert_eq!(ample.found, vec![(std::process::id(), true)]);
+    assert!(ample.covered.contains(&std::process::id()));
+    drop(many);
+}
+
+/// bn-2grs review: a read of `/proc/locks` stops at its byte cap and at its
+/// deadline (made-up text, as the kernel prints it).
+#[test]
+fn a_read_of_proc_locks_stops_at_its_cap_and_its_deadline() {
+    use std::time::{Duration, Instant};
+    let other = "1: FLOCK  ADVISORY  READ  7 00:22:9 0 EOF\n";
+    let ours = "2: FLOCK  ADVISORY  WRITE 8 00:22:33 0 EOF\n";
+    let text = other.repeat(1000) + ours;
+    let late = Instant::now() + Duration::from_secs(60);
+    let cap = u64::try_from(text.len()).unwrap_or(0);
+    assert_eq!(
+        flocks_in(text.as_bytes(), "00:22:33", cap, late),
+        [(8, true)]
+    );
+    assert_eq!(flocks_in(text.as_bytes(), "00:22:33", cap - 10, late), []);
+    assert_eq!(
+        flocks_in(text.as_bytes(), "00:22:33", cap, Instant::now()),
+        []
+    );
+}
+
+/// bn-2grs review: beside 4 000 unrelated locks, the holder is named
+/// within the budget, and a spent deadline names no one (reads neither
+/// `fdinfo` nor `/proc/locks`).
+/// The test below, alone in a process of its own: until its forked child
+/// closes what it inherited, it holds a copy of every descriptor of this
+/// test binary, and so the locks the tests beside it take.
+#[test]
+fn the_holders_are_named_by_the_deadline_beside_many_other_locks() {
+    crate::forked_tests::run_alone(
+        "guest_image::tests::the_holders_are_named_by_the_deadline_beside_many_other_locks_alone",
+        std::time::Duration::from_secs(300),
+    );
+}
+
+#[test]
+#[ignore = "run alone, in a process of its own, by the_holders_are_named_by_the_deadline_beside_many_other_locks"]
+fn the_holders_are_named_by_the_deadline_beside_many_other_locks_alone() {
+    use std::os::fd::AsRawFd as _;
+    use std::time::{Duration, Instant};
+    const MANY: u32 = 4_000;
+    let t = TestDir::new("manylocks");
+    installed(&t);
+    let other = t.from().join("other");
+    std::fs::write(&other, b"").unwrap_or_else(|e| panic!("{e}"));
+    let path =
+        std::ffi::CString::new(other.as_os_str().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let (ready_r, ready_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (go_r, go_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    // A child holds the many locks, so this process's own descriptors stay
+    // few. SAFETY: the child makes system calls only, then `_exit`s
+    // (crate::forked_tests).
+    let child = match unsafe { nix::unistd::fork() } {
+        Ok(nix::unistd::ForkResult::Child) => {
+            // SAFETY: system calls on descriptors and a path of this
+            // process; the child ends by `_exit` whatever they return.
+            unsafe {
+                keep_only([ready_w.as_raw_fd(), go_r.as_raw_fd()]);
+                let mut code: u8 = 0;
+                for _ in 0..MANY {
+                    let fd = libc::open(path.as_ptr(), libc::O_RDONLY);
+                    if fd < 0 || libc::flock(fd, libc::LOCK_SH) != 0 {
+                        code = 3;
+                        break;
+                    }
+                }
+                libc::write(ready_w.as_raw_fd(), (&raw const code).cast(), 1);
+                let mut x = [0u8; 1];
+                libc::read(go_r.as_raw_fd(), x.as_mut_ptr().cast(), 1);
+                libc::_exit(i32::from(code))
+            }
+        }
+        Ok(nix::unistd::ForkResult::Parent { child }) => child,
+        Err(e) => panic!("fork: {e}"),
+    };
+    drop((ready_w, go_r));
+    let mut b = [9u8; 1];
+    let n = nix::unistd::read(&ready_r, &mut b).unwrap_or_else(|e| panic!("{e}"));
+    let held = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    held.try_lock().unwrap_or_else(|e| panic!("{e}"));
+    let probe = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    let spent = lock_holders_by(&probe, Instant::now());
+    let start = Instant::now();
+    let named = lock_holders(&probe);
+    let took = start.elapsed();
+    drop(go_w);
+    let status = crate::forked_tests::wait_bounded(child, Duration::from_secs(30));
+    println!("named {named:?} in {took:?} beside {MANY} locks");
+    assert_eq!((n, b[0]), (1, 0), "the child did not take its locks");
+    assert_eq!(spent, []);
+    assert_eq!(named, [(std::process::id(), true)]);
+    assert!(took < HOLDERS_BUDGET + Duration::from_secs(2), "{took:?}");
+    assert!(
+        matches!(status, Ok(nix::sys::wait::WaitStatus::Exited(_, 0))),
+        "{status:?}"
+    );
+}
+
+/// bn-2grs review 3: joining `/proc/locks` holders keeps one per PID and
+/// kind, leaves out those the walk covered or named, and stops at its
+/// deadline however many lines there are.
+#[test]
+fn joining_proc_locks_holders_stops_at_the_deadline() {
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+    let lines: Vec<(u32, bool)> = (0..200_000)
+        .map(|i| (i % 50_000 + 10, i % 2 == 0))
+        .collect();
+    let covered: HashSet<u32> = [10, 11].into();
+    let named: HashSet<(u32, bool)> = [(12, true)].into();
+    let mut spent = HashSet::new();
+    join_uncovered(&lines, &covered, &named, &mut spent, Instant::now());
+    assert!(spent.is_empty(), "{}", spent.len());
+    let mut all = HashSet::new();
+    let late = Instant::now() + Duration::from_secs(60);
+    join_uncovered(&lines, &covered, &named, &mut all, late);
+    // 50 000 PIDs, each with one kind (PID 10 + r takes r's parity), less
+    // the two covered and the one named.
+    assert_eq!(all.len(), 50_000 - 3);
+    assert!(!all.contains(&(10, true)) && !all.contains(&(11, false)));
+    assert!(!all.contains(&(12, true)) && all.contains(&(13, false)));
+}
+
+/// bn-2grs review 3: a holder this process may not inspect with 2 000
+/// shared locks on the directory is named once, within the budget. Run
+/// alone, as the tests above that fork.
+#[test]
+fn many_locks_of_one_hidden_holder_are_named_once_within_the_budget() {
+    crate::forked_tests::run_alone(
+        "guest_image::tests::many_locks_of_one_hidden_holder_are_named_once_within_the_budget_alone",
+        std::time::Duration::from_secs(120),
+    );
+}
+
+#[test]
+#[ignore = "run alone, in a process of its own, by many_locks_of_one_hidden_holder_are_named_once_within_the_budget"]
+fn many_locks_of_one_hidden_holder_are_named_once_within_the_budget_alone() {
+    use std::os::fd::AsRawFd as _;
+    use std::time::{Duration, Instant};
+    const MANY: u32 = 2_000;
+    let t = TestDir::new("hiddenmany");
+    installed(&t);
+    let path =
+        std::ffi::CString::new(t.guest().as_os_str().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let (ready_r, ready_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (go_r, go_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: the child makes system calls only, then `_exit`s
+    // (crate::forked_tests).
+    let child = match unsafe { nix::unistd::fork() } {
+        Ok(nix::unistd::ForkResult::Child) => {
+            // SAFETY: system calls on descriptors and a path of this
+            // process; the child ends by `_exit` whatever they return.
+            unsafe {
+                keep_only([ready_w.as_raw_fd(), go_r.as_raw_fd()]);
+                let hidden = libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) == 0;
+                let mut taken = 0;
+                while hidden && taken < MANY {
+                    let fd = libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY);
+                    if fd < 0 || libc::flock(fd, libc::LOCK_SH) != 0 {
+                        break;
+                    }
+                    taken += 1;
+                }
+                let code: u8 = match (hidden, taken == MANY) {
+                    (true, true) => 0,
+                    (false, _) => 2,
+                    (true, false) => 3,
+                };
+                libc::write(ready_w.as_raw_fd(), (&raw const code).cast(), 1);
+                let mut x = [0u8; 1];
+                libc::read(go_r.as_raw_fd(), x.as_mut_ptr().cast(), 1);
+                libc::_exit(i32::from(code))
+            }
+        }
+        Ok(nix::unistd::ForkResult::Parent { child }) => child,
+        Err(e) => panic!("fork: {e}"),
+    };
+    drop((ready_w, go_r));
+    let mut b = [9u8; 1];
+    let n = nix::unistd::read(&ready_r, &mut b).unwrap_or_else(|e| panic!("{e}"));
+    let probe = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
+    let start = Instant::now();
+    let named = lock_holders(&probe);
+    let took = start.elapsed();
+    drop(go_w);
+    let status = crate::forked_tests::wait_bounded(child, Duration::from_secs(30));
+    println!("named {named:?} in {took:?} beside {MANY} locks of one hidden holder");
+    assert_eq!((n, b[0]), (1, 0), "the child did not take its locks");
+    assert_eq!(named, [(child.as_raw().unsigned_abs(), false)]);
+    assert!(took < HOLDERS_BUDGET + Duration::from_secs(2), "{took:?}");
+    assert!(
+        matches!(status, Ok(nix::sys::wait::WaitStatus::Exited(_, 0))),
+        "{status:?}"
+    );
 }
 
 /// F5: a run that finds an install's lock says so and waits for it, then

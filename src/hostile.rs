@@ -522,8 +522,9 @@ pub fn lock_images(
     })
 }
 
-/// [`lock_images`], waiting at most `wait`, with each line for the operator
-/// given to `say`.
+/// [`lock_images`], waiting at most `wait` (and the naming of the holder
+/// after it, about [`crate::guest_image::HOLDERS_BUDGET`]), with each line
+/// for the operator given to `say`.
 pub(crate) fn lock_images_within(
     cache: &crate::firecracker::Cache,
     wait: std::time::Duration,
@@ -553,13 +554,16 @@ pub(crate) fn lock_images_within(
         Err(TryLockError::WouldBlock) => {}
         Err(TryLockError::Error(e)) => return Err(fail(e)),
     }
+    // The wait counts from here, naming the holder included, so the run
+    // refuses within `wait` plus one naming at the end, each about
+    // `HOLDERS_BUDGET` at most.
+    let start = std::time::Instant::now();
     say(&format!(
         "playpen: waiting up to {} s for {}, which install-guest holds while it installs: it is locked by {}",
         wait.as_secs(),
         path.display(),
         describe_holders(&lock_holders(&f))
     ));
-    let start = std::time::Instant::now();
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
         match f.try_lock_shared() {

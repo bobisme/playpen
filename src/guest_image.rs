@@ -33,8 +33,9 @@
 //! `install-guest DIR`. The host is not trusted; the pins decide
 //! (bn-cxk2).
 
+use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, Read as _, Seek as _, SeekFrom};
+use std::io::{self, BufRead as _, Read as _, Seek as _, SeekFrom};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -419,13 +420,59 @@ impl Drop for DirLock {
     }
 }
 
-/// The processes holding a `flock` on `dir`, from `/proc/locks`.
+/// How long [`lock_holders`] may take: three quarters of it walking
+/// `/proc/PID/fdinfo`, the rest (and what the walk left) reading
+/// `/proc/locks` for the processes the walk did not cover.
+pub const HOLDERS_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The bytes of each `fdinfo` read: its `lock:` lines come right after
+/// `pos`, `flags`, `mnt_id` and `ino`, before what the file's own kind adds
+/// (an epoll's or inotify's list, which can be long).
+const FDINFO_HEAD: u64 = 4096;
+
+/// The reads of `/proc/locks` whose lines are joined for the processes
+/// the `fdinfo` walk did not cover, by the bytes each asks of the kernel
+/// at a time. The sizes differ so that the reads break the list at
+/// different places: a line skipped at a break in one read is seldom at
+/// a break in all (bn-2grs: beside 16 threads taking and dropping locks,
+/// a held lock was missing from all of 3 reads of one size up to 11 times
+/// in 1 500, and from all of these 5 in none of 4 500).
+const LOCKS_READS: [usize; 5] = [8192, 1531, 2753, 907, 3301];
+
+/// The bytes of `/proc/locks` each of those reads takes at most (some
+/// 16 000 locks), line by line.
+const LOCKS_HEAD: u64 = 1 << 20;
+
+/// The processes holding a `flock` on `dir`.
 ///
 /// Each is a PID (the process that took the lock) and whether its lock is
-/// exclusive. Empty when none is found there (as on a filesystem whose device number
-/// `/proc/locks` gives otherwise than `stat`).
+/// exclusive, sorted. Empty when none is found (as on a filesystem whose
+/// device number the kernel gives otherwise than `stat`).
+///
+/// They are read from the `lock:` lines of `/proc/PID/fdinfo/FD`, for each
+/// descriptor of each process this one may inspect ([`holders_by_fdinfo`]).
+/// The kernel prints those of one file under that file's own lock, so they
+/// are whole. `/proc/locks` is not: it gives at most about a page per
+/// `read`, and between reads it resumes by position in a list of every
+/// lock on the host, so a lock taken or dropped anywhere before ours in
+/// that list makes a read miss our line or give it twice (bn-2grs: about
+/// 1 read in 100 on a busy host, and up to half of them beside 16 threads
+/// taking and dropping locks, whatever the buffer). It is used only for
+/// the processes the walk did not cover (another user's, one that is not
+/// dumpable, those left when the walk's time ran out), as the best there
+/// is: its lines from the [`LOCKS_READS`] of at most [`LOCKS_HEAD`]
+/// bytes each are joined, one per PID and kind that the walk did not
+/// already name. The whole takes [`HOLDERS_BUDGET`] and a read's last
+/// line at most; what is not reached by then is not named.
 #[must_use]
 pub fn lock_holders(dir: &File) -> Vec<(u32, bool)> {
+    lock_holders_by(dir, std::time::Instant::now() + HOLDERS_BUDGET)
+}
+
+/// [`lock_holders`], done by `deadline`: the `fdinfo` walk stops at three
+/// quarters of the time left, the reads of `/proc/locks` at `deadline`.
+pub(crate) fn lock_holders_by(dir: &File, deadline: std::time::Instant) -> Vec<(u32, bool)> {
+    let start = std::time::Instant::now();
     let Ok(m) = dir.metadata() else {
         return Vec::new();
     };
@@ -435,20 +482,184 @@ pub fn lock_holders(dir: &File) -> Vec<(u32, bool)> {
         nix::sys::stat::minor(m.dev()),
         m.ino()
     );
-    let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
-        return Vec::new();
+    let walk = holders_by_fdinfo(
+        &want,
+        start + deadline.saturating_duration_since(start) * 3 / 4,
+    );
+    let mut found = walk.found;
+    let named: HashSet<(u32, bool)> = found.iter().copied().collect();
+    let mut others = HashSet::new();
+    for size in LOCKS_READS {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(locks) = File::open("/proc/locks") else {
+            break;
+        };
+        let lines = flocks_in(
+            io::BufReader::with_capacity(size, locks),
+            &want,
+            LOCKS_HEAD,
+            deadline,
+        );
+        join_uncovered(&lines, &walk.covered, &named, &mut others, deadline);
+    }
+    found.extend(others);
+    found.sort_unstable();
+    found
+}
+
+/// Adds to `others` each of `lines` (holders from `/proc/locks`) whose PID
+/// the walk did not cover and that `named` (what the walk named) does not
+/// hold, stopping at `deadline`; `others` keeps one per PID and kind.
+pub(crate) fn join_uncovered(
+    lines: &[(u32, bool)],
+    covered: &HashSet<u32>,
+    named: &HashSet<(u32, bool)>,
+    others: &mut HashSet<(u32, bool)>,
+    deadline: std::time::Instant,
+) {
+    for h in lines {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if !covered.contains(&h.0) && !named.contains(h) {
+            others.insert(*h);
+        }
+    }
+}
+
+/// The `flock`s on `want` among the lines of `locks` (the text of
+/// `/proc/locks`), reading at most `cap` bytes and stopping at `deadline`.
+pub(crate) fn flocks_in(
+    locks: impl io::BufRead,
+    want: &str,
+    cap: u64,
+    deadline: std::time::Instant,
+) -> Vec<(u32, bool)> {
+    let mut locks = locks.take(cap);
+    let mut line = String::new();
+    let mut out = Vec::new();
+    while std::time::Instant::now() < deadline {
+        line.clear();
+        match locks.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => out.extend(flock_of(&line, want)),
+        }
+    }
+    out
+}
+
+/// The holder and kind of `line`'s lock, if it is a `flock` on `want`
+/// (`MAJ:MIN:INO`). The line is one of `/proc/locks` or the part after
+/// `lock:` of one of `fdinfo`'s: `N: FLOCK ADVISORY WRITE PID MAJ:MIN:INO 0
+/// EOF`; a waiter's line has `->` after the number.
+fn flock_of(line: &str, want: &str) -> Option<(u32, bool)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    (f.len() >= 6 && f[1] == "FLOCK" && f[5] == want)
+        .then(|| f[4].parse().ok().map(|pid| (pid, f[3] == "WRITE")))
+        .flatten()
+}
+
+/// What [`holders_by_fdinfo`] found.
+#[derive(Debug, Default)]
+pub(crate) struct FdinfoWalk {
+    /// One entry per lock: its holder and whether it is exclusive.
+    pub found: Vec<(u32, bool)>,
+    /// The processes whose every descriptor was read.
+    pub covered: HashSet<u32>,
+}
+
+/// The `flock`s on `want` (`MAJ:MIN:INO`) in the `fdinfo` of every
+/// descriptor of every process whose descriptors this one may read, one
+/// entry per lock, this process's own first, until `deadline`.
+///
+/// A lock shows in each descriptor of the open file it was taken through
+/// (a `dup`, or a child's copy after `fork`), and two locks of one process
+/// through two opens of the directory print the same line, so lines alike
+/// are told apart by `kcmp(KCMP_FILE)`: the same open file is the same
+/// lock. When `kcmp` cannot say (a process gone meanwhile), they are taken
+/// as one, so a holder is not named twice. A process that ends during the
+/// walk, or a lock dropped during it, is not counted; one taken during it
+/// may be. A process is covered only when each of its descriptors was read
+/// or had gone; one refused, or not reached by `deadline`, is not.
+/// Reading another process's `fdinfo`, and `kcmp`, pass the kernel's
+/// ptrace read check, so from inside a run the observer guards, the
+/// processes outside it are refused (and counted as `GD_PTRACE`
+/// refusals) and so not covered.
+pub(crate) fn holders_by_fdinfo(want: &str, deadline: std::time::Instant) -> FdinfoWalk {
+    // (holder, exclusive, a process with a descriptor of it, that descriptor)
+    let mut locks: Vec<(u32, bool, i32, i32)> = Vec::new();
+    let mut covered = HashSet::new();
+    let me = i32::try_from(std::process::id()).unwrap_or(0);
+    let others = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let pids = std::iter::once(me).chain(
+        others
+            .filter_map(|p| p.file_name().to_str().and_then(|n| n.parse::<i32>().ok()))
+            .filter(|p| *p != me),
+    );
+    'procs: for pid in pids {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fdinfo")) else {
+            continue;
+        };
+        for e in fds {
+            if std::time::Instant::now() >= deadline {
+                break 'procs;
+            }
+            let Ok(e) = e else {
+                continue 'procs;
+            };
+            let Some(fd) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+                continue;
+            };
+            let mut head = Vec::new();
+            match File::open(e.path()).and_then(|f| f.take(FDINFO_HEAD).read_to_end(&mut head)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => continue 'procs,
+            }
+            for (holder, exclusive) in String::from_utf8_lossy(&head)
+                .lines()
+                .filter_map(|l| l.strip_prefix("lock:"))
+                .filter_map(|l| flock_of(l, want))
+            {
+                let known = locks.iter().any(|&(h, x, p2, fd2)| {
+                    h == holder && x == exclusive && same_open_file(pid, fd, p2, fd2)
+                });
+                if !known {
+                    locks.push((holder, exclusive, pid, fd));
+                }
+            }
+        }
+        covered.insert(pid.unsigned_abs());
+    }
+    FdinfoWalk {
+        found: locks.into_iter().map(|(h, x, _, _)| (h, x)).collect(),
+        covered,
+    }
+}
+
+/// Whether descriptor `fd1` of process `p1` and `fd2` of `p2` are the
+/// same open file, by `kcmp(KCMP_FILE)`; also when `kcmp` fails.
+fn same_open_file(p1: i32, fd1: i32, p2: i32, fd2: i32) -> bool {
+    const KCMP_FILE: libc::c_int = 0;
+    // SAFETY: kcmp reads only its integer arguments and touches no memory
+    // of this process.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_kcmp,
+            libc::pid_t::from(p1),
+            libc::pid_t::from(p2),
+            KCMP_FILE,
+            libc::c_ulong::from(fd1.unsigned_abs()),
+            libc::c_ulong::from(fd2.unsigned_abs()),
+        )
     };
-    locks
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            // `N: FLOCK ADVISORY WRITE PID MAJ:MIN:INO 0 EOF`; a waiter's
-            // line has `->` after the number.
-            (f.len() >= 6 && f[1] == "FLOCK" && f[5] == want)
-                .then(|| f[4].parse().ok().map(|pid| (pid, f[3] == "WRITE")))
-                .flatten()
-        })
-        .collect()
+    // 0: the same; 1, 2, 3: not; -1: kcmp could not say.
+    !matches!(r, 1..=3)
 }
 
 /// Names the holders of a lock for a message: each PID with its command
