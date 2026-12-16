@@ -895,9 +895,10 @@ pub struct HostileReport {
     pub vmm_host_ids: Option<(u32, u32)>,
     /// What the VMM's jail saw when it checked its own restrictions, as
     /// the VMM's own IDs, just before the VMM ran: a file made in the vsock
-    /// directory refused by Landlock, and `TUNSETPERSIST` refused by the
-    /// filter (`landlock EACCES tunsetpersist EPERM`). The jail starts no
-    /// VMM otherwise.
+    /// directory, a TCP bind and a UDP connect refused by Landlock, and
+    /// `TUNSETPERSIST`, `PR_SET_PDEATHSIG` and an x32 call refused by the
+    /// filter ([`crate::vmm_jail::CHECKED`]). The jail starts no VMM
+    /// otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vmm_jail_checked: Option<String>,
     /// Firecracker's version.
@@ -1674,6 +1675,8 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
                 gid: crate::identity::INNER,
                 entries: &s.entries,
                 test_pause: None,
+                #[cfg(feature = "test-plants")]
+                test_weaken: None,
             };
             match with_serial(&serial_w, || {
                 gated.start_vmm(&spec, Path::new("/firecracker"), &args)

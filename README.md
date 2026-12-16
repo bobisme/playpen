@@ -1676,7 +1676,7 @@ a run would get on this host.
 
 | Host | Kernel | `/dev/kvm` | Result |
 | --- | --- | --- | --- |
-| Arch Linux, AMD Ryzen Threadripper 9970X | 7.3.8-arch1-1 | `0666 root:kvm` | `qualify --profile hostile-preview` passed all 10 rows in 28 cases |
+| Arch Linux, AMD Ryzen Threadripper 9970X | 7.3.8-arch1-1 | `0666 root:kvm` | `qualify --profile hostile-preview` passed all 10 rows (28 cases at `7f58295`, 30 at `5926cc6` and `d713cb6`) |
 
 On 2026-12-15 the release bundle of `7f58295` (built by
 `packaging/build-release.sh` from a clean checkout of that commit) was
@@ -1701,6 +1701,18 @@ under a flood; a Python package built and tested in the guest; and
 PLANTS-refused (the binary is no test build). Each row but HOST-kvm has a
 planted fault, which failed it. The qualify report and the logs are kept
 outside the repository; plan §14.18 names the test behind each check.
+
+On 2026-12-16 the bundle of `5926cc6` passed the same profile, now 30
+cases: NET-01 also reads the guest's own errno for each refused try and
+plants a run with no approval, the workload row compares the archive's
+whole member list and plants a foreign member, and the VMM's jail checks
+six of its restrictions from inside (Landlock's file and network rules,
+and the filter's `TUNSETPERSIST`, `PR_SET_PDEATHSIG` and x32 rules). Its
+guest images were installed by its own `install-guest`. So was the
+bundle of `d713cb6`, which passed it too: from that commit on, the jail's
+test weakening exists only in a test build, and `build-release.sh` fails
+a binary that holds it. Neither is the release candidate whose digests
+follow.
 
 ### Artifact digests
 
@@ -1738,9 +1750,11 @@ Not covered, and not claimed:
   replace it to reach their receiver;
 - a measurement from outside the run of the vsock channel's and the output
   flood's bounds (the rows read the run's own counts);
-- for the installed binary, the VMM's Landlock network rules and scopes and
-  the filter's x32 and `PR_SET_PDEATHSIG` rules, which the jail's own check
-  does not probe; `tests/vmm_jail.rs` shows them on a source build only;
+- for the installed binary, the VMM's Landlock scopes, which the jail's own
+  check does not probe; `tests/vmm_jail.rs` shows them on a source build
+  only. The release candidate of `7f58295` above also predates the check's
+  probes of the Landlock network rules and of the filter's x32 and
+  `PR_SET_PDEATHSIG` rules;
 - the kernel and host tool versions in qualify's report, which does not
   record them (they are given above);
 - workloads but Python: no Rust, Node or shell toolchain is in the image.

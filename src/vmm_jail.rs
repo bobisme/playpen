@@ -48,6 +48,11 @@
 //!   un-persist a TAP nor clear or change its parent-death signal, and
 //!   refuses the x32 call range ([`crate::seccomp::tunsetpersist_program`]); the VMM adds its own
 //!   filters after it;
+//! - checks its own restrictions ([`self_check`]): a file in the vsock
+//!   directory, a TCP bind and a UDP connect each refused by Landlock, and
+//!   `TUNSETPERSIST`, `PR_SET_PDEATHSIG` and an x32 call each refused by
+//!   the filter. Neither the domain nor the filter can be read from
+//!   outside, so the report carries what this check saw ([`CHECKED`]);
 //! - opens each [`Access::Device`] entry for reading and writing and closes
 //!   it again: a VMM that cannot open `/dev/kvm` under its identity fails
 //!   here with the errno ([`JailError::Device`]), before the program runs;
@@ -71,6 +76,7 @@ use nix::mount::{MntFlags, MsFlags, mount, umount2};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::prctl;
 use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, SockaddrIn, socket};
 use nix::sys::stat::Mode;
 use nix::sys::statvfs::{FsFlags, statvfs};
 use nix::sys::wait::{WaitStatus, waitpid};
@@ -207,6 +213,30 @@ pub struct Spec<'a> {
     /// `None` outside the tests.
     #[doc(hidden)]
     pub test_pause: Option<std::time::Duration>,
+    /// Test plant: one restriction V leaves out or aims at nothing, so a
+    /// test can show that V's check of its restrictions ([`self_check`])
+    /// then starts no VMM (bn-35mn). Only in a build with the `test-plants`
+    /// feature: the release has neither the field nor the code that acts
+    /// on it. `None` outside the tests.
+    #[cfg(feature = "test-plants")]
+    #[doc(hidden)]
+    pub test_weaken: Option<Weaken>,
+}
+
+/// A restriction a test plant takes from V ([`Spec::test_weaken`]). Only
+/// in a build with the `test-plants` feature.
+#[cfg(feature = "test-plants")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weaken {
+    /// No Landlock domain.
+    NoLandlock,
+    /// A Landlock domain that handles no TCP or UDP right.
+    NoNetworkRules,
+    /// A Landlock domain that handles TCP but no UDP right.
+    NoUdpRules,
+    /// The filter without one of its rules.
+    Filter(crate::seccomp::VmmRule),
 }
 
 /// A running jail.
@@ -217,8 +247,8 @@ pub struct Jailed {
     /// V, the VMM, as the caller's PID namespace numbers it.
     pub vmm: Pid,
     /// What V's check of its own restrictions saw, just before the program
-    /// ran ([`self_check`]): `landlock EACCES tunsetpersist EPERM`, or
-    /// `landlock none …` for a spec with no vsock directory.
+    /// ran ([`self_check`]): [`CHECKED`], or the same with `landlock none`
+    /// for a spec with no vsock directory.
     pub checked: String,
 }
 
@@ -603,8 +633,13 @@ fn vmm(
         .iter()
         .map(|e| (e.target.clone(), e.access.rights()))
         .collect();
-    crate::landlock::restrict_vmm(&rules).map_err(|e| err("Landlock", e))?;
-    let filter = crate::seccomp::tunsetpersist_program()?;
+    #[cfg(not(feature = "test-plants"))]
+    let filter = {
+        crate::landlock::restrict_vmm(&rules).map_err(|e| err("Landlock", e))?;
+        crate::seccomp::tunsetpersist_program()?
+    };
+    #[cfg(feature = "test-plants")]
+    let filter = weakened_restrictions(spec.test_weaken, &rules)?;
     crate::seccomp::install(&filter).map_err(|e| err("seccomp", e))?;
     self_check(spec.entries, status)?;
     open_devices(spec.entries, status)?;
@@ -613,18 +648,71 @@ fn vmm(
     Err(err(&format!("exec {}", program.to_string_lossy()), e))
 }
 
+/// A test build's V restrictions (bn-35mn): Landlock's domain, applied,
+/// and the filter to install, each without what `weaken` names. With
+/// `None`, what a release applies.
+#[cfg(feature = "test-plants")]
+fn weakened_restrictions(
+    weaken: Option<Weaken>,
+    rules: &[(PathBuf, u64)],
+) -> Result<Vec<crate::seccomp::Insn>, String> {
+    match weaken {
+        Some(Weaken::NoLandlock) => {}
+        Some(w @ (Weaken::NoNetworkRules | Weaken::NoUdpRules)) => {
+            let (fs, net, scoped) = crate::landlock::VMM_HANDLED;
+            let net = if w == Weaken::NoUdpRules {
+                net & !crate::landlock::ACCESS_NET_UDP
+            } else {
+                0
+            };
+            crate::landlock::restrict_vmm_handling(rules, (fs, net, scoped))
+                .map_err(|e| err("Landlock", e))?;
+        }
+        Some(Weaken::Filter(_)) | None => {
+            crate::landlock::restrict_vmm(rules).map_err(|e| err("Landlock", e))?;
+        }
+    }
+    let filter = crate::seccomp::tunsetpersist_program()?;
+    match weaken {
+        Some(Weaken::Filter(rule)) => crate::seccomp::without_rule(filter, rule),
+        _ => Ok(filter),
+    }
+}
+
 /// What the self-check makes in the vsock directory, if Landlock lets it.
 const LANDLOCK_PROBE: &str = ".playpen-landlock-probe";
 
+/// What [`self_check`] reports after `landlock …` when each other probe
+/// was refused as it must be.
+const PROBES: &str =
+    "tcp-bind EACCES udp-connect EACCES tunsetpersist EPERM pdeathsig EPERM x32 ENOSYS";
+
+/// [`Jailed::checked`] of a jail with a vsock directory whose
+/// restrictions all held.
+pub const CHECKED: &str = "landlock EACCES tcp-bind EACCES udp-connect EACCES tunsetpersist EPERM pdeathsig EPERM x32 ENOSYS";
+
 /// V's check of its own restrictions, once both are in place and before
-/// the program runs (bn-3ngg, Mythos F4; S16 C09 and C12): a regular file
-/// made in the vsock directory, which V's own IDs may write to, must be
-/// refused by the Landlock domain (`EACCES`), and `TUNSETPERSIST` must be
-/// refused by the filter (`EPERM`). The ioctl goes to the status pipe,
-/// which no TUN driver serves: without the filter the kernel answers
-/// `ENOTTY`, so the probe changes nothing either way. Anything else, a
-/// file made included (it is removed), refuses the VMM. Writes
-/// `checked …` for [`started`], which takes no VMM without it.
+/// the program runs (bn-3ngg, Mythos F4; S16 C09 and C12; bn-35mn). Each
+/// probe must be refused, with this errno:
+///
+/// - a regular file made in the vsock directory, which V's own IDs may
+///   write to: Landlock's file rules (`EACCES`);
+/// - a TCP socket bound to port 0, and a UDP socket connected to
+///   192.0.2.1 port 9: Landlock's network rules (`EACCES`; the jail takes
+///   ABI 10, which handles both, so a correct jail always refuses them).
+///   Without the rules the bind succeeds and the connect gets
+///   `ENETUNREACH` or succeeds; neither sends a packet;
+/// - `ioctl(TUNSETPERSIST)` on the status pipe, which no TUN driver serves:
+///   the filter (`EPERM`; without it the kernel answers `ENOTTY`);
+/// - `prctl(PR_SET_PDEATHSIG, SIGKILL)`: the filter (`EPERM`; without it
+///   the call sets the signal V already has);
+/// - an x32 `getpid`: the filter's x32 rule (`ENOSYS`). A kernel without
+///   x32 answers `ENOSYS` itself, so there the probe cannot see the rule,
+///   and has nothing to miss.
+///
+/// None of them changes anything either way. Anything else, a file made
+/// included (it is removed), refuses the VMM. Writes `checked …` for
+/// [`started`], which takes no VMM without it.
 fn self_check(entries: &[Entry], status: &OwnedFd) -> Result<(), String> {
     let landlock = match entries.iter().find(|e| e.access == Access::Sockets) {
         None => "none",
@@ -662,21 +750,87 @@ fn self_check(entries: &[Entry], status: &OwnedFd) -> Result<(), String> {
             }
         }
     };
+    network_refused(
+        "a TCP bind to port 0",
+        SockType::Stream,
+        SockaddrIn::new(0, 0, 0, 0, 0),
+        true,
+    )?;
+    network_refused(
+        "a UDP connect to 192.0.2.1 port 9",
+        SockType::Datagram,
+        SockaddrIn::new(192, 0, 2, 1, 9),
+        false,
+    )?;
     // SAFETY: an ioctl with an integer argument on a descriptor V owns.
     let r = unsafe { libc::ioctl(status.as_raw_fd(), libc::TUNSETPERSIST as _, 0) };
-    let e = Errno::last();
-    if r != -1 || e != Errno::EPERM {
-        return Err(err(
+    filter_refused("TUNSETPERSIST", r.into(), Errno::last(), Errno::EPERM)?;
+    // SAFETY: prctl with an int option and a signal number; V's signal is
+    // SIGKILL already, so where it is not refused it changes nothing.
+    let r = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+    filter_refused("PR_SET_PDEATHSIG", r.into(), Errno::last(), Errno::EPERM)?;
+    x32_refused()?;
+    write_line(status, &format!("checked landlock {landlock} {PROBES}"));
+    Ok(())
+}
+
+/// The probe of Landlock's network rules: a socket of `ty`, bound to `to`
+/// (`bind`) or connected to it, must get `EACCES`.
+fn network_refused(what: &str, ty: SockType, to: SockaddrIn, bind: bool) -> Result<(), String> {
+    let fd = socket(AddressFamily::Inet, ty, SockFlag::SOCK_CLOEXEC, None).map_err(|e| {
+        err(
             "check the restrictions",
-            format!(
-                "TUNSETPERSIST was not refused by the filter: it returned {r} ({e}), not EPERM"
-            ),
-        ));
+            format!("cannot make a socket for {what}: {e}"),
+        )
+    })?;
+    let got = if bind {
+        nix::sys::socket::bind(fd.as_raw_fd(), &to)
+    } else {
+        nix::sys::socket::connect(fd.as_raw_fd(), &to)
+    };
+    drop(fd);
+    match got {
+        Err(Errno::EACCES) => Ok(()),
+        Ok(()) => Err(err(
+            "check the restrictions",
+            format!("{what} was allowed: no Landlock network rule holds the VMM"),
+        )),
+        Err(e) => Err(err(
+            "check the restrictions",
+            format!("{what} gave {e}, where Landlock refuses with EACCES"),
+        )),
     }
-    write_line(
-        status,
-        &format!("checked landlock {landlock} tunsetpersist EPERM"),
-    );
+}
+
+/// A probe of the filter returned `r` with `e`; it must be refused with
+/// `want`.
+fn filter_refused(what: &str, r: i64, e: Errno, want: Errno) -> Result<(), String> {
+    match (r, e) {
+        (-1, e) if e == want => Ok(()),
+        (-1, e) => Err(err(
+            "check the restrictions",
+            format!("{what} was not refused by the filter: it gave {e}, not {want:?}"),
+        )),
+        (r, _) => Err(err(
+            "check the restrictions",
+            format!("{what} was not refused by the filter: it returned {r}, not {want:?}"),
+        )),
+    }
+}
+
+/// The probe of the filter's x32 rule: an x32 `getpid` must get `ENOSYS`.
+#[cfg(target_arch = "x86_64")]
+fn x32_refused() -> Result<(), String> {
+    const X32_BIT: libc::c_long = 0x4000_0000;
+    // SAFETY: getpid takes no argument and changes nothing.
+    let r = unsafe { libc::syscall(X32_BIT | libc::SYS_getpid) };
+    filter_refused("an x32 getpid", r, Errno::last(), Errno::ENOSYS)
+}
+
+/// No x32 outside x86_64; the jail does not run there either
+/// ([`crate::seccomp::tunsetpersist_program`]).
+#[cfg(not(target_arch = "x86_64"))]
+fn x32_refused() -> Result<(), String> {
     Ok(())
 }
 
@@ -1027,6 +1181,13 @@ fn caller_identity(uid: u32, gid: u32, proc_self: OwnedFd) -> Result<(), String>
 mod tests {
     use super::*;
 
+    /// What a jail whose restrictions all held reports is the Landlock
+    /// file probe and every other probe, in order (bn-35mn).
+    #[test]
+    fn the_check_of_a_full_jail_names_every_probe() {
+        assert_eq!(CHECKED, format!("landlock EACCES {PROBES}"));
+    }
+
     fn entry(source: &str, target: &str, access: Access) -> Entry {
         Entry {
             source: source.into(),
@@ -1043,6 +1204,8 @@ mod tests {
             identity: Identity::Subordinate,
             entries,
             test_pause: None,
+            #[cfg(feature = "test-plants")]
+            test_weaken: None,
         }
     }
 

@@ -127,6 +127,17 @@ for plant in writable-input keep-vsock-dir kill-vmm unreadable-proc unreadable-m
     *) die "the built playpen did not refuse the test plant $plant: $said" ;;
     esac
 done
+# Nor can a release weaken the VMM's jail: Spec::test_weaken, Weaken, the
+# code that acts on them and seccomp::without_rule exist only in a build
+# with the test-plants feature (bn-35mn). No environment reaches them, so
+# look for them in the binary itself: their symbols, and the error only
+# without_rule gives. A release of 5926cc67, which had them, holds
+# without_rule, VmmRule and that error.
+for mark in without_rule weakened_restrictions VmmRule Weaken 'the filter has no '; do
+    if grep -a -q -F -- "$mark" "$stage/playpen"; then
+        die "the built playpen holds the jail's test weakening: it names '$mark'"
+    fi
+done
 
 tarball=$out/$name.tar.gz
 tar --create --directory="$tmp/stage" --sort=name --format=gnu \

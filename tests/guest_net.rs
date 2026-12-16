@@ -795,6 +795,8 @@ fn full(probe: &Path, nft: &Path) -> Result<(), String> {
         gid: VMM_ID,
         entries: &entries,
         test_pause: None,
+        #[cfg(feature = "test-plants")]
+        test_weaken: None,
     };
     let command = [OsString::from("/probe"), OsString::from("attach=tap0")];
     let changes = carrier_changes(&ip_tap());
@@ -851,6 +853,8 @@ fn vmmfirst(probe: &Path, nft: &Path) -> Result<(), String> {
         gid: VMM_ID,
         entries: &entries,
         test_pause: None,
+        #[cfg(feature = "test-plants")]
+        test_weaken: None,
     };
     let listeners = Listeners::open()?;
     let command = [OsString::from("/probe"), OsString::from("send=tap0")];

@@ -813,6 +813,8 @@ mod tests {
             gid,
             entries: &[],
             test_pause: None,
+            #[cfg(feature = "test-plants")]
+            test_weaken: None,
         }
     }
 

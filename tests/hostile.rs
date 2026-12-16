@@ -18,6 +18,7 @@
     reason = "test code may print with the std macros"
 )]
 
+use std::collections::BTreeSet;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
@@ -1687,6 +1688,52 @@ fn running(args: &[&str]) -> usize {
         .count()
 }
 
+/// The names in `dir`, or none when it cannot be read.
+fn names_in(dir: &Path) -> BTreeSet<String> {
+    std::fs::read_dir(dir).map_or_else(
+        |_| BTreeSet::new(),
+        |d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        },
+    )
+}
+
+/// What the run of launcher `pid` made among `now`: the names not in
+/// `before` that are named `PID-…`, as a run names its directory
+/// (`src/hostile.rs` `RunDirs::make`). Another process's run, made in the
+/// same window, is never this run's, so the case can run beside other
+/// hostile runs (review R7 of the bn-3ngg recheck).
+fn made_by(now: &BTreeSet<String>, pid: u32, before: &BTreeSet<String>) -> Vec<String> {
+    let prefix = format!("{pid}-");
+    now.difference(before)
+        .filter(|n| n.starts_with(&prefix))
+        .cloned()
+        .collect()
+}
+
+/// Another process's run directory, made while this case ran, is not
+/// this run's, nor is one whose name only starts with the same digits; a
+/// new one named for its own launcher is (review R7).
+#[test]
+fn a_run_owns_only_the_new_names_of_its_own_launcher() {
+    let set =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(|n| (*n).to_owned()).collect() };
+    let before = set(&["111-000000001", "222-000000002"]);
+    let now = set(&[
+        "111-000000001",
+        "222-000000002",
+        "333-000000003",
+        "1111-000000004",
+        "111x",
+    ]);
+    assert_eq!(made_by(&now, 111, &before), Vec::<String>::new());
+    let now = set(&["111-000000001", "111-000000005", "333-000000003"]);
+    assert_eq!(made_by(&now, 111, &before), ["111-000000005"]);
+    assert_eq!(made_by(&now, 333, &before), ["333-000000003"]);
+}
+
 /// A runtime directory too long for the vsock socket paths (107 bytes) is
 /// refused before any of the run's directories is made.
 #[test]
@@ -1700,11 +1747,8 @@ fn a_runtime_directory_too_long_for_the_sockets_is_refused_leaving_nothing() {
     std::fs::create_dir(&runtime).expect("rt");
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let runs = cache_home().join("playpen/hostile");
-    let before: Vec<_> = std::fs::read_dir(&runs).map_or_else(
-        |_| Vec::new(),
-        |d| d.flatten().map(|e| e.file_name()).collect(),
-    );
-    let out = playpen(
+    let before = names_in(&runs);
+    let child = playpen(
         &dir,
         &[
             "--experimental-hostile-preview",
@@ -1716,19 +1760,20 @@ fn a_runtime_directory_too_long_for_the_sockets_is_refused_leaving_nothing() {
         None,
     )
     .env("XDG_RUNTIME_DIR", &runtime)
-    .output()
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
     .expect("playpen");
+    let pid = child.id();
+    let out = child.wait_with_output().expect("playpen");
     assert_eq!(out.status.code(), Some(1), "{}", show(&out));
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("over the 107"),
         "{}",
         show(&out)
     );
-    let after: Vec<_> = std::fs::read_dir(&runs).map_or_else(
-        |_| Vec::new(),
-        |d| d.flatten().map(|e| e.file_name()).collect(),
-    );
-    assert_eq!(before, after, "a run directory was left");
+    let left = made_by(&names_in(&runs), pid, &before);
+    assert!(left.is_empty(), "a run directory was left: {left:?}");
     assert_eq!(
         std::fs::read_dir(&runtime).expect("rt").count(),
         0,

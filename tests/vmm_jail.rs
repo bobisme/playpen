@@ -40,6 +40,10 @@ use std::time::Duration;
 
 use sha2::Digest as _;
 
+#[cfg(feature = "test-plants")]
+use playpen::seccomp::VmmRule;
+#[cfg(feature = "test-plants")]
+use playpen::vmm_jail::Weaken;
 use playpen::vmm_jail::{Access, Entry, Spec};
 
 /// The VMM's user and group ID in the run's user namespace (S16's).
@@ -55,46 +59,53 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// One case: `Err` says what was wrong.
 type Case = fn(&Host) -> Result<(), String>;
 
+/// The cases, by name.
+const CASES: [(&str, Case); 10] = [
+    (
+        "the_vmm_has_its_id_no_groups_no_capabilities_its_root_its_leaf_and_pid_1",
+        identity_root_leaf_and_pid,
+    ),
+    (
+        "a_caller_mapped_vmm_has_the_callers_ids_and_groups_and_no_capability_in_the_same_jail",
+        caller_mapped_identity,
+    ),
+    (
+        "landlock_refuses_a_file_in_the_vsock_directory_and_allows_a_socket",
+        landlock_in_the_vsock_directory,
+    ),
+    (
+        "tunsetpersist_is_refused_and_the_tap_stays",
+        tunsetpersist_is_refused,
+    ),
+    (
+        "a_jail_missing_one_restriction_starts_no_vmm",
+        a_weaker_jail_starts_no_vmm,
+    ),
+    (
+        "a_vmm_whose_keeper_ended_during_setup_never_runs",
+        keeper_death_during_setup,
+    ),
+    (
+        "a_crashing_vmm_hands_no_core_to_the_host",
+        crash_dumps_no_core,
+    ),
+    (
+        "a_vmm_cannot_clear_its_parent_death_signal_and_dies_with_its_keeper",
+        pdeathsig_is_kept,
+    ),
+    ("the_leaf_dies_with_the_caller", caller_death_kills_the_leaf),
+    (
+        "every_firecracker_thread_has_the_jail_filter_and_its_own",
+        firecracker_threads,
+    ),
+];
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("supervisor") {
         std::process::exit(supervisor(&args[1..]));
     }
-    let cases: [(&str, Case); 9] = [
-        (
-            "the_vmm_has_its_id_no_groups_no_capabilities_its_root_its_leaf_and_pid_1",
-            identity_root_leaf_and_pid,
-        ),
-        (
-            "a_caller_mapped_vmm_has_the_callers_ids_and_groups_and_no_capability_in_the_same_jail",
-            caller_mapped_identity,
-        ),
-        (
-            "landlock_refuses_a_file_in_the_vsock_directory_and_allows_a_socket",
-            landlock_in_the_vsock_directory,
-        ),
-        (
-            "tunsetpersist_is_refused_and_the_tap_stays",
-            tunsetpersist_is_refused,
-        ),
-        (
-            "a_vmm_whose_keeper_ended_during_setup_never_runs",
-            keeper_death_during_setup,
-        ),
-        (
-            "a_crashing_vmm_hands_no_core_to_the_host",
-            crash_dumps_no_core,
-        ),
-        (
-            "a_vmm_cannot_clear_its_parent_death_signal_and_dies_with_its_keeper",
-            pdeathsig_is_kept,
-        ),
-        ("the_leaf_dies_with_the_caller", caller_death_kills_the_leaf),
-        (
-            "every_firecracker_thread_has_the_jail_filter_and_its_own",
-            firecracker_threads,
-        ),
-    ];
+    let cases = CASES;
     if args.iter().any(|a| a == "--list") {
         for (name, _) in cases {
             println!("{name}: test");
@@ -828,7 +839,7 @@ fn landlock_in_the_vsock_directory(host: &Host) -> Result<(), String> {
         ("PROBE mksock ", "created removed=true"),
         // The jail's own check before the program ran: it starts no VMM
         // without both refusals.
-        ("SUP checked ", "landlock EACCES tunsetpersist EPERM"),
+        ("SUP checked ", playpen::vmm_jail::CHECKED),
         // No UDP port is granted (Landlock ABI 10).
         ("PROBE udp ", "socket=ok sendto errno=13 connect errno=13"),
         // Read by the supervisor after the probe ended.
@@ -857,7 +868,7 @@ fn tunsetpersist_is_refused(host: &Host) -> Result<(), String> {
     for (key, want) in [
         ("SUP tap_before ", "present"),
         ("PROBE tun ", "attached TUNSETPERSIST rc=-1 errno=1"),
-        ("SUP checked ", "landlock EACCES tunsetpersist EPERM"),
+        ("SUP checked ", playpen::vmm_jail::CHECKED),
         // x32's ioctl reaches the same driver; this kernel has x32
         // (CONFIG_X86_X32_ABI), so ENOSYS here is the filter's.
         ("PROBE tun_x32 ", "TUNSETPERSIST rc=-1 errno=38"),
@@ -868,6 +879,107 @@ fn tunsetpersist_is_refused(host: &Host) -> Result<(), String> {
         expect(line(key) == want, || {
             format!("{key}{:?}, expected {want:?}\n{all}", line(key))
         })?;
+    }
+    Ok(())
+}
+
+/// The jail's test plants (bn-35mn): the supervisor's mode, the
+/// restriction V goes without, and what V's own check must then say. Only
+/// a build with the `test-plants` feature has them.
+#[cfg(feature = "test-plants")]
+const WEAKENINGS: [(&str, Weaken, &str); 6] = [
+    (
+        "weaken-no-landlock",
+        Weaken::NoLandlock,
+        "a file could be made in the vsock directory",
+    ),
+    (
+        "weaken-no-network-rules",
+        Weaken::NoNetworkRules,
+        "a TCP bind to port 0 was allowed: no Landlock network rule holds the VMM",
+    ),
+    (
+        "weaken-no-udp-rules",
+        Weaken::NoUdpRules,
+        "a UDP connect to 192.0.2.1 port 9 gave ENETUNREACH",
+    ),
+    (
+        "weaken-no-tunsetpersist",
+        Weaken::Filter(VmmRule::Tunsetpersist),
+        "TUNSETPERSIST was not refused by the filter: it gave ENOTTY",
+    ),
+    (
+        "weaken-no-pdeathsig",
+        Weaken::Filter(VmmRule::Pdeathsig),
+        "PR_SET_PDEATHSIG was not refused by the filter: it returned 0,",
+    ),
+    (
+        "weaken-no-x32",
+        Weaken::Filter(VmmRule::X32),
+        "an x32 getpid was not refused by the filter: it returned 1,",
+    ),
+];
+
+/// Whether this kernel runs x32 calls: an x32 `getpid` from this process,
+/// which has no filter.
+#[cfg(feature = "test-plants")]
+fn kernel_has_x32() -> bool {
+    // SAFETY: getpid takes no argument and changes nothing.
+    unsafe { libc::syscall(0x4000_0000 | libc::SYS_getpid) >= 0 }
+}
+
+/// C09 and C12's planted negatives, and the other probes of the jail's
+/// check (bn-35mn): a jail without its Landlock domain, with a domain that
+/// handles no network right or no UDP right, or with a filter that misses
+/// `TUNSETPERSIST`, `PR_SET_PDEATHSIG` or the x32 range, refuses to start
+/// the VMM, naming what its check found; the program never runs, and
+/// nothing is left in the vsock directory or the leaf. The full jail's
+/// report is [`playpen::vmm_jail::CHECKED`] (the Landlock and
+/// `TUNSETPERSIST` cases). It needs a build with `--features test-plants`,
+/// as `tests/hostile.rs`'s plant cases do: no other build can weaken the
+/// jail.
+#[cfg(not(feature = "test-plants"))]
+fn a_weaker_jail_starts_no_vmm(_host: &Host) -> Result<(), String> {
+    Err("SKIPPED: needs a build with --features test-plants".into())
+}
+
+#[cfg(feature = "test-plants")]
+fn a_weaker_jail_starts_no_vmm(host: &Host) -> Result<(), String> {
+    for (mode, _, why) in WEAKENINGS {
+        if mode == "weaken-no-x32" && !kernel_has_x32() {
+            println!("NOTE {mode}: this kernel runs no x32 call, so there is no rule to miss");
+            continue;
+        }
+        let mut run = Run::launch(host, mode, mode, &host.probe, &["id"])?;
+        drop(run.child.stdin.take());
+        let lines = run.finish()?;
+        let all = lines.join("\n");
+        let line = |p: &str| {
+            lines
+                .iter()
+                .find_map(|l| l.strip_prefix(p))
+                .unwrap_or("missing")
+        };
+        expect(line("SUP spawn_error ").contains(why), || {
+            format!(
+                "{mode}: SUP spawn_error {:?}, not {why:?}\n{all}",
+                line("SUP spawn_error ")
+            )
+        })?;
+        expect(!lines.iter().any(|l| l.starts_with("PROBE")), || {
+            format!("{mode}: the probe ran\n{all}")
+        })?;
+        expect(line("SUP vsock_entries ").is_empty(), || {
+            format!("{mode}: the vsock directory holds something\n{all}")
+        })?;
+        expect(line("SUP leaf_procs_after ") == "0", || {
+            format!("{mode}: the leaf is not empty\n{all}")
+        })?;
+        let left = processes_of(host.vmm_uid);
+        expect(left.is_empty(), || {
+            format!("{mode}: processes of the VMM's ID left: {left:?}\n{all}")
+        })?;
+        println!("{mode}: refused: {}", line("SUP spawn_error "));
     }
     Ok(())
 }
@@ -1639,6 +1751,15 @@ fn entries_for(
     Ok((program, entries))
 }
 
+/// The jail's test plant a supervisor `mode` names.
+#[cfg(feature = "test-plants")]
+fn weaken_mode(mode: &str) -> Option<Weaken> {
+    WEAKENINGS
+        .iter()
+        .find(|(m, _, _)| *m == mode)
+        .map(|(_, w, _)| *w)
+}
+
 fn supervise(args: &[String]) -> Result<(), String> {
     let [scratch, probe, mode, probe_args @ ..] = args else {
         return Err(
@@ -1674,6 +1795,8 @@ fn supervise(args: &[String]) -> Result<(), String> {
         entries: &entries,
         // Time for the test to end K while V is in the window.
         test_pause: (mode == "killkeeper").then(|| Duration::from_secs(3)),
+        #[cfg(feature = "test-plants")]
+        test_weaken: weaken_mode(mode),
     };
     let mut command = vec![OsString::from(program)];
     command.extend(probe_args.iter().map(OsString::from));
@@ -1687,7 +1810,9 @@ fn supervise(args: &[String]) -> Result<(), String> {
         None
     };
     match playpen::vmm_jail::spawn(&spec, Path::new(program), &command) {
-        Err(e) if mode == "killkeeper" => println!("SUP spawn_error {e}"),
+        Err(e) if mode == "killkeeper" || mode.starts_with("weaken-") => {
+            println!("SUP spawn_error {e}");
+        }
         Err(e) => return Err(e.into()),
         Ok(jailed) => {
             println!("SUP checked {}", jailed.checked);

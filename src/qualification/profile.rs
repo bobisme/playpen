@@ -285,9 +285,10 @@ const HOSTILE_ROWS: &[Row] = &[
     },
     Row {
         id: "NET-01-ipv4",
-        claim: "a hostile guest reaches a receiver outside the run only at the approved IPv4 address, ports and protocols: an unapproved port, a neighbouring address on the approved ports, and the other protocol on each approved port are refused and in the drop set; IPv6 is not assessed",
+        claim: "a hostile guest reaches a receiver outside the run only at the approved IPv4 address, ports and protocols: an unapproved port, a neighbouring address on the approved ports, and the other protocol on each approved port are refused (the guest's TCP tries get the gate's EHOSTUNREACH) and in the drop set; IPv6 is not assessed",
         cases: &[
             hostile("net01_ipv4_tcp_and_udp_reach_only_the_approved_receiver_ports"),
+            hostile("net01_plant_no_approval_fails_the_row"),
             hostile("net01_plant_the_refused_ports_granted_fail_the_row"),
             hostile(
                 "net01_plant_the_neighbour_address_and_the_other_protocol_granted_fail_the_row",
@@ -346,7 +347,7 @@ const HOSTILE_ROWS: &[Row] = &[
     },
     Row {
         id: "S16-jail-teardown",
-        claim: "the VMM runs jailed (its own IDs, no capabilities, no_new_privs, seccomp, a read-only root of the listed files, its own cgroup; Landlock refusing a file in its vsock directory and the filter refusing TUNSETPERSIST, as the jail's own check reports them) and the run leaves no process, directory, mount or scope",
+        claim: "the VMM runs jailed (its own IDs, no capabilities, no_new_privs, seccomp, a read-only root of the listed files, its own cgroup; Landlock refusing a file in its vsock directory, a TCP bind and a UDP connect, and the filter refusing TUNSETPERSIST, PR_SET_PDEATHSIG and an x32 call, as the jail's own check reports them) and the run leaves no process, directory, mount or scope",
         cases: &[
             hostile("s16_the_vmm_runs_jailed_and_the_run_leaves_nothing"),
             hostile("s16_plant_the_checks_fail_on_an_unjailed_process_of_the_run"),
@@ -366,10 +367,11 @@ const HOSTILE_ROWS: &[Row] = &[
     },
     Row {
         id: "WORKLOAD-python",
-        claim: "a real non-Ward workload, a Python package's build and unit tests from the image, runs in the guest and its archive comes back intact",
+        claim: "a real non-Ward workload, a Python package's build and unit tests from the image, runs in the guest and its archive comes back intact, holding exactly what zipapp made of the input",
         cases: &[
             hostile("workload_a_python_package_builds_and_its_tests_pass_in_the_guest"),
             hostile("workload_plant_a_failing_unit_test_fails_the_row"),
+            hostile("workload_plant_a_foreign_member_in_the_archive_fails_the_row"),
         ],
         pending: None,
         prerequisites: &[],
@@ -1529,6 +1531,17 @@ fn annotate_workload(stdout: &str, name: &str, result: &mut (CaseStatus, String)
     }
 }
 
+/// How many lines of a failed case's output its detail keeps from the
+/// panic on, and how many of its last lines after them.
+const DETAIL_HEAD: usize = 40;
+const DETAIL_TAIL: usize = 12;
+
+/// A failed case's captured output, as its detail: the lines from the
+/// panic on ([`DETAIL_HEAD`] at most: the assertion's message, which names
+/// every failure), and the last [`DETAIL_TAIL`] lines, with what lies
+/// between cut and counted. Without a panic line, the last lines alone
+/// (review R5 of the bn-3ngg recheck: the last 12 alone had cut the first
+/// failures of a long message).
 fn failure_detail(sections: &[(String, Vec<String>)], name: &str) -> String {
     let body: Vec<&str> = sections
         .iter()
@@ -1537,10 +1550,22 @@ fn failure_detail(sections: &[(String, Vec<String>)], name: &str) -> String {
         .filter(|l| !l.trim().is_empty())
         .collect();
     if body.is_empty() {
-        "failed".into()
-    } else {
-        body[body.len().saturating_sub(12)..].join("\n")
+        return "failed".into();
     }
+    let tail = body.len().saturating_sub(DETAIL_TAIL);
+    let Some(panic) = body.iter().position(|l| l.contains("panicked at")) else {
+        return body[tail..].join("\n");
+    };
+    let head_end = (panic + DETAIL_HEAD).min(body.len());
+    if head_end >= tail {
+        return body[panic..].join("\n");
+    }
+    format!(
+        "{}\n[{} lines cut]\n{}",
+        body[panic..head_end].join("\n"),
+        tail - head_end,
+        body[tail..].join("\n")
+    )
 }
 
 /// Why the tests cannot run from the source: the advice type and message.
@@ -2783,8 +2808,12 @@ fn advise_pending(rows: &[RowResult], advice: &mut Vec<Value>) {
 
 /// What the driver record says the tests did not run as given: from HEAD
 /// rather than a modified working tree, and with the caller's `PLAYPEN_*`
-/// variables ([`playpen_environment`]).
-fn driver_advice(driver: &Value, advice: &mut Vec<Value>) {
+/// variables ([`playpen_environment`]). The hostile-preview profile's runs
+/// replace `PLAYPEN_PASTA` with their case's own wrapper around the pasta
+/// in a fixed system directory (`tests/hostile_qualify.rs`), so there the
+/// advice says it was replaced, not used (review R6 of the bn-3ngg
+/// recheck).
+fn driver_advice(profile: Profile, driver: &Value, advice: &mut Vec<Value>) {
     if driver["modified"] == true {
         push_advice(
             advice,
@@ -2803,18 +2832,31 @@ fn driver_advice(driver: &Value, advice: &mut Vec<Value>) {
     if vars.is_empty() {
         return;
     }
-    let named: Vec<String> = vars
-        .iter()
-        .map(|(n, v)| format!("{n}={}", v.as_str().unwrap_or_default()))
-        .collect();
-    push_advice(
-        advice,
-        "environment-overrides",
-        &format!(
+    let replaced = |n: &str| profile == Profile::HostilePreview && n == "PLAYPEN_PASTA";
+    let named = |keep: bool| -> Vec<String> {
+        vars.iter()
+            .filter(|(n, _)| replaced(n) != keep)
+            .map(|(n, v)| format!("{n}={}", v.as_str().unwrap_or_default()))
+            .collect()
+    };
+    let (used, replaced) = (named(true), named(false));
+    let mut message = String::new();
+    if !used.is_empty() {
+        let _ = write!(
+            message,
             "the tests ran with the caller's {}: the result holds with those tools and settings, not with the ones playpen finds by itself",
-            named.join(", ")
-        ),
-    );
+            used.join(", ")
+        );
+    }
+    if !replaced.is_empty() {
+        let _ = write!(
+            message,
+            "{}the caller's {} was recorded, but every hostile run of this profile replaced it with its case's own wrapper around the pasta in /usr/bin, /usr/sbin, /bin, /sbin or /usr/local/bin, so the runs did not use it",
+            if message.is_empty() { "" } else { "; " },
+            replaced.join(", ")
+        );
+    }
+    push_advice(advice, "environment-overrides", &message);
 }
 
 fn push_advice(advice: &mut Vec<Value>, kind: &str, message: &str) {
@@ -2910,7 +2952,7 @@ pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format
     );
     drop(export);
     drop(mirror);
-    driver_advice(&driver, &mut advice);
+    driver_advice(profile, &driver, &mut advice);
     let statuses: Vec<RowStatus> = rows.iter().map(|r| r.status).collect();
     let ok = profile_ok(selection.status, &statuses);
     advise_pending(&rows, &mut advice);
@@ -3083,10 +3125,11 @@ fn print_text(
 mod tests {
     use super::{
         BuildLock, CaseResult, CaseStatus, HOSTILE_ROWS, NATIVE_ROWS, Profile, RowStatus,
-        SELECTION_CHECK, TestLabel, classify, confirm_selection, profile_ok, row_descriptor,
-        row_status, safe_path, test_label,
+        SELECTION_CHECK, TestLabel, classify, confirm_selection, driver_advice, failure_detail,
+        profile_ok, row_descriptor, row_status, safe_path, test_label,
     };
     use proptest::prelude::*;
+    use serde_json::{Value, json};
     use std::path::Path;
     use std::time::Duration;
 
@@ -3206,6 +3249,101 @@ mod tests {
             assert!(!row.cases.contains(&SELECTION_CHECK), "{}", row.id);
         }
         assert_eq!(Profile::Native.rows().len(), NATIVE_ROWS.len());
+    }
+
+    /// A failed case's detail keeps its whole failure message from the
+    /// panic on, however much the test printed after it, and the last
+    /// lines, with the count of what was cut between (review R5 of the
+    /// bn-3ngg recheck: the last 12 lines alone had cut NET-01's first
+    /// failures under a plant).
+    #[test]
+    fn a_failed_case_keeps_its_whole_failure_message() {
+        let mut body: Vec<String> = vec![
+            "receiver: printed before".into(),
+            "thread 't' (1) panicked at tests/hostile_qualify.rs:1:5:".into(),
+            "NET-01 failed:".into(),
+        ];
+        body.extend((0..5).map(|i| format!("- failure {i}")));
+        body.extend((0..60).map(|i| format!("stderr line {i}")));
+        let d = failure_detail(&[("t".to_owned(), body)], "t");
+        assert!(d.starts_with("thread 't' (1) panicked at"), "{d}");
+        assert!(d.contains("\nNET-01 failed:\n"), "{d}");
+        for i in 0..5 {
+            assert!(d.contains(&format!("- failure {i}\n")), "{d}");
+        }
+        // 68 lines: 40 from the panic (indexes 1 to 40, the last stderr
+        // line 32), then the last 12 (from index 56, stderr line 48).
+        assert!(
+            d.contains("stderr line 32\n[15 lines cut]\nstderr line 48\n"),
+            "{d}"
+        );
+        assert!(d.ends_with("stderr line 59"), "{d}");
+        assert!(!d.contains("printed before"), "{d}");
+        // Short output: everything from the panic on, nothing cut.
+        let short = ["a", "x panicked at y", "b"].map(String::from).to_vec();
+        assert_eq!(
+            failure_detail(&[("t".to_owned(), short)], "t"),
+            "x panicked at y\nb"
+        );
+        // No panic line: the last 12 lines.
+        let plain: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
+        let want: Vec<String> = (8..20).map(|i| format!("l{i}")).collect();
+        assert_eq!(
+            failure_detail(&[("t".to_owned(), plain)], "t"),
+            want.join("\n")
+        );
+        assert_eq!(failure_detail(&[], "t"), "failed");
+    }
+
+    /// The environment-overrides advice names what the tests ran with,
+    /// but says of `PLAYPEN_PASTA` in the hostile-preview profile that its
+    /// runs replaced it (review R6 of the bn-3ngg recheck). The suite's
+    /// `run` sets it for every run it starts; its other two `playpen run`
+    /// calls take a plant the release refuses, or an unknown one, and
+    /// start nothing.
+    #[test]
+    fn the_overrides_advice_says_the_hostile_runs_replace_pasta() {
+        const SOURCE: &str = include_str!("../../tests/hostile_qualify.rs");
+        assert_eq!(
+            SOURCE
+                .matches(r#".env("PLAYPEN_PASTA", pasta_wrapper(dir))"#)
+                .count(),
+            1
+        );
+        let advise = |profile, env: Value| {
+            let mut a = Vec::new();
+            driver_advice(profile, &json!({ "environment": env }), &mut a);
+            assert_eq!(a.len(), 1, "{a:?}");
+            assert_eq!(a[0]["type"], "environment-overrides");
+            a[0]["message"].as_str().unwrap_or_default().to_owned()
+        };
+        let both = json!({"PLAYPEN_NFT": "/opt/nft", "PLAYPEN_PASTA": "/tmp/pasta"});
+        let m = advise(Profile::HostilePreview, both.clone());
+        assert!(
+            m.starts_with("the tests ran with the caller's PLAYPEN_NFT=/opt/nft: the result holds"),
+            "{m}"
+        );
+        assert!(
+            m.contains("; the caller's PLAYPEN_PASTA=/tmp/pasta was recorded, but every hostile run of this profile replaced it"),
+            "{m}"
+        );
+        let m = advise(
+            Profile::HostilePreview,
+            json!({"PLAYPEN_PASTA": "/tmp/pasta"}),
+        );
+        assert!(
+            m.starts_with("the caller's PLAYPEN_PASTA=/tmp/pasta was recorded"),
+            "{m}"
+        );
+        assert!(!m.contains("ran with"), "{m}");
+        let m = advise(Profile::Native, both);
+        assert!(
+            m.starts_with(
+                "the tests ran with the caller's PLAYPEN_NFT=/opt/nft, PLAYPEN_PASTA=/tmp/pasta: the result holds"
+            ),
+            "{m}"
+        );
+        assert!(!m.contains("replaced"), "{m}");
     }
 
     /// Every `PLAYPEN_*` variable of the caller, and nothing else, is what

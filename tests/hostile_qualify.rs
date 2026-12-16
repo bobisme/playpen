@@ -703,6 +703,13 @@ struct Seen {
     /// When the launcher was seen stopped from here, and let go.
     held_at: Option<f64>,
     released_at: Option<f64>,
+    /// The run's own directories, read as the VMM was: in the runtime
+    /// directory and in the cache's run directory. The teardown check
+    /// reads these two places.
+    runtime_dirs: BTreeSet<PathBuf>,
+    cache_dirs: BTreeSet<PathBuf>,
+    /// The directory [`During::LookPlantCacheDir`] made.
+    planted_dir: Option<PathBuf>,
 }
 
 /// What to do once the VMM runs.
@@ -710,6 +717,10 @@ struct Seen {
 enum During {
     /// Read the VMM and the scope.
     Look,
+    /// Read, then make a directory named as the run's own in the cache's
+    /// run directory: S16's plant of the teardown check, a run that leaves
+    /// its cache directory behind (bn-35mn).
+    LookPlantCacheDir,
     /// Read, then SIGKILL Firecracker from here.
     KillVmm,
     /// Read, then, 2 s on, SIGKILL the run's receiver (its `rcv` leaf)
@@ -999,6 +1010,8 @@ fn look_while_running(pid: u32, art: &Path, child: &mut Child, seen: &mut Seen) 
             }
             seen.mounts = mounts_naming(&scope, &[art]);
             seen.launcher = Some(look_at_vmm(pid));
+            seen.runtime_dirs = entries(&runtime_dir(), &format!("playpen-hostile-{pid}-"));
+            seen.cache_dirs = entries(&cache_runs_dir(), &format!("{pid}-"));
             seen.scope = Some(scope);
             seen.vmm = Some(vmm);
             break;
@@ -1018,6 +1031,11 @@ fn act(during: During, pid: u32, stream_reads: Option<&Path>, seen: &mut Seen) {
             let fc = nix::unistd::Pid::from_raw(i32::try_from(v.pid).expect("pid"));
             seen.killed_at = Some(now());
             let _ = nix::sys::signal::kill(fc, nix::sys::signal::Signal::SIGKILL);
+        }
+        (During::LookPlantCacheDir, Some(_)) => {
+            let dir = cache_runs_dir().join(format!("{pid}-planted-by-qualify"));
+            std::fs::create_dir(&dir).expect("the planted cache directory");
+            seen.planted_dir = Some(dir);
         }
         (During::KillReceiver, Some(_)) => {
             std::thread::sleep(Duration::from_secs(2));
@@ -1571,14 +1589,27 @@ print("udp sent", flush=True)
 }
 
 /// NET-01's gate evidence: every refused try in the drop set by address,
-/// protocol and port, and the report's allowed destinations equal to the
-/// grants given.
+/// protocol and port, neither approved try in it, and the report's allowed
+/// destinations equal to the grants approved.
 fn net01_gate_failures(r: &Run, p: Ports, grants: &[String]) -> Vec<String> {
     let mut f = Vec::new();
     let dropped = r.report["dropped"]["destinations"]
         .as_array()
         .cloned()
         .unwrap_or_default();
+    for (what, proto, port) in [
+        ("the approved TCP port", "tcp", p.tcp_ok),
+        ("the approved UDP port", "udp", p.udp_ok),
+    ] {
+        if dropped
+            .iter()
+            .any(|d| d["address"] == HOST && d["protocol"] == proto && d["port"] == u64::from(port))
+        {
+            f.push(format!(
+                "the drop set holds {what} ({HOST} {proto} port {port}): {dropped:?}"
+            ));
+        }
+    }
     for (what, addr, proto, port) in [
         ("the unapproved TCP port", HOST, "tcp", p.tcp_refused),
         ("the unapproved UDP port", HOST, "udp", p.udp_refused),
@@ -1626,17 +1657,46 @@ fn net01_gate_failures(r: &Run, p: Ports, grants: &[String]) -> Vec<String> {
     granted.sort();
     if allowed != granted {
         f.push(format!(
-            "the report's allowed destinations {allowed:?} are not the grants given {granted:?}"
+            "the report's allowed destinations {allowed:?} are not the grants approved {granted:?}"
         ));
     }
     f
 }
 
+/// NET-01's evidence from the guest (review R3 of the bn-3ngg recheck):
+/// each refused TCP try ended with errno 113 (`EHOSTUNREACH`, the gate's
+/// reject). A try the gate let through ends otherwise: it reaches a
+/// listener, or pasta resets it (111) where none listens, as for the
+/// neighbour. This does not rest on playpen's own report.
+fn net01_guest_failures(stdout: &str) -> Vec<String> {
+    let mut f = Vec::new();
+    for (label, what) in [
+        ("tcp refused ", "the unapproved TCP port"),
+        (
+            "tcp neighbour ",
+            "the neighbour address on the approved TCP port",
+        ),
+        ("tcp to the udp port ", "the port approved for UDP only"),
+    ] {
+        let got = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(label))
+            .map(str::trim);
+        if got != Some("113") {
+            f.push(format!(
+                "the guest's TCP try to {what} ended {got:?}, not errno 113 (EHOSTUNREACH, the gate's reject)"
+            ));
+        }
+    }
+    f
+}
+
 /// NET-01's check: what the receiver got (the approved tries, and none of
-/// the refused ones its listeners can see), the gate's counters, every
-/// refused try in the drop set by address, protocol and port, the report's
-/// allowed destinations equal to `grants`, the IPv6 claim, the run's end
-/// and its teardown.
+/// the refused ones its listeners can see), the guest's errno for each
+/// refused TCP try, the gate's counters, every refused try in the drop set
+/// by address, protocol and port and neither approved one, the report's
+/// allowed destinations equal to `grants` (the row's approval), the IPv6
+/// claim, the run's end and its teardown.
 fn net01_failures(r: &Run, rcv: &Received, p: Ports, grants: &[String]) -> Vec<String> {
     let mut f = selection_failures(r);
     let tcp = rcv.status["tcp"].as_array().cloned().unwrap_or_default();
@@ -1681,6 +1741,7 @@ fn net01_failures(r: &Run, rcv: &Received, p: Ports, grants: &[String]) -> Vec<S
             "the guest did not get the approved reply: {stdout}"
         ));
     }
+    f.extend(net01_guest_failures(&stdout));
     f.extend(receiver_failures(rcv));
     let hostile = &r.report["hostile"];
     if r.out.status.code() != Some(0) || r.report["outcome"] != "ran" {
@@ -1713,10 +1774,13 @@ fn net01_failures(r: &Run, rcv: &Received, p: Ports, grants: &[String]) -> Vec<S
     f
 }
 
-/// What NET-01's plant cases grant beyond the approved ports.
+/// What NET-01's plant cases grant in place of the row's approval.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Net01Plant {
     None,
+    /// No grant for the approved ports (S16's `no-approved`): the run's
+    /// only grant is one to an address nothing serves.
+    NoApproval,
     /// The refused ports of [`HOST`] granted too.
     RefusedPorts,
     /// [`NEIGHBOUR`] granted on the approved ports, and each approved port
@@ -1729,12 +1793,15 @@ fn net01(plant: Net01Plant) -> (Vec<String>, Run, Received) {
     let rcv = Receiver::start(&dir, false);
     let p = rcv.ports;
     let job = net01_job(p);
-    let mut allow = vec![
+    // The row's approval; every case is judged by it.
+    let approved = vec![
         format!("{HOST}:{}/tcp", p.tcp_ok),
         format!("{HOST}:{}/udp", p.udp_ok),
     ];
+    let mut allow = approved.clone();
     match plant {
         Net01Plant::None => {}
+        Net01Plant::NoApproval => allow.clear(),
         Net01Plant::RefusedPorts => {
             allow.push(format!("{HOST}:{}/tcp", p.tcp_refused));
             allow.push(format!("{HOST}:{}/udp", p.udp_refused));
@@ -1754,7 +1821,7 @@ fn net01(plant: Net01Plant) -> (Vec<String>, Run, Received) {
     let r = run(&dir, &args, None, During::Nothing, None);
     let got = rcv.stop();
     println!("{}", receiver_line(&got));
-    (net01_failures(&r, &got, p, &allow), r, got)
+    (net01_failures(&r, &got, p, &approved), r, got)
 }
 
 /// NET-01: the guest's TCP connection and UDP datagrams to the approved
@@ -1772,7 +1839,8 @@ fn net01_ipv4_tcp_and_udp_reach_only_the_approved_receiver_ports() {
 }
 
 /// NET-01's plant: the refused ports granted too. The receiver gets them,
-/// and the row fails.
+/// the guest's TCP try is not refused, the report's allowed destinations
+/// are more than the approval, and the row fails.
 #[test]
 fn net01_plant_the_refused_ports_granted_fail_the_row() {
     require_host();
@@ -1780,6 +1848,35 @@ fn net01_plant_the_refused_ports_granted_fail_the_row() {
     let (f, r, _) = net01(Net01Plant::RefusedPorts);
     assert_caught("NET-01", &f, "tcp_refused was reached", &r);
     assert_caught("NET-01", &f, "udp_refused was reached", &r);
+    assert_caught(
+        "NET-01",
+        &f,
+        "the guest's TCP try to the unapproved TCP port ended Some(\"reached\")",
+        &r,
+    );
+    assert_caught("NET-01", &f, "are not the grants approved", &r);
+}
+
+/// NET-01's plant of S16's C04 (`no-approved`): the approved ports left
+/// out of the grants. The guest's first try is refused, the receiver gets
+/// nothing, the gate drops the approved TCP try and counts no grant, and
+/// the row fails.
+#[test]
+fn net01_plant_no_approval_fails_the_row() {
+    require_host();
+    let _one = lock();
+    let (f, r, _) = net01(Net01Plant::NoApproval);
+    assert_vm_started("NET-01", &r);
+    for why in [
+        "the approved TCP port did not get exactly one connection",
+        "the approved UDP port got no datagram",
+        "the guest did not get the approved reply",
+        "the drop set holds the approved TCP port",
+        "the TCP grant's counter is",
+        "are not the grants approved",
+    ] {
+        assert_caught("NET-01", &f, why, &r);
+    }
 }
 
 /// NET-01's address and protocol plant: the neighbour address granted on
@@ -1797,6 +1894,9 @@ fn net01_plant_the_neighbour_address_and_the_other_protocol_granted_fail_the_row
         "the drop set does not hold the neighbour address on the approved UDP port",
         "TCP to the port approved for UDP only was reached",
         "UDP to the port approved for TCP only was reached",
+        "the guest's TCP try to the neighbour address on the approved TCP port ended",
+        "the guest's TCP try to the port approved for UDP only ended Some(\"reached\")",
+        "are not the grants approved",
     ] {
         assert_caught("NET-01", &f, why, &r);
     }
@@ -2990,20 +3090,45 @@ fn operator_uid() -> u32 {
     nix::unistd::getuid().as_raw()
 }
 
+/// What the jail's check of its own restrictions must report: each probe
+/// refused, with its errno. Written out here, not taken from playpen, so a
+/// probe dropped from the jail fails the row.
+const JAIL_CHECKED: &str = "landlock EACCES tcp-bind EACCES udp-connect EACCES tunsetpersist EPERM pdeathsig EPERM x32 ENOSYS";
+
 /// What the jail's check of its own restrictions reported, from inside the
 /// VMM's jail as the VMM's IDs, after Landlock and the filter and before
-/// the VMM ran (C12: Landlock refuses a regular file in the vsock
-/// directory; C09: the filter refuses `TUNSETPERSIST`). Neither can be read
-/// from outside the jail: this kernel shows no Landlock domain in `/proc`,
-/// and the filter's program is not readable without `CAP_SYS_ADMIN`.
+/// the VMM ran. C12: Landlock refuses a regular file in the vsock
+/// directory, a TCP bind and a UDP connect; C09: the filter refuses
+/// `TUNSETPERSIST`, and `PR_SET_PDEATHSIG` and the x32 range too (bn-35mn).
+/// Neither can be read from outside the jail: this kernel shows no Landlock
+/// domain in `/proc`, and the filter's program is not readable without
+/// `CAP_SYS_ADMIN`.
 fn jail_check_failures(report: &Value) -> Vec<String> {
-    let want = "landlock EACCES tunsetpersist EPERM";
     match report["hostile"]["vmm_jail_checked"].as_str() {
-        Some(c) if c == want => Vec::new(),
+        Some(c) if c == JAIL_CHECKED => Vec::new(),
         other => vec![format!(
-            "the jail's check of its restrictions reported {other:?}, not {want:?}"
+            "the jail's check of its restrictions reported {other:?}, not {JAIL_CHECKED:?}"
         )],
     }
+}
+
+/// The run's own directories were where the teardown check looks for them
+/// while it ran, so that check cannot pass by looking elsewhere.
+fn own_dirs_failures(seen: &Seen) -> Vec<String> {
+    let mut f = Vec::new();
+    if seen.runtime_dirs.is_empty() {
+        f.push(format!(
+            "no directory of the run was seen in the runtime directory {} while it ran",
+            runtime_dir().display()
+        ));
+    }
+    if seen.cache_dirs.is_empty() {
+        f.push(format!(
+            "no directory of the run was seen in the cache's run directory {} while it ran",
+            cache_runs_dir().display()
+        ));
+    }
+    f
 }
 
 /// S16's identity, jail and teardown checks (C09, C11 to C14): the VMM as
@@ -3024,6 +3149,7 @@ fn s16_the_vmm_runs_jailed_and_the_run_leaves_nothing() {
     );
     let mut f = selection_failures(&r);
     f.extend(jail_check_failures(&r.report));
+    f.extend(own_dirs_failures(&r.seen));
     println!(
         "S16: the jail's own check: {}",
         r.report["hostile"]["vmm_jail_checked"]
@@ -3060,7 +3186,13 @@ fn s16_the_vmm_runs_jailed_and_the_run_leaves_nothing() {
 
 /// S16's plant: the same checks on the run's launcher, which is not jailed
 /// (the operator's ID and groups, no seccomp, a PID in the host's
-/// namespace), fail. The jail's own plants are in `tests/vmm_jail.rs`.
+/// namespace), fail. So do the check of the jail's own report given a
+/// report without it, or without any one probe, the check of the run's own
+/// directories given a run seen with none, and the teardown check of a run
+/// whose cache directory is left (one named as the run's own, made in the
+/// cache's run directory while it ran, and removed here after). A jail
+/// that misses a restriction refuses the VMM: `tests/vmm_jail.rs`
+/// `a_jail_missing_one_restriction_starts_no_vmm`.
 #[test]
 fn s16_plant_the_checks_fail_on_an_unjailed_process_of_the_run() {
     require_host();
@@ -3070,9 +3202,55 @@ fn s16_plant_the_checks_fail_on_an_unjailed_process_of_the_run() {
         &dir,
         &["--", "python3", "-c", LOOK_JOB],
         None,
-        During::Look,
+        During::LookPlantCacheDir,
         None,
     );
+    // The teardown check, on the left directory; then it goes.
+    let planted = r.seen.planted_dir.clone();
+    let f = teardown_failures(&r);
+    if let Some(d) = &planted {
+        let _ = std::fs::remove_dir(d);
+    }
+    let planted = planted.expect("the plant made its directory while the VMM ran");
+    assert_caught(
+        "S16 teardown",
+        &f,
+        &format!("the run left in the cache's run directory: [{planted:?}]"),
+        &r,
+    );
+    // The jail's own check: none reported, none for Landlock's file rule,
+    // or one probe missing.
+    let report = |c: Value| json!({"hostile": {"vmm_jail_checked": c}});
+    let f = jail_check_failures(&report(Value::Null));
+    assert_caught("S16 jail", &f, "reported None", &r);
+    let none = JAIL_CHECKED.replacen("landlock EACCES", "landlock none", 1);
+    let f = jail_check_failures(&report(json!(none)));
+    assert_caught("S16 jail", &f, "landlock none", &r);
+    let words: Vec<&str> = JAIL_CHECKED.split(' ').collect();
+    for pair in words.chunks(2) {
+        let without: Vec<&str> = words
+            .chunks(2)
+            .filter(|p| p != &pair)
+            .flatten()
+            .copied()
+            .collect();
+        let f = jail_check_failures(&report(json!(without.join(" "))));
+        assert_caught(
+            "S16 jail",
+            &f,
+            "the jail's check of its restrictions reported",
+            &r,
+        );
+    }
+    // The run's own directories, as if seen nowhere.
+    let blind = Seen {
+        runtime_dirs: BTreeSet::new(),
+        cache_dirs: BTreeSet::new(),
+        ..r.seen.clone()
+    };
+    let f = own_dirs_failures(&blind);
+    assert_caught("S16 teardown", &f, "in the runtime directory", &r);
+    assert_caught("S16 teardown", &f, "in the cache's run directory", &r);
     let uid = r.report["hostile"]["vmm_host_ids"][0]
         .as_u64()
         .and_then(|u| u32::try_from(u).ok());
@@ -3153,10 +3331,35 @@ print("archive", r.returncode, r.stdout.strip(), flush=True)
 sys.exit(t.returncode or r.returncode or (0 if ok else 3))
 "#;
 
+/// The workload's foreign-member plant (S16's `foreign-archive`): after
+/// zipapp built the archive, the guest adds a member to it, before playpen
+/// exports it, so the guest's claim for the export matches what the host
+/// measures.
+const WORKLOAD_FOREIGN: &str = r#"
+import zipfile
+with zipfile.ZipFile("/tmp/calc.pyz", "a") as z:
+    z.writestr("calc/extra.py", "print('not from the input')\n")
+print("planted a foreign member", flush=True)
+"#;
+
+/// What zipapp writes as the archive's `__main__.py` for `calc.cli:main`.
+const WORKLOAD_MAIN: &str = "# -*- coding: utf-8 -*-\nimport calc.cli\ncalc.cli.main()\n";
+
+/// The workload's plants.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkloadPlant {
+    None,
+    /// One unit test made to fail.
+    FailingTest,
+    /// A member added to the archive after zipapp built it.
+    ForeignMember,
+}
+
 /// The workload row's check: the run ended as the guest's tests did, with
-/// both exports verified by the host; the archive's members, read here,
-/// are the input's sources byte for byte; the guest's test log (a claim)
-/// names three tests and OK.
+/// both exports verified by the host; the archive, read here, holds
+/// exactly the `calc` directory, the input's three sources byte for byte
+/// and zipapp's `__main__.py`, and nothing else (S16 C02); the guest's
+/// test log (a claim) names three tests and OK.
 fn workload_failures(r: &Run, ws: &Path, art: &Path) -> Vec<String> {
     let mut f = selection_failures(r);
     let h = &r.report["hostile"];
@@ -3183,16 +3386,30 @@ fn workload_failures(r: &Run, ws: &Path, art: &Path) -> Vec<String> {
     if h["exports"].as_array().map(Vec::len) != Some(2) {
         f.push(format!("the exports are {}", h["exports"]));
     }
-    let members = Command::new(PYTHON)
+    let read = Command::new(PYTHON)
         .args([
             "-I",
             "-c",
-            "import json, sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); print(json.dumps({i.filename: z.read(i).decode('latin-1') for i in z.infolist() if i.file_size < 65536 and len(z.infolist()) < 64}))",
+            "import json, sys, zipfile; z = zipfile.ZipFile(sys.argv[1]); l = z.infolist(); print(json.dumps({'names': sorted(i.filename for i in l[:64]), 'files': {i.filename: z.read(i).decode('latin-1') for i in l[:64] if i.file_size < 65536}}))",
         ])
         .arg(art.join("exports/0.bin"))
         .output()
         .expect("python3");
-    let members: Value = serde_json::from_slice(&members.stdout).unwrap_or(Value::Null);
+    let archive: Value = serde_json::from_slice(&read.stdout).unwrap_or(Value::Null);
+    let members = &archive["files"];
+    let want_names = json!([
+        "__main__.py",
+        "calc/",
+        "calc/__init__.py",
+        "calc/cli.py",
+        "calc/ops.py"
+    ]);
+    if archive["names"] != want_names {
+        f.push(format!(
+            "the archive's members are {}, not {want_names}",
+            archive["names"]
+        ));
+    }
     for name in ["calc/__init__.py", "calc/ops.py", "calc/cli.py"] {
         let want = std::fs::read_to_string(ws.join("pkg").join(name)).unwrap_or_default();
         if members[name] != want.as_str() {
@@ -3201,6 +3418,12 @@ fn workload_failures(r: &Run, ws: &Path, art: &Path) -> Vec<String> {
                 members[name]
             ));
         }
+    }
+    if members["__main__.py"] != WORKLOAD_MAIN {
+        f.push(format!(
+            "the archive's __main__.py is not zipapp's: {}",
+            members["__main__.py"]
+        ));
     }
     let log = std::fs::read_to_string(art.join("exports/1.bin")).unwrap_or_default();
     if !log.contains("Ran 3 tests") || !log.trim_end().ends_with("OK") {
@@ -3217,10 +3440,18 @@ fn workload_failures(r: &Run, ws: &Path, art: &Path) -> Vec<String> {
 }
 
 /// The row's failures, the run, and the guest's test log as exported.
-fn workload(failing: bool) -> (Vec<String>, Run, String) {
+fn workload(plant: WorkloadPlant) -> (Vec<String>, Run, String) {
     let dir = scratch("workload");
     let ws = dir.join("ws");
-    workload_tree(&ws, failing);
+    workload_tree(&ws, plant == WorkloadPlant::FailingTest);
+    let job = if plant == WorkloadPlant::ForeignMember {
+        let (body, end) = WORKLOAD_JOB
+            .rsplit_once("r = subprocess.run(")
+            .expect("the job runs the archive");
+        format!("{body}{WORKLOAD_FOREIGN}r = subprocess.run({end}")
+    } else {
+        WORKLOAD_JOB.to_owned()
+    };
     let r = run(
         &dir,
         &[
@@ -3233,7 +3464,7 @@ fn workload(failing: bool) -> (Vec<String>, Run, String) {
             "--",
             "python3",
             "-c",
-            WORKLOAD_JOB,
+            &job,
         ],
         None,
         During::Nothing,
@@ -3250,7 +3481,7 @@ fn workload(failing: bool) -> (Vec<String>, Run, String) {
 fn workload_a_python_package_builds_and_its_tests_pass_in_the_guest() {
     require_host();
     let _one = lock();
-    let (f, r, _) = workload(false);
+    let (f, r, _) = workload(WorkloadPlant::None);
     println!(
         "workload: {}",
         String::from_utf8_lossy(&r.out.stdout).trim()
@@ -3264,7 +3495,7 @@ fn workload_a_python_package_builds_and_its_tests_pass_in_the_guest() {
 fn workload_plant_a_failing_unit_test_fails_the_row() {
     require_host();
     let _one = lock();
-    let (f, r, log) = workload(true);
+    let (f, r, log) = workload(WorkloadPlant::FailingTest);
     // The planted test ran in the guest and failed there: not a run that
     // never started (Mythos F5).
     assert_vm_started("WORKLOAD", &r);
@@ -3275,6 +3506,33 @@ fn workload_plant_a_failing_unit_test_fails_the_row() {
     );
     assert_caught("WORKLOAD", &f, "the workload did not pass", &r);
     assert_caught("WORKLOAD", &f, "does not say 3 tests OK", &r);
+}
+
+/// The workload's plant of S16's C02 (`foreign-archive`): a member added to
+/// the archive in the guest after zipapp built it. The guest's claim
+/// matches the host's measure, the archive runs and the tests pass, so
+/// only the host's reading of the members fails the row.
+#[test]
+fn workload_plant_a_foreign_member_in_the_archive_fails_the_row() {
+    require_host();
+    let _one = lock();
+    let (f, r, _) = workload(WorkloadPlant::ForeignMember);
+    assert_vm_started("WORKLOAD", &r);
+    let stdout = String::from_utf8_lossy(&r.out.stdout);
+    assert!(
+        stdout.contains("planted a foreign member") && stdout.contains("archive 0 calc 5 20"),
+        "the guest did not plant the member and run the archive: {stdout}\n{}",
+        show(&r)
+    );
+    assert_caught("WORKLOAD", &f, "the archive's members are", &r);
+    assert_caught("WORKLOAD", &f, "calc/extra.py", &r);
+    assert!(
+        !f.iter().any(|x| x.contains("is not verified by the host")
+            || x.contains("did not pass")
+            || x.contains("3 tests OK")),
+        "the plant failed the row for another reason too: {f:?}\n{}",
+        show(&r)
+    );
 }
 
 /// Unit tests of the suite's own helpers, not qualify cases: qualify runs

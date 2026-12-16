@@ -506,6 +506,47 @@ pub fn tunsetpersist_program() -> Result<Vec<Insn>, String> {
     ])
 }
 
+/// A rule of [`tunsetpersist_program`] that a test plant aims at nothing
+/// (bn-35mn): the jail's own check must then refuse the VMM. Only in a
+/// build with the `test-plants` feature (and this module's unit tests): the
+/// release has no way to weaken its filter.
+#[cfg(any(test, feature = "test-plants"))]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VmmRule {
+    /// `ioctl(TUNSETPERSIST)`.
+    Tunsetpersist,
+    /// `prctl(PR_SET_PDEATHSIG)`.
+    Pdeathsig,
+    /// The x32 call range.
+    X32,
+}
+
+/// `program`, the VMM's filter, with the comparison of `rule` aimed at a
+/// value no call has, so that the call it refused is allowed and every
+/// other rule stays. For the jail's test plants only.
+///
+/// # Errors
+/// When `program` has no such comparison.
+#[cfg(any(test, feature = "test-plants"))]
+#[doc(hidden)]
+pub fn without_rule(mut program: Vec<Insn>, rule: VmmRule) -> Result<Vec<Insn>, String> {
+    let (code, k, other) = match rule {
+        VmmRule::Tunsetpersist => (JMP_JEQ_K, TUNSETPERSIST, 0),
+        VmmRule::Pdeathsig => (JMP_JEQ_K, PR_SET_PDEATHSIG, 0),
+        #[cfg(target_arch = "x86_64")]
+        VmmRule::X32 => (JMP_JGE_K, X32_BIT, u32::MAX),
+        #[cfg(not(target_arch = "x86_64"))]
+        VmmRule::X32 => return Err("no x32 rule on this architecture".into()),
+    };
+    let i = program
+        .iter_mut()
+        .find(|i| i.code == code && i.k == k)
+        .ok_or_else(|| format!("the filter has no {rule:?} rule"))?;
+    i.k = other;
+    Ok(program)
+}
+
 /// The VMM's own filter for this architecture.
 ///
 /// # Errors
@@ -750,6 +791,44 @@ mod tests {
                 Ok(err(libc::ENOSYS)),
                 "x32 call {call}"
             );
+        }
+    }
+
+    /// Each test plant of the VMM's filter (bn-35mn) lets through exactly
+    /// the call its rule refused, and keeps the other two rules and the
+    /// architecture check.
+    #[test]
+    fn a_filter_without_one_rule_allows_that_call_and_refuses_the_others() {
+        let full = tunsetpersist_program().unwrap_or_else(|e| panic!("{e}"));
+        let calls = |p: &[Insn]| {
+            let d = |nr: u32, args: [u64; 6]| {
+                decide(p, AUDIT_ARCH, nr, args).unwrap_or_else(|e| panic!("{e}"))
+            };
+            [
+                d(
+                    super::nr(libc::SYS_ioctl),
+                    [3, u64::from(TUNSETPERSIST), 0, 0, 0, 0],
+                ),
+                d(
+                    super::nr(libc::SYS_prctl),
+                    [u64::from(PR_SET_PDEATHSIG), 9, 0, 0, 0, 0],
+                ),
+                d(X32_BIT | super::nr(libc::SYS_getpid), [0; 6]),
+            ]
+        };
+        let refused = [err(libc::EPERM), err(libc::EPERM), err(libc::ENOSYS)];
+        assert_eq!(calls(&full), refused);
+        for (i, rule) in [VmmRule::Tunsetpersist, VmmRule::Pdeathsig, VmmRule::X32]
+            .into_iter()
+            .enumerate()
+        {
+            let p = without_rule(full.clone(), rule).unwrap_or_else(|e| panic!("{e}"));
+            let mut want = refused;
+            want[i] = ALLOW;
+            assert_eq!(calls(&p), want, "{rule:?}");
+            assert_eq!(decide(&p, 0x4000_0003, 0, [0; 6]), Ok(RET_KILL_PROCESS));
+            // Twice: the rule is gone, so there is nothing to aim.
+            assert!(without_rule(p, rule).is_err(), "{rule:?}");
         }
     }
 

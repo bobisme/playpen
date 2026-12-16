@@ -429,7 +429,7 @@ pub const VMM_DEVICE: u64 = FS_READ_FILE | FS_WRITE_FILE | FS_IOCTL_DEV;
 pub const VMM_SOCKETS: u64 = FS_MAKE_SOCK | FS_REMOVE_FILE | FS_READ_DIR | ACCESS_FS_RESOLVE_UNIX;
 /// `LANDLOCK_ACCESS_NET_BIND_UDP | LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP`
 /// (ABI 10).
-const ACCESS_NET_UDP: u64 = 0b1100;
+pub(crate) const ACCESS_NET_UDP: u64 = 0b1100;
 /// The ABI that added the UDP rights, and so the least the VMM's jail
 /// takes: below it the domain could not refuse UDP (review cr-i38723).
 pub const VMM_ABI: u32 = 10;
@@ -453,13 +453,23 @@ pub const VMM_HANDLED: (u64, u64, u64) = (
 /// On an older ABI, or when the kernel refuses any step; the caller must
 /// not run the VMM.
 pub fn restrict_vmm(rules: &[(PathBuf, u64)]) -> Result<u32, String> {
+    restrict_vmm_handling(rules, VMM_HANDLED)
+}
+
+/// [`restrict_vmm`] with `handled` (file system, network and scope masks)
+/// in place of [`VMM_HANDLED`]. Only the jail's test plant of a domain
+/// with no network rule passes another (`vmm_jail::Weaken`, bn-35mn).
+pub(crate) fn restrict_vmm_handling(
+    rules: &[(PathBuf, u64)],
+    handled: (u64, u64, u64),
+) -> Result<u32, String> {
     let abi = abi().unwrap_or(0);
     if abi < VMM_ABI {
         return Err(format!(
             "the VMM's jail needs Landlock ABI {VMM_ABI} (Linux 7.2), which can refuse UDP; this kernel has {abi}"
         ));
     }
-    let (fs, net, scoped) = VMM_HANDLED;
+    let (fs, net, scoped) = handled;
     let attr = RulesetAttr {
         handled_access_fs: fs,
         handled_access_net: net,

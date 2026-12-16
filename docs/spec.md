@@ -1760,10 +1760,14 @@ the VMM is refused a TAP of the other mode. The jail limits core dumps to
 1 byte (`RLIMIT_CORE` 1, so a piped core handler never runs). Once its
 Landlock domain and system call filter are in place, and before the VMM
 runs, the jail checks both as the VMM's IDs: a regular file made in the
-vsock directory must be refused by Landlock (`EACCES`), and
-`TUNSETPERSIST` by the filter (`EPERM`). The jail starts no VMM
-otherwise, and the run fails with what the check saw;
-`hostile.vmm_jail_checked` records `landlock EACCES tunsetpersist EPERM`.
+vsock directory, a TCP socket bound to port 0 and a UDP socket connected
+to 192.0.2.1 port 9 must each be refused by Landlock (`EACCES`);
+`TUNSETPERSIST` and `PR_SET_PDEATHSIG` by the filter (`EPERM`), and an
+x32 `getpid` by its x32 rule (`ENOSYS`). No probe sends a packet or
+changes the jail. The jail starts no VMM otherwise, and the run fails
+with what the check saw; `hostile.vmm_jail_checked` records `landlock
+EACCES tcp-bind EACCES udp-connect EACCES tunsetpersist EPERM pdeathsig
+EPERM x32 ENOSYS`. Landlock's scopes are not probed.
 
 **What the guest has.** 512 MiB and 2 vCPUs. The VMM's leaf has
 `memory.max` 768 MiB and `pids.max` 128. Every drive is read-only and bound read-only:

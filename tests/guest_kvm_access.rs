@@ -617,6 +617,8 @@ fn supervisor(mode: Mode, serial: &OwnedFd, report: &str) -> i32 {
         gid: inner,
         entries: &entries,
         test_pause: None,
+        #[cfg(feature = "test-plants")]
+        test_weaken: None,
     };
     // SAFETY: dup2 onto this process's own standard output.
     if unsafe { libc::dup2(serial.as_raw_fd(), 1) } < 0 {
