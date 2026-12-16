@@ -999,7 +999,9 @@ fn children_of(parent: u32) -> Vec<u32> {
     out
 }
 
-/// The real user ID of `pid` on the host.
+/// The real user ID of `pid` on the host (the keeper-death case's, a test
+/// plant's).
+#[cfg(feature = "test-plants")]
 fn uid_of(pid: u32) -> Option<u32> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     field(&status, "Uid:")?
@@ -1034,7 +1036,15 @@ fn core_limit(vmm: u32) -> Result<(), String> {
 /// comes, and V must see it and not run the program. The supervisor makes
 /// V pause after its credential change; the test ends K then, as the
 /// caller, and checks from outside that no process of the VMM's ID is left
-/// and that the probe printed nothing.
+/// and that the probe printed nothing. The pause is a test plant
+/// ([`Spec::test_pause`]): it needs a build with `--features test-plants`,
+/// as the weakened jails do (bn-pnr3).
+#[cfg(not(feature = "test-plants"))]
+fn keeper_death_during_setup(_host: &Host) -> Result<(), String> {
+    Err("SKIPPED: needs a build with --features test-plants".into())
+}
+
+#[cfg(feature = "test-plants")]
 fn keeper_death_during_setup(host: &Host) -> Result<(), String> {
     let mut run = Run::launch(host, "keeper", "killkeeper", &host.probe, &["id"])?;
     let supervisor = run.child.id();
@@ -1794,6 +1804,7 @@ fn supervise(args: &[String]) -> Result<(), String> {
         gid: VMM_ID,
         entries: &entries,
         // Time for the test to end K while V is in the window.
+        #[cfg(feature = "test-plants")]
         test_pause: (mode == "killkeeper").then(|| Duration::from_secs(3)),
         #[cfg(feature = "test-plants")]
         test_weaken: weaken_mode(mode),

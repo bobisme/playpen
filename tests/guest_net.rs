@@ -794,6 +794,7 @@ fn full(probe: &Path, nft: &Path) -> Result<(), String> {
         uid: VMM_ID,
         gid: VMM_ID,
         entries: &entries,
+        #[cfg(feature = "test-plants")]
         test_pause: None,
         #[cfg(feature = "test-plants")]
         test_weaken: None,
@@ -852,6 +853,7 @@ fn vmmfirst(probe: &Path, nft: &Path) -> Result<(), String> {
         uid: VMM_ID,
         gid: VMM_ID,
         entries: &entries,
+        #[cfg(feature = "test-plants")]
         test_pause: None,
         #[cfg(feature = "test-plants")]
         test_weaken: None,

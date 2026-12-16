@@ -1674,6 +1674,7 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
                 uid: crate::identity::INNER,
                 gid: crate::identity::INNER,
                 entries: &s.entries,
+                #[cfg(feature = "test-plants")]
                 test_pause: None,
                 #[cfg(feature = "test-plants")]
                 test_weaken: None,

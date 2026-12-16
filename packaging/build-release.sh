@@ -132,8 +132,14 @@ done
 # with the test-plants feature (bn-35mn). No environment reaches them, so
 # look for them in the binary itself: their symbols, and the error only
 # without_rule gives. A release of 5926cc67, which had them, holds
-# without_rule, VmmRule and that error.
-for mark in without_rule weakened_restrictions VmmRule Weaken 'the filter has no '; do
+# without_rule, VmmRule and that error. Spec::test_pause and V's sleep in
+# test_pause, a function never inlined, are test-build only too (bn-pnr3);
+# a release of 98f1c173 had the sleep inline, with no name to find. The
+# symbols are the evidence, so a binary without them (stripped, say) is
+# refused: V's own self_check must be named.
+grep -a -q -F -- 8vmm_jail10self_check "$stage/playpen" \
+    || die "the built playpen does not name vmm_jail::self_check: without its symbols the check below sees nothing"
+for mark in without_rule weakened_restrictions VmmRule Weaken 'the filter has no ' test_pause; do
     if grep -a -q -F -- "$mark" "$stage/playpen"; then
         die "the built playpen holds the jail's test weakening: it names '$mark'"
     fi

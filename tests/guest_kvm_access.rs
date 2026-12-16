@@ -616,6 +616,7 @@ fn supervisor(mode: Mode, serial: &OwnedFd, report: &str) -> i32 {
         uid: inner,
         gid: inner,
         entries: &entries,
+        #[cfg(feature = "test-plants")]
         test_pause: None,
         #[cfg(feature = "test-plants")]
         test_weaken: None,

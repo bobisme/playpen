@@ -209,8 +209,11 @@ pub struct Spec<'a> {
     /// Everything the VMM's root holds.
     pub entries: &'a [Entry],
     /// Test aid: V sleeps this long after its credential change, before it
-    /// arms its parent-death signal, so a test can end K in that window.
-    /// `None` outside the tests.
+    /// arms its parent-death signal, so a test can end K in that window
+    /// (the function `test_pause`). Only in a build with the `test-plants` feature
+    /// (bn-pnr3): the release has neither the field nor the sleep. `None`
+    /// outside the tests.
+    #[cfg(feature = "test-plants")]
     #[doc(hidden)]
     pub test_pause: Option<std::time::Duration>,
     /// Test plant: one restriction V leaves out or aims at nothing, so a
@@ -618,9 +621,8 @@ fn vmm(
         None => drop_identity(spec.uid, spec.gid)?,
         Some(dir) => caller_identity(spec.uid, spec.gid, dir)?,
     }
-    if let Some(pause) = spec.test_pause {
-        std::thread::sleep(pause);
-    }
+    #[cfg(feature = "test-plants")]
+    test_pause(spec.test_pause);
     // After the credential change, which clears it. K may have ended
     // before it was armed, and then no signal comes: check after arming.
     prctl::set_pdeathsig(Signal::SIGKILL).map_err(|e| err("PR_SET_PDEATHSIG", e))?;
@@ -646,6 +648,18 @@ fn vmm(
     let env: [CString; 0] = [];
     let e = nix::unistd::execve(program, args, &env).unwrap_err();
     Err(err(&format!("exec {}", program.to_string_lossy()), e))
+}
+
+/// A test build's pause in V after its credential change
+/// ([`Spec::test_pause`]). Its own function, never inlined, so that its
+/// name is in a build that holds it: build-release.sh refuses a release
+/// that names it (bn-pnr3).
+#[cfg(feature = "test-plants")]
+#[inline(never)]
+fn test_pause(pause: Option<std::time::Duration>) {
+    if let Some(pause) = pause {
+        std::thread::sleep(pause);
+    }
 }
 
 /// A test build's V restrictions (bn-35mn): Landlock's domain, applied,
@@ -1203,6 +1217,7 @@ mod tests {
             gid: 65000,
             identity: Identity::Subordinate,
             entries,
+            #[cfg(feature = "test-plants")]
             test_pause: None,
             #[cfg(feature = "test-plants")]
             test_weaken: None,
