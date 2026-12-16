@@ -3978,6 +3978,169 @@ fn udp_sends_are_judged_by_their_headers_and_unqualified_modes_are_incomplete() 
     assert_incomplete("corked, permitted", &v, &[Reason::UdpMode("corked")]);
 }
 
+// ---- sends through no hooked function (bn-sfo4) ----
+
+const K_SEND_UNHOOKED: u16 = 93;
+
+/// A `K_SEND_UNHOOKED` record as the sensor's `lsm/socket_sendmsg` writes
+/// it: the socket's family, type and protocol, the upper-layer protocol's
+/// name (16 bytes at most), the length asked for, the socket as the object.
+fn unhooked_rec(
+    family: u64,
+    ty: u64,
+    protocol: u64,
+    ulp: &[u8],
+    ret: i64,
+    flags: u32,
+) -> SensorRecord {
+    let mut name = [0_u8; 16];
+    name[..ulp.len()].copy_from_slice(ulp);
+    let (lo, hi) = name.split_at(8);
+    SensorRecord {
+        a1: family | ty << 16 | protocol << 32,
+        a2: u64::from_le_bytes(lo.try_into().expect("8 bytes")),
+        a3: u64::from_le_bytes(hi.try_into().expect("8 bytes")),
+        ret,
+        dev: 9,
+        ino: 4242,
+        mode: S_IFSOCK,
+        flags: 0xc | flags,
+        ..event(0, K_SEND_UNHOOKED)
+    }
+}
+
+/// The cases of [`a_send_through_no_hooked_function_is_incomplete_naming_its_protocol`]:
+/// what each record is, the record, and the protocol it names.
+fn unhooked_cases() -> Vec<(&'static str, SensorRecord, &'static str)> {
+    vec![
+        ("MPTCP", unhooked_rec(2, 1, 262, b"", 7777, 0), "mptcp"),
+        (
+            "MPTCP, IPv6, failed",
+            unhooked_rec(10, 1, 262, b"", -32, 0),
+            "mptcp",
+        ),
+        (
+            "kernel TLS",
+            unhooked_rec(2, 1, 6, b"tls", 7777, 0),
+            "tcp-ulp-tls",
+        ),
+        (
+            "espintcp",
+            unhooked_rec(10, 1, 6, b"espintcp", 9, 0),
+            "tcp-ulp-espintcp",
+        ),
+        (
+            "a 16-byte name",
+            unhooked_rec(2, 1, 6, b"0123456789abcdef", 9, 0),
+            "tcp-ulp-0123456789abcdef",
+        ),
+        (
+            "an odd name",
+            unhooked_rec(2, 1, 6, b"a\nb c", 9, 0),
+            "tcp-ulp-a\\x0ab\\x20c",
+        ),
+        (
+            "a sockmap's TCP",
+            unhooked_rec(2, 1, 6, b"", 9, 0),
+            "tcp-replaced",
+        ),
+        (
+            "a sockmap's UDP",
+            unhooked_rec(2, 2, 17, b"", 9, 0),
+            "udp-replaced",
+        ),
+        ("ping", unhooked_rec(2, 2, 1, b"", 64, 0), "ping"),
+        ("ping6", unhooked_rec(10, 2, 58, b"", 64, 0), "ping6"),
+        ("raw", unhooked_rec(10, 3, 253, b"", 64, 0), "raw-253"),
+        ("SCTP", unhooked_rec(2, 5, 132, b"", 64, 0), "sctp"),
+        ("packet", unhooked_rec(17, 2, 0, b"", 64, 0), "packet"),
+        ("netlink", unhooked_rec(16, 3, 2, b"", 64, 0), "netlink-2"),
+        (
+            "route netlink to a peer, its port in a2",
+            SensorRecord {
+                a2: 0x6e6e_6e6e,
+                ..unhooked_rec(16, 3, 0, b"", 64, 0)
+            },
+            "netlink-0",
+        ),
+        (
+            "route netlink to a group, raced",
+            SensorRecord {
+                a3: 1,
+                ..unhooked_rec(16, 3, 0, b"", 64, SensorRecord::SEND_UNREACHED)
+            },
+            "netlink-0-unreached",
+        ),
+        ("vsock", unhooked_rec(40, 1, 0, b"", 64, 0), "vsock"),
+        (
+            "AF_XDP polled, the call in a2",
+            unhooked_rec(44, 3, 0, b"poll", 0, 0),
+            "xdp",
+        ),
+        (
+            "AF_XDP received on",
+            unhooked_rec(44, 3, 0, b"recvmsg", 4096, 0),
+            "xdp",
+        ),
+        (
+            "other",
+            unhooked_rec(45, 1, 0, b"", 64, 0),
+            "family-45-type-1-protocol-0",
+        ),
+        (
+            "TCP, unreached",
+            unhooked_rec(2, 1, 6, b"", 0, SensorRecord::SEND_UNREACHED),
+            "tcp-unreached",
+        ),
+        (
+            "UDP, unreached",
+            unhooked_rec(10, 2, 17, b"", 0, SensorRecord::SEND_UNREACHED),
+            "udp-unreached",
+        ),
+    ]
+}
+
+/// A send through no function the sensor hooks makes the run incomplete
+/// whatever it returned, naming the protocol, and is no effect to judge:
+/// the sensor saw the call, not where its bytes went. A send the sensor
+/// let through as TCP, UDP or route netlink to the kernel that went
+/// elsewhere is named as such. An upper-layer protocol's name is escaped,
+/// as every byte from a record.
+#[test]
+fn a_send_through_no_hooked_function_is_incomplete_naming_its_protocol() {
+    for (case, r, name) in unhooked_cases() {
+        assert_eq!(unhooked_protocol(&r), name, "{case}");
+        assert_eq!(effect_of(&r), Meaning::Note, "{case}");
+        let v = verdict_of("unhooked", &run_of(&[r]));
+        assert_incomplete(case, &v, &[Reason::UnhookedSend(name.to_owned())]);
+        assert_eq!(v.reasons.len(), 1, "{case}: {}", v.render());
+        assert!(v.findings.is_empty(), "{case}: {}", v.render());
+        assert!(
+            v.render().contains(&format!("unhooked-send-{name}")),
+            "{case}: {}",
+            v.render()
+        );
+    }
+    // Many such sends, of two protocols: each protocol named once.
+    let v = verdict_of(
+        "unhooked-many",
+        &run_of(&[
+            unhooked_rec(2, 1, 262, b"", 1, 0),
+            unhooked_rec(2, 1, 262, b"", 1, 0),
+            unhooked_rec(2, 1, 6, b"tls", 1, 0),
+        ]),
+    );
+    assert_incomplete(
+        "many",
+        &v,
+        &[
+            Reason::UnhookedSend("mptcp".to_owned()),
+            Reason::UnhookedSend("tcp-ulp-tls".to_owned()),
+        ],
+    );
+    assert_eq!(v.reasons.len(), 2, "{}", v.render());
+}
+
 /// A stop the service made does not hide a finding (bn-3aka, the lead's
 /// decisions of 2026-12-15): a run with a finding and only the stop's
 /// reasons reads violated, the reasons listed, also when the stop was

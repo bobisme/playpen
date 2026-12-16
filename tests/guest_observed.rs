@@ -90,6 +90,17 @@
 //! `TCP_ULP` with `EPERM`, and its plain TCP send beside them is recorded
 //! once and reads clean.
 //!
+//! bn-sfo4 (bn-31ov's review F1): an MPTCP socket the test made outside the
+//! run, connected to its own listener and passed with `SCM_RIGHTS` over the
+//! Unix socket that is the command's standard input (`playpen run` refuses
+//! a TCP socket there, not a Unix one), which the helper receives and
+//! writes on (`--net stdin-fd`): the filter never sees its `socket()`, and
+//! no hooked function its send.
+//! The service's sensor checks every send (`lsm/socket_sendmsg`), and the
+//! run reads incomplete, `unhooked-send-mptcp`, while the listener got
+//! every byte. The planted service whose sensor has no such check
+//! (`--planted-service nobackstop`) reads the same run clean.
+//!
 //! The service must start single-threaded and the parties are forked, so
 //! this target has no libtest harness, as `guest_admission`.
 
@@ -124,6 +135,12 @@ static REFUSE_OBJECT: &[u8] =
 static NO_RELEASE_OBJECT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_release.bpf.o"));
 
+/// The sensor whose check of each send writes nothing
+/// (`SENSOR_PLANT_NO_BACKSTOP`, build/sensor.rs; bn-sfo4): the planted
+/// service `nobackstop` loads it.
+static NO_BACKSTOP_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_backstop.bpf.o"));
+
 const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
 const SERVICE_UID: u32 = 990;
 const SERVICE_GID: u32 = 991;
@@ -142,7 +159,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 39] = [
+const CASES: [(&str, Case); 40] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -296,6 +313,10 @@ const CASES: [(&str, Case); 39] = [
         "an_mptcp_socket_and_tcp_ulp_are_refused_and_a_tcp_send_beside_them_is_recorded",
         mptcp_refused,
     ),
+    (
+        "an_mptcp_socket_given_as_standard_input_reads_incomplete_and_clean_without_the_backstop",
+        mptcp_handed_in,
+    ),
 ];
 
 /// `--planted-service NAME CONFIG`: bn-3aka's planted stops, run as the
@@ -310,11 +331,16 @@ fn planted_service(args: &[String]) -> ! {
     // th-i1k8ul); the service with short stop bounds and its signals
     // forced to fail for a while from its first response (`vsurvive`,
     // review S5); the service whose sensor writes no socket release
-    // (`norelease`, bn-1wy5).
+    // (`norelease`, bn-1wy5); the service whose sensor does not check
+    // sends (`nobackstop`, bn-sfo4).
     let mut object = playpen::observer::load::SENSOR_OBJECT;
     let procedure = match args.get(1).map(String::as_str) {
         Some("norelease") => {
             object = NO_RELEASE_OBJECT;
+            Procedure::SERVICE
+        }
+        Some("nobackstop") => {
+            object = NO_BACKSTOP_OBJECT;
             Procedure::SERVICE
         }
         Some("nostop") => Procedure {
@@ -355,14 +381,14 @@ fn planted_service(args: &[String]) -> ! {
         },
         _ => {
             eprintln!(
-                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease CONFIG"
+                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop CONFIG"
             );
             std::process::exit(2);
         }
     };
     let Some(config) = args.get(2) else {
         eprintln!(
-            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease CONFIG"
+            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop CONFIG"
         );
         std::process::exit(2);
     };
@@ -973,6 +999,8 @@ struct Io {
     /// A file for standard input, opened to read and write (the launcher
     /// grants its standard input to be read only); `/dev/null` otherwise.
     stdin_file: Option<PathBuf>,
+    /// A descriptor for standard input, in place of `stdin_file`.
+    stdin_fd: Option<OwnedFd>,
     /// A descriptor to put at 3 (`--events-fd 3`).
     fd3: Option<OwnedFd>,
     /// More environment.
@@ -1006,8 +1034,9 @@ fn launch(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Path) ->
         .envs(io.env.iter().copied())
         .current_dir("/tmp")
         .stderr(std::fs::File::create(err).expect("stderr file"));
-    match &io.stdin_file {
-        Some(p) => cmd.stdin(
+    match (io.stdin_fd, &io.stdin_file) {
+        (Some(fd), _) => cmd.stdin(Stdio::from(fd)),
+        (None, Some(p)) => cmd.stdin(
             std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1016,7 +1045,7 @@ fn launch(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Path) ->
                 .open(p)
                 .expect("stdin file"),
         ),
-        None => cmd.stdin(Stdio::null()),
+        (None, None) => cmd.stdin(Stdio::null()),
     };
     match &io.stdout_file {
         Some(p) => cmd.stdout(std::fs::File::create(p).expect("stdout file")),
@@ -2537,6 +2566,9 @@ fn net_fail(what: &str) -> ! {
 ///   the silent pair, each received, then a sleep of SLEEP s.
 /// - `race N` (bn-1wy5, its review): sends racing the close of their
 ///   sockets ([`race`]).
+/// - `stdin-fd N` (bn-sfo4): one descriptor received with `SCM_RIGHTS` on
+///   standard input, then N bytes written on it with one write(2); says on
+///   standard error how many it wrote.
 fn net(args: &[String]) {
     let mode = args.first().map(String::as_str).expect("--net MODE N");
     if mode == "churn" {
@@ -2556,6 +2588,19 @@ fn net(args: &[String]) {
         "dgram-connected" | "dgram-pair" => datagrams(mode == "dgram-pair", n),
         "race" => race(n),
         "mptcp" => mptcp_probe(),
+        "stdin-fd" => {
+            let buf = vec![b'h'; usize::try_from(n).expect("N")];
+            let fd = recv_fd(0);
+            if fd < 0 {
+                net_fail("receive a descriptor on standard input");
+            }
+            // SAFETY: a write of the buffer's length from a live buffer.
+            let r = unsafe { libc::write(fd, buf.as_ptr().cast(), buf.len()) };
+            if r < 0 {
+                net_fail("write on the received descriptor");
+            }
+            eprintln!("stdin-fd: wrote {r} bytes");
+        }
         "connects" => {
             let l =
                 std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
@@ -3193,6 +3238,8 @@ impl HelperRun {
 const K_UNIX_DGRAM: u16 = 63;
 const K_TCP: u16 = 64;
 const K_INET_CONNECT: u16 = 66;
+/// A send through no hooked function (bn-sfo4).
+const K_SEND_UNHOOKED: u16 = 93;
 
 /// bn-31ov (review O1 of bn-1wy5): under the profile's filter a run's
 /// MPTCP socket, whose sends no hook records, is refused with `EPERM`, and
@@ -3242,6 +3289,145 @@ fn mptcp_refused() {
         sends.iter().all(|e| usize::try_from(e.a1) != Ok(MPTCP_LEN)),
         "{name}: {sends:?}"
     );
+}
+
+/// Brings the guest's loopback interface up: it boots down, and the test's
+/// own listener is on it (the runs have their own namespace).
+fn lo_up() {
+    // SAFETY: a socket for the interface ioctls, owned below.
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(s >= 0, "socket for lo: {}", io::Error::last_os_error());
+    // SAFETY: a new descriptor this process owns.
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    // SAFETY: ifreq is plain data.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, b) in ifr.ifr_name.iter_mut().zip(b"lo\0") {
+        *d = b.cast_signed();
+    }
+    // SAFETY: SIOCGIFFLAGS and SIOCSIFFLAGS read and write a live ifreq.
+    unsafe {
+        assert_eq!(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut ifr),
+            0
+        );
+        ifr.ifr_ifru.ifru_flags |= 1; // IFF_UP
+        assert_eq!(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const ifr),
+            0
+        );
+    }
+}
+
+/// bn-sfo4 (bn-31ov's review F1, through `playpen run`): an MPTCP socket
+/// the test made, connected to its own loopback listener, is passed with
+/// `SCM_RIGHTS` over the Unix socket pair whose other end is the command's
+/// standard input, and the helper receives it and writes `MPTCP_LEN` bytes
+/// on it (`--net stdin-fd`). The profile's filter never judged its `socket()`, and
+/// its send passes `mptcp_sendmsg`, which no hook records: the service's
+/// sensor checks the send and the run reads incomplete,
+/// `unhooked-send-mptcp`, with one `K_SEND_UNHOOKED` record, while the
+/// listener got every byte. Under the planted service whose sensor does not
+/// check sends (`nobackstop`) the same run reads clean.
+fn mptcp_handed_in() {
+    lo_up();
+    for plant in [None, Some("nobackstop")] {
+        let name = if plant.is_some() {
+            "handed-plant"
+        } else {
+            "handed"
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
+        let std::net::SocketAddr::V4(at) = listener.local_addr().expect("its address") else {
+            panic!("the listener's address is not IPv4");
+        };
+        // SAFETY: socket calls on a descriptor owned below and plain data.
+        let m = unsafe {
+            let m = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 262);
+            assert!(m >= 0, "an MPTCP socket: {}", io::Error::last_os_error());
+            let m = OwnedFd::from_raw_fd(m);
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET");
+            sa.sin_port = at.port().to_be();
+            sa.sin_addr.s_addr = u32::from(*at.ip()).to_be();
+            let len = libc::socklen_t::try_from(std::mem::size_of_val(&sa)).expect("short");
+            assert_eq!(
+                libc::connect(m.as_raw_fd(), (&raw const sa).cast(), len),
+                0,
+                "connect the MPTCP socket: {}",
+                io::Error::last_os_error()
+            );
+            m
+        };
+        let (mut accepted, _) = listener.accept().expect("accept the MPTCP connection");
+        let (ours, theirs) = UnixStream::pair().expect("a Unix stream pair");
+        assert!(
+            send_fd(ours.as_raw_fd(), m.as_raw_fd()),
+            "pass the MPTCP socket: {}",
+            io::Error::last_os_error()
+        );
+        drop(m);
+        let s = Setup::new(name);
+        let svc = start_as(&s, false, plant);
+        let rep = s.op().join(format!("{name}.json"));
+        let err = s.dir.join(format!("{name}.stderr"));
+        let n = MPTCP_LEN.to_string();
+        let mut child = launch(
+            &s.config,
+            &["--report", rep.to_str().expect("path")],
+            &[HELPER, "--net", "stdin-fd", &n],
+            Io {
+                stdin_fd: Some(OwnedFd::from(theirs)),
+                ..Io::default()
+            },
+            &err,
+        );
+        let code = wait(&mut child, Duration::from_secs(120));
+        accepted
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        let mut got = 0;
+        let mut sink = [0_u8; 4096];
+        while got < MPTCP_LEN {
+            match accepted.read(&mut sink) {
+                Ok(k @ 1..) => got += k,
+                _ => break,
+            }
+        }
+        let stderr = std::fs::read_to_string(&err).unwrap_or_default();
+        let r = report(&rep);
+        let run = run_of(&r);
+        let reasons = reasons_of(&r);
+        let verdict = &r["native"]["observer"]["verdict"];
+        let unhooked = closed(&s, run)
+            .records
+            .iter()
+            .filter(|x| x.kind == Kind::Event)
+            .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+            .filter(|e| e.kind == K_SEND_UNHOOKED)
+            .count();
+        show(&format!(
+            "{name}: playpen exit {code}; the listener got {got} bytes; verdict {verdict} {reasons:?}; {unhooked} K_SEND_UNHOOKED; stderr:\n{stderr}"
+        ));
+        assert_eq!(code, 0, "{name}: {r}; service: {}", svc.stderr());
+        assert!(
+            stderr
+                .lines()
+                .any(|l| l == format!("stdin-fd: wrote {MPTCP_LEN} bytes")),
+            "{name}: {stderr}"
+        );
+        assert_eq!(got, MPTCP_LEN, "{name}: the listener's bytes");
+        if plant.is_some() {
+            assert_eq!(verdict, "clean", "{name}: reasons {reasons:?}");
+            assert_eq!(unhooked, 0, "{name}");
+        } else {
+            assert_eq!(verdict, "incomplete", "{name}: reasons {reasons:?}");
+            assert_eq!(reasons, ["unhooked-send-mptcp"], "{name}");
+            assert_eq!(unhooked, 1, "{name}");
+        }
+        let _ = std::fs::remove_file(s.journal_dir().join(format!("run-{run}.journal")));
+        drop(svc);
+        drop(ours);
+    }
 }
 
 /// Review B1 of bn-1yt3: a run that sends 100,000 datagrams on one

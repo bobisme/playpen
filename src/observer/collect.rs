@@ -169,6 +169,7 @@ pub const KINDS: &[u16] = &[
     80, 81, 82, // tasks
     90, 91, // UDP over IPv6 sockets (bn-2f2p)
     92, // a socket's release (K_SK_RELEASE, bn-1wy5)
+    93, // a send through no hooked function (K_SEND_UNHOOKED, bn-sfo4)
 ];
 
 /// The kind of a socket's release (`K_SK_RELEASE` in the sensor, bn-1wy5).

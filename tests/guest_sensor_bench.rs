@@ -60,7 +60,12 @@
 //! (bn-2u2m), run several times: the fexit programs that build an object
 //! for their record, which a task outside every run must skip. Then of a
 //! loop that makes and closes sockets (bn-1wy5), outside every run and
-//! enrolled: the cost of each socket's destruction.
+//! enrolled: the cost of each socket's destruction. Then of a loop of
+//! sends on a Unix stream pair, a Unix datagram pair, a loopback TCP
+//! connection and a UDP socket, a route netlink request and a `sendmmsg`
+//! of two datagrams (bn-sfo4), outside every run and enrolled: the cost of
+//! the check of each send (`lsm/socket_sendmsg`), of the entries of
+//! `netlink_unicast` and of `____sys_sendmsg`.
 //!
 //! The target has no libtest harness: `main` runs the case in the guest,
 //! and on the host lists it as ignored, as the runner requires of a guest
@@ -277,7 +282,7 @@ fn run_loop(args: &[String]) -> i32 {
     let mut rb = [0_u8; 64];
     let mut fds = [-1_i32; 2];
     let fd = match kind.as_str() {
-        "getppid" | "sysloop" | "meta" | "sockets" => -1,
+        "getppid" | "sysloop" | "meta" | "sockets" | "sends" => -1,
         // SAFETY: open with a valid C string.
         "rw" => unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o644) },
         "pipe" => {
@@ -318,6 +323,13 @@ fn run_loop(args: &[String]) -> i32 {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!("loop sockets: {e}");
+                    false
+                }
+            },
+            "sends" => match sends_loop(n) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("loop sends: {e}");
                     false
                 }
             },
@@ -373,6 +385,118 @@ fn sockets_loop(iterations: u64) -> Result<(), String> {
             .map_err(|e| format!("iteration {i}: a loopback TCP accept: {e}"))?;
         drop(a);
         drop(c);
+    }
+    Ok(())
+}
+
+/// `--loop sends`, for the attribution only (bn-sfo4): per iteration, 64
+/// bytes sent and read back on a Unix stream pair, a Unix datagram pair, a
+/// loopback TCP connection and a loopback UDP socket: four sends, each
+/// checked by `lsm/socket_sendmsg` and recorded by its protocol's program;
+/// a route netlink `NLMSG_NOOP` asking for an ack, read back (one check,
+/// and two calls of `netlink_unicast`, the request's and the kernel's
+/// ack); and a `sendmmsg` of two 64-byte UDP datagrams to one address,
+/// read back (two calls of `____sys_sendmsg`'s entry, the second of which
+/// checks the message the kernel sends past the LSM hook). Every call must
+/// succeed.
+fn sends_loop(iterations: u64) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
+    let stream = UnixStream::pair().map_err(|e| format!("a Unix stream pair: {e}"))?;
+    let dgram = std::os::unix::net::UnixDatagram::pair()
+        .map_err(|e| format!("a Unix datagram pair: {e}"))?;
+    let lst = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("a loopback TCP listener: {e}"))?;
+    let mut c = std::net::TcpStream::connect(lst.local_addr().map_err(|e| e.to_string())?)
+        .map_err(|e| format!("a loopback TCP connect: {e}"))?;
+    let (mut a, _) = lst
+        .accept()
+        .map_err(|e| format!("a loopback TCP accept: {e}"))?;
+    let urx = std::net::UdpSocket::bind("127.0.0.1:0")
+        .map_err(|e| format!("a loopback UDP receiver: {e}"))?;
+    let utx = std::net::UdpSocket::bind("127.0.0.1:0")
+        .map_err(|e| format!("a loopback UDP sender: {e}"))?;
+    let to = urx.local_addr().map_err(|e| e.to_string())?;
+    let std::net::SocketAddr::V4(to4) = to else {
+        return Err("the UDP receiver is not IPv4".to_owned());
+    };
+    let to_in = libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).map_err(|e| e.to_string())?,
+        sin_port: to4.port().to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(*to4.ip()).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: a socket call; the descriptor is owned below.
+    let nl = unsafe { libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, 0) };
+    if nl < 0 {
+        return Err(format!(
+            "a route netlink socket: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: a new descriptor this process owns.
+    let nl = unsafe { OwnedFd::from_raw_fd(nl) };
+    // struct nlmsghdr: length 16, NLMSG_NOOP (1), NLM_F_REQUEST | NLM_F_ACK.
+    let mut noop = [0_u8; 16];
+    noop[0] = 16;
+    noop[4] = 1;
+    noop[6] = 0x05;
+    let mut ack = [0_u8; 256];
+    let (mut s0, mut s1) = (&stream.0, &stream.1);
+    let buf = [b's'; 64];
+    let mut rb = [0_u8; 64];
+    let mut iov = [libc::iovec {
+        iov_base: buf.as_ptr().cast_mut().cast(),
+        iov_len: 64,
+    }; 2];
+    // SAFETY: plain data.
+    let mut mm: [libc::mmsghdr; 2] = unsafe { std::mem::zeroed() };
+    for (m, v) in mm.iter_mut().zip(iov.iter_mut()) {
+        m.msg_hdr.msg_name = (&raw const to_in).cast_mut().cast();
+        m.msg_hdr.msg_namelen = 16;
+        m.msg_hdr.msg_iov = v;
+        m.msg_hdr.msg_iovlen = 1;
+    }
+    let utx_fd = std::os::fd::AsRawFd::as_raw_fd(&utx);
+    let nl_fd = std::os::fd::AsRawFd::as_raw_fd(&nl);
+    for i in 0..iterations {
+        let step = |what: &str, r: std::io::Result<usize>| match r {
+            Ok(64) => Ok(()),
+            Ok(k) => Err(format!("iteration {i}: {what}: {k} bytes, not 64")),
+            Err(e) => Err(format!("iteration {i}: {what}: {e}")),
+        };
+        step("unix stream send", s0.write(&buf))?;
+        step("unix stream read", s1.read(&mut rb))?;
+        step("unix datagram send", dgram.0.send(&buf))?;
+        step("unix datagram read", dgram.1.recv(&mut rb))?;
+        step("tcp send", c.write(&buf))?;
+        step("tcp read", a.read(&mut rb))?;
+        step("udp send", utx.send_to(&buf, to))?;
+        step("udp read", urx.recv(&mut rb))?;
+        // SAFETY: a send and a receive on a live descriptor and buffers.
+        let (sent, got) = unsafe {
+            (
+                libc::send(nl_fd, noop.as_ptr().cast(), 16, 0),
+                libc::recv(nl_fd, ack.as_mut_ptr().cast(), ack.len(), 0),
+            )
+        };
+        if sent != 16 || got <= 0 {
+            return Err(format!(
+                "iteration {i}: route netlink noop: sent {sent}, ack {got}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: one sendmmsg of two messages whose buffers and address live.
+        let n = unsafe { libc::sendmmsg(utx_fd, mm.as_mut_ptr(), 2, 0) };
+        if n != 2 {
+            return Err(format!(
+                "iteration {i}: sendmmsg sent {n}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        step("udp sendmmsg read 1", urx.recv(&mut rb))?;
+        step("udp sendmmsg read 2", urx.recv(&mut rb))?;
     }
     Ok(())
 }
@@ -675,6 +799,18 @@ fn steal_total() -> (u64, u64) {
 fn loadavg() -> String {
     std::fs::read_to_string("/proc/loadavg")
         .map_or_else(|e| format!("unreadable: {e}"), |s| s.trim().to_owned())
+}
+
+/// The space left on `/out`, the results disk (256 MiB) that holds the
+/// service's journals: a run whose journal cannot be written is killed.
+fn out_free() -> String {
+    // SAFETY: statvfs fills a zeroed struct for a NUL-terminated path.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { libc::statvfs(c"/out".as_ptr(), &raw mut st) } != 0 {
+        return format!("unknown ({})", std::io::Error::last_os_error());
+    }
+    format!("{} MiB", st.f_bavail * st.f_frsize / (1 << 20))
 }
 
 /// The sensor's programs loaded in the kernel, by name (the kernel keeps
@@ -1174,9 +1310,9 @@ fn sample(spec: &Spec, svc: Option<&Svc>) -> Result<Sample, String> {
     let (cpu, wall, short) = match spec.work {
         Work::Loop(kind, n) => {
             let [c, w, dev, ino] = loop_line(&rest, spec.name)?;
-            // The socket loop is the attribution's only, with no file.
-            let short =
-                kind != "sockets" && run.is_some_and(|r| !expected_loop(r, &records, n, dev, ino));
+            // The socket and send loops are the attribution's only, with no file.
+            let short = !matches!(kind, "sockets" | "sends")
+                && run.is_some_and(|r| !expected_loop(r, &records, n, dev, ino));
             (c, w, short)
         }
         Work::Build => (
@@ -1375,6 +1511,24 @@ const SOCKETS_ENROLLED: Spec = Spec {
 /// Runs of each socket loop in the attribution.
 const SOCKET_RUNS: usize = 3;
 
+/// The send loop of the attribution (bn-sfo4), outside every run, not timed
+/// for the verdict: each send's check finds no origin. 10k iterations: at
+/// 20k each enrolled run's journal took about 42 MiB of the 256 MiB `/out`,
+/// and the service killed the third, whose journal could not be written.
+const SENDS: Spec = Spec {
+    name: "sends x10k",
+    work: Work::Loop("sends", 10_000),
+    enrolled: false,
+    limit: SYSCALL_LIMIT,
+};
+/// The same loop, enrolled: each send is checked, marked and recorded.
+const SENDS_ENROLLED: Spec = Spec {
+    name: "enrolled sends x10k",
+    work: Work::Loop("sends", 10_000),
+    enrolled: true,
+    limit: SYSCALL_LIMIT,
+};
+
 /// After the timed blocks, untimed: the service on and the kernel's BPF
 /// run-time statistics enabled (`BPF_ENABLE_STATS`), one run of each
 /// unrelated read/write loop and [`META_RUNS`] of [`META`]; prints, for
@@ -1393,14 +1547,23 @@ fn attribute(names: &[String]) -> Result<(), String> {
         .filter(|s| !s.enrolled && matches!(s.work, Work::Loop(k, _) if k != "getppid"))
         .map(|s| (s, String::new()))
         .chain((1..=META_RUNS).map(|r| (&META, format!(" (run {r} of {META_RUNS})"))))
-        .chain([&SOCKETS, &SOCKETS_ENROLLED].into_iter().flat_map(|spec| {
-            (1..=SOCKET_RUNS).map(move |r| (spec, format!(" (run {r} of {SOCKET_RUNS})")))
-        }));
+        .chain(
+            [&SOCKETS, &SOCKETS_ENROLLED, &SENDS, &SENDS_ENROLLED]
+                .into_iter()
+                .flat_map(|spec| {
+                    (1..=SOCKET_RUNS).map(move |r| (spec, format!(" (run {r} of {SOCKET_RUNS})")))
+                }),
+        );
     for (spec, run) in loops {
         let Work::Loop(_, n) = spec.work else {
             continue;
         };
         let before = program_stats(names)?;
+        println!(
+            "  {}{run}: /out free before the loop {}",
+            spec.name,
+            out_free()
+        );
         let s = sample(spec, Some(&svc))?;
         let after = program_stats(names)?;
         let mut rows: Vec<(String, u64, u64)> = after

@@ -105,6 +105,30 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_RELEASE"],
         "sensor_no_release.bpf.o",
     ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_BACKSTOP"],
+        "sensor_no_backstop.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_PENDING"],
+        "sensor_no_pending.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_NEXT_CHECK"],
+        "sensor_no_next_check.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_MMSG"],
+        "sensor_no_mmsg.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_ULP_IGNORED"],
+        "sensor_ulp_ignored.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_XDP"],
+        "sensor_no_xdp.bpf.o",
+    ),
 ];
 
 /// Compiles the sensor into `out/sensor.bpf.o`, and these test-only

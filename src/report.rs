@@ -143,11 +143,13 @@ pub struct ObserverReport {
 /// kernel TLS send through no hook the sensor has (bn-31ov). The filter
 /// judges only the run's own `socket()` and `setsockopt()`, so these are
 /// not every inet send of a run: a socket of another protocol or with an
-/// upper-layer protocol made outside the run and passed in by `SCM_RIGHTS`
-/// (an MPTCP or kernel TLS send then reads clean; a plain TCP one reads
-/// incomplete), or turned into another protocol by a host program on
-/// `update_socket_protocol` (host root), sends with no record. The sensor
-/// backstop for both is bn-sfo4; [`OBSERVED_NOT_CLAIMED`] names them.
+/// upper-layer protocol made outside the run and passed in by `SCM_RIGHTS`,
+/// or turned into another protocol by a host program on
+/// `update_socket_protocol` (host root), sends through no function the
+/// sensor records. The sensor's check of every send (`lsm/socket_sendmsg`,
+/// bn-sfo4; plan 14.21) makes such a run incomplete, naming the protocol
+/// (`unhooked-send-mptcp`, `unhooked-send-tcp-ulp-tls`);
+/// [`OBSERVED_NOT_CLAIMED`] names them.
 pub const OBSERVED_CLAIMED: &[&str] = &[
     "file content written, truncated or allocated",
     "file metadata changed",
@@ -166,7 +168,7 @@ pub const OBSERVED_NOT_CLAIMED: &[&str] = &[
     "delivery to a peer",
     "durability without fsync or O_SYNC",
     "attempts refused by landlock, yama or seccomp",
-    "sends on a socket of an inet protocol other than tcp and udp (mptcp, sctp, ping, raw) or with a tcp upper-layer protocol (kernel tls, espintcp): seccomp refuses a run's own socket() and TCP_ULP; such a socket received from outside the run, or made by a host that rewrites the protocol, sends with no record",
+    "sends on a socket of an inet protocol other than tcp and udp (mptcp, sctp, ping, raw), with a tcp upper-layer protocol (kernel tls, espintcp) or of another family than unix, inet and route netlink, and route netlink sends to another party than the kernel: seccomp refuses a run's own socket() and TCP_ULP; a send on such a socket received from outside the run (or connected outside it), or made by a host that rewrites the protocol, each message of a sendmmsg included, is not recorded and makes the run incomplete (unhooked-send-<protocol>); so does a bind, a ring mapping, a poll or a receive on an af_xdp socket, which can transmit with no send (unhooked-send-xdp); a transmit through a tun, tap, vhost-net or rdma device received from outside the run is not a socket send, and no send hook sees it",
     "regular-file creation",
     "ipv6 tcp sends",
     "host root or a compromised kernel",

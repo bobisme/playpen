@@ -452,6 +452,7 @@ name = "playpen"
 version = "0.2.1"
 dependencies = [
  "aya",
+ "aya-obj",
  "clap",
  "flate2",
  "hallpass",

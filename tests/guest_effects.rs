@@ -42,17 +42,19 @@
 //!
 //! bn-31ov adds the sends no hook records: an MPTCP socket and a TCP socket
 //! given kernel TLS (`TCP_ULP`, with the host's `gcm` and `tls` modules,
-//! staged) each send to a listener with no `K_TCP` record, and the run
-//! closes clean under `native`'s filter, which fails the check; under
-//! observed-native's filter each is refused with `EPERM` and a plain TCP
-//! send beside it is recorded.
+//! staged) each send to a listener with no `K_TCP` record under `native`'s
+//! filter, which fails the check (and the run reads incomplete,
+//! `unhooked-send-…`, since the sensor's check of every send, bn-sfo4);
+//! under observed-native's filter each is refused with `EPERM` and a plain
+//! TCP send beside it is recorded.
 //!
 //! Green does not prove reads through a mapping, which count from open
 //! only (14.17), nor which process reads a FIFO or socket: the receivers
 //! here are the test's own, and the claim is the peer the bytes were sent
 //! to. Nor does it prove that an MPTCP or kernel TLS socket made outside a
-//! run and passed in with `SCM_RIGHTS` is recorded: it is not, and the run
-//! reads clean (bn-31ov's review F1; the sensor backstop is bn-sfo4).
+//! run and passed in with `SCM_RIGHTS` is recorded: it is not (bn-31ov's
+//! review F1); the sensor's backstop makes that run incomplete, shown in
+//! `tests/guest_send_backstop.rs` (bn-sfo4).
 //!
 //! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
 //! lists them as ignored. The tests take turns, each with a sensor of its
@@ -3101,8 +3103,10 @@ fn an_mptcp_socket_is_refused_under_observed_native_and_tcp_beside_it_is_recorde
 }
 
 /// Not vacuous: with protocol 262 allowed (`native`'s filter), the MPTCP
-/// send reaches the listener with no record, the run closes clean, and
-/// the check fails.
+/// send reaches the listener with no `K_TCP` record, and the check fails:
+/// not refused, sent. The run no longer closes clean: the sensor's check of
+/// every send makes it incomplete, `unhooked-send-mptcp` (bn-sfo4), and
+/// that is its only reason.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
 fn with_mptcp_allowed_the_mptcp_check_fails() {
@@ -3113,11 +3117,17 @@ fn with_mptcp_allowed_the_mptcp_check_fails() {
     for b in &bad {
         show(&format!("caught: {b}"));
     }
+    assert_eq!(bad.len(), 3, "{bad:#?}");
+    assert!(bad[0].starts_with("MPTCP not refused: "), "{bad:#?}");
+    assert_eq!(
+        bad[1],
+        format!("MPTCP sent: the listener got {UNRECORDED_LEN} bytes"),
+        "{bad:#?}"
+    );
     assert!(
-        bad.iter().any(|b| b.starts_with(&format!(
-            "closed clean while the listener got {UNRECORDED_LEN} bytes over MPTCP (0 K_TCP records"
-        ))),
-        "not caught: {bad:#?}"
+        bad[2].starts_with("not clean: VERDICT ")
+            && bad[2].ends_with(" class=incomplete findings=0 reasons=unhooked-send-mptcp"),
+        "{bad:#?}"
     );
 }
 
@@ -3137,8 +3147,10 @@ fn kernel_tls_is_refused_under_observed_native_and_tcp_beside_it_is_recorded() {
 }
 
 /// Not vacuous: with `TCP_ULP` allowed (`native`'s filter), the kernel TLS
-/// records reach the listener with no `K_TCP` record of their send, the
-/// run closes clean, and the check fails.
+/// records reach the listener with no `K_TCP` record of their send, and the
+/// check fails: not refused, sent. The run no longer closes clean: the
+/// sensor's check of every send makes it incomplete,
+/// `unhooked-send-tcp-ulp-tls` (bn-sfo4), and that is its only reason.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_effects"]
 fn with_kernel_tls_allowed_the_ktls_check_fails() {
@@ -3151,10 +3163,16 @@ fn with_kernel_tls_allowed_the_ktls_check_fails() {
     for b in &bad {
         show(&format!("caught: {b}"));
     }
+    assert_eq!(bad.len(), 3, "{bad:#?}");
+    assert!(bad[0].starts_with("kernel TLS not refused: "), "{bad:#?}");
     assert!(
-        bad.iter()
-            .any(|b| b.starts_with("closed clean while the listener got")
-                && b.contains("bytes over kernel TLS (0 K_TCP records")),
-        "not caught: {bad:#?}"
+        bad[1].starts_with("kernel TLS sent: the listener got ")
+            && !bad[1].ends_with(" got 0 bytes"),
+        "{bad:#?}"
+    );
+    assert!(
+        bad[2].starts_with("not clean: VERDICT ")
+            && bad[2].ends_with(" class=incomplete findings=0 reasons=unhooked-send-tcp-ulp-tls"),
+        "{bad:#?}"
     );
 }

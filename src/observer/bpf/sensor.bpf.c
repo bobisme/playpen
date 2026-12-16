@@ -36,6 +36,9 @@
 // tests (bn-2f2p) add two: one that names a send's destination from its socket's peer at exit
 // (SENSOR_PLANT_UDP_PEER), and one that ignores every GSO segment size (SENSOR_PLANT_NO_GSO). The
 // release tests (bn-1wy5) add one that writes no K_SK_RELEASE record (SENSOR_PLANT_NO_RELEASE). The
+// backstop's tests (bn-sfo4) add two: one whose lsm/socket_sendmsg writes no K_SEND_UNHOOKED record
+// and leaves no pending mark (SENSOR_PLANT_NO_BACKSTOP), and one that leaves no mark
+// (SENSOR_PLANT_NO_PENDING). The
 // released object is built without any of these: it has the 16 MiB ring, the full lineage map and
 // no `tcfg` (unit tests in load.rs check).
 #include "vmlinux.h"
@@ -64,6 +67,7 @@ enum {
 	K_TASK_NEW = 80, K_TASK_REFUSED, K_TASK_UNSTAGED,
 	K_UDP6_ENTRY = 90, K_UDP6, // bn-2f2p
 	K_SK_RELEASE = 92,         // bn-1wy5
+	K_SEND_UNHOOKED = 93,      // bn-sfo4
 };
 
 struct ev {
@@ -106,9 +110,11 @@ struct rcnt {
 // it creates. birth: a number the sensor gives each task it propagates to, counting from 1 in a load;
 // a root's is ROOT_BIRTH | its pidfs inode, given at enrollment. parent_birth: the creator's birth.
 // pidfs: the task's pidfs inode, from the second stage (or enrollment, for a root); 0 until then.
+// pend: the mark of a send lsm/socket_sendmsg let through as one a hooked inet function records, until
+// that function's entry clears it (bn-sfo4, PEND_*); 0 at enrollment and in a new task's storage.
 struct origin {
 	u64 run, birth, parent_birth, pidfs;
-	u32 flags, pad;
+	u32 flags, pend;
 };
 
 #define O_ROOT 2    // enrolled by the service, not created by a run task
@@ -177,8 +183,22 @@ struct {
 // task_free spins between removing the lineage entry and the rest, to widen that window;
 // [T_SIGNAL_FAIL] one whose tasks the response's walk does not signal, reporting an error (bn-1yt3);
 // [T_FLAGS_LATE] one whose tasks' flags the response's walk first reads without PF_EXITING, as a
-// read made just before the task began to exit would (bn-wyk5).
-enum { T_FAIL_STORAGE, T_SKIP_STAGE2, T_SLOW_FREE, T_SIGNAL_FAIL, T_FLAGS_LATE, T_N = 5 };
+// read made just before the task began to exit would (bn-wyk5); [T_SLOW_SEND] one whose sends
+// lsm/socket_sendmsg lets through as hooked inet sends spin for a while after the check, so that a
+// test can change the socket's protocol between the check and the send (bn-sfo4); [T_SLOW_MMSG] one
+// whose messages of sendmmsg that the kernel sends past the LSM hook spin at the entry of
+// ____sys_sendmsg before their check, so that a test can change the socket's protocol between two
+// messages of one call (bn-sfo4).
+enum {
+	T_FAIL_STORAGE,
+	T_SKIP_STAGE2,
+	T_SLOW_FREE,
+	T_SIGNAL_FAIL,
+	T_FLAGS_LATE,
+	T_SLOW_SEND,
+	T_SLOW_MMSG,
+	T_N = 7
+};
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, T_N);
@@ -1495,9 +1515,20 @@ int BPF_PROG(x_unix_accept, struct socket *sock, struct socket *newsock, struct 
 	return 0;
 }
 
+// The task's send reached a hooked protocol function: it clears the task's pending mark (bn-sfo4).
+static __always_inline void send_reached(struct origin *o)
+{
+	if (o->pend)
+		o->pend = 0;
+}
+
 static __always_inline void send_enter(struct sock *sk)
 {
-	if (!sk || !cur_origin())
+	struct origin *o = cur_origin();
+	if (!o)
+		return;
+	send_reached(o);
+	if (!sk)
 		return;
 	u64 key = bpf_get_current_pid_tgid();
 	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, 0);
@@ -1604,6 +1635,436 @@ int BPF_PROG(x_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, siz
 	if (!cur_origin())
 		return 0;
 	emit(K_UNIX_STREAM, ret, len, send_exit(sock->sk), 0, socket_inode(sock));
+	return 0;
+}
+
+// ---- sends through no hooked function (bn-sfo4) ----
+//
+// The send hooks above see a send only in the protocol functions they are attached to: tcp_sendmsg,
+// udp_sendmsg, udpv6_sendmsg, unix_stream_sendmsg and unix_dgram_sendmsg. A socket whose send goes
+// to another function (MPTCP, kernel TLS, espintcp, ping, raw, packet, SCTP, a sockmap's) sends with
+// no record, however the socket reached the run: made by it (seccomp refuses the inet kinds it knows,
+// bn-31ov), passed in with SCM_RIGHTS, or made another protocol than the one asked for by a host
+// program on update_socket_protocol. lsm/socket_sendmsg runs before the protocol's function in every
+// send that goes through sock_sendmsg, with the socket readable: the spike of 14.21 saw it for write,
+// writev, send, sendto, sendmsg, sendfile, splice and io_uring's send, sendmsg, write and zero-copy
+// send (inline and in its workers), on fourteen kinds of socket. An LSM program is never skipped by the
+// kernel's recursion guard. Two sends pass it by:
+//
+// - a message of sendmmsg after the first, when its address is the same as that of the last message
+//   sent (____sys_sendmsg sends it through sock_sendmsg_nosec): fentry/____sys_sendmsg makes the
+//   kernel's own test, on the same values, and makes the same check when the test says the LSM hook
+//   will be skipped (review F2 of bn-sfo4; observed-native's filter also refuses sendmmsg);
+// - an AF_XDP socket, which transmits from its rings without a send: see "AF_XDP" below.
+//
+// The check sorts the socket by the kernel's own objects, whose addresses the loader resolves from
+// /proc/kallsyms (typeless ksyms; the load fails when one is missing or hidden):
+//
+// - AF_UNIX: hooked when its ops' sendmsg is unix_stream_sendmsg, unix_dgram_sendmsg or
+//   unix_seqpacket_sendmsg, which sends through unix_dgram_sendmsg;
+// - AF_INET, AF_INET6: hooked when its ops' sendmsg is inet_sendmsg or inet6_sendmsg, its sk_prot is
+//   tcp_prot, tcpv6_prot, udp_prot or udpv6_prot, and, for TCP, it has no upper-layer protocol
+//   (icsk_ulp_ops): kernel TLS and espintcp send through their own functions, and a ULP is counted
+//   unhooked even where it keeps tcp_sendmsg. On the reference kernel both of its ULPs a run can set
+//   replace sk_prot too, so the ULP term decides alone only for a ULP that keeps tcp_prot; the guest
+//   test gives one with a test module;
+// - AF_NETLINK with protocol NETLINK_ROUTE, which seccomp lets a run make: hooked when the send's
+//   destination is the kernel (port 0, no group), from the message's address when it has one, else
+//   from the socket's connected destination; a request that changes the kernel's state needs
+//   CAP_NET_ADMIN of the sender, which the kernel checks on every message. A destination set by
+//   connect() is not checked again at the send, so a socket connected to a user peer or a group
+//   outside the run and passed in sends to it: that is unhooked (review th-s2lqjj of cr-oy7mo7);
+// - every other socket is unhooked.
+//
+// An unhooked send writes one K_SEND_UNHOOKED record, and the evaluator makes the run incomplete,
+// naming the protocol: a1 the socket's family | type << 16 | protocol << 32; a2 and a3 the name of a
+// TCP socket's upper-layer protocol (16 bytes, NUL-padded, little-endian); ret the length asked for;
+// the socket as the object. It is written before the send, whatever the send then returns. A send an
+// earlier BPF LSM program refused (`ret`) writes nothing.
+//
+// A socket's sk_prot can change between this check and the protocol's dispatch, which reads it
+// unlocked: another task holding the socket sets an upper-layer protocol (espintcp, which needs no
+// privilege), or the host puts it in a sockmap. The spike saw 3 of 322,187 sends sorted as TCP reach
+// espintcp_sendmsg instead (14.21). So a hooked inet send leaves a mark in the task's origin (`pend`),
+// which the entry of tcp_sendmsg, udp_sendmsg or udpv6_sendmsg clears in the same task (the entry of
+// unix_stream_sendmsg clears it too, which changes nothing: every check reads the mark before it sets
+// one). A mark still
+// set at the task's next send, or when the task is freed (lsm/task_free, before its run's live count
+// drops), is a send that reached none of them: one K_SEND_UNHOOKED record with R_SEND_UNREACHED, no
+// object, and the family, type and protocol the mark kept. A UDP send whose implicit bind fails
+// (EAGAIN, no free port) also leaves its mark, and reads incomplete: a false incomplete, never a false
+// clean. A hooked fentry the recursion guard skipped does the same, and is loss already. Unix sockets
+// take no mark: their ops' sendmsg never changes, and a seqpacket send on an unconnected socket fails
+// before unix_dgram_sendmsg.
+//
+// A route netlink send let through to the kernel leaves the same mark, which the entry of
+// netlink_unicast clears when a user socket sends to port 0. Another holder can connect the socket
+// between the check and the send, which reads its destination unlocked: so while a run task holds a
+// route netlink mark, a user socket's netlink_unicast to another port, or its broadcast, writes the
+// record there with R_SEND_UNREACHED (a2 the port, a3 the group) and clears the mark. The broadcast
+// is seen at netlink_broadcast_filtered as well as netlink_broadcast: on the reference kernel
+// netlink_sendmsg has netlink_broadcast inlined, and calls netlink_broadcast_filtered (a group race
+// read clean with netlink_broadcast alone). And a netlink_unicast to port 0 from a socket whose
+// connected group is set (dst_group) is recorded too, in case a kernel inlines both: the send may
+// have gone to the group first. A send whose destination the check saw was not the kernel was
+// recorded there and left no mark. The
+// kernel's own sockets (NETLINK_F_KERNEL_SOCKET: its replies and notifications, sent inside the
+// request) are not judged. A failed send that returns before netlink_unicast (no memory, a message
+// past the send buffer) leaves its mark: a false incomplete, never a false clean, as is an entry the
+// recursion guard skipped. So does an address the kernel refuses (too short, or of another family),
+// which the check lets through as the kernel's; a send to a user port or group is recorded at the
+// check even when the kernel then refuses it (EPERM without CAP_NET_ADMIN); and a send with an
+// explicit kernel address on a socket connected to a group is recorded at netlink_unicast, which
+// reads the connected group (open LOW th-33j3n5 of cr-oy7mo7, accepted as a limit). Each is a false
+// incomplete (plan 14.21, Limits).
+//
+// With SENSOR_PLANT_NO_BACKSTOP (test builds), these programs write nothing and leave no mark; with
+// SENSOR_PLANT_NO_PENDING, they leave no mark; with SENSOR_PLANT_NO_NEXT_CHECK, a send does not look
+// for the mark of the task's last send; with SENSOR_PLANT_NO_MMSG, the entry of ____sys_sendmsg makes
+// no check; with SENSOR_PLANT_ULP_IGNORED, a TCP socket's upper-layer protocol is not looked at; with
+// SENSOR_PLANT_NO_XDP, the AF_XDP entries write nothing.
+#if (defined(SENSOR_PLANT_NO_BACKSTOP) || defined(SENSOR_PLANT_NO_PENDING) ||                          \
+     defined(SENSOR_PLANT_NO_NEXT_CHECK) || defined(SENSOR_PLANT_NO_MMSG) ||                            \
+     defined(SENSOR_PLANT_ULP_IGNORED) || defined(SENSOR_PLANT_NO_XDP)) &&                              \
+	!defined(SENSOR_TEST)
+#error "the backstop's plants are for test builds"
+#endif
+
+#define R_SEND_UNREACHED 0x2000000 // a send let through as hooked that reached no hooked function
+#define AF_NETLINK_ 16
+#define NETLINK_ROUTE_ 0
+#define IPPROTO_TCP_ 6
+#define SOCK_STREAM_ 1
+// pend: PEND_SET | family << 8 | protocol << 16 | type << 24 (each fits 8 bits for TCP and UDP).
+#define PEND_SET 1
+
+extern const void tcp_prot __ksym;
+extern const void tcpv6_prot __ksym;
+extern const void udp_prot __ksym;
+extern const void udpv6_prot __ksym;
+extern const void inet_sendmsg __ksym;
+extern const void inet6_sendmsg __ksym;
+extern const void unix_stream_sendmsg __ksym;
+extern const void unix_dgram_sendmsg __ksym;
+extern const void unix_seqpacket_sendmsg __ksym;
+
+// `freed`: written at lsm/task_free, after the task's cgroups are released, so no cgroup is named.
+static __always_inline void unhooked_rec(struct origin *o, struct task_struct *t, u64 ftp, u64 ulp_lo,
+					 u64 ulp_hi, s64 len, struct obj ob, u32 xflags, int freed)
+{
+	struct ev *e = reserve(K_SEND_UNHOOKED, o, t);
+	if (!e)
+		return;
+	if (freed)
+		e->cgid = 0;
+	e->ret = len;
+	e->a1 = ftp;
+	e->a2 = ulp_lo;
+	e->a3 = ulp_hi;
+	e->dev = ob.dev;
+	e->ino = ob.ino;
+	e->mode = ob.mode;
+	e->flags |= xflags;
+	bpf_ringbuf_submit(e, 0);
+}
+
+// The test build's hold of a send between its check and its dispatch (tcfg[T_SLOW_SEND]).
+static __always_inline void test_slow_send(void)
+{
+#ifdef SENSOR_TEST
+	if (test_current_is(T_SLOW_SEND))
+		for (int i = 0; i < 32; i++)
+			bpf_loop(1 << 23, test_spin, NULL, 0);
+#endif
+}
+
+// The mark of a send let through as hooked (bn-sfo4): family, protocol and type.
+static __always_inline void pend_set(struct origin *o, u16 family, u16 protocol, u16 type)
+{
+#ifndef SENSOR_PLANT_NO_PENDING
+	o->pend = PEND_SET | (u32)(family & 0xff) << 8 | (u32)(protocol & 0xff) << 16 | (u32)(type & 0xff) << 24;
+#endif
+}
+
+// A route netlink send's destination: the message's address when it has one, else the socket's
+// connected one. True when it is the kernel. An address the kernel refuses (shorter than
+// sockaddr_nl, or of another family) sends nothing, and is let through as the kernel's: its mark is
+// never cleared, a false incomplete; one that cannot be read is not the kernel.
+static __always_inline int nl_to_kernel(struct sock *sk, struct msghdr *msg, u32 *portid, u32 *group)
+{
+	int namelen = BPF_CORE_READ(msg, msg_namelen);
+	if (namelen) {
+		struct sockaddr_nl a = {};
+		if (namelen < (int)sizeof(a))
+			return 1;
+		void *name = BPF_CORE_READ(msg, msg_name);
+		if (!name || bpf_probe_read_kernel(&a, sizeof(a), name)) {
+			*portid = ~0U;
+			return 0;
+		}
+		if (a.nl_family != AF_NETLINK_)
+			return 1;
+		*portid = a.nl_pid;
+		*group = a.nl_groups;
+	} else {
+		*portid = BPF_CORE_READ((struct netlink_sock *)sk, dst_portid);
+		*group = BPF_CORE_READ((struct netlink_sock *)sk, dst_group);
+	}
+	return !*portid && !*group;
+}
+
+// The task's pending mark, if still set: the send it marked reached no hooked function. `freed`: at
+// lsm/task_free.
+static __always_inline void pend_check(struct origin *o, struct task_struct *t, int freed)
+{
+	u32 p = o->pend;
+	if (!p)
+		return;
+	o->pend = 0;
+	struct obj none = {};
+	u64 ftp = (u64)((p >> 8) & 0xff) | (u64)(p >> 24) << 16 | (u64)((p >> 16) & 0xff) << 32;
+	unhooked_rec(o, t, ftp, 0, 0, 0, none, R_SEND_UNREACHED, freed);
+}
+
+// A send's check, before it: first the mark of the task's last send, then the sort of this one.
+static __always_inline void send_check(struct origin *o, struct task_struct *t, struct socket *sock,
+				       struct msghdr *msg, s64 size)
+{
+#ifndef SENSOR_PLANT_NO_NEXT_CHECK
+	pend_check(o, t, 0);
+#endif
+#ifdef SENSOR_PLANT_NO_BACKSTOP
+	if (sock)
+		return;
+#endif
+	struct sock *sk = BPF_CORE_READ(sock, sk);
+	const struct proto_ops *ops = BPF_CORE_READ(sock, ops);
+	void *send = ops ? (void *)BPF_CORE_READ(ops, sendmsg) : NULL;
+	u16 family = 0, type = 0, protocol = 0;
+	void *prot = NULL;
+	if (sk) {
+		family = BPF_CORE_READ(sk, __sk_common.skc_family);
+		type = BPF_CORE_READ(sk, sk_type);
+		protocol = BPF_CORE_READ(sk, sk_protocol);
+		prot = BPF_CORE_READ(sk, __sk_common.skc_prot);
+	}
+	u64 ulp[2] = {};
+	if (family == AF_UNIX_) {
+		if (send == &unix_stream_sendmsg || send == &unix_dgram_sendmsg || send == &unix_seqpacket_sendmsg)
+			return;
+	} else if (family == AF_INET_ || family == AF_INET6_) {
+		int tcp = prot == &tcp_prot || prot == &tcpv6_prot;
+		int udp = prot == &udp_prot || prot == &udpv6_prot;
+		const struct tcp_ulp_ops *u = NULL;
+		if (protocol == IPPROTO_TCP_ && type == SOCK_STREAM_) {
+			u = BPF_CORE_READ((struct inet_connection_sock *)sk, icsk_ulp_ops);
+			if (u)
+				bpf_probe_read_kernel_str(ulp, sizeof(ulp), &u->name);
+		}
+#ifdef SENSOR_PLANT_ULP_IGNORED
+		u = NULL;
+#endif
+		if ((send == &inet_sendmsg || send == &inet6_sendmsg) && (udp || (tcp && !u))) {
+			pend_set(o, family, protocol, type);
+			test_slow_send();
+			return;
+		}
+	} else if (family == AF_NETLINK_ && protocol == NETLINK_ROUTE_ && sk) {
+		u32 portid = 0, group = 0;
+		if (nl_to_kernel(sk, msg, &portid, &group)) {
+			pend_set(o, family, protocol, type);
+			test_slow_send();
+			return;
+		}
+		ulp[0] = portid;
+		ulp[1] = group;
+	}
+	unhooked_rec(o, t, (u64)family | (u64)type << 16 | (u64)protocol << 32, ulp[0], ulp[1], size,
+		     obj_of(socket_inode(sock)), 0, 0);
+}
+
+SEC("lsm/socket_sendmsg")
+int BPF_PROG(socket_sendmsg, struct socket *sock, struct msghdr *msg, int size, int ret)
+{
+	struct origin *o = cur_origin();
+	if (ret || !o)
+		return ret;
+	send_check(o, bpf_get_current_task_btf(), sock, msg, size);
+	return ret;
+}
+
+// ____sys_sendmsg's own test for a message of sendmmsg it sends past the LSM hook: an address, of the
+// length of the last message sent and equal to it byte for byte. The address is the kernel's copy
+// (msg_namelen at most sizeof(struct sockaddr_storage)), and used_address its own record.
+static __always_inline int mmsg_skips_check(struct msghdr *msg, struct used_address *used)
+{
+	void *name = BPF_CORE_READ(msg, msg_name);
+	int namelen = BPF_CORE_READ(msg, msg_namelen);
+	u32 len = BPF_CORE_READ(used, name_len);
+	if (!name || (u32)namelen != len || len > sizeof(struct __kernel_sockaddr_storage))
+		return 0;
+	struct __kernel_sockaddr_storage a, b;
+	if (bpf_probe_read_kernel(&a, sizeof(a), &used->name) || bpf_probe_read_kernel(&b, sizeof(b), name))
+		return 1; // unreadable: checked, which errs to a record
+	const u8 *pa = (const u8 *)&a, *pb = (const u8 *)&b;
+	for (u32 i = 0; i < sizeof(a); i++) {
+		if (i >= len)
+			break;
+		if (pa[i] != pb[i])
+			return 0;
+	}
+	return 1;
+}
+
+// The test build's hold of a message of sendmmsg that will pass the LSM hook, before its check
+// (tcfg[T_SLOW_MMSG]).
+static __always_inline void test_slow_mmsg(void)
+{
+#ifdef SENSOR_TEST
+	if (test_current_is(T_SLOW_MMSG))
+		for (int i = 0; i < 32; i++)
+			bpf_loop(1 << 23, test_spin, NULL, 0);
+#endif
+}
+
+// Each message of sendmmsg (used_address set; sendmsg and io_uring pass none; the first message finds
+// name_len UINT_MAX): the check, when the kernel will send it past lsm/socket_sendmsg. An earlier BPF
+// LSM verdict is not in play: that hook does not run for it.
+SEC("fentry/____sys_sendmsg")
+int BPF_PROG(n_sys_sendmsg, struct socket *sock, struct msghdr *msg, unsigned int flags,
+	     struct used_address *used)
+{
+	if (!used)
+		return 0;
+	struct origin *o = cur_origin();
+	if (!o || !mmsg_skips_check(msg, used))
+		return 0;
+	test_slow_mmsg();
+#ifndef SENSOR_PLANT_NO_MMSG
+	send_check(o, bpf_get_current_task_btf(), sock, msg, BPF_CORE_READ(msg, msg_iter.count));
+#endif
+	return 0;
+}
+
+// ---- AF_XDP (review F1 of bn-sfo4) ----
+//
+// An AF_XDP socket transmits the frames its transmit ring names, from memory the socket's owner
+// registered: in copy mode from xsk_sendmsg or xsk_poll, in zero-copy mode from the driver, after a
+// wakeup or on its own. So a run can send on one, made or passed in, with no send at all: register
+// memory, make the rings, map the transmit ring, bind, write a descriptor and poll (the review's
+// probe 9 read clean). Every call of a run task that makes an AF_XDP socket transmit, or lets it, is
+// recorded as an unhooked send (K_SEND_UNHOOKED, family 44, `unhooked-send-xdp`), whatever the
+// socket's state: its bind, a mapping of any of its rings, a poll and a receive (a receive wakes a
+// zero-copy driver, which may transmit), at the entries of xsk_bind, xsk_mmap, xsk_poll and
+// xsk_recvmsg; xsk_sendmsg passes lsm/socket_sendmsg. a2 names the call (its name, NUL-padded), ret
+// is 0 (a receive: the length asked for). This errs broad: a socket that only receives reads
+// incomplete too. A setsockopt that makes rings or registers memory is not recorded: it transmits
+// nothing, and the rings cannot be written without a mapping. The entries are tracing programs: one
+// the recursion guard skips is loss, and the run reads incomplete for it.
+#define AF_XDP_ 44
+#define XDP_BIND 0x646e6962ULL	     // "bind"
+#define XDP_MMAP 0x70616d6dULL	     // "mmap"
+#define XDP_POLL 0x6c6c6f70ULL	     // "poll"
+#define XDP_RECVMSG 0x67736d76636572ULL // "recvmsg"
+
+static __always_inline void xdp_rec(struct socket *sock, u64 call, s64 len)
+{
+#ifdef SENSOR_PLANT_NO_XDP
+	if (sock)
+		return;
+#endif
+	struct origin *o = cur_origin();
+	if (!o || !sock)
+		return;
+	struct sock *sk = BPF_CORE_READ(sock, sk);
+	u16 type = sk ? BPF_CORE_READ(sk, sk_type) : 0;
+	u16 protocol = sk ? BPF_CORE_READ(sk, sk_protocol) : 0;
+	unhooked_rec(o, bpf_get_current_task_btf(), (u64)AF_XDP_ | (u64)type << 16 | (u64)protocol << 32, call,
+		     0, len, obj_of(socket_inode(sock)), 0, 0);
+}
+
+SEC("fentry/xsk_bind")
+int BPF_PROG(n_xsk_bind, struct socket *sock)
+{
+	xdp_rec(sock, XDP_BIND, 0);
+	return 0;
+}
+
+SEC("fentry/xsk_mmap")
+int BPF_PROG(n_xsk_mmap, struct file *file, struct socket *sock)
+{
+	xdp_rec(sock, XDP_MMAP, 0);
+	return 0;
+}
+
+SEC("fentry/xsk_poll")
+int BPF_PROG(n_xsk_poll, struct file *file, struct socket *sock)
+{
+	xdp_rec(sock, XDP_POLL, 0);
+	return 0;
+}
+
+SEC("fentry/xsk_recvmsg")
+int BPF_PROG(n_xsk_recvmsg, struct socket *sock, struct msghdr *m, size_t len)
+{
+	xdp_rec(sock, XDP_RECVMSG, len);
+	return 0;
+}
+
+// A user route netlink socket's delivery in a run task that holds a route netlink mark (bn-sfo4):
+// to the kernel (port 0) it clears the mark; to another port, or to a group, the send the check let
+// through as the kernel's went to another party: recorded, R_SEND_UNREACHED. The kernel's own
+// sockets send replies and notifications inside the request, and are not judged.
+static __always_inline void nl_deliver(struct sock *ssk, struct sk_buff *skb, u32 portid, u32 group,
+				       int broadcast)
+{
+#ifdef SENSOR_PLANT_NO_BACKSTOP
+	if (ssk)
+		return;
+#endif
+	struct origin *o = cur_origin();
+	if (!o || !ssk)
+		return;
+	if (BPF_CORE_READ(ssk, __sk_common.skc_family) != AF_NETLINK_ ||
+	    BPF_CORE_READ(ssk, sk_protocol) != NETLINK_ROUTE_)
+		return;
+	unsigned long nlflags = BPF_CORE_READ((struct netlink_sock *)ssk, flags);
+	if (nlflags & (1UL << NETLINK_F_KERNEL_SOCKET))
+		return;
+	u32 p = o->pend;
+	if (!p || ((p >> 8) & 0xff) != AF_NETLINK_)
+		return;
+	o->pend = 0;
+	if (!broadcast && !portid) {
+		group = BPF_CORE_READ((struct netlink_sock *)ssk, dst_group);
+		if (!group)
+			return;
+	}
+	struct task_struct *t = bpf_get_current_task_btf();
+	u16 type = BPF_CORE_READ(ssk, sk_type);
+	s64 len = skb ? BPF_CORE_READ(skb, len) : 0;
+	unhooked_rec(o, t, (u64)AF_NETLINK_ | (u64)type << 16 | (u64)NETLINK_ROUTE_ << 32, portid, group, len,
+		     obj_of(socket_inode(BPF_CORE_READ(ssk, sk_socket))), R_SEND_UNREACHED, 0);
+}
+
+SEC("fentry/netlink_unicast")
+int BPF_PROG(n_netlink_unicast, struct sock *ssk, struct sk_buff *skb, u32 portid, int nonblock)
+{
+	nl_deliver(ssk, skb, portid, 0, 0);
+	return 0;
+}
+
+SEC("fentry/netlink_broadcast")
+int BPF_PROG(n_netlink_broadcast, struct sock *ssk, struct sk_buff *skb, u32 portid, u32 group, gfp_t allocation)
+{
+	nl_deliver(ssk, skb, portid, group, 1);
+	return 0;
+}
+
+SEC("fentry/netlink_broadcast_filtered")
+int BPF_PROG(n_netlink_bcast_filtered, struct sock *ssk, struct sk_buff *skb, u32 portid, u32 group)
+{
+	nl_deliver(ssk, skb, portid, group, 1);
 	return 0;
 }
 
@@ -1770,8 +2231,10 @@ static __always_inline u32 udp_mode(struct sock *sk, struct msghdr *msg)
 // (corked data), a2 its UDP_SEGMENT size, a3 the length asked for, flags the mode.
 static __always_inline void udp_enter(u32 kind, struct sock *sk, struct msghdr *msg, size_t len, int v6)
 {
-	if (!cur_origin())
+	struct origin *o = cur_origin();
+	if (!o)
 		return;
+	send_reached(o);
 	u64 k = bpf_get_current_pid_tgid();
 	u32 f = udp_mode(sk, msg);
 	struct udp_tx *s = bpf_map_lookup_elem(&udp_tx, &k);
@@ -2125,6 +2588,9 @@ int BPF_PROG(task_free, struct task_struct *task)
 			bpf_ringbuf_submit(e, 0);
 		}
 	}
+	// A send the task's last check let through that reached no hooked function (bn-sfo4): written
+	// before the live count drops, so the run's closure finds it.
+	pend_check(o, task, 1);
 	if (counted && c)
 		__sync_fetch_and_add(&c->live, -1);
 	return 0;

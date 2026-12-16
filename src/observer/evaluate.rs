@@ -195,6 +195,19 @@
 //!   `unqualified-udp-header`) or whose exit found no state of its call
 //!   (`UDP_UNTRACKED`: `unqualified-udp-untracked`), whatever it returned,
 //!   since its datagram may have left. Its effect is still judged.
+//! - a send through no function the sensor hooks (`K_SEND_UNHOOKED`,
+//!   bn-sfo4; docs/sandbox-plan.md 14.21): the sensor's
+//!   `lsm/socket_sendmsg` writes one for every send by a run task on a
+//!   socket whose send goes elsewhere than `tcp_sendmsg`, `udp_sendmsg`,
+//!   `udpv6_sendmsg` or the Unix send functions (MPTCP, a TCP socket with
+//!   an upper-layer protocol such as kernel TLS, ping, raw, packet; each
+//!   message of `sendmmsg` too, at the entry of `____sys_sendmsg`), for a
+//!   send it let through as TCP or UDP that reached none of them
+//!   (`SEND_UNREACHED`), and for a bind, ring mapping, poll or receive on
+//!   an `AF_XDP` socket, which transmits with no send. It makes the run incomplete
+//!   (`unhooked-send-<protocol>`, [`unhooked_protocol`]) whatever the send
+//!   returned, and is not otherwise judged: no record holds where its
+//!   bytes went.
 //!
 //! Records that are not effects (fsync, the UDP entries, a new task, a
 //! connection's record) are kept and not judged. A write is claimed as
@@ -489,6 +502,7 @@ pub const SENSOR_KINDS: &[u16] = &[
     80, 81, 82, // tasks
     90, 91, // UDP over IPv6 sockets (bn-2f2p)
     92, // a socket's release (bn-1wy5)
+    93, // a send through no hooked function (bn-sfo4)
 ];
 
 /// Sensor record kinds the evaluator gives meaning to (`K_*`).
@@ -551,6 +565,10 @@ mod k {
     /// `a2` the instance of a Unix socket a run task created, with its
     /// identity in `dev` and `ino`; no sequence number.
     pub const SK_RELEASE: u16 = 92;
+    /// A send through no function the sensor hooks (bn-sfo4): `a1` the
+    /// socket's family, type and protocol, `a2` and `a3` a TCP socket's
+    /// upper-layer protocol name.
+    pub const SEND_UNHOOKED: u16 = 93;
     pub const TASK_NEW: u16 = 80;
     pub const TASK_REFUSED: u16 = 81;
     pub const TASK_UNSTAGED: u16 = 82;
@@ -630,6 +648,10 @@ impl SensorRecord {
     /// The `flags` bit of a UDP send whose exit found no state of its call
     /// (`R_UDP_UNTRACKED`): whether a header was built is unknown.
     pub const UDP_UNTRACKED: u32 = 0x100_0000;
+    /// The `flags` bit of a `K_SEND_UNHOOKED` record for a send the sensor
+    /// let through as hooked that reached no hooked function
+    /// (`R_SEND_UNREACHED`, bn-sfo4).
+    pub const SEND_UNREACHED: u32 = 0x200_0000;
 
     /// Whether the call was a stacked filesystem's own.
     #[must_use]
@@ -827,6 +849,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         | k::INET_CONNECT
         | k::UNIX_PEER
         | k::SK_RELEASE
+        | k::SEND_UNHOOKED
         | k::TASK_NEW => Meaning::Note,
         k::TASK_REFUSED | k::TASK_UNSTAGED | k::DIO_UNTRACKED => Meaning::Incident,
         _ => Meaning::Untranslated,
@@ -870,6 +893,52 @@ const fn udp_unqualified(r: &SensorRecord) -> Option<&'static str> {
         Some("untracked")
     } else {
         None
+    }
+}
+
+/// The protocol a `K_SEND_UNHOOKED` record names (bn-sfo4), for its
+/// reason.
+///
+/// It comes from the socket's family, type and protocol (`a1`) and a TCP
+/// socket's upper-layer protocol (`a2`, `a3`): `mptcp`, `tcp-ulp-tls`,
+/// `tcp-ulp-espintcp`, `ping`, `raw-253`, `packet`, `sctp`, `netlink-2`, …;
+/// `tcp-replaced` or `udp-replaced` for a TCP or UDP socket whose send
+/// functions are not the kernel's own (a sockmap's); `-unreached` after
+/// the name for a send the sensor let through as hooked that reached no
+/// hooked function. The upper-layer protocol's name is escaped.
+#[must_use]
+pub fn unhooked_protocol(r: &SensorRecord) -> String {
+    let family = r.a1 & 0xffff;
+    let ty = (r.a1 >> 16) & 0xffff;
+    let protocol = (r.a1 >> 32) & 0xffff;
+    let mut ulp = [0_u8; 16];
+    ulp[..8].copy_from_slice(&r.a2.to_le_bytes());
+    ulp[8..].copy_from_slice(&r.a3.to_le_bytes());
+    let ulp = &ulp[..ulp.iter().position(|&b| b == 0).unwrap_or(ulp.len())];
+    let unreached = r.flags & SensorRecord::SEND_UNREACHED != 0;
+    let name = match (family, ty, protocol) {
+        (2 | 10, 1, 6) if !ulp.is_empty() => format!("tcp-ulp-{}", escape(ulp)),
+        (2 | 10, 1, 6) if unreached => "tcp".to_owned(),
+        (2 | 10, 1, 6) => "tcp-replaced".to_owned(),
+        (2 | 10, 1, 262) => "mptcp".to_owned(),
+        (2 | 10, 2, 17) if unreached => "udp".to_owned(),
+        (2 | 10, 2, 17) => "udp-replaced".to_owned(),
+        (2 | 10, _, 132) => "sctp".to_owned(),
+        (2, 2, 1) => "ping".to_owned(),
+        (10, 2, 58) => "ping6".to_owned(),
+        (2 | 10, 3, p) => format!("raw-{p}"),
+        (1, ..) => "unix-replaced".to_owned(),
+        (16, _, p) => format!("netlink-{p}"),
+        (17, ..) => "packet".to_owned(),
+        (38, ..) => "alg".to_owned(),
+        (40, ..) => "vsock".to_owned(),
+        (44, ..) => "xdp".to_owned(),
+        (f, t, p) => format!("family-{f}-type-{t}-protocol-{p}"),
+    };
+    if unreached {
+        format!("{name}-unreached")
+    } else {
+        name
     }
 }
 
@@ -1441,6 +1510,9 @@ pub enum Reason {
     NamedFifo,
     /// A UDP send in a mode not qualified (bn-2f2p): `corked` or `gso`.
     UdpMode(&'static str),
+    /// A send through no function the sensor hooks (`K_SEND_UNHOOKED`,
+    /// bn-sfo4), with its protocol ([`unhooked_protocol`]).
+    UnhookedSend(String),
     /// Effects, and no policy to judge them by.
     NoPolicy,
 }
@@ -1513,6 +1585,7 @@ impl std::fmt::Display for Reason {
             Self::Unjudged(u) => write!(f, "unjudged-{u:?}"),
             Self::NamedFifo => f.write_str("unjudged-named-fifo"),
             Self::UdpMode(m) => write!(f, "unqualified-udp-{m}"),
+            Self::UnhookedSend(p) => write!(f, "unhooked-send-{p}"),
             Self::NoPolicy => f.write_str("no-policy"),
         }
     }
@@ -2075,6 +2148,9 @@ fn check_event(
     }
     if let Some(mode) = udp_unqualified(&e) {
         why.why(Reason::UdpMode(mode));
+    }
+    if e.kind == k::SEND_UNHOOKED {
+        why.why(Reason::UnhookedSend(unhooked_protocol(&e)));
     }
     // The upper inodes named for this record, which is the next own
     // record of its task.

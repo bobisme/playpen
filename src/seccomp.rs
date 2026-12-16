@@ -60,11 +60,12 @@
 //!
 //! These two refusals judge only the run's own calls. They do not make
 //! every inet send of a run pass a hook: an MPTCP or kernel TLS socket made
-//! outside the run and passed in with `SCM_RIGHTS` sends with no record and
-//! its run reads clean (a plain TCP socket passed the same way reads
-//! incomplete), and a host BPF program on `update_socket_protocol` (host
-//! root) can turn an allowed `socket()` into MPTCP. The sensor backstop
-//! that would catch both at the send is bn-sfo4.
+//! outside the run and passed in with `SCM_RIGHTS` sends with no record (a
+//! plain TCP socket passed the same way is recorded and reads incomplete,
+//! for no peer), and a host BPF program on `update_socket_protocol` (host
+//! root) can turn an allowed `socket()` into MPTCP. The sensor catches
+//! both at the send: its check of every send (`lsm/socket_sendmsg`,
+//! bn-sfo4; plan 14.21) makes the run incomplete, naming the protocol.
 //!
 //! `AF_UNIX` stays open in every type the kernel makes: stream sends pass
 //! `unix_stream_sendmsg`, datagram and seqpacket sends `unix_dgram_sendmsg`

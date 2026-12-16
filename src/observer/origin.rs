@@ -66,7 +66,10 @@ pub struct Origin {
     pub pidfs: u64,
     /// `O_*` flags.
     pub flags: u32,
-    pad: u32,
+    /// The sensor's pending-send mark (`pend`, bn-sfo4): set by
+    /// `lsm/socket_sendmsg` for a send it let through as hooked, cleared by
+    /// the hooked function's entry; 0 at enrollment.
+    pend: u32,
 }
 
 /// `struct rcnt` of the sensor: one run's counters.
@@ -496,7 +499,7 @@ impl Origins {
             parent_birth: 0,
             pidfs,
             flags: O_ROOT | O_COUNTED,
-            pad: 0,
+            pend: 0,
         };
         let fd = root.as_raw_fd();
         if let Err(e) = map_update(self.origin.as_fd(), &fd, &origin, BPF_NOEXIST) {
