@@ -34,6 +34,18 @@
 # root-owned directory with the sticky bit (/var/tmp, /tmp); the base itself must be the caller's. Files
 # are staged only to destinations that do not exist yet, under directories the runner made.
 #
+# A run's images go at its exit: the staging trees always, and root.img when the guest's root was
+# read-only (DIR/root.ro), since it then holds only copies of host files; the disks the guest wrote,
+# out.img, tiny.img, eio.img and a writable root.img, only when the run passed (verify.sh and the host
+# check, after which DIR/passed is written) or no guest booted on them. Otherwise they stay for good
+# (out.kept or readback.failed says why): they hold what result/ does not, such as /var/log/playpen and
+# what a host check reads, and after a failed read-back the only copy of the results. Logs, serial
+# captures, result/ and the mark stay. A run holds an flock on its directory's .run.lock for its whole
+# life, children included, and each start clears the images of runs whose lock it can take (killed
+# before their exit) by the same rule, reading back the results of a run that booted first; a directory
+# from before this lock only when it has result/ and is over a day old. See sweep below for the exact
+# rule.
+#
 # The serial console is captured up to PLAYPEN_GUEST_SERIAL_MAX bytes (default 8 MiB). Past that, the
 # capture stops, QEMU is killed, and the run fails, whatever the guest wrote later.
 set -euo pipefail
@@ -125,17 +137,159 @@ done
 safe "$base"
 [ "$(stat -c %u -- "$base")" = "$me" ] || die "scratch base $base is not a directory of mine" 2
 [ "$(realpath -e -- "$base")" = "$base" ] || die "scratch base $base is not canonical" 2
+
+MARK=.playpen-guest-run
+MARK_LINE='tests/guest run directory; images here are deleted at exit'
+# Each run holds an exclusive flock on its directory's .run.lock from before it writes the mark until
+# its last process exits: QEMU and every other child inherit the descriptor. A lock another start can
+# take proves that no process of that run is left, whatever happened to its PIDs.
+LOCK=.run.lock
+
+# read_results DIR: copy the results disk's test logs, status and end record into DIR/result/ with
+# debugfs (no mount), then write DIR/readback.done. debugfs exits 0 even when it cannot open the image,
+# so the read counts only when the listing shows the root directory and each file copied has the size
+# the listing gives. Each file is read to FILE.part and replaces FILE only once its size is right, so a
+# failed read never truncates a copy an earlier read-back made. Returns 1 otherwise, with the reason on
+# stdout; out.img is left as it is.
+read_results() {
+	local d=$1 list f size got
+	{ [ -d "$d/result" ] && [ ! -L "$d/result" ]; } || mkdir -- "$d/result" || { echo "cannot make $d/result"; return 1; }
+	list=$(debugfs -R 'ls -p /' "$d/out.img" 2>> "$d/debugfs-ls.err") || { echo "debugfs ls of $d/out.img failed; see $d/debugfs-ls.err"; return 1; }
+	awk -F/ '$2 == 2 && $6 == "." {found = 1} END {exit !found}' <<< "$list" ||
+		{ echo "debugfs could not list the results disk $d/out.img; see $d/debugfs-ls.err"; return 1; }
+	for f in test.boot1.log test.boot2.log test.boot3.log test.log status end; do
+		size=$(awk -F/ -v f="$f" '$6 == f {print $7; exit}' <<< "$list")
+		[ -n "$size" ] || continue
+		debugfs -R "cat /$f" "$d/out.img" > "$d/result/$f.part" 2>> "$d/debugfs-cat.err" || { echo "debugfs cat /$f failed; see $d/debugfs-cat.err"; return 1; }
+		got=$(stat -c %s -- "$d/result/$f.part") || { echo "cannot stat $d/result/$f.part"; return 1; }
+		[ "$got" = "$size" ] || { echo "debugfs cat /$f gave $got bytes, not $size; see $d/debugfs-cat.err"; return 1; }
+		mv -f -- "$d/result/$f.part" "$d/result/$f" || { echo "cannot move $d/result/$f.part into place"; return 1; }
+	done
+	: > "$d/readback.done"
+}
+
+# clear_images DIR: delete what the runner built in DIR for one guest. The staging trees root/ and
+# eiotree/ always go, and root.img when no guest booted on it (neither boot.started nor serial.log
+# exists) or its guest's root was read-only (DIR/root.ro, which a runner from before bn-1o5f never
+# wrote). The disks the guest wrote (out.img, tiny.img, eio.img and a writable root.img, which holds
+# what a systemd guest wrote under /etc and /var) go only when the run passed (DIR/passed, written after
+# verify.sh and the host check) or no guest booted on them. Otherwise they stay for good, with
+# DIR/out.kept saying why: no check gave a verdict, and they hold what result/ lacks, such as
+# /var/log/playpen and what a host check reads. The results are read back into DIR/result/ first if no
+# read-back finished; after a failed read-back (DIR/readback.failed) out.img holds their only copy.
+# Never logs, serial captures, result/, the mark or the lock. Prints a line for kept disks.
+clear_images() {
+	local d=$1 f why booted=1
+	for f in root eiotree; do
+		[ -L "$d/$f" ] || [ ! -d "$d/$f" ] || rm -r -- "${d:?}/$f"
+	done
+	[ -e "$d/boot.started" ] || [ -e "$d/serial.log" ] || booted=
+	if [ -z "$booted" ] || [ -f "$d/root.ro" ]; then
+		rm -f -- "$d/root.img"
+	fi
+	[ -e "$d/out.img" ] || [ -e "$d/tiny.img" ] || [ -e "$d/eio.img" ] || [ -e "$d/root.img" ] || return 0
+	if [ -f "$d/readback.failed" ] || [ -f "$d/out.kept" ]; then
+		echo "kept the disk images in $d: kept earlier"
+	elif [ -f "$d/passed" ] || [ -z "$booted" ]; then
+		rm -f -- "$d/out.img" "$d/tiny.img" "$d/eio.img" "$d/root.img"
+	elif [ ! -f "$d/readback.done" ] && ! why=$(read_results "$d"); then
+		: > "$d/readback.failed"
+		echo "kept the disk images in $d: $why"
+	else
+		echo "the run ended before its checks gave a verdict" > "$d/out.kept"
+		echo "kept the disk images in $d: the run ended before its checks gave a verdict"
+	fi
+}
+
+# Clear the images of runs under the base that have ended, killed before their own cleanup ran. A run
+# directory is touched only if it is a real directory of the caller's (not a symlink) named run.XXXXXX
+# directly under the base, holding a regular-file mark whose first line is the runner's; no process may
+# name the directory on its command line; and its run must be proved gone:
+#   - with a .run.lock: it is a regular file (not a symlink) and this start takes its flock, which the
+#     run and every child of it (QEMU too) held from before the mark was written until they all exited.
+#     The flock stays held while the images are cleared, so two starts never clear one directory at once;
+#   - without one, the directory was made by a runner from before bn-1o5f: it must hold result/, which
+#     that runner made only after its QEMU had exited, and its mark must be over a day old (a runner
+#     that far along only reads the results disk and exits). A directory without result/ is never
+#     touched, since its runner may still be waiting, for as long as PLAYPEN_GUEST_WAIT says.
+# This runner makes the lock file and takes its flock before it writes the mark, so the directory of a
+# live run of this runner never shows the mark without the lock. One start sweeps at a time, holding
+# the base's .sweep.lock (a directory without a lock file has nothing else to keep two starts from
+# reading it back at once); a start that finds it held skips the sweep. Logs and result/ always stay.
+sweep() {
+	local d fd sl procs="" mt old n=0 kept=0 line
+	exec {sl}>> "$base/.sweep.lock" || return 1
+	if ! flock -n "$sl"; then
+		exec {sl}>&-
+		say "another start is clearing the images of ended runs under $base; not clearing here"
+		return 0
+	fi
+	for d in "$base"/run.??????; do
+		# Builtins only, so directories without images cost no process. One whose only images are
+		# disks kept for good has nothing to clear.
+		[ -d "$d/root" ] || [ -d "$d/eiotree" ] || { [ -e "$d/root.img" ] && [ -e "$d/root.ro" ]; } ||
+			{ { [ -e "$d/out.img" ] || [ -e "$d/tiny.img" ] || [ -e "$d/eio.img" ] || [ -e "$d/root.img" ]; } &&
+				[ ! -e "$d/readback.failed" ] && [ ! -e "$d/out.kept" ]; } || continue
+		[ ! -L "$d" ] && [ -d "$d" ] || continue
+		[ "$(stat -c %u -- "$d")" = "$me" ] || continue
+		[ -f "$d/$MARK" ] && [ ! -L "$d/$MARK" ] && [ "$(head -n 1 -- "$d/$MARK")" = "$MARK_LINE" ] || continue
+		[ -n "$procs" ] || procs=$(ps -ww -eo args=) || { exec {sl}>&-; return 1; }
+		case $procs in *"$d/"*) continue ;; esac
+		fd=
+		if [ -e "$d/$LOCK" ] || [ -L "$d/$LOCK" ]; then
+			[ -f "$d/$LOCK" ] && [ ! -L "$d/$LOCK" ] || continue
+			exec {fd}< "$d/$LOCK" || continue
+			if ! flock -n "$fd"; then
+				exec {fd}<&-
+				continue
+			fi
+		else
+			[ -d "$d/result" ] && [ ! -L "$d/result" ] || continue
+			mt=$(stat -c %Y -- "$d/$MARK") || continue
+			case $mt in "" | *[!0-9]*) continue ;; esac
+			old=$(($(date +%s) - mt))
+			[ "$old" -gt 86400 ] || continue
+		fi
+		line=$(clear_images "$d")
+		[ -z "$fd" ] || exec {fd}<&-
+		n=$((n + 1))
+		[ -z "$line" ] || { say "$line"; kept=$((kept + 1)); }
+	done
+	exec {sl}>&-
+	[ "$n" = 0 ] || say "cleared the images of $n ended runs under $base ($kept kept out.img)"
+}
+sweep || say "clearing the images of ended runs under $base failed; continuing"
+
 D=$(mktemp -d -- "$base/run.XXXXXX")
 [ "$(stat -c '%u %a' -- "$D")" = "$me 700" ] || die "run directory $D is not mine with mode 700"
+exec 7> "$D/$LOCK"
+flock -n 7 || die "cannot lock the new run directory $D"
 token=$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')
-MARK=.playpen-guest-run
-printf 'tests/guest run directory; images here are deleted at exit\n%s\n' "$token" > "$D/$MARK"
+printf '%s\n%s\n' "$MARK_LINE" "$token" > "$D/$MARK"
 mine() { [ -f "$D/$MARK" ] && [ ! -L "$D/$MARK" ] && [ "$(sed -n 2p "$D/$MARK")" = "$token" ]; }
+# At exit: the staging trees go, and root.img when the guest's root was read-only (root.ro). The guest's
+# disks, a writable root.img among them, go too when the run passed (verify.sh and the host check), or
+# when no guest booted on them (no boot.started). A run that failed after its
+# read-back keeps them for good (out.kept); one that died between the boot and the read-back keeps them
+# for a later start to read back and keep; after a failed read-back they stay for good. cleanup never
+# reads back itself: a QEMU of this run may outlive it (timeout runs QEMU in a process group of its own,
+# which a Ctrl-C does not reach), and only the lock proves it gone.
+passed=
 cleanup() {
 	mine || return 0
-	[ ! -d "$D/root" ] || rm -r -- "$D/root"
+	[ ! -d "$D/root" ] || rm -r -- "${D:?}/root"
 	[ ! -d "$D/eiotree" ] || rm -r -- "$D/eiotree"
-	rm -f -- "$D/root.img" "$D/tiny.img" "$D/eio.img"
+	[ ! -f "$D/root.ro" ] || rm -f -- "$D/root.img"
+	if [ -n "$passed" ] || [ ! -e "$D/boot.started" ]; then
+		rm -f -- "$D/out.img" "$D/tiny.img" "$D/eio.img" "$D/root.img"
+	elif [ -e "$D/readback.failed" ]; then
+		:
+	elif [ -f "$D/readback.done" ]; then
+		echo "the run failed" > "$D/out.kept"
+		say "kept the disk images in $D: the run failed"
+	else
+		say "kept the disk images in $D: the run ended before its results were read back; a later start reads them back"
+	fi
 }
 trap cleanup EXIT
 printf '%s\n' "$token" > "$D/token"
@@ -278,6 +432,9 @@ root_ro=on root_mode=ro
 boots=${guest_boots:-1}
 case $boots in [1-9]) ;; *) die "guest_boots=$boots is not 1 to 9" 2 ;; esac
 boot=1
+# root.ro before boot.started: a start that finds the boot started without it keeps root.img.
+[ "$root_mode" = rw ] || : > "$D/root.ro"
+: > "$D/boot.started"
 while :; do
 	say "booting $name in $D (boot $boot of at most $boots, lsm=$lsm, root $root_mode, $avail GiB available, no other qemu)"
 	# QEMU writes the serial console to its stdout. The reader keeps at most smax + 1 bytes; one more
@@ -315,14 +472,9 @@ while :; do
 done
 exec 9>&-
 
-# Fetch what reached the results disk (debugfs, no mount).
-mkdir "$D/result"
-list=$(debugfs -R 'ls -p /' "$D/out.img" 2> "$D/debugfs-ls.err") || die "debugfs ls of the results disk failed; see $D/debugfs-ls.err"
-for f in test.boot1.log test.boot2.log test.boot3.log test.log status end; do
-	if awk -F/ -v f="$f" '$6 == f {found = 1} END {exit !found}' <<< "$list"; then
-		debugfs -R "cat /$f" "$D/out.img" > "$D/result/$f" 2>> "$D/debugfs-cat.err" || die "debugfs cat /$f failed"
-	fi
-done
+# Fetch what reached the results disk (debugfs, no mount). When that fails, out.img holds the only copy
+# of the results, and it is kept: readback.failed tells cleanup and every later start to leave it.
+why=$(read_results "$D") || { : > "$D/readback.failed"; die "reading the results disk back failed: $why; $D/out.img and the other disks are kept"; }
 
 for b in 1 2 3; do
 	[ ! -f "$D/result/test.boot$b.log" ] || { echo "=== the test's output in boot $b, before the guest reset itself"; cat -- "$D/result/test.boot$b.log"; }
@@ -342,4 +494,8 @@ if [ "$v" -ne 0 ]; then
 	echo >&2
 fi
 say "run directory $D"
+if [ "$v" -eq 0 ]; then
+	: > "$D/passed"
+	passed=1
+fi
 exit "$v"

@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+# Tests of the guest runner's image handling (bn-1o5f), without a guest. Usage: tests/guest/runner-images.sh
+# (tests/runner_images.rs runs it under cargo test).
+#
+# runner.sh runs here as it is, on a fake test binary, with fakes first on its PATH for
+# qemu-system-x86_64 (it writes the test's results into out.img with debugfs -w and prints the end
+# marker, with the test's status FAKE_STATUS, default 0; FAKE_QEMU=corrupt then zeroes out.img's superblock, FAKE_QEMU=hold waits for a release file),
+# pgrep and free (a free host, whatever else runs on it), ldd (for the fake binary only), cargo and
+# debugfs (the real one; FAKE_DEBUGFS=short truncates `cat /test.log`). It still needs /dev/kvm, which
+# it only checks, and mkfs.ext4, debugfs, flock and timeout. The scratch base is a new directory under
+# /tmp, removed at the end when every check passed.
+#
+# Checks, each on the run directories' files:
+#   1. a passing run leaves no image or staging tree, and keeps its logs, mark and result/;
+#   2. a run whose results disk cannot be read back keeps out.img (and readback.failed), and only it;
+#      so does a run whose read-back gives a short file, and a run whose test fails (out.kept);
+#   3. a run SIGKILLed while its QEMU runs keeps everything while that QEMU (holding the run's lock)
+#      lives; once it is gone, the next start reads its results back and clears its images;
+#   4. a run in its guest keeps its images through another start;
+#   5. a run waiting for the boot lock (no process names its directory; only its lock shows it lives)
+#      keeps its images through another start;
+#   6. a start leaves alone: a symlink to a run directory elsewhere, a directory without the mark, with
+#      another mark, with a symlinked mark or lock, one a process names, one not named run.XXXXXX, a
+#      run directory from before bn-1o5f (no lock) under a day old or that a process names, and an
+#      out.img whose read-back failed before; it clears an ended run's directory and one from before
+#      bn-1o5f over a day old with result/, reading their results back first, keeps the out.img of an
+#      ended run it cannot read back without truncating an earlier copy in result/, keeps it (out.kept)
+#      when the results lack the run's end record or the test failed, leaves a directory from before
+#      bn-1o5f without result/ alone, and clears the out.img of a run killed before its guest booted
+#      without reading it;
+#   7. a start whose read-back of an ended run gives a short file keeps that run's out.img and leaves
+#      the copy an earlier read-back put in result/ as it was;
+#   8. a start while another holds the base's sweep lock clears nothing; the next one does;
+#   9. a writable root (guest_root_rw=1, through a copy of tests/guest with a staging script): a passing
+#      run leaves no image, and a failing one keeps root.img with its disks.
+# The last line counts the failed checks; exit 0 only if none failed.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+RUNNER=$HERE/runner.sh
+MARK_LINE='tests/guest run directory; images here are deleted at exit'
+for t in mkfs.ext4 debugfs flock timeout pkill pgrep; do
+	command -v "$t" > /dev/null || { echo "runner-images: $t is not installed" >&2; exit 2; }
+done
+[ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "runner-images: runner.sh needs a readable and writable /dev/kvm (it only checks it)" >&2; exit 2; }
+REAL_DEBUGFS=$(command -v debugfs)
+T=$(mktemp -d /tmp/runner-images.XXXXXX) || exit 2
+base=$T/base
+F=$T/fake
+mkdir "$F" "$T/bin" "$T/outside"
+export REAL_DEBUGFS
+
+# The fakes.
+cat > "$F/qemu-system-x86_64" << 'EOF'
+#!/usr/bin/env bash
+# The test's results on out.img, as init.sh writes them, then the end marker on the serial console.
+out= pidf= prev=
+for a; do
+	case $a in file=*/out.img,*) out=${a#file=} out=${out%%,*} ;; esac
+	[ "$prev" != -pidfile ] || pidf=$a
+	prev=$a
+done
+[ -n "$out" ] || { echo "fake qemu: no out.img drive" >&2; exit 1; }
+D=$(dirname -- "$out")
+[ -z "$pidf" ] || echo $$ > "$pidf"
+token=$(cat -- "$D/token")
+w=$(mktemp -d "$D/fake-qemu.XXXXXX")
+printf 'running 1 test\ntest one ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n' > "$w/test.log"
+echo "${FAKE_STATUS:-0}" > "$w/status"
+echo "$token" > "$w/end"
+for f in test.log status end; do
+	"$REAL_DEBUGFS" -w -R "write $w/$f $f" "$out" > /dev/null 2>&1 || { echo "fake qemu: cannot write $f" >&2; exit 1; }
+done
+rm -r -- "$w"
+case ${FAKE_QEMU:-pass} in
+corrupt) dd if=/dev/zero of="$out" bs=1024 seek=1 count=1 conv=notrunc status=none ;;
+hold)
+	: > "$D/fake-qemu.ready"
+	while [ ! -e "$D/fake-qemu.release" ]; do sleep 0.1; done
+	;;
+esac
+echo "=== playpen-guest done $token"
+EOF
+cat > "$F/debugfs" << 'EOF'
+#!/usr/bin/env bash
+if [ "${FAKE_DEBUGFS:-}" = short ] && [ "$1 $2" = "-R cat /test.log" ]; then
+	"$REAL_DEBUGFS" "$@" | head -c 10
+	exit 0
+fi
+exec "$REAL_DEBUGFS" "$@"
+EOF
+printf '#!/bin/sh\nexit 1\n' > "$F/pgrep"
+printf '#!/bin/sh\necho "              total        used        free      shared  buff/cache   available"\necho "Mem:             62           1          60           0           1          60"\n' > "$F/free"
+cat > "$F/ldd" << EOF
+#!/bin/sh
+for f; do :; done
+case \$f in $T/bin/*) exit 0 ;; esac
+exec ldd "\$@"
+EOF
+sed -i "s|^exec ldd|exec $(command -v ldd)|" "$F/ldd"
+printf '#!/bin/sh\necho '\''{"target_directory":"/nonexistent-target"}'\''\n' > "$F/cargo"
+chmod 755 "$F"/*
+BIN=$T/bin/guest_fake-0123abcd
+printf '#!/bin/sh\necho "one: test"\n' > "$BIN"
+chmod 755 "$BIN"
+: > "$T/vmlinuz"
+
+fails=0 checks=0
+check() { # DESCRIPTION COMMAND...: one check
+	local d=$1
+	shift
+	checks=$((checks + 1))
+	if "$@"; then echo "ok    $d"; else
+		echo "FAIL  $d"
+		fails=$((fails + 1))
+	fi
+}
+has() { [ -e "$1" ]; }
+hasnt() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+staging_cleared() { # DIR: no root.img or staging tree left
+	[ ! -e "$1/root.img" ] && [ ! -e "$1/root" ] && [ ! -e "$1/eiotree" ]
+}
+trees_cleared() { # DIR: no staging tree left
+	[ ! -e "$1/root" ] && [ ! -e "$1/eiotree" ]
+}
+disks_kept() { # DIR: the guest's disks all still there
+	[ -e "$1/out.img" ] && [ -e "$1/tiny.img" ] && [ -e "$1/eio.img" ]
+}
+no_images() { # DIR: no image or staging tree left
+	[ -z "$(find "$1" -maxdepth 1 \( -name '*.img' -o -name root -o -name eiotree \) -print -quit)" ]
+}
+all_images() { # DIR: every image and staging tree still there
+	local f
+	for f in root.img out.img tiny.img eio.img root eiotree; do [ -e "$1/$f" ] || return 1; done
+}
+logs_kept() { # DIR: the logs, mark and lock a runner leaves
+	local f
+	for f in .playpen-guest-run .run.lock serial.log qemu.log expected.txt token; do [ -f "$1/$f" ] || return 1; done
+}
+read_back() { # DIR: result/ holds the test's output
+	grep -qx 'test one ... ok' "$1/result/test.log" && [ "$(cat "$1/result/status")" = 0 ]
+}
+status_is() { [ "$1" = "$2" ]; }
+# renv VAR=VALUE... COMMAND...: the command in the runner's environment: the fakes first on PATH, the
+# scratch base, no guest settings from the caller's environment.
+renv() {
+	env -u PLAYPEN_GUEST_LSM -u PLAYPEN_GUEST_APPARMOR -u PLAYPEN_GUEST_ALLOW_SKIP -u PLAYPEN_GUEST_SERIAL_MAX \
+		-u PLAYPEN_GUEST_TIMEOUT -u PLAYPEN_GUEST_WAIT PATH="$F:$PATH" CARGO="$F/cargo" PLAYPEN_GUEST_SCRATCH="$base" \
+		PLAYPEN_GUEST_KERNEL="$T/vmlinuz" "$@"
+}
+# runner NAME [VAR=VALUE...]: runs runner.sh in the foreground, output in $T/NAME.log; sets st.
+runner() {
+	local n=$1
+	shift
+	st=0
+	renv PLAYPEN_GUEST_WAIT=60 "$@" bash "$RUNNER" "$BIN" > "$T/$n.log" 2>&1 || st=$?
+	grep -E '^guest: ' "$T/$n.log" | sed "s|^|  $n: |"
+}
+rundir() { sed -n 's/^guest: booting .* in \(.*\) (boot 1 of .*/\1/p' "$T/$1.log"; } # NAME: the run's directory
+# wait_for FILE: until FILE exists, for up to 60 s.
+wait_for() {
+	local _
+	for _ in $(seq 600); do
+		[ ! -e "$1" ] || return 0
+		sleep 0.1
+	done
+	echo "timed out waiting for $1" >&2
+	return 1
+}
+newdir() { # the run directory that is not in $before
+	comm -13 <(printf '%s\n' "$before") <(ls -d "$base"/run.?????? | sort) | head -1
+}
+set -m # each background runner in its own process group
+
+echo "--- 1. a passing run"
+runner pass
+D1=$(rundir pass)
+check "1. the passing run exits 0" status_is "$st" 0
+check "1. it leaves no image or staging tree" no_images "$D1"
+check "1. it keeps its logs, mark and lock" logs_kept "$D1"
+check "1. it read its results back" read_back "$D1"
+check "1. it writes the passed mark" has "$D1/passed"
+check "1. it marks its root read-only" has "$D1/root.ro"
+
+echo "--- 2. a read-back that fails"
+runner corrupt FAKE_QEMU=corrupt
+D2=$(rundir corrupt)
+check "2. the run fails" eval '[ "$st" != 0 ]'
+check "2. it keeps out.img" has "$D2/out.img"
+check "2. it records the failed read-back" has "$D2/readback.failed"
+check "2. it keeps tiny.img and eio.img too" eval '[ -e "$D2/tiny.img" ] && [ -e "$D2/eio.img" ]'
+check "2. it deletes root.img and the staging trees" staging_cleared "$D2"
+check "2. it keeps its logs" logs_kept "$D2"
+check "2. it says the disks are kept" grep -q "out.img and the other disks are kept" "$T/corrupt.log"
+runner short FAKE_DEBUGFS=short
+D2s=$(rundir short)
+check "2. a read-back that gives a short test.log fails the run" eval '[ "$st" != 0 ] && grep -q "gave 10 bytes" "$T/short.log"'
+check "2. that run keeps out.img" has "$D2s/out.img"
+runner testfail FAKE_STATUS=1
+D2f=$(rundir testfail)
+check "2. a run whose test fails fails" eval '[ "$st" != 0 ]'
+check "2. it read its results back" eval '[ "$(cat "$D2f/result/status")" = 1 ]'
+check "2. it keeps out.img, and says why in out.kept" eval '[ -e "$D2f/out.img" ] && grep -qx "the run failed" "$D2f/out.kept"'
+check "2. it keeps tiny.img and eio.img too" eval '[ -e "$D2f/tiny.img" ] && [ -e "$D2f/eio.img" ]'
+check "2. it deletes root.img and the staging trees" staging_cleared "$D2f"
+check "2. it writes no passed mark" hasnt "$D2f/passed"
+
+echo "--- 3. a run SIGKILLed in its guest"
+before=$(ls -d "$base"/run.?????? | sort)
+renv FAKE_QEMU=hold bash "$RUNNER" "$BIN" > "$T/killed.log" 2>&1 &
+kpid=$!
+sleep 0.5
+D3=$(newdir)
+wait_for "$D3/fake-qemu.ready"
+kill -KILL -- "-$kpid"
+wait "$kpid" 2> /dev/null
+check "3. the runner is gone" eval '! kill -0 "$kpid" 2> /dev/null'
+check "3. its QEMU still runs (timeout keeps a process group of its own)" pgrep -f -- "$D3/out.img" > /dev/null
+check "3. the killed run's images are all there" all_images "$D3"
+runner afterkill PLAYPEN_GUEST_WAIT=1
+check "3. a start while the killed run's QEMU lives leaves its images" all_images "$D3"
+pkill -KILL -f -- "$D3/"
+for _ in $(seq 100); do pgrep -f -- "$D3/" > /dev/null || break; sleep 0.1; done
+# The fake QEMU's last sleep, which names no run directory, may hold the run's lock a moment longer.
+check "3. its QEMU is gone and its lock free" eval '! pgrep -f -- "$D3/" > /dev/null && flock -w 30 "$D3/.run.lock" true'
+runner afterqemu
+check "3. the next start passes" status_is "$st" 0
+check "3. it cleared the killed run's root.img and staging trees" staging_cleared "$D3"
+check "3. it kept the killed run's disks, with no verdict on them" eval 'disks_kept "$D3" && grep -q "before its checks gave a verdict" "$D3/out.kept"'
+check "3. it read the killed run's results back" read_back "$D3"
+check "3. the killed run keeps its logs, mark and lock" logs_kept "$D3"
+check "3. the start says what it cleared and kept" grep -q 'cleared the images of 1 ended runs under .* (1 kept' "$T/afterqemu.log"
+
+echo "--- 4. a run in its guest during another start"
+before=$(ls -d "$base"/run.?????? | sort)
+renv FAKE_QEMU=hold bash "$RUNNER" "$BIN" > "$T/live.log" 2>&1 &
+lpid=$!
+sleep 0.5
+D4=$(newdir)
+wait_for "$D4/fake-qemu.ready"
+runner duringlive PLAYPEN_GUEST_WAIT=1
+check "4. the other start refuses to boot while the live run holds the boot lock" eval '[ "$st" = 1 ] && grep -q "refusing to boot" "$T/duringlive.log"'
+check "4. the live run's images are all there" all_images "$D4"
+: > "$D4/fake-qemu.release"
+lst=0
+wait "$lpid" || lst=$?
+check "4. the live run then passes" status_is "$lst" 0
+check "4. and leaves no image" no_images "$D4"
+
+echo "--- 5. a run waiting for the boot lock during another start"
+(
+	exec 3>> "$base/.boot.lock"
+	flock 3
+	: > "$T/held"
+	exec sleep 600
+) &
+hpid=$!
+wait_for "$T/held"
+before=$(ls -d "$base"/run.?????? | sort)
+renv PLAYPEN_GUEST_WAIT=120 bash "$RUNNER" "$BIN" > "$T/waiting.log" 2>&1 &
+wpid=$!
+sleep 0.5
+D5=$(newdir)
+wait_for "$D5/tiny.img"
+sleep 1
+check "5. the waiting run names its directory in no process" eval '! pgrep -f -- "$D5/" > /dev/null'
+runner duringwait PLAYPEN_GUEST_WAIT=1
+check "5. the waiting run's images are all there" all_images "$D5"
+kill "$hpid"
+wst=0
+wait "$wpid" || wst=$?
+check "5. the waiting run then passes" status_is "$wst" 0
+check "5. and leaves no image" no_images "$D5"
+
+echo "--- 6. directories a start must leave alone, and ended ones it clears"
+proto=$T/proto-out.img
+mkfs.ext4 -q -F "$proto" 8M
+printf 'test one ... ok\n' > "$T/p.log"
+echo 0 > "$T/p.status"
+"$REAL_DEBUGFS" -w -R "write $T/p.log test.log" "$proto" > /dev/null 2>&1
+"$REAL_DEBUGFS" -w -R "write $T/p.status status" "$proto" > /dev/null 2>&1
+echo 0123456789abcdef > "$T/p.end"
+"$REAL_DEBUGFS" -w -R "write $T/p.end end" "$proto" > /dev/null 2>&1
+# fill DIR [lock|nolock|nolock-noresult|staging]: a run directory's images (a readable out.img of a
+# passing test, with the run's token as its end record) and logs, the runner's mark and token, a lock
+# file no one holds unless nolock (a runner from before bn-1o5f, which also made result/ unless
+# nolock-noresult). staging: a run killed before its guest booted (a lock, no serial.log, no
+# boot.started).
+fill() {
+	mkdir -p "$1/root/usr" "$1/eiotree"
+	: > "$1/root/usr/f"
+	for f in root.img tiny.img eio.img; do echo x > "$1/$f"; done
+	cp "$proto" "$1/out.img"
+	[ "${2:-lock}" = staging ] || printf 'serial\n' > "$1/serial.log"
+	printf '%s\n%s\n' "$MARK_LINE" 0123456789abcdef > "$1/.playpen-guest-run"
+	echo 0123456789abcdef > "$1/token"
+	case ${2:-lock} in
+	nolock) mkdir "$1/result" ;;
+	nolock-noresult) ;;
+	*)
+		: > "$1/.run.lock"
+		[ "${2:-lock}" != staging ] || return 0
+		: > "$1/root.ro"
+		;;
+	esac
+}
+mkd() { mkdir -m 700 "$base/$1" && fill "$base/$1" "${2:-lock}"; }
+fill "$T/outside/victim"
+ln -s "$T/outside/victim" "$base/run.Symlnk"
+mkd run.NoMark && rm "$base/run.NoMark/.playpen-guest-run"
+mkd run.BadMrk && printf 'some other directory\n0\n' > "$base/run.BadMrk/.playpen-guest-run"
+mkd run.LnkMrk && rm "$base/run.LnkMrk/.playpen-guest-run" && printf '%s\n0\n' "$MARK_LINE" > "$T/outside/mark" &&
+	ln -s "$T/outside/mark" "$base/run.LnkMrk/.playpen-guest-run"
+mkd run.LnkLck && rm "$base/run.LnkLck/.run.lock" && : > "$T/outside/lock" && ln -s "$T/outside/lock" "$base/run.LnkLck/.run.lock"
+mkd run.Named1
+tail -f "$base/run.Named1/serial.log" > /dev/null &
+tail1=$!
+mkdir -m 700 "$base/other" && fill "$base/other"
+mkd run.Legcy1 nolock && touch -d '2 days ago' "$base/run.Legcy1/.playpen-guest-run"
+mkd run.Legcy2 nolock && touch -d '20 hours ago' "$base/run.Legcy2/.playpen-guest-run"
+mkd run.Legcy3 nolock && touch -d '2 days ago' "$base/run.Legcy3/.playpen-guest-run"
+tail -f "$base/run.Legcy3/serial.log" > /dev/null &
+tail3=$!
+mkd run.Dead01
+mkd run.Fail01 && dd if=/dev/zero of="$base/run.Fail01/out.img" bs=1024 seek=1 count=1 conv=notrunc status=none
+mkd run.Fail02 && : > "$base/run.Fail02/readback.failed"
+mkd run.Pass01 && : > "$base/run.Pass01/passed"
+mkd run.Done01 && : > "$base/run.Done01/readback.done"
+mkd run.Kept01 && echo "the run failed" > "$base/run.Kept01/out.kept"
+mkd run.RwRt01 && rm "$base/run.RwRt01/root.ro"
+mkd run.RwRt02 && rm "$base/run.RwRt02/root.ro" && : > "$base/run.RwRt02/passed"
+mkd run.Legcy7 nolock-noresult && touch -d '2 days ago' "$base/run.Legcy7/.playpen-guest-run"
+mkd run.Stage1 staging && dd if=/dev/zero of="$base/run.Stage1/out.img" bs=1024 seek=1 count=1 conv=notrunc status=none
+mkd run.Legcy4 nolock && touch -d '2 days ago' "$base/run.Legcy4/.playpen-guest-run" &&
+	dd if=/dev/zero of="$base/run.Legcy4/out.img" bs=1024 seek=1 count=1 conv=notrunc status=none &&
+	printf 'read back by the old runner\n' > "$base/run.Legcy4/result/test.log"
+runner synthetic
+check "6. the start passes" status_is "$st" 0
+check "6. a symlink to a run directory outside the base: its target untouched" all_images "$T/outside/victim"
+check "6. a symlink to a run directory: the link stays" eval '[ -L "$base/run.Symlnk" ]'
+check "6. a directory without the mark: untouched" all_images "$base/run.NoMark"
+check "6. a directory with another mark: untouched" all_images "$base/run.BadMrk"
+check "6. a directory whose mark is a symlink: untouched" all_images "$base/run.LnkMrk"
+check "6. a directory whose lock is a symlink: untouched" all_images "$base/run.LnkLck"
+check "6. a directory a process names: untouched" all_images "$base/run.Named1"
+check "6. a directory not named run.XXXXXX: untouched" all_images "$base/other"
+check "6. a directory from before bn-1o5f, 20 hours old: untouched" all_images "$base/run.Legcy2"
+check "6. a directory from before bn-1o5f, 2 days old, that a process names: untouched" all_images "$base/run.Legcy3"
+check "6. an out.img whose read-back failed before: kept" has "$base/run.Fail02/out.img"
+check "6. an ended run without a verdict: root.img and staging trees cleared" staging_cleared "$base/run.Dead01"
+check "6. an ended run without a verdict: disks kept, with the reason" eval 'disks_kept "$base/run.Dead01" && grep -q "before its checks gave a verdict" "$base/run.Dead01/out.kept"'
+check "6. an ended run without a verdict: results read back" grep -qx 'test one ... ok' "$base/run.Dead01/result/test.log"
+check "6. an ended run that passed before it was killed: images cleared" no_images "$base/run.Pass01"
+check "6. an ended run read back but with no verdict: disks kept" eval 'disks_kept "$base/run.Done01" && staging_cleared "$base/run.Done01"'
+check "6. an ended run: serial log, mark and lock kept" eval '[ -f "$base/run.Dead01/serial.log" ] && [ -f "$base/run.Dead01/.playpen-guest-run" ] && [ -f "$base/run.Dead01/.run.lock" ]'
+check "6. a directory from before bn-1o5f, 2 days old: staging trees cleared, disks and root.img (maybe writable) kept" eval 'trees_cleared "$base/run.Legcy1" && disks_kept "$base/run.Legcy1" && [ -e "$base/run.Legcy1/root.img" ]'
+check "6. an ended run of a writable root without a verdict: root.img kept with its disks" eval 'trees_cleared "$base/run.RwRt01" && disks_kept "$base/run.RwRt01" && [ -e "$base/run.RwRt01/root.img" ]'
+check "6. an ended run of a writable root that passed: images cleared" no_images "$base/run.RwRt02"
+check "6. a directory from before bn-1o5f, 2 days old: results read back" grep -qx 'test one ... ok' "$base/run.Legcy1/result/test.log"
+check "6. an ended run whose out.img cannot be read: out.img kept" has "$base/run.Fail01/out.img"
+check "6. an ended run whose out.img cannot be read: readback.failed written" has "$base/run.Fail01/readback.failed"
+check "6. an ended run whose out.img cannot be read: root.img and staging trees cleared, disks kept" eval 'staging_cleared "$base/run.Fail01" && disks_kept "$base/run.Fail01"'
+check "6. the read-back failure of step 2 still keeps its out.img" has "$D2/out.img"
+check "6. disks kept earlier (readback.failed, out.kept) are left as they were: not read again" eval '[ ! -e "$base/run.Fail02/result" ] && [ ! -e "$base/run.Fail02/out.kept" ] && [ ! -e "$base/run.Kept01/result" ]'
+check "6. an ended run that kept its disks earlier (out.kept): disks kept, root.img cleared" eval 'disks_kept "$base/run.Kept01" && staging_cleared "$base/run.Kept01"'
+check "6. a directory from before bn-1o5f without result/, 2 days old: untouched" all_images "$base/run.Legcy7"
+check "6. the failed test of step 2 still keeps its out.img" has "$D2f/out.img"
+check "6. a run killed before its guest booted: out.img cleared unread" eval '[ ! -e "$base/run.Stage1/out.img" ] && [ ! -e "$base/run.Stage1/readback.failed" ]'
+check "6. a run killed before its guest booted: its other images cleared" no_images "$base/run.Stage1"
+check "6. a run from before bn-1o5f whose out.img cannot be read: out.img kept" has "$base/run.Legcy4/out.img"
+check "6. a run from before bn-1o5f whose out.img cannot be read: its earlier result/ copy intact" grep -qx 'read back by the old runner' "$base/run.Legcy4/result/test.log"
+kill "$tail1" "$tail3" 2> /dev/null
+wait "$tail1" "$tail3" 2> /dev/null
+
+echo "--- 7. a read-back by a start that gives a short file"
+mkd run.Legcy5 nolock && touch -d '2 days ago' "$base/run.Legcy5/.playpen-guest-run" &&
+	printf 'read back by the old runner\n' > "$base/run.Legcy5/result/test.log"
+runner shortsweep FAKE_DEBUGFS=short
+check "7. the start's sweep keeps that run's out.img" has "$base/run.Legcy5/out.img"
+check "7. and writes readback.failed" has "$base/run.Legcy5/readback.failed"
+check "7. and leaves its earlier result/ copy intact" grep -qx 'read back by the old runner' "$base/run.Legcy5/result/test.log"
+check "7. and clears its staging trees, keeping its disks" eval 'trees_cleared "$base/run.Legcy5" && disks_kept "$base/run.Legcy5"'
+
+echo "--- 8. a start while another start sweeps"
+mkd run.Legcy6 nolock && touch -d '2 days ago' "$base/run.Legcy6/.playpen-guest-run"
+(
+	exec 3>> "$base/.sweep.lock"
+	flock 3
+	: > "$T/sweeping"
+	exec sleep 600
+) &
+spid=$!
+wait_for "$T/sweeping"
+runner duringsweep
+check "8. the start passes" status_is "$st" 0
+check "8. it leaves the ended run to the other sweep" all_images "$base/run.Legcy6"
+check "8. it says so" grep -q 'another start is clearing the images' "$T/duringsweep.log"
+kill "$spid"
+wait "$spid" 2> /dev/null
+runner aftersweep
+check "8. the next start clears it" trees_cleared "$base/run.Legcy6"
+
+echo "--- 9. a writable root (guest_root_rw=1, as the systemd targets stage it)"
+# A copy of tests/guest in a repository of its own, with a staging script for a target guest_fakerw.
+mkdir -p "$T/repo/tests/guest/stage"
+cp -- "$HERE"/*.sh "$T/repo/tests/guest/"
+printf 'guest_root_rw=1\n' > "$T/repo/tests/guest/stage/guest_fakerw.sh"
+git -C "$T/repo" init -q
+BINRW=$T/bin/guest_fakerw-0123abcd
+cp -- "$BIN" "$BINRW"
+rw() { # NAME [VAR=VALUE...]: runner.sh of the copy on the writable-root target
+	local n=$1
+	shift
+	st=0
+	renv PLAYPEN_GUEST_WAIT=60 "$@" bash "$T/repo/tests/guest/runner.sh" "$BINRW" > "$T/$n.log" 2>&1 || st=$?
+	grep -E '^guest: ' "$T/$n.log" | sed "s|^|  $n: |"
+}
+rw rwpass
+D9p=$(rundir rwpass)
+check "9. a passing run of a writable root passes, booted writable" eval '[ "$st" = 0 ] && grep -q "root rw" "$T/rwpass.log"'
+check "9. it marks no read-only root" hasnt "$D9p/root.ro"
+check "9. it leaves no image" no_images "$D9p"
+rw rwfail FAKE_STATUS=1
+D9f=$(rundir rwfail)
+check "9. a failing run of a writable root fails" eval '[ "$st" != 0 ]'
+check "9. it says why in out.kept" has "$D9f/out.kept"
+check "9. it keeps its writable root.img with its disks" eval 'disks_kept "$D9f" && [ -e "$D9f/root.img" ] && trees_cleared "$D9f"'
+
+echo "runner-images: $fails failed of $checks; logs in $T"
+if [ "$fails" = 0 ]; then
+	rm -rf -- "${T:?}"
+	exit 0
+fi
+exit 1
