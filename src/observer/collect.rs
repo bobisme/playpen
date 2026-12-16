@@ -32,7 +32,8 @@
 //!   numbered at or below the open run's start is charged by the routing
 //!   rule below, as if it had been queued);
 //! - to every open run: a rise in any tracing program's recursion misses
-//!   (or misses that cannot be read), records that do not decode (a wrong
+//!   (or misses that cannot be read), except the socket release's
+//!   ([`super::load::RELEASE_PROGRAM`], below), records that do not decode (a wrong
 //!   magic, size or kind, or a partial record), and queue drops of records
 //!   whose run is unknown;
 //! - to every run open while the guard's lost file-owner records
@@ -84,6 +85,27 @@
 //! (`LATE-UNROUTED` for a run with no journal to refuse it). A record the
 //! full queue drops is charged by the same rule: the open run's drop only
 //! above its start.
+//!
+//! **Socket releases** (`K_SK_RELEASE`, bn-1wy5; docs/sandbox-plan.md
+//! 14.20). The sensor writes one when a socket that holds a connection's
+//! serial, or a Unix socket a run task created, is destroyed, which may be
+//! in any task and after the run's last task has gone. So a release takes
+//! no sequence number, and the closure's proof of completeness does not
+//! cover it: it is admitted to the run open on its slot, as an event not
+//! counted among the run's admitted events ([`Stats::releases`]), and
+//! passed to the live judging; with no run open on its slot it is dropped
+//! ([`Stats::releases_dropped`]), and so is one the full queue drops. A
+//! release carries, for its serial and for its instance, the slot's
+//! sequence counter just after the value was given (`a3`, `ret`): a value
+//! at or below the open run's start is an earlier run's of the slot (a
+//! socket that outlived its run). The collector removes such a value from
+//! the record ([`Stats::releases_trimmed`]), and drops a record left with
+//! none ([`Stats::releases_earlier`]), so an earlier run's value takes no
+//! room in the later run's journal. A release only lets an entry go (a serial from the
+//! detector's table, a socket from the judge's budget): one that is lost
+//! leaves an entry for the detector's eviction and makes no send read
+//! clean. For the same reason the release program's recursion misses are
+//! not loss, and are not charged.
 //!
 //! **Recovery** ([`Collector::recover`], on the service's start) appends
 //! and closes nothing it cannot fence: `RESUME` for each journal left open,
@@ -146,7 +168,19 @@ pub const KINDS: &[u16] = &[
     70, // cgroup departure
     80, 81, 82, // tasks
     90, 91, // UDP over IPv6 sockets (bn-2f2p)
+    92, // a socket's release (K_SK_RELEASE, bn-1wy5)
 ];
+
+/// The kind of a socket's release (`K_SK_RELEASE` in the sensor, bn-1wy5).
+///
+/// `a1` is the connection serial the socket held (0: none), `a2` the
+/// instance of a Unix socket a run task created (0: none), with its
+/// identity in `dev` and `ino`; `a3` the run slot's sequence counter just
+/// after the serial was given, `ret` the same for the instance (0 for a
+/// value the record does not carry). It carries no sequence number, and
+/// names no task (`pid`, `tgid` and `comm` 0; `R_OFF_TASK` in `flags`
+/// when the task the sensor wrote it in was not of its run).
+pub const K_SK_RELEASE: u16 = 92;
 
 /// One sensor record, decoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1216,6 +1250,18 @@ pub struct Stats {
     /// Times the ring gave no record while records were still reserved
     /// before the producer position (see [`Turn::busy`]).
     pub busy: u64,
+    /// Socket releases journaled to the run open on their slot
+    /// (`K_SK_RELEASE`): not among the admitted events.
+    pub releases: u64,
+    /// Socket releases dropped: no run open on their slot, or the queue
+    /// full.
+    pub releases_dropped: u64,
+    /// Socket releases dropped as an earlier run's of their slot: the
+    /// counter of each value they carry at or below the open run's start.
+    pub releases_earlier: u64,
+    /// Socket releases journaled without a value of an earlier run of
+    /// their slot: a Unix socket made in one run and connected in a later.
+    pub releases_trimmed: u64,
 }
 
 /// A refused collector operation.
@@ -1319,9 +1365,11 @@ pub struct Collector {
     behind: bool,
 }
 
-/// Every program's misses, summed.
+/// Every program's misses that are loss, summed.
 fn misses_sum(m: &[Misses]) -> u64 {
-    m.iter().fold(0, |a, x| a.saturating_add(x.misses))
+    m.iter()
+        .filter(|x| x.is_loss())
+        .fold(0, |a, x| a.saturating_add(x.misses))
 }
 
 impl Collector {
@@ -1349,7 +1397,11 @@ impl Collector {
             strays: BTreeMap::new(),
             late_unrouted: BTreeSet::new(),
             queue: VecDeque::new(),
-            misses: misses.iter().map(|m| (m.name.clone(), m.misses)).collect(),
+            misses: misses
+                .iter()
+                .filter(|m| m.is_loss())
+                .map(|m| (m.name.clone(), m.misses))
+                .collect(),
             fown_lost: 0,
             pending_decoder: 0,
             pending_partial: 0,
@@ -1605,6 +1657,10 @@ impl Collector {
     /// another epoch, or of a slot with no run known, is a drop for every
     /// open run.
     fn drop_record(&mut self, rec: &SensorRecord, bytes: &[u8]) {
+        if rec.kind == K_SK_RELEASE && rec.epoch == self.epoch {
+            self.stats.releases_dropped += 1;
+            return;
+        }
         if rec.epoch != self.epoch {
             self.pending_drops += 1;
             return;
@@ -1668,6 +1724,10 @@ impl Collector {
             self.reject_all(Reject::Epoch, bytes);
             return;
         }
+        if rec.kind == K_SK_RELEASE {
+            self.release(bytes, rec);
+            return;
+        }
         // A number at or below the open run's start is not that run's: it
         // is routed to the slot's other runs of this epoch by number.
         let open_start = self.open.get(&rec.run).map(|r| r.start);
@@ -1703,6 +1763,49 @@ impl Collector {
         }
         let id = r.id;
         self.stats.admitted += 1;
+        let _ = self.journals.append(id, Kind::Event, bytes);
+    }
+
+    /// A socket's release (`K_SK_RELEASE`) of this epoch, for `slot`: it has
+    /// no number, so it goes to the run open on the slot, not counted among
+    /// its admitted events, and to its live judging; with no run open it is
+    /// dropped. A value (the serial, `a1`; the instance, `a2` with `dev`
+    /// and `ino`) whose counter (`a3`; `ret`) is at or below the open run's
+    /// start is an earlier run's (a socket that outlived its run): it is
+    /// removed, and a release left with no value is dropped. Each is safe:
+    /// a release only lets go what the run's serials and instances name,
+    /// which no other run's do.
+    fn release(&mut self, bytes: &[u8], mut rec: SensorRecord) {
+        let Some(r) = self.open.get_mut(&rec.run) else {
+            self.stats.releases_dropped += 1;
+            return;
+        };
+        let conn = rec.a1 != 0 && rec.a3 > r.start;
+        let inst = rec.a2 != 0 && u64::try_from(rec.ret).is_ok_and(|g| g > r.start);
+        if !conn && !inst {
+            self.stats.releases_earlier += 1;
+            return;
+        }
+        let trimmed = (rec.a1 != 0 && !conn) || (rec.a2 != 0 && !inst);
+        let owned;
+        let bytes = if trimmed {
+            if !conn {
+                (rec.a1, rec.a3) = (0, 0);
+            }
+            if !inst {
+                (rec.a2, rec.ret, rec.dev, rec.ino) = (0, 0, 0, 0);
+            }
+            self.stats.releases_trimmed += 1;
+            owned = rec.encode();
+            &owned[..]
+        } else {
+            bytes
+        };
+        if let Some(w) = r.watched.as_mut() {
+            w.push(bytes.to_vec());
+        }
+        let id = r.id;
+        self.stats.releases += 1;
         let _ = self.journals.append(id, Kind::Event, bytes);
     }
 
@@ -2110,7 +2213,7 @@ impl Collector {
     fn check_misses(&mut self, now: &[Misses]) {
         let mut rose = 0_u64;
         let mut fell = false;
-        for m in now {
+        for m in now.iter().filter(|m| m.is_loss()) {
             let before = self.misses.insert(m.name.clone(), m.misses).unwrap_or(0);
             if m.misses > before {
                 rose = rose.saturating_add(m.misses - before);

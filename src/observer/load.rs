@@ -289,6 +289,23 @@ pub struct Misses {
     pub misses: u64,
 }
 
+/// The program that writes a socket's release (`fentry/sk_destruct`).
+///
+/// Its recursion misses are not loss (bn-1wy5): a release it did not write
+/// leaves an entry in the detector's table and the judge's budget, never a
+/// send read clean (docs/sandbox-plan.md 14.20).
+pub const RELEASE_PROGRAM: &str = "n_sk_destruct";
+
+impl Misses {
+    /// Whether a miss of this program is loss, which the collector charges
+    /// to every open run: every tracing program's but the release's
+    /// ([`RELEASE_PROGRAM`]).
+    #[must_use]
+    pub fn is_loss(&self) -> bool {
+        self.name != RELEASE_PROGRAM
+    }
+}
+
 /// A loaded sensor: every program attached, maps and links pinned.
 pub struct Sensor {
     ebpf: Ebpf,
@@ -761,6 +778,7 @@ mod tests {
             "lsm/unix_stream_connect",
             "fexit/unix_socketpair",
             "fexit/unix_accept",
+            "fentry/sk_destruct",
             "tp_btf/cgroup_attach_task",
             "lsm/task_alloc",
             "tp_btf/task_newtask",
@@ -798,11 +816,34 @@ mod tests {
             sections.iter().any(|s| s == "iter/task"),
             "the response's walk missing from {sections:?}"
         );
-        assert_eq!(specs.len(), 78, "{sections:?}");
+        assert_eq!(specs.len(), 79, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), specs.len(), "a program name repeats");
+    }
+
+    /// The release program the collector does not charge misses for is the
+    /// object's `fentry/sk_destruct`, a tracing program; every other
+    /// program's misses are loss (bn-1wy5).
+    #[test]
+    fn only_the_release_programs_misses_are_not_loss() {
+        let specs = programs(SENSOR_OBJECT).expect("parse the sensor object");
+        let release = specs
+            .iter()
+            .find(|s| s.name == RELEASE_PROGRAM)
+            .expect("the release program");
+        assert_eq!(release.section(), "fentry/sk_destruct");
+        assert!(release.kind.is_tracing());
+        let misses = |name: &str| Misses {
+            name: name.to_owned(),
+            id: 1,
+            misses: 1,
+        };
+        assert!(!misses(RELEASE_PROGRAM).is_loss());
+        for s in specs.iter().filter(|s| s.name != RELEASE_PROGRAM) {
+            assert!(misses(&s.name).is_loss(), "{}", s.name);
+        }
     }
 
     /// The sensor's source, which the object was compiled from.

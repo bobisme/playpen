@@ -70,6 +70,21 @@
 //! in the service's procedure: green does not prove the drain can time out
 //! on a real ring, only what follows when it does.
 //!
+//! bn-1wy5: the sensor writes a record when a socket that held a
+//! connection's serial, or a Unix socket a run task created, is destroyed,
+//! so the live detector's table and the judge's creation budget hold live
+//! sockets. Runs that make and close 34,000 socket pairs (68,000 sockets,
+//! past the creation budget) or 34,000 loopback TCP connections (68,000
+//! serials, past the detector's table), with a TCP connection and a pair
+//! made first and sent on last, read clean and are never ended; a run of
+//! 200,000 of each is never ended and never reads incomplete for the
+//! budget. The same run under this binary as a planted service whose
+//! sensor writes no release (`--planted-service norelease`) is ended as
+//! bn-1yt3's eviction ends a run (`unjudged reason=evicted`), never read
+//! clean. The cases of bn-1yt3's eviction (`stale_connection`,
+//! `many_connections`) run on that planted service, since releases now
+//! keep their tables small.
+//!
 //! The service must start single-threaded and the parties are forked, so
 //! this target has no libtest harness, as `guest_admission`.
 
@@ -88,7 +103,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use playpen::observer::admission::{self, EnrollFds, Reply};
-use playpen::observer::collect::SensorRecord;
+use playpen::observer::collect::{K_SK_RELEASE, SensorRecord};
 use playpen::observer::journal::{self, Kind, RunId};
 use playpen::observer::load::PIN_DIR;
 use playpen::observer::policy::{self, PolicyDoc};
@@ -98,6 +113,11 @@ use playpen::observer::respond::{self, Forcing, OnStop, Procedure};
 /// `cgroup.kill` (build/sensor.rs).
 static REFUSE_OBJECT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/refuse_cgroup_write.bpf.o"));
+
+/// The sensor that writes no socket release (`SENSOR_PLANT_NO_RELEASE`,
+/// build/sensor.rs; bn-1wy5): the planted service `norelease` loads it.
+static NO_RELEASE_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_release.bpf.o"));
 
 const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
 const SERVICE_UID: u32 = 990;
@@ -117,7 +137,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 33] = [
+const CASES: [(&str, Case); 38] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -216,6 +236,26 @@ const CASES: [(&str, Case); 33] = [
         stale_connection,
     ),
     (
+        "a_run_of_34000_socket_pairs_closed_stays_within_the_creation_budget_and_reads_clean",
+        churn_pairs,
+    ),
+    (
+        "a_run_of_34000_tcp_connections_closed_judges_its_silent_connection_and_reads_clean",
+        churn_tcp,
+    ),
+    (
+        "a_run_of_200000_tcp_connections_and_200000_socket_pairs_is_never_ended",
+        churn_both,
+    ),
+    (
+        "with_socket_releases_dropped_the_same_run_is_ended_by_eviction_never_clean",
+        churn_no_release,
+    ),
+    (
+        "sends_racing_closes_are_never_recorded_after_their_release_and_each_socket_is_released",
+        race_order,
+    ),
+    (
         "a_lost_runs_pid_namespace_is_emptied_by_the_next_services_recovery",
         lost_run_recovered,
     ),
@@ -260,8 +300,14 @@ fn planted_service(args: &[String]) -> ! {
     // timed out, writing the plain stop record (`unmarked`, review
     // th-i1k8ul); the service with short stop bounds and its signals
     // forced to fail for a while from its first response (`vsurvive`,
-    // review S5).
+    // review S5); the service whose sensor writes no socket release
+    // (`norelease`, bn-1wy5).
+    let mut object = playpen::observer::load::SENSOR_OBJECT;
     let procedure = match args.get(1).map(String::as_str) {
+        Some("norelease") => {
+            object = NO_RELEASE_OBJECT;
+            Procedure::SERVICE
+        }
         Some("nostop") => Procedure {
             on_stop: OnStop::Nothing,
             ..Procedure::SERVICE
@@ -300,21 +346,22 @@ fn planted_service(args: &[String]) -> ! {
         },
         _ => {
             eprintln!(
-                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive CONFIG"
+                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease CONFIG"
             );
             std::process::exit(2);
         }
     };
     let Some(config) = args.get(2) else {
         eprintln!(
-            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive CONFIG"
+            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease CONFIG"
         );
         std::process::exit(2);
     };
-    std::process::exit(playpen::observer::service::serve_planted(
+    std::process::exit(playpen::observer::service::serve_planted_sensor(
         Path::new(config),
         &admission::Rules::SERVICE,
         procedure,
+        object,
     ));
 }
 
@@ -2474,14 +2521,31 @@ fn net_fail(what: &str) -> ! {
 /// - `stale`: one loopback TCP connection made first and left silent,
 ///   then N more as `connects`, then one byte sent on the first, then a
 ///   sleep of 120 s, in which the response must end it.
+/// - `churn PAIRS TCP SLEEP` (bn-1wy5): one loopback TCP connection and
+///   one Unix stream pair made first and left silent; then PAIRS Unix
+///   stream pairs made and closed, then TCP loopback connections as
+///   `connects`; then one byte sent on the silent connection and one on
+///   the silent pair, each received, then a sleep of SLEEP s.
+/// - `race N` (bn-1wy5, its review): sends racing the close of their
+///   sockets ([`race`]).
 fn net(args: &[String]) {
     let mode = args.first().map(String::as_str).expect("--net MODE N");
+    if mode == "churn" {
+        let arg = |i: usize| -> u64 {
+            args.get(i)
+                .and_then(|a| a.parse().ok())
+                .expect("--net churn PAIRS TCP SLEEP")
+        };
+        churn(arg(1), arg(2), arg(3));
+        return;
+    }
     let n: u64 = args
         .get(1)
         .and_then(|a| a.parse().ok())
         .expect("--net MODE N");
     match mode {
         "dgram-connected" | "dgram-pair" => datagrams(mode == "dgram-pair", n),
+        "race" => race(n),
         "connects" => {
             let l =
                 std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
@@ -2521,6 +2585,288 @@ fn connects(l: &std::net::TcpListener, n: u64) {
         drop(a);
         drop(c);
         pace(i);
+    }
+}
+
+/// `--net churn PAIRS TCP SLEEP` ([`net`]).
+fn churn(pairs: u64, tcp: u64, sleep: u64) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
+    let addr = l.local_addr().expect("the listener's address");
+    let mut first = std::net::TcpStream::connect(addr).unwrap_or_else(|_| net_fail("connect"));
+    let (mut served, _) = l.accept().unwrap_or_else(|_| net_fail("accept"));
+    let (mut a, mut b) = UnixStream::pair().unwrap_or_else(|_| net_fail("socketpair"));
+    for i in 0..pairs {
+        let p = UnixStream::pair().unwrap_or_else(|_| net_fail(&format!("socketpair {i}")));
+        drop(p);
+        pace(i);
+    }
+    connects(&l, tcp);
+    let mut byte = [0_u8; 1];
+    first
+        .write_all(b"x")
+        .unwrap_or_else(|_| net_fail("send on the first connection"));
+    served
+        .read_exact(&mut byte)
+        .unwrap_or_else(|_| net_fail("recv on the first connection"));
+    a.write_all(b"x")
+        .unwrap_or_else(|_| net_fail("send on the first pair"));
+    b.read_exact(&mut byte)
+        .unwrap_or_else(|_| net_fail("recv on the first pair"));
+    // Judged live, while the run has a task (review FN4 of bn-1yt3).
+    std::thread::sleep(Duration::from_secs(sleep));
+}
+
+/// The Unix stream pairs [`race`] leaves to the kernel's garbage
+/// collector.
+const CYCLES: u64 = 16;
+
+/// Sends one byte and the descriptor `fd` (`SCM_RIGHTS`) on the Unix
+/// socket `on`; true when the byte was sent.
+fn send_fd(on: i32, fd: i32) -> bool {
+    let mut cbuf = [0_u64; 8]; // aligned for cmsghdr
+    let mut byte = *b"f";
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the message names this frame's buffers, its control buffer
+    // holds one cmsghdr and an int; `sendmsg` reads them during the call.
+    unsafe {
+        let mut m: libc::msghdr = std::mem::zeroed();
+        m.msg_iov = &raw mut iov;
+        m.msg_iovlen = 1;
+        m.msg_control = cbuf.as_mut_ptr().cast();
+        m.msg_controllen = libc::CMSG_SPACE(4) as _;
+        let c = libc::CMSG_FIRSTHDR(&raw const m);
+        (*c).cmsg_level = libc::SOL_SOCKET;
+        (*c).cmsg_type = libc::SCM_RIGHTS;
+        (*c).cmsg_len = libc::CMSG_LEN(4) as _;
+        std::ptr::copy_nonoverlapping((&raw const fd).cast::<u8>(), libc::CMSG_DATA(c), 4);
+        libc::sendmsg(on, &raw const m, libc::MSG_NOSIGNAL) == 1
+    }
+}
+
+/// Receives one byte and one descriptor on the Unix socket `from`; -1
+/// when none came.
+fn recv_fd(from: i32) -> i32 {
+    let mut cbuf = [0_u64; 8]; // aligned for cmsghdr
+    let mut byte = [0_u8];
+    let mut iov = libc::iovec {
+        iov_base: byte.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: as in `send_fd`; the descriptor is read from a control
+    // message the kernel wrote.
+    unsafe {
+        let mut m: libc::msghdr = std::mem::zeroed();
+        m.msg_iov = &raw mut iov;
+        m.msg_iovlen = 1;
+        m.msg_control = cbuf.as_mut_ptr().cast();
+        m.msg_controllen = std::mem::size_of_val(&cbuf) as _;
+        if libc::recvmsg(from, &raw mut m, 0) != 1 {
+            return -1;
+        }
+        let c = libc::CMSG_FIRSTHDR(&raw const m);
+        if c.is_null() {
+            return -1;
+        }
+        let mut got = -1_i32;
+        std::ptr::copy_nonoverlapping(libc::CMSG_DATA(c), (&raw mut got).cast::<u8>(), 4);
+        got
+    }
+}
+
+/// `--net race N` (bn-1wy5, from its review's experiment). First,
+/// [`CYCLES`] Unix stream pairs, each end sent in flight to the other
+/// (`SCM_RIGHTS`) and both closed: only the kernel's garbage collector
+/// frees them, in a task of its own, never the run's, so their releases
+/// are written outside the run's tasks. Then N rounds, each on a new
+/// loopback TCP connection or Unix stream pair, of sends that race the
+/// close of their socket from another thread or process:
+///
+/// 0. a thread sends with `send`, the main thread closes the sending end;
+/// 1. a thread sends with `write`, the main thread closes the peer first;
+/// 2. a forked child sends and exits without closing, the parent closes
+///    its copies at once, so the socket dies at the child's exit;
+/// 3. the sending end is passed with `SCM_RIGHTS` over a carrier pair and
+///    closed here while in flight; a thread receives it, sends with
+///    `sendmsg` and closes;
+/// 4. a thread sends with `sendfile` from a file, the main thread closes
+///    the sending end.
+///
+/// Before the rounds, a Unix stream listener is bound in the working
+/// directory, connected to and accepted, then closed while its connection
+/// lives; after the rounds one byte is sent on that connection, whose peer
+/// is the released listener. Then a sleep of 3 s, every other socket
+/// closed.
+fn race(n: u64) {
+    use std::os::fd::IntoRawFd;
+    for i in 0..CYCLES {
+        let (a, b) = UnixStream::pair().unwrap_or_else(|_| net_fail(&format!("cycle {i}")));
+        let (a, b) = (a.into_raw_fd(), b.into_raw_fd());
+        if !send_fd(a, a) || !send_fd(b, b) {
+            net_fail(&format!("cycle {i}: SCM_RIGHTS"));
+        }
+        // SAFETY: closes descriptors this loop owns.
+        unsafe {
+            libc::close(a);
+            libc::close(b);
+        }
+    }
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap_or_else(|_| net_fail("listen"));
+    let addr = l.local_addr().expect("the listener's address");
+    let ul = std::os::unix::net::UnixListener::bind("race.sock")
+        .unwrap_or_else(|_| net_fail("bind race.sock"));
+    let mut uc = UnixStream::connect("race.sock").unwrap_or_else(|_| net_fail("connect race.sock"));
+    let (mut ua, _) = ul.accept().unwrap_or_else(|_| net_fail("accept race.sock"));
+    drop(ul);
+    let _ = std::fs::remove_file("race.sock");
+    std::fs::write("race.dat", [b'x'; 64]).unwrap_or_else(|_| net_fail("write race.dat"));
+    let dat = std::fs::File::open("race.dat")
+        .unwrap_or_else(|_| net_fail("open race.dat"))
+        .into_raw_fd();
+    for i in 0..n {
+        let (tx, rx) = if i % 2 == 0 {
+            let c = std::net::TcpStream::connect(addr)
+                .unwrap_or_else(|_| net_fail(&format!("connect {i}")));
+            let (a, _) = l
+                .accept()
+                .unwrap_or_else(|_| net_fail(&format!("accept {i}")));
+            (c.into_raw_fd(), a.into_raw_fd())
+        } else {
+            let (a, b) = UnixStream::pair().unwrap_or_else(|_| net_fail(&format!("pair {i}")));
+            (a.into_raw_fd(), b.into_raw_fd())
+        };
+        race_round(i, tx, rx, dat);
+        pace(i * 8);
+        if i % 32 == 31 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let mut byte = [0_u8; 1];
+    uc.write_all(b"x")
+        .unwrap_or_else(|_| net_fail("send to the closed listener's connection"));
+    ua.read_exact(&mut byte)
+        .unwrap_or_else(|_| net_fail("recv on the closed listener's connection"));
+    drop((uc, ua, l));
+    // SAFETY: closes the file this function opened.
+    unsafe {
+        libc::close(dat);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+}
+
+/// The sends each round of [`race`] makes.
+const RACE_SENDS: usize = 16;
+
+/// Round 3 of [`race`]'s receiving thread: receives a socket on `from`,
+/// sends on it with `sendmsg` and closes it.
+fn sendmsg_received(from: &UnixStream) {
+    let got = recv_fd(from.as_raw_fd());
+    if got < 0 {
+        return;
+    }
+    let mut out = *b"y";
+    let mut iov = libc::iovec {
+        iov_base: out.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: the message names this frame's buffer; `got` is the
+    // descriptor received, closed here once.
+    unsafe {
+        let mut m: libc::msghdr = std::mem::zeroed();
+        m.msg_iov = &raw mut iov;
+        m.msg_iovlen = 1;
+        for _ in 0..RACE_SENDS {
+            libc::sendmsg(got, &raw const m, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL);
+        }
+        libc::close(got);
+    }
+}
+
+/// Round `i` of [`race`] on its socket `tx` and its peer `rx`; `dat` the
+/// file `sendfile` reads.
+fn race_round(i: u64, tx: i32, rx: i32, dat: i32) {
+    let spin = |k: u64| {
+        for _ in 0..(k % 13) * 40 {
+            std::hint::spin_loop();
+        }
+    };
+    let variant = (i / 2) % 5;
+    // SAFETY: plain calls on descriptors this round owns; a sender
+    // thread is joined before the round ends, so no descriptor number
+    // is reused while it runs.
+    unsafe {
+        match variant {
+            0 | 1 | 4 => {
+                let t = std::thread::spawn(move || {
+                    for _ in 0..RACE_SENDS {
+                        match variant {
+                            0 => {
+                                libc::send(
+                                    tx,
+                                    b"x".as_ptr().cast(),
+                                    1,
+                                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                                );
+                            }
+                            1 => {
+                                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                                libc::write(tx, b"x".as_ptr().cast(), 1);
+                            }
+                            _ => {
+                                let mut off: libc::off_t = 0;
+                                libc::sendfile(tx, dat, &raw mut off, 8);
+                            }
+                        }
+                    }
+                });
+                spin(i);
+                if variant == 1 {
+                    libc::close(rx);
+                    let _ = t.join();
+                    libc::close(tx);
+                } else {
+                    libc::close(tx);
+                    let _ = t.join();
+                    libc::close(rx);
+                }
+            }
+            2 => {
+                let pid = libc::fork();
+                if pid < 0 {
+                    net_fail("fork");
+                }
+                if pid == 0 {
+                    for _ in 0..RACE_SENDS {
+                        libc::send(
+                            tx,
+                            b"x".as_ptr().cast(),
+                            1,
+                            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                        );
+                    }
+                    libc::_exit(0);
+                }
+                libc::close(tx);
+                libc::close(rx);
+                let mut st = 0;
+                libc::waitpid(pid, &raw mut st, 0);
+            }
+            _ => {
+                let (carrier, from) =
+                    UnixStream::pair().unwrap_or_else(|_| net_fail("carrier pair"));
+                if !send_fd(carrier.as_raw_fd(), tx) {
+                    net_fail("sendmsg SCM_RIGHTS");
+                }
+                // In flight: the carrier's queue holds the socket.
+                libc::close(tx);
+                let t = std::thread::spawn(move || sendmsg_received(&from));
+                spin(i);
+                libc::close(rx);
+                let _ = t.join();
+            }
+        }
     }
 }
 
@@ -2634,8 +2980,14 @@ struct HelperRun {
 }
 
 fn helper_run(name: &str, args: &[&str]) -> HelperRun {
+    helper_run_as(name, args, None, Duration::from_secs(300))
+}
+
+/// [`helper_run`] under the planted service `plant` when one is named,
+/// waiting `limit` for the run.
+fn helper_run_as(name: &str, args: &[&str], plant: Option<&str>, limit: Duration) -> HelperRun {
     let s = Setup::new(name);
-    let svc = start(&s);
+    let svc = start_as(&s, false, plant);
     let before = peak_kib(&svc);
     let rep = s.op().join(format!("{name}.json"));
     let err = s.dir.join(format!("{name}.stderr"));
@@ -2649,7 +3001,7 @@ fn helper_run(name: &str, args: &[&str]) -> HelperRun {
         Io::default(),
         &err,
     );
-    let code = wait(&mut c, Duration::from_secs(300));
+    let code = wait(&mut c, limit);
     let took = t.elapsed().as_secs_f64();
     let after = peak_kib(&svc);
     show(&format!(
@@ -2800,8 +3152,18 @@ fn many_tcp_connections() {
 /// 120 s, so it is ended live, not judged at its close (review S2). The
 /// plant with no mark holds the send as a lost record's, and the run
 /// sleeps on to its end.
+///
+/// Since bn-1wy5 the sensor releases each closed connection's serial, and
+/// the table keeps the silent one: this case runs on the planted service
+/// whose sensor writes no release (`norelease`), the eviction it checks
+/// being what a lost release leaves.
 fn stale_connection() {
-    let h = helper_run("stale", &["--net", "stale", "40000"]);
+    let h = helper_run_as(
+        "stale",
+        &["--net", "stale", "40000"],
+        Some("norelease"),
+        Duration::from_secs(300),
+    );
     let name = &h.name;
     assert_eq!(
         h.r["stop_reason"],
@@ -2837,6 +3199,331 @@ fn stale_connection() {
     assert_ne!(h.r["native"]["observer"]["verdict"], "violated", "{}", h.r);
 }
 
+// ---- socket releases (bn-1wy5) ----
+
+/// How long a churn run may take: 400,000 sockets made at the helper's
+/// pace, or the same ended.
+const CHURN_LIMIT: Duration = Duration::from_mins(20);
+
+/// bn-1wy5: a run that makes and closes 34,000 Unix stream pairs (68,000
+/// sockets, past the judge's creation budget of 65,536 and the detector's
+/// table of as many serials), with a pair and a TCP connection made first
+/// and sent on last, reads clean and is never ended: each pair's release
+/// takes its sockets out of the budget and its serials out of the table.
+/// Without the releases the budget is spent at pair 32,768 and the run
+/// reads incomplete (`unjudged-CreationBudget`, as `many_connections`).
+fn churn_pairs() {
+    let h = helper_run("churnp", &["--net", "churn", "34000", "0", "3"]);
+    h.ran_on(K_SK_RELEASE, 68_000);
+}
+
+/// The same with 34,000 loopback TCP connections (68,000 serials): the
+/// silent connection, sent on last, is judged with its peer. Without the
+/// releases its serial is evicted and the send is unjudged (as
+/// `stale_connection`).
+fn churn_tcp() {
+    let h = helper_run("churnt", &["--net", "churn", "0", "34000", "3"]);
+    h.ran_on(K_SK_RELEASE, 68_000);
+}
+
+/// bn-1wy5's acceptance: 200,000 Unix stream pairs, then 200,000 loopback
+/// TCP connections, each closed, between a silent pair and connection
+/// made first and a send on each last. The run is never ended: no send
+/// is unjudged (the silent connections' serials are kept), no
+/// `RESPOND`, no `WATCH-OVERFLOW`; and it never reads incomplete for the
+/// creation budget. Its journal, some 2,000,000 records, passes the
+/// journal's 64 MiB bound, so the verdict reads incomplete for that
+/// bound (and for any ring loss), never violated.
+fn churn_both() {
+    let h = helper_run_as(
+        "churnb",
+        &["--net", "churn", "200000", "200000", "3"],
+        None,
+        CHURN_LIMIT,
+    );
+    let name = &h.name;
+    let reasons = reasons_of(&h.r);
+    show(&format!(
+        "{name}: verdict {} {reasons:?}; took {:.1} s; service peak {} -> {} KiB",
+        h.r["native"]["observer"]["verdict"], h.took, h.peak.0, h.peak.1
+    ));
+    assert_eq!(h.code, 0, "{name}: {}; service: {}", h.r, h.svc.stderr());
+    assert!(h.r["stop_reason"].is_null(), "{name}: {}", h.r);
+    for word in ["WATCH-OVERFLOW", "RESPOND"] {
+        assert_eq!(h.status(word), Vec::<String>::new(), "{name}");
+    }
+    assert_ne!(h.r["native"]["observer"]["verdict"], "violated", "{}", h.r);
+    for bad in [
+        "unjudged-CreationBudget",
+        "status-WATCH-OVERFLOW",
+        "stopped",
+    ] {
+        assert!(!reasons.iter().any(|w| w == bad), "{name}: {reasons:?}");
+    }
+    let (releases, steps) = h.journal(K_SK_RELEASE);
+    show(&format!("{name}: {releases} releases journaled"));
+    assert!(steps.is_empty(), "{name}: {steps:#?}");
+}
+
+/// bn-1wy5's planted negative: the same run under the planted service
+/// whose sensor writes no release (`norelease`). The detector's table
+/// fills and evicts the silent connection's serial, and its send is
+/// unjudged: the service ends the run as bn-1yt3's eviction does
+/// (`unjudged reason=evicted`, journaled first), in a sleep of 120 s the
+/// run would otherwise sleep through. Never clean.
+fn churn_no_release() {
+    let h = helper_run_as(
+        "churnn",
+        &["--net", "churn", "200000", "200000", "120"],
+        Some("norelease"),
+        CHURN_LIMIT,
+    );
+    let name = &h.name;
+    let reasons = reasons_of(&h.r);
+    show(&format!(
+        "{name}: verdict {} {reasons:?}; took {:.1} s",
+        h.r["native"]["observer"]["verdict"], h.took
+    ));
+    assert_eq!(
+        h.r["stop_reason"],
+        "the observer service could not judge a send of the run and ended it (native.observer.response)",
+        "{name}: {}; service: {}",
+        h.r,
+        h.svc.stderr()
+    );
+    assert_ne!(h.code, 0, "{}", h.r);
+    let responded = h.status("RESPOND");
+    assert!(
+        responded.len() == 1 && responded[0].contains(" why=unjudged "),
+        "{name}: {responded:#?}"
+    );
+    let (releases, steps) = h.journal(K_SK_RELEASE);
+    show(&format!("{name}: {releases} releases; journal: {steps:#?}"));
+    assert_eq!(releases, 0, "{name}: the planted sensor wrote releases");
+    assert!(
+        steps.first().is_some_and(
+            |l| l.starts_with("unjudged reason=evicted seq=") && l.contains(" kind=64 ")
+        ),
+        "{name}: the unjudged send is not journaled first: {steps:#?}"
+    );
+    assert_ne!(h.r["native"]["observer"]["verdict"], "clean", "{}", h.r);
+}
+
+/// bn-1wy5's review (S1): a release takes its run from the socket's
+/// storage, never from the task it is written in. In the journal of a
+/// run whose sends race the close of their sockets ([`race`]), and whose
+/// [`CYCLES`] pairs the kernel's garbage collector frees outside the run's
+/// tasks, every serial bound and every instance made has its release,
+/// whichever task destroyed the socket; at least the collector's are
+/// marked `R_OFF_TASK`; no release names a task (review N1); no send names
+/// a serial after the release that names it, no binding names a serial or
+/// an instance after its release, and nothing is released twice. The run
+/// reads clean: the send on the connection whose listener was closed and
+/// released is the run's own. A sensor that takes the release's run from
+/// the task it runs in loses the releases written outside the run.
+fn race_order() {
+    let h = helper_run_as(
+        "race",
+        &["--net", "race", "8000"],
+        None,
+        Duration::from_mins(15),
+    );
+    let name = &h.name;
+    let scan = closed(&h.s, h.run);
+    let t = race_tally(&scan);
+    let releases = t.releases;
+    let sends = t.sends;
+    let named = t.named;
+    let off_task = t.off_task;
+    let off_inst = t.off_inst;
+    let twice = t.twice;
+    let to_released = t.to_released;
+    let reasons = reasons_of(&h.r);
+    show(&format!(
+        "{name}: verdict {} {reasons:?}; exit {}; took {:.1} s",
+        h.r["native"]["observer"]["verdict"], h.code, h.took
+    ));
+    show(&format!(
+        "{name}: {releases} releases, {off_task} written outside the run's tasks \
+         ({off_inst} of them of instances); {sends} sends, {named} naming a serial; \
+         {} serials bound, {} released; {} instances made, {} released",
+        t.bound.len(),
+        t.gone_serial.len(),
+        t.made.len(),
+        t.gone_inst.len()
+    ));
+    show(&format!(
+        "{name}: sends after their serial's release: {}; bindings after a release: {}; \
+         released twice: {twice}; releases naming a task: {}; \
+         sends that sent bytes to a peer already released: {to_released}",
+        t.late_sends.len(),
+        t.late_bindings.len(),
+        t.with_task.len()
+    ));
+    for l in t
+        .late_sends
+        .iter()
+        .chain(&t.late_bindings)
+        .chain(&t.with_task)
+        .take(20)
+    {
+        show(&format!("{name}: {l}"));
+    }
+    assert!(
+        t.late_sends.is_empty(),
+        "{name}: {} sends after their release",
+        t.late_sends.len()
+    );
+    assert!(
+        t.late_bindings.is_empty(),
+        "{name}: {} bindings after a release",
+        t.late_bindings.len()
+    );
+    assert_eq!(twice, 0, "{name}: released twice");
+    assert!(
+        t.with_task.is_empty(),
+        "{name}: {} releases name a task",
+        t.with_task.len()
+    );
+    // Every socket is closed 3 s before the run ends: each serial bound and
+    // each instance made has its release, whichever task destroyed the socket.
+    assert_eq!(
+        t.gone_serial.len(),
+        t.bound.len(),
+        "{name}: a bound serial has no release"
+    );
+    assert_eq!(
+        t.gone_inst.len(),
+        t.made.len(),
+        "{name}: an instance made has no release"
+    );
+    // The garbage collector's, at least, were written outside the run.
+    assert!(
+        off_inst >= 2 * CYCLES,
+        "{name}: {off_inst} releases of instances outside the run's tasks"
+    );
+    assert!(
+        to_released >= 1,
+        "{name}: no send to a released peer was recorded"
+    );
+    assert_eq!(h.code, 0, "{name}: {}; service: {}", h.r, h.svc.stderr());
+    assert!(h.r["stop_reason"].is_null(), "{name}: {}", h.r);
+    for word in ["WATCH-OVERFLOW", "RESPOND"] {
+        assert_eq!(h.status(word), Vec::<String>::new(), "{name}");
+    }
+    assert_eq!(
+        h.r["native"]["observer"]["verdict"], "clean",
+        "{name}: {reasons:?}"
+    );
+}
+
+/// What [`race_order`] reads in the race run's journal.
+#[derive(Default)]
+struct RaceTally {
+    /// Serials bound, each with the instance its peer names (0: none).
+    bound: std::collections::BTreeMap<u64, u64>,
+    made: std::collections::BTreeSet<u64>,
+    gone_serial: std::collections::BTreeSet<u64>,
+    gone_inst: std::collections::BTreeSet<u64>,
+    releases: u64,
+    sends: u64,
+    named: u64,
+    /// Releases marked `R_OFF_TASK`, and of them those of instances.
+    off_task: u64,
+    off_inst: u64,
+    /// Releases that name a task.
+    with_task: Vec<String>,
+    twice: u64,
+    /// Sends that moved bytes to a peer already released.
+    to_released: u64,
+    late_sends: Vec<String>,
+    late_bindings: Vec<String>,
+}
+
+fn race_tally(scan: &journal::Scan) -> RaceTally {
+    let mut t = RaceTally::default();
+    for (at, e) in scan
+        .records
+        .iter()
+        .filter(|x| x.kind == Kind::Event)
+        .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+        .enumerate()
+    {
+        match e.kind {
+            // K_INET_CONNECT, K_UNIX_PEER: a binding of serial a1.
+            66 | 67 => {
+                if t.gone_serial.contains(&e.a1) {
+                    t.late_bindings.push(format!(
+                        "#{at} kind={} serial={} after its release",
+                        e.kind, e.a1
+                    ));
+                }
+                let inst = if e.kind == 67 {
+                    u64::try_from(e.ret).unwrap_or(0)
+                } else {
+                    0
+                };
+                if inst != 0 && t.gone_inst.contains(&inst) {
+                    t.late_bindings.push(format!(
+                        "#{at} K_UNIX_PEER serial={} names instance {inst} after its release",
+                        e.a1
+                    ));
+                }
+                t.bound.insert(e.a1, inst);
+            }
+            // K_UNIX_NEW: instance a1 made.
+            68 => {
+                t.made.insert(e.a1);
+            }
+            // The sends: serial a2.
+            63..=65 => {
+                t.sends += 1;
+                if e.a2 != 0 {
+                    t.named += 1;
+                    if t.gone_serial.contains(&e.a2) {
+                        t.late_sends.push(format!(
+                            "#{at} kind={} seq={} serial={} ret={} after its release",
+                            e.kind, e.seq, e.a2, e.ret
+                        ));
+                    }
+                    if e.ret > 0
+                        && t.bound
+                            .get(&e.a2)
+                            .is_some_and(|i| *i != 0 && t.gone_inst.contains(i))
+                    {
+                        t.to_released += 1;
+                    }
+                }
+            }
+            K_SK_RELEASE => {
+                t.releases += 1;
+                if e.pid != 0 || e.tgid != 0 || e.comm != [0; 16] {
+                    t.with_task.push(format!(
+                        "#{at} pid={} tgid={} comm={:?}",
+                        e.pid,
+                        e.tgid,
+                        String::from_utf8_lossy(&e.comm)
+                    ));
+                }
+                if e.flags & playpen::observer::evaluate::SensorRecord::OFF_TASK != 0 {
+                    t.off_task += 1;
+                    if e.a2 != 0 {
+                        t.off_inst += 1;
+                    }
+                }
+                if e.a1 != 0 && !t.gone_serial.insert(e.a1) {
+                    t.twice += 1;
+                }
+                if e.a2 != 0 && !t.gone_inst.insert(e.a2) {
+                    t.twice += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    t
+}
+
 /// The pairs the bounded case makes: 2,000,000 connection records,
 /// some 300 MiB in a table with no bound (153 MiB measured for half).
 const PAIRS: u64 = 1_000_000;
@@ -2851,11 +3538,19 @@ const PAIRS: u64 = 1_000_000;
 /// some 250 MiB at its 64 MiB bound, and the detector's table takes some
 /// 14 MiB. The run reads incomplete for the judge's creation budget
 /// (`unjudged-CreationBudget`: 65,536 sockets created, none released, at
-/// 32,768 pairs; bn-1wy5), for ring loss and for the journal's bound, not
-/// for the detector.
+/// 32,768 pairs), for ring loss and for the journal's bound, not for the
+/// detector. Since bn-1wy5 the sensor releases each closed pair, which
+/// keeps the table and the budget small: this case runs on the planted
+/// service whose sensor writes no release (`norelease`), the bound it
+/// checks being what lost releases need.
 fn many_connections() {
     let pairs = PAIRS.to_string();
-    let h = helper_run("peers", &["--socketpairs", &pairs]);
+    let h = helper_run_as(
+        "peers",
+        &["--socketpairs", &pairs],
+        Some("norelease"),
+        Duration::from_secs(300),
+    );
     let name = &h.name;
     let journal = h.s.journal_dir().join(format!("run-{}.journal", h.run));
     show(&format!(

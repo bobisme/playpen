@@ -35,6 +35,7 @@
 // (SENSOR_PLANT_THREAD_CONNECT), and one that writes no K_FIFO record (SENSOR_PLANT_NO_FIFO). The UDP
 // tests (bn-2f2p) add two: one that names a send's destination from its socket's peer at exit
 // (SENSOR_PLANT_UDP_PEER), and one that ignores every GSO segment size (SENSOR_PLANT_NO_GSO). The
+// release tests (bn-1wy5) add one that writes no K_SK_RELEASE record (SENSOR_PLANT_NO_RELEASE). The
 // released object is built without any of these: it has the 16 MiB ring, the full lineage map and
 // no `tcfg` (unit tests in load.rs check).
 #include "vmlinux.h"
@@ -62,6 +63,7 @@ enum {
 	K_CGROUP_ATTACH = 70,
 	K_TASK_NEW = 80, K_TASK_REFUSED, K_TASK_UNSTAGED,
 	K_UDP6_ENTRY = 90, K_UDP6, // bn-2f2p
+	K_SK_RELEASE = 92,         // bn-1wy5
 };
 
 struct ev {
@@ -86,7 +88,8 @@ struct ev {
 #define R_SRC_STREAM 0x20000 // a splice or copy whose source is a pipe, FIFO or socket, not a file
 #define R_NAMED_FIFO 0x40000 // the object is a named FIFO: on a filesystem, not pipefs
 #define R_SRC_NAMED_FIFO 0x80000 // a splice or copy whose source is a named FIFO
-#define R_OFF_TASK 0x100000 // a completion that ran in a task outside the submitter's thread group
+#define R_OFF_TASK 0x100000 // a completion that ran in a task outside the submitter's thread group;
+                            // a socket's release written in a task that is not of the release's run
 
 // Per-run counters outside the ring (S08): index = run.
 struct rcnt {
@@ -141,7 +144,8 @@ enum { C_EPOCH, C_N = 8 };
 // gc (array, u64): counters no run owns. G_BIRTHS: the last birth given. G_LINEAGE_KEPT: lineage
 // entries task_free failed to remove (the map's capacity shrinks by each).
 // G_FOWN_LOST: file owners set by a run task that guard_fown could not record (the guard).
-enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_FOWN_LOST, G_N = 8 };
+// G_RELEASE_LOST: socket releases the ring had no room for (K_SK_RELEASE, bn-1wy5).
+enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_FOWN_LOST, G_RELEASE_LOST, G_N = 8 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -1222,6 +1226,10 @@ int BPF_PROG(sched_process_exec, struct task_struct *p, pid_t old_pid, struct li
 // whose connection no run task made (inherited, received, or connected before the run) names none,
 // and the evaluator does not establish its peer. With SENSOR_PLANT_THREAD_CONNECT (test builds), a
 // send names its thread's last connection instead.
+//
+// The socket's storage also keeps the run slot each value was given in, the slot's sequence counter
+// just after (so a release can be told from a later run's of the slot), and, for a Unix socket a run
+// task created, its identity as K_UNIX_NEW named it, for the record of the socket's release (below).
 #if defined(SENSOR_PLANT_THREAD_CONNECT) && !defined(SENSOR_TEST)
 #error "SENSOR_PLANT_THREAD_CONNECT is for test builds"
 #endif
@@ -1234,6 +1242,9 @@ int BPF_PROG(sched_process_exec, struct task_struct *p, pid_t old_pid, struct li
 struct sk_net {
 	u64 conn; // the serial of the socket's connection; 0: none recorded
 	u64 inst; // a Unix socket a run task created: its instance (K_UNIX_NEW); 0 otherwise
+	u64 dev, ino; // with inst: the socket's identity, as K_UNIX_NEW named it
+	u32 conn_run, inst_run; // the run slot of the task that gave conn, inst
+	u64 conn_seq, inst_seq; // that slot's sequence counter just after conn, inst was given
 };
 struct {
 	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
@@ -1273,12 +1284,23 @@ static __always_inline u64 next_serial(void)
 	return v ? __sync_fetch_and_add(v, 1) + 1 : 0;
 }
 
-// Gives `sk` the connection `serial`.
-static __always_inline void hold_conn(struct sock *sk, u64 serial)
+// The run slot `run`'s sequence counter now: at least the number of every record of the run
+// reserved before. A later run of the slot starts above it (bn-1wy5, the release's a3).
+static __always_inline u64 run_seq_now(u64 run)
+{
+	struct rcnt *c = runc(run);
+	return c ? *(volatile u64 *)&c->seq : 0; // one aligned load; this task's own fetch_add came before it
+}
+
+// Gives `sk` the connection `serial`, made by a task of run `run`.
+static __always_inline void hold_conn(struct sock *sk, u64 serial, u64 run)
 {
 	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
-	if (n)
+	if (n) {
 		n->conn = serial;
+		n->conn_run = run;
+		n->conn_seq = run_seq_now(run);
+	}
 #ifdef SENSOR_PLANT_THREAD_CONNECT
 	u64 key = bpf_get_current_pid_tgid();
 	bpf_map_update_elem(&last_conn, &key, &serial, BPF_ANY);
@@ -1322,6 +1344,10 @@ static __always_inline void inet_conn(struct sock *sk, s64 ret, u64 accepted)
 {
 	if (!sk || !cur_origin())
 		return;
+	struct origin *o = cur_origin(); // the run that holds the serial (bn-1wy5)
+	if (!o)
+		return;
+	u64 run = o->run;
 	u64 serial = next_serial();
 	u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
 	u8 state = BPF_CORE_READ(sk, __sk_common.skc_state);
@@ -1340,7 +1366,7 @@ static __always_inline void inet_conn(struct sock *sk, s64 ret, u64 accepted)
 	}
 	u64 netns = BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
 	emit_net(K_INET_CONNECT, ret, serial, hi, lo, netns, accepted << 32 | (u64)family << 16 | port, 0);
-	hold_conn(sk, serial);
+	hold_conn(sk, serial, run);
 }
 
 SEC("fexit/inet_stream_connect")
@@ -1401,7 +1427,8 @@ static __always_inline u64 unix_peer_rec(struct sock *peer)
 SEC("lsm/socket_post_create")
 int BPF_PROG(socket_post_create, struct socket *sock, int family, int type, int protocol, int kern, int ret)
 {
-	if (ret || kern || family != AF_UNIX_ || !cur_origin())
+	struct origin *o = cur_origin();
+	if (ret || kern || family != AF_UNIX_ || !o)
 		return ret;
 	struct sock *sk = sock->sk;
 	if (!sk)
@@ -1410,7 +1437,12 @@ int BPF_PROG(socket_post_create, struct socket *sock, int family, int type, int 
 	if (!n)
 		return ret;
 	u64 inst = next_serial();
-	emit(K_UNIX_NEW, 0, inst, 0, 0, socket_inode(sock));
+	struct obj ob = obj_of(socket_inode(sock));
+	emit_obj(K_UNIX_NEW, 0, inst, 0, 0, ob);
+	n->dev = ob.dev;
+	n->ino = ob.ino;
+	n->inst_run = o->run;
+	n->inst_seq = run_seq_now(o->run);
 	n->inst = inst;
 	return ret;
 }
@@ -1420,9 +1452,10 @@ int BPF_PROG(socket_post_create, struct socket *sock, int family, int type, int 
 SEC("lsm/unix_stream_connect")
 int BPF_PROG(unix_stream_connect, struct sock *sock, struct sock *other, struct sock *newsk, int ret)
 {
-	if (ret || !cur_origin())
+	struct origin *o = cur_origin();
+	if (ret || !o)
 		return ret;
-	hold_conn(sock, unix_peer_rec(other));
+	hold_conn(sock, unix_peer_rec(other), o->run);
 	return ret;
 }
 
@@ -1431,11 +1464,15 @@ int BPF_PROG(x_unix_socketpair, struct socket *socka, struct socket *sockb, int 
 {
 	if (ret || !cur_origin())
 		return 0;
+	struct origin *o = cur_origin(); // the run that holds the serials (bn-1wy5)
+	if (!o)
+		return 0;
+	u64 run = o->run;
 	struct sock *a = socka->sk, *b = sockb->sk;
 	if (!a || !b)
 		return 0;
-	hold_conn(a, unix_peer_rec(b));
-	hold_conn(b, unix_peer_rec(a));
+	hold_conn(a, unix_peer_rec(b), run);
+	hold_conn(b, unix_peer_rec(a), run);
 	return 0;
 }
 
@@ -1444,13 +1481,17 @@ int BPF_PROG(x_unix_accept, struct socket *sock, struct socket *newsock, struct 
 {
 	if (ret || !cur_origin())
 		return 0;
+	struct origin *o = cur_origin(); // the run that holds the serial (bn-1wy5)
+	if (!o)
+		return 0;
+	u64 run = o->run;
 	struct sock *nsk = newsock->sk;
 	if (!nsk)
 		return 0;
 	struct unix_sock *u = bpf_skc_to_unix_sock(nsk);
 	if (!u)
 		return 0;
-	hold_conn(nsk, unix_peer_rec(u->peer));
+	hold_conn(nsk, unix_peer_rec(u->peer), run);
 	return 0;
 }
 
@@ -1563,6 +1604,91 @@ int BPF_PROG(x_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, siz
 	if (!cur_origin())
 		return 0;
 	emit(K_UNIX_STREAM, ret, len, send_exit(sock->sk), 0, socket_inode(sock));
+	return 0;
+}
+
+// ---- socket release (bn-1wy5) ----
+
+// A socket that holds a connection's serial, or a Unix socket a run task created, is destroyed: one
+// K_SK_RELEASE record, a1 the serial (0: none), a2 the instance (0: none) with the socket's identity
+// as dev and ino, for the run the storage names; a3 that run slot's sequence counter just after the
+// serial was given, and ret the same for the instance (0 for a value the record does not carry).
+// Each value keeps its own counter: a Unix socket made in one run of a slot can be connected in a
+// later run of the same slot (cr-398j2m). The detector then lets the
+// serial go, and the judge the created socket, so both count live sockets (docs/sandbox-plan.md
+// 14.20). When the serial and the instance were given in different run slots, each gets its own
+// record.
+//
+// sk_destruct runs once for every socket freed, in __sk_free, before the socket's storage is freed
+// (at once, or after an RCU grace period for SOCK_RCU_FREE sockets): the spike of 14.20 saw every
+// Unix, IPv4 and IPv6 socket it destroyed there with its storage. It can run in any task, softirq
+// included, long after the run's last task: so the record takes its run from the storage, never
+// from the task, and takes no sequence number (the run's numbers prove its records complete up to
+// its closure, which a release may come after). The collector admits it to the run open on the
+// slot, outside the run's numbers, and drops it when none is. Of the values, it keeps those whose
+// counter is above that run's start, and drops the record when it keeps none: a value at or below
+// was given in an earlier run of the slot (a socket that outlived its run).
+//
+// The task the program runs in is not the run's as a rule (softirq, another process): the record
+// names no task (pid, tgid and comm 0), and has R_OFF_TASK when that task is not of the record's run.
+//
+// A release that is lost (the ring full, counted in G_RELEASE_LOST; the program skipped by the
+// recursion guard; storage unreadable in hard interrupt context) leaves the serial to the
+// detector's eviction and the socket in the judge's budget, as before this record: it never makes a
+// send read clean. So this program's recursion misses are not loss (collect.rs). With
+// SENSOR_PLANT_NO_RELEASE (test builds), no release is written.
+#if defined(SENSOR_PLANT_NO_RELEASE) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_RELEASE is for test builds"
+#endif
+
+static __always_inline void release_rec(u64 run, u64 conn, u64 conn_seq, u64 inst, u64 inst_seq, u64 dev,
+					u64 ino)
+{
+	if (!run || run >= MAXRUN)
+		return;
+	struct origin *o = cur_origin();
+	u32 off = !o || o->run != run ? R_OFF_TASK : 0;
+	struct ev *e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
+	if (!e) {
+		bump(&gc, G_RELEASE_LOST);
+		return;
+	}
+	__builtin_memset(e, 0, sizeof(*e));
+	e->magic = EV_MAGIC;
+	e->kind = K_SK_RELEASE;
+	e->size = sizeof(*e);
+	e->epoch = cfgv(C_EPOCH);
+	e->run = run;
+	e->ts = bpf_ktime_get_ns();
+	e->a1 = conn;
+	e->a2 = inst;
+	e->a3 = conn_seq;
+	e->ret = (s64)inst_seq;
+	e->dev = dev;
+	e->ino = ino;
+	e->flags = off;
+	bpf_ringbuf_submit(e, 0);
+}
+
+SEC("fentry/sk_destruct")
+int BPF_PROG(n_sk_destruct, struct sock *sk)
+{
+#ifdef SENSOR_PLANT_NO_RELEASE
+	if (sk)
+		return 0;
+#endif
+	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, 0);
+	if (!n)
+		return 0;
+	u64 conn = n->conn, inst = n->inst;
+	if (conn && inst && n->conn_run == n->inst_run) {
+		release_rec(n->conn_run, conn, n->conn_seq, inst, n->inst_seq, n->dev, n->ino);
+		return 0;
+	}
+	if (conn)
+		release_rec(n->conn_run, conn, n->conn_seq, 0, 0, 0, 0);
+	if (inst)
+		release_rec(n->inst_run, 0, 0, inst, n->inst_seq, n->dev, n->ino);
 	return 0;
 }
 

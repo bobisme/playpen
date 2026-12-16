@@ -305,6 +305,7 @@ fn effect(op: Op, file: FileRef) -> Effect {
                 }),
                 instance: Some(file.object.ino),
                 path: Some(file),
+                created: None,
             }),
             result: 0,
         },

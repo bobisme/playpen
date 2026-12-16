@@ -159,6 +159,15 @@ pub struct UnixPeer {
     pub instance: Option<u64>,
     /// For a socket bound to a path, the file it is bound at.
     pub path: Option<FileRef>,
+    /// Whether the peer socket was one the run created, as the judge found
+    /// it when the record that binds the peer was judged ([`Judge::bind`]).
+    /// A connection names its peer for as long as it lives, and the peer
+    /// may be destroyed and released ([`Effect::Released`]) before a send
+    /// on it: a listener closed while the connection it accepted lives, or
+    /// a datagram's receiver whose last reference the send itself held
+    /// (bn-1wy5). `None`: not decided at a binding, so the judge decides at
+    /// the send, by the objects it holds then.
+    pub created: Option<Result<bool, Unknown>>,
 }
 
 /// The peer of a stream socket, as the sensor recorded it at connect.
@@ -200,11 +209,14 @@ pub enum Effect {
     },
     /// An object the run created was freed: the kernel dropped its last
     /// reference, so no later record can be of it. The sensor's contract:
-    /// sent once, after every record of the object, with the identity and
-    /// instance of its [`Effect::Created`]; the instance is still never
-    /// reused while the run is judged. The judge forgets the object, so a
-    /// long run that makes and closes objects stays within its budget. A
-    /// release without identity or instance forgets nothing.
+    /// sent once, after every record of the object except a send on a
+    /// connection to it whose binding was judged before
+    /// ([`UnixPeer::created`]), with the identity and instance of its
+    /// [`Effect::Created`]; the instance is still never reused while the
+    /// run is judged. The judge forgets the object, so a long run that makes
+    /// and closes objects stays within its budget. A release without
+    /// identity or instance forgets nothing. A release can only make the
+    /// judge stricter: an object it forgets is no longer the run's.
     Released {
         /// The object.
         object: Option<ObjectId>,
@@ -991,6 +1003,19 @@ impl Judge {
         self.created.len()
     }
 
+    /// Decides, by the objects the judge holds now, whether `peer` is a
+    /// socket the run created, and keeps the answer in the peer
+    /// ([`UnixPeer::created`]). Called when the record that binds the peer
+    /// to a connection or a datagram is judged: the peer is alive then (the
+    /// sensor writes that record while the kernel holds it), so a release
+    /// of it comes after, and does not change what a send on that binding
+    /// is judged by. A peer with no identity is left undecided.
+    pub fn bind(&self, peer: &mut UnixPeer) {
+        if let Some(s) = peer.socket.filter(|s| s.known()) {
+            peer.created = Some(self.created.owns(s, peer.instance));
+        }
+    }
+
     /// Installs the next generation, in force from `at`; returns its
     /// number.
     ///
@@ -1111,10 +1136,14 @@ impl Scope<'_> {
     }
 
     fn reaches(&self, peer: &UnixPeer) -> Result<bool, Unknown> {
-        if let Some(s) = peer.socket.filter(|s| s.known())
-            && self.created.owns(s, peer.instance)?
-        {
-            return Ok(true);
+        if let Some(s) = peer.socket.filter(|s| s.known()) {
+            let created = match peer.created {
+                Some(decided) => decided?,
+                None => self.created.owns(s, peer.instance)?,
+            };
+            if created {
+                return Ok(true);
+            }
         }
         match (peer.path, peer.socket) {
             (Some(path), _) => {
@@ -1534,6 +1563,7 @@ mod tests {
                 socket: Some(pair),
                 instance: Some(0xb2),
                 path: None,
+                created: None,
             }),
             result: 0,
         };
@@ -1546,6 +1576,140 @@ mod tests {
             },
         });
         assert_eq!(one(&mut j, 10, dgram), Outcome::Permitted);
+    }
+
+    // bn-1wy5: a release takes a created object out of the budget, so a
+    // run that makes and closes far more objects than the budget stays
+    // within it; without the releases the third object is past it.
+    #[test]
+    fn a_release_frees_its_place_in_the_creation_budget() {
+        let object = |ino| Some(ObjectId { sb: 13, ino });
+        let created = |ino| Effect::Created {
+            object: object(ino),
+            instance: Some(ino),
+        };
+        let released = |ino| Effect::Released {
+            object: object(ino),
+            instance: Some(ino),
+        };
+        let mut j = Judge::with_budget(s05(), 0, 2);
+        for n in 0..100_000_u64 {
+            for ino in [2 * n + 1, 2 * n + 2] {
+                let made = j.judge(&Record {
+                    time: n,
+                    effect: created(ino),
+                });
+                assert_eq!(made, [], "creation {ino}");
+            }
+            for ino in [2 * n + 1, 2 * n + 2] {
+                let freed = j.judge(&Record {
+                    time: n,
+                    effect: released(ino),
+                });
+                assert_eq!(freed, [], "release {ino}");
+            }
+        }
+        assert_eq!(j.created_objects(), 0);
+        let mut k = Judge::with_budget(s05(), 0, 2);
+        for ino in [1, 2] {
+            let made = k.judge(&Record {
+                time: 1,
+                effect: created(ino),
+            });
+            assert_eq!(made, []);
+        }
+        assert_eq!(
+            one(&mut k, 1, created(3)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+        // A release of an object the judge never held changes nothing.
+        let mut m = Judge::with_budget(s05(), 0, 1);
+        m.judge(&Record {
+            time: 1,
+            effect: created(1),
+        });
+        m.judge(&Record {
+            time: 1,
+            effect: released(9),
+        });
+        assert_eq!(m.created_objects(), 1);
+    }
+
+    // bn-1wy5: a Unix peer's ownership is decided when the record that
+    // binds it is judged, and a release of the peer afterwards (a listener
+    // closed while the connection it accepted lives) leaves a send on that
+    // binding judged as before. Left undecided, the same send would be
+    // judged by the objects held at the send, and the released listener
+    // would read as another's: a false violation.
+    #[test]
+    fn a_peer_decided_at_its_binding_is_judged_by_that_after_its_release() {
+        let listener = ObjectId { sb: 13, ino: 77 };
+        let mut j = Judge::new(s05(), 0);
+        j.judge(&Record {
+            time: 1,
+            effect: Effect::Created {
+                object: Some(listener),
+                instance: Some(0x5),
+            },
+        });
+        let mut bound = UnixPeer {
+            socket: Some(listener),
+            instance: Some(0x5),
+            path: None,
+            created: None,
+        };
+        j.bind(&mut bound);
+        assert_eq!(bound.created, Some(Ok(true)));
+        let undecided = UnixPeer {
+            created: None,
+            ..bound
+        };
+        let send = |p| Effect::StreamSend {
+            peer: Some(StreamPeer::Unix(p)),
+            netns: None,
+            result: 1,
+        };
+        assert_eq!(one(&mut j, 2, send(undecided)), Outcome::Permitted);
+        j.judge(&Record {
+            time: 3,
+            effect: Effect::Released {
+                object: Some(listener),
+                instance: Some(0x5),
+            },
+        });
+        assert_eq!(one(&mut j, 4, send(bound)), Outcome::Permitted);
+        assert_eq!(one(&mut j, 4, send(undecided)), Outcome::Violation);
+        // A peer the run did not create stays another's, decided or not.
+        let mut other = UnixPeer {
+            socket: Some(ObjectId { sb: 13, ino: 78 }),
+            instance: Some(0x6),
+            path: None,
+            created: None,
+        };
+        j.bind(&mut other);
+        assert_eq!(other.created, Some(Ok(false)));
+        assert_eq!(one(&mut j, 5, send(other)), Outcome::Violation);
+        // Undecidable at the binding stays unknown at the send.
+        let mut nameless = UnixPeer {
+            socket: Some(listener),
+            instance: None,
+            path: None,
+            created: None,
+        };
+        let mut k = Judge::new(s05(), 0);
+        k.judge(&Record {
+            time: 1,
+            effect: Effect::Created {
+                object: Some(listener),
+                instance: Some(0x5),
+            },
+        });
+        k.bind(&mut nameless);
+        assert_eq!(nameless.created, Some(Err(Unknown::NoInstance)));
+        assert_eq!(
+            one(&mut k, 2, send(nameless)),
+            Outcome::Unknown(Unknown::NoInstance)
+        );
     }
 
     // Review cr-33i1xq: every eventfd shares one anonymous inode, so the
@@ -1602,6 +1766,7 @@ mod tests {
                 socket: Some(shared),
                 instance,
                 path: None,
+                created: None,
             }),
             result: 0,
         };

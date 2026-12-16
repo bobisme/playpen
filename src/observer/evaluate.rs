@@ -28,7 +28,8 @@
 //!   of a kind the sensor does not write;
 //! - an event of another epoch or another sensor run; event sequence
 //!   numbers that are not each of (start, highest] exactly once, checked as
-//!   a set, since a run's records reach the ring out of order;
+//!   a set, since a run's records reach the ring out of order (a socket's
+//!   release has none, and is not counted);
 //! - an incident event (a task refused for want of lineage or storage, a
 //!   task freed without its second stage);
 //! - any `GAP`, whatever its reason: the journal's own (`COALESCED` and
@@ -172,7 +173,15 @@
 //!   task made, or a send that raced a reconnect) has no peer, and is
 //!   unknown when it sent bytes. A Unix socket a run task created
 //!   (`K_UNIX_NEW`) becomes [`Effect::Created`], so a send to it is the
-//!   run's own. Neither proves which process reads the bytes.
+//!   run's own. Neither proves which process reads the bytes. Whether a
+//!   Unix peer is a socket the run created is decided when the record that
+//!   binds it is judged, and kept with the binding ([`Peers::decide`]).
+//! - a socket's release (`K_SK_RELEASE`, bn-1wy5) lets its connection's
+//!   serial go and becomes [`Effect::Released`] of the Unix socket a run
+//!   task created, so the creation budget counts live sockets. It has no
+//!   sequence number and is not counted among the run's events: the sensor
+//!   writes it wherever and whenever the socket is destroyed (see
+//!   [`release`]).
 //! - a UDP send from an IPv4 or IPv6 socket (`K_UDP`, `K_UDP6`; bn-2f2p)
 //!   becomes [`Effect::Udp`] to the destination the sensor read from the
 //!   headers of the datagram the call built (`ino` the family and port,
@@ -479,6 +488,7 @@ pub const SENSOR_KINDS: &[u16] = &[
     70, // cgroup departure
     80, 81, 82, // tasks
     90, 91, // UDP over IPv6 sockets (bn-2f2p)
+    92, // a socket's release (bn-1wy5)
 ];
 
 /// Sensor record kinds the evaluator gives meaning to (`K_*`).
@@ -537,6 +547,10 @@ mod k {
     pub const UNIX_NEW: u16 = 68;
     /// One named-FIFO end of a read, write, splice or copy.
     pub const FIFO: u16 = 69;
+    /// A socket's release (bn-1wy5): `a1` the connection serial it held,
+    /// `a2` the instance of a Unix socket a run task created, with its
+    /// identity in `dev` and `ino`; no sequence number.
+    pub const SK_RELEASE: u16 = 92;
     pub const TASK_NEW: u16 = 80;
     pub const TASK_REFUSED: u16 = 81;
     pub const TASK_UNSTAGED: u16 = 82;
@@ -812,6 +826,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         | k::UNIX_MAY_SEND
         | k::INET_CONNECT
         | k::UNIX_PEER
+        | k::SK_RELEASE
         | k::TASK_NEW => Meaning::Note,
         k::TASK_REFUSED | k::TASK_UNSTAGED | k::DIO_UNTRACKED => Meaning::Incident,
         _ => Meaning::Untranslated,
@@ -918,6 +933,7 @@ impl Peer {
                         socket,
                         instance: u64::try_from(r.ret).ok().filter(|&i| i != 0),
                         path,
+                        created: None,
                     }),
                 ))
             }
@@ -1034,6 +1050,20 @@ impl Peers {
         self.by_serial.remove(&serial);
         if let Some(at) = self.used.remove(&serial) {
             self.order.remove(&at);
+        }
+    }
+
+    /// Decides, by `judge`, whether the Unix peer a `K_UNIX_PEER` record
+    /// binds is a socket the run created, and keeps the answer with the
+    /// binding ([`Judge::bind`], bn-1wy5). Called when that record is
+    /// judged, in the order of the run's records: the peer may be released
+    /// before a send on the binding.
+    pub fn decide(&mut self, r: &SensorRecord, judge: &Judge) {
+        if r.kind != k::UNIX_PEER || r.a1 == 0 {
+            return;
+        }
+        if let Some(Some(Peer::Unix(p))) = self.by_serial.get_mut(&r.a1) {
+            judge.bind(p);
         }
     }
 
@@ -2007,7 +2037,14 @@ fn check_event(
     if open.is_some_and(|o| (e.epoch, e.run) != (o.epoch, o.slot)) {
         why.why(Reason::ForeignEvent);
     }
+    if e.kind == k::SK_RELEASE {
+        release(&e, judge, channels);
+        return;
+    }
     seqs.push(e.seq);
+    if let Some(j) = judge.as_deref() {
+        channels.peers.decide(&e, j);
+    }
     if e.kind == k::OVL_UPPER {
         if !e.stacked() {
             stacked
@@ -2078,6 +2115,36 @@ fn check_event(
     }
 }
 
+/// A socket's release (`K_SK_RELEASE`, bn-1wy5): the connection serial it
+/// held (`a1`) leaves the table, and the Unix socket a run task created
+/// (`a2`, with its identity in `dev` and `ino`) the judge's budget
+/// ([`Effect::Released`]). It has no sequence number and is not one of the
+/// run's effects: the sensor writes it wherever the socket is destroyed,
+/// maybe after the run's last task, and the collector admits it outside the
+/// run's numbers. No send can name the serial after it (the send's record
+/// is written in the system call, which holds the socket), and a Unix peer
+/// a binding named was decided at that binding ([`Peers::decide`]); so a
+/// release only lets go, and one that is lost leaves the entry.
+fn release(e: &SensorRecord, judge: &mut Option<&mut Judge>, channels: &mut Channels) {
+    if e.a1 != 0 {
+        channels.peers.forget(e.a1);
+    }
+    if e.a2 != 0
+        && let Some(j) = judge.as_deref_mut()
+    {
+        j.judge(&Record {
+            time: e.ts,
+            effect: Effect::Released {
+                object: Some(ObjectId {
+                    sb: e.dev,
+                    ino: e.ino,
+                }),
+                instance: Some(e.a2),
+            },
+        });
+    }
+}
+
 /// The evaluator's judging of events, one admitted event at a time.
 ///
 /// The response acts on a run's first violation while the run is live
@@ -2109,9 +2176,11 @@ fn check_event(
 /// `K_UNIX_MAY_SEND` replaces the thread's pending serial (0 clears it),
 /// a `K_UNIX_DGRAM` clears it once judged, and the serial replaced or
 /// cleared leaves the table. A connection's serial lives as long as its
-/// socket, of which no record tells the end; past the cap the table
-/// evicts the least recently used one (bound or sent on longest ago) and
-/// remembers the highest serial it evicted (review B1 of bn-1yt3). A send
+/// socket, whose release (`K_SK_RELEASE`, bn-1wy5) lets it go, so the
+/// table holds live connections; past the cap (more live connections, or
+/// releases lost) the table evicts the least recently used one (bound or
+/// sent on longest ago) and remembers the highest serial it evicted
+/// (review B1 of bn-1yt3). A send
 /// that had an effect and names a serial the table lacks at or below that
 /// mark cannot be judged live: its binding may be one evicted. The
 /// detector says so ([`Detector::unjudged`]), and the service ends the run
@@ -2303,6 +2372,13 @@ impl Detector {
     #[must_use]
     pub const fn held(&self) -> usize {
         self.held_len
+    }
+
+    /// How many objects the run created the detector's judge holds: the
+    /// creation budget's use (bn-1wy5).
+    #[must_use]
+    pub fn created_objects(&self) -> usize {
+        self.judge.created_objects()
     }
 
     /// Judges one event, the sensor's record as the collector admitted it,

@@ -101,6 +101,10 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DDIO_DONE_ENTRIES=1", "-DSENSOR_DIO_HOLD"],
         "sensor_dio_done1.bpf.o",
     ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_RELEASE"],
+        "sensor_no_release.bpf.o",
+    ),
 ];
 
 /// Compiles the sensor into `out/sensor.bpf.o`, and these test-only
@@ -157,9 +161,11 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 /// - for `tests/guest_observed.rs` (bn-1yt3):
 ///   `tests/bpf/refuse_cgroup_write.bpf.c`, an LSM program that refuses
 ///   one UID's writes to `cgroup.freeze` and `cgroup.kill`, into
-///   `out/refuse_cgroup_write.bpf.o`.
+///   `out/refuse_cgroup_write.bpf.o`; and for its socket release cases
+///   (bn-1wy5), a sensor that writes no release (`SENSOR_PLANT_NO_RELEASE`)
+///   into `out/sensor_no_release.bpf.o`.
 ///
-/// The sensor refuses each of those seventeen defines without `SENSOR_TEST`
+/// The sensor refuses each of those eighteen defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors

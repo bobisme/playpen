@@ -1458,7 +1458,23 @@ pub fn serve_with(config: &Path, rules: &Rules) -> i32 {
 /// services (S09's, and bn-3aka's stop that does not respond).
 #[must_use]
 pub fn serve_planted(config: &Path, rules: &Rules, procedure: Procedure) -> i32 {
-    match run(config, rules, procedure) {
+    serve_planted_sensor(config, rules, procedure, super::load::SENSOR_OBJECT)
+}
+
+/// [`serve_planted`] with the sensor object `object`.
+///
+/// It loads `object` in place of [`super::load::SENSOR_OBJECT`], for tests
+/// whose planted service runs a test build of the sensor (bn-1wy5's, which
+/// writes no socket release). The service itself loads the released object
+/// only ([`serve`]).
+#[must_use]
+pub fn serve_planted_sensor(
+    config: &Path,
+    rules: &Rules,
+    procedure: Procedure,
+    object: &[u8],
+) -> i32 {
+    match run(config, rules, procedure, object) {
         Ok(status) => status,
         Err(e) => {
             sayln!("playpen observer: {}", e.message);
@@ -1580,7 +1596,12 @@ pub(crate) fn recover(
     .map_err(|e| failed(format!("recovery: {e}")))
 }
 
-fn run(config: &Path, rules: &Rules, procedure: Procedure) -> Result<i32, ServeError> {
+fn run(
+    config: &Path,
+    rules: &Rules,
+    procedure: Procedure,
+    object: &[u8],
+) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
         return Err(refused(
             "the observer service starts as root: it loads the sensor, then drops to its own UID",
@@ -1598,7 +1619,8 @@ fn run(config: &Path, rules: &Rules, procedure: Procedure) -> Result<i32, ServeE
     // Nothing is accepted before READY=1 (review cr-3qyvmx, th-38nm3d).
     let listeners =
         Listeners::bind(&cfg, rules).map_err(|e| failed(format!("the admission sockets: {e}")))?;
-    let mut sensor = Sensor::load(Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
+    let mut sensor =
+        Sensor::load_object(object, Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
     if let Err(e) = super::guard::protect_service(&mut sensor, &cfg, config) {
         drop(sensor);
         super::load::remove_pins(Path::new(PIN_DIR));

@@ -3496,6 +3496,7 @@ fn connection_records_decode_to_their_peer() {
                 }),
                 instance: Some(7),
                 path: in_mount(TMP_FS, 3, Some(21)),
+                created: None,
             })
         ))
     );
@@ -4025,4 +4026,262 @@ fn a_finding_decides_a_stopped_run_unjudged_or_not() {
     let v = verdict_of("stopped-clean", &stop(None, STOP_ENDED));
     assert_incomplete("stopped", &v, &[Reason::Stopped]);
     assert_eq!(v.findings.len(), 0);
+}
+
+// ---- socket releases (bn-1wy5) ----
+
+const K_SK_RELEASE: u16 = 92;
+
+/// A socket's release: the connection `serial` it held (0: none) and,
+/// for a Unix socket the run created, the socket `sock` (a sockfs inode)
+/// and its instance `inst` (0: none). No number.
+fn sk_release(serial: u64, sock: u64, inst: u64) -> SensorRecord {
+    let (dev, ino) = if inst == 0 { (0, 0) } else { (SOCK_FS, sock) };
+    SensorRecord {
+        dev,
+        ino,
+        a1: serial,
+        a2: inst,
+        ..event(0, K_SK_RELEASE)
+    }
+}
+
+/// A Unix socket the run created: socket `sock`, instance `inst`.
+fn unix_new(sock: u64, inst: u64) -> SensorRecord {
+    SensorRecord {
+        dev: SOCK_FS,
+        ino: sock,
+        a1: inst,
+        mode: S_IFSOCK,
+        ..event(0, K_UNIX_NEW)
+    }
+}
+
+/// A run whose events are `events`, numbered from `SEQ0 + 1` in the order
+/// given except the releases, which have no number, closed at its fence.
+fn run_with_releases(events: &[SensorRecord]) -> Vec<Step> {
+    let mut steps = vec![
+        Step::Rec(Kind::Open, open_rec().bytes()),
+        counters(&snap(SEQ0, 1)),
+    ];
+    let mut seq = SEQ0;
+    for e in events {
+        if e.kind == K_SK_RELEASE {
+            steps.push(ev(e));
+        } else {
+            seq += 1;
+            steps.push(ev(&SensorRecord { seq, ..*e }));
+        }
+    }
+    steps.push(counters(&snap(seq, 0)));
+    steps.push(close(&fence(seq)));
+    steps
+}
+
+/// Releases are no events of the run: a run whose sockets are released
+/// is clean, its numbers checked without them; and a release given a
+/// number is one the run's numbers do not hold.
+#[test]
+fn releases_leave_a_run_clean_and_are_not_among_its_numbers() {
+    let events = [
+        unix_new(41, 77),
+        unix_new(42, 78),
+        unix_peer(6, 42, 78, None),
+        send(K_UNIX_STREAM, 6, 16),
+        sk_release(6, 41, 77),
+        sk_release(7, 42, 78),
+        inet_conn(5, v4([127, 0, 0, 1], 7000), NETNS, 0),
+        send(K_TCP, 5, 16),
+        sk_release(5, 0, 0),
+    ];
+    let v = verdict_of("released-clean", &run_with_releases(&events));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    // A release that took a number would be counted: the run's numbers
+    // would not be each of (start, highest] once.
+    let v = verdict_of("released-numbered", &run_of(&events));
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+}
+
+/// A Unix stream connection to a listener the run made, whose listener
+/// is closed and released while the connection lives (the accepted end
+/// keeps it): a send on it is the run's own, as decided when its binding
+/// was judged. Judged by the objects held at the send, the released
+/// listener would read as another's, a false violation. A peer the run
+/// did not create stays another's, and a release changes no send from
+/// another's to the run's.
+#[test]
+fn a_send_after_its_peers_release_is_judged_by_its_binding() {
+    let events = [
+        unix_new(41, 77),
+        unix_peer(6, 41, 77, None),
+        sk_release(0, 41, 77),
+        send(K_UNIX_STREAM, 6, 16),
+    ];
+    let v = verdict_of("peer-released", &run_with_releases(&events));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    let mut d = Detector::new(judge());
+    assert_eq!(live_all(&mut d, &events), Vec::<Finding>::new());
+    assert_eq!(d.created_objects(), 0);
+
+    let other = [
+        unix_peer(6, 43, 88, None),
+        sk_release(0, 43, 88),
+        unix_new(43, 88),
+        send(K_UNIX_STREAM, 6, 16),
+    ];
+    let v = verdict_of("peer-other", &run_with_releases(&other));
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    let mut d = Detector::new(judge());
+    assert_eq!(live_all(&mut d, &other).len(), 1);
+}
+
+/// A send naming a serial whose release came before it (the sensor never
+/// writes one: a send holds its socket) has no peer: incomplete, never
+/// clean; live, it waits for a binding and is judged by none.
+#[test]
+fn a_send_on_a_released_serial_never_reads_clean() {
+    let events = [
+        inet_conn(5, v4([10, 0, 0, 1], 80), NETNS, 0),
+        sk_release(5, 0, 0),
+        send(K_TCP, 5, 16),
+    ];
+    let v = verdict_of("released-send", &run_with_releases(&events));
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    let mut d = Detector::new(judge());
+    assert_eq!(live_all(&mut d, &events), Vec::<Finding>::new());
+    assert_eq!(d.held(), 1);
+}
+
+/// With releases, the live detector's table and the judge's creation
+/// budget hold live sockets: a run that makes, uses and closes
+/// 3 × `MAX_PEERS` TCP connections and as many Unix socket pairs (more
+/// sockets than the budget) evicts nothing, stays within the budget, and
+/// its silent connections, made first, are judged at the end with their
+/// peers. With the releases dropped (the planted sensor), the table
+/// evicts, the silent TCP send is unjudged (bn-1yt3's eviction: the run
+/// is ended, never read clean), and the budget fills.
+#[test]
+fn with_releases_the_detector_holds_live_sockets() {
+    let n = 3 * MAX_PEERS as u64;
+    let forbidden = inet_conn(1, v4([10, 0, 0, 1], 80), NETNS, 0);
+    let pair = |serial: u64, sock: u64| {
+        [
+            unix_new(sock, sock),
+            unix_new(sock + 1, sock + 1),
+            unix_peer(
+                serial,
+                sock + 1,
+                i64::try_from(sock + 1).expect("small"),
+                None,
+            ),
+            unix_peer(serial + 1, sock, i64::try_from(sock).expect("small"), None),
+        ]
+    };
+    let churn = |released: bool| {
+        let mut d = Detector::new(judge());
+        let mut first = vec![forbidden];
+        first.extend(pair(2, 1_000));
+        assert_eq!(live_all(&mut d, &first), Vec::<Finding>::new());
+        for i in 0..n {
+            let tcp = 10 + 3 * i;
+            let mut events = vec![
+                inet_conn(tcp, v4([127, 0, 0, 1], 7000), NETNS, 0),
+                send(K_TCP, tcp, 16),
+            ];
+            let (unix, sock) = (tcp + 1, 2_000 + 2 * i);
+            events.extend(pair(unix, sock));
+            events.push(send(K_UNIX_STREAM, unix, 16));
+            if released {
+                events.extend([
+                    sk_release(tcp, 0, 0),
+                    sk_release(unix, sock, sock),
+                    sk_release(unix + 1, sock + 1, sock + 1),
+                ]);
+            }
+            for e in &events {
+                assert!(d.event(&e.bytes()).is_none(), "{i}: {e:?}");
+            }
+        }
+        d
+    };
+    let mut d = churn(true);
+    assert_eq!(d.peers(), 3, "the silent connections only");
+    assert_eq!(d.evicted(), 0);
+    assert_eq!(d.created_objects(), 2);
+    assert!(d.unjudged().is_none());
+    assert!(d.event(&send(K_UNIX_STREAM, 2, 16).bytes()).is_none());
+    assert_eq!(d.held(), 0);
+    let found = d.event(&send(K_TCP, 1, 16).bytes());
+    assert_eq!(
+        found.map(|f| f.decision.rule),
+        Some(Rule::NetStream),
+        "the silent TCP connection was not judged with its peer"
+    );
+    assert!(d.unjudged().is_none());
+
+    // The planted negative: releases dropped.
+    let mut plant = churn(false);
+    assert_eq!(plant.peers(), MAX_PEERS);
+    assert!(plant.evicted() > 0);
+    assert_eq!(
+        plant.created_objects(),
+        crate::observer::judge::CREATION_BUDGET
+    );
+    assert!(plant.event(&send(K_TCP, 1, 16).bytes()).is_none());
+    assert_eq!(
+        plant.unjudged().map(|u| u.event.a2),
+        Some(1),
+        "with releases dropped, the evicted connection's send was not unjudged"
+    );
+}
+
+/// A release of another run's socket (its serial and instance never bound
+/// or made in this run), had it reached this run's journal, would change
+/// nothing: the clean run stays clean and the violated run keeps its one
+/// finding, word for word.
+#[test]
+fn another_runs_release_changes_no_verdict() {
+    let foreign = sk_release(9_999, 4_242, 4_242);
+    let clean = [
+        unix_new(41, 77),
+        unix_peer(6, 41, 77, None),
+        send(K_UNIX_STREAM, 6, 16),
+        inet_conn(5, v4([127, 0, 0, 1], 7000), NETNS, 0),
+        send(K_TCP, 5, 16),
+    ];
+    let violated = [
+        inet_conn(5, v4([10, 0, 0, 1], 80), NETNS, 0),
+        send(K_TCP, 5, 16),
+        unix_peer(6, 43, 88, None),
+        send(K_UNIX_STREAM, 6, 16),
+    ];
+    for (case, events, class) in [
+        ("clean", &clean[..], Class::Clean),
+        ("violated", &violated[..], Class::Violated),
+    ] {
+        // The verdict as rendered, less each finding's place in the journal,
+        // which the extra record moves.
+        let rendered = |v: &Verdict| {
+            v.render()
+                .split(' ')
+                .filter(|w| !w.starts_with("jseq="))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let without = verdict_of(
+            &format!("foreign-{case}-without"),
+            &run_with_releases(events),
+        );
+        assert_eq!(without.class, class, "{case}: {}", without.render());
+        for at in 0..=events.len() {
+            let mut with = events.to_vec();
+            with.insert(at, foreign);
+            let v = verdict_of(&format!("foreign-{case}-{at}"), &run_with_releases(&with));
+            assert_eq!(
+                rendered(&v),
+                rendered(&without),
+                "{case}: the release at {at}"
+            );
+        }
+    }
 }

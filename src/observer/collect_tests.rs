@@ -4113,3 +4113,340 @@ fn a_step_is_journaled_only_once_its_response_is_latched() {
     );
     assert_eq!(steps(12), [b"freeze status=confirmed".to_vec()]);
 }
+
+// ---- socket releases (bn-1wy5) ----
+
+/// A socket's release, as the sensor writes it for `slot`: no number;
+/// `given` the slot's sequence counter just after each value it carries
+/// was given.
+fn release(slot: u64, conn: u64, inst: u64, given: u64) -> SensorRecord {
+    release_given(slot, (conn, given), (inst, given))
+}
+
+/// A release of serial `conn.0` given at counter `conn.1` and instance
+/// `inst.0` given at `inst.1` (each 0 when absent).
+fn release_given(slot: u64, conn: (u64, u64), inst: (u64, u64)) -> SensorRecord {
+    let (dev, ino) = if inst.0 == 0 {
+        (0, 0)
+    } else {
+        (9, 4000 + inst.0)
+    };
+    SensorRecord {
+        kind: K_SK_RELEASE,
+        seq: 0,
+        a1: conn.0,
+        a2: inst.0,
+        a3: if conn.0 == 0 { 0 } else { conn.1 },
+        ret: if inst.0 == 0 {
+            0
+        } else {
+            i64::try_from(inst.1).expect("small")
+        },
+        dev,
+        ino,
+        pid: 0,
+        tgid: 0,
+        comm: [0; 16],
+        ..record(EPOCH, slot, 0)
+    }
+}
+
+/// A release of values given at the slot's counter now.
+fn put_release(src: &mut Fake, slot: u64, conn: u64, inst: u64) {
+    let given = src.counters.get(&slot).map_or(0, |c| c.seq);
+    put_given(src, slot, conn, inst, given);
+}
+
+fn put_given(src: &mut Fake, slot: u64, conn: u64, inst: u64, given: u64) {
+    src.ring
+        .push_back(release(slot, conn, inst, given).encode().to_vec());
+}
+
+/// The releases a journal holds, as (serial, instance).
+fn releases(s: &Scan) -> Vec<(u64, u64)> {
+    s.records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .filter(|e| e.kind == K_SK_RELEASE)
+        .map(|e| (e.a1, e.a2))
+        .collect()
+}
+
+/// A release has no number: it goes to the run open on its slot, among
+/// the run's numbered events and after its last, is journaled and passed
+/// to the live judging, and is not counted among the admitted events. The
+/// run closes complete, with the `admitted` its numbers give, and the
+/// evaluator reads it clean. Routed by number, as any other record, a
+/// release (number 0, at or below every start) would be a late event of
+/// the slot and leave the run incomplete.
+#[test]
+fn a_release_goes_to_the_open_run_without_a_number() {
+    let dir = tmpdir("release");
+    let mut src = Fake::default();
+    let mut col = with_run(&dir, Config::default(), &mut src, 1, 11);
+    col.watch(1, true);
+    let at = Instant::now();
+    let mut want = src.writes(1, 2);
+    put_release(&mut src, 1, 7, 0);
+    want.extend(src.writes(1, 2));
+    put_release(&mut src, 1, 0, 9);
+    col.poll(&mut src, at);
+    let watched = col.take_watched(1);
+    assert_eq!(watched.len(), 6, "the live judging gets the releases");
+    // After the run's last task: the socket outlived it.
+    put_release(&mut src, 1, 8, 0);
+    let closure = closed(&mut col, &mut src, 1, at);
+    assert!(closure.complete, "{closure:?}");
+    let scan = read(&col, 11);
+    assert_eq!(incomplete_markers(&scan), Vec::<String>::new());
+    assert_eq!(releases(&scan), [(7, 0), (0, 9), (8, 0)]);
+    let mut numbered: Vec<u64> = events(&scan).into_iter().filter(|&n| n != 0).collect();
+    numbered.sort_unstable();
+    assert_eq!(numbered, want);
+    let detail = String::from_utf8(close_of(&scan).detail).expect("ASCII detail");
+    assert!(detail.contains(" admitted=4 "), "{detail}");
+    assert_eq!(col.stats().releases, 3);
+    assert_eq!(col.stats().admitted, 4);
+    assert_eq!(col.stats().late, 0);
+    col.finish().expect("finish");
+    let v = verdict(&dir, 11);
+    assert_eq!(
+        v.class,
+        crate::observer::evaluate::Class::Clean,
+        "{}",
+        v.render()
+    );
+}
+
+/// A release on a slot with no run open (its run closed, or none was ever
+/// open) is dropped and counted, and is nothing to any run: no
+/// `LATE-EVENT`, no reject, no gap. A release only lets go of what its
+/// run's serials name, so losing it leaves an entry and cannot make a
+/// send read clean. The same holds for a release the full queue drops.
+#[test]
+fn a_release_with_no_run_open_on_its_slot_is_dropped() {
+    let dir = tmpdir("release-none");
+    let mut src = Fake::default();
+    let mut col =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    register(&mut col, &mut src, 1, 11, 0);
+    register(&mut col, &mut src, 2, 22, 0);
+    let at = Instant::now();
+    let first = src.writes(1, 2);
+    put_release(&mut src, 9, 4, 0);
+    col.poll(&mut src, at);
+    closed(&mut col, &mut src, 2, at);
+    put_release(&mut src, 2, 5, 6);
+    col.poll(&mut src, at);
+    let second = src.writes(1, 1);
+    col.poll(&mut src, at);
+    closed(&mut col, &mut src, 1, at);
+    assert_eq!(col.stats().releases_dropped, 2);
+    assert_eq!(col.stats().releases, 0);
+    assert_eq!(col.stats().late, 0);
+    let mut want = first;
+    want.extend(second);
+    assert_clean(&col, 11, &want);
+    assert_clean(&col, 22, &[]);
+    let log = std::fs::read_to_string(dir.logs.join("status.log")).unwrap_or_default();
+    assert!(!log.contains("LATE-EVENT"), "{log}");
+
+    // The full queue drops releases as other records, but charges no run.
+    let dir = tmpdir("release-queue");
+    let mut src = Fake::default();
+    let cfg = Config {
+        queue: 2,
+        ..Config::default()
+    };
+    let mut col = with_run(&dir, cfg, &mut src, 1, 11);
+    let queued = src.writes(1, 2);
+    for n in 0..3 {
+        put_release(&mut src, 1, 10 + n, 0);
+    }
+    assert_eq!(col.fill(&mut src, 100), 5);
+    col.process(&src, 100, at);
+    col.check(&src, at);
+    closed(&mut col, &mut src, 1, at);
+    assert_eq!(col.stats().releases_dropped, 3);
+    assert_eq!(col.stats().queue_drops, 3, "the queue's own count");
+    assert_clean(&col, 11, &queued);
+    col.finish().expect("finish");
+    let v = verdict(&dir, 11);
+    assert_eq!(
+        v.class,
+        crate::observer::evaluate::Class::Clean,
+        "{}",
+        v.render()
+    );
+}
+
+/// The release program's recursion misses are not loss (a release lost
+/// leaves an entry, and cannot make a send read clean): a rise in them
+/// charges no run, and a rise in any other program's still charges every
+/// open run.
+#[test]
+fn the_release_programs_misses_charge_no_run() {
+    let with_release = |release: u64, other: u64| {
+        let mut m = misses(other);
+        m.push(Misses {
+            name: crate::observer::load::RELEASE_PROGRAM.to_owned(),
+            id: 9,
+            misses: release,
+        });
+        m
+    };
+    let dir = tmpdir("release-misses");
+    let mut src = Fake {
+        misses: with_release(3, 10),
+        ..Fake::default()
+    };
+    let mut col =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    register(&mut col, &mut src, 1, 11, 0);
+    let at = Instant::now();
+    let written = src.writes(1, 2);
+    col.poll(&mut src, at);
+    src.misses = with_release(50, 10);
+    col.poll(&mut src, at);
+    closed(&mut col, &mut src, 1, at);
+    assert_clean(&col, 11, &written);
+    register(&mut col, &mut src, 2, 22, 0);
+    src.misses = with_release(60, 12);
+    col.poll(&mut src, at);
+    closed(&mut col, &mut src, 2, at);
+    let j = read(&col, 22);
+    assert_eq!(gaps(&j), [(gap::RECURSION.0, 2)]);
+}
+
+/// A socket that outlives its run (a TCP socket still closing, a Unix
+/// socket in flight) is released while a later run is open on its slot.
+/// Its counter (`a3`) is at or below that run's start, so the collector
+/// drops it, counted, and the later run's journal and verdict are as if it
+/// had never come; the later run's own release is journaled. Without the
+/// check the earlier run's release would take room in the later run's
+/// journal.
+#[test]
+fn an_earlier_runs_release_is_dropped_from_a_later_run_on_its_slot() {
+    let at = Instant::now();
+    let scenario = |tag: &str, earlier: bool| {
+        let dir = tmpdir(tag);
+        let mut src = Fake::default();
+        let mut col = with_run(&dir, Config::default(), &mut src, 1, 11);
+        let first = src.writes(1, 3);
+        // The earlier run's socket was given its serial here.
+        let given_then = src.counters.get(&1).map_or(0, |c| c.seq);
+        col.poll(&mut src, at);
+        closed(&mut col, &mut src, 1, at);
+        assert_clean(&col, 11, &first);
+        let start = src.counters.get(&1).map_or(0, |c| c.seq);
+        register(&mut col, &mut src, 1, 22, start);
+        let mut want = src.writes(1, 2);
+        if earlier {
+            put_given(&mut src, 1, 70, 71, given_then);
+            put_given(&mut src, 1, 72, 0, start);
+        }
+        put_release(&mut src, 1, 80, 0);
+        want.extend(src.writes(1, 1));
+        col.poll(&mut src, at);
+        closed(&mut col, &mut src, 1, at);
+        let scan = read(&col, 22);
+        assert_eq!(incomplete_markers(&scan), Vec::<String>::new(), "{tag}");
+        assert_eq!(releases(&scan), [(80, 0)], "{tag}: the later run's journal");
+        let mut numbered: Vec<u64> = events(&scan).into_iter().filter(|&n| n != 0).collect();
+        numbered.sort_unstable();
+        assert_eq!(numbered, want, "{tag}");
+        assert_eq!(
+            col.stats().releases_earlier,
+            if earlier { 2 } else { 0 },
+            "{tag}"
+        );
+        assert_eq!(col.stats().releases, 1, "{tag}");
+        col.finish().expect("finish");
+        let v = verdict(&dir, 22);
+        assert_eq!(
+            v.class,
+            crate::observer::evaluate::Class::Clean,
+            "{tag}: {}",
+            v.render()
+        );
+        v.render()
+    };
+    assert_eq!(
+        scenario("release-earlier", true),
+        scenario("release-earlier-none", false),
+        "the earlier run's release changed the later run's verdict"
+    );
+}
+
+/// A Unix socket made in one run of a slot and connected in a later run
+/// of the same slot (cr-398j2m): its one release carries the earlier
+/// run's instance and the later run's serial, each with its own counter.
+/// The later run's journal and live judging get the serial's release and
+/// not the instance's (its `dev` and `ino` cleared with it), so the
+/// detector lets the serial go; the run reads clean. The same with the
+/// values the other way round. Filtered by one counter for both, the
+/// serial's release would be dropped with the instance's and the dead
+/// serial kept until evicted.
+#[test]
+fn a_release_keeps_only_the_values_of_the_open_run() {
+    let dir = tmpdir("release-mixed");
+    let mut src = Fake::default();
+    let mut col = with_run(&dir, Config::default(), &mut src, 1, 11);
+    let at = Instant::now();
+    let first = src.writes(1, 2);
+    let old = src.counters.get(&1).map_or(0, |c| c.seq);
+    col.poll(&mut src, at);
+    closed(&mut col, &mut src, 1, at);
+    assert_clean(&col, 11, &first);
+    let start = src.counters.get(&1).map_or(0, |c| c.seq);
+    register(&mut col, &mut src, 1, 22, start);
+    col.watch(1, true);
+    let mut want = src.writes(1, 2);
+    let new = src.counters.get(&1).map_or(0, |c| c.seq);
+    let push = |src: &mut Fake, r: SensorRecord| src.ring.push_back(r.encode().to_vec());
+    push(&mut src, release_given(1, (90, new), (71, old)));
+    push(&mut src, release_given(1, (91, old), (72, new)));
+    push(&mut src, release_given(1, (92, new), (73, start)));
+    want.extend(src.writes(1, 1));
+    col.poll(&mut src, at);
+    let watched: Vec<SensorRecord> = col
+        .take_watched(1)
+        .iter()
+        .filter_map(|b| SensorRecord::decode(b).ok())
+        .filter(|e| e.kind == K_SK_RELEASE)
+        .collect();
+    closed(&mut col, &mut src, 1, at);
+    let scan = read(&col, 22);
+    assert_eq!(incomplete_markers(&scan), Vec::<String>::new());
+    let kept = [(90, 0), (0, 72), (92, 0)];
+    assert_eq!(releases(&scan), kept, "the later run's journal");
+    assert_eq!(
+        watched.iter().map(|e| (e.a1, e.a2)).collect::<Vec<_>>(),
+        kept,
+        "the live judging"
+    );
+    for e in &watched {
+        let ident = if e.a2 == 0 { (0, 0) } else { (9, 4000 + e.a2) };
+        assert_eq!((e.dev, e.ino), ident, "{e:?}");
+        assert!(e.a1 == 0 || e.a3 > start, "{e:?}");
+        assert!(
+            e.a2 == 0 || e.ret > i64::try_from(start).expect("small"),
+            "{e:?}"
+        );
+    }
+    let mut numbered: Vec<u64> = events(&scan).into_iter().filter(|&n| n != 0).collect();
+    numbered.sort_unstable();
+    assert_eq!(numbered, want);
+    assert_eq!(col.stats().releases_trimmed, 3);
+    assert_eq!(col.stats().releases_earlier, 0);
+    assert_eq!(col.stats().releases, 3);
+    col.finish().expect("finish");
+    let v = verdict(&dir, 22);
+    assert_eq!(
+        v.class,
+        crate::observer::evaluate::Class::Clean,
+        "{}",
+        v.render()
+    );
+}

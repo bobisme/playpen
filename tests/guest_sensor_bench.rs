@@ -58,7 +58,9 @@
 //! attribute the "on" cost of each unrelated loop to the sensor programs
 //! that ran, per call, and of a loop of metadata calls and sends
 //! (bn-2u2m), run several times: the fexit programs that build an object
-//! for their record, which a task outside every run must skip.
+//! for their record, which a task outside every run must skip. Then of a
+//! loop that makes and closes sockets (bn-1wy5), outside every run and
+//! enrolled: the cost of each socket's destruction.
 //!
 //! The target has no libtest harness: `main` runs the case in the guest,
 //! and on the host lists it as ignored, as the runner requires of a guest
@@ -275,7 +277,7 @@ fn run_loop(args: &[String]) -> i32 {
     let mut rb = [0_u8; 64];
     let mut fds = [-1_i32; 2];
     let fd = match kind.as_str() {
-        "getppid" | "sysloop" | "meta" => -1,
+        "getppid" | "sysloop" | "meta" | "sockets" => -1,
         // SAFETY: open with a valid C string.
         "rw" => unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o644) },
         "pipe" => {
@@ -312,6 +314,13 @@ fn run_loop(args: &[String]) -> i32 {
                 libc::write(fds[1], buf.as_ptr().cast(), 64) == 64
                     && libc::read(fds[0], rb.as_mut_ptr().cast(), 64) == 64
             }),
+            "sockets" => match sockets_loop(n) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("loop sockets: {e}");
+                    false
+                }
+            },
             "meta" => match meta_loop(n, &path) {
                 Ok(()) => true,
                 Err(e) => {
@@ -345,6 +354,27 @@ fn run_loop(args: &[String]) -> i32 {
     let _ = std::fs::remove_file(&path);
     println!("LOOP {} {} {dev} {ino}", cpu.as_nanos(), wall.as_nanos());
     0
+}
+
+/// `--loop sockets`, for the attribution only (bn-1wy5): per iteration, a
+/// Unix stream pair made and closed, and a loopback TCP connection made,
+/// accepted and closed (the accepted end first). Every call must succeed.
+fn sockets_loop(iterations: u64) -> Result<(), String> {
+    let lst = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("a loopback TCP listener: {e}"))?;
+    let addr = lst.local_addr().map_err(|e| e.to_string())?;
+    for i in 0..iterations {
+        let pair = UnixStream::pair().map_err(|e| format!("iteration {i}: a Unix pair: {e}"))?;
+        drop(pair);
+        let c = std::net::TcpStream::connect(addr)
+            .map_err(|e| format!("iteration {i}: a loopback TCP connect: {e}"))?;
+        let (a, _) = lst
+            .accept()
+            .map_err(|e| format!("iteration {i}: a loopback TCP accept: {e}"))?;
+        drop(a);
+        drop(c);
+    }
+    Ok(())
 }
 
 /// `--loop meta`, for the attribution only (bn-2u2m): per iteration, on
@@ -1142,9 +1172,11 @@ fn sample(spec: &Spec, svc: Option<&Svc>) -> Result<Sample, String> {
             + u64::try_from(t.tv_usec).unwrap_or(0) * 1000
     };
     let (cpu, wall, short) = match spec.work {
-        Work::Loop(_, n) => {
+        Work::Loop(kind, n) => {
             let [c, w, dev, ino] = loop_line(&rest, spec.name)?;
-            let short = run.is_some_and(|r| !expected_loop(r, &records, n, dev, ino));
+            // The socket loop is the attribution's only, with no file.
+            let short =
+                kind != "sockets" && run.is_some_and(|r| !expected_loop(r, &records, n, dev, ino));
             (c, w, short)
         }
         Work::Build => (
@@ -1325,6 +1357,24 @@ const META: Spec = Spec {
 /// Runs of [`META`] in the attribution, each reported on its own.
 const META_RUNS: usize = 5;
 
+/// The socket loop of the attribution (bn-1wy5), outside every run, not
+/// timed for the verdict.
+const SOCKETS: Spec = Spec {
+    name: "sockets x20k",
+    work: Work::Loop("sockets", 20_000),
+    enrolled: false,
+    limit: SYSCALL_LIMIT,
+};
+/// The same loop, enrolled: each socket destroyed writes its release.
+const SOCKETS_ENROLLED: Spec = Spec {
+    name: "enrolled sockets x20k",
+    work: Work::Loop("sockets", 20_000),
+    enrolled: true,
+    limit: SYSCALL_LIMIT,
+};
+/// Runs of each socket loop in the attribution.
+const SOCKET_RUNS: usize = 3;
+
 /// After the timed blocks, untimed: the service on and the kernel's BPF
 /// run-time statistics enabled (`BPF_ENABLE_STATS`), one run of each
 /// unrelated read/write loop and [`META_RUNS`] of [`META`]; prints, for
@@ -1342,7 +1392,10 @@ fn attribute(names: &[String]) -> Result<(), String> {
         .iter()
         .filter(|s| !s.enrolled && matches!(s.work, Work::Loop(k, _) if k != "getppid"))
         .map(|s| (s, String::new()))
-        .chain((1..=META_RUNS).map(|r| (&META, format!(" (run {r} of {META_RUNS})"))));
+        .chain((1..=META_RUNS).map(|r| (&META, format!(" (run {r} of {META_RUNS})"))))
+        .chain([&SOCKETS, &SOCKETS_ENROLLED].into_iter().flat_map(|spec| {
+            (1..=SOCKET_RUNS).map(move |r| (spec, format!(" (run {r} of {SOCKET_RUNS})")))
+        }));
     for (spec, run) in loops {
         let Work::Loop(_, n) = spec.work else {
             continue;
