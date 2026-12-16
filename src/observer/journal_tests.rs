@@ -26,6 +26,25 @@ thread_local! {
     pub(super) static JOURNAL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+thread_local! {
+    /// The journals `read_run` read whole on this thread (one test each).
+    pub(crate) static WHOLE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The bytes of journals `read_run`, `closed_mark_at` and
+    /// `first_record` read on this thread.
+    pub(crate) static JOURNAL_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Each `write_whole` begun on this thread: the file's name, and the
+    /// journal syncs (`Journals::syncs`) and the backfill's journal syncs
+    /// (`BACKFILL_SYNCS`) counted when it began (review F4 of bn-2wci's
+    /// Mythos review).
+    pub(crate) static WHOLE_BEGUN: std::cell::RefCell<Vec<(String, u64, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The journal syncs `Journals::mark` made on this thread.
+    pub(crate) static BACKFILL_SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 const RUN: RunId = RunId(0x2a);
 
 /// A payload of `n` bytes that differs per record.
@@ -342,7 +361,8 @@ fn a_run_written_and_closed_reads_back_complete_from_disk() {
             complete: true,
             dropped: 0,
             detail_truncated: false,
-            coalesced_gaps: 0
+            coalesced_gaps: 0,
+            marked: true,
         }
     );
     let s = read(&j, run);
@@ -448,7 +468,8 @@ fn over_the_size_bound_a_gap_is_written_and_the_run_is_incomplete() {
             complete: false,
             dropped: 1000 - buffered,
             detail_truncated: false,
-            coalesced_gaps: 0
+            coalesced_gaps: 0,
+            marked: true,
         }
     );
     let s = read(&j, big);
@@ -652,7 +673,8 @@ fn ten_thousand_gaps_after_the_bound_are_one_coalesced_gap_within_it() {
             complete: false,
             dropped: 1000 - buffered,
             detail_truncated: false,
-            coalesced_gaps: 10_000
+            coalesced_gaps: 10_000,
+            marked: true,
         }
     );
     assert!(
@@ -1550,11 +1572,15 @@ fn a_journal_directory_replaced_after_start_is_not_used() {
         names(&moved),
         [
             "reserve".to_owned(),
+            format!("run-{closed}.closed"),
             format!("run-{closed}.journal"),
             format!("run-{closed}.late"),
+            format!("run-{run}.closed"),
             format!("run-{run}.journal"),
+            format!("run-{unclosed}.closed"),
             format!("run-{unclosed}.journal"),
-        ]
+        ],
+        "the closed marks too go to the checked directory"
     );
     let s = read_journal(&moved.join(format!("run-{run}.journal")), run)
         .unwrap_or_else(|e| panic!("{e}"));
@@ -2225,6 +2251,7 @@ fn an_overlong_close_detail_is_cut_and_the_run_closes_incomplete() {
             dropped: 0,
             coalesced_gaps: 0,
             detail_truncated: true,
+            marked: true,
         }
     );
     let s = read(&j, run);
@@ -2692,4 +2719,621 @@ fn an_own_record_a_close_a_release_and_the_finish_sync_at_once_within_the_interv
     let closure = j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
     assert!(closure.complete);
     assert_eq!(j.syncs(), before + 1, "the close record was not synced");
+}
+
+// ---- closed marks (bn-2wci) ----
+
+/// The path of `run`'s closed mark in `cfg`'s journal directory.
+fn mark_path(cfg: &Config, run: RunId) -> PathBuf {
+    cfg.dir.join(format!("run-{run}.closed"))
+}
+
+/// `run`'s closed mark as the gate and recovery read it.
+fn mark_of(cfg: &Config, run: RunId) -> ClosedMark {
+    let dir = open_dir(&cfg.dir).unwrap_or_else(|e| panic!("{e}"));
+    closed_mark_at(&dir, run, nix::unistd::geteuid().as_raw()).0
+}
+
+/// Writes `text` as `run`'s closed mark, mode 0600, as a person or a
+/// fault could leave one.
+fn plant_mark(cfg: &Config, run: RunId, text: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = mark_path(cfg, run);
+    let _ = std::fs::remove_file(&p);
+    std::fs::write(&p, text).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A closed journal gets its mark at its close, which names the journal's
+/// length and its `CLOSE`'s offset and number, and reads back as that
+/// `CLOSE` with only the `CLOSE`'s bytes read, whatever the journal's size.
+#[test]
+fn a_close_marks_its_journal_and_the_mark_reads_its_close_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tmpdir("mark");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, RUN, 2000);
+    let closure = j
+        .close(RUN, true, b"basis=x")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(closure.marked && closure.complete, "{closure:?}");
+    let len = file_len(&j, RUN);
+    let s = read(&j, RUN);
+    let last = s.records.last().unwrap_or_else(|| panic!("no records"));
+    let at = len - record_len(last.payload.len()) as u64;
+    let text = std::fs::read_to_string(mark_path(&cfg, RUN)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        text,
+        format!("PPCLS1 run={RUN} len={len} at={at} jseq={}\n", last.jseq)
+    );
+    let mode = std::fs::metadata(mark_path(&cfg, RUN))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    JOURNAL_BYTES.with(|n| n.set(0));
+    let (mark, bytes) = closed_mark_at(
+        &open_dir(&cfg.dir).unwrap_or_else(|e| panic!("{e}")),
+        RUN,
+        nix::unistd::geteuid().as_raw(),
+    );
+    assert_eq!(
+        mark,
+        ClosedMark::Closed(last.close().unwrap_or_else(|| panic!("no CLOSE")))
+    );
+    let close_len = record_len(last.payload.len()) as u64;
+    assert_eq!(JOURNAL_BYTES.with(std::cell::Cell::get), close_len);
+    assert_eq!(bytes, close_len + text.len() as u64);
+    assert!(len > 200_000, "a journal of {len} bytes, read {bytes}");
+    // A run with no mark reads unmarked.
+    assert_eq!(mark_of(&cfg, RunId(99)), ClosedMark::Unmarked);
+}
+
+/// Plant: the mark comes only after the `CLOSE` is synced. A close whose
+/// sync fails, or after a failure, or whose `CLOSE` the bound kept out,
+/// leaves no mark; a mark written before the sync would be on disk here.
+#[test]
+fn no_mark_without_a_synced_close() {
+    // The CLOSE written and its fsync failed: a pipe takes the write and
+    // refuses the fsync (EINVAL).
+    let dir = tmpdir("mark-unsynced");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    let other = RunId(0x2b);
+    j.create(other).unwrap_or_else(|e| panic!("{e}"));
+    let (_reader, writer) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+    j.adopt(RUN, File::from(writer));
+    let closure = j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!closure.marked && !closure.complete, "{closure:?}");
+    assert_eq!(j.failure().map(|f| f.op), Some(Op::Fsync));
+    assert!(
+        !mark_path(&cfg, RUN).exists(),
+        "a mark for a CLOSE that was not synced"
+    );
+    // Another run closed after that failure gets no mark either, though
+    // its own CLOSE may have reached the disk.
+    let closure = j.close(other, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(!closure.marked);
+    assert!(!mark_path(&cfg, other).exists());
+
+    // A CLOSE the size bound kept out (OVERFLOW) is not in the journal:
+    // resumes fill it to the bound first.
+    let dir = tmpdir("mark-overflow");
+    let mut cfg = config(&dir);
+    cfg.max_run_bytes = 2 * TAIL_ROOM;
+    let mut j = start(&cfg);
+    j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, RUN, 1000);
+    j.flush_all();
+    drop(j);
+    for _ in 0..300 {
+        let mut j = start(&cfg);
+        let _ = j.resume(RUN).unwrap_or_else(|e| panic!("{e}"));
+        drop(j);
+    }
+    let mut j = start(&cfg);
+    let _ = j.resume(RUN).unwrap_or_else(|e| panic!("{e}"));
+    let closure = j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        status_lines(&cfg).contains(&format!("OVERFLOW run={RUN} kind=Close")),
+        "the bound kept the CLOSE out"
+    );
+    assert_ne!(kinds(&read(&j, RUN)).last(), Some(&Kind::Close));
+    assert!(!closure.marked, "{closure:?}");
+    assert!(!mark_path(&cfg, RUN).exists());
+}
+
+/// A mark that cannot be written is not the journals' failure and names
+/// no run in the status log: the journal stays unmarked, and later runs
+/// close complete and marked.
+#[test]
+fn a_mark_that_cannot_be_written_fails_nothing() {
+    let dir = tmpdir("mark-fault");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    for step in ["create", "write", "rename", "syncdir"] {
+        j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+        events(&mut j, RUN, 3);
+        WHOLE_FAULT.with(|f| f.set(Some((step, Some("run-000000000000002a.closed"), libc::EIO))));
+        let closure = j.close(RUN, true, b"");
+        WHOLE_FAULT.with(|f| f.set(None));
+        let closure = closure.unwrap_or_else(|e| panic!("{e}"));
+        assert!(closure.complete && !closure.marked, "{step}: {closure:?}");
+        assert_eq!(j.failure(), None, "{step}");
+        assert!(naming(&status_lines(&cfg), RUN).is_empty(), "{step}");
+        // The mark the failed step may have left (past the rename) is
+        // removed for the next round.
+        let _ = std::fs::remove_file(j.path(RUN));
+        let _ = std::fs::remove_file(mark_path(&cfg, RUN));
+        let _ = std::fs::remove_file(cfg.dir.join("run-000000000000002a.closed.tmp"));
+    }
+    // Counted, for the service to say (review F8 of bn-2wci's Mythos
+    // review): four marks not written, the last at the rename's sync.
+    assert_eq!(
+        j.unwritten_marks(),
+        (4, Some((RUN, Op::SyncDir, libc::EIO)))
+    );
+    j.create(RunId(1)).unwrap_or_else(|e| panic!("{e}"));
+    let closure = j
+        .close(RunId(1), true, b"")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(closure.complete && closure.marked, "{closure:?}");
+}
+
+/// Plant: a mark without a `CLOSE` it can find never reads closed. Each
+/// of these is [`ClosedMark::Bad`]: a mark beside a journal with no
+/// `CLOSE`, at the offset of another record, with another length, after
+/// which the journal grew, not well-formed, not the service's private
+/// file, or a link; and a mark whose journal is gone.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one planted mark after another, each checked"
+)]
+fn a_mark_that_does_not_match_its_journal_is_bad() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tmpdir("mark-bad");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    // By the check's code, not the wording (review F5 of bn-2wci's
+    // Mythos review); a record's defect only as a Record.
+    let bad = |cfg: &Config, run: RunId, want: MarkFault| match mark_of(cfg, run) {
+        ClosedMark::Bad(fault, why) => {
+            let same = match (fault, want) {
+                (MarkFault::Record(_), MarkFault::Record(_)) => true,
+                (f, w) => f == w,
+            };
+            assert!(same, "{run}: {fault:?}, not {want:?}: {why}");
+        }
+        m => panic!("{run}: {m:?}, not bad"),
+    };
+    let any_record = MarkFault::Record(Defect::Short);
+    let line = |run: RunId, len: u64, at: u64, jseq: u64| {
+        format!("PPCLS1 run={run} len={len} at={at} jseq={jseq}\n")
+    };
+
+    // An open journal, no CLOSE: a mark at its last record's offset.
+    let open = RunId(1);
+    j.create(open).unwrap_or_else(|e| panic!("{e}"));
+    j.append(open, Kind::Event, &[0; 16])
+        .unwrap_or_else(|e| panic!("{e}"));
+    j.append(open, Kind::Event, &[0; 16])
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(j.sync(open));
+    let len = file_len(&j, open);
+    let rec = record_len(16) as u64;
+    plant_mark(&cfg, open, &line(open, len, len - rec, 1));
+    bad(&cfg, open, MarkFault::NotClose);
+    // The same with the record's number wrong, and with the length of a
+    // record a CLOSE cannot have.
+    plant_mark(&cfg, open, &line(open, len, len - rec, 0));
+    assert_eq!(
+        mark_of(&cfg, open),
+        ClosedMark::Bad(
+            MarkFault::Record(Defect::Sequence { want: 0, got: 1 }),
+            format!("no CLOSE at {}: Sequence {{ want: 0, got: 1 }}", len - rec)
+        )
+    );
+    // Both records at once, and a length no CLOSE has.
+    plant_mark(&cfg, open, &line(open, len, 0, 0));
+    bad(&cfg, open, MarkFault::NotOneRecord);
+    plant_mark(&cfg, open, &line(open, len, len - 8, 1));
+    bad(&cfg, open, MarkFault::NotWellFormed);
+    // A mark with no journal behind it yet.
+    let none = RunId(2);
+    plant_mark(&cfg, none, &line(none, 48, 0, 0));
+    bad(&cfg, none, MarkFault::JournalUnreadable);
+
+    // A closed journal: its mark is right, then planted wrong.
+    let shut = RunId(3);
+    j.create(shut).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, shut, 5);
+    assert!(
+        j.close(shut, true, b"")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .marked
+    );
+    let right = std::fs::read_to_string(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(matches!(mark_of(&cfg, shut), ClosedMark::Closed(_)));
+    let len = file_len(&j, shut);
+    let s = read(&j, shut);
+    let close = s.records.last().unwrap_or_else(|| panic!("no records"));
+    let at = len - record_len(close.payload.len()) as u64;
+    plant_mark(&cfg, shut, &line(shut, len + 8, at, close.jseq));
+    bad(&cfg, shut, MarkFault::Length);
+    plant_mark(&cfg, shut, &line(shut, len, at - 8, close.jseq));
+    bad(&cfg, shut, any_record);
+    plant_mark(&cfg, shut, &right.replace("PPCLS1", "PPCLS2"));
+    bad(&cfg, shut, MarkFault::NotWellFormed);
+    plant_mark(&cfg, shut, right.trim_end());
+    bad(&cfg, shut, MarkFault::NotWellFormed);
+    plant_mark(
+        &cfg,
+        shut,
+        &right.replace(&format!("{shut}"), &format!("{open}")),
+    );
+    bad(&cfg, shut, MarkFault::NotWellFormed);
+    plant_mark(&cfg, shut, &format!("{right}{right}"));
+    bad(&cfg, shut, MarkFault::NotWellFormed);
+    plant_mark(&cfg, shut, &right.replace(" len=", " len=+"));
+    bad(&cfg, shut, MarkFault::NotWellFormed);
+    // Others can write it.
+    plant_mark(&cfg, shut, &right);
+    std::fs::set_permissions(
+        mark_path(&cfg, shut),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    bad(&cfg, shut, MarkFault::MarkUnreadable);
+    // A link to a mark that matches.
+    std::fs::remove_file(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    let elsewhere = cfg.dir.join("elsewhere");
+    plant_mark(&cfg, RunId(4), &right);
+    std::fs::rename(mark_path(&cfg, RunId(4)), &elsewhere).unwrap_or_else(|e| panic!("{e}"));
+    std::os::unix::fs::symlink(&elsewhere, mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    bad(&cfg, shut, MarkFault::MarkUnreadable);
+    std::fs::remove_file(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    // Its right mark, and then the journal grew past its CLOSE.
+    plant_mark(&cfg, shut, &right);
+    assert!(matches!(mark_of(&cfg, shut), ClosedMark::Closed(_)));
+    {
+        use std::io::Write as _;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.path(shut))
+            .unwrap_or_else(|e| panic!("{e}"));
+        f.write_all(&[0; 8]).unwrap_or_else(|e| panic!("{e}"));
+    }
+    bad(&cfg, shut, MarkFault::Length);
+    // Cut back by the CLOSE's last 8 bytes (a torn CLOSE), with its
+    // right mark, and with a mark of that length, which no CLOSE has.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(j.path(shut))
+        .and_then(|f| f.set_len(len - 8))
+        .unwrap_or_else(|e| panic!("{e}"));
+    plant_mark(&cfg, shut, &right);
+    bad(&cfg, shut, MarkFault::Length);
+    plant_mark(&cfg, shut, &line(shut, len - 8, at, close.jseq));
+    bad(&cfg, shut, MarkFault::NotWellFormed);
+    // And a CLOSE of the right length whose last bytes are not the
+    // CLOSE's.
+    {
+        use std::os::unix::fs::FileExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(j.path(shut))
+            .and_then(|f| f.write_all_at(&[0xff; 8], len - 8))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    plant_mark(&cfg, shut, &right);
+    bad(&cfg, shut, any_record);
+}
+
+/// Plant (review F5 of bn-2wci's Mythos review): the sequence check and
+/// the one-record check of a mark are each the only thing between a bad
+/// mark and "closed". A mark that names the run's real `CLOSE` with
+/// another sequence number, and a mark whose bytes are the real `CLOSE`
+/// and a whole record of the run after it, are each bad, by the result
+/// first and then by the check's code.
+#[test]
+fn a_close_with_another_number_or_a_record_after_it_is_bad() {
+    let dir = tmpdir("mark-seq-one");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    let shut = RunId(3);
+    j.create(shut).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, shut, 5);
+    assert!(
+        j.close(shut, true, b"")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .marked
+    );
+    assert!(matches!(mark_of(&cfg, shut), ClosedMark::Closed(_)));
+    let len = file_len(&j, shut);
+    let s = read(&j, shut);
+    let close = s.records.last().unwrap_or_else(|| panic!("no records"));
+    let at = len - record_len(close.payload.len()) as u64;
+    for n in [close.jseq + 1, close.jseq - 1] {
+        plant_mark(
+            &cfg,
+            shut,
+            &format!("PPCLS1 run={shut} len={len} at={at} jseq={n}\n"),
+        );
+        match mark_of(&cfg, shut) {
+            ClosedMark::Bad(MarkFault::Record(Defect::Sequence { want, got }), _) => {
+                assert_eq!((want, got), (n, close.jseq));
+            }
+            m => panic!("jseq {n}: {m:?}, not bad by its number"),
+        }
+    }
+    // A whole record of the run after its CLOSE, and a mark over both.
+    let mut more = Vec::new();
+    encode(&mut more, close.jseq + 1, shut, Kind::Event, &[0; 16]);
+    {
+        use std::io::Write as _;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.path(shut))
+            .unwrap_or_else(|e| panic!("{e}"));
+        f.write_all(&more).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let longer = len + more.len() as u64;
+    plant_mark(
+        &cfg,
+        shut,
+        &format!(
+            "PPCLS1 run={shut} len={longer} at={at} jseq={}\n",
+            close.jseq
+        ),
+    );
+    match mark_of(&cfg, shut) {
+        ClosedMark::Bad(MarkFault::NotOneRecord, _) => {}
+        m => panic!("a CLOSE and a record after it: {m:?}, not bad as more than one record"),
+    }
+}
+
+/// Review F4 of bn-2wci's Mythos review: the mark's write begins only
+/// once the `CLOSE`'s sync was counted, at a close; and, in the
+/// backfill, only once it synced the journal. No test of the files after
+/// the fact sees the order: only a power loss between the two would.
+#[test]
+fn a_mark_is_begun_only_after_its_journal_is_synced() {
+    let dir = tmpdir("mark-order");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, RUN, 20);
+    assert!(j.sync(RUN));
+    let before = j.syncs();
+    WHOLE_BEGUN.with(|c| c.borrow_mut().clear());
+    let closure = j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    assert!(closure.marked, "{closure:?}");
+    let begun = WHOLE_BEGUN.with(|c| c.borrow().clone());
+    let mark: Vec<_> = begun.iter().filter(|w| w.0.ends_with(".closed")).collect();
+    assert_eq!(mark.len(), 1, "{begun:?}");
+    assert_eq!(
+        mark[0].1,
+        before + 1,
+        "the close's mark was begun before the CLOSE's sync was counted: {begun:?}"
+    );
+
+    let shut = RunId(5);
+    j.create(shut).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, shut, 7);
+    assert!(
+        j.close(shut, true, b"basis")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .marked
+    );
+    std::fs::remove_file(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    let s = read(&j, shut);
+    WHOLE_BEGUN.with(|c| c.borrow_mut().clear());
+    BACKFILL_SYNCS.with(|c| c.set(0));
+    assert_eq!(j.mark_closed(shut, &s), Ok(true));
+    let begun = WHOLE_BEGUN.with(|c| c.borrow().clone());
+    let mark: Vec<_> = begun.iter().filter(|w| w.0.ends_with(".closed")).collect();
+    assert_eq!(mark.len(), 1, "{begun:?}");
+    assert_eq!(
+        mark[0].2, 1,
+        "the backfill's mark was begun before it synced the journal: {begun:?}"
+    );
+}
+
+/// Review F3 of bn-2wci's Mythos review: the backfill writes no mark its
+/// own reader refuses. A journal whose `CLOSE` holds a detail longer
+/// than `close` writes (2,000 bytes; a `CLOSE` past `MAX_CLOSE_RECORD`)
+/// reads closed whole, gets no mark, and so stays closed to a whole read
+/// rather than open for good by a mark no reader takes.
+#[test]
+fn a_close_longer_than_a_mark_can_name_is_not_marked() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tmpdir("mark-long-close");
+    let cfg = config(&dir);
+    let j = start(&cfg);
+    let run = RunId(0x77);
+    let mut bytes = Vec::new();
+    encode(&mut bytes, 0, run, Kind::Event, &[0; 16]);
+    let mut close = vec![0_u8; 16];
+    close[0] = 1;
+    close.extend_from_slice(&[b'x'; 2000]);
+    encode(&mut bytes, 1, run, Kind::Close, &close);
+    assert!(bytes.len() > MAX_CLOSE_RECORD + record_len(16));
+    let path = cfg.dir.join(format!("run-{run}.journal"));
+    std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let s = read(&j, run);
+    assert!(s.records.last().and_then(Record::close).is_some(), "{s:?}");
+    assert_eq!(Journals::to_mark(run, &s), None);
+    assert_eq!(j.mark_closed(run, &s), Ok(false));
+    assert_eq!(mark_of(&cfg, run), ClosedMark::Unmarked);
+    // A closed journal of the longest CLOSE close writes is marked.
+    let mut bytes = Vec::new();
+    encode(&mut bytes, 0, run, Kind::Event, &[0; 16]);
+    let mut close = vec![0_u8; 16];
+    close[0] = 1;
+    close.extend_from_slice(&vec![b'x'; MAX_CLOSE_DETAIL]);
+    encode(&mut bytes, 1, run, Kind::Close, &close);
+    std::fs::write(&path, &bytes).unwrap_or_else(|e| panic!("{e}"));
+    let s = read(&j, run);
+    assert_eq!(j.mark_closed(run, &s), Ok(true));
+    assert!(matches!(mark_of(&cfg, run), ClosedMark::Closed(_)));
+    j.finish().unwrap_or_else(|e| panic!("{e:?}"));
+}
+
+/// A closed journal with no mark (an earlier version's, or one a crash
+/// kept from its mark) is marked by `mark_closed` from its whole read,
+/// and the mark then reads as its `CLOSE`. A journal that does not end
+/// with a `CLOSE`, or has bytes after it, is not marked.
+#[test]
+fn a_closed_journal_with_no_mark_is_marked_from_its_whole_read() {
+    let dir = tmpdir("mark-backfill");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    let shut = RunId(5);
+    j.create(shut).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, shut, 7);
+    assert!(
+        j.close(shut, true, b"basis")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .marked
+    );
+    let written = std::fs::read_to_string(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::remove_file(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(mark_of(&cfg, shut), ClosedMark::Unmarked);
+    let s = j
+        .read_run(shut)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("none"));
+    assert_eq!(j.mark_closed(shut, &s), Ok(true));
+    assert_eq!(
+        std::fs::read_to_string(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}")),
+        written,
+        "the mark recovery writes is the close's"
+    );
+    assert!(matches!(mark_of(&cfg, shut), ClosedMark::Closed(_)));
+
+    let open = RunId(6);
+    j.create(open).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, open, 3);
+    assert!(j.sync(open));
+    let s = j
+        .read_run(open)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("none"));
+    assert_eq!(j.mark_closed(open, &s), Ok(false));
+    assert!(!mark_path(&cfg, open).exists());
+
+    // A CLOSE with a torn tail after it.
+    std::fs::remove_file(mark_path(&cfg, shut)).unwrap_or_else(|e| panic!("{e}"));
+    {
+        use std::io::Write as _;
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(j.path(shut))
+            .unwrap_or_else(|e| panic!("{e}"));
+        f.write_all(&[0x50; 5]).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let s = j
+        .read_run(shut)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("none"));
+    assert_eq!(j.mark_closed(shut, &s), Ok(false));
+    assert!(!mark_path(&cfg, shut).exists());
+}
+
+/// A journal larger than the evaluator reads holds no mark, and gets
+/// none from its whole read, though it ends with its `CLOSE` where the
+/// mark says (review th-24ba2p). One of exactly that bound does.
+#[test]
+fn a_journal_past_the_evaluators_bound_is_not_closed_by_a_mark() {
+    use std::os::unix::fs::FileExt as _;
+    let max = super::super::evaluate::MAX_JOURNAL_BYTES;
+    let dir = tmpdir("mark-big");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, RUN, 3);
+    assert!(
+        j.close(RUN, true, b"basis")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .marked
+    );
+    let s = read(&j, RUN);
+    let last = s
+        .records
+        .last()
+        .unwrap_or_else(|| panic!("no records"))
+        .clone();
+    let close = record_len(last.payload.len());
+    let bytes = std::fs::read(j.path(RUN)).unwrap_or_else(|e| panic!("{e}"));
+    let tail = bytes[bytes.len() - close..].to_vec();
+    for (len, holds) in [(max, true), (max + 1, false)] {
+        // A sparse journal of `len` bytes ending with the CLOSE.
+        let f = OpenOptions::new()
+            .write(true)
+            .open(j.path(RUN))
+            .unwrap_or_else(|e| panic!("{e}"));
+        f.set_len(0).unwrap_or_else(|e| panic!("{e}"));
+        let at = len - close as u64;
+        f.write_all_at(&tail, at).unwrap_or_else(|e| panic!("{e}"));
+        plant_mark(
+            &cfg,
+            RUN,
+            &format!("PPCLS1 run={RUN} len={len} at={at} jseq={}\n", last.jseq),
+        );
+        match mark_of(&cfg, RUN) {
+            ClosedMark::Closed(_) if holds => {}
+            ClosedMark::Bad(_, why) if !holds => {
+                assert!(why.contains(&format!("past the {max}")), "{why}");
+            }
+            m => panic!("{len}: {m:?}"),
+        }
+        // Its whole read, as recovery would have it: the backfill marks
+        // it only within the bound.
+        std::fs::remove_file(mark_path(&cfg, RUN)).unwrap_or_else(|e| panic!("{e}"));
+        let whole = Scan {
+            records: vec![last.clone()],
+            valid_len: len,
+            tail_len: 0,
+            defect: None,
+        };
+        assert_eq!(j.mark_closed(RUN, &whole), Ok(holds), "{len}");
+        assert_eq!(mark_path(&cfg, RUN).exists(), holds, "{len}");
+        if holds {
+            assert!(matches!(mark_of(&cfg, RUN), ClosedMark::Closed(_)));
+            std::fs::remove_file(mark_path(&cfg, RUN)).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+/// `first_record` reads the first record alone.
+#[test]
+fn the_first_record_is_read_alone() {
+    let dir = tmpdir("first-record");
+    let cfg = config(&dir);
+    let mut j = start(&cfg);
+    j.create(RUN).unwrap_or_else(|e| panic!("{e}"));
+    j.append(RUN, Kind::Open, b"open")
+        .unwrap_or_else(|e| panic!("{e}"));
+    events(&mut j, RUN, 500);
+    j.close(RUN, true, b"").unwrap_or_else(|e| panic!("{e}"));
+    JOURNAL_BYTES.with(|n| n.set(0));
+    let r = j
+        .first_record(RUN)
+        .unwrap_or_else(|| panic!("no first record"));
+    assert_eq!(
+        (r.kind, r.jseq, r.payload.as_slice()),
+        (Kind::Open, 0, &b"open"[..])
+    );
+    assert_eq!(
+        JOURNAL_BYTES.with(std::cell::Cell::get),
+        record_len(4) as u64
+    );
+    assert_eq!(j.first_record(RunId(77)), None);
 }

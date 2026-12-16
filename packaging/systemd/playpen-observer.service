@@ -19,7 +19,9 @@ Type=notify
 NotifyAccess=main
 # The start, to READY=1, may take this long whatever the host's default:
 # recovery spends at most 45 s responding to lost runs, the rest is for the
-# sensor's load and the probe run (review R9 of bn-9e1y).
+# sensor's load and the probe run (review R9 of bn-9e1y). Closed journals
+# with no closed mark are read there but marked only after READY=1, while
+# the service is idle (bn-2wci).
 TimeoutStartSec=120
 ExecStart=/usr/local/bin/playpen observer serve --config /etc/playpen/observer.conf
 # After its drop the service cannot remove its own pins. Once it has stopped,

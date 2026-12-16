@@ -508,6 +508,13 @@ fn run_of(name: &std::ffi::OsStr, suffix: &str) -> Option<RunId> {
 /// the evaluator's size bound (review cr-1xkapb, cr-3ibwhf). A directory
 /// that does not exist has none.
 ///
+/// A journal with a closed mark that matches it
+/// ([`journal::closed_mark_at`]: the journal ends, where the mark says,
+/// with a well-formed `CLOSE`) is closed, and only that `CLOSE` is read;
+/// one whose mark does not match is open and unreadable, as no start
+/// settles it, whatever the rest of it holds (bn-2wci). A journal with no
+/// mark is read whole.
+///
 /// Root lists at most [`MAX_JOURNAL_DIR_ENTRIES`] entries, journals or
 /// not, and reads at most [`MAX_JOURNAL_BYTES_READ`] bytes of journals
 /// (review: R9, th-2wz39a), so that a service UID that makes many files of
@@ -522,11 +529,39 @@ pub fn open_runs(dir: &Path, euid: u32) -> io::Result<Vec<OpenRun>> {
 }
 
 /// The most entries of a journal directory [`open_runs`] lists, journals
-/// or not.
-pub const MAX_JOURNAL_DIR_ENTRIES: usize = 100_000;
+/// or not: [`MAX_JOURNAL_DIR_RUNS`] closed runs, each with the files a
+/// closed run keeps (its journal, its registration and its closed mark).
+pub const MAX_JOURNAL_DIR_ENTRIES: usize = MAX_JOURNAL_DIR_RUNS * FILES_PER_CLOSED_RUN;
+
+/// The closed runs a journal directory may hold for [`open_runs`]: the
+/// entry bound counts every file of theirs (review F2 of bn-2wci's Mythos
+/// review: the marks had made it 33,333 runs).
+pub const MAX_JOURNAL_DIR_RUNS: usize = 100_000;
+
+/// The files a closed run keeps in the journal directory:
+/// `run-<id>.journal`, `run-<id>.reg` (nothing removes it) and
+/// `run-<id>.closed` (bn-2wci).
+pub const FILES_PER_CLOSED_RUN: usize = 3;
 
 /// The most bytes of journals [`open_runs`] reads, in all.
 pub const MAX_JOURNAL_BYTES_READ: u64 = 16 << 30;
+
+/// [`open_runs`]'s refusal past its entry bound, `max`.
+///
+/// Two bounds, two pieces of advice (review F2 of bn-2wci's Mythos
+/// review): the service's marks lower the bytes read, never the entries.
+fn past_entries(max: usize) -> io::Error {
+    io::Error::other(format!(
+        "it holds more than {max} entries, more than root lists to find the open runs (a closed run keeps {FILES_PER_CLOSED_RUN} files there). A start of the service does not lower that: move closed runs' files (run-<id>.*) and anything else out of it, keeping them as the runs' evidence, then try again"
+    ))
+}
+
+/// [`open_runs`]'s refusal past its bound on bytes read, `max`.
+fn past_bytes(max: u64) -> io::Error {
+    io::Error::other(format!(
+        "it holds more than {max} bytes of journals to read whole, more than root reads to find the open runs. Closed journals with no closed mark (run-<id>.closed) are read whole. Start the service (systemctl start {UNIT}): its ready line says how many it will mark (to-mark=N on its stdout). When N is not 0, leave it running while no run is open until it says it marked them (\"marked N closed journal(s)\" on its stderr), then try again. When N is 0, a start does not lower the bytes: the journals read whole are ones the service does not mark (runs with no CLOSE, or bytes after it), so move closed and settled runs' files out of it, keeping them as the runs' evidence, then try again"
+    ))
+}
 
 /// [`open_runs`], listing at most `max_entries` entries and reading at
 /// most `max_bytes` bytes of journals.
@@ -545,11 +580,6 @@ pub fn open_runs_within(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let too_many = || {
-        io::Error::other(format!(
-            "it holds more than {max_entries} entries or {max_bytes} bytes of journals, more than root reads to find the open runs; move closed journals and anything else out of it (keep the journals as the runs' evidence) and try again"
-        ))
-    };
     let (mut listed, mut bytes_read) = (0_usize, 0_u64);
     // A directory that cannot be opened has no marker recovery accepts.
     let checked = journal::open_dir(dir).ok();
@@ -560,7 +590,7 @@ pub fn open_runs_within(
         let e = e?;
         listed += 1;
         if listed > max_entries {
-            return Err(too_many());
+            return Err(past_entries(max_entries));
         }
         let name = e.file_name();
         if let Some(run) = run_of(&name, ".reg") {
@@ -572,12 +602,36 @@ pub fn open_runs_within(
         };
         journaled.insert(run);
         let file = format!("run-{run}.journal");
+        // Closed by its mark: only its CLOSE read, where the mark says. A
+        // mark that does not match is no proof of a close: the run is open
+        // and no start settles it (bn-2wci).
+        if let Some(d) = checked.as_ref() {
+            let (mark, read) = journal::closed_mark_at(d, run, euid);
+            bytes_read += read;
+            if bytes_read > max_bytes {
+                return Err(past_bytes(max_bytes));
+            }
+            match mark {
+                journal::ClosedMark::Closed(_) => continue,
+                journal::ClosedMark::Bad(_, why) => {
+                    out.push(OpenRun {
+                        run,
+                        file,
+                        why: format!("its closed mark does not match its journal: {why}"),
+                        readable: false,
+                        reboot: false,
+                    });
+                    continue;
+                }
+                journal::ClosedMark::Unmarked => {}
+            }
+        }
         let read = checked
             .as_ref()
             .map_or(Err(libc::EBADF), |d| journal_bytes(d, run, euid));
         bytes_read += read.as_ref().map_or(0, |b| b.len() as u64);
         if bytes_read > max_bytes {
-            return Err(too_many());
+            return Err(past_bytes(max_bytes));
         }
         match read {
             Ok(bytes) => {
@@ -3188,7 +3242,7 @@ fn no_open_runs(journal_dir: &Path, euid: u32, stopped: bool) -> Result<(), Fail
     }
     if open.iter().any(|o| !o.readable) {
         advice.push(format!(
-            "A journal that cannot be read is reconciled by nothing, a start included (its recovery logs RECOVER-UNREADABLE), nor is a registration with no journal that cannot be read or is not well-formed (REGISTRATION-UNREADABLE, REGISTRATION-BAD), nor a lost run with no registration recovery can respond from: keep a copy of the run's files (run-<id>.*) as its evidence, move them out of {}, then uninstall",
+            "A journal that cannot be read is reconciled by nothing, a start included (its recovery logs RECOVER-UNREADABLE), nor is one whose closed mark (run-<id>.closed) does not match it (CLOSED-MARK-BAD), nor is a registration with no journal that cannot be read or is not well-formed (REGISTRATION-UNREADABLE, REGISTRATION-BAD), nor a lost run with no registration recovery can respond from: keep a copy of the run's files (run-<id>.*) as its evidence, move them out of {}, then uninstall",
             journal_dir.display()
         ));
     }

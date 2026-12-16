@@ -44,6 +44,22 @@
 //!   too, until a start reconciles it (`EPOCHLOST`); then uninstall goes
 //!   through and the run reads incomplete. An install that would move the
 //!   journals away from that open run is refused too, changing nothing.
+//! - `a_mark_without_its_close_keeps_the_run_open`: the service marks a
+//!   closed run's journal (`run-<id>.closed`, its own private file naming
+//!   the journal's length and its `CLOSE`) once the `CLOSE` is on the
+//!   disk. With the `CLOSE` then cut from the journal, as a mark written
+//!   before the `CLOSE`'s sync would leave it after a crash, uninstall is
+//!   refused naming the mark; a start logs `CLOSED-MARK-BAD` and makes the
+//!   run `EPOCHLOST`; uninstall is still refused until the run's files are
+//!   moved out, then `--purge` goes through (bn-2wci).
+//! - `a_real_service_marks_unmarked_closed_journals_after_its_start`: three
+//!   runs closed by the service, their marks removed with it stopped (as
+//!   an earlier build left them); after a start it says `to-mark=3`,
+//!   writes each mark again (the same line, its own private file) and says
+//!   it marked them. A run the stop ends whose mark its close cannot write
+//!   is said on the service's stderr before it exits, and the next start
+//!   marks it. The service's output is read through a runtime drop-in
+//!   (bn-2wci; reviews R1, R5 of its second Mythos review).
 //! - `a_run_with_only_its_registration_is_open_until_answered`: a run a
 //!   killed service left with its registration and no journal (taken
 //!   away, as a failed journal creation leaves it) is retried by each
@@ -202,10 +218,18 @@ const RELEASE: &str = "/etc/guest/playpen-release";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 36] = [
+const CASES: [(&str, Case); 38] = [
+    (
+        "a_real_service_marks_unmarked_closed_journals_after_its_start",
+        a_real_service_marks_unmarked_closed_journals_after_its_start,
+    ),
     (
         "install_run_clean_uninstall_leaves_nothing",
         install_run_clean_uninstall_leaves_nothing,
+    ),
+    (
+        "a_mark_without_its_close_keeps_the_run_open",
+        a_mark_without_its_close_keeps_the_run_open,
     ),
     (
         "upgrade_ends_the_open_run_then_starts_a_new_epoch",
@@ -1024,6 +1048,286 @@ fn uninstall_with_an_open_run_is_refused() {
     uninstall(&["--purge"]);
     assert!(!cfg.state_dir.exists(), "--purge left the state directory");
     root.exit();
+}
+
+/// A closed run's mark, and a mark whose `CLOSE` is gone (bn-2wci). See
+/// the module documentation.
+fn a_mark_without_its_close_keeps_the_run_open() {
+    put_binary(PLAYPEN);
+    install();
+    let cfg = config();
+    let mut root = Root::start(Path::new("/tmp/run-marked"));
+    let a = admit(&cfg, &root);
+    root.write(2);
+    root.exit();
+    let s = wait_journal(&cfg, a.run, "closed", |s| {
+        s.records.last().is_some_and(|r| r.kind == Kind::Close)
+    });
+    let dir = cfg.journal_dir();
+    let journal_path = dir.join(format!("run-{}.journal", a.run));
+    let mark = dir.join(format!("run-{}.closed", a.run));
+    let t = Instant::now();
+    while !mark.exists() && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let len = std::fs::metadata(&journal_path).expect("the journal").len();
+    let close = s.records.last().expect("the CLOSE");
+    let at = len - journal::record_len(close.payload.len()) as u64;
+    let m = std::fs::symlink_metadata(&mark).expect("the closed mark");
+    assert!(
+        m.file_type().is_file() && m.uid() == cfg.service_uid && m.mode() & 0o777 == 0o600,
+        "{m:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mark).expect("read the mark"),
+        format!(
+            "PPCLS1 run={} len={len} at={at} jseq={}\n",
+            a.run, close.jseq
+        )
+    );
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    // The CLOSE gone from the disk, the mark kept.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&journal_path)
+        .and_then(|f| f.set_len(at))
+        .expect("cut the CLOSE");
+    refused(&["uninstall"], "its closed mark does not match its journal");
+    refused(&["uninstall", "--purge"], "CLOSED-MARK-BAD");
+    let out = systemctl(&["start", UNIT]);
+    assert!(out.status.success(), "{}", said(&out));
+    let s = wait_journal(&cfg, a.run, "lost its epoch", |s| {
+        s.records.iter().any(|r| r.kind == Kind::EpochLost)
+    });
+    show(&format!("run {} after the start: {:?}", a.run, kinds(&s)));
+    let log = status_log(&cfg);
+    assert!(
+        log.lines()
+            .any(|l| l.starts_with(&format!("CLOSED-MARK-BAD run={} ", a.run))),
+        "{log}"
+    );
+    assert_epoch_lost(&cfg, a.run);
+    // The mark stays, as evidence, and the run stays open.
+    assert!(mark.exists());
+    refused(&["uninstall"], "its closed mark does not match its journal");
+    let mut kept = Vec::new();
+    for e in std::fs::read_dir(&dir)
+        .expect("the journal directory")
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("run-{}.", a.run)) {
+            let to = format!("/var/lib/playpen-kept-{name}");
+            std::fs::rename(e.path(), &to).expect("keep the run's file out");
+            kept.push(to);
+        }
+    }
+    show(&format!("kept out: {kept:?}"));
+    uninstall(&["--purge"]);
+    for k in kept {
+        std::fs::remove_file(k).expect("remove a kept file");
+    }
+    assert!(!cfg.state_dir.exists(), "--purge left the state directory");
+}
+
+/// Where [`ServiceLog`] has the service's stdout and stderr appended.
+const SERVICE_LOG: &str = "/run/playpen-test-observer.log";
+
+/// The runtime drop-in that sends the service's output to [`SERVICE_LOG`]
+/// as well as nowhere else: the guest has no journald, and its console is
+/// not readable from a case.
+const LOG_DROPIN: &str = "/run/systemd/system/playpen-observer.service.d/test-log.conf";
+
+/// The service's output in [`SERVICE_LOG`] while it lives; dropped, the
+/// drop-in and the log are removed and systemd reloaded.
+struct ServiceLog;
+
+impl ServiceLog {
+    /// Puts the drop-in, reloads systemd and restarts the service, which
+    /// `install` started, so its output from now on is in the log.
+    fn start() -> Self {
+        let dir = Path::new(LOG_DROPIN)
+            .parent()
+            .expect("the drop-in's directory");
+        std::fs::create_dir_all(dir).expect("the drop-in's directory");
+        std::fs::write(
+            LOG_DROPIN,
+            format!(
+                "[Service]\nStandardOutput=append:{SERVICE_LOG}\nStandardError=append:{SERVICE_LOG}\n"
+            ),
+        )
+        .expect("the drop-in");
+        assert!(systemctl(&["daemon-reload"]).status.success());
+        let out = systemctl(&["restart", UNIT]);
+        assert!(out.status.success(), "{}", said(&out));
+        Self
+    }
+
+    /// The log's length now: where the lines said after this start.
+    fn len() -> usize {
+        std::fs::read_to_string(SERVICE_LOG).map_or(0, |s| s.len())
+    }
+
+    /// Waits up to `limit` for a line said after `from` that contains
+    /// `want`; the log after `from`.
+    fn wait_for(from: usize, want: &str, limit: Duration) -> String {
+        let t = Instant::now();
+        loop {
+            let log = std::fs::read_to_string(SERVICE_LOG).unwrap_or_default();
+            let after = log.get(from..).unwrap_or_default().to_owned();
+            if after.lines().any(|l| l.contains(want)) {
+                return after;
+            }
+            assert!(
+                t.elapsed() < limit,
+                "the service did not say {want:?} in {limit:?}; it said: {after}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for ServiceLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(LOG_DROPIN);
+        let _ = std::fs::remove_dir(Path::new(LOG_DROPIN).parent().expect("parent"));
+        let _ = systemctl(&["daemon-reload"]);
+        let _ = std::fs::remove_file(SERVICE_LOG);
+    }
+}
+
+/// Waits up to 10 s for `mark` to exist.
+fn wait_mark(mark: &Path) {
+    let t = Instant::now();
+    while !mark.exists() && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Review R5 of bn-2wci's second Mythos review: a run the stop ends,
+/// whose mark its close cannot write (a directory where the mark's
+/// temporary file goes): the service says so before it exits, and the
+/// next start marks it. The service runs with [`ServiceLog`].
+fn a_mark_the_stop_could_not_write_is_said(cfg: &playpen::observer::service::Config, dir: &Path) {
+    let mut root = Root::start(Path::new("/tmp/run-m2-stop"));
+    let a = admit(cfg, &root);
+    root.write(2);
+    let tmp = dir.join(format!("run-{}.closed.tmp", a.run));
+    std::fs::create_dir(&tmp).expect("a directory at the mark's temporary file");
+    let from = ServiceLog::len();
+    assert!(systemctl(&["stop", "--no-block", UNIT]).status.success());
+    assert!(
+        root.ended_within(Duration::from_secs(30)),
+        "the stop did not end the run's root"
+    );
+    let code = root.reap_ended();
+    show(&format!("the run's root, ended by the stop: status {code}"));
+    wait_state(&["inactive", "failed"], Duration::from_secs(60));
+    let s = wait_journal(cfg, a.run, "closed", |s| {
+        s.records.last().is_some_and(|r| r.kind == Kind::Close)
+    });
+    show(&format!("run {}: {:?}", a.run, kinds(&s)));
+    let mark = dir.join(format!("run-{}.closed", a.run));
+    assert!(!mark.exists(), "the stop's close wrote its mark");
+    let after = ServiceLog::wait_for(
+        from,
+        &format!(
+            "playpen observer: 1 closed mark(s) could not be written since the start (the last: run={} Create errno {}); those journals are read whole until a start marks them",
+            a.run,
+            libc::EISDIR
+        ),
+        Duration::from_secs(5),
+    );
+    show(&format!("the stop: {after}"));
+    std::fs::remove_dir(&tmp).expect("remove the directory");
+    // The next start marks it.
+    let from = ServiceLog::len();
+    let out = systemctl(&["start", UNIT]);
+    assert!(out.status.success(), "{}", said(&out));
+    ServiceLog::wait_for(
+        from,
+        "playpen observer: marked 1 closed journal(s); 0 no longer matched their read; 0 could not be marked",
+        Duration::from_secs(60),
+    );
+    assert!(mark.exists(), "the start did not mark the stop's run");
+}
+
+/// Reviews R1 and R5 of bn-2wci's second Mythos review (R1 is the
+/// reviewer's case, with the service's lines checked): a real service,
+/// under systemd, marks unmarked closed journals after its start, and says
+/// a mark that a close during its stop could not write.
+fn a_real_service_marks_unmarked_closed_journals_after_its_start() {
+    put_binary(PLAYPEN);
+    install();
+    let log = ServiceLog::start();
+    let cfg = config();
+    let dir = cfg.journal_dir();
+    let mut marks = Vec::new();
+    for i in 0..3 {
+        let file = format!("/tmp/run-m2-{i}");
+        let mut root = Root::start(Path::new(&file));
+        let a = admit(&cfg, &root);
+        root.write(2);
+        root.exit();
+        wait_journal(&cfg, a.run, "closed", |s| {
+            s.records.last().is_some_and(|r| r.kind == Kind::Close)
+        });
+        let mark = dir.join(format!("run-{}.closed", a.run));
+        wait_mark(&mark);
+        let text = std::fs::read_to_string(&mark).expect("the close's mark");
+        marks.push((mark, text));
+    }
+    // The journals as an earlier build left them: closed, no mark.
+    assert!(systemctl(&["stop", UNIT]).status.success());
+    for (mark, _) in &marks {
+        std::fs::remove_file(mark).expect("unmark");
+    }
+    let from = ServiceLog::len();
+    let out = systemctl(&["start", UNIT]);
+    assert!(out.status.success(), "{}", said(&out));
+    let started = Instant::now();
+    let after = ServiceLog::wait_for(
+        from,
+        "playpen observer: marked 3 closed journal(s); 0 no longer matched their read; 0 could not be marked",
+        Duration::from_secs(60),
+    );
+    show(&format!(
+        "the service, {:?} after its start returned: {after}",
+        started.elapsed()
+    ));
+    assert!(
+        after
+            .lines()
+            .any(|l| l.starts_with("playpen observer: ready ") && l.ends_with(" to-mark=3")),
+        "{after}"
+    );
+    for (mark, text) in &marks {
+        let m =
+            std::fs::symlink_metadata(mark).expect("the mark the service wrote after its start");
+        assert!(
+            m.file_type().is_file() && m.uid() == cfg.service_uid && m.mode() & 0o777 == 0o600,
+            "{m:?}"
+        );
+        assert_eq!(&std::fs::read_to_string(mark).expect("read the mark"), text);
+    }
+
+    a_mark_the_stop_could_not_write_is_said(&cfg, &dir);
+
+    // A run after the marking: admitted, closed and marked as before.
+    let mut root = Root::start(Path::new("/tmp/run-m2-after"));
+    let a = admit(&cfg, &root);
+    root.write(2);
+    root.exit();
+    wait_journal(&cfg, a.run, "closed", |s| {
+        s.records.last().is_some_and(|r| r.kind == Kind::Close)
+    });
+    assert_complete(&cfg, a.run);
+    let mark = dir.join(format!("run-{}.closed", a.run));
+    wait_mark(&mark);
+    assert!(mark.exists(), "the later run has no mark");
+    drop(log);
+    uninstall(&["--purge"]);
+    assert!(!cfg.state_dir.exists(), "--purge left the state directory");
 }
 
 /// A run with its registration and no journal is open until a start

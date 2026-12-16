@@ -1117,6 +1117,218 @@ fn a_journal_that_is_not_a_small_regular_file_is_open_and_unreadable() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Writes `run`'s closed mark in `dir` for its journal as it is: the
+/// journal's length, and the offset and number of its last record, as
+/// the service writes it after the `CLOSE` (bn-2wci).
+fn mark(dir: &Path, run: RunId) {
+    let bytes = std::fs::read(dir.join(format!("run-{run}.journal"))).expect("the journal");
+    let s = journal::scan(&bytes, run);
+    let last = s.records.last().expect("a record");
+    let len = bytes.len() as u64;
+    let at = len - journal::record_len(last.payload.len()) as u64;
+    private(
+        &dir.join(format!("run-{run}.closed")),
+        format!("PPCLS1 run={run} len={len} at={at} jseq={}\n", last.jseq).as_bytes(),
+    );
+}
+
+/// The gate reads a closed journal by its mark: only its `CLOSE`, where
+/// the mark says, whatever its size (bn-2wci). Two thousand closed
+/// journals of 34 KiB each (66 MiB) pass a bound of 1 MiB read when
+/// marked; unmarked, they are read whole and past that bound the gate
+/// refuses, as it did before at 16 GiB.
+#[test]
+fn closed_journals_with_their_mark_are_not_read_whole() {
+    let d = scratch("marked-many");
+    let event = [7_u8; 1024];
+    let mut records: Vec<(Kind, &[u8])> = vec![(Kind::Open, &[0_u8; 8][..])];
+    records.extend(std::iter::repeat_n((Kind::Event, &event[..]), 32));
+    records.push((Kind::Close, &CLOSE[..]));
+    let n = 2000_u64;
+    let mut total = 0;
+    for r in 1..=n {
+        journal_of(&d, RunId(r), &records);
+        mark(&d, RunId(r));
+        total += std::fs::metadata(d.join(format!("run-{}.journal", RunId(r))))
+            .expect("stat")
+            .len();
+    }
+    // One open run among them, unmarked: read whole, and open.
+    journal(&d, RunId(n + 1), &[Kind::Open, Kind::Event]);
+    let t = std::time::Instant::now();
+    let open = open_runs_within(&d, me(), MAX_JOURNAL_DIR_ENTRIES, 1 << 20).expect("within 1 MiB");
+    let marked = t.elapsed();
+    assert_eq!(
+        open.iter().map(|o| o.run.0).collect::<Vec<_>>(),
+        [n + 1],
+        "{open:?}"
+    );
+    for r in 1..=n {
+        std::fs::remove_file(d.join(format!("run-{}.closed", RunId(r)))).expect("unmark");
+    }
+    let e = open_runs_within(&d, me(), MAX_JOURNAL_DIR_ENTRIES, 1 << 20)
+        .expect_err("unmarked, past 1 MiB");
+    let e = e.to_string();
+    assert!(e.contains("bytes of journals to read whole"), "{e}");
+    assert!(e.contains("systemctl start"), "{e}");
+    assert!(e.contains("marked N closed journal(s)"), "{e}");
+    // Review R6 of bn-2wci's second Mythos review: the advice names the
+    // ready line's count, and what to do when it is 0.
+    assert!(e.contains("to-mark=N"), "{e}");
+    assert!(
+        e.contains("When N is 0, a start does not lower the bytes"),
+        "{e}"
+    );
+    let t = std::time::Instant::now();
+    let open = open_runs_within(&d, me(), MAX_JOURNAL_DIR_ENTRIES, 2 * total).expect("all bytes");
+    let unmarked = t.elapsed();
+    assert_eq!(open.len(), 1);
+    println!(
+        "{n} closed journals, {total} bytes: the gate took {marked:?} with their marks, {unmarked:?} reading them whole"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Plant: a mark is no proof of a close. A mark beside a journal with no
+/// `CLOSE` (at its last record), or one that does not match a closed
+/// journal (another length, not well-formed, not the service's private
+/// file), makes the run open and unreadable, whatever the journal says
+/// read whole; the refusal names the mark and says to move the run's
+/// files out (bn-2wci).
+#[test]
+fn a_mark_that_does_not_match_its_journal_leaves_the_run_open() {
+    let d = scratch("marked-bad");
+    // Open: no CLOSE, a mark at its last record, as long as a CLOSE can
+    // be, so only the CLOSE check refuses it (review F5 of bn-2wci's
+    // Mythos review).
+    journal_of(
+        &d,
+        RunId(1),
+        &[(Kind::Open, &[0_u8; 8][..]), (Kind::Event, &[0_u8; 16][..])],
+    );
+    mark(&d, RunId(1));
+    // Closed, with a mark of another length.
+    journal(&d, RunId(2), &[Kind::Open, Kind::Event, Kind::Close]);
+    mark(&d, RunId(2));
+    let p = d.join("run-0000000000000002.closed");
+    let text = std::fs::read_to_string(&p).expect("the mark");
+    let len = std::fs::metadata(d.join("run-0000000000000002.journal"))
+        .expect("stat")
+        .len();
+    private(
+        &p,
+        text.replace(&format!("len={len}"), &format!("len={}", len + 8))
+            .as_bytes(),
+    );
+    // Closed, a mark that is not well-formed.
+    journal(&d, RunId(3), &[Kind::Open, Kind::Close]);
+    private(&d.join("run-0000000000000003.closed"), b"PPCLS1\n");
+    // Closed, its mark right but others can write it.
+    journal(&d, RunId(4), &[Kind::Open, Kind::Close]);
+    mark(&d, RunId(4));
+    std::fs::set_permissions(
+        d.join("run-0000000000000004.closed"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .expect("chmod");
+    // Lost and settled, read whole closed; a mark at its last record, as
+    // long as a CLOSE can be.
+    journal_of(
+        &d,
+        RunId(5),
+        &[
+            (Kind::Open, &[0_u8; 8][..]),
+            (Kind::Resume, &[0_u8; 8][..]),
+            (Kind::EpochLost, &[0_u8; 16][..]),
+        ],
+    );
+    private(&d.join("run-0000000000000005.answered"), b"PPANS1\n");
+    mark(&d, RunId(5));
+    // Closed and its mark right: closed.
+    journal(&d, RunId(6), &[Kind::Open, Kind::Close]);
+    mark(&d, RunId(6));
+    let open = open_runs(&d, me()).expect("the directory lists");
+    let runs: Vec<(u64, bool)> = open.iter().map(|o| (o.run.0, o.readable)).collect();
+    assert_eq!(
+        runs,
+        [(1, false), (2, false), (3, false), (4, false), (5, false)],
+        "{open:?}"
+    );
+    assert!(
+        open.iter().all(|o| o
+            .why
+            .starts_with("its closed mark does not match its journal")),
+        "{open:?}"
+    );
+    let refusal = no_open_runs(&d, me(), false).expect_err("open runs");
+    assert!(
+        refusal.message.contains("CLOSED-MARK-BAD") && refusal.message.contains("move them out of"),
+        "{}",
+        refusal.message
+    );
+    // Without the marks, runs 2 to 6 read closed and run 1 open.
+    for r in 1..=6 {
+        std::fs::remove_file(d.join(format!("run-{}.closed", RunId(r)))).expect("unmark");
+    }
+    let open = open_runs(&d, me()).expect("the directory lists");
+    assert_eq!(
+        open.iter()
+            .map(|o| (o.run.0, o.readable))
+            .collect::<Vec<_>>(),
+        [(1, true)]
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Rewrites `run`'s journal in `dir` as a sparse file of `len` bytes that
+/// ends with its `CLOSE` record, and marks it (bn-2wci).
+fn sparse_closed(dir: &Path, run: RunId, len: u64) {
+    use std::os::unix::fs::FileExt as _;
+    let path = dir.join(format!("run-{run}.journal"));
+    let bytes = std::fs::read(&path).expect("the journal");
+    let s = journal::scan(&bytes, run);
+    let last = s.records.last().expect("a record");
+    let close = journal::record_len(last.payload.len());
+    let tail = &bytes[bytes.len() - close..];
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("the journal");
+    f.set_len(0).expect("empty it");
+    let at = len - close as u64;
+    f.write_all_at(tail, at).expect("its CLOSE");
+    assert_eq!(f.metadata().expect("stat").len(), len);
+    private(
+        &dir.join(format!("run-{run}.closed")),
+        format!("PPCLS1 run={run} len={len} at={at} jseq={}\n", last.jseq).as_bytes(),
+    );
+}
+
+/// A marked journal larger than the evaluator reads is open and
+/// unreadable, as it is read whole: a mark does not make closed a
+/// journal no evaluation can read (review th-24ba2p). One of exactly the
+/// evaluator's bound, its mark matching, reads closed.
+#[test]
+fn a_marked_journal_past_the_evaluators_bound_is_open() {
+    let max = super::super::evaluate::MAX_JOURNAL_BYTES;
+    let d = scratch("marked-big");
+    journal(&d, RunId(1), &[Kind::Open, Kind::Close]);
+    sparse_closed(&d, RunId(1), max);
+    journal(&d, RunId(2), &[Kind::Open, Kind::Close]);
+    sparse_closed(&d, RunId(2), max + 1);
+    let open = open_runs(&d, me()).expect("the directory lists");
+    let runs: Vec<(u64, bool)> = open.iter().map(|o| (o.run.0, o.readable)).collect();
+    assert_eq!(runs, [(2, false)], "{open:?}");
+    assert!(
+        open[0]
+            .why
+            .starts_with("its closed mark does not match its journal")
+            && open[0].why.contains(&format!("past the {max}")),
+        "{open:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A move of one evidence root alone is refused when it would part
 /// journals from the status log that names their runs: the status
 /// directory alone, away from a status log that holds a line (review: N2

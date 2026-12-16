@@ -1553,7 +1553,9 @@ fn config_to_start(config: &Path) -> Result<Config, ServeError> {
 /// It runs before `READY=1`, under the unit's start timeout
 /// ([`START_TIMEOUT`]), which also covers the sensor's load and the probe
 /// run; a run reached after this is responded to at the next start (review
-/// FN7 of bn-1yt3).
+/// FN7 of bn-1yt3). Recovery reads closed journals with no closed mark
+/// whole within this time, but marks none: the service marks them after
+/// `READY=1` ([`backfill_turn`]; review F1 of bn-2wci's Mythos review).
 pub const RECOVERY_RESPONSES: Duration = Duration::from_secs(45);
 
 /// The packaged unit's `TimeoutStartSec`.
@@ -1686,17 +1688,8 @@ fn run(
         n.send("READY=1")
             .map_err(|e| failed(format!("cannot tell the service manager it is ready: {e}")))?;
     }
-    outln!(
-        "playpen observer: ready pid={} uid={} gid={} epoch={:016x} probe-writes={} resumed={} epoch-lost={} unjournaled={}",
-        std::process::id(),
-        cfg.service_uid,
-        cfg.service_gid,
-        sensor.epoch(),
-        probe.writes,
-        recovery.resumed.len(),
-        recovery.epoch_lost.len(),
-        recovery.unjournaled.len()
-    );
+    outln!("{}", ready_line(&cfg, sensor.epoch(), &probe, &recovery));
+    let backfill = journal::Backfill::new(recovery.to_mark);
     let adm = Admission::new(listeners, *rules, cfg.operators.clone())
         .observing(observing(&cfg, &sensor, registry, walker, boot, procedure));
     Ok(serve_ready(
@@ -1706,6 +1699,77 @@ fn run(
         stop,
         notify.as_ref(),
         adm,
+        backfill,
+    ))
+}
+
+/// The line the service says on stdout once it is ready: its identity,
+/// the epoch `epoch`, the probe's writes and what `recovery` found,
+/// with the closed journals it is to mark after `READY=1` (bn-2wci).
+fn ready_line(cfg: &Config, epoch: u64, probe: &Probe, recovery: &collect::Recovery) -> String {
+    format!(
+        "playpen observer: ready pid={} uid={} gid={} epoch={epoch:016x} probe-writes={} resumed={} epoch-lost={} unjournaled={} to-mark={}",
+        std::process::id(),
+        cfg.service_uid,
+        cfg.service_gid,
+        probe.writes,
+        recovery.resumed.len(),
+        recovery.epoch_lost.len(),
+        recovery.unjournaled.len(),
+        recovery.to_mark.len()
+    )
+}
+
+/// A turn of the marking of the closed journals recovery found with no
+/// mark ([`journal::Backfill`]; bn-2wci): one journal, and only while no
+/// run is open and the ring is not behind, so its `fsync`s hold up no
+/// run's records, at most one admission by one journal's marking, and
+/// nothing before `READY=1` (review F1 of bn-2wci's Mythos review). The
+/// lines to say on stderr (review F8): when the last journal is done,
+/// what was marked and what could not be; and when [`Journals::close`]
+/// could not write a run's mark since the last turn, `said` the count
+/// said so far. A stop leaves the rest to the next start, which reads
+/// them whole again.
+pub(crate) fn backfill_turn(
+    c: &Collector,
+    b: &mut journal::Backfill,
+    said: &mut u64,
+) -> Vec<String> {
+    use std::fmt::Write as _;
+    let mut lines = Vec::new();
+    if b.left() > 0 && !c.behind() && !c.has_open_runs() && b.step(c.journals()) && b.left() == 0 {
+        let mut line = format!(
+            "playpen observer: marked {} closed journal(s); {} no longer matched their read; {} could not be marked",
+            b.marked, b.skipped, b.failed
+        );
+        if let Some((run, op, errno)) = b.last_failure {
+            let _ = write!(
+                line,
+                " (the last: run={run} {op:?} errno {errno}); those are read whole until a start marks them"
+            );
+        }
+        lines.push(line);
+    }
+    lines.extend(unwritten_marks_line(c.journals(), said));
+    lines
+}
+
+/// The line to say on stderr when [`Journals::close`] could not write
+/// closed marks since the count `said` was last said, and the count then
+/// said (review F8 of bn-2wci's Mythos review). Said at each serving turn
+/// ([`backfill_turn`]) and once more after the stop's closes, before the
+/// service exits (review R5 of its second Mythos review).
+pub(crate) fn unwritten_marks_line(journals: &Journals, said: &mut u64) -> Option<String> {
+    let (n, last) = journals.unwritten_marks();
+    if n <= *said {
+        return None;
+    }
+    *said = n;
+    let last = last.map_or_else(String::new, |(run, op, errno)| {
+        format!(" (the last: run={run} {op:?} errno {errno})")
+    });
+    Some(format!(
+        "playpen observer: {n} closed mark(s) could not be written since the start{last}; those journals are read whole until a start marks them"
     ))
 }
 
@@ -1803,12 +1867,17 @@ fn serve_ready(
     stop: StopMask,
     notify: Option<&Notify>,
     mut adm: Admission,
+    mut backfill: journal::Backfill,
 ) -> i32 {
     let pending = || stop_pending(stop);
+    let mut unwritten_said = 0;
     let serving = collect_until(&mut c, src, |c, src| {
         if let Some(sig) = stop_requested(stop) {
             sayln!("playpen observer: signal {sig}: stopping");
             return true;
+        }
+        for line in backfill_turn(c, &mut backfill, &mut unwritten_said) {
+            sayln!("{line}");
         }
         let wait = serving_wait(c);
         adm.turn(
@@ -1846,6 +1915,11 @@ fn serve_ready(
         Instant::now(),
         serving,
     );
+    // The marks the stop's closes could not write (review R5 of bn-2wci's
+    // second Mythos review): no serving turn comes after them.
+    if let Some(line) = unwritten_marks_line(c.journals(), &mut unwritten_said) {
+        sayln!("{line}");
+    }
     if let Some(f) = failed {
         if serving.is_none() {
             sayln!("playpen observer: the journals failed during the stop: {f:?}");

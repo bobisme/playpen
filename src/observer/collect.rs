@@ -1174,6 +1174,11 @@ pub struct Recovery {
     pub closed: Vec<RunId>,
     /// Runs an earlier recovery marked `EPOCHLOST`: nothing is written.
     pub settled: Vec<RunId>,
+    /// Closed journals with no mark, read whole, to be marked
+    /// ([`journal::Backfill`]) after `READY=1`, not by recovery: marking
+    /// syncs, and recovery's time is for its responses (bn-2wci; review F1
+    /// of its Mythos review).
+    pub to_mark: Vec<journal::ToMark>,
 }
 
 /// A run of a slot in this epoch that is not open in this collector: its
@@ -1219,6 +1224,31 @@ fn detail_seq(detail: &[u8]) -> Option<u64> {
         return None;
     }
     words.find_map(|w| w.strip_prefix("seq=")?.parse().ok())
+}
+
+/// What [`Collector::by_mark`] found of a run's closed mark, when
+/// it did not find the run closed by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Marked {
+    /// No mark, or no journal: read the journal whole, and, if it ends
+    /// with a `CLOSE`, have it marked after `READY=1`
+    /// ([`Recovery::to_mark`]). So an earlier version's journal, or one a
+    /// crash left with its `CLOSE` synced and no mark, is read whole until
+    /// the service has marked it; a mark that cannot be written, or a stop
+    /// before its turn, costs only that read again at the next start.
+    Unmarked,
+    /// A mark that does not match: read the journal whole, and mark it not.
+    Bad,
+}
+
+impl Marked {
+    /// The mark the journal of `run`, read whole as `scan`, is to get
+    /// after `READY=1` ([`Journals::to_mark`]): only an unmarked one's.
+    fn to_mark(self, run: RunId, scan: &Scan) -> Option<journal::ToMark> {
+        (self == Self::Unmarked)
+            .then(|| Journals::to_mark(run, scan))
+            .flatten()
+    }
 }
 
 /// What the collector counted, for the service's status.
@@ -1451,6 +1481,13 @@ impl Collector {
     #[must_use]
     pub const fn behind(&self) -> bool {
         self.behind
+    }
+
+    /// Whether a run is open now ([`Collector::open_runs`] not empty),
+    /// without listing them (review N4 of bn-2wci's second Mythos review).
+    #[must_use]
+    pub fn has_open_runs(&self) -> bool {
+        !self.open.is_empty()
     }
 
     /// The runs open now: slot and run.
@@ -2507,7 +2544,13 @@ impl Collector {
     ///   reports it incomplete;
     /// - a journal ending in `CLOSE`: nothing. A run of this epoch is
     ///   remembered by slot, so a record of it still in the ring is a late
-    ///   event, not a rejection in every open run;
+    ///   event, not a rejection in every open run. A journal with a closed
+    ///   mark that matches it ([`journal::closed_mark_at`]) is taken as
+    ///   closed by its `CLOSE` and `OPEN` alone, not read whole; one with
+    ///   no mark is read whole and put in [`Recovery::to_mark`], for the
+    ///   service to mark after `READY=1` ([`journal::Backfill`]); one
+    ///   whose mark does not match gets a `CLOSED-MARK-BAD` status-log line
+    ///   and is read whole as if it had none, but not marked (bn-2wci);
     /// - a journal with `EPOCHLOST` (an earlier recovery's): nothing in
     ///   it; a registered run whose response there did not settle it is
     ///   responded to again ([`Collector::recover_with`]);
@@ -2637,6 +2680,9 @@ impl Collector {
         let (unwritten, mut next_try) = self.tries_so_far(&disk.retried, &runs);
         for run in runs {
             let (reg, unread) = self.registration_of(run);
+            let Some(marked) = self.by_mark(run, reg, &disk, &mut out) else {
+                continue;
+            };
             let scan = match self.journals.read_run(run) {
                 Ok(Some(s)) => s,
                 missing => {
@@ -2659,8 +2705,9 @@ impl Collector {
                 .filter(|r| r.kind == Kind::Open)
                 .and_then(|r| Open::decode(&r.payload));
             if let Some(close) = scan.records.last().and_then(journal::Record::close) {
-                let fence = detail_seq(&close.detail);
-                self.remember(run, reg, open, fence);
+                // Marked after READY=1 (bn-2wci): see Marked::Unmarked.
+                out.to_mark.extend(marked.to_mark(run, &scan));
+                self.remember(run, reg, open, detail_seq(&close.detail));
                 out.closed.push(run);
                 continue;
             }
@@ -2719,6 +2766,53 @@ impl Collector {
             return Err(CollectError::Journal(Error::Failed(f)));
         }
         Ok(out)
+    }
+
+    /// Recovery of `run` by its journal's closed mark, if it has a journal
+    /// on `disk` (bn-2wci). A mark that matches its journal
+    /// ([`journal::closed_mark_at`]) is taken as the run's close: the run
+    /// is put in `out`'s closed runs and remembered by its registration `reg`, the
+    /// `OPEN` (read alone, and only when the run may be of this epoch) and
+    /// its `CLOSE`'s fence, its journal is not read whole, and `None` is
+    /// returned. A mark that does not match gets a
+    /// `CLOSED-MARK-BAD` status-log line, which makes the run incomplete,
+    /// and the caller reads the journal whole, as one with no mark: so no
+    /// mark keeps a journal with no `CLOSE` from being resumed.
+    fn by_mark(
+        &mut self,
+        run: RunId,
+        reg: Option<Registration>,
+        disk: &journal::OnDisk,
+        out: &mut Recovery,
+    ) -> Option<Marked> {
+        if !disk.journaled.contains(&run) {
+            return Some(Marked::Unmarked);
+        }
+        match self.journals.closed_mark(run).0 {
+            journal::ClosedMark::Closed(close) => {
+                let open = if reg.is_none_or(|r| r.epoch == self.epoch) {
+                    self.journals
+                        .first_record(run)
+                        .filter(|r| r.kind == Kind::Open)
+                        .and_then(|r| Open::decode(&r.payload))
+                } else {
+                    None
+                };
+                self.remember(run, reg, open, detail_seq(&close.detail));
+                out.closed.push(run);
+                None
+            }
+            journal::ClosedMark::Bad(_, why) => {
+                let why: String = why
+                    .chars()
+                    .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+                    .collect();
+                self.journals
+                    .status_line(&format!("CLOSED-MARK-BAD run={run} why={why}"));
+                Some(Marked::Bad)
+            }
+            journal::ClosedMark::Unmarked => Some(Marked::Unmarked),
+        }
     }
 
     /// The tries whose marker could not be written of the runs on disk,

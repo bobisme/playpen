@@ -1265,9 +1265,20 @@ journal is open and changes nothing; a run a killed service left open is
 closed out (incomplete) when the service starts once. A journal that
 cannot be read (not a regular file, or too large) is closed out by
 nothing, a start included: keep a copy of it as that run's evidence and
-move it out of the journal directory, then uninstall. It also refuses
-when the journal directory holds more than 100,000 entries or 16 GiB of
-journals: move closed journals out first. Uninstall keeps the journals, the
+move it out of the journal directory, then uninstall. The service
+marks each run's journal closed once its `CLOSE` is on the disk
+(`run-<id>.closed`), and uninstall then reads only that `CLOSE`, so a
+host with many closed runs is checked in a few small reads each. A mark
+that does not match its journal (another length, or no `CLOSE` where it
+says) keeps the run open for good, as a journal that cannot be read
+does: keep the run's files and move them out. Uninstall also refuses
+when the journal directory holds more than 300,000 entries (100,000
+closed runs at the three files each keeps), which a start does not
+change: move closed runs' files out. It refuses too past 16 GiB of
+journals it must read whole (journals with no mark, such as those an
+earlier version wrote): the service marks those after it starts, one at
+a time while no run is open, and says `marked N closed journal(s)` on
+its stderr when done; or move closed journals out. Uninstall keeps the journals, the
 status log and the user that owns them. When they are not at the default
 paths, it records them in `/etc/playpen/observer.kept` before it removes
 the configuration, so that a later `uninstall --purge` purges them and

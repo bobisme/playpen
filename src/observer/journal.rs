@@ -126,10 +126,22 @@
 //!   line is written per run, ever, however many runs a stream of late
 //!   records cycles over, and the status log cannot grow without bound.
 //!
+//! - A run's journal gets a closed mark (`run-<id>.closed`,
+//!   [`closed_mark_at`]) once its `CLOSE` is synced: one line with the
+//!   journal's length and the offset and sequence number of its `CLOSE`,
+//!   written whole or not at all as a registration is. Install's open-run
+//!   gate and recovery take a journal as closed by its mark after reading
+//!   only that `CLOSE` where the mark says, so their cost does not grow
+//!   with the bytes of closed runs; a mark that does not match counts as
+//!   no proof of a close. A closed journal with no mark (an earlier
+//!   version's, or a crash between the `CLOSE`'s sync and the mark) is
+//!   read whole, and recovery marks it ([`Journals::mark_closed`];
+//!   bn-2wci, plan §14.23).
+//!
 //! Status-log lines are ASCII words: the first names the event (`START`,
 //! `JOURNAL-FAIL`, `GAP`, `RESUME`, `KEEP-FAIL`, `UNRECORDED`, `RESERVE-RELEASED`,
 //! `OVERFLOW`, `GAP-COALESCED`, `LATE-EVENT`, `RECORD-REFUSED`, and the
-//! collector's recovery lines `NO-JOURNAL`, `RECOVER-UNREADABLE`,
+//! collector's recovery lines `NO-JOURNAL`, `RECOVER-UNREADABLE`, `CLOSED-MARK-BAD`,
 //! `REGISTRATION-BAD`, `REGISTRATION-UNREADABLE`, `EPOCHLOST`,
 //! `RECORD-REFUSED-COALESCED`,
 //! `CLOSE-DETAIL-TRUNCATED`, `EXIT`, ...), and a line about
@@ -874,6 +886,10 @@ pub struct Closure {
     /// The detail given was over [`MAX_CLOSE_DETAIL`] and was cut (see
     /// [`Journals::close`]).
     pub detail_truncated: bool,
+    /// The journal got its closed mark ([`closed_mark_at`]; bn-2wci): its
+    /// `CLOSE` was synced and the mark written. Without one the journal is
+    /// read whole until a start marks it ([`Journals::mark_closed`]).
+    pub marked: bool,
 }
 
 /// One open journal.
@@ -1549,6 +1565,309 @@ fn retried_name(run: RunId) -> String {
     format!("run-{run}.retried")
 }
 
+fn closed_name(run: RunId) -> String {
+    format!("run-{run}.closed")
+}
+
+/// The tag of a closed mark's line ([`Journals::close`], bn-2wci).
+const CLOSED_TAG: &str = "PPCLS1";
+
+/// The most bytes of a closed mark read: its one line is under 100.
+const MAX_CLOSED_MARK: u64 = 256;
+
+/// The longest `CLOSE` record: its 16 bytes and the longest detail.
+pub const MAX_CLOSE_RECORD: usize = record_len(16 + MAX_CLOSE_DETAIL);
+
+/// Where a closed mark says its journal's `CLOSE` is (bn-2wci).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClosedAt {
+    /// The journal's length, its `CLOSE` the last record.
+    len: u64,
+    /// The offset of the `CLOSE`.
+    at: u64,
+    /// The `CLOSE`'s journal sequence number.
+    jseq: u64,
+}
+
+impl ClosedAt {
+    fn line(self, run: RunId) -> String {
+        format!(
+            "{CLOSED_TAG} run={run} len={} at={} jseq={}\n",
+            self.len, self.at, self.jseq
+        )
+    }
+
+    /// The mark `text` of `run`, if it is exactly one line of the form
+    /// [`ClosedAt::line`] writes with a `CLOSE` of a length a `CLOSE`
+    /// can have.
+    fn parse(text: &[u8], run: RunId) -> Option<Self> {
+        let num = |w: &str| {
+            (!w.is_empty() && w.len() <= 20 && w.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| w.parse::<u64>().ok())
+                .flatten()
+        };
+        let line = std::str::from_utf8(text).ok()?.strip_suffix('\n')?;
+        let rest = line.strip_prefix(&format!("{CLOSED_TAG} run={run} len="))?;
+        let (len, rest) = rest.split_once(" at=")?;
+        let (at, jseq) = rest.split_once(" jseq=")?;
+        let c = Self {
+            len: num(len)?,
+            at: num(at)?,
+            jseq: num(jseq)?,
+        };
+        let size = c.len.checked_sub(c.at)?;
+        (size >= record_len(16) as u64 && size <= MAX_CLOSE_RECORD as u64).then_some(c)
+    }
+}
+
+/// Which check of [`closed_mark_at`] refused a closed mark.
+///
+/// One code per check ([`ClosedMark::Bad`]; bn-2wci), in the order the
+/// checks are made: a test can say which one refused, not only that one
+/// did (review F5 of bn-2wci's Mythos review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkFault {
+    /// The mark is not the service's private regular file, or does not
+    /// read.
+    MarkUnreadable,
+    /// The mark is not one well-formed line of this run with a length a
+    /// `CLOSE` can have.
+    NotWellFormed,
+    /// The journal is not the service's private regular file, or does not
+    /// read.
+    JournalUnreadable,
+    /// The journal is longer than the evaluator reads.
+    PastBound,
+    /// The journal is not as long as the mark says.
+    Length,
+    /// The bytes at the mark's offset are no whole record of the run with
+    /// the mark's number: the defect [`decode_one`] found.
+    Record(Defect),
+    /// They are one record and more bytes after it.
+    NotOneRecord,
+    /// They are one record of the run, not a well-formed `CLOSE`.
+    NotClose,
+}
+
+/// What a run's closed mark says, checked against its journal
+/// ([`closed_mark_at`]; bn-2wci).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClosedMark {
+    /// No mark: the journal is read whole.
+    Unmarked,
+    /// A mark, and its journal ends, where the mark says, with this
+    /// well-formed `CLOSE` of the run.
+    Closed(Close),
+    /// A mark that does not match its journal: the check that refused it
+    /// and why. The run is not taken as closed by its mark.
+    Bad(MarkFault, String),
+}
+
+/// `run`'s closed mark (`run-<id>.closed`) in the journal directory
+/// `dir`, checked against its journal, with the checks of every file
+/// there for `euid`; and the bytes read for it (bn-2wci).
+///
+/// A mark is a line `PPCLS1 run=<id> len=<L> at=<A> jseq=<N>`
+/// ([`Journals::close`] writes it once the `CLOSE` is synced). It holds
+/// only when the journal is `L` bytes long and the bytes from `A` to `L`
+/// are one whole record of `run` with sequence number `N` that is a
+/// well-formed `CLOSE`, and the journal is no longer than the
+/// evaluator reads ([`super::evaluate::MAX_JOURNAL_BYTES`]) ([`close_at`]).
+/// So at most [`MAX_CLOSE_RECORD`] bytes of the journal are read,
+/// whatever its size. Anything else, an entry at the
+/// mark's name that is not the service's regular file among them, is
+/// [`ClosedMark::Bad`], never closed. No mark ([`ClosedMark::Unmarked`]):
+/// the caller reads the journal whole.
+#[must_use]
+pub fn closed_mark_at(dir: &File, run: RunId, euid: u32) -> (ClosedMark, u64) {
+    let bad = |fault: MarkFault, why: String, read: u64| (ClosedMark::Bad(fault, why), read);
+    let mark = match open_in(dir, &closed_name(run), nix::fcntl::OFlag::O_RDONLY, euid) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (ClosedMark::Unmarked, 0),
+        Err(e) => {
+            return bad(
+                MarkFault::MarkUnreadable,
+                format!("the mark cannot be read: {e}"),
+                0,
+            );
+        }
+    };
+    let mut text = Vec::new();
+    if let Err(e) = mark.take(MAX_CLOSED_MARK + 1).read_to_end(&mut text) {
+        return bad(
+            MarkFault::MarkUnreadable,
+            format!("the mark cannot be read: {e}"),
+            0,
+        );
+    }
+    let mut read = text.len() as u64;
+    let Some(at) = ClosedAt::parse(&text, run) else {
+        return bad(
+            MarkFault::NotWellFormed,
+            "the mark is not well-formed".to_owned(),
+            read,
+        );
+    };
+    let journal = match open_journal_at(dir, run, euid) {
+        Ok(j) => j,
+        Err(e) => {
+            return bad(
+                MarkFault::JournalUnreadable,
+                format!("the journal cannot be read: {e}"),
+                read,
+            );
+        }
+    };
+    match close_at(&journal, at, run, &mut read) {
+        Ok(close) => (ClosedMark::Closed(close), read),
+        Err((fault, why)) => bad(fault, why, read),
+    }
+}
+
+/// The `CLOSE` the mark `at` says `run`'s journal `journal` ends with,
+/// or the check that refuses it and why; the bytes read are added to
+/// `read`. The checks of a mark's journal ([`closed_mark_at`]), and of a
+/// journal before the backfill marks it ([`Journals::mark`]), so the
+/// backfill writes no mark its reader refuses (review F3 of bn-2wci's
+/// Mythos review).
+fn close_at(
+    journal: &File,
+    at: ClosedAt,
+    run: RunId,
+    read: &mut u64,
+) -> Result<Close, (MarkFault, String)> {
+    use std::os::unix::fs::FileExt as _;
+    let unreadable = |e: io::Error| {
+        (
+            MarkFault::JournalUnreadable,
+            format!("the journal cannot be read: {e}"),
+        )
+    };
+    let len = journal.metadata().map_err(unreadable)?.len();
+    // The evaluator's bound, as a whole read has it: no mark makes
+    // closed a journal no evaluation can read (review th-24ba2p).
+    if len > super::evaluate::MAX_JOURNAL_BYTES {
+        return Err((
+            MarkFault::PastBound,
+            format!(
+                "the journal is {len} bytes, past the {} a journal can be",
+                super::evaluate::MAX_JOURNAL_BYTES
+            ),
+        ));
+    }
+    if len != at.len {
+        return Err((
+            MarkFault::Length,
+            format!("the journal is {len} bytes, the mark says {}", at.len),
+        ));
+    }
+    let mut tail = vec![0u8; usize::try_from(at.len - at.at).unwrap_or(0)];
+    journal
+        .read_exact_at(&mut tail, at.at)
+        .map_err(unreadable)?;
+    *read += tail.len() as u64;
+    #[cfg(test)]
+    tests::JOURNAL_BYTES.with(|n| n.set(n.get() + tail.len() as u64));
+    match decode_one(&tail, at.jseq, run) {
+        Ok((record, used)) if used == tail.len() => record.close().ok_or_else(|| {
+            (
+                MarkFault::NotClose,
+                format!("the record at {} is not a CLOSE", at.at),
+            )
+        }),
+        Ok(_) => Err((
+            MarkFault::NotOneRecord,
+            format!("more than one record at {}", at.at),
+        )),
+        Err(defect) => Err((
+            MarkFault::Record(defect),
+            format!("no CLOSE at {}: {defect:?}", at.at),
+        )),
+    }
+}
+
+/// Syncs the journal `f` before the backfill writes its mark
+/// ([`Journals::mark`]); in tests the sync is counted with it, so a test
+/// sees whether the mark was begun after it (review F4 of bn-2wci's
+/// Mythos review).
+fn sync_before_mark(f: &File) -> io::Result<()> {
+    f.sync_all()?;
+    #[cfg(test)]
+    tests::BACKFILL_SYNCS.with(|n| n.set(n.get() + 1));
+    Ok(())
+}
+
+/// A closed journal with no mark, found by a whole read, and the mark it
+/// is to get ([`Journals::to_mark`], [`Journals::mark`]; bn-2wci).
+///
+/// Recovery collects these and the service marks them after `READY=1`,
+/// one at a time while it is idle ([`Backfill`]), so that marking, whose
+/// `fsync`s take milliseconds each, takes no time from recovery's
+/// responses to lost runs (review F1 of bn-2wci's Mythos review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToMark {
+    /// The run.
+    pub run: RunId,
+    at: ClosedAt,
+}
+
+/// The marking of the closed journals with no mark a start found.
+///
+/// It runs after `READY=1` ([`ToMark`]): one journal a [`Backfill::step`],
+/// and the service steps only while no run is open and the ring is not
+/// behind (bn-2wci; review F1 of bn-2wci's Mythos review). What it did is
+/// counted, so that marks that cannot be written are seen (review F8):
+/// the service says so on stderr when the last is done.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backfill {
+    left: std::collections::VecDeque<ToMark>,
+    /// Journals marked.
+    pub marked: u64,
+    /// Journals not marked: their journal no longer held the `CLOSE` the
+    /// whole read found ([`Journals::mark`] returned `false`).
+    pub skipped: u64,
+    /// Journals whose mark could not be written, and the last such
+    /// failure's run, step and errno. They are read whole again, and
+    /// marked, at a later start.
+    pub failed: u64,
+    /// The last failure.
+    pub last_failure: Option<(RunId, Op, i32)>,
+}
+
+impl Backfill {
+    /// The marking of `to_mark`, in that order.
+    #[must_use]
+    pub fn new(to_mark: Vec<ToMark>) -> Self {
+        Self {
+            left: to_mark.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The journals left to mark.
+    #[must_use]
+    pub fn left(&self) -> usize {
+        self.left.len()
+    }
+
+    /// Marks the next journal left ([`Journals::mark`]), if there is one;
+    /// whether there was.
+    pub fn step(&mut self, journals: &Journals) -> bool {
+        let Some(m) = self.left.pop_front() else {
+            return false;
+        };
+        match journals.mark(m) {
+            Ok(true) => self.marked += 1,
+            Ok(false) => self.skipped += 1,
+            Err((op, errno)) => {
+                self.failed += 1;
+                self.last_failure = Some((m.run, op, errno));
+            }
+        }
+        true
+    }
+}
+
 /// The bytes at the end of the status log that recovery reads for the
 /// marker writes that failed ([`Journals::unwritten_tries`]).
 ///
@@ -1636,6 +1955,10 @@ pub struct Journals {
     closed_order: VecDeque<RunId>,
     /// Journal syncs made ([`Journals::syncs`]).
     syncs: u64,
+    /// Closed marks [`Journals::close`] could not write, and the last such
+    /// failure ([`Journals::unwritten_marks`]; review F8 of bn-2wci's
+    /// Mythos review).
+    unwritten_marks: (u64, Option<(RunId, Op, i32)>),
 }
 
 impl Journals {
@@ -1760,6 +2083,7 @@ impl Journals {
             closed: BTreeMap::new(),
             closed_order: VecDeque::new(),
             syncs: 0,
+            unwritten_marks: (0, None),
             cfg,
         };
         j.status(&format!(
@@ -2057,13 +2381,26 @@ impl Journals {
         self.syncs
     }
 
+    /// The closed marks [`Journals::close`] synced a `CLOSE` for and could
+    /// not write since start, and the last such failure: its run, step and
+    /// errno (bn-2wci; review F8 of its Mythos review). Their journals are
+    /// read whole until a start marks them. No status line names them:
+    /// one would make a complete run read incomplete.
+    #[must_use]
+    pub const fn unwritten_marks(&self) -> (u64, Option<(RunId, Op, i32)>) {
+        self.unwritten_marks
+    }
+
     /// Closes `run`'s journal. Every record of the run is written and
     /// synced first; the run closes complete only if `claim_complete` (the
     /// collector's own verdict), that sync and every earlier one succeeded,
     /// no failure happened, nothing was dropped, no gap was written and the
     /// run was not resumed. The close record is written and synced; if
     /// that fails, the run is reported incomplete and the status log names
-    /// it.
+    /// it. Once the close record is synced, and only then, the journal gets
+    /// its closed mark ([`closed_mark_at`], [`Closure::marked`]; bn-2wci),
+    /// so the open-run gate and recovery need not read it whole: not after
+    /// a failure, nor when the close record was not written.
     ///
     /// A detail over [`MAX_CLOSE_DETAIL`] does not stop the close: it is
     /// cut to fit, ending in `[detail truncated from N bytes]`, a
@@ -2115,6 +2452,8 @@ impl Journals {
         }
         let failed = self.failure.is_some();
         let j = self.runs.get_mut(&run).ok_or(Error::UnknownRun(run))?;
+        // Where the CLOSE goes: after every record written or buffered.
+        let (at, jseq) = (j.size(), j.next_jseq);
         let rec = Close {
             complete: claim_complete
                 && !truncated
@@ -2125,15 +2464,34 @@ impl Journals {
             dropped: j.dropped,
             detail,
         };
-        let written = self.write_own(run, Kind::Close, &rec.encode());
+        let payload = rec.encode();
+        let written = self.write_own(run, Kind::Close, &payload);
         let complete = rec.complete && written && self.failure.is_none();
         let j = self.runs.remove(&run).ok_or(Error::UnknownRun(run))?;
         self.remember_closed(run, false);
+        // The mark only once the CLOSE is on the disk: written, synced
+        // through its last byte, and no failure (bn-2wci).
+        let end = at + record_len(payload.len()) as u64;
+        let synced = written
+            && self.failure.is_none()
+            && j.synced_jseq == jseq + 1
+            && j.synced_len == end
+            && j.written_len == end;
+        let marked = synced
+            && match self.put_closed(run, ClosedAt { len: end, at, jseq }) {
+                Ok(()) => true,
+                Err((op, errno)) => {
+                    self.unwritten_marks.0 += 1;
+                    self.unwritten_marks.1 = Some((run, op, errno));
+                    false
+                }
+            };
         Ok(Closure {
             complete,
             dropped: j.dropped,
             coalesced_gaps: j.coalesced_gaps,
             detail_truncated: truncated,
+            marked,
         })
     }
 
@@ -2317,6 +2675,106 @@ impl Journals {
         self.write_whole(&retried_name(run), line.as_bytes())
     }
 
+    /// Writes `run`'s closed mark `c` ([`closed_mark_at`]; bn-2wci) by a
+    /// temporary file, `fsync`, `renameat` and a directory `fsync`, so it
+    /// is on the disk whole or not at all. The caller has synced the
+    /// journal through its `CLOSE` first. A failure is not the journals'
+    /// sticky one and gets no status line, which would name the run and so
+    /// make it incomplete: the journal is only read whole until a start
+    /// marks it.
+    fn put_closed(&self, run: RunId, c: ClosedAt) -> Result<(), (Op, i32)> {
+        self.write_whole(&closed_name(run), c.line(run).as_bytes())
+    }
+
+    /// `run`'s [`ClosedMark`] ([`closed_mark_at`]) with the bytes read for
+    /// it.
+    #[must_use]
+    pub fn closed_mark(&self, run: RunId) -> (ClosedMark, u64) {
+        closed_mark_at(&self.dir, run, self.euid)
+    }
+
+    /// The mark the journal of `run`, which `scan` read whole and which
+    /// has no mark, is to get: a journal of an earlier version, or one
+    /// whose mark a crash or a failed write kept from it (bn-2wci). Only
+    /// when its last record is a well-formed `CLOSE` with nothing after it,
+    /// the journal is no longer than the evaluator reads, and the mark's
+    /// line reads back as itself ([`ClosedAt::parse`]: a `CLOSE` longer
+    /// than [`MAX_CLOSE_RECORD`], which no `close` writes, would get a mark
+    /// its reader refuses; review F3 of bn-2wci's Mythos review). Nothing
+    /// is read or written: [`Journals::mark`] writes it.
+    #[must_use]
+    pub fn to_mark(run: RunId, scan: &Scan) -> Option<ToMark> {
+        let last = scan.records.last()?;
+        if scan.tail_len != 0 || scan.defect.is_some() || last.close().is_none() {
+            return None;
+        }
+        let len = scan.valid_len;
+        let at = ClosedAt {
+            len,
+            at: len.checked_sub(record_len(last.payload.len()) as u64)?,
+            jseq: last.jseq,
+        };
+        (len <= super::evaluate::MAX_JOURNAL_BYTES
+            && ClosedAt::parse(at.line(run).as_bytes(), run) == Some(at))
+        .then_some(ToMark { run, at })
+    }
+
+    /// Writes the mark `m` ([`Journals::to_mark`]): the journal is opened
+    /// again with the checks of every file there and checked as the mark's
+    /// reader checks it ([`close_at`]: its length, and its `CLOSE` where
+    /// the mark says), then synced, and only then is the mark written
+    /// ([`Journals::put_closed`]), so the mark is never on the disk before
+    /// the `CLOSE`. Returns whether it wrote the mark: not when the
+    /// journal no longer matches.
+    ///
+    /// # Errors
+    ///
+    /// The step that failed and its errno; a failure is not the journals'
+    /// sticky one.
+    pub fn mark(&self, m: ToMark) -> Result<bool, (Op, i32)> {
+        let f = open_journal_at(&self.dir, m.run, self.euid).map_err(|e| (Op::Read, errno(&e)))?;
+        if close_at(&f, m.at, m.run, &mut 0).is_err() {
+            return Ok(false);
+        }
+        sync_before_mark(&f).map_err(|e| (Op::Fsync, errno(&e)))?;
+        self.put_closed(m.run, m.at)?;
+        Ok(true)
+    }
+
+    /// [`Journals::to_mark`] and [`Journals::mark`] at once: marks closed
+    /// the journal of `run`, which `scan` read whole; whether it wrote the
+    /// mark.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journals::mark`].
+    pub fn mark_closed(&self, run: RunId, scan: &Scan) -> Result<bool, (Op, i32)> {
+        Self::to_mark(run, scan).map_or(Ok(false), |m| self.mark(m))
+    }
+
+    /// The first record of `run`'s journal, if it reads whole as record 0
+    /// of the run: its header, then its payload, so at most
+    /// [`record_len`] of [`MAX_PAYLOAD`] bytes are read, whatever the
+    /// journal's size. Recovery reads a marked run's `OPEN` by it
+    /// (bn-2wci). `None` when there is no journal, it cannot be read, or
+    /// its first record does not decode.
+    #[must_use]
+    pub fn first_record(&self, run: RunId) -> Option<Record> {
+        use std::os::unix::fs::FileExt as _;
+        let f = open_journal_at(&self.dir, run, self.euid).ok()?;
+        let mut head = [0u8; HEADER_LEN];
+        f.read_exact_at(&mut head, 0).ok()?;
+        let plen = usize::try_from(le_u32(&head, 8)).ok()?;
+        if plen > MAX_PAYLOAD {
+            return None;
+        }
+        let mut buf = vec![0u8; record_len(plen)];
+        f.read_exact_at(&mut buf, 0).ok()?;
+        #[cfg(test)]
+        tests::JOURNAL_BYTES.with(|n| n.set(n.get() + buf.len() as u64));
+        decode_one(&buf, 0, run).ok().map(|(r, _)| r)
+    }
+
     /// Removes `run`'s retried marker and its temporary file, if it has
     /// them, once its run is settled (review N5 of bn-9e1y's recheck). The
     /// directory is not synced: a marker that comes back after a crash
@@ -2466,6 +2924,14 @@ impl Journals {
     fn write_whole(&self, name: &str, bytes: &[u8]) -> Result<(), (Op, i32)> {
         use nix::fcntl::OFlag;
         let tmp = format!("{name}.tmp");
+        #[cfg(test)]
+        tests::WHOLE_BEGUN.with(|c| {
+            c.borrow_mut().push((
+                name.to_owned(),
+                self.syncs,
+                tests::BACKFILL_SYNCS.with(std::cell::Cell::get),
+            ));
+        });
         match nix::unistd::unlinkat(
             &self.dir,
             tmp.as_str(),
@@ -2520,6 +2986,11 @@ impl Journals {
         };
         let mut bytes = Vec::new();
         f.read_to_end(&mut bytes)?;
+        #[cfg(test)]
+        {
+            tests::WHOLE_READS.with(|n| n.set(n.get() + 1));
+            tests::JOURNAL_BYTES.with(|n| n.set(n.get() + bytes.len() as u64));
+        }
         Ok(Some(scan(&bytes, run)))
     }
 

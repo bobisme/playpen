@@ -3462,9 +3462,22 @@ fn a_late_record_after_the_next_run_closed_goes_to_the_run_whose_interval_holds_
 /// The same after a restart: every closed run of the slot is read back
 /// with its interval, from its registration and its CLOSE's fence. The
 /// later run's first number, at the boundary, is the later run's.
+///
+/// The runs are read back by their closed marks, no journal whole; and
+/// the same with the marks removed, every journal whole (bn-2wci).
 #[test]
 fn a_late_record_after_a_restart_goes_to_the_run_whose_interval_holds_it() {
-    let dir = tmpdir("gen-restart");
+    for unmark in [false, true] {
+        late_after_a_restart(unmark);
+    }
+}
+
+fn late_after_a_restart(unmark: bool) {
+    let dir = tmpdir(if unmark {
+        "gen-restart-unmarked"
+    } else {
+        "gen-restart"
+    });
     let mut src = Fake::default();
     let mut c = two_on_one_slot(&dir, &mut src);
     let t = Instant::now();
@@ -3476,9 +3489,19 @@ fn a_late_record_after_a_restart_goes_to_the_run_whose_interval_holds_it() {
     c.poll(&mut src, t);
     assert!(closed(&mut c, &mut src, 1, t).complete);
     c.finish().expect("finish");
+    if unmark {
+        for id in [11, 12, 13] {
+            std::fs::remove_file(closed_mark(&dir, id)).expect("unmark");
+        }
+    }
     let mut c =
         Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    journal::tests::WHOLE_READS.with(|n| n.set(0));
     let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(
+        journal::tests::WHOLE_READS.with(std::cell::Cell::get),
+        if unmark { 3 } else { 0 }
+    );
     assert_eq!(rec.closed, [RunId(11), RunId(12), RunId(13)]);
     // 4 is run 12's first number; run 11's fence is 3.
     src.put(1, 4);
@@ -4449,4 +4472,751 @@ fn a_release_keeps_only_the_values_of_the_open_run() {
         "{}",
         v.render()
     );
+}
+
+// ---- closed marks (bn-2wci) ----
+
+/// The path of run `id`'s closed mark.
+fn closed_mark(dir: &TestDir, id: u64) -> PathBuf {
+    dir.path.join(format!("run-{}.closed", RunId(id)))
+}
+
+/// Writes run `id`'s closed mark for its journal as it is on disk now,
+/// naming its last record, mode 0600: a planted mark.
+fn plant_mark(dir: &TestDir, id: u64) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let run = RunId(id);
+    let bytes = std::fs::read(dir.path.join(format!("run-{run}.journal"))).expect("journal");
+    let s = journal::scan(&bytes, run);
+    let last = s.records.last().expect("a record");
+    let len = bytes.len() as u64;
+    let at = len - journal::record_len(last.payload.len()) as u64;
+    let p = closed_mark(dir, id);
+    let _ = std::fs::remove_file(&p);
+    std::fs::write(
+        &p,
+        format!("PPCLS1 run={run} len={len} at={at} jseq={}\n", last.jseq),
+    )
+    .expect("plant the mark");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+}
+
+/// `n` runs registered on slot 1 one after another, each with `writes`
+/// records, closed complete; the collector finished.
+fn closed_runs(dir: &TestDir, n: u64, writes: u64) -> Fake {
+    let mut src = Fake::default();
+    let mut c =
+        Collector::new(EPOCH, journals(dir), Config::default(), &src.misses).expect("collector");
+    let t = Instant::now();
+    let mut start = 0;
+    for i in 0..n {
+        register(&mut c, &mut src, 1, 100 + i, start);
+        src.writes(1, writes);
+        c.poll(&mut src, t);
+        let closure = closed(&mut c, &mut src, 1, t);
+        assert!(closure.complete && closure.marked, "{closure:?}");
+        start += writes;
+    }
+    c.finish().expect("finish");
+    src
+}
+
+/// Appends to run `id`'s journal an event record with `payload`, the
+/// next in its sequence.
+fn append_event(dir: &TestDir, id: u64, payload: &[u8]) {
+    use std::io::Write as _;
+    let run = RunId(id);
+    let path = dir.path.join(format!("run-{run}.journal"));
+    let bytes = std::fs::read(&path).expect("journal");
+    let next = journal::scan(&bytes, run)
+        .records
+        .last()
+        .map_or(0, |r| r.jseq + 1);
+    let mut more = Vec::new();
+    journal::encode(&mut more, next, run, Kind::Event, payload);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| f.write_all(&more))
+        .expect("append");
+}
+
+/// The closed marks in `dir`.
+fn marks_in(dir: &TestDir) -> usize {
+    std::fs::read_dir(&dir.path)
+        .expect("list")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".closed"))
+        .count()
+}
+
+/// Runs the service's marking turns ([`crate::observer::service::backfill_turn`])
+/// on `c`, idle, until `b` has none left; the lines said.
+fn backfill_all(c: &Collector, b: &mut journal::Backfill) -> Vec<String> {
+    let mut said = 0;
+    let mut lines = Vec::new();
+    while b.left() > 0 {
+        let before = b.left();
+        lines.extend(crate::observer::service::backfill_turn(c, b, &mut said));
+        assert!(b.left() < before, "an idle turn marked nothing");
+    }
+    lines
+}
+
+/// Recovery reads a marked closed journal by its `CLOSE` and `OPEN` alone,
+/// so what it reads of closed runs does not grow with their size; an
+/// unmarked closed journal (an earlier version's, or one a crash kept
+/// from its mark) is read whole and, after recovery, marked by the
+/// service's turns while idle, and the next start reads none whole
+/// (bn-2wci). Recovery itself writes no mark (review F1 of bn-2wci's
+/// Mythos review).
+#[test]
+fn recovery_reads_closed_journals_by_their_marks() {
+    let dir = tmpdir("marks-recover");
+    let n = 300;
+    let mut src = closed_runs(&dir, n, 40);
+    let mut recover = |want_whole: u64| {
+        let mut c = Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses)
+            .expect("collector");
+        journal::tests::WHOLE_READS.with(|r| r.set(0));
+        journal::tests::JOURNAL_BYTES.with(|r| r.set(0));
+        let marks = marks_in(&dir);
+        let t = Instant::now();
+        let rec = c.recover(&src, t).expect("recover");
+        let took = t.elapsed();
+        assert_eq!(rec.closed.len() as u64, n);
+        assert!(
+            rec.resumed.is_empty() && rec.epoch_lost.is_empty(),
+            "{rec:?}"
+        );
+        assert_eq!(
+            journal::tests::WHOLE_READS.with(std::cell::Cell::get),
+            want_whole
+        );
+        let bytes = journal::tests::JOURNAL_BYTES.with(std::cell::Cell::get);
+        assert_eq!(marks_in(&dir), marks, "recovery wrote marks");
+        assert_eq!(rec.to_mark.len() as u64, want_whole);
+        // The service's turns, idle once the ring was read.
+        c.poll(&mut src, t);
+        let mut b = journal::Backfill::new(rec.to_mark);
+        let lines = backfill_all(&c, &mut b);
+        assert_eq!((b.marked, b.skipped, b.failed), (want_whole, 0, 0));
+        if want_whole > 0 {
+            assert_eq!(
+                lines,
+                [format!(
+                    "playpen observer: marked {want_whole} closed journal(s); 0 no longer matched their read; 0 could not be marked"
+                )]
+            );
+        }
+        c.finish().expect("finish");
+        println!(
+            "recovery of {n} closed runs, {want_whole} read whole: {bytes} bytes of journals, {took:?}"
+        );
+        bytes
+    };
+    let marked = recover(0);
+    // Each run: its CLOSE and its OPEN, a few hundred bytes.
+    assert!(marked <= n * 400, "{marked} bytes read");
+    for i in 0..n {
+        std::fs::remove_file(closed_mark(&dir, 100 + i)).expect("unmark");
+    }
+    let whole = recover(n);
+    assert!(whole > 10 * marked, "{whole} bytes read whole");
+    for i in 0..n {
+        assert!(
+            closed_mark(&dir, 100 + i).exists(),
+            "run {} not marked",
+            100 + i
+        );
+    }
+    assert_eq!(recover(0), marked);
+    assert!(
+        !status_log(&dir).contains("CLOSED-MARK-BAD"),
+        "{}",
+        status_log(&dir)
+    );
+}
+
+/// Review F1 of bn-2wci's Mythos review: unmarked closed journals take no
+/// time from recovery's responses to lost runs. Two thousand closed
+/// journals with no mark (as an earlier build left them) and one lost run
+/// of this boot whose id sorts after theirs, with 2 s for responses: the
+/// lost run is responded to, not deferred, and recovery writes no mark
+/// (marking each would sync three times, about 5 ms each on this host's
+/// disks, 10 s in all). The service marks them after `READY=1`, while idle.
+#[test]
+fn a_lost_run_is_responded_to_in_time_past_thousands_of_unmarked_journals() {
+    use crate::observer::respond::DEFERRED;
+    use crate::observer::respond::scripted::{self, Task};
+    use std::os::unix::fs::PermissionsExt as _;
+    let n = 2000_u64;
+    let limit = Duration::from_secs(2);
+    let lost = 0xffff_ffff_0000_0001_u64;
+    let dir = tmpdir("marks-defer");
+    let (mut src, t) = lost_with_boundaries(&dir, &[(1, lost)]);
+    // Closed journals as an earlier build wrote them: no mark.
+    let close = {
+        let mut p = vec![1_u8];
+        p.extend_from_slice(&[0; 15]);
+        p
+    };
+    for i in 0..n {
+        let run = RunId(100 + i);
+        let mut bytes = Vec::new();
+        journal::encode(&mut bytes, 0, run, Kind::Event, &[7; 64]);
+        journal::encode(&mut bytes, 1, run, Kind::Close, &close);
+        let path = dir.path.join(format!("run-{run}.journal"));
+        std::fs::write(&path, &bytes).expect("a journal");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let boot = Some(a_boundary().boot);
+    let mut c = Collector::new(
+        EPOCH ^ 0x5a5a,
+        journals(&dir),
+        Config::default(),
+        &src.misses,
+    )
+    .expect("collector");
+    let mut asked = Vec::new();
+    let began = Instant::now();
+    let deadline = began + limit;
+    let rec = c
+        .recover_bounded(
+            &src,
+            t,
+            boot,
+            &|| Instant::now() >= deadline,
+            &mut |run, b| {
+                asked.push(run);
+                scripted::lines(Task::Ends, b, boot)
+            },
+        )
+        .expect("recover");
+    let took = began.elapsed();
+    println!("recovery of {n} unmarked closed journals and 1 lost run: {took:?}");
+    assert_eq!(rec.closed.len() as u64, n);
+    assert_eq!(rec.epoch_lost, [RunId(lost)]);
+    assert_eq!(asked, [RunId(lost)], "took {took:?}");
+    let step = steps(&c, lost);
+    assert!(!step.is_empty() && step != [DEFERRED], "{step:?}");
+    assert_eq!(marks_in(&dir), 0, "recovery wrote marks");
+    assert_eq!(rec.to_mark.len() as u64, n);
+    // The service marks them after READY=1: twenty here, which shows the
+    // list is good; marking all 2,000 is the bench's subject, not this
+    // test's (review N1 of bn-2wci's second Mythos review).
+    c.poll(&mut src, t);
+    let mut b = journal::Backfill::new(rec.to_mark.into_iter().take(20).collect());
+    backfill_all(&c, &mut b);
+    assert_eq!(b.marked, 20);
+    assert_eq!(marks_in(&dir), 20);
+    c.finish().expect("finish");
+}
+
+/// The service marks only while idle (review F1 of bn-2wci's Mythos
+/// review): no journal while a run is open, so no run's records wait on
+/// the marks' syncs; then one a turn. A mark `close` could not write, and
+/// one the marking could not write, are said on stderr with their count
+/// (review F8), though no status line names their runs.
+#[test]
+fn the_service_marks_while_idle_and_says_what_it_could_not_mark() {
+    let dir = tmpdir("marks-idle");
+    let n = 3;
+    let mut src = closed_runs(&dir, n, 5);
+    for i in 0..n {
+        std::fs::remove_file(closed_mark(&dir, 100 + i)).expect("unmark");
+    }
+    let t = Instant::now();
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.to_mark.len() as u64, n);
+    let mut b = journal::Backfill::new(rec.to_mark);
+    let mut said = 0;
+    // Not yet polled: the ring may be behind, so no marking (review R4 of
+    // bn-2wci's second Mythos review).
+    assert!(c.behind());
+    for _ in 0..5 {
+        assert_eq!(
+            crate::observer::service::backfill_turn(&c, &mut b, &mut said),
+            Vec::<String>::new()
+        );
+    }
+    assert_eq!(b.left() as u64, n);
+    assert_eq!(marks_in(&dir), 0);
+    // A run open: no marking.
+    register(&mut c, &mut src, 2, 8, 0);
+    c.poll(&mut src, t);
+    assert!(!c.behind());
+    for _ in 0..5 {
+        assert_eq!(
+            crate::observer::service::backfill_turn(&c, &mut b, &mut said),
+            Vec::<String>::new()
+        );
+    }
+    assert_eq!(b.left() as u64, n);
+    // Its close's mark cannot be written: counted, and said once.
+    let name: &'static str = Box::leak(format!("run-{}.closed", RunId(8)).into_boxed_str());
+    journal::tests::WHOLE_FAULT.with(|f| f.set(Some(("rename", Some(name), libc::EIO))));
+    let closure = closed(&mut c, &mut src, 2, t);
+    journal::tests::WHOLE_FAULT.with(|f| f.set(None));
+    assert!(closure.complete && !closure.marked, "{closure:?}");
+    c.poll(&mut src, t);
+    let lines = crate::observer::service::backfill_turn(&c, &mut b, &mut said);
+    assert_eq!(b.left() as u64, n - 1, "idle: one journal a turn");
+    assert_eq!(
+        lines,
+        [format!(
+            "playpen observer: 1 closed mark(s) could not be written since the start (the last: run={} Create errno {}); those journals are read whole until a start marks them",
+            RunId(8),
+            libc::EIO
+        )]
+    );
+    // The next one's mark cannot be written either.
+    let name: &'static str = Box::leak(format!("run-{}.closed", RunId(101)).into_boxed_str());
+    journal::tests::WHOLE_FAULT.with(|f| f.set(Some(("create", Some(name), libc::ENOSPC))));
+    let lines = crate::observer::service::backfill_turn(&c, &mut b, &mut said);
+    journal::tests::WHOLE_FAULT.with(|f| f.set(None));
+    assert!(lines.is_empty(), "{lines:?}");
+    let lines = crate::observer::service::backfill_turn(&c, &mut b, &mut said);
+    assert_eq!(b.left(), 0);
+    assert_eq!(
+        lines,
+        [format!(
+            "playpen observer: marked 2 closed journal(s); 0 no longer matched their read; 1 could not be marked (the last: run={} Create errno {}); those are read whole until a start marks them",
+            RunId(101),
+            libc::ENOSPC
+        )]
+    );
+    assert!(closed_mark(&dir, 100).exists() && closed_mark(&dir, 102).exists());
+    assert!(!closed_mark(&dir, 101).exists() && !closed_mark(&dir, 8).exists());
+    assert!(named(&dir, 8).is_empty() && named(&dir, 101).is_empty());
+    c.finish().expect("finish");
+}
+
+/// Review F2 of bn-2wci's Mythos review: the gate's entry bound holds
+/// 100,000 closed runs as the service leaves them, each with every file a
+/// closed run keeps (its journal, its registration and its mark). Real
+/// closed runs pass a bound of their files, and past it the refusal does
+/// not say a start helps: a start adds marks, never removes entries.
+#[test]
+fn the_gates_entry_bound_counts_each_closed_runs_files() {
+    use crate::observer::install::{
+        FILES_PER_CLOSED_RUN, MAX_JOURNAL_DIR_ENTRIES, MAX_JOURNAL_DIR_RUNS, open_runs_within,
+    };
+    let dir = tmpdir("marks-entries");
+    let n = 40_usize;
+    drop(closed_runs(&dir, n as u64, 2));
+    let names: Vec<String> = std::fs::read_dir(&dir.path)
+        .expect("list")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let of_run = |id: u64| {
+        let prefix = format!("run-{}.", RunId(id));
+        names.iter().filter(|n| n.starts_with(&prefix)).count()
+    };
+    for i in 0..n as u64 {
+        assert_eq!(of_run(100 + i), FILES_PER_CLOSED_RUN, "{names:?}");
+    }
+    // The closed runs the gate lists, at the files a real one keeps.
+    let files = of_run(100);
+    assert!(
+        MAX_JOURNAL_DIR_ENTRIES / files >= MAX_JOURNAL_DIR_RUNS.max(100_000),
+        "{MAX_JOURNAL_DIR_ENTRIES} entries hold {} closed runs of {files} files",
+        MAX_JOURNAL_DIR_ENTRIES / files
+    );
+    let others = names.len() - n * FILES_PER_CLOSED_RUN;
+    let euid = nix::unistd::geteuid().as_raw();
+    let max = n * FILES_PER_CLOSED_RUN + others;
+    let open = open_runs_within(&dir.path, euid, max, 1 << 30).expect("within the bound");
+    assert!(open.is_empty(), "{open:?}");
+    let e = open_runs_within(&dir.path, euid, max - 1, 1 << 30).expect_err("past the bound");
+    let e = e.to_string();
+    assert!(e.contains(&format!("more than {} entries", max - 1)), "{e}");
+    assert!(
+        e.contains("A start of the service does not lower that"),
+        "{e}"
+    );
+    assert!(!e.contains("systemctl start"), "{e}");
+}
+
+/// Plant: a mark is no proof of a close for recovery. A run left open
+/// with a mark at its last record, and a closed run whose `CLOSE` is gone
+/// from the disk after its mark (what a mark written before the `CLOSE`'s
+/// sync leaves after a crash), are resumed as runs with no `CLOSE`, and
+/// made `EPOCHLOST` in a new epoch; a `CLOSED-MARK-BAD` line names each,
+/// and each reads incomplete (bn-2wci).
+#[test]
+fn a_mark_without_a_close_never_closes_the_run_in_recovery() {
+    for new_epoch in [false, true] {
+        let dir = tmpdir(if new_epoch {
+            "marks-bad-lost"
+        } else {
+            "marks-bad"
+        });
+        let mut src = Fake::default();
+        // Run 11, left open with its records on disk.
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        let t = Instant::now();
+        src.writes(1, 3);
+        c.poll(&mut src, t);
+        // Run 22, closed and marked, its CLOSE then cut from the disk.
+        register(&mut c, &mut src, 2, 22, 0);
+        src.writes(2, 3);
+        c.poll(&mut src, t);
+        assert!(closed(&mut c, &mut src, 2, t).marked);
+        c.finish().expect("finish");
+        // A last record as long as a CLOSE can be, so the mark's parser
+        // takes it and only the CLOSE check refuses it (review F5 of
+        // bn-2wci's Mythos review).
+        append_event(&dir, 11, &[0; 16]);
+        plant_mark(&dir, 11);
+        let path = dir.path.join(format!("run-{}.journal", RunId(22)));
+        let bytes = std::fs::read(&path).expect("journal 22");
+        let s = journal::scan(&bytes, RunId(22));
+        let last = s.records.last().expect("records");
+        assert_eq!(last.kind, Kind::Close);
+        let cut = bytes.len() - journal::record_len(last.payload.len());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(cut as u64))
+            .expect("cut the CLOSE");
+        assert!(closed_mark(&dir, 22).exists());
+        let epoch = if new_epoch { EPOCH ^ 0x5a5a } else { EPOCH };
+        let src = Fake {
+            other_epoch: new_epoch.then_some(epoch),
+            counters: src.counters.clone(),
+            ..Fake::default()
+        };
+        let mut c = Collector::new(epoch, journals(&dir), Config::default(), &src.misses)
+            .expect("collector");
+        let rec = c.recover(&src, t).expect("recover");
+        assert!(rec.closed.is_empty(), "{rec:?}");
+        if new_epoch {
+            assert_eq!(rec.epoch_lost, [RunId(11), RunId(22)], "{rec:?}");
+        } else {
+            assert_eq!(rec.resumed, [RunId(11), RunId(22)], "{rec:?}");
+        }
+        for id in [11, 22] {
+            assert!(
+                named(&dir, id)
+                    .iter()
+                    .any(|l| l.starts_with(&format!("CLOSED-MARK-BAD run={} why=", RunId(id)))),
+                "{:?}",
+                named(&dir, id)
+            );
+            // The mark stays, as evidence.
+            assert!(closed_mark(&dir, id).exists());
+        }
+        c.finish().expect("finish");
+        for id in [11, 22] {
+            assert_eq!(class_of(&dir, id), Class::Incomplete);
+        }
+    }
+}
+
+/// A journal damaged before its `CLOSE`, after the `CLOSE` was synced and
+/// marked (bn-2wci): recovery takes the run as closed by its mark, where
+/// a whole read would stop at the damage and resume the run. The run was
+/// closed; the damage is not hidden, because the evaluator reads the
+/// journal whole and the run reads incomplete.
+#[test]
+fn damage_before_a_marked_close_is_not_a_resume_and_reads_incomplete() {
+    let dir = tmpdir("marks-damaged");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 33);
+    let t = Instant::now();
+    src.writes(1, 3);
+    c.poll(&mut src, t);
+    assert!(closed(&mut c, &mut src, 1, t).marked);
+    c.finish().expect("finish");
+    let path = dir.path.join(format!("run-{}.journal", RunId(33)));
+    let mut bytes = std::fs::read(&path).expect("journal 33");
+    let s = journal::scan(&bytes, RunId(33));
+    assert!(s.records.len() >= 3, "{:?}", s.records.len());
+    // A payload byte of the second record: its CRC no longer matches.
+    let second = journal::record_len(s.records[0].payload.len()) + 32;
+    bytes[second] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("damage");
+    let damaged = journal::scan(&bytes, RunId(33));
+    assert!(damaged.defect.is_some(), "the damage is a defect");
+    assert!(
+        damaged
+            .records
+            .last()
+            .and_then(journal::Record::close)
+            .is_none()
+    );
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.closed, [RunId(33)], "{rec:?}");
+    assert!(
+        rec.resumed.is_empty() && rec.epoch_lost.is_empty(),
+        "{rec:?}"
+    );
+    c.finish().expect("finish");
+    assert_eq!(
+        std::fs::read(&path).expect("journal 33"),
+        bytes,
+        "nothing appended"
+    );
+    assert_eq!(class_of(&dir, 33), Class::Incomplete);
+}
+
+/// Bench (bn-2wci): the open-run gate and recovery over thousands of
+/// closed journals, with their marks and read whole, for two journal
+/// sizes. Each run is written by the journals as the service writes it
+/// (registration, `OPEN`, events, `CLOSE`, mark). The journals are under
+/// /var/tmp and stay in the page cache, so the whole reads here are the
+/// fastest they can be. Prints one line per case; asserts only what the
+/// unit tests assert.
+#[test]
+#[ignore = "a bench: up to 1 GiB of journals under /var/tmp; run by hand"]
+fn bench_the_gate_and_recovery_over_thousands_of_closed_journals() {
+    let euid = nix::unistd::geteuid().as_raw();
+    let payload = vec![0x5a_u8; 1024];
+    // The least and the middle of `k` timings of `f`.
+    let timed = |k: usize, f: &mut dyn FnMut() -> Duration| {
+        let mut v: Vec<Duration> = (0..k).map(|_| f()).collect();
+        v.sort_unstable();
+        (v[0], v[k / 2])
+    };
+    for (n, events) in [(1000_u64, 7_u64), (1000, 255), (4000, 7), (4000, 255)] {
+        let dir = tmpdir(&format!("bench-{n}-{events}"));
+        let mut j = journals(&dir);
+        let src = Fake::default();
+        for i in 0..n {
+            let run = RunId(0x1000 + i);
+            let reg = Registration {
+                run,
+                epoch: EPOCH,
+                slot: 1,
+                role: Role::Run,
+                holder: holder(1),
+                start: i,
+                pidns: None,
+                state: State::Ended,
+            };
+            j.put_registration(run, &reg.encode()).expect("register");
+            j.create(run).expect("create");
+            let open = Open {
+                epoch: EPOCH,
+                slot: 1,
+                role: Role::Run,
+                misses: 0,
+                counters: counters(i, 1),
+            };
+            j.append(run, Kind::Open, &open.encode()).expect("open");
+            for _ in 0..events {
+                j.append(run, Kind::Event, &payload).expect("event");
+            }
+            let detail = close_detail(EPOCH, i + 1, 0, 0, 0, true);
+            assert!(j.close(run, true, detail.as_bytes()).expect("close").marked);
+        }
+        j.finish().expect("finish");
+        let total: u64 = std::fs::read_dir(&dir.path)
+            .expect("list")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".journal"))
+            .map(|e| e.metadata().map_or(0, |m| m.len()))
+            .sum();
+        let gate = || {
+            journal::tests::JOURNAL_BYTES.with(|r| r.set(0));
+            let t = Instant::now();
+            let open = crate::observer::install::open_runs(&dir.path, euid).expect("gate");
+            assert!(open.is_empty(), "{open:?}");
+            (
+                t.elapsed(),
+                journal::tests::JOURNAL_BYTES.with(std::cell::Cell::get),
+            )
+        };
+        // Recovery's time, its whole reads and bytes, and the time the
+        // service's idle turns then take to mark what it read whole.
+        let recover = || {
+            let mut c = Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses)
+                .expect("collector");
+            journal::tests::WHOLE_READS.with(|r| r.set(0));
+            journal::tests::JOURNAL_BYTES.with(|r| r.set(0));
+            let t = Instant::now();
+            let rec = c.recover(&src, t).expect("recover");
+            let took = t.elapsed();
+            assert_eq!(rec.closed.len() as u64, n);
+            let whole = journal::tests::WHOLE_READS.with(std::cell::Cell::get);
+            let bytes = journal::tests::JOURNAL_BYTES.with(std::cell::Cell::get);
+            assert_eq!(rec.to_mark.len() as u64, whole);
+            let mut b = journal::Backfill::new(rec.to_mark);
+            let t = Instant::now();
+            while b.step(c.journals()) {}
+            let marking = t.elapsed();
+            assert_eq!(b.marked, whole);
+            c.finish().expect("finish");
+            (took, whole, bytes, marking)
+        };
+        let (_, g_bytes) = gate();
+        let g_marked = timed(5, &mut || gate().0);
+        let (_, r_whole, r_bytes, _) = recover();
+        assert_eq!(r_whole, 0);
+        let r_marked = timed(5, &mut || recover().0);
+        for i in 0..n {
+            std::fs::remove_file(closed_mark(&dir, 0x1000 + i)).expect("unmark");
+        }
+        let g_unmarked = timed(5, &mut || gate().0);
+        // The first start after the marks went: every journal read whole
+        // by recovery, then synced and marked by the service's turns.
+        let (r_unmarked, r_whole_unmarked, r_bytes_unmarked, marking) = recover();
+        assert_eq!(r_whole_unmarked, n);
+        let (_, r_whole_again, _, _) = recover();
+        assert_eq!(r_whole_again, 0);
+        println!(
+            "BENCH n={n} mean journal={}B total={total}B | gate (least, middle of 5): marked {:?}, {:?} ({g_bytes}B of journals read), unmarked {:?}, {:?} ({total}B) | recovery: marked {:?}, {:?} (0 whole, {r_bytes}B), first start unmarked {r_unmarked:?} ({r_whole_unmarked} whole, {r_bytes_unmarked}B), then marking them after READY {marking:?}",
+            total / n,
+            g_marked.0,
+            g_marked.1,
+            g_unmarked.0,
+            g_unmarked.1,
+            r_marked.0,
+            r_marked.1,
+        );
+    }
+}
+
+/// Review R3 of bn-2wci's second Mythos review (its probe): the marking
+/// after READY never marks a journal
+/// that is not closed. Three closed runs with no mark, a journal with no
+/// CLOSE, one whose CLOSE has a torn tail after it, one with a whole
+/// record after its CLOSE, and a closed one with a bad mark: only the
+/// three get marks, and the gate still counts the open ones open.
+#[test]
+fn idle_marking_marks_only_closed_journals() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tmpdir("marks-only-closed");
+    let mut src = closed_runs(&dir, 4, 5);
+    for i in 0..3 {
+        std::fs::remove_file(closed_mark(&dir, 100 + i)).expect("unmark");
+    }
+    // Run 103: closed, its mark made bad (another length).
+    let run = RunId(103);
+    let bad = format!("PPCLS1 run={run} len=9999 at=9951 jseq=1\n");
+    std::fs::write(closed_mark(&dir, 103), &bad).expect("bad mark");
+    let close = {
+        let mut p = vec![1_u8];
+        p.extend_from_slice(&[0; 15]);
+        p
+    };
+    let put = |id: u64, bytes: &[u8]| {
+        let path = dir.path.join(format!("run-{}.journal", RunId(id)));
+        std::fs::write(&path, bytes).expect("a journal");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    };
+    // 500: no CLOSE. 501: CLOSE and a torn tail. 502: CLOSE and a record.
+    let mut b500 = Vec::new();
+    journal::encode(&mut b500, 0, RunId(500), Kind::Event, &[7; 64]);
+    journal::encode(&mut b500, 1, RunId(500), Kind::Event, &[0; 16]);
+    put(500, &b500);
+    let mut b501 = Vec::new();
+    journal::encode(&mut b501, 0, RunId(501), Kind::Event, &[7; 64]);
+    journal::encode(&mut b501, 1, RunId(501), Kind::Close, &close);
+    b501.extend_from_slice(&[0x50; 5]);
+    put(501, &b501);
+    let mut b502 = Vec::new();
+    journal::encode(&mut b502, 0, RunId(502), Kind::Event, &[7; 64]);
+    journal::encode(&mut b502, 1, RunId(502), Kind::Close, &close);
+    journal::encode(&mut b502, 2, RunId(502), Kind::Event, &[0; 16]);
+    put(502, &b502);
+
+    let t = Instant::now();
+    let mut c = Collector::new(
+        EPOCH ^ 0x5a5a,
+        journals(&dir),
+        Config::default(),
+        &src.misses,
+    )
+    .expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    let mut listed: Vec<u64> = rec.to_mark.iter().map(|m| m.run.0).collect();
+    listed.sort_unstable();
+    assert_eq!(listed, [100, 101, 102], "{rec:?}");
+    c.poll(&mut src, t);
+    let mut b = journal::Backfill::new(rec.to_mark);
+    let mut said = 0;
+    let mut turns = 0;
+    while b.left() > 0 && turns < 100 {
+        let _ = crate::observer::service::backfill_turn(&c, &mut b, &mut said);
+        turns += 1;
+    }
+    println!(
+        "marked={} skipped={} failed={} turns={turns}",
+        b.marked, b.skipped, b.failed
+    );
+    for id in [500_u64, 501, 502] {
+        assert!(!closed_mark(&dir, id).exists(), "run {id} got a mark");
+    }
+    assert_eq!(
+        std::fs::read_to_string(closed_mark(&dir, 103)).expect("mark"),
+        bad,
+        "the bad mark was rewritten"
+    );
+    for id in [100_u64, 101, 102] {
+        assert!(closed_mark(&dir, id).exists(), "run {id} has no mark");
+    }
+    let _ = c.finish();
+    let euid = nix::unistd::geteuid().as_raw();
+    let open = crate::observer::install::open_runs_within(&dir.path, euid, 100_000, 1 << 30)
+        .expect("gate");
+    let ids: Vec<u64> = open.iter().map(|o| o.run.0).collect();
+    println!("gate open: {open:?}");
+    for id in [500_u64, 502, 103] {
+        assert!(
+            ids.contains(&id),
+            "run {id} is not open at the gate: {ids:?}"
+        );
+    }
+    for id in [100_u64, 101, 102] {
+        assert!(!ids.contains(&id), "run {id} is open at the gate: {ids:?}");
+    }
+}
+
+/// Review R2 of bn-2wci's second Mythos review (its probe): a journal
+/// that changed between recovery's read
+/// and its turn to be marked gets no mark: grown, cut, gone, or a link.
+#[test]
+fn a_journal_changed_since_its_read_is_not_marked() {
+    use std::io::Write as _;
+    let dir = tmpdir("marks-changed");
+    let mut src = closed_runs(&dir, 5, 5);
+    for i in 0..5 {
+        std::fs::remove_file(closed_mark(&dir, 100 + i)).expect("unmark");
+    }
+    let t = Instant::now();
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let rec = c.recover(&src, t).expect("recover");
+    assert_eq!(rec.to_mark.len(), 5);
+    c.poll(&mut src, t);
+    let path = |id: u64| dir.path.join(format!("run-{}.journal", RunId(id)));
+    // 100 grows by a whole record, 101 is cut, 102 is gone, 103 is a link
+    // to 104's journal (closed, of another run).
+    append_event(&dir, 100, &[0; 16]);
+    let len = std::fs::metadata(path(101)).expect("len").len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path(101))
+        .and_then(|f| f.set_len(len - 8))
+        .expect("cut");
+    std::fs::remove_file(path(102)).expect("gone");
+    std::fs::remove_file(path(103)).expect("gone");
+    std::os::unix::fs::symlink(path(104), path(103)).expect("link");
+    let _ = std::io::stdout().flush();
+    let mut b = journal::Backfill::new(rec.to_mark);
+    let lines = backfill_all(&c, &mut b);
+    println!("{lines:?} last={:?}", b.last_failure);
+    assert_eq!((b.marked, b.skipped, b.failed), (1, 2, 2), "{lines:?}");
+    for id in [100_u64, 101, 102, 103] {
+        assert!(!closed_mark(&dir, id).exists(), "run {id} got a mark");
+    }
+    assert!(closed_mark(&dir, 104).exists());
+    let _ = c.finish();
 }
