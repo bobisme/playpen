@@ -2603,6 +2603,76 @@ fn evidence_roots_dedicated(cfg: &Config) -> Result<(), Failed> {
     })
 }
 
+/// Why a move from the installed configuration `old` to `draft` that
+/// keeps the journals and moves the status log is refused: the old log,
+/// which names their runs, would stay behind (review: N2 of bn-24co).
+/// `None` for any other move, and when no status log there holds a line.
+fn status_log_parted(old: &Config, draft: &Config) -> Option<String> {
+    if old.state_dir != draft.state_dir || old.status_dir == draft.status_dir {
+        return None;
+    }
+    let log = STATUS_LOGS
+        .iter()
+        .map(|f| old.status_dir.join(f))
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.len() > 0))?;
+    Some(format!(
+        "the journals stay in {} and the status log would move from {} to {}: {} names their runs, and would be parted from them. Move both (give --state-dir too: the journals then stay with that log in the old directories), or keep --status-dir {}; nothing was changed",
+        old.state_dir.display(),
+        old.status_dir.display(),
+        draft.status_dir.display(),
+        log.display(),
+        old.status_dir.display()
+    ))
+}
+
+/// Why a move from the installed configuration `old` to `draft` that
+/// keeps the status log and moves the journals is refused, as
+/// [`status_log_parted`] refuses the other way (bn-232i): the old journals,
+/// probe journals and verdicts would stay behind, apart from the status log
+/// that names their runs, which would go on with the new state directory.
+/// `None` for any other move, and when the old state directory holds no
+/// file of a run (a service never ran on it): nothing but the journal
+/// directories' reserves ([`journal::RESERVE`]) and the probe's target
+/// ([`service::PROBE_TARGET`]), which every start makes, in
+/// [`STATE_DIRS`]. Any other file there counts as a run's, and a
+/// directory of those that cannot be listed (but is not missing) refuses
+/// too: what it holds is not known.
+fn journals_parted(old: &Config, draft: &Config) -> Option<String> {
+    if old.status_dir != draft.status_dir || old.state_dir == draft.state_dir {
+        return None;
+    }
+    let what = STATE_DIRS.iter().find_map(|d| {
+        let dir = old.state_dir.join(d);
+        let unlisted = |e: io::Error| Some(format!("{} (it cannot be listed: {e})", dir.display()));
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+            Err(e) => return unlisted(e),
+        };
+        for e in entries {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => return unlisted(e),
+            };
+            let name = e.file_name();
+            let made_by_every_start = (*d != "reports" && name == journal::RESERVE)
+                || (*d == "probe" && name == service::PROBE_TARGET);
+            if !made_by_every_start {
+                return Some(e.path().display().to_string());
+            }
+        }
+        None
+    })?;
+    Some(format!(
+        "the status log stays in {} and the journals would move from {} to {}: {what} is of a run the status log in {} names, and would be parted from it. Move both (give --status-dir too: the status log then stays with those journals in the old directories), or keep --state-dir {}; nothing was changed",
+        old.status_dir.display(),
+        old.state_dir.display(),
+        draft.state_dir.display(),
+        old.status_dir.display(),
+        old.state_dir.display()
+    ))
+}
+
 /// Refuses an install that would move the journals or the status log
 /// (other `--state-dir` or `--status-dir` than the installed
 /// configuration's) unless no service runs and no journal in the old
@@ -2620,7 +2690,9 @@ fn evidence_roots_dedicated(cfg: &Config) -> Result<(), Failed> {
 /// place of one that is not mounted, and the service would start on it.
 /// The installed evidence ID is returned with the lock, for the new state
 /// directory, unless both roots move: the new pair is then given an ID of
-/// its own.
+/// its own. A move of one root alone is refused when it would part the
+/// journals from the status log that names their runs
+/// ([`status_log_parted`], [`journals_parted`]).
 fn evidence_stays_reconciled(
     draft: &Config,
 ) -> Result<(Option<InstanceLock>, Option<String>), Failed> {
@@ -2652,27 +2724,18 @@ fn evidence_stays_reconciled(
     }
     let lock = service::take_lock().map_err(|e| stop_first(e.message))?;
     let id = evidence_present(&old)?;
-    // The journals stay and the status log would move: the old log, which
-    // names their runs, would stay behind (review: N2 of bn-24co).
-    if old.state_dir == draft.state_dir
-        && let Some(log) = STATUS_LOGS
-            .iter()
-            .map(|f| old.status_dir.join(f))
-            .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.len() > 0))
-    {
-        return Err(refused(format!(
-            "the journals stay in {} and the status log would move from {} to {}: {} names their runs, and would be parted from them. Move both (give --state-dir too: the journals then stay with that log in the old directories), or keep --status-dir {}; nothing was changed",
-            old.state_dir.display(),
-            old.status_dir.display(),
-            draft.status_dir.display(),
-            log.display(),
-            old.status_dir.display()
-        )));
+    if let Some(why) = status_log_parted(&old, draft) {
+        return Err(refused(why));
     }
     let dir = old.journal_dir();
     let open =
         open_runs(&dir, old.service_uid).map_err(|e| refused(format!("{}: {e}", dir.display())))?;
     if open.is_empty() {
+        // Checked once no run is open: the refusal of an open run names
+        // the run and its repair.
+        if let Some(why) = journals_parted(&old, draft) {
+            return Err(refused(why));
+        }
         // A move of both roots makes a new pair, with an evidence ID of its
         // own ([`evidence_id_for`] with no installed ID): the old pair keeps
         // its ID, so no later install joins the old journals to the new

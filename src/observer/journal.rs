@@ -1527,7 +1527,7 @@ pub fn registration_at(dir: &File, run: RunId, euid: u32) -> io::Result<Option<V
 }
 
 /// The reserve file's name in the journal directory.
-const RESERVE: &str = "reserve";
+pub const RESERVE: &str = "reserve";
 
 fn journal_name(run: RunId) -> String {
     format!("run-{run}.journal")

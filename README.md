@@ -1199,7 +1199,9 @@ says to run `observer uninstall`, which removes what it made.
 Install keeps each status log with the journals of its runs. A move of
 the status directory alone (`--status-dir` without `--state-dir`), away
 from a status log that names runs, is refused: move both, or neither.
-So is an install whose status directory is not the one beside the
+So is a move of the state directory alone (`--state-dir` without
+`--status-dir`) away from journals, probe journals or verdicts; a state
+directory no service ran on holds none, and may move alone. So is an install whose status directory is not the one beside the
 journals an earlier install left (it has no evidence ID), or whose two
 directories hold two installs' evidence IDs. A move of both gives the new
 pair an evidence ID of its own, so a later install that puts the old

@@ -1117,6 +1117,144 @@ fn a_journal_that_is_not_a_small_regular_file_is_open_and_unreadable() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A move of one evidence root alone is refused when it would part
+/// journals from the status log that names their runs: the status
+/// directory alone, away from a status log that holds a line (review: N2
+/// of bn-24co), and the state directory alone, away from a journal, a
+/// probe journal or a verdict (bn-232i). A move of both, a move of a
+/// state directory no service ran on, and a move away from an empty log
+/// go through.
+#[test]
+fn a_move_of_one_root_alone_is_refused_when_it_parts_journals_from_their_log() {
+    let d = scratch("parted");
+    let mut old = sample();
+    old.state_dir = d.join("state");
+    old.status_dir = d.join("status");
+    for sub in STATE_DIRS {
+        std::fs::create_dir_all(old.state_dir.join(sub)).expect("mkdir");
+    }
+    std::fs::create_dir_all(&old.status_dir).expect("mkdir");
+    let state_only = Config {
+        state_dir: d.join("moved-state"),
+        ..old.clone()
+    };
+    let status_only = Config {
+        status_dir: d.join("moved-status"),
+        ..old.clone()
+    };
+    let both = Config {
+        state_dir: d.join("moved-state"),
+        status_dir: d.join("moved-status"),
+        ..old.clone()
+    };
+    let none_refused = |what: &str| {
+        for draft in [&old, &state_only, &status_only, &both] {
+            assert_eq!(journals_parted(&old, draft), None, "{what}: {draft:?}");
+            assert_eq!(status_log_parted(&old, draft), None, "{what}: {draft:?}");
+        }
+    };
+    none_refused("no service ran");
+    // What every start makes, a run or not: each journal directory's
+    // reserve and the probe's target.
+    for f in ["journal/reserve", "probe/reserve", "probe/target"] {
+        std::fs::write(old.state_dir.join(f), b"x").expect("write");
+    }
+    none_refused("a service ran no run");
+    // An empty status log names no run.
+    std::fs::write(old.status_dir.join("status.log"), b"").expect("write");
+    none_refused("an empty status log");
+    // Each kind of the state directory's evidence refuses a move of the
+    // state directory alone, and nothing else.
+    for (sub, name) in [
+        ("journal", "run-0000000000000001.journal"),
+        ("journal", "run-0000000000000001.reg"),
+        ("probe", "run-0000000000000001.journal"),
+        ("reports", "run-0000000000000001.verdict"),
+        ("reports", ".run-0000000000000001.verdict.tmp"),
+        // Only the journal directories have a reserve.
+        ("reports", "reserve"),
+        // A file of no name the service gives counts as a run's.
+        ("journal", "target"),
+    ] {
+        let p = old.state_dir.join(sub).join(name);
+        std::fs::write(&p, b"x").expect("write");
+        let why = journals_parted(&old, &state_only)
+            .unwrap_or_else(|| panic!("a move away from {} passed", p.display()));
+        for want in [
+            format!(
+                "the status log stays in {} and the journals would move from {} to {}",
+                old.status_dir.display(),
+                old.state_dir.display(),
+                state_only.state_dir.display()
+            ),
+            format!("{} is of a run", p.display()),
+            "Move both (give --status-dir too".to_owned(),
+            format!("or keep --state-dir {}", old.state_dir.display()),
+            "nothing was changed".to_owned(),
+        ] {
+            assert!(why.contains(&want), "want {want:?} in {why}");
+        }
+        for draft in [&old, &status_only, &both] {
+            assert_eq!(journals_parted(&old, draft), None, "{name}: {draft:?}");
+        }
+        std::fs::remove_file(&p).expect("rm");
+    }
+    none_refused("the evidence gone again");
+    // A status log that holds a line refuses a move of the status
+    // directory alone, and nothing else.
+    for log in STATUS_LOGS {
+        let p = old.status_dir.join(log);
+        std::fs::write(&p, b"READY\n").expect("write");
+        let why = status_log_parted(&old, &status_only)
+            .unwrap_or_else(|| panic!("a move away from {} passed", p.display()));
+        assert!(
+            why.contains(&format!("{} names their runs", p.display()))
+                && why.contains("Move both (give --state-dir too"),
+            "{why}"
+        );
+        for draft in [&old, &state_only, &both] {
+            assert_eq!(status_log_parted(&old, draft), None, "{log}: {draft:?}");
+        }
+        std::fs::write(&p, b"").expect("empty it");
+    }
+    none_refused("the logs emptied again");
+    // The state directory's directories missing: nothing to part.
+    for sub in STATE_DIRS {
+        std::fs::remove_dir_all(old.state_dir.join(sub)).expect("rm");
+    }
+    none_refused("no directories in the state directory");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A directory of the state directory that cannot be listed may hold a
+/// run's files: a move of the state directory alone is refused (bn-232i).
+/// Not as root, whom the mode does not stop.
+#[test]
+fn a_state_directory_that_cannot_be_listed_does_not_move_alone() {
+    if nix::unistd::geteuid().as_raw() == 0 {
+        return;
+    }
+    let d = scratch("parted-unlisted");
+    let mut old = sample();
+    old.state_dir = d.join("state");
+    old.status_dir = d.join("status");
+    let journal = old.state_dir.join("journal");
+    std::fs::create_dir_all(&journal).expect("mkdir");
+    let state_only = Config {
+        state_dir: d.join("moved-state"),
+        ..old.clone()
+    };
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let why = journals_parted(&old, &state_only);
+    std::fs::set_permissions(&journal, std::fs::Permissions::from_mode(0o700)).expect("chmod back");
+    let why = why.expect("an unlistable journal directory passed");
+    assert!(
+        why.contains(&format!("{} (it cannot be listed:", journal.display())),
+        "{why}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A path systemd-tmpfiles would read otherwise is refused (review: N1).
 #[test]
 fn a_path_tmpfiles_would_misread_is_refused() {
@@ -1143,13 +1281,12 @@ fn a_path_tmpfiles_would_misread_is_refused() {
 }
 
 /// A scratch directory on the disk the workspace is on, below its
-/// `target/`, not `TMPDIR`: `/tmp` is a tmpfs on many hosts, which does not
-/// give a directory made again the inode of the one removed, as ext4 does
-/// (review: R1).
+/// `target/`, not `TMPDIR`: the tests that use it set `user.` extended
+/// attributes, which a `/tmp` on tmpfs refuses on older kernels.
 ///
-/// The tests that use it hold its lock while they run, one at a time, so
-/// that none takes an inode another frees and means to get back (review:
-/// N1 of bn-3d7x).
+/// The tests that use it hold its lock while they run, one at a time
+/// (review: N1 of bn-3d7x, when one of them waited for an inode another
+/// could take; none does since bn-232i).
 fn scratch_on_disk(name: &str) -> (PathBuf, std::sync::MutexGuard<'static, ()>) {
     static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let held = DISK
@@ -1168,40 +1305,36 @@ fn scratch_on_disk(name: &str) -> (PathBuf, std::sync::MutexGuard<'static, ()>) 
 /// A token, as install's.
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
+/// Takes the mark off the directory `target`, which stays the very
+/// directory install made: the same device, inode, inode generation and
+/// birth time. That is what a directory made again in its place looks like
+/// to any identity but the mark, as ext4 gives a directory made again the
+/// inode freed (review: R1), and it needs no inode to be reused, which
+/// other activity on the filesystem can prevent (bn-232i: the test once
+/// waited in vain for it).
+fn unmarked(target: &Path, mark: Mark) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c = std::ffi::CString::new(target.as_os_str().as_bytes()).expect("a path");
+    // SAFETY: two NUL-terminated strings.
+    let r = unsafe { libc::lremovexattr(c.as_ptr(), mark.attr.as_ptr()) };
+    assert_eq!(
+        r,
+        0,
+        "remove the mark of {}: {}",
+        target.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
 /// Uninstall removes only the directories install made (review: B1, N5,
 /// R1, R4): those missing before, made marked and recorded one by one,
 /// removed deepest first when empty and still the directory made; a
 /// directory that was there before, one not empty, one made again in its
-/// place (on ext4, with the same inode), one reached through a symbolic
-/// link, one whose mark holds another token, and a malformed record are
-/// kept.
+/// place, one reached through a symbolic link, one whose mark holds
+/// another token, and a malformed record are kept.
 ///
 /// The mark is a `user.` attribute of the test's UID here: only root can
 /// set install's `trusted.` one, which `tests/guest_lifecycle.rs` uses.
-/// Removes the empty directory `target` and makes another of its name
-/// with the inode it had, as ext4 gives it. Other tests may take the freed
-/// inode first, so it is made again until it has it; one that does not in
-/// 200 tries fails the test, which then would not test R1.
-fn made_again_with_its_inode(target: &Path) {
-    use std::os::unix::fs::MetadataExt as _;
-    let ino = std::fs::symlink_metadata(target).expect("stat").ino();
-    let mut tries = 0;
-    let same = loop {
-        tries += 1;
-        std::fs::remove_dir(target).expect("rmdir");
-        std::fs::create_dir(target).expect("another directory of the name");
-        let now = std::fs::symlink_metadata(target).expect("stat").ino();
-        if now == ino || tries == 200 {
-            break now == ino;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    };
-    assert!(
-        same,
-        "in {tries} tries the directory made again did not get the removed one's inode {ino}, so this does not test R1"
-    );
-}
-
 #[test]
 fn only_the_directories_install_made_are_removed() {
     use std::os::unix::fs::MetadataExt as _;
@@ -1257,9 +1390,20 @@ fn only_the_directories_install_made_are_removed() {
     std::fs::remove_file(target.join("keep")).expect("rm");
 
     // Made again in its place: kept, and so is the one above, which is not
-    // empty then. On ext4 the new one has the old one's inode.
-    // The same inode is what this case is about (review: N1 of bn-3d7x).
-    made_again_with_its_inode(&target);
+    // empty then. First the very directory, its mark gone, so that device,
+    // inode, generation and birth time are the ones made, as on ext4 for a
+    // directory made again (review: R1, N1 of bn-3d7x); then a directory
+    // truly made again, whatever its inode.
+    let st = std::fs::symlink_metadata(&target).expect("stat");
+    unmarked(&target, mark);
+    let now = std::fs::symlink_metadata(&target).expect("stat");
+    assert_eq!((now.dev(), now.ino()), (st.dev(), st.ino()));
+    assert!(!still_made(&made[1], mark) && still_made(&made[0], mark));
+    assert!(!still_recorded(&made[1], mark) && still_recorded(&made[0], mark));
+    assert_eq!(remove_made(&made, mark), Vec::<String>::new());
+    assert!(target.is_dir());
+    std::fs::remove_dir(&target).expect("rmdir");
+    std::fs::create_dir(&target).expect("another directory of the name");
     assert!(!still_made(&made[1], mark) && still_made(&made[0], mark));
     assert_eq!(remove_made(&made, mark), Vec::<String>::new());
     assert!(target.is_dir());

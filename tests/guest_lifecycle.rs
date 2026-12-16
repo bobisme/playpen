@@ -1151,7 +1151,8 @@ fn install_fails_closed_on_subordinate_ranges_it_cannot_read() {
 
 /// A move of the journals is refused while the service runs, since it
 /// could admit a run between the check and the new configuration (review
-/// cr-1xkapb); stopped, with no journal open, the move goes through.
+/// cr-1xkapb); stopped, with no journal open and no file of a run in the
+/// state directory (bn-232i), the move goes through.
 fn moving_the_evidence_needs_a_stopped_service() {
     const MOVED: &str = "/var/lib/playpen/moved";
     put_binary(PLAYPEN);
@@ -1182,9 +1183,29 @@ fn moving_the_evidence_needs_a_stopped_service() {
     assert!(!exists(MOVED), "the refused install made {MOVED}");
     let out = systemctl(&["stop", UNIT]);
     assert!(out.status.success(), "{}", said(&out));
+    // Stopped, the move of the state directory alone is still refused
+    // while it holds the probe's journal, which the status log that stays
+    // names (bn-232i; install_keeps_each_status_log_with_its_journals).
+    // With nothing of a run there, as before any start, it goes through.
     let out = observer(&moved);
     show(&format!(
-        "install moving the journals, service stopped: {}",
+        "install moving the journals alone, service stopped: {}",
+        said(&out)
+    ));
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("would be parted from it"),
+        "{}",
+        said(&out)
+    );
+    assert!(!exists(MOVED), "the refused install made {MOVED}");
+    let probe = config().probe_dir();
+    for e in std::fs::read_dir(&probe).expect("the probe directory") {
+        std::fs::remove_file(e.expect("an entry").path()).expect("empty the probe directory");
+    }
+    let out = observer(&moved);
+    show(&format!(
+        "install moving the journals, service stopped, no run's files there: {}",
         said(&out)
     ));
     assert!(out.status.success(), "{}", said(&out));
@@ -2646,11 +2667,14 @@ const PROBE_VICTIM: &str = "/var/lib/probe-victim";
 const MOUNT_SRC: &str = "/var/lib/pp-mount-src";
 /// Another status directory.
 const N2_STATUS: &str = "/var/log/playpen/n2/observer";
+/// Another state directory.
+const N2_STATE: &str = "/var/lib/playpen/n2/observer";
 
 /// Install keeps each status log with the journals of its runs, and checks
 /// it before it changes anything (review: N2 of bn-24co): a move of the
 /// status directory alone, away from a status log that names runs, is
-/// refused; after an uninstall kept the evidence, an install with another
+/// refused, and so is a move of the state directory alone, away from the
+/// journals of runs that status log names (bn-232i); after an uninstall kept the evidence, an install with another
 /// status directory beside the kept journals is refused; and so is one
 /// whose roots hold two installs' evidence IDs. Each refusal leaves the
 /// host as it was; the installed roots go through.
@@ -2670,6 +2694,31 @@ fn install_keeps_each_status_log_with_its_journals() {
     );
     assert!(
         !exists("/var/log/playpen/n2"),
+        "the refused move made the directory"
+    );
+    // The state directory alone, away from the journals of the runs the
+    // status log that stays names (bn-232i): the probe's, here.
+    let out = observer(&["install", "--operator", "op", "--state-dir", N2_STATE]);
+    show(&format!(
+        "install moving the state directory alone: {}",
+        said(&out)
+    ));
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    for want in [
+        "the status log stays in /var/log/playpen/observer and the journals would move from /var/lib/playpen/observer to /var/lib/playpen/n2/observer: /var/lib/playpen/observer/probe/",
+        "would be parted from it. Move both (give --status-dir too",
+        "or keep --state-dir /var/lib/playpen/observer; nothing was changed",
+    ] {
+        assert!(err.contains(want), "want {want:?} in {}", said(&out));
+    }
+    assert_eq!(
+        std::fs::read(CONFIG).expect("the configuration"),
+        config_before,
+        "the refused move changed the configuration"
+    );
+    assert!(
+        !exists("/var/lib/playpen/n2"),
         "the refused move made the directory"
     );
     uninstall(&[]);
@@ -2702,7 +2751,9 @@ fn install_keeps_each_status_log_with_its_journals() {
 /// own, so that two installs cannot join the first journals to the second
 /// status log: an install that puts the first state directory beside the
 /// moved status directory is refused before any change (review: F5 of
-/// bn-mjx1, Mythos's probe L3). Moving both back goes through.
+/// bn-mjx1, Mythos's probe L3), by the evidence IDs even when the moved
+/// state directory holds no file of a run, which the state-only check
+/// (bn-232i) would refuse first. Moving both back goes through.
 fn two_moves_do_not_join_old_journals_to_a_new_status_log() {
     const S1: &str = "/var/lib/playpen/observer";
     const L1: &str = "/var/log/playpen/observer";
@@ -2730,17 +2781,30 @@ fn two_moves_do_not_join_old_journals_to_a_new_status_log() {
         "{EVIDENCE_FILE} does not hold the moved pair's ID"
     );
     let config = std::fs::read(CONFIG).expect("the configuration");
+    let first_beside_moved = [
+        "install",
+        "--operator",
+        "op",
+        "--state-dir",
+        S1,
+        "--status-dir",
+        CUSTOM_STATUS,
+    ];
+    // Against the installed configuration this moves the state directory
+    // alone, away from the moved pair's probe journal: refused for that
+    // first (bn-232i).
+    let before = footprint();
+    refused(&first_beside_moved, "would be parted from it");
+    assert_eq!(footprint(), before, "the refused install changed the host");
+    // With nothing of a run in the moved state directory, the evidence IDs
+    // still refuse it: the first state directory is another pair's.
+    let probe = Path::new(CUSTOM_STATE).join("probe");
+    for e in std::fs::read_dir(&probe).expect("the probe directory") {
+        std::fs::remove_file(e.expect("an entry").path()).expect("empty the probe directory");
+    }
     let before = footprint();
     refused(
-        &[
-            "install",
-            "--operator",
-            "op",
-            "--state-dir",
-            S1,
-            "--status-dir",
-            CUSTOM_STATUS,
-        ],
+        &first_beside_moved,
         "another install's than the installed evidence's",
     );
     assert_eq!(footprint(), before, "the refused install changed the host");
