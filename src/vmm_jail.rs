@@ -432,9 +432,12 @@ fn started(keeper: Pid, status: &OwnedFd) -> Result<Jailed, JailError> {
         }),
         (_, failed, device, checked) => {
             let failed = failed.or_else(|| {
-                checked
-                    .is_none()
-                    .then(|| err("start", "the jail's check of its restrictions did not report"))
+                checked.is_none().then(|| {
+                    err(
+                        "start",
+                        "the jail's check of its restrictions did not report",
+                    )
+                })
             });
             while waitpid(keeper, None) == Err(Errno::EINTR) {}
             Err(device.unwrap_or_else(|| {
@@ -670,7 +673,10 @@ fn self_check(entries: &[Entry], status: &OwnedFd) -> Result<(), String> {
             ),
         ));
     }
-    write_line(status, &format!("checked landlock {landlock} tunsetpersist EPERM"));
+    write_line(
+        status,
+        &format!("checked landlock {landlock} tunsetpersist EPERM"),
+    );
     Ok(())
 }
 

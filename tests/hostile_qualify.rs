@@ -1304,8 +1304,7 @@ fn assert_passes(row: &str, failures: &[String], r: &Run) {
 /// started the VMM.
 fn assert_vm_started(row: &str, r: &Run) {
     assert!(
-        r.report["hostile"]["vmm_jail_checked"].is_string()
-            && r.report["outcome"] != "not_started",
+        r.report["hostile"]["vmm_jail_checked"].is_string() && r.report["outcome"] != "not_started",
         "the plant of {row} shows nothing: its run started no VM (outcome {}, the jail's check {})\n{}",
         r.report["outcome"],
         r.report["hostile"]["vmm_jail_checked"],
@@ -1404,8 +1403,14 @@ fn test_build_plants() -> Result<Vec<String>, String> {
         .map(|n| n.trim().to_owned())
         .filter(|n| !n.is_empty())
         .collect();
-    if names.len() < 3 || !names.iter().all(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '-')) {
-        return Err(format!("the test build's list of plants is not one: {list:?}"));
+    if names.len() < 3
+        || !names
+            .iter()
+            .all(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '-'))
+    {
+        return Err(format!(
+            "the test build's list of plants is not one: {list:?}"
+        ));
     }
     Ok(names)
 }
@@ -1470,7 +1475,11 @@ fn plant_refusal_failures(exe: &Path, dir: &Path) -> Vec<String> {
             ));
         }
     }
-    println!("PLANTS: {} values tried: {}", plants.len(), plants.join(", "));
+    println!(
+        "PLANTS: {} values tried: {}",
+        plants.len(),
+        plants.join(", ")
+    );
     f
 }
 

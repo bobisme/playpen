@@ -647,6 +647,9 @@ fn qualify_help_describes_the_hostile_profile() {
         "driver.environment",
         "but for the planted cases of the hostile profile",
     ] {
-        assert!(text.contains(want), "qualify --help lacks {want:?}:\n{text}");
+        assert!(
+            text.contains(want),
+            "qualify --help lacks {want:?}:\n{text}"
+        );
     }
 }

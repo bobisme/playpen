@@ -890,7 +890,12 @@ fn playpen_environment(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> std::collections::BTreeMap<String, String> {
     vars.into_iter()
-        .map(|(n, v)| (n.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+        .map(|(n, v)| {
+            (
+                n.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
         .filter(|(n, _)| n.starts_with("PLAYPEN_"))
         .collect()
 }
@@ -1686,7 +1691,10 @@ impl BuildLock {
         let failed = |what: &str, e: std::io::Error| {
             refuse(
                 "export-failed",
-                format!("cannot {what} the build cache's lock in {}: {e}", build.display()),
+                format!(
+                    "cannot {what} the build cache's lock in {}: {e}",
+                    build.display()
+                ),
             )
         };
         std::fs::DirBuilder::new()
@@ -3074,9 +3082,9 @@ fn print_text(
 #[cfg(test)]
 mod tests {
     use super::{
-        BuildLock, CaseResult, CaseStatus, HOSTILE_ROWS, NATIVE_ROWS, Profile, RowStatus, SELECTION_CHECK,
-        TestLabel, classify, confirm_selection, profile_ok, row_descriptor, row_status, safe_path,
-        test_label,
+        BuildLock, CaseResult, CaseStatus, HOSTILE_ROWS, NATIVE_ROWS, Profile, RowStatus,
+        SELECTION_CHECK, TestLabel, classify, confirm_selection, profile_ok, row_descriptor,
+        row_status, safe_path, test_label,
     };
     use proptest::prelude::*;
     use std::path::Path;
