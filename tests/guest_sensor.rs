@@ -51,6 +51,9 @@ const MAPS: &[&str] = &[
     "guard_fown",
     "guard_allow",
     "resp",
+    "kargs",
+    "kseq",
+    "send_sk",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not
@@ -114,12 +117,8 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
     let mut ids = std::collections::BTreeMap::new();
     for spec in sensor.programs() {
         let id = sensor
-            .ebpf()
-            .program(&spec.name)
-            .expect("program")
-            .info()
-            .expect("program info")
-            .id();
+            .program_id(&spec.name)
+            .unwrap_or_else(|e| panic!("{e}"));
         ids.insert(spec.name.clone(), id);
         let pin = dir.join(format!("link-{}", spec.name));
         let link = FdLink::from(

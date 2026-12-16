@@ -3,9 +3,13 @@
 //!
 //! The sensor is `src/observer/bpf/sensor.bpf.c`, compiled by `build.rs`
 //! and embedded as [`SENSOR_OBJECT`]. Each program's ELF section names its
-//! attach point as `KIND/TARGET` (`fentry`, `fexit`, `tp_btf`, `lsm`, or
-//! `iter` for the response's task iterator, bn-1yt3);
-//! [`programs`] reads them. [`Sensor::load`] runs as root (the service's
+//! attach point as `KIND/TARGET` (`fentry`, `fexit`, `tp_btf`, `lsm`,
+//! `kprobe` or `kretprobe` for a `kprobe.multi` or `kprobe.session` program,
+//! or `iter` for the response's task iterator, bn-1yt3);
+//! [`programs`] reads them. aya 0.16 cannot load the two kprobe kinds with
+//! the attach type the kernel needs, so the loader relocates them itself
+//! from a second parse of the object, against the maps aya made, and loads
+//! and links them with `bpf(2)` (14.22). [`Sensor::load`] runs as root (the service's
 //! start, 14.17) and refuses, naming the reason, when:
 //!
 //! - it is not root;
@@ -23,12 +27,15 @@
 //! is kept as read, for the per-hook ordering of 8.8. Maps are pinned as
 //! `map-NAME` and links as `link-PROGRAM` in the pin directory.
 //!
-//! [`Sensor::recursion_misses`] reads each tracing program's recursion-miss
-//! count from `bpf_prog_info`; any increase is loss (14.13).
+//! [`Sensor::recursion_misses`] reads each tracing or kprobe program's
+//! recursion-miss count from `bpf_prog_info`, and for a kprobe program also
+//! its link's `missed`; any increase is loss (14.13, 14.22).
 
+use std::collections::HashSet;
+use std::ffi::CString;
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
@@ -65,6 +72,12 @@ pub enum Kind {
     /// `iter/TYPE`: an iterator the service runs (`iter/task`, the
     /// response's walk, bn-1yt3). It hooks nothing.
     Iter,
+    /// `kprobe/FUNCTION`: a `kprobe.multi` program at the function's entry
+    /// (`BPF_TRACE_KPROBE_MULTI`), which a preemption cannot hold (14.22).
+    KProbe,
+    /// `kretprobe/FUNCTION`: a `kprobe.session` program, run at the entry
+    /// and the return of each call (`BPF_TRACE_KPROBE_SESSION`).
+    KSession,
 }
 
 impl Kind {
@@ -75,6 +88,8 @@ impl Kind {
             "tp_btf" => Some(Self::TpBtf),
             "lsm" => Some(Self::Lsm),
             "iter" => Some(Self::Iter),
+            "kprobe" => Some(Self::KProbe),
+            "kretprobe" => Some(Self::KSession),
             _ => None,
         }
     }
@@ -88,15 +103,25 @@ impl Kind {
             Self::TpBtf => "tp_btf",
             Self::Lsm => "lsm",
             Self::Iter => "iter",
+            Self::KProbe => "kprobe",
+            Self::KSession => "kretprobe",
         }
     }
 
-    /// A tracing program, which the kernel's recursion guard can skip
-    /// (14.13); LSM programs are not guarded, and an iterator runs only
-    /// when the service reads it.
+    /// A program the kernel can skip and counts in its `recursion_misses`:
+    /// a tracing program under preemption (14.13), a kprobe program when
+    /// the CPU's `bpf_prog_active` is up (it nests in an interrupt's, or a
+    /// preempted BPF map system call holds it, 14.22). LSM programs are not
+    /// guarded, and an iterator runs only when the service reads it.
     #[must_use]
     pub const fn is_tracing(self) -> bool {
         !matches!(self, Self::Lsm | Self::Iter)
+    }
+
+    /// A kprobe program, which the loader relocates, loads and links itself.
+    #[must_use]
+    pub const fn is_kprobe(self) -> bool {
+        matches!(self, Self::KProbe | Self::KSession)
     }
 }
 
@@ -240,7 +265,7 @@ pub fn programs(object: &[u8]) -> Result<Vec<ProgramSpec>, LoadError> {
             .filter(|(_, t)| !t.is_empty());
         let Some((kind, target)) = parsed else {
             return Err(LoadError::Object(format!(
-                "program {name} is in section {section}, not fentry/, fexit/, tp_btf/, lsm/ or iter/ with a target"
+                "program {name} is in section {section}, not fentry/, fexit/, tp_btf/, lsm/, kprobe/, kretprobe/ or iter/ with a target"
             )));
         };
         found.push(ProgramSpec {
@@ -285,7 +310,8 @@ pub struct Misses {
     pub name: String,
     /// Its kernel program ID.
     pub id: u32,
-    /// `bpf_prog_info.recursion_misses`: times the kernel skipped it.
+    /// Times the kernel skipped it: `bpf_prog_info.recursion_misses`, and
+    /// for a kprobe program also its link's `missed` (fprobe's own skips).
     pub misses: u64,
 }
 
@@ -309,6 +335,7 @@ impl Misses {
 /// A loaded sensor: every program attached, maps and links pinned.
 pub struct Sensor {
     ebpf: Ebpf,
+    kprobes: Vec<KprobeProgram>,
     epoch: u64,
     lsm_order: Vec<String>,
     programs: Vec<ProgramSpec>,
@@ -370,21 +397,23 @@ impl Sensor {
         }
         set_epoch(&mut ebpf, epoch)?;
         let mut links = Vec::with_capacity(specs.len());
-        for spec in &specs {
+        for spec in specs.iter().filter(|s| !s.kind.is_kprobe()) {
             let link = attach(&mut ebpf, spec, &btf).map_err(|error| LoadError::Program {
                 name: spec.name.clone(),
                 section: spec.section(),
                 error,
             })?;
-            links.push(link);
+            links.push((spec.name.clone(), link));
         }
+        let kprobes = attach_kprobes(object, &ebpf, &btf, &specs)?;
         make_pin_dir(pin_dir)?;
-        if let Err(e) = pin_all(&ebpf, &specs, links, pin_dir) {
+        if let Err(e) = pin_all(&ebpf, links, &kprobes, pin_dir) {
             remove_pins(pin_dir);
             return Err(e);
         }
         Ok(Self {
             ebpf,
+            kprobes,
             epoch,
             lsm_order,
             programs: specs,
@@ -427,6 +456,29 @@ impl Sensor {
         &mut self.ebpf
     }
 
+    /// The kernel's ID of a program of the sensor.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::Info`] when there is no such program, or its
+    /// information cannot be read.
+    pub fn program_id(&self, name: &str) -> Result<u32, LoadError> {
+        let info_err = |error: String| LoadError::Info {
+            name: name.to_owned(),
+            error,
+        };
+        if let Some(k) = self.kprobes.iter().find(|k| k.name == name) {
+            return prog_info(k.prog.as_raw_fd())
+                .map(|i| i.id)
+                .map_err(|e| info_err(e.to_string()));
+        }
+        let program = self
+            .ebpf
+            .program(name)
+            .ok_or_else(|| info_err("not in the object".to_owned()))?;
+        Ok(program.info().map_err(|e| info_err(chain(&e)))?.id())
+    }
+
     /// The recursion-miss count of every tracing program, read from its
     /// `bpf_prog_info`.
     ///
@@ -442,6 +494,34 @@ impl Sensor {
                 name: spec.name.clone(),
                 error,
             };
+            if spec.kind.is_kprobe() {
+                let k = self
+                    .kprobes
+                    .iter()
+                    .find(|k| k.name == spec.name)
+                    .ok_or_else(|| info_err("not loaded".to_owned()))?;
+                let info = prog_info(k.prog.as_raw_fd()).map_err(|e| info_err(e.to_string()))?;
+                if info.id != k.id || info.prog_type != BPF_PROG_TYPE_KPROBE {
+                    return Err(info_err(format!(
+                        "bpf_prog_info gave ID {} and type {}, expected ID {} and type {BPF_PROG_TYPE_KPROBE}",
+                        info.id, info.prog_type, k.id
+                    )));
+                }
+                let link =
+                    kprobe_link_info(k.link.as_raw_fd()).map_err(|e| info_err(e.to_string()))?;
+                if link.prog_id != k.id || link.link_type != BPF_LINK_TYPE_KPROBE_MULTI {
+                    return Err(info_err(format!(
+                        "bpf_link_info gave program {} and type {}, expected {} and type {BPF_LINK_TYPE_KPROBE_MULTI}",
+                        link.prog_id, link.link_type, k.id
+                    )));
+                }
+                out.push(Misses {
+                    name: spec.name.clone(),
+                    id: k.id,
+                    misses: info.recursion_misses.saturating_add(link.missed),
+                });
+                continue;
+            }
             let program = self
                 .ebpf
                 .program(&spec.name)
@@ -557,6 +637,369 @@ fn attach(ebpf: &mut Ebpf, spec: &ProgramSpec, btf: &Btf) -> Result<FdLink, Stri
     }
 }
 
+/// A kprobe program the loader loaded and linked itself (14.22).
+struct KprobeProgram {
+    name: String,
+    id: u32,
+    prog: OwnedFd,
+    link: OwnedFd,
+}
+
+/// `BPF_TRACE_KPROBE_MULTI`.
+const BPF_TRACE_KPROBE_MULTI: u32 = 42;
+/// `BPF_TRACE_KPROBE_SESSION`.
+const BPF_TRACE_KPROBE_SESSION: u32 = 56;
+/// `BPF_PROG_LOAD`.
+const BPF_PROG_LOAD: libc::c_long = 5;
+/// `BPF_OBJ_PIN`.
+const BPF_OBJ_PIN: libc::c_long = 6;
+/// `BPF_LINK_CREATE`.
+const BPF_LINK_CREATE: libc::c_long = 28;
+
+/// Loads and links every kprobe program of `specs`. aya 0.16 parses their
+/// sections (`kprobe/`, `kretprobe/`) but loads a kprobe program with no
+/// expected attach type, and the kernel links a program as `kprobe.multi`
+/// or `kprobe.session` only when it was loaded as one. So this parses
+/// `object` again with aya-obj and relocates it as aya does: CO-RE against
+/// the kernel's BTF, externs (the session kfuncs), the maps aya made (by
+/// name, each map's descriptor from its ID), and calls. Each program is then
+/// loaded with its attach type and linked to its one function by name.
+fn attach_kprobes(
+    object: &[u8],
+    ebpf: &Ebpf,
+    btf: &Btf,
+    specs: &[ProgramSpec],
+) -> Result<Vec<KprobeProgram>, LoadError> {
+    let wanted: Vec<&ProgramSpec> = specs.iter().filter(|s| s.kind.is_kprobe()).collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let reloc = |e: String| LoadError::Object(format!("relocating the kprobe programs: {e}"));
+    let mut obj = aya_obj::Object::parse(object).map_err(|e| reloc(chain(&e)))?;
+    obj.relocate_btf(btf).map_err(|e| reloc(chain(&e)))?;
+    obj.resolve_externs(Some(btf))
+        .map_err(|e| reloc(chain(&e)))?;
+    let defs = obj.maps.clone();
+    let mut fds = Vec::with_capacity(defs.len());
+    for name in defs.keys() {
+        let map = ebpf
+            .map(name)
+            .ok_or_else(|| reloc(format!("aya made no map {name}")))?;
+        let fd = map_data(map)
+            .fd()
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|e| reloc(format!("map {name}: {e}")))?;
+        fds.push((name.clone(), fd));
+    }
+    let text: HashSet<usize> = obj.functions.keys().map(|(i, _)| *i).collect();
+    obj.relocate_maps(
+        fds.iter().filter_map(|(name, fd)| {
+            defs.get(name)
+                .map(|d| (name.as_str(), fd.as_fd().as_raw_fd(), d))
+        }),
+        &text,
+    )
+    .map_err(|e| reloc(chain(&e)))?;
+    obj.relocate_externs().map_err(|e| reloc(chain(&e)))?;
+    obj.relocate_calls(&text).map_err(|e| reloc(chain(&e)))?;
+    obj.sanitize_functions(|| true);
+    let mut out = Vec::with_capacity(wanted.len());
+    for spec in wanted {
+        let fail = |error: String| LoadError::Program {
+            name: spec.name.clone(),
+            section: spec.section(),
+            error,
+        };
+        let prog = obj
+            .programs
+            .get(&spec.name)
+            .ok_or_else(|| fail("not in the second parse of the object".to_owned()))?;
+        let function = obj
+            .functions
+            .get(&prog.function_key())
+            .ok_or_else(|| fail("its function is not in the object".to_owned()))?;
+        let attach_type = if spec.kind == Kind::KSession {
+            BPF_TRACE_KPROBE_SESSION
+        } else {
+            BPF_TRACE_KPROBE_MULTI
+        };
+        let fd = load_kprobe(
+            &spec.name,
+            &function.instructions,
+            &prog.license,
+            attach_type,
+        )
+        .map_err(fail)?;
+        let link = link_kprobe(&fd, &spec.target, attach_type).map_err(fail)?;
+        let id = prog_info(fd.as_raw_fd())
+            .map_err(|e| fail(format!("bpf_prog_info: {e}")))?
+            .id;
+        out.push(KprobeProgram {
+            name: spec.name.clone(),
+            id,
+            prog: fd,
+            link,
+        });
+    }
+    Ok(out)
+}
+
+/// The map's data, whatever its type.
+const fn map_data(map: &Map) -> &aya::maps::MapData {
+    match map {
+        Map::Array(d)
+        | Map::ArrayOfMaps(d)
+        | Map::BloomFilter(d)
+        | Map::CgroupArray(d)
+        | Map::CgroupStorage(d)
+        | Map::CgrpStorage(d)
+        | Map::CpuMap(d)
+        | Map::DevMap(d)
+        | Map::DevMapHash(d)
+        | Map::HashMap(d)
+        | Map::HashOfMaps(d)
+        | Map::InodeStorage(d)
+        | Map::LpmTrie(d)
+        | Map::LruHashMap(d)
+        | Map::PerCpuArray(d)
+        | Map::PerCpuCgroupStorage(d)
+        | Map::PerCpuHashMap(d)
+        | Map::PerCpuLruHashMap(d)
+        | Map::PerfEventArray(d)
+        | Map::ProgramArray(d)
+        | Map::Queue(d)
+        | Map::ReusePortSockArray(d)
+        | Map::RingBuf(d)
+        | Map::SockHash(d)
+        | Map::SockMap(d)
+        | Map::SkStorage(d)
+        | Map::Stack(d)
+        | Map::StackTraceMap(d)
+        | Map::Unsupported(d)
+        | Map::XskMap(d) => d,
+    }
+}
+
+/// `union bpf_attr` for `BPF_PROG_LOAD`, through `fd_array`.
+#[repr(C)]
+struct ProgLoadAttr {
+    prog_type: u32,
+    insn_cnt: u32,
+    insns: u64,
+    license: u64,
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+    kern_version: u32,
+    prog_flags: u32,
+    prog_name: [u8; 16],
+    prog_ifindex: u32,
+    expected_attach_type: u32,
+    prog_btf_fd: u32,
+    func_info_rec_size: u32,
+    func_info: u64,
+    func_info_cnt: u32,
+    line_info_rec_size: u32,
+    line_info: u64,
+    line_info_cnt: u32,
+    attach_btf_id: u32,
+    attach_prog_fd: u32,
+    core_relo_cnt: u32,
+    fd_array: u64,
+}
+
+const _: () = assert!(std::mem::offset_of!(ProgLoadAttr, prog_name) == 48);
+const _: () = assert!(std::mem::offset_of!(ProgLoadAttr, expected_attach_type) == 68);
+const _: () = assert!(std::mem::offset_of!(ProgLoadAttr, fd_array) == 120);
+const _: () = assert!(std::mem::size_of::<ProgLoadAttr>() == 128);
+
+/// The verifier's log for a program that failed to load: 16 MiB.
+const VERIFIER_LOG: usize = 16 << 20;
+
+/// Loads `insns` as a kprobe program named `name` (the kernel keeps 15
+/// bytes) with `attach_type`. A failed load is tried again with the
+/// verifier's log, whose end is the error.
+fn load_kprobe(
+    name: &str,
+    insns: &[aya_obj::generated::bpf_insn],
+    license: &CString,
+    attach_type: u32,
+) -> Result<OwnedFd, String> {
+    let mut prog_name = [0_u8; 16];
+    for (d, b) in prog_name.iter_mut().zip(name.bytes().take(15)) {
+        *d = b;
+    }
+    let mut attr = ProgLoadAttr {
+        prog_type: BPF_PROG_TYPE_KPROBE,
+        insn_cnt: u32::try_from(insns.len()).map_err(|_| "too many instructions".to_owned())?,
+        insns: insns.as_ptr() as u64,
+        license: license.as_ptr() as u64,
+        log_level: 0,
+        log_size: 0,
+        log_buf: 0,
+        kern_version: 0,
+        prog_flags: 0,
+        prog_name,
+        prog_ifindex: 0,
+        expected_attach_type: attach_type,
+        prog_btf_fd: 0,
+        func_info_rec_size: 0,
+        func_info: 0,
+        func_info_cnt: 0,
+        line_info_rec_size: 0,
+        line_info: 0,
+        line_info_cnt: 0,
+        attach_btf_id: 0,
+        attach_prog_fd: 0,
+        core_relo_cnt: 0,
+        fd_array: 0,
+    };
+    if let Ok(fd) = sys_bpf_fd(BPF_PROG_LOAD, &attr) {
+        return Ok(fd);
+    }
+    let mut log = vec![0_u8; VERIFIER_LOG];
+    attr.log_level = 1;
+    attr.log_size = u32::try_from(log.len()).unwrap_or(u32::MAX);
+    attr.log_buf = log.as_mut_ptr() as u64;
+    match sys_bpf_fd(BPF_PROG_LOAD, &attr) {
+        Ok(fd) => Ok(fd),
+        Err(e) => {
+            let end = log.iter().position(|b| *b == 0).unwrap_or(log.len());
+            let text = String::from_utf8_lossy(&log[..end]);
+            let tail: String = text
+                .lines()
+                .rev()
+                .take(12)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ");
+            Err(format!("BPF_PROG_LOAD: {e}; verifier: {tail}"))
+        }
+    }
+}
+
+/// `union bpf_attr` for `BPF_LINK_CREATE` of a `kprobe.multi` link.
+#[repr(C)]
+struct KprobeMultiLinkAttr {
+    prog_fd: u32,
+    target_fd: u32,
+    attach_type: u32,
+    flags: u32,
+    multi_flags: u32,
+    cnt: u32,
+    syms: u64,
+    addrs: u64,
+    cookies: u64,
+}
+
+const _: () = assert!(std::mem::offset_of!(KprobeMultiLinkAttr, multi_flags) == 16);
+const _: () = assert!(std::mem::offset_of!(KprobeMultiLinkAttr, syms) == 24);
+
+/// Links `prog` to the kernel function `target`, by name, with
+/// `attach_type`: the kernel resolves the one symbol and refuses a name it
+/// does not have.
+fn link_kprobe(prog: &OwnedFd, target: &str, attach_type: u32) -> Result<OwnedFd, String> {
+    let sym = CString::new(target).map_err(|_| format!("{target:?} holds a NUL"))?;
+    let syms = [sym.as_ptr() as u64];
+    let attr = KprobeMultiLinkAttr {
+        prog_fd: u32::try_from(prog.as_raw_fd()).map_err(|_| "a bad descriptor".to_owned())?,
+        target_fd: 0,
+        attach_type,
+        flags: 0,
+        multi_flags: 0,
+        cnt: 1,
+        syms: syms.as_ptr() as u64,
+        addrs: 0,
+        cookies: 0,
+    };
+    sys_bpf_fd(BPF_LINK_CREATE, &attr).map_err(|e| format!("BPF_LINK_CREATE on {target}: {e}"))
+}
+
+/// `union bpf_attr` for `BPF_OBJ_PIN`.
+#[repr(C)]
+struct ObjPinAttr {
+    pathname: u64,
+    bpf_fd: u32,
+    file_flags: u32,
+    path_fd: i32,
+    pad: u32,
+}
+
+/// Pins `fd` at `path`.
+fn obj_pin(fd: &OwnedFd, path: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let name = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let attr = ObjPinAttr {
+        pathname: name.as_ptr() as u64,
+        bpf_fd: u32::try_from(fd.as_raw_fd())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?,
+        file_flags: 0,
+        path_fd: 0,
+        pad: 0,
+    };
+    sys_bpf(BPF_OBJ_PIN, &attr).map(|_| ())
+}
+
+/// `struct bpf_link_info` of the UAPI, through `kprobe_multi.missed`.
+#[repr(C)]
+struct KprobeLinkInfo {
+    link_type: u32,
+    id: u32,
+    prog_id: u32,
+    pad: u32,
+    addrs: u64,
+    count: u32,
+    flags: u32,
+    missed: u64,
+}
+
+const _: () = assert!(std::mem::offset_of!(KprobeLinkInfo, missed) == 32);
+
+/// The link's type, program and `kprobe_multi.missed`.
+fn kprobe_link_info(fd: i32) -> io::Result<KprobeLinkInfo> {
+    // SAFETY: every field is an integer, for which all zero bytes is valid.
+    let mut info: KprobeLinkInfo = unsafe { std::mem::zeroed() };
+    let attr = InfoAttr {
+        bpf_fd: u32::try_from(fd).map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?,
+        info_len: u32::try_from(std::mem::size_of::<KprobeLinkInfo>()).unwrap_or(u32::MAX),
+        info: std::ptr::from_mut(&mut info) as u64,
+    };
+    sys_bpf(BPF_OBJ_GET_INFO_BY_FD, &attr)?;
+    Ok(info)
+}
+
+/// `bpf(cmd, attr, sizeof attr)`.
+fn sys_bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<i64> {
+    // SAFETY: attr is a valid, fully initialized bpf_attr prefix for cmd of
+    // the size passed; every pointer in it points to memory that lives until
+    // the call returns, of the length the attr gives.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            std::ptr::from_ref(attr),
+            std::mem::size_of::<T>(),
+        )
+    };
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(r)
+    }
+}
+
+/// `bpf(cmd, ...)` that returns a new descriptor.
+fn sys_bpf_fd<T>(cmd: libc::c_long, attr: &T) -> io::Result<OwnedFd> {
+    let fd = i32::try_from(sys_bpf(cmd, attr)?)
+        .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+    // SAFETY: the kernel returned a new descriptor that nothing else owns.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Makes `dir`, which must not exist, as root's with mode 0700, and checks
 /// what was made.
 fn make_pin_dir(dir: &Path) -> Result<(), LoadError> {
@@ -592,19 +1035,26 @@ fn make_pin_dir(dir: &Path) -> Result<(), LoadError> {
 
 fn pin_all(
     ebpf: &Ebpf,
-    specs: &[ProgramSpec],
-    links: Vec<FdLink>,
+    links: Vec<(String, FdLink)>,
+    kprobes: &[KprobeProgram],
     dir: &Path,
 ) -> Result<(), LoadError> {
     for (name, map) in ebpf.maps() {
         let path = dir.join(format!("map-{name}"));
         pin_map(map, &path)?;
     }
-    for (spec, link) in specs.iter().zip(links) {
-        let path = dir.join(format!("link-{}", spec.name));
+    for (name, link) in links {
+        let path = dir.join(format!("link-{name}"));
         link.pin(&path).map_err(|e| LoadError::Pin {
             path: path.clone(),
             error: chain(&e),
+        })?;
+    }
+    for k in kprobes {
+        let path = dir.join(format!("link-{}", k.name));
+        obj_pin(&k.link, &path).map_err(|e| LoadError::Pin {
+            path: path.clone(),
+            error: e.to_string(),
         })?;
     }
     Ok(())
@@ -631,6 +1081,10 @@ pub fn remove_pins(dir: &Path) {
 
 /// `BPF_PROG_TYPE_TRACING` (fentry, fexit, `tp_btf`).
 const BPF_PROG_TYPE_TRACING: u32 = 26;
+/// `BPF_PROG_TYPE_KPROBE` (`kprobe.multi`, `kprobe.session`).
+const BPF_PROG_TYPE_KPROBE: u32 = 2;
+/// `BPF_LINK_TYPE_KPROBE_MULTI`, the link of both kprobe kinds.
+const BPF_LINK_TYPE_KPROBE_MULTI: u32 = 8;
 /// `BPF_OBJ_GET_INFO_BY_FD`.
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 
@@ -725,8 +1179,8 @@ mod tests {
 
     /// Every program's section the released sensor must have.
     const SECTIONS: &[&str] = &[
-        "fexit/vfs_write",
-        "fexit/vfs_writev",
+        "kretprobe/vfs_write",
+        "kretprobe/vfs_writev",
         "fexit/do_splice",
         "fexit/do_splice_direct",
         "fexit/vfs_copy_file_range",
@@ -751,24 +1205,24 @@ mod tests {
         "fexit/vfs_setxattr",
         "fexit/vfs_removexattr",
         "fexit/notify_change",
-        "fexit/vfs_read",
-        "fexit/vfs_readv",
+        "kretprobe/vfs_read",
+        "kretprobe/vfs_readv",
         "fexit/do_open_execat",
         "fexit/bprm_execve",
         "tp_btf/sched_process_exec",
-        "fentry/udp_sendmsg",
-        "fentry/ip_send_skb",
-        "fexit/udp_sendmsg",
-        "fentry/udpv6_sendmsg",
-        "fentry/ip6_send_skb",
-        "fexit/udpv6_sendmsg",
+        "kprobe/udp_sendmsg",
+        "kprobe/ip_send_skb",
+        "kretprobe/udp_sendmsg",
+        "kprobe/udpv6_sendmsg",
+        "kprobe/ip6_send_skb",
+        "kretprobe/udpv6_sendmsg",
         "lsm/unix_may_send",
-        "fexit/unix_dgram_sendmsg",
-        "fexit/tcp_sendmsg",
-        "fexit/unix_stream_sendmsg",
-        "fentry/unix_dgram_sendmsg",
-        "fentry/tcp_sendmsg",
-        "fentry/unix_stream_sendmsg",
+        "kretprobe/unix_dgram_sendmsg",
+        "kretprobe/tcp_sendmsg",
+        "kretprobe/unix_stream_sendmsg",
+        "kprobe/unix_dgram_sendmsg",
+        "kprobe/tcp_sendmsg",
+        "kprobe/unix_stream_sendmsg",
         "fexit/inet_stream_connect",
         "fexit/inet_csk_accept",
         "lsm/socket_post_create",
@@ -858,8 +1312,75 @@ mod tests {
         }
     }
 
-    /// The sensor's source, which the object was compiled from.
-    const SENSOR_SOURCE: &str = include_str!("bpf/sensor.bpf.c");
+    /// The sensor's source as the released object was compiled from it:
+    /// without the branches only the test build `SENSOR_HOT_TRAMPOLINE`
+    /// compiles ([`released_source`]).
+    static SENSOR_SOURCE: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| released_source(include_str!("bpf/sensor.bpf.c")));
+
+    /// `src` without each `#ifdef SENSOR_HOT_TRAMPOLINE` branch, up to its
+    /// `#else` (whose branch stays) or `#endif`, as the preprocessor of a
+    /// build without the macro leaves it.
+    fn released_source(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        // Inside a skipped branch: the depth of the conditionals opened in it.
+        let mut skip: Option<usize> = None;
+        // The depths, counted from 0 outside, whose `#endif` closes a kept `#else`.
+        let mut depth = 0_usize;
+        let mut kept_else: Vec<usize> = Vec::new();
+        for line in src.split_inclusive('\n') {
+            let t = line.trim_start();
+            match skip {
+                Some(d) => {
+                    if t.starts_with("#if") {
+                        skip = Some(d + 1);
+                    } else if d == 0 && t.starts_with("#else") {
+                        skip = None;
+                        kept_else.push(depth);
+                    } else if t.starts_with("#endif") {
+                        skip = d.checked_sub(1);
+                        if d == 0 {
+                            depth -= 1;
+                        }
+                    }
+                }
+                None => {
+                    if t.trim_end() == "#ifdef SENSOR_HOT_TRAMPOLINE" {
+                        depth += 1;
+                        skip = Some(0);
+                    } else if t.starts_with("#if") {
+                        depth += 1;
+                        out.push_str(line);
+                    } else if t.starts_with("#endif") {
+                        if kept_else.last() == Some(&depth) {
+                            kept_else.pop();
+                        } else {
+                            out.push_str(line);
+                        }
+                        depth -= 1;
+                    } else {
+                        out.push_str(line);
+                    }
+                }
+            }
+        }
+        assert!(skip.is_none() && depth == 0, "unbalanced conditionals");
+        out
+    }
+
+    #[test]
+    fn the_released_source_leaves_out_the_trampoline_builds_branches() {
+        let src = "a\n#ifdef SENSOR_HOT_TRAMPOLINE\nb\n#ifdef X\nc\n#endif\n#else\nd\n#endif\n\
+                   e\n#ifdef Y\nf\n#endif\n#ifdef SENSOR_HOT_TRAMPOLINE\ng\n#endif\nh\n";
+        assert_eq!(released_source(src), "a\nd\ne\n#ifdef Y\nf\n#endif\nh\n");
+        let s = &*SENSOR_SOURCE;
+        assert!(
+            !s.contains("#ifdef SENSOR_HOT_TRAMPOLINE"),
+            "a branch left in"
+        );
+        assert!(!s.contains("SEC(\"fentry/tcp_sendmsg\")"));
+        assert!(s.contains("SEC(\"kprobe/tcp_sendmsg\")"));
+    }
 
     /// The LSM hooks the sensor attaches to that the kernel declares void
     /// (`include/linux/lsm_hook_defs.h` on 7.3.6:
@@ -1038,8 +1559,6 @@ mod tests {
     const FEXIT_GATED_IN_HELPER: &[(&str, &str)] = &[
         ("x_inet_stream_connect", "inet_conn"),
         ("x_inet_csk_accept", "inet_conn"),
-        ("x_udp_sendmsg", "udp_exit"),
-        ("x_udpv6_sendmsg", "udp_exit"),
     ];
 
     /// The first statement of the C body that starts after `open` (its `{`),
@@ -1125,6 +1644,56 @@ mod tests {
             ungated.is_empty(),
             "fexit programs that do not first return for a task outside every run:\n  {}",
             ungated.join("\n  ")
+        );
+    }
+
+    /// A session program (`kretprobe/`) runs at the entry of every call of
+    /// its function, in every task on the host (14.22). Its entry must keep
+    /// nothing and ask for no return for a task outside every run: each one
+    /// first hands its entry to `ks_enter`, whose first statement returns 1
+    /// (no return) for a task with no origin.
+    #[test]
+    fn every_session_program_asks_for_no_return_outside_every_run() {
+        let specs = programs(SENSOR_OBJECT).expect("parse the sensor object");
+        let sessions: Vec<&ProgramSpec> =
+            specs.iter().filter(|s| s.kind == Kind::KSession).collect();
+        assert!(!sessions.is_empty(), "no kretprobe/ program in the object");
+        assert_eq!(
+            SENSOR_SOURCE.matches("SEC(\"kretprobe/").count(),
+            sessions.len(),
+            "kretprobe/ sections in the source and programs in the object differ"
+        );
+        let body_of = |start: &str| {
+            let at = SENSOR_SOURCE
+                .find(start)
+                .unwrap_or_else(|| panic!("{start} not in the source"));
+            let rest = &SENSOR_SOURCE[at..];
+            let open = rest.find('{').expect("a body");
+            &rest[open + 1..]
+        };
+        for spec in &sessions {
+            let sec = format!("SEC(\"kretprobe/{}\")", spec.target);
+            let rest = &SENSOR_SOURCE[SENSOR_SOURCE.find(&sec).expect("its section")..];
+            let signature = rest[sec.len()..rest.find('{').expect("a body")].trim();
+            assert_eq!(
+                signature,
+                format!("int {}(struct pt_regs *ctx)", spec.name),
+                "{}: not a session program named for itself",
+                spec.name
+            );
+            let first = first_statement(body_of(&sec));
+            assert!(
+                first.starts_with("if (!bpf_session_is_return(ctx)) return ks_enter(ctx,"),
+                "{}: its entry does not go to ks_enter first: `{first}`",
+                spec.name
+            );
+        }
+        let enter = first_statement(body_of("static __always_inline int ks_enter("));
+        assert_eq!(enter, "if (!cur_origin()) return 1");
+        // The kinds the source names are the kinds the loader reads.
+        assert_eq!(
+            SENSOR_SOURCE.matches("SEC(\"kprobe/").count(),
+            specs.iter().filter(|s| s.kind == Kind::KProbe).count()
         );
     }
 

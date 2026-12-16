@@ -18,6 +18,12 @@ unnecessary_wraps = "allow"
 # Loads the observer's BPF sensor (src/observer/load.rs): pure Rust, so the
 # static musl release needs no C library for it (plan 14.17).
 aya = "=0.16.0"
+# Relocates the sensor's kprobe.multi and kprobe.session programs, which
+# aya 0.16 parses but cannot load with their attach type (plan 14.22); also
+# the kernel BTF type kinds for tests/guest_send_backstop.rs's host program
+# (aya re-exports Btf but not BtfKind). Already in the tree for aya, at the
+# version aya uses.
+aya-obj = "=0.6.0"
 # The pass loader and its checks; the library only (no clap of its own).
 hallpass = { version = "=0.2.0", default-features = false }
 clap = { version = "4.6.8", features = ["derive"] }
@@ -52,10 +58,6 @@ test-plants = []
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-# The kernel BTF type kinds, for tests/guest_send_backstop.rs's host program
-# on update_socket_protocol (aya re-exports Btf but not BtfKind); already in
-# the tree for aya.
-aya-obj = "=0.6.0"
 
 # The VMM's jail must be started from a single-threaded process, and
 # libtest runs every test on a thread of its own: this target runs its

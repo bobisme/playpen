@@ -129,6 +129,12 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_XDP"],
         "sensor_no_xdp.bpf.o",
     ),
+    // The hot programs as fentry and fexit programs, as before 14.22
+    // (bn-1jih), for guest_recursion's comparison of the records.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_HOT_TRAMPOLINE"],
+        "sensor_hot_trampoline.bpf.o",
+    ),
 ];
 
 /// Compiles the sensor into `out/sensor.bpf.o`, and these test-only

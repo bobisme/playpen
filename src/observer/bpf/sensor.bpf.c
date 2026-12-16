@@ -188,7 +188,8 @@ struct {
 // test can change the socket's protocol between the check and the send (bn-sfo4); [T_SLOW_MMSG] one
 // whose messages of sendmmsg that the kernel sends past the LSM hook spin at the entry of
 // ____sys_sendmsg before their check, so that a test can change the socket's protocol between two
-// messages of one call (bn-sfo4).
+// messages of one call (bn-sfo4); [T_NO_RET_STACK] one whose new tasks and execs read as having no
+// function-graph return stack (bn-1jih).
 enum {
 	T_FAIL_STORAGE,
 	T_SKIP_STAGE2,
@@ -197,7 +198,8 @@ enum {
 	T_FLAGS_LATE,
 	T_SLOW_SEND,
 	T_SLOW_MMSG,
-	T_N = 7
+	T_NO_RET_STACK,
+	T_N = 8
 };
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -502,6 +504,134 @@ static __always_inline struct file *fd_file(unsigned int fd)
 	return f;
 }
 
+// ---- programs a preemption cannot hold (bn-1jih, 14.22) ----
+//
+// The kernel's guard for a tracing program (fentry, fexit, tp_btf) is one counter per program per CPU,
+// and the program runs preemptible: a task preempted inside it keeps the counter raised, and every
+// other task on that CPU that calls the hooked function meanwhile is skipped (a recursion miss). On a
+// busy run the skipped tasks are the run's own. A kprobe program runs with preemption disabled. Its
+// guard is the CPU's bpf_prog_active, raised by another kprobe program it nests in (from an
+// interrupt) and, preemptible, by a BPF map system call, which only a privileged process outside every
+// run can make; each skip is counted. So the busiest programs that record a run task's own calls are
+// kprobe programs, attached by the loader with kprobe.multi (fprobe):
+//
+// - a program in section kprobe/FUNCTION: at the function's entry (BPF_TRACE_KPROBE_MULTI);
+// - one in section kretprobe/FUNCTION: a session program (BPF_TRACE_KPROBE_SESSION), run at the
+//   entry and the return of the same call. Its entry keeps the arguments the return needs
+//   (ks_enter) and asks for the return only for a task with an origin; its return takes them
+//   (ks_args).
+//
+// Their arguments come from the registers, untyped: every read through them is a probe read
+// (BPF_CORE_READ), as in the helpers above.
+//
+// The test build with SENSOR_HOT_TRAMPOLINE loads the same programs as the fentry and fexit programs
+// they were before 14.22, with the TCP and Unix stream serials read from socket storage at entry and
+// exit as before, so that guest_recursion can compare the records the two kinds write for the same
+// calls.
+#if defined(SENSOR_HOT_TRAMPOLINE) && !defined(SENSOR_TEST)
+#error "SENSOR_HOT_TRAMPOLINE is for test builds"
+#endif
+// HOT_SOCK_SK: a socket's sock, typed for socket storage in a tracing program, read with a probe
+// read in a kprobe program.
+#ifdef SENSOR_HOT_TRAMPOLINE
+#define HOT_SOCK_SK(sock) ((sock)->sk)
+#else
+#define HOT_SOCK_SK(sock) BPF_CORE_READ(sock, sk)
+#endif
+extern bool bpf_session_is_return(void *ctx) __ksym;
+extern __u64 *bpf_session_cookie(void *ctx) __ksym;
+
+// A session's arguments, from its entry to its return, under an ID the entry draws (kseq) and keeps
+// in the call's cookie. IDs are never reused within a load.
+struct kargs {
+	u64 a[4];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, u64);
+	__type(value, struct kargs);
+} kargs SEC(".maps");
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, u64);
+} kseq SEC(".maps");
+
+#ifndef SENSOR_HOT_TRAMPOLINE
+// A session's entry: for a task with an origin, keeps a0..a3 and returns 0 (run the return);
+// otherwise returns 1 (no return for this call). A call that begins before its task's enrollment is
+// therefore not recorded at its return: only the launcher's own code runs in a task before then.
+// When the arguments cannot be kept, the cookie stays 0 and the return counts its record as lost.
+static __always_inline int ks_enter(void *ctx, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+	if (!cur_origin())
+		return 1;
+	u64 *ck = bpf_session_cookie(ctx);
+	u32 z = 0;
+	u64 *seq = bpf_map_lookup_elem(&kseq, &z);
+	if (!ck)
+		return 0;
+	*ck = 0;
+	if (!seq)
+		return 0;
+	u64 id = __sync_fetch_and_add(seq, 1) + 1;
+	struct kargs a = {.a = {a0, a1, a2, a3}};
+	if (!bpf_map_update_elem(&kargs, &id, &a, BPF_NOEXIST))
+		*ck = id;
+	return 0;
+}
+
+// A session's return: 1 and the entry's arguments in `out`, or 0 when the entry kept none for this
+// call. Then the record the return would write is lost, and it is counted as a lost record of the
+// task's run (loss_reserve), which makes the run incomplete.
+static __always_inline int ks_args(void *ctx, struct kargs *out)
+{
+	u64 *ck = bpf_session_cookie(ctx);
+	u64 id = ck ? *ck : 0;
+	struct kargs *a = id ? bpf_map_lookup_elem(&kargs, &id) : NULL;
+	if (!a) {
+		struct origin *o = cur_origin();
+		struct rcnt *c = o ? runc(o->run) : NULL;
+		if (c)
+			__sync_fetch_and_add(&c->loss_reserve, 1);
+		else if (o)
+			bump(&gc, G_RESERVE_NORUN);
+		return 0;
+	}
+	*out = *a;
+	bpf_map_delete_elem(&kargs, &id);
+	return 1;
+}
+#endif
+
+// A session program runs through the function graph tracer, which keeps each call's return on a
+// stack of the task's own (task->ret_stack). The kernel gives every task one at fork once a graph
+// user is registered, but when that allocation fails it warns once and lets the fork go on without
+// one; then the tracer skips the task's calls before any entry handler runs, and counts nothing. So a
+// run task without one is counted here as lost records of its run (loss_reserve), and the run is
+// incomplete. task_newtask checks every task born in a run; sched_process_exec checks the run's root,
+// which was born before its enrollment and execs the command after it.
+static __always_inline void ks_stack_check(struct task_struct *t, struct origin *o)
+{
+	int none = !BPF_CORE_READ(t, ret_stack);
+#ifdef SENSOR_TEST
+	if (test_current_is(T_NO_RET_STACK))
+		none = 1;
+#endif
+#ifdef SENSOR_HOT_TRAMPOLINE
+	none = 0; // no session programs, so no return stack is needed
+#endif
+	if (!none)
+		return;
+	struct rcnt *c = runc(o->run);
+	if (c)
+		__sync_fetch_and_add(&c->loss_reserve, 1);
+	else
+		bump(&gc, G_RESERVE_NORUN);
+}
+
 // ---- named FIFOs (bn-14b9) ----
 
 #if defined(SENSOR_PLANT_NO_FIFO) && !defined(SENSOR_TEST)
@@ -572,9 +702,23 @@ static __always_inline u64 wflags(struct file *f)
 
 // Content writes name their file (dev, ino, mode), the result, and in a3 the mount the file was
 // reached through (bn-28xt). a1: the length asked for; a2: wflags.
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/vfs_write")
 int BPF_PROG(x_vfs_write, struct file *file, const char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
+#else
+SEC("kretprobe/vfs_write")
+int x_vfs_write(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct file *file = (struct file *)k.a[0];
+	size_t count = k.a[1];
+	ssize_t ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin()) // the reads below only for a run task
 		return 0;
 	fifo_end(file, ret, FIFO_IN);
@@ -583,10 +727,25 @@ int BPF_PROG(x_vfs_write, struct file *file, const char *buf, size_t count, loff
 }
 
 // a1: the vector count in the low 32 bits, the call's RWF_* flags in the high 32.
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/vfs_writev")
 int BPF_PROG(x_vfs_writev, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
+#else
+SEC("kretprobe/vfs_writev")
+int x_vfs_writev(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), PT_REGS_PARM5(ctx), 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct file *file = (struct file *)k.a[0];
+	unsigned long vlen = k.a[1];
+	rwf_t flags = k.a[2];
+	ssize_t ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin())
 		return 0;
 	fifo_end(file, ret, FIFO_IN);
@@ -1110,9 +1269,23 @@ int BPF_PROG(x_notify_change, struct mnt_idmap *idmap, struct dentry *dentry, st
 #if defined(SENSOR_PLANT_ZERO_READ_INODE) && !defined(SENSOR_TEST)
 #error "SENSOR_PLANT_ZERO_READ_INODE is for test builds"
 #endif
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/vfs_read")
 int BPF_PROG(x_vfs_read, struct file *file, char *buf, size_t count, loff_t *pos, ssize_t ret)
 {
+#else
+SEC("kretprobe/vfs_read")
+int x_vfs_read(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct file *file = (struct file *)k.a[0];
+	size_t count = k.a[1];
+	ssize_t ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin()) // every read on the host comes here; the reads below only for a run task (bn-30fg)
 		return 0;
 	fifo_end(file, ret, FIFO_OUT);
@@ -1124,10 +1297,25 @@ int BPF_PROG(x_vfs_read, struct file *file, char *buf, size_t count, loff_t *pos
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/vfs_readv")
 int BPF_PROG(x_vfs_readv, struct file *file, const struct iovec *vec, unsigned long vlen, loff_t *pos,
 	     rwf_t flags, ssize_t ret)
 {
+#else
+SEC("kretprobe/vfs_readv")
+int x_vfs_readv(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), PT_REGS_PARM5(ctx), 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct file *file = (struct file *)k.a[0];
+	unsigned long vlen = k.a[1];
+	rwf_t flags = k.a[2];
+	ssize_t ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin())
 		return 0;
 	fifo_end(file, ret, FIFO_OUT);
@@ -1210,6 +1398,9 @@ int BPF_PROG(x_bprm_execve, struct linux_binprm *bprm, int ret)
 SEC("tp_btf/sched_process_exec")
 int BPF_PROG(sched_process_exec, struct task_struct *p, pid_t old_pid, struct linux_binprm *bprm)
 {
+	struct origin *ro = origin_of(p);
+	if (ro)
+		ks_stack_check(p, ro);
 #ifdef SENSOR_PLANT_FINAL_ONLY
 	struct file *f = BPF_CORE_READ(bprm, file);
 	emit(K_SCHED_EXEC, 0, old_pid, 0, mnt_of(f), finode(f));
@@ -1280,13 +1471,42 @@ struct {
 	__type(value, u64);
 } net_serial SEC(".maps");
 
-// The serial a send's thread read from its socket at entry, for the exit.
+// The serial a send's thread read from its socket at entry, for the exit, and where the socket's
+// sk_net is (0: it has none).
+struct send_at {
+	u64 conn;
+	u64 net;
+};
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 4096);
 	__type(key, u64);
-	__type(value, u64);
+	__type(value, struct send_at);
 } send_conn SEC(".maps");
+
+// The socket of a run thread's send as lsm/socket_sendmsg saw it, and the address of its sk_net, for
+// the entry of tcp_sendmsg or unix_stream_sendmsg in the same send. Those entries and exits are
+// kprobe programs (14.22), which cannot call bpf_sk_storage_get; the LSM program, which is never
+// skipped, can. The storage lives as long as the socket, and the send holds the socket, so the
+// address stays the socket's sk_net from the check to the exit: the entry and the exit read the serial
+// through it with a probe read. The entry takes the note, so it serves one send only; a note whose
+// socket is not the entry's names nothing. A note the protocol's entry did not take (a send of
+// another protocol) stays until the thread's next send replaces it. The one send of a run thread that
+// passes no LSM check, a message of sendmmsg the kernel sends past the hook, gets its note at the
+// entry of ____sys_sendmsg, a tracing program that can read the storage too (n_sys_sendmsg), so it
+// names its connection as the first message did and cannot find a note of an earlier send on a freed
+// socket at the same address. A send that reaches its protocol's entry with no note of its socket
+// names serial 0: no record binds it, so a send that moved bytes is unknown and the run incomplete.
+struct send_note {
+	u64 sk;
+	u64 net;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, struct send_note);
+} send_sk SEC(".maps");
 
 #ifdef SENSOR_PLANT_THREAD_CONNECT
 struct {
@@ -1522,6 +1742,15 @@ static __always_inline void send_reached(struct origin *o)
 		o->pend = 0;
 }
 
+// The serial in the sk_net at `net` (an address lsm/socket_sendmsg noted), or 0.
+static __always_inline u64 conn_at(u64 net)
+{
+	u64 c = 0;
+	if (net)
+		bpf_probe_read_kernel(&c, sizeof(c), (void *)net + __builtin_offsetof(struct sk_net, conn));
+	return c;
+}
+
 static __always_inline void send_enter(struct sock *sk)
 {
 	struct origin *o = cur_origin();
@@ -1531,26 +1760,40 @@ static __always_inline void send_enter(struct sock *sk)
 	if (!sk)
 		return;
 	u64 key = bpf_get_current_pid_tgid();
+	struct send_note *note = bpf_map_lookup_elem(&send_sk, &key);
+	struct send_at at = {};
+	if (note) {
+		if (note->sk == (u64)sk)
+			at.net = note->net;
+		bpf_map_delete_elem(&send_sk, &key);
+	}
+	at.conn = conn_at(at.net);
+#ifdef SENSOR_HOT_TRAMPOLINE
 	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, 0);
-	u64 c = n ? n->conn : 0;
-	bpf_map_update_elem(&send_conn, &key, &c, BPF_ANY);
+	at.conn = n ? n->conn : 0;
+#endif
+	bpf_map_update_elem(&send_conn, &key, &at, BPF_ANY);
 }
 
 // The serial a send names: its socket's at entry, if the socket still holds it at exit.
 static __always_inline u64 send_exit(struct sock *sk)
 {
 	u64 key = bpf_get_current_pid_tgid();
-	u64 *at = bpf_map_lookup_elem(&send_conn, &key);
-	u64 c = at ? *at : 0;
-	if (at)
+	struct send_at *at = bpf_map_lookup_elem(&send_conn, &key);
+	struct send_at a = {};
+	if (at) {
+		a = *at;
 		bpf_map_delete_elem(&send_conn, &key);
+	}
 #ifdef SENSOR_PLANT_THREAD_CONNECT
-	(void)c;
+	(void)a;
 	u64 *last = bpf_map_lookup_elem(&last_conn, &key);
 	return last ? *last : 0;
-#else
+#elif defined(SENSOR_HOT_TRAMPOLINE)
 	struct sk_net *n = sk ? bpf_sk_storage_get(&sk_net, sk, 0, 0) : NULL;
-	return n && n->conn == c ? c : 0;
+	return n && n->conn == a.conn ? a.conn : 0;
+#else
+	return a.net && conn_at(a.net) == a.conn ? a.conn : 0;
 #endif
 }
 
@@ -1580,8 +1823,13 @@ int BPF_PROG(unix_may_send, struct socket *sock, struct socket *other, int ret)
 	return ret;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/unix_dgram_sendmsg")
 int BPF_PROG(n_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size_t len)
+#else
+SEC("kprobe/unix_dgram_sendmsg")
+int BPF_KPROBE(n_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size_t len)
+#endif
 {
 	u64 key = bpf_get_current_pid_tgid();
 	bpf_map_delete_elem(&unix_peer, &key);
@@ -1590,9 +1838,23 @@ int BPF_PROG(n_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size
 
 // a1 the length asked for, a2 the serial of the peer unix_may_send named in this call (0: none);
 // the object is the sending socket.
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/unix_dgram_sendmsg")
 int BPF_PROG(x_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
+#else
+SEC("kretprobe/unix_dgram_sendmsg")
+int x_unix_dgram_sendmsg(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct socket *sock = (struct socket *)k.a[0];
+	size_t len = k.a[1];
+	int ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin())
 		return 0;
 	u64 key = bpf_get_current_pid_tgid(), *s = bpf_map_lookup_elem(&unix_peer, &key);
@@ -1603,38 +1865,76 @@ int BPF_PROG(x_unix_dgram_sendmsg, struct socket *sock, struct msghdr *msg, size
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/tcp_sendmsg")
 int BPF_PROG(n_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
+#else
+SEC("kprobe/tcp_sendmsg")
+int BPF_KPROBE(n_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size)
+#endif
 {
 	send_enter(sk);
 	return 0;
 }
 
 // a1 the length asked for, a2 the connection's serial (0: not established), a3 the address family.
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/tcp_sendmsg")
 int BPF_PROG(x_tcp_sendmsg, struct sock *sk, struct msghdr *msg, size_t size, int ret)
 {
+#else
+SEC("kretprobe/tcp_sendmsg")
+int x_tcp_sendmsg(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct sock *sk = (struct sock *)k.a[0];
+	size_t size = k.a[1];
+	int ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin())
 		return 0;
 	emit(K_TCP, ret, size, send_exit(sk), BPF_CORE_READ(sk, __sk_common.skc_family), NULL);
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/unix_stream_sendmsg")
 int BPF_PROG(n_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len)
+#else
+SEC("kprobe/unix_stream_sendmsg")
+int BPF_KPROBE(n_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len)
+#endif
 {
-	send_enter(sock->sk);
+	send_enter(HOT_SOCK_SK(sock));
 	return 0;
 }
 
 // a1 the length asked for, a2 the connection's serial (0: not established); the object is the
 // sending socket.
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/unix_stream_sendmsg")
 int BPF_PROG(x_unix_stream_sendmsg, struct socket *sock, struct msghdr *msg, size_t len, int ret)
 {
+#else
+SEC("kretprobe/unix_stream_sendmsg")
+int x_unix_stream_sendmsg(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct socket *sock = (struct socket *)k.a[0];
+	size_t len = k.a[1];
+	int ret = PT_REGS_RC(ctx);
+#endif
 	if (!cur_origin())
 		return 0;
-	emit(K_UNIX_STREAM, ret, len, send_exit(sock->sk), 0, socket_inode(sock));
+	emit(K_UNIX_STREAM, ret, len, send_exit(HOT_SOCK_SK(sock)), 0, socket_inode(sock));
 	return 0;
 }
 
@@ -1883,12 +2183,27 @@ static __always_inline void send_check(struct origin *o, struct task_struct *t, 
 		     obj_of(socket_inode(sock)), 0, 0);
 }
 
+// The note of a run thread's send for its protocol's entry (send_sk): the socket and its sk_net.
+static __always_inline void send_note(struct socket *sock)
+{
+	struct sock *sk = sock ? sock->sk : NULL;
+	u64 key = bpf_get_current_pid_tgid();
+	if (!sk) {
+		bpf_map_delete_elem(&send_sk, &key);
+		return;
+	}
+	struct sk_net *n = bpf_sk_storage_get(&sk_net, sk, 0, 0);
+	struct send_note note = {.sk = (u64)sk, .net = (u64)n};
+	bpf_map_update_elem(&send_sk, &key, &note, BPF_ANY);
+}
+
 SEC("lsm/socket_sendmsg")
 int BPF_PROG(socket_sendmsg, struct socket *sock, struct msghdr *msg, int size, int ret)
 {
 	struct origin *o = cur_origin();
 	if (ret || !o)
 		return ret;
+	send_note(sock);
 	send_check(o, bpf_get_current_task_btf(), sock, msg, size);
 	return ret;
 }
@@ -1940,6 +2255,7 @@ int BPF_PROG(n_sys_sendmsg, struct socket *sock, struct msghdr *msg, unsigned in
 	if (!o || !mmsg_skips_check(msg, used))
 		return 0;
 	test_slow_mmsg();
+	send_note(sock);
 #ifndef SENSOR_PLANT_NO_MMSG
 	send_check(o, bpf_get_current_task_btf(), sock, msg, BPF_CORE_READ(msg, msg_iter.count));
 #endif
@@ -2351,44 +2667,92 @@ static __always_inline void udp_exit(u32 kind, struct sock *sk, size_t len, int 
 	emit_obj_f(kind, ret, hi, lo, len, ob, t.flags);
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/udp_sendmsg")
 int BPF_PROG(n_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
+#else
+SEC("kprobe/udp_sendmsg")
+int BPF_KPROBE(n_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
+#endif
 {
 	udp_enter(K_UDP_ENTRY, sk, msg, len, 0);
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/ip_send_skb")
 int BPF_PROG(ip_send_skb, struct net *net, struct sk_buff *skb)
+#else
+SEC("kprobe/ip_send_skb")
+int BPF_KPROBE(ip_send_skb, struct net *net, struct sk_buff *skb)
+#endif
 {
 	udp_headers(skb, 0);
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/udp_sendmsg")
 int BPF_PROG(x_udp_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret)
 {
+#else
+SEC("kretprobe/udp_sendmsg")
+int x_udp_sendmsg(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct sock *sk = (struct sock *)k.a[0];
+	size_t len = k.a[1];
+	int ret = PT_REGS_RC(ctx);
+#endif
 	udp_exit(K_UDP, sk, len, ret, 0);
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/udpv6_sendmsg")
 int BPF_PROG(n_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
+#else
+SEC("kprobe/udpv6_sendmsg")
+int BPF_KPROBE(n_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len)
+#endif
 {
 	udp_enter(K_UDP6_ENTRY, sk, msg, len, 1);
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fentry/ip6_send_skb")
 int BPF_PROG(ip6_send_skb, struct sk_buff *skb)
+#else
+SEC("kprobe/ip6_send_skb")
+int BPF_KPROBE(ip6_send_skb, struct sk_buff *skb)
+#endif
 {
 	udp_headers(skb, 1);
 	return 0;
 }
 
+#ifdef SENSOR_HOT_TRAMPOLINE
 SEC("fexit/udpv6_sendmsg")
 int BPF_PROG(x_udpv6_sendmsg, struct sock *sk, struct msghdr *msg, size_t len, int ret)
 {
+#else
+SEC("kretprobe/udpv6_sendmsg")
+int x_udpv6_sendmsg(struct pt_regs *ctx)
+{
+	if (!bpf_session_is_return(ctx))
+		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+	struct kargs k;
+	if (!ks_args(ctx, &k))
+		return 0;
+	struct sock *sk = (struct sock *)k.a[0];
+	size_t len = k.a[1];
+	int ret = PT_REGS_RC(ctx);
+#endif
 	udp_exit(K_UDP6, sk, len, ret, 1);
 	return 0;
 }
@@ -2507,6 +2871,7 @@ int BPF_PROG(task_newtask, struct task_struct *task, u64 clone_flags)
 	struct origin *o = origin_of(task);
 	if (!o)
 		return 0;
+	ks_stack_check(task, o);
 #ifdef SENSOR_TEST
 	if (test_current_is(T_SKIP_STAGE2))
 		return 0;
