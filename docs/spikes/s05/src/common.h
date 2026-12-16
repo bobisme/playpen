@@ -1,5 +1,5 @@
 // S05 spike (bn-q77e): layouts shared by the sensor, the injector, the observer, the harness, the broker and
-// the workload. Throwaway. The origin part follows S09 (docs/spikes/s09/src/common.h).
+// the workload. Throwaway. The origin part follows S09's (docs/spikes/s09/src/common.h, removed by bn-2e1v; in git before it).
 #ifndef S05_COMMON_H
 #define S05_COMMON_H
 #ifndef __bpf__

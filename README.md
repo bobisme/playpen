@@ -1164,8 +1164,19 @@ neither profile.
 
 `playpen run --profile observed-native` needs the observer service, a
 systemd unit that loads the sensor as root and then runs as a system user
-of its own. Install the binary first (above), then, as root, from the
-installed binary:
+of its own. On a host with AppArmor, load this release's profile too
+(above), and install playpen at the path it names: an observed run's
+command gets the child profile `playpen//observed` stacked on `playpen`,
+which keeps it from signalling or tracing anything outside the run, from
+mounting, and from the service's directories, the BPF filesystem and
+cgroup files. Where AppArmor is enabled and playpen does not run under
+that profile in enforce mode, `--profile observed-native` refuses and
+runs nothing; where
+AppArmor is not enabled, the run's report says the observer's guard
+stands alone (`observer.second_layer`). If `observer.conf` names other
+directories than the packaged ones, change `@{playpen_observer}` at the
+top of the profile. Install the binary first (above), then, as root, from
+the installed binary:
 
 ```sh
 sudo /usr/local/bin/playpen observer install --operator alice

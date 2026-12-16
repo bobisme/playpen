@@ -27,6 +27,12 @@ abi <abi/4.0>,
 include <tunables/global>
 
 @{playpen} = /usr/local/bin/playpen
+# The installed observer service's directories (observer.conf: the
+# configuration's directory, state_dir, status_dir and runtime_dir; these
+# are the packaged defaults). A run under --profile observed-native
+# (playpen//observed below) may not touch them. Change them here when
+# observer.conf names others.
+@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen
 
 profile playpen @{playpen} flags=(attach_disconnected) {
   all,
@@ -38,6 +44,8 @@ profile playpen @{playpen} flags=(attach_disconnected) {
   # command and everything it starts. The stack takes privileges away;
   # there is nothing to protect by scrubbing.
   change_profile unsafe /** -> &playpen//command,
+  # Under --profile observed-native it asks for playpen//observed instead.
+  change_profile unsafe /** -> &playpen//observed,
   # `playpen qualify` asks for the test-only profile playpen-qualify
   # (apparmor/playpen-qualify) on the exec of the `cargo test` it starts.
   # Unless an administrator has loaded that profile, the request fails
@@ -68,6 +76,57 @@ profile playpen @{playpen} flags=(attach_disconnected) {
     all,
     deny userns,
     deny change_profile,
+  }
+
+  # The command of a run under --profile observed-native, and everything
+  # it starts (bn-2e1v; docs/sandbox-plan.md 14.15, 14.17): as
+  # playpen//command, and the workload's reach into the observer service
+  # taken away, as a second layer behind the service's own identity and
+  # the sensor's BPF guard. Each refusal is audited (apparmor="DENIED").
+  # - Signals and ptrace only toward tasks of a run under this stack (the
+  #   command's label, or a started program's, with playpen//command too);
+  #   tasks outside it (the service, the launcher, the run's own init, and
+  #   every other process) can still signal and trace the run.
+  # - None of the service's directories, the BPF filesystem, or a write in
+  #   the cgroup filesystem. A path rule does not cover BPF_OBJ_GET, which
+  #   opens a pin without a file open: the guard refuses bpf() to the run.
+  # - No mount, umount, remount or pivot_root.
+  # Everything else is allowed as under playpen//command: these are the
+  # classes that all, grants, less signal, ptrace and mounts.
+  profile observed flags=(attach_disconnected) {
+    file,
+    network,
+    unix,
+    capability,
+    dbus,
+    mqueue,
+    io_uring,
+    deny userns,
+    deny change_profile,
+
+    # The command's own label, and that of a program it starts, on which
+    # playpen's exec rule stacked playpen//command as well (bn-2e1v: a
+    # command could not signal a program it had started).
+    signal (send, receive) peer=playpen//&playpen//observed,
+    signal (send, receive) peer=playpen//&playpen//command//&playpen//observed,
+    signal (receive),
+    ptrace (read, trace, readby, tracedby) peer=playpen//&playpen//observed,
+    ptrace (read, trace, readby, tracedby) peer=playpen//&playpen//command//&playpen//observed,
+    ptrace (readby, tracedby),
+
+    audit deny @{playpen_observer}/{,**} rwlk,
+    audit deny /sys/fs/bpf/{,**} rwlk,
+    audit deny /sys/fs/cgroup/{,**} wlk,
+    # The service's host-wide lock: a fixed path, not observer.conf's.
+    audit deny /run/playpen-observer.lock rwlk,
+    # No mounts: a bind mount of a denied directory, or a second cgroup2
+    # or bpf mount, would show the same files under a path no rule above
+    # names. The command holds no capability to mount; this is for a task
+    # of the run that has one (review of bn-2e1v, F3).
+    audit deny mount,
+    audit deny umount,
+    audit deny remount,
+    audit deny pivot_root,
   }
 
   include if exists <local/playpen>

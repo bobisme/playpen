@@ -27,3 +27,21 @@ printf 'op:100000:65536\n' > "$R/etc/subgid"
 # A copy of the test binary in /usr/bin, which a run reads, for the cases whose command is the binary's
 # own helper mode (`--socketpairs`).
 put "$bin" "$R/usr/bin/guest-observed-helper"
+# The host's apparmor_parser with its library closure, the ABI and tunables files the packaged profile
+# includes, and parser.conf, so that in a guest booted with PLAYPEN_GUEST_APPARMOR=1 the test loads
+# packaging/apparmor/playpen (with its paths set to the guest's) as a host with AppArmor would, which
+# `observed-native` requires there (bn-2e1v). Nothing is loaded on the host. guest_tamper sources this.
+HERE_OBSERVED=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+command -v apparmor_parser > /dev/null || die "guest_observed needs apparmor_parser on the host (the apparmor package)"
+copy "$(command -v apparmor_parser)"
+for d in /etc/apparmor.d/abi /etc/apparmor.d/tunables; do
+	[ -d "$d" ] || die "guest_observed: no $d on the host"
+	while IFS= read -r -d '' f; do
+		mkdir -p -- "$R$(dirname -- "$f")"
+		put "$f" "$R$f"
+	done < <(find "$d" -type f -print0)
+done
+mkdir -p "$R/etc/apparmor"
+[ ! -f /etc/apparmor/parser.conf ] || put /etc/apparmor/parser.conf "$R/etc/apparmor/parser.conf"
+mkdir -p "$R/etc/guest/apparmor"
+put "$HERE_OBSERVED/../../../packaging/apparmor/playpen" "$R/etc/guest/apparmor/playpen"

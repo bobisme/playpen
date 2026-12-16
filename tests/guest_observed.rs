@@ -705,7 +705,58 @@ fn host() -> Host {
         chown(&format!("{OP_CGROUP}{f}"), OPERATOR, OPERATOR);
     }
     std::fs::create_dir_all(SVC_CGROUP).expect("mkdir the services' cgroup");
+    // A host with AppArmor runs observed-native only under the shipped
+    // profile (bn-2e1v; plan 14.17): booted with it, the guest loads it.
+    if apparmor() {
+        load_profile();
+    }
     Host { manager }
+}
+
+/// Whether the guest's LSM list holds `AppArmor`.
+fn apparmor() -> bool {
+    std::fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|l| l.trim().split(',').any(|m| m == "apparmor"))
+}
+
+/// Loads `packaging/apparmor/playpen` (staged at /etc/guest/apparmor)
+/// with `@{playpen}` the debug binary and `@{playpen_observer}` the
+/// guest's service directories, as `tests/guest_tamper.rs` does.
+fn load_profile() {
+    let text = std::fs::read_to_string("/etc/guest/apparmor/playpen").expect("the profile");
+    let from_bin = "@{playpen} = /usr/local/bin/playpen\n";
+    let from_dirs =
+        "@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen\n";
+    assert!(
+        text.contains(from_bin) && text.contains(from_dirs),
+        "{text}"
+    );
+    let text = text
+        .replace(from_bin, &format!("@{{playpen}} = {PLAYPEN}\n"))
+        .replace(
+            from_dirs,
+            "@{playpen_observer} = /run/obs-* /out/obs-* /tiny/obs-*\n",
+        );
+    let path = format!("{OBS}/apparmor-playpen");
+    std::fs::write(&path, text).expect("write the profile");
+    let out = Command::new("/usr/bin/apparmor_parser")
+        .args(["-r", "-W", &path])
+        .output()
+        .expect("apparmor_parser");
+    assert!(
+        out.status.success(),
+        "apparmor_parser: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let loaded =
+        std::fs::read_to_string("/sys/kernel/security/apparmor/profiles").expect("the profiles");
+    eprintln!("apparmor profiles:\n{loaded}");
+    for p in ["playpen ", "playpen//command ", "playpen//observed "] {
+        assert!(
+            loaded.lines().any(|l| l.starts_with(p)),
+            "{p}not loaded:\n{loaded}"
+        );
+    }
 }
 
 /// Empties the operator's delegated cgroup of what a killed launcher left

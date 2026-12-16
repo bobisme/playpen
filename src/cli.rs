@@ -1345,6 +1345,7 @@ fn observer_report(
         claimed: crate::report::OBSERVED_CLAIMED,
         not_claimed: crate::report::OBSERVED_NOT_CLAIMED,
         trust_assumptions: crate::report::OBSERVED_TRUST,
+        second_layer: service.second_layer.report(),
     })
 }
 
@@ -3287,6 +3288,14 @@ fn start_notes(c: &Checked) -> String {
     for note in expose_notes(&c.exposed, runtime.as_deref()) {
         let _ = write!(out, "\nplaypen: {note}");
     }
+    if c.observe
+        .as_ref()
+        .is_some_and(|s| s.second_layer == crate::observed::SecondLayer::NotEnabled)
+    {
+        out.push_str(
+            "\nplaypen: NOTE: AppArmor is not enabled on this host: beside the observer service's own identity, its BPF guard stands alone (no playpen//observed)",
+        );
+    }
     for note in c.from_pass.iter().flat_map(pass::unenforced_notes) {
         let _ = write!(out, "\nplaypen: NOTE: {note}");
     }
@@ -3996,7 +4005,15 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     let held = match checked
         .observe
         .as_ref()
-        .map(|_| crate::observed::Held::stdio())
+        .map(|_| {
+            crate::observed::Held::stdio().and_then(|h| {
+                if checked.fixture.is_some() {
+                    h.with_own_exe()
+                } else {
+                    Ok(h)
+                }
+            })
+        })
         .transpose()
     {
         Ok(h) => h,

@@ -538,12 +538,13 @@ impl RunGroup {
         if self.delegated && usage.cleanup.is_none() {
             // Back to the delegated cgroup, with no group left in it.
             let scope = &self.scope;
+            // This process moves out of `sup` first; what it started there
+            // may still be ending (pasta, signalled on its way out and not
+            // waited for: bn-2e1v, a networked observed run's `sup` was
+            // busy), and is ended and waited for as the run group's is.
             usage.cleanup = write(&scope.join("cgroup.subtree_control"), "-memory -pids")
                 .and_then(|()| write(&scope.join("cgroup.procs"), &std::process::id().to_string()))
-                .and_then(|()| {
-                    fs::remove_dir(scope.join("sup"))
-                        .map_err(|e| format!("cannot remove {}/sup: {e}", scope.display()))
-                })
+                .and_then(|()| remove(&scope.join("sup")))
                 .err();
         }
         usage

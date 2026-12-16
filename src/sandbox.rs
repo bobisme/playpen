@@ -4215,6 +4215,14 @@ fn stage_i_run(
         // What is at / now, for the report (bn-1ze, review cr-d15j48).
         write_line(up_w, &root_entries_line()?);
         if plan.observe.is_some() {
+            // The request for `playpen//observed` on the command's exec,
+            // made while I has no origin: once the service enrolls I, a
+            // write of a run task's to /proc/self/attr is judged, an
+            // out-of-policy file write that makes the run `violated`
+            // (bn-2e1v). `AppArmor` copies a task's pending exec request
+            // to the child at fork (`aa_dup_task_ctx`), so X, forked below,
+            // execs the command under it; I never execs.
+            stack_command_profile(true)?;
             park(plan, up_w, down_r)?;
         }
     } else {
@@ -5146,8 +5154,16 @@ fn exec_command(
     status: &OwnedFd,
 ) -> Result<std::convert::Infallible, String> {
     // Before Landlock, which may hide /proc/self/attr, and before the
-    // fixture helper starts, which inherits it (bn-23ep).
-    stack_command_profile()?;
+    // fixture helper starts, which inherits it (bn-23ep). Under
+    // `--profile observed-native` I asked already, before the service
+    // enrolled it, and X inherited the request at its fork: a write of X's
+    // here is a run task's, which the observer judges (bn-2e1v). X checks
+    // that it holds the request, and runs nothing otherwise.
+    if plan.observe.is_some() {
+        check_observed_stack()?;
+    } else {
+        stack_command_profile(false)?;
+    }
     if let Some(installed) = apply_landlock(plan)? {
         // What X installed, for the report (bn-1ze, review cr-d15j48): I
         // passes it to P. The pipe closes at exec.
@@ -5258,14 +5274,21 @@ fn exec_command(
 /// namespace.
 const COMMAND_STACK: &str = "stack playpen//command";
 
+/// The profile X stacks instead under `--profile observed-native`
+/// (bn-2e1v): `playpen//command`'s rules, and no signal or ptrace toward a
+/// task outside the run, and none of the observer service's directories,
+/// the BPF filesystem or a cgroup write.
+const OBSERVED_STACK: &str = "stack playpen//observed";
+
 /// What X does about the `AppArmor` stack for its next exec.
 #[derive(Debug, PartialEq, Eq)]
 enum StackRequest {
-    /// Ask for [`COMMAND_STACK`]: a component of the label is `playpen`
-    /// (or one of its children other than `playpen//command`), which may
-    /// create user namespaces. Refused, X runs nothing.
+    /// Ask for the stack ([`COMMAND_STACK`] or [`OBSERVED_STACK`]): a
+    /// component of the label is `playpen` (or one of its children other
+    /// than the one asked for), which may create user namespaces. Refused,
+    /// X runs nothing.
     Ask,
-    /// A component is `playpen//command` already: nothing to ask, and
+    /// A component is the child asked for already: nothing to ask, and
     /// nothing of the label may create user namespaces through Playpen's
     /// profile.
     Stacked,
@@ -5273,28 +5296,80 @@ enum StackRequest {
     Nothing,
 }
 
-/// What X does, given its label as `/proc/self/attr/apparmor/current`
-/// reads (`NAME (MODE)`, a stack `A//&B (MODE)`). Each component of a
-/// stack counts, so an outer profile stacked on `playpen` does not hide
-/// it; bytes that are not UTF-8 are compared as they are.
-fn command_stack_request(current: &[u8]) -> StackRequest {
-    let mut label = current;
+/// The components of an `AppArmor` label as `/proc/PID/attr/apparmor/*`
+/// reads it, each with its mode: `NAME (MODE)`, a stack whose profiles
+/// share a mode `A//&B (MODE)`, and one whose modes differ
+/// `A (MODE)//&B (MODE)`. The trailing newline or NUL is taken off; a
+/// component with no mode of its own takes the label's last one;
+/// `unconfined` has none.
+pub(crate) fn label_parts(label: &[u8]) -> Vec<(&[u8], Option<&[u8]>)> {
+    let mut label = label;
     while let [rest @ .., b'\n' | b'\0'] = label {
         label = rest;
     }
-    if label.ends_with(b")")
-        && let Some(i) = label.windows(2).rposition(|w| w == b" (")
-    {
-        label = &label[..i];
-    }
-    let mut components = Vec::new();
+    let mut pieces = Vec::new();
     let mut rest = label;
     while let Some(i) = rest.windows(3).position(|w| w == b"//&") {
-        components.push(&rest[..i]);
+        pieces.push(&rest[..i]);
         rest = &rest[i + 3..];
     }
-    components.push(rest);
-    if components.iter().any(|c| *c == b"playpen//command") {
+    pieces.push(rest);
+    let mut parts: Vec<(&[u8], Option<&[u8]>)> = pieces
+        .into_iter()
+        .map(|p| {
+            if p.ends_with(b")")
+                && let Some(i) = p.windows(2).rposition(|w| w == b" (")
+            {
+                (&p[..i], Some(&p[i + 2..p.len() - 1]))
+            } else {
+                (p, None)
+            }
+        })
+        .collect();
+    let last = parts.last().and_then(|(_, m)| *m);
+    for part in &mut parts {
+        if part.1.is_none() {
+            part.1 = last;
+        }
+    }
+    parts
+}
+
+/// The components of an `AppArmor` label ([`label_parts`]), modes taken
+/// off.
+pub(crate) fn label_components(label: &[u8]) -> Vec<&[u8]> {
+    label_parts(label).into_iter().map(|(n, _)| n).collect()
+}
+
+/// Whether every profile of `label` enforces: in complain mode (or kill,
+/// unconfined, prompt...) a profile allows what it does not deny
+/// explicitly, and `playpen//observed`'s signal and ptrace limits are
+/// implicit (review th-2anr8k of bn-2e1v).
+pub(crate) fn label_enforcing(label: &[u8]) -> bool {
+    let parts = label_parts(label);
+    !parts.is_empty() && parts.iter().all(|(_, m)| *m == Some(&b"enforce"[..]))
+}
+
+/// Whether a component of `label` is Playpen's profile `playpen` or one
+/// of its children.
+pub(crate) fn label_has_playpen(label: &[u8]) -> bool {
+    label_components(label)
+        .iter()
+        .any(|c| *c == b"playpen" || c.starts_with(b"playpen//"))
+}
+
+/// What X does, given its label as `/proc/self/attr/apparmor/current`
+/// reads (`NAME (MODE)`, a stack `A//&B (MODE)`), when the child of
+/// `playpen` it stacks is `child` (`playpen//command`, or
+/// `playpen//observed` under `--profile observed-native`). Each component
+/// of a stack counts, so an outer profile stacked on `playpen` does not
+/// hide it; bytes that are not UTF-8 are compared as they are. Another
+/// child of `playpen` is asked over: under `playpen//command` the request
+/// for `playpen//observed` is refused (it denies `change_profile`), and X
+/// runs nothing.
+fn command_stack_request(current: &[u8], child: &[u8]) -> StackRequest {
+    let components = label_components(current);
+    if components.contains(&child) {
         StackRequest::Stacked
     } else if components
         .iter()
@@ -5317,17 +5392,25 @@ fn label_unread_is_no_apparmor(e: &std::io::Error) -> bool {
 
 /// Under the `AppArmor` profile `playpen`, which may create user
 /// namespaces, X asks that the next exec stack `playpen//command` on its
-/// label, whatever it executes (bn-23ep). The command, the fixture
-/// helper X starts and a command that is playpen itself then hold no
-/// userns grant; the profile's exec rules alone would give
+/// label, whatever it executes (bn-23ep), or `playpen//observed` with
+/// `observed` (`--profile observed-native`, bn-2e1v; there I asks, before
+/// the service enrolls it, and X inherits the request). The command, the
+/// fixture helper X starts and a command that is playpen itself then hold
+/// no userns grant; the profile's exec rules alone would give
 /// `/usr/local/bin/playpen` the label `playpen`. Without `AppArmor`, or
 /// under a label without Playpen's profile, nothing is asked.
 ///
 /// # Errors
 /// When the label cannot be read although `AppArmor` is active, or holds
 /// `playpen` and `AppArmor` refuses the request: the command would
-/// otherwise be able to create user namespaces.
-fn stack_command_profile() -> Result<(), String> {
+/// otherwise be able to create user namespaces, or under `observed` reach
+/// the observer service past the profile.
+fn stack_command_profile(observed: bool) -> Result<(), String> {
+    let (stack, child): (&str, &[u8]) = if observed {
+        (OBSERVED_STACK, b"playpen//observed")
+    } else {
+        (COMMAND_STACK, b"playpen//command")
+    };
     // The `AppArmor` file first: with another major security module,
     // /proc/self/attr/current is that module's.
     let current = match fs::read("/proc/self/attr/apparmor/current") {
@@ -5344,14 +5427,14 @@ fn stack_command_profile() -> Result<(), String> {
             ));
         }
     };
-    if command_stack_request(&current) != StackRequest::Ask {
+    if command_stack_request(&current, child) != StackRequest::Ask {
         return Ok(());
     }
     let write = |path: &str| {
         fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, COMMAND_STACK.as_bytes()))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, stack.as_bytes()))
     };
     write("/proc/self/attr/apparmor/exec")
         .or_else(|e| {
@@ -5363,11 +5446,111 @@ fn stack_command_profile() -> Result<(), String> {
         })
         .map_err(|e| {
             format!(
-                "cannot stack the AppArmor profile playpen//command on the command: {e}. \
+                "cannot stack the AppArmor profile {} on the command: {e}. \
                  Load the profile this release ships (apparmor/playpen in the release \
-                 bundle, packaging/apparmor/playpen in the source; README \"Install\")"
+                 bundle, packaging/apparmor/playpen in the source; README \"Install\")",
+                &stack["stack ".len()..]
             )
         })
+}
+
+/// The `AppArmor` attribute `name` of this process (`current`, `exec`):
+/// `/proc/self/attr/apparmor/NAME`, or `/proc/self/attr/NAME` on a kernel
+/// without that directory.
+fn read_apparmor_attr(name: &str) -> std::io::Result<Vec<u8>> {
+    match fs::read(format!("/proc/self/attr/apparmor/{name}")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::read(format!("/proc/self/attr/{name}"))
+        }
+        r => r,
+    }
+}
+
+/// What X does under `--profile observed-native`, given its label
+/// (`current`) and the label pending on its exec as the kernel reads it
+/// back (`exec`; `None` when nothing is pending, which the kernel answers
+/// with `EINVAL`), with `AppArmor` active: go on only when
+/// `playpen//observed` is a component of the label the command will get,
+/// there already or pending. A label with no Playpen profile is refused
+/// too: the launcher refuses it first (`observed::second_layer`), and
+/// with `AppArmor` enabled the second layer is required (plan 14.17;
+/// review of bn-2e1v, F2). `Err` names what is wrong.
+fn observed_stack_check(current: &[u8], exec: Option<&[u8]>) -> Result<(), String> {
+    const CHILD: &[u8] = b"playpen//observed";
+    let shown = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
+    let enforced = |label: &[u8]| {
+        if label_enforcing(label) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the command's label would be {:?}, whose profiles do not all enforce",
+                shown(label)
+            ))
+        }
+    };
+    match command_stack_request(current, CHILD) {
+        StackRequest::Stacked => return enforced(current),
+        StackRequest::Nothing => {
+            return Err(format!(
+                "AppArmor is enabled and the process runs as {:?}, under no profile of Playpen's",
+                shown(current)
+            ));
+        }
+        StackRequest::Ask => {}
+    }
+    match exec {
+        Some(p) if command_stack_request(p, CHILD) == StackRequest::Stacked => enforced(p),
+        Some(p) => Err(format!(
+            "the label pending on the command's exec is {:?}, not a stack with playpen//observed",
+            shown(p)
+        )),
+        None => Err(format!(
+            "no label is pending on the command's exec, and the process runs as {:?}",
+            shown(current)
+        )),
+    }
+}
+
+/// Under `--profile observed-native`, X's check, before Landlock and
+/// before the command's exec, that the request I made before enrollment
+/// ([`stack_command_profile`]) is pending on its exec and X inherited it
+/// (bn-2e1v, review cr-2fgcgv): it reads, and writes nothing, since a
+/// write to /proc/self/attr by an enrolled task is judged. Without it the
+/// command would run under `playpen` or `playpen//command`, outside the
+/// second layer, with nothing said.
+///
+/// # Errors
+/// When `AppArmor` is active, X's label holds `playpen` without
+/// `playpen//observed`, and `playpen//observed` is not in the label
+/// pending on its exec; or when a label cannot be read although
+/// `AppArmor` is active.
+fn check_observed_stack() -> Result<(), String> {
+    let current = match read_apparmor_attr("current") {
+        Ok(c) => c,
+        Err(e) if label_unread_is_no_apparmor(&e) => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read this process's AppArmor label, so cannot tell whether the \
+                 command holds the profile playpen//observed: {e}"
+            ));
+        }
+    };
+    let exec = match read_apparmor_attr("exec") {
+        Ok(p) => Some(p),
+        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => None,
+        Err(e) => {
+            return Err(format!(
+                "cannot read the AppArmor label pending on the command's exec: {e}"
+            ));
+        }
+    };
+    observed_stack_check(&current, exec.as_deref()).map_err(|why| {
+        format!(
+            "the AppArmor profile playpen//observed is not stacked on the command: {why}. \
+             Load the profile this release ships (apparmor/playpen in the release bundle, \
+             packaging/apparmor/playpen in the source; README \"Install\")"
+        )
+    })
 }
 
 /// The host id that id 0 of the outer namespace maps to, from a map that
@@ -5435,7 +5618,16 @@ mod tests {
             b"playpen//null-x (enforce)\n",
         ] {
             let shown = String::from_utf8_lossy(label);
-            assert_eq!(command_stack_request(label), StackRequest::Ask, "{shown}");
+            assert_eq!(
+                command_stack_request(label, b"playpen//command"),
+                StackRequest::Ask,
+                "{shown}"
+            );
+            assert_eq!(
+                command_stack_request(label, b"playpen//observed"),
+                StackRequest::Ask,
+                "{shown}"
+            );
         }
         for label in [
             &b"playpen//&playpen//command (enforce)\n"[..],
@@ -5444,8 +5636,32 @@ mod tests {
         ] {
             let shown = String::from_utf8_lossy(label);
             assert_eq!(
-                command_stack_request(label),
+                command_stack_request(label, b"playpen//command"),
                 StackRequest::Stacked,
+                "{shown}"
+            );
+            // Under observed-native, playpen//command is asked over (the
+            // request is then refused, and X runs nothing).
+            assert_eq!(
+                command_stack_request(label, b"playpen//observed"),
+                StackRequest::Ask,
+                "{shown}"
+            );
+        }
+        for label in [
+            &b"playpen//&playpen//observed (enforce)\n"[..],
+            b"foo//&playpen//&playpen//observed (enforce)\n",
+            b"playpen//observed (enforce)\n",
+        ] {
+            let shown = String::from_utf8_lossy(label);
+            assert_eq!(
+                command_stack_request(label, b"playpen//observed"),
+                StackRequest::Stacked,
+                "{shown}"
+            );
+            assert_eq!(
+                command_stack_request(label, b"playpen//command"),
+                StackRequest::Ask,
                 "{shown}"
             );
         }
@@ -5458,13 +5674,69 @@ mod tests {
             b"",
         ] {
             let shown = String::from_utf8_lossy(label);
-            assert_eq!(
-                command_stack_request(label),
-                StackRequest::Nothing,
-                "{shown}"
-            );
+            for child in [&b"playpen//command"[..], b"playpen//observed"] {
+                assert_eq!(
+                    command_stack_request(label, child),
+                    StackRequest::Nothing,
+                    "{shown}"
+                );
+            }
         }
         assert_eq!(COMMAND_STACK, "stack playpen//command");
+        assert_eq!(OBSERVED_STACK, "stack playpen//observed");
+    }
+
+    /// Under `--profile observed-native`, X goes on only when the command
+    /// will get `playpen//observed` (review cr-2fgcgv): the request I made
+    /// is pending, or the label holds it already. A label of `playpen`'s
+    /// with nothing pending, or with `playpen//command` pending, is
+    /// refused, and so is one with no Playpen profile (F2).
+    #[test]
+    fn x_refuses_an_observed_run_whose_stack_is_not_pending() {
+        let pending = &b"playpen//&playpen//observed (enforce)\n"[..];
+        for (current, exec) in [
+            (&b"playpen (enforce)\n"[..], Some(pending)),
+            (
+                b"foo//&playpen (enforce)\n",
+                Some(b"foo//&playpen//&playpen//observed (enforce)\n"),
+            ),
+            // Nested: a run's command that is playpen holds the stack already.
+            (b"playpen//&playpen//observed (enforce)\n", None),
+            (
+                b"playpen//&playpen//command//&playpen//observed (enforce)\n",
+                None,
+            ),
+        ] {
+            let shown = String::from_utf8_lossy(current);
+            assert_eq!(observed_stack_check(current, exec), Ok(()), "{shown}");
+        }
+        for (current, exec) in [
+            (&b"playpen (enforce)\n"[..], None),
+            (
+                b"playpen (enforce)\n",
+                Some(&b"playpen//&playpen//command (enforce)\n"[..]),
+            ),
+            (b"playpen (enforce)\n", Some(b"playpen (enforce)\n")),
+            (b"playpen//&playpen//command (enforce)\n", None),
+            // Not enforcing (review th-2anr8k).
+            (
+                b"playpen (enforce)\n",
+                Some(b"playpen//&playpen//observed (complain)\n"),
+            ),
+            (
+                b"playpen (enforce)\n",
+                Some(b"playpen (enforce)//&playpen//observed (complain)\n"),
+            ),
+            (b"playpen//&playpen//observed (complain)\n", None),
+            // AppArmor active, and no profile of Playpen's (F2).
+            (b"unconfined\n", None),
+            (b"unconfined\n", Some(pending)),
+            (b"foo (enforce)\n", None),
+        ] {
+            let shown = String::from_utf8_lossy(current);
+            let r = observed_stack_check(current, exec);
+            assert!(r.is_err(), "{shown}: {r:?}");
+        }
     }
 
     /// X goes on without its label only when `AppArmor` is not active

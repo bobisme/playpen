@@ -132,6 +132,10 @@ pub struct ObserverReport {
     pub not_claimed: &'static [&'static str],
     /// What the claim rests on.
     pub trust_assumptions: &'static [&'static str],
+    /// What stands beside the service's identity and the BPF guard:
+    /// `apparmor playpen//observed`, or `none: ...` when the host does not
+    /// enable `AppArmor` (plan 14.17; `observed::SecondLayer`).
+    pub second_layer: &'static str,
 }
 
 /// The effect families `observed-native` claims (plan 14.17).

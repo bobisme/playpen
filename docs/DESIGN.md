@@ -859,6 +859,46 @@ What the profile grants, and to whom (bn-23ep):
     is not dumpable (C clears the flag before it forks S, and I never
     executes), and the command holds no capability over I's memory's
     namespace, the initial one.
+- Under `--profile observed-native` the command runs as
+  `playpen//&playpen//observed` instead (bn-2e1v; the plan's 14.17). The
+  child profile `playpen//observed` has `playpen//command`'s rules, and
+  takes the observer service out of the workload's reach, as a second
+  layer behind the service's own identity and the sensor's BPF guard:
+  signals and ptrace only toward tasks of the run (any task can still
+  signal and trace the run), no mount, umount, remount or pivot_root
+  (a bind mount or a second `cgroup2` mount would show a denied file
+  under a path no rule names), and no access to the service's
+  directories (`@{playpen_observer}`, the packaged defaults of
+  `observer.conf`), its lock (`/run/playpen-observer.lock`), the BPF
+  filesystem, or a cgroup file for writing; each refusal is audited
+  (`apparmor="DENIED"`). The command runs as
+  `playpen//&playpen//observed`; a program it starts runs as
+  `playpen//&playpen//command//&playpen//observed`, since `playpen`'s
+  `cix /** -> &playpen//command` applies to that component and
+  `playpen//observed` executes with `ix`. The peer rules name both
+  labels, so a command signals and traces what it started (with the
+  command's label alone it could not: a `kill` of an exec'd `sleep` was
+  denied). Where AppArmor is in the kernel's LSM list, an observed run is
+  refused unless the launcher runs under `playpen` and every profile of
+  the command's label enforces (in complain mode the peer limits, which
+  are not outright denials, would allow everything): the second layer is
+  required there (plan 14.17); where it is not, the report says the
+  guard stands alone. A path rule
+  does not cover `BPF_OBJ_GET`, which opens a pin without opening a
+  file: there the guard stands alone. Here I, the run's init, asks for
+  the stack (`stack playpen//observed`), not X: once the service has
+  enrolled the run, a write of a run task's to `/proc/self/attr` is an
+  out-of-policy file write, judged a violation (every observed run under
+  AppArmor read `violated` until this was moved). I asks before it parks
+  for enrollment, and X, which I forks after the release, inherits the
+  pending request (AppArmor copies it at fork, `aa_dup_task_ctx`); I
+  itself never executes. X checks it, by a read, before Landlock: under a
+  label of `playpen`'s without the child, it reads the label pending on
+  its exec (`/proc/self/attr/apparmor/exec`) and runs nothing unless
+  `playpen//observed` is in it (review cr-2fgcgv), so a request lost on
+  the way does not leave the command under `playpen` or
+  `playpen//command` with nothing said. `playpen//command` denies `change_profile`, so
+  a run under it cannot ask for `playpen//observed`, and the reverse.
 - A program with a profile of its own runs under the stack, not under
   its own profile. Ubuntu's `apparmor` package loads such profiles, in
   unconfined mode with `userns`, for programs like `podman`, `buildah`,

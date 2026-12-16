@@ -31,7 +31,12 @@
 //! - `bpf` is not in the kernel's LSM list ([`crate::observer::load::LSM_LIST`]):
 //!   the guard would attach and never run;
 //! - the sensor's pin directory is not root's, 0700, on the BPF
-//!   filesystem ([`check_pins`]), a consistency check only.
+//!   filesystem ([`check_pins`]), a consistency check only;
+//! - `AppArmor` is enabled on the host and the launcher does not run under
+//!   Playpen's profile `playpen` ([`second_layer`]): the command would get
+//!   no `playpen//observed`, the second layer plan 14.17 requires where
+//!   the host enables `AppArmor`. With `AppArmor` not enabled the run goes
+//!   on with the guard alone, and the report and a note say so.
 //!
 //! The launcher connects through the descriptor of the socket's directory
 //! it checked, never by path again, and reads the verdict through the
@@ -97,6 +102,76 @@ pub struct Service {
     pub gid: u32,
     /// The caller's subordinate ranges, as [`preflight`] read them.
     ranges: Ranges,
+    /// The second layer behind the service's identity and the guard.
+    pub second_layer: SecondLayer,
+}
+
+/// What stands, on this host, beside the service's identity and the BPF
+/// guard (plan 14.17; review of bn-2e1v, F2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecondLayer {
+    /// `AppArmor` is enabled and the launcher runs under `playpen`: the
+    /// command gets `playpen//observed`, which the run's stages check.
+    AppArmor,
+    /// `AppArmor` is not in the kernel's LSM list: the guard alone.
+    NotEnabled,
+}
+
+impl SecondLayer {
+    /// The report's words (`observer.second_layer`).
+    #[must_use]
+    pub const fn report(self) -> &'static str {
+        match self {
+            Self::AppArmor => "apparmor playpen//observed",
+            Self::NotEnabled => {
+                "none: apparmor is not enabled on this host, the guard stands alone"
+            }
+        }
+    }
+}
+
+/// The second layer, given the kernel's LSM list (`lsm`) and a reader of
+/// the launcher's `AppArmor` label (`/proc/self/attr/apparmor/current`).
+///
+/// # Errors
+///
+/// When `AppArmor` is enabled and the label cannot be read, or has no
+/// component of Playpen's profile: the profile is not loaded, or this
+/// binary is not at the path it attaches to.
+pub fn second_layer(
+    lsm: &str,
+    label: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<SecondLayer, String> {
+    if !lsm.trim().split(',').any(|l| l == "apparmor") {
+        return Ok(SecondLayer::NotEnabled);
+    }
+    let label = label().map_err(|e| {
+        format!(
+            "AppArmor is enabled on this host, and this playpen's AppArmor label cannot be read ({e}), \
+             so it cannot tell whether the command gets the profile playpen//observed"
+        )
+    })?;
+    if crate::sandbox::label_has_playpen(&label) {
+        if crate::sandbox::label_enforcing(&label) {
+            return Ok(SecondLayer::AppArmor);
+        }
+        return Err(format!(
+            "AppArmor is enabled on this host, and this playpen runs under its profile playpen not \
+             enforcing (its label is {:?}): a profile in complain mode allows what it does not \
+             deny outright, playpen//observed's limits on signals and ptrace among it, so \
+             --profile observed-native refuses. Load the profile this release ships in enforce \
+             mode (apparmor_parser -r without -C; README \"Install\")",
+            String::from_utf8_lossy(&label).trim()
+        ));
+    }
+    Err(format!(
+        "AppArmor is enabled on this host, and this playpen does not run under its profile playpen \
+         (its label is {:?}), so the command would not get playpen//observed, which \
+         --profile observed-native requires where AppArmor is enabled. Load the profile this \
+         release ships (apparmor/playpen in the release bundle, packaging/apparmor/playpen in \
+         the source; README \"Install\"), or install playpen at the path it names (@{{playpen}})",
+        String::from_utf8_lossy(&label).trim()
+    ))
 }
 
 /// A user's subordinate ranges, `(start, count)`: user IDs, then group IDs.
@@ -695,7 +770,13 @@ pub fn preflight(config: &Path, workload: Option<(u32, u32)>) -> Result<Service,
             cfg.service_uid
         ));
     }
+    // The second layer, before anything is asked of the service.
+    let second_layer = second_layer(
+        &std::fs::read_to_string(crate::observer::load::LSM_LIST).unwrap_or_default(),
+        || std::fs::read("/proc/self/attr/apparmor/current"),
+    )?;
     let service = Service {
+        second_layer,
         socket: socket.clone(),
         socket_dir: Arc::new(socket_dir),
         reports_dir: cfg.reports_dir(),
@@ -786,6 +867,34 @@ impl Held {
     pub fn stdio() -> Result<Self, String> {
         let (i, o, e) = (std::io::stdin(), std::io::stdout(), std::io::stderr());
         Self::of(&[(i.as_fd(), false), (o.as_fd(), true), (e.as_fd(), true)])
+    }
+
+    /// Holds this binary's own file too, granted to read and execute by its
+    /// identity alone, for the `--fixture` helper, which X starts from
+    /// `/proc/self/exe` (bn-2e1v, review F6): that file is the launcher's,
+    /// reached through the launcher's mount, which no place of the run's
+    /// policy names, so its exec was judged a violation and every observed
+    /// run with a fixture read `violated`. The grant names that one inode,
+    /// held open (and executing) for the run's whole life.
+    ///
+    /// # Errors
+    ///
+    /// When `/proc/self/exe` cannot be opened or read.
+    pub fn with_own_exe(mut self) -> Result<Self, String> {
+        let exe = std::fs::File::open("/proc/self/exe")
+            .map_err(|e| format!("cannot hold this playpen's own file: {e}"))?;
+        let st = nix::sys::stat::fstat(exe.as_fd())
+            .map_err(|e| format!("cannot read this playpen's own file: {e}"))?;
+        self.grants.push(Grant {
+            kind: PlaceKind::Held,
+            access: Access::READ_EXEC,
+            identity: Identity::Held(ObjectId {
+                sb: st.st_dev,
+                ino: st.st_ino,
+            }),
+        });
+        self.fds.push(exe.into());
+        Ok(self)
     }
 
     /// What the held objects grant.
@@ -1207,6 +1316,61 @@ pub fn read_verdict(service: &Service, e: &Enrolled, wait: Duration) -> Result<V
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt as _;
+
+    /// With `AppArmor` enabled the launcher must run under `playpen`, or
+    /// nothing is run; with it not enabled the guard stands alone, said in
+    /// the report (review of bn-2e1v, F2).
+    #[test]
+    fn apparmor_enabled_needs_the_launcher_under_playpen() {
+        let on = "capability,landlock,lockdown,yama,apparmor,bpf\n";
+        let off = "capability,landlock,lockdown,yama,bpf\n";
+        let never = || -> std::io::Result<Vec<u8>> { panic!("the label is not read") };
+        assert_eq!(second_layer(off, never), Ok(SecondLayer::NotEnabled));
+        assert_eq!(second_layer("", never), Ok(SecondLayer::NotEnabled));
+        for label in [
+            &b"playpen (enforce)\n"[..],
+            b"foo//&playpen (enforce)\n",
+            b"playpen//&playpen//command (enforce)\n",
+        ] {
+            assert_eq!(
+                second_layer(on, || Ok(label.to_vec())),
+                Ok(SecondLayer::AppArmor),
+                "{}",
+                String::from_utf8_lossy(label)
+            );
+        }
+        // Not enforcing (review th-2anr8k of bn-2e1v).
+        for label in [
+            &b"playpen (complain)\n"[..],
+            b"foo (enforce)//&playpen (complain)\n",
+        ] {
+            let r = second_layer(on, || Ok(label.to_vec()));
+            assert!(
+                r.as_ref().is_err_and(|e| e.contains("not enforcing")),
+                "{}: {r:?}",
+                String::from_utf8_lossy(label)
+            );
+        }
+        for label in [
+            &b"unconfined\n"[..],
+            b"foo (enforce)\n",
+            b"playpenx (enforce)\n",
+        ] {
+            let r = second_layer(on, || Ok(label.to_vec()));
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("does not run under its profile playpen")),
+                "{}: {r:?}",
+                String::from_utf8_lossy(label)
+            );
+        }
+        let r = second_layer(on, || Err(std::io::Error::from_raw_os_error(libc::EACCES)));
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(
+            SecondLayer::NotEnabled.report(),
+            "none: apparmor is not enabled on this host, the guard stands alone"
+        );
+    }
 
     #[test]
     fn the_lsm_list_must_hold_bpf() {
