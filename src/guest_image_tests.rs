@@ -286,13 +286,14 @@ fn the_compiled_pins_are_the_locks_outputs() {
     let pins = Pin::compiled().unwrap_or_else(|e| panic!("{e}"));
     let lock = include_str!("../packaging/guest/guest.lock");
     for p in &pins {
-        let line = format!("output {} {}", p.name(), hex(&p.sha256));
+        let line = format!("output {} {} {}", p.name(), hex(&p.sha256), p.cap);
         assert!(lock.lines().any(|l| l == line), "no line {line}");
         assert_eq!(
             crate::hostile::pinned(p.name()),
             Some(hex(&p.sha256).as_str())
         );
     }
+    assert_eq!(pins.clone().map(|p| p.cap), [18_774_848, 134_217_728]);
     assert_eq!(pins.map(|p| p.name()), ["vmlinux", "rootfs.ext4"]);
     assert_eq!(parse_hex("AB"), None);
     assert_eq!(parse_hex(&"A".repeat(64)), None);
@@ -456,10 +457,15 @@ fn a_run_waits_for_an_install_within_a_bound_and_says_so() {
         .unwrap_or_else(|e| panic!("{e}"));
     drop(free);
     assert!(said.is_empty(), "{said:?}");
-    // Held, then let go after 300 ms: the run waits, then takes it.
+    // Held until the run has said it waits (so the holder it names is
+    // still there when it reads /proc/locks, however loaded the host;
+    // Mythos review F12), then let go after 300 ms more: the run waits,
+    // then takes it.
     let install = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
     install.try_lock().unwrap_or_else(|e| panic!("{e}"));
+    let (waiting, heard) = std::sync::mpsc::channel::<()>();
     let releaser = std::thread::spawn(move || {
+        let _ = heard.recv_timeout(Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(300));
         drop(install);
     });
@@ -467,6 +473,7 @@ fn a_run_waits_for_an_install_within_a_bound_and_says_so() {
     let (got, _) =
         crate::hostile::lock_images_within(&t.cache(), Duration::from_secs(5), &mut |l: &str| {
             said.push(l.to_owned());
+            let _ = waiting.send(());
         })
         .unwrap_or_else(|e| panic!("{e}"));
     assert!(start.elapsed() >= Duration::from_millis(250));
@@ -574,4 +581,217 @@ fn a_refused_cache_home_makes_nothing() {
         "a refused install made {}",
         open.join("a").display()
     );
+}
+
+/// bn-cxk2: an image's URL is this playpen's release, `v` and its Cargo
+/// version, then its name; a base given by `--url` replaces the release.
+#[test]
+fn the_download_url_is_this_playpens_release() {
+    assert_eq!(
+        image_url(&release_base(), "vmlinux"),
+        format!(
+            "https://github.com/bobisme/playpen/releases/download/v{}/vmlinux",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(
+        image_url("https://mirror.example/x/", "rootfs.ext4"),
+        "https://mirror.example/x/rootfs.ext4"
+    );
+}
+
+/// bn-cxk2: a base that is not HTTPS, or that `/NAME` would not end, is
+/// refused before anything is made or downloaded.
+#[test]
+fn a_base_url_that_is_not_https_is_refused_before_anything() {
+    assert_eq!(check_base("https://localhost:8443/v0.2.1"), Ok(()));
+    for bad in [
+        "http://localhost/v0.2.1",
+        "HTTPS://localhost",
+        "https://",
+        "https:///path",
+        "ftp://x",
+        "localhost/v0.2.1",
+        "https://h/a?b=",
+        "https://h/a#b",
+        "https://h/a b",
+        "https://h/a\nb",
+        "https://{h,i}/a",
+        "https://h/{a,b}",
+    ] {
+        assert!(
+            matches!(check_base(bad), Err(Error::Refused(_))),
+            "{bad:?} was not refused"
+        );
+    }
+    let t = TestDir::new("nothttps");
+    let called = std::cell::Cell::new(false);
+    let e = err(download_then(
+        &pins(),
+        &t.cache(),
+        "http://localhost/v0.2.1",
+        &|_| {
+            called.set(true);
+            Ok(Vec::new())
+        },
+    ));
+    assert!(matches!(e, Error::Refused(_)), "{e}");
+    assert!(!called.get());
+    assert!(
+        !t.0.join("cache").exists(),
+        "a refused download made the cache"
+    );
+}
+
+/// The names in the cache's `playpen` directory.
+fn playpen_listing(t: &TestDir) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(t.0.join("cache/playpen")).map_or_else(
+        |_| Vec::new(),
+        |rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        },
+    );
+    v.sort();
+    v
+}
+
+/// bn-cxk2: a download that fails (here no server answers) hands nothing
+/// to the install and leaves no directory of its own.
+#[test]
+fn a_failed_download_installs_nothing_and_leaves_nothing() {
+    let t = TestDir::new("dlfail");
+    let called = std::cell::Cell::new(false);
+    // Port 1 on the loopback: nothing listens there, so curl's connection
+    // is refused at once; no packet leaves the host.
+    let e = err(download_then(
+        &pins(),
+        &t.cache(),
+        "https://127.0.0.1:1",
+        &|_| {
+            called.set(true);
+            Ok(Vec::new())
+        },
+    ));
+    println!("failed: {e}");
+    assert!(matches!(e, Error::Failed(_)), "{e}");
+    assert!(e.to_string().contains("https://127.0.0.1:1/vmlinux"), "{e}");
+    assert!(!called.get(), "the install ran after a failed download");
+    assert_eq!(playpen_listing(&t), Vec::<String>::new());
+}
+
+/// bn-cxk2: what a killed download left (a directory named for a PID that
+/// is no live process) is removed by the next download, by its two image
+/// names; one of a live process, one holding anything else, and a file of
+/// such a name are left.
+#[test]
+fn what_a_killed_download_left_is_removed_by_the_next() {
+    let t = TestDir::new("dlleft");
+    let playpen = t.0.join("cache/playpen");
+    std::fs::create_dir_all(&playpen).unwrap_or_else(|e| panic!("{e}"));
+    let ns = own_pid_namespace().unwrap_or_else(|| panic!("no /proc/self/ns/pid"));
+    // PID 4194304 is above the largest PID Linux gives (2^22).
+    let dead = playpen.join(format!(".guest-download-{ns}-4194304-1"));
+    let other = playpen.join(format!(".guest-download-{ns}-4194304-2"));
+    let live = playpen.join(format!(".guest-download-{ns}-{}-3", std::process::id()));
+    // Another PID namespace's download (a container sharing the cache):
+    // its PID means nothing here, so it is left.
+    let foreign = playpen.join(format!(".guest-download-{}-4194304-5", ns + 1));
+    for d in [&dead, &other, &live, &foreign] {
+        std::fs::create_dir(d).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(d.join("vmlinux"), b"k").unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::write(dead.join("rootfs.ext4"), b"r").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(other.join("notes"), b"n").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(
+        playpen.join(format!(".guest-download-{ns}-4194304-4")),
+        b"f",
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let dir = File::open(&playpen).unwrap_or_else(|e| panic!("{e}"));
+    remove_dead_downloads(&dir, &playpen);
+    let live_name = live
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    let mut want = vec![
+        format!(".guest-download-{ns}-4194304-2"),
+        format!(".guest-download-{ns}-4194304-4"),
+        format!(".guest-download-{}-4194304-5", ns + 1),
+        live_name,
+    ];
+    want.sort();
+    assert_eq!(playpen_listing(&t), want);
+    assert!(!other.join("vmlinux").exists() && other.join("notes").exists());
+    assert!(live.join("vmlinux").exists());
+    assert!(
+        foreign.join("vmlinux").exists(),
+        "another namespace's download was judged here"
+    );
+}
+
+/// bn-cxk2 review (F1, the reviewer's test): a symbolic link named like a
+/// dead download's directory is not followed: the directory it names
+/// keeps its files, and the link stays.
+#[test]
+fn a_link_named_like_a_dead_download_is_not_followed() {
+    let t = TestDir::new("dllink");
+    let playpen = t.0.join("cache/playpen");
+    let guest = playpen.join("guest");
+    std::fs::create_dir_all(&guest).unwrap_or_else(|e| panic!("{e}"));
+    for n in ["vmlinux", "rootfs.ext4"] {
+        std::fs::write(guest.join(n), b"x").unwrap_or_else(|e| panic!("{e}"));
+    }
+    let ns = own_pid_namespace().unwrap_or_else(|| panic!("no /proc/self/ns/pid"));
+    let link = playpen.join(format!(".guest-download-{ns}-4194304-1"));
+    std::os::unix::fs::symlink("guest", &link).unwrap_or_else(|e| panic!("{e}"));
+    let dir = File::open(&playpen).unwrap_or_else(|e| panic!("{e}"));
+    remove_dead_downloads(&dir, &playpen);
+    assert!(
+        guest.join("vmlinux").exists() && guest.join("rootfs.ext4").exists(),
+        "the cleanup followed the link"
+    );
+    assert!(
+        link.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink()),
+        "the link was removed"
+    );
+}
+
+/// bn-cxk2 review (F4): a base with a user name or password is refused
+/// without printing it.
+#[test]
+fn a_base_url_with_a_password_is_refused_and_not_printed() {
+    for bad in [
+        "https://someone:hunter2@mirror.example/v1",
+        "https://hunter2@mirror.example",
+        "http://someone:hunter2@mirror.example/v1",
+        "someone:hunter2@mirror.example/v1",
+    ] {
+        let e = check_base(bad).err();
+        assert!(matches!(e, Some(Error::Refused(_))), "{bad:?}: {e:?}");
+        let msg = e.map_or_else(String::new, |e| e.to_string());
+        assert!(msg.contains("user name or password"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
+    }
+    // An @ in the path is no user name.
+    assert_eq!(check_base("https://mirror.example/a@b/v1"), Ok(()));
+}
+
+/// bn-cxk2 review (F9): a pin needs its digest and its size, and the
+/// refusal names which is missing.
+#[test]
+fn a_pin_needs_its_digest_and_size_and_says_which_is_missing() {
+    let a = "a".repeat(64);
+    let p =
+        Pin::from_line("vmlinux", (Some(a.as_str()), Some(7))).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((p.name(), p.cap), ("vmlinux", 7));
+    let e = err(Pin::from_line("vmlinux", (Some(a.as_str()), None)));
+    assert!(
+        e.to_string()
+            .contains("pins the SHA-256 of vmlinux but not its size"),
+        "{e}"
+    );
+    let e = err(Pin::from_line("vmlinux", (None, Some(7))));
+    assert!(e.to_string().contains("pins no vmlinux"), "{e}");
 }

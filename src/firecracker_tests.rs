@@ -668,24 +668,33 @@ fn the_download_streams_to_the_file_and_is_capped() {
     };
     let arg = vec![src.display().to_string()];
     let mut out = open("a");
-    download_with("cat", &arg, &mut out, 10).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(download_with("cat", &arg, &mut out, 10), Ok(10));
     assert_eq!(
         std::fs::read(t.0.join("a")).ok().as_deref(),
         Some(&b"0123456789"[..])
     );
     let mut out = open("b");
     let e = download_with("cat", &arg, &mut out, 9).err();
-    assert_eq!(e.as_deref(), Some("more than 9 bytes"));
+    assert_eq!(e, Some(DownloadError::Over(9)));
+    assert_eq!(DownloadError::Over(9).to_string(), "more than 9 bytes");
     let mut out = open("c");
     let e = download_with("false", &[], &mut out, 9)
         .err()
-        .unwrap_or_default();
+        .map_or_else(String::new, |e| e.to_string());
     assert!(e.starts_with("false exit status: 1"), "{e}");
+    // curl's own refusal of a body it was told is larger than the cap
+    // (exit status 63) is the cap, not a failure (bn-cxk2).
+    let mut out = open("d");
+    let exit63 = ["-c".to_owned(), "exit 63".to_owned()];
+    assert_eq!(
+        download_with("sh", &exit63, &mut out, 9).err(),
+        Some(DownloadError::Over(9))
+    );
 }
 
 #[test]
 fn curl_is_asked_for_https_only_and_no_curlrc() {
-    let a = curl_args(FIRECRACKER.url());
+    let a = curl_args(FIRECRACKER.url(), MAX_TARBALL);
     assert_eq!(
         a.first().map(String::as_str),
         Some("-q"),
@@ -696,6 +705,12 @@ fn curl_is_asked_for_https_only_and_no_curlrc() {
     assert!(has(["--max-filesize", &MAX_TARBALL.to_string()]));
     assert!(has(["--output", "-"]) && has(["--url", FIRECRACKER.url()]));
     assert!(a.iter().any(|s| s == "--fail") && a.iter().any(|s| s == "--tlsv1.2"));
+    assert!(
+        a.iter().any(|s| s == "--globoff"),
+        "a URL must not expand to several"
+    );
+    assert!(has(["--speed-limit", "1024"]) && has(["--speed-time", "30"]));
+    assert!(has(["--max-time", "3600"]));
     assert!(
         FIRECRACKER
             .url()

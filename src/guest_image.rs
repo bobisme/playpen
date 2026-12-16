@@ -23,6 +23,15 @@
 //! renamed unless every image matched its pin; then each is renamed over
 //! its name and the directory synced. A run takes only the exact names,
 //! so it never reads a partly written image.
+//!
+//! `playpen hostile install-guest --download` ([`download`]) fetches the
+//! two from a release (this playpen's own, [`release_base`], unless
+//! `--url` names another) with `curl` over HTTPS, reading no more than
+//! each image's pinned size plus one byte, into a new directory of its
+//! own in the cache's `playpen` directory. Then it installs that directory
+//! with [`install`]: the same code, and the same pin check, as
+//! `install-guest DIR`. The host is not trusted; the pins decide
+//! (bn-cxk2).
 
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
@@ -44,33 +53,45 @@ pub const DIRS: [&str; 2] = ["playpen", "guest"];
 /// `.install-PID-NANOS-NAME`. A run never reads them.
 const STAGED_PREFIX: &str = ".install-";
 
-/// The largest kernel taken (6.1.194's `vmlinux` is 18 MiB).
-const MAX_KERNEL: u64 = 64 << 20;
-/// The largest root image taken (it is 128 MiB).
-const MAX_ROOTFS: u64 = 512 << 20;
-
-/// One image and the SHA-256 it must have.
+/// One image, the SHA-256 it must have and its size.
 #[derive(Debug, Clone)]
 pub struct Pin {
     name: &'static str,
     sha256: Sha256Digest,
+    /// The pinned size: the largest source an install takes, and the size
+    /// a download must have (no more than this is read, plus one byte).
     cap: u64,
 }
 
 impl Pin {
     /// The kernel's and the root image's pins, compiled into playpen from
-    /// `packaging/guest/guest.lock`.
+    /// `packaging/guest/guest.lock`: each `output` line's SHA-256 and size.
     ///
     /// # Errors
     /// When the lock compiled in lacks a well-formed `output` pin.
     pub fn compiled() -> Result<[Self; 2], Error> {
-        let pin = |name: &'static str, cap: u64| {
-            crate::hostile::pinned(name)
-                .and_then(parse_hex)
-                .map(|sha256| Self { name, sha256, cap })
-                .ok_or_else(|| Error::Failed(format!("this playpen pins no {name}")))
+        let pin = |name: &'static str| {
+            Self::from_line(name, crate::hostile::output_pin(crate::hostile::LOCK, name))
         };
-        Ok([pin("vmlinux", MAX_KERNEL)?, pin("rootfs.ext4", MAX_ROOTFS)?])
+        Ok([pin("vmlinux")?, pin("rootfs.ext4")?])
+    }
+
+    /// The pin of image `name` from its `output` line's digest and size,
+    /// as [`crate::hostile::output_pin`] read them; refused, naming what
+    /// is missing, unless both are there.
+    pub(crate) fn from_line(
+        name: &'static str,
+        (sha256, cap): (Option<&str>, Option<u64>),
+    ) -> Result<Self, Error> {
+        match (sha256.and_then(parse_hex), cap) {
+            (Some(sha256), Some(cap)) => Ok(Self { name, sha256, cap }),
+            (Some(_), None) => Err(Error::Failed(format!(
+                "this playpen pins the SHA-256 of {name} but not its size: packaging/guest/guest.lock needs `output {name} SHA256 SIZE`"
+            ))),
+            _ => Err(Error::Failed(format!(
+                "this playpen pins no {name}: packaging/guest/guest.lock needs exactly one line `output {name} SHA256 SIZE`"
+            ))),
+        }
     }
 
     /// The image's file name.
@@ -129,6 +150,221 @@ pub fn install(cache: &Cache, from: &Path) -> Result<Vec<Installed>, Error> {
         ))
     })?;
     Ok(installed)
+}
+
+/// Where this playpen's releases are: each carries `vmlinux` and
+/// `rootfs.ext4` beside its tarball (`packaging/build-guest-assets.sh`).
+pub const RELEASES: &str = "https://github.com/bobisme/playpen/releases/download";
+
+/// The base URL of this playpen's own release: [`RELEASES`] and `v` with
+/// its Cargo version. An image's URL is the base, `/` and its name.
+#[must_use]
+pub fn release_base() -> String {
+    format!("{RELEASES}/v{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The URL of image `name` under `base`.
+#[must_use]
+pub fn image_url(base: &str, name: &str) -> String {
+    format!("{}/{name}", base.trim_end_matches('/'))
+}
+
+/// What a download's directory in the cache's `playpen` directory is
+/// named: `.guest-download-PIDNS-PID-NANOS`, PIDNS the inode of the
+/// download's PID namespace (`/proc/self/ns/pid`), so that a cleanup
+/// judges a PID only in its own namespace.
+const DOWNLOAD_PREFIX: &str = ".guest-download-";
+
+/// The inode of this process's PID namespace, if `/proc` shows it.
+fn own_pid_namespace() -> Option<u64> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata("/proc/self/ns/pid").ok().map(|m| m.ino())
+}
+
+/// Refuses a base URL that is not HTTPS, or that `/NAME` would not end.
+///
+/// That is one with a query, a fragment, a space or a control character.
+/// A `{` or `}` is refused too: no URL needs one, and to `curl` without
+/// `--globoff` it names several URLs (bn-cxk2 review). So is a user name or
+/// password (`user:password@host`): a mirror needs none, as the pins
+/// decide, and such a URL is not printed.
+///
+/// # Errors
+/// [`Error::Refused`] naming the base, or, for one with a user name or
+/// password, not naming it.
+pub fn check_base(base: &str) -> Result<(), Error> {
+    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
+    if after_scheme
+        .split('/')
+        .next()
+        .is_some_and(|a| a.contains('@'))
+    {
+        return Err(Error::Refused(
+            "the URL holds a user name or password (an @ before its path), which playpen does not send or print; give the mirror's URL without it".to_owned(),
+        ));
+    }
+    let host = base.strip_prefix("https://").unwrap_or_default();
+    let bad = base
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '{' | '}'));
+    if host.is_empty() || host.starts_with('/') || bad {
+        return Err(Error::Refused(format!(
+            "the URL {base:?} is not an https:// URL to which /vmlinux and /rootfs.ext4 can be added"
+        )));
+    }
+    Ok(())
+}
+
+/// Downloads this playpen's images from `base`, then installs them.
+///
+/// An image's URL is [`image_url`]. The install is [`install`], the code
+/// `install-guest DIR` runs. Nothing is installed unless both were
+/// downloaded whole and match their pins.
+///
+/// # Errors
+/// [`Error::Refused`] for a base that is not HTTPS or a download larger or
+/// smaller than its pinned size; [`Error::Failed`] for a transfer that
+/// failed; and as [`install`].
+pub fn download(cache: &Cache, base: &str) -> Result<Vec<Installed>, Error> {
+    let pins = Pin::compiled()?;
+    download_then(&pins, cache, base, &|staged| install(cache, staged))
+}
+
+/// Downloads each of `pins` from `base`, then runs `then` on them.
+///
+/// The images go into a new directory of its own in the cache's `playpen`
+/// directory, which is removed whatever `then` returned. Production's `then` is
+/// [`install`]; the download itself writes nothing in `guest` and checks no
+/// digest.
+pub(crate) fn download_then(
+    pins: &[Pin],
+    cache: &Cache,
+    base: &str,
+    then: &dyn Fn(&Path) -> Result<Vec<Installed>, Error>,
+) -> Result<Vec<Installed>, Error> {
+    check_base(base)?;
+    let missing = |path: &Path| Error::Failed(format!("{} could not be made", path.display()));
+    let (parent, parent_path) =
+        cache.open_chain(&DIRS[..1], true, "the guest image cache", &missing)?;
+    remove_dead_downloads(&parent, &parent_path);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let name = format!(
+        "{DOWNLOAD_PREFIX}{}-{}-{nanos}",
+        own_pid_namespace().unwrap_or(0),
+        std::process::id()
+    );
+    let staged_path = parent_path.join(&name);
+    nix::sys::stat::mkdirat(&parent, name.as_str(), Mode::from_bits_truncate(0o700))
+        .map_err(|e| Error::Failed(format!("cannot make {}: {e}", staged_path.display())))?;
+    let result = openat(
+        &parent,
+        name.as_str(),
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| Error::Failed(format!("cannot open {}: {e}", staged_path.display())))
+    .and_then(|staged| {
+        let r = pins
+            .iter()
+            .try_for_each(|pin| download_one(pin, base, &staged, &staged_path))
+            .and_then(|()| then(&staged_path));
+        for pin in pins {
+            let _ = unlinkat(&staged, pin.name, UnlinkatFlags::NoRemoveDir);
+        }
+        r
+    });
+    let _ = unlinkat(&parent, name.as_str(), UnlinkatFlags::RemoveDir);
+    result
+}
+
+/// Downloads `pin`'s image from `base` into a new file of its name in
+/// `staged`: no more than its pinned size plus one byte is read, and
+/// anything but exactly its pinned size is refused.
+fn download_one(pin: &Pin, base: &str, staged: &File, staged_path: &Path) -> Result<(), Error> {
+    use crate::firecracker::{DownloadError, curl_args, download_with};
+    let url = image_url(base, pin.name);
+    let path = staged_path.join(pin.name);
+    let mut out = openat(
+        staged,
+        pin.name,
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map(File::from)
+    .map_err(|e| Error::Failed(format!("cannot make {}: {e}", path.display())))?;
+    let n = download_with("curl", &curl_args(&url, pin.cap), &mut out, pin.cap).map_err(
+        |e| match e {
+            DownloadError::Over(cap) => Error::Refused(format!(
+                "the download of {url} is larger than {cap} bytes, the size this playpen pins for {} (packaging/guest/guest.lock)",
+                pin.name
+            )),
+            DownloadError::Failed(why) => {
+                Error::Failed(format!("the download of {url} failed: {why}"))
+            }
+        },
+    )?;
+    if n != pin.cap {
+        return Err(Error::Refused(format!(
+            "the download of {url} gave {n} bytes; this playpen pins {} at {} bytes (packaging/guest/guest.lock)",
+            pin.name, pin.cap
+        )));
+    }
+    Ok(())
+}
+
+/// Removes what a download that was killed left in `parent`, the cache's
+/// `playpen` directory: each `.guest-download-PIDNS-PID-*` directory of
+/// this process's PID namespace whose PID is no live process, by its two
+/// image names and then the directory. A directory of another namespace
+/// (a container sharing the cache), one that holds anything else, and
+/// anything that is not a directory (a symbolic link is not followed) are
+/// left. Nothing here can fail the download: it only frees space.
+fn remove_dead_downloads(parent: &File, parent_path: &Path) {
+    let Some(ns) = own_pid_namespace() else {
+        return;
+    };
+    let Ok(mut d) = nix::dir::Dir::openat(
+        parent,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return;
+    };
+    let dead: Vec<String> = d
+        .iter()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str().ok()?.to_owned();
+            let mut w = name.strip_prefix(DOWNLOAD_PREFIX)?.splitn(3, '-');
+            let of: u64 = w.next()?.parse().ok()?;
+            let pid: u32 = w.next()?.parse().ok()?;
+            (of == ns && !Path::new(&format!("/proc/{pid}")).exists()).then_some(name)
+        })
+        .collect();
+    for name in dead {
+        if let Ok(dir) = openat(
+            parent,
+            name.as_str(),
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map(File::from)
+        {
+            for image in ["vmlinux", "rootfs.ext4"] {
+                let _ = unlinkat(&dir, image, UnlinkatFlags::NoRemoveDir);
+            }
+        }
+        if unlinkat(parent, name.as_str(), UnlinkatFlags::RemoveDir).is_ok() {
+            sayln!(
+                "playpen: removed {}, left by a download that did not finish",
+                parent_path.join(&name).display()
+            );
+        }
+    }
 }
 
 /// How long a run waits for another holder of the images' lock (an

@@ -158,6 +158,18 @@ impl Format {
 }
 
 pub fn error(format: Format, kind: &str, message: &str, status: i32) -> i32 {
+    error_with_advice(format, kind, message, status, &[])
+}
+
+/// As [`error`], with `advice`: the JSON `advice` array, or a line each
+/// after the message.
+pub fn error_with_advice(
+    format: Format,
+    kind: &str,
+    message: &str,
+    status: i32,
+    advice: &[String],
+) -> i32 {
     if format == Format::Json {
         // A refusal that lists problems gives the heading as the message and
         // the problems, one string each, as an array.
@@ -166,9 +178,15 @@ pub fn error(format: Format, kind: &str, message: &str, status: i32) -> i32 {
         if !problems.is_empty() {
             error["problems"] = json!(problems);
         }
-        sayln!("{}", json!({"error":error,"exit_code":status,"advice":[]}));
+        sayln!(
+            "{}",
+            json!({"error":error,"exit_code":status,"advice":advice})
+        );
     } else {
         sayln!("playpen: {message}");
+        for a in advice {
+            sayln!("playpen: {a}");
+        }
     }
     status
 }

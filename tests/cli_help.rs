@@ -653,3 +653,46 @@ fn qualify_help_describes_the_hostile_profile() {
         );
     }
 }
+
+/// `install-guest DIR --url URL` is a usage error, as is `--url` without
+/// `--download`: a URL is never silently ignored while DIR is installed
+/// (bn-cxk2 review, F3). Nothing runs: the cache home is never made.
+#[test]
+fn install_guest_url_needs_download_and_conflicts_with_dir() {
+    let cache = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("install-guest-url-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    for (args, says) in [
+        (
+            &[
+                "hostile",
+                "install-guest",
+                "/nonexistent-dir",
+                "--url",
+                "https://mirror.example/v1",
+            ][..],
+            "cannot be used with",
+        ),
+        (
+            &[
+                "hostile",
+                "install-guest",
+                "--url",
+                "https://mirror.example/v1",
+            ][..],
+            "--download",
+        ),
+    ] {
+        let out = Command::new(BIN)
+            .args(args)
+            .env_remove("FORMAT")
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .expect("launch playpen");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(says), "{args:?}: {stderr}");
+        assert_eq!(out.stdout, b"", "{args:?}");
+    }
+    assert!(!cache.exists(), "a usage error ran the command");
+}

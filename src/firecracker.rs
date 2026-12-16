@@ -545,8 +545,13 @@ fn fetch_in(
     .map_err(|e| Error::Failed(format!("cannot make {}: {e}", tar_path.display())))?;
     let label = match source {
         Source::Download => {
-            download_with("curl", &curl_args(pin.url), &mut tarball, MAX_TARBALL)
-                .map_err(|e| Error::Failed(format!("download of {}: {e}", pin.url)))?;
+            download_with(
+                "curl",
+                &curl_args(pin.url, MAX_TARBALL),
+                &mut tarball,
+                MAX_TARBALL,
+            )
+            .map_err(|e| Error::Failed(format!("download of {}: {e}", pin.url)))?;
             format!("{} (downloaded from {})", tar_path.display(), pin.url)
         }
         Source::Tarball(p) => {
@@ -601,12 +606,20 @@ fn fetch_in(
     installed
 }
 
-/// The arguments for `curl`: `-q` first so that no `.curlrc` applies, HTTPS
-/// only (redirects too), TLS 1.2 or later, a failure on any HTTP error, the
-/// tarball cap, time limits, and the body to standard output.
-fn curl_args(url: &str) -> Vec<String> {
+/// The arguments for `curl`: `-q` first so that no `.curlrc` applies, the
+/// URL taken as it is (`--globoff`: `{a,b}` or `[1-2]` in it asks for one
+/// URL, not several), HTTPS only (redirects too), TLS 1.2 or later, a
+/// failure on any HTTP error, `cap` as the largest file, time limits, and
+/// the body to standard output.
+///
+/// The time limits: 30 s to connect, an end once fewer than
+/// [`CURL_SPEED_LIMIT`] bytes a second came for [`CURL_SPEED_TIME`] (a
+/// stalled server), and at most [`CURL_MAX_TIME`] for the whole transfer,
+/// enough for the 128 MiB root image at about 40 kB/s.
+pub(crate) fn curl_args(url: &str, cap: u64) -> Vec<String> {
     [
         "-q",
+        "--globoff",
         "--fail",
         "--location",
         "--max-redirs",
@@ -620,10 +633,14 @@ fn curl_args(url: &str) -> Vec<String> {
         "--show-error",
         "--connect-timeout",
         "30",
+        "--speed-limit",
+        CURL_SPEED_LIMIT,
+        "--speed-time",
+        CURL_SPEED_TIME,
         "--max-time",
-        "900",
+        CURL_MAX_TIME,
         "--max-filesize",
-        &MAX_TARBALL.to_string(),
+        &cap.to_string(),
         "--output",
         "-",
         "--url",
@@ -634,17 +651,76 @@ fn curl_args(url: &str) -> Vec<String> {
     .collect()
 }
 
+/// Bytes a second below which a transfer counts as stalled.
+pub(crate) const CURL_SPEED_LIMIT: &str = "1024";
+
+/// Seconds a transfer may stay below [`CURL_SPEED_LIMIT`] before `curl`
+/// ends it.
+pub(crate) const CURL_SPEED_TIME: &str = "30";
+
+/// Seconds a whole transfer may take.
+pub(crate) const CURL_MAX_TIME: &str = "3600";
+
+/// Why [`download_with`] failed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DownloadError {
+    /// More than the cap came, or `curl` refused a body it was told is
+    /// larger (its exit status 63).
+    Over(u64),
+    /// Anything else: the program, the transfer, or the copy.
+    Failed(String),
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Over(cap) => write!(f, "more than {cap} bytes"),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// `curl`'s exit status for a file larger than `--max-filesize`.
+const CURL_FILESIZE_EXCEEDED: i32 = 63;
+
 /// Runs `program` with `args` and writes its standard output to `out`,
-/// killing it once more than `cap` bytes came. Its standard error goes to
-/// ours.
-fn download_with(program: &str, args: &[String], out: &mut File, cap: u64) -> Result<(), String> {
-    let mut child = Command::new(program)
+/// killing it once more than `cap` bytes came, so that no more than
+/// `cap + 1` bytes are read whatever the server sends. Its standard error
+/// goes to ours. Returns how many bytes were written.
+///
+/// `program` gets `SIGKILL` when this process ends (`PR_SET_PDEATHSIG`,
+/// set before its `exec`), so a playpen that is killed during a download
+/// leaves no `curl` behind; if this process ended before that was set,
+/// `program` is never run.
+pub(crate) fn download_with(
+    program: &str,
+    args: &[String],
+    out: &mut File,
+    cap: u64,
+) -> Result<u64, DownloadError> {
+    use std::os::unix::process::CommandExt as _;
+    let failed = DownloadError::Failed;
+    let parent = nix::unistd::getpid();
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    // SAFETY: between fork and exec the closure makes only two system
+    // calls (prctl, getppid), both async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL)?;
+            if nix::unistd::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .spawn()
-        .map_err(|e| format!("cannot run {program}: {e}"))?;
+        .map_err(|e| failed(format!("cannot run {program}: {e}")))?;
     let copied = child
         .stdout
         .take()
@@ -654,15 +730,15 @@ fn download_with(program: &str, args: &[String], out: &mut File, cap: u64) -> Re
     if over || copied.is_err() {
         let _ = child.kill();
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    copied?;
-    if over {
-        return Err(format!("more than {cap} bytes"));
+    let status = child.wait().map_err(|e| failed(e.to_string()))?;
+    let n = copied.map_err(failed)?;
+    if over || status.code() == Some(CURL_FILESIZE_EXCEEDED) {
+        return Err(DownloadError::Over(cap));
     }
     if !status.success() {
-        return Err(format!("{program} {status}"));
+        return Err(failed(format!("{program} {status}")));
     }
-    Ok(())
+    Ok(n)
 }
 
 /// Copies the operator's tarball at `path` (a regular file, not a symbolic

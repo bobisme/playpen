@@ -181,15 +181,31 @@ enum HostileCmd {
         #[arg(long, value_name = "FILE")]
         tarball: Option<PathBuf>,
     },
-    /// Check the guest kernel (vmlinux) and root image (rootfs.ext4) in DIR
-    /// against the SHA-256s compiled into playpen, and install them in the
-    /// guest directory of playpen's cache, where a hostile run takes them.
-    /// DIR is what packaging/guest/build-guest.sh build wrote (OUT). Nothing
-    /// is installed unless both match; nothing is downloaded.
+    /// Check the guest kernel (vmlinux) and root image (rootfs.ext4) in DIR,
+    /// or downloaded with --download, against the SHA-256s and sizes
+    /// compiled into playpen, and install them in the guest directory of
+    /// playpen's cache, where a hostile run takes them. DIR is what
+    /// packaging/guest/build-guest.sh build wrote (OUT). Nothing is
+    /// installed unless both match.
     InstallGuest {
         /// The directory that holds vmlinux and rootfs.ext4.
-        #[arg(value_name = "DIR")]
-        from: PathBuf,
+        #[arg(value_name = "DIR", required_unless_present = "download")]
+        from: Option<PathBuf>,
+        /// Download the two images over HTTPS from this playpen's release
+        /// (github.com/bobisme/playpen/releases/download/vVERSION), then
+        /// check and install them as from a DIR.
+        #[arg(long, conflicts_with = "from")]
+        download: bool,
+        /// With --download: the HTTPS URL that ends before /vmlinux and
+        /// /rootfs.ext4, in place of this playpen's release (a mirror). The
+        /// pins decide what is installed, not the host.
+        #[arg(
+            long,
+            value_name = "URL",
+            requires = "download",
+            conflicts_with = "from"
+        )]
+        url: Option<String>,
     },
 }
 
@@ -691,8 +707,13 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
             what: HostileCmd::Fetch { tarball },
         } => hostile_fetch(tarball.as_deref(), format),
         Cmd::Hostile {
-            what: HostileCmd::InstallGuest { from },
-        } => hostile_install_guest(&from, format),
+            what:
+                HostileCmd::InstallGuest {
+                    from,
+                    download,
+                    url,
+                },
+        } => hostile_install_guest(from.as_deref(), download, url, format),
         Cmd::Observer {
             what: ObserverCmd::Serve { config },
         } => crate::observer::service::serve(&config),
@@ -756,11 +777,29 @@ fn hostile_fetch(tarball: Option<&Path>, format: Format) -> i32 {
     }
 }
 
-/// `playpen hostile install-guest DIR`: the guest images, checked against
-/// the compiled-in pins and installed ([`crate::guest_image`]).
-fn hostile_install_guest(from: &Path, format: Format) -> i32 {
+/// `playpen hostile install-guest DIR` or `--download [--url URL]`: the
+/// guest images, checked against the compiled-in pins and installed
+/// ([`crate::guest_image`]). A download goes into a staged directory that
+/// the same install takes.
+fn hostile_install_guest(
+    from: Option<&Path>,
+    download: bool,
+    url: Option<String>,
+    format: Format,
+) -> i32 {
     use crate::firecracker::{Cache, hex};
-    let result = Cache::from_env().and_then(|cache| crate::guest_image::install(&cache, from));
+    let (source, result) = match from {
+        Some(from) if !download => (
+            from.display().to_string(),
+            Cache::from_env().and_then(|cache| crate::guest_image::install(&cache, from)),
+        ),
+        _ => {
+            let base = url.unwrap_or_else(crate::guest_image::release_base);
+            let result =
+                Cache::from_env().and_then(|cache| crate::guest_image::download(&cache, &base));
+            (base, result)
+        }
+    };
     match result {
         Ok(installed) => {
             if format == Format::Json {
@@ -778,14 +817,22 @@ fn hostile_install_guest(from: &Path, format: Format) -> i32 {
                     "{}",
                     serde_json::json!({
                         "images": images,
-                        "source": from.display().to_string(),
+                        "source": source,
                         "advice": [],
                     })
                 );
             } else {
                 for i in &installed {
+                    let from = if download {
+                        format!(
+                            " downloaded from {},",
+                            crate::guest_image::image_url(&source, i.name)
+                        )
+                    } else {
+                        String::new()
+                    };
                     outln!(
-                        "playpen: {} checked against its pin and installed at {} (SHA-256 {})",
+                        "playpen: {}{from} checked against its pin and installed at {} (SHA-256 {})",
                         i.name,
                         i.path.display(),
                         hex(&i.sha256)
@@ -794,13 +841,29 @@ fn hostile_install_guest(from: &Path, format: Format) -> i32 {
             }
             0
         }
-        Err(e) if e.is_refusal() => discovery::error(
-            format,
-            "refused",
-            &format!("refused: {e}; nothing was installed"),
-            EXIT_REFUSED,
-        ),
-        Err(e) => discovery::error(format, "error", &e.to_string(), EXIT_ERROR),
+        Err(e) => {
+            // A download that did not install: the other way to get the
+            // images, which needs no release (bn-cxk2).
+            let advice: Vec<String> = if download {
+                vec![format!(
+                    "if no release of playpen {} carries the images yet, build them from a checkout of this playpen's revision with packaging/guest/build-guest.sh fetch DL and packaging/guest/build-guest.sh build DL OUT, then install them with playpen hostile install-guest OUT",
+                    env!("CARGO_PKG_VERSION")
+                )]
+            } else {
+                Vec::new()
+            };
+            if e.is_refusal() {
+                discovery::error_with_advice(
+                    format,
+                    "refused",
+                    &format!("refused: {e}; nothing was installed"),
+                    EXIT_REFUSED,
+                    &advice,
+                )
+            } else {
+                discovery::error_with_advice(format, "error", &e.to_string(), EXIT_ERROR, &advice)
+            }
+        }
     }
 }
 

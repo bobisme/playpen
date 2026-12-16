@@ -1627,13 +1627,15 @@ The commands below are those of the hidden `playpen hostile` group.
    playpen hostile fetch
    ```
 
-2. Build the guest kernel and root image from a checkout of the revision
-   your playpen was built from (its `REVISION`), and install them. The
-   build downloads about 230 MB of pinned, signature-checked sources,
+2. Install the guest kernel and root image. Build them, or download them
+   once your playpen's release carries them.
+
+   **Build them** from a checkout of the revision your playpen was built
+   from (its `REVISION`), and install them. This works for any playpen.
+   The build downloads about 230 MB of pinned, signature-checked sources,
    needs `bash`, `bwrap` (unprivileged user namespaces), `curl`, `gpgv`,
    `gpg`, `xz`, `sha256sum` and `python3`, and about 2 GB of disk, and is
-   reproducible: it
-   fails unless both outputs equal the pins in
+   reproducible: it fails unless both outputs equal the pins in
    `packaging/guest/guest.lock`. `install-guest` checks them again against
    the pins compiled into playpen, and installs nothing unless both
    match. It also refuses while a hostile run is using the images, naming
@@ -1646,8 +1648,36 @@ The commands below are those of the hidden `playpen hostile` group.
    playpen hostile install-guest /var/tmp/guest-out
    ```
 
-   No release carries the two images yet, and no playpen command
-   downloads them.
+   **Or download them** from your playpen's release:
+
+   ```sh
+   playpen hostile install-guest --download
+   ```
+
+   A playpen's `--download` works only once the release of its own
+   version carries the two images. No release does yet: v0.2.1 and every
+   earlier release came before `guest.lock`, and the images go on the
+   first release whose binary compiles in this `guest.lock` (see
+   "Publishing the guest images" below). Until your version's release
+   carries them, the download fails (HTTP 404), installs nothing and says
+   to build them as above.
+
+   The download fetches `vmlinux` and `rootfs.ext4` over HTTPS from
+   `https://github.com/bobisme/playpen/releases/download/vVERSION/`, where
+   VERSION is what `playpen version` prints. It reads no more of each than
+   the size compiled into playpen, and installs them only if both have the
+   SHA-256 and size compiled into playpen. It checks them with the same
+   code that installs a build, so the server and any redirect decide
+   nothing. `--url URL` takes them from a mirror in place of the release
+   (`URL/vmlinux`, `URL/rootfs.ext4`), with the same checks; a URL with a
+   user name or password is refused. A transfer that stalls (under 1 KiB/s
+   for 30 s) fails, and one transfer may take at most an hour.
+
+   If the download is killed, `curl` dies with playpen, and the images it
+   had begun are left in a directory `.guest-download-…` in the cache's
+   `playpen` directory (`~/.cache/playpen`), up to about 150 MB. Nothing in
+   `guest` changes. The next `--download` removes that directory before it
+   starts, and says so; `install-guest DIR` leaves it.
 
 3. Run:
 
@@ -1660,6 +1690,57 @@ The commands below are those of the hidden `playpen hostile` group.
 
 `playpen doctor`'s `hostile: /dev/kvm access` line says which VMM identity
 a run would get on this host.
+
+### Publishing the guest images
+
+The images are attached to the first release whose binary compiles in
+this `guest.lock`: the release that ships the hostile preview. Its version
+is set when it is cut. A playpen downloads from the release of its own
+Cargo version, so the tag must be `v` and the `version` of `Cargo.toml` at
+the release commit. To publish release X.Y.Z:
+
+1. Make the release commit, which sets `version = "X.Y.Z"` in
+   `Cargo.toml` (`maw release prepare vX.Y.Z`, then commit it). In a clean
+   checkout of that commit, build the tarball and the two images. Both scripts
+   refuse a checkout with changes or untracked files, and write to
+   `target/release-bundle`. `build-guest-assets.sh` builds the images from
+   `packaging/guest/guest.lock` and fails, writing no image, unless each
+   equals its pin, SHA-256 and size:
+
+   ```sh
+   packaging/build-release.sh
+   nice packaging/build-guest-assets.sh
+   ```
+
+2. Tag that commit and push it: `maw release vX.Y.Z`.
+
+3. Create the GitHub release `vX.Y.Z` from that tag, with the three files
+   attached under exactly these names:
+
+   ```sh
+   gh release create vX.Y.Z --verify-tag --title vX.Y.Z \
+     target/release-bundle/playpen-X.Y.Z-x86_64-linux-musl.tar.gz \
+     target/release-bundle/vmlinux \
+     target/release-bundle/rootfs.ext4
+   ```
+
+4. Check, with the released binary and an empty cache home, that the
+   download installs both images:
+
+   ```sh
+   mkdir /var/tmp/release-check && cd /var/tmp/release-check
+   curl -fLO https://github.com/bobisme/playpen/releases/download/vX.Y.Z/playpen-X.Y.Z-x86_64-linux-musl.tar.gz
+   tar -xzf playpen-X.Y.Z-x86_64-linux-musl.tar.gz
+   XDG_CACHE_HOME=/var/tmp/release-check/cache \
+     playpen-X.Y.Z-x86_64-linux-musl/playpen hostile install-guest --download
+   ```
+
+   It must print, for `vmlinux` and for `rootfs.ext4`, "downloaded from
+   …/vX.Y.Z/…, checked against its pin and installed", and exit 0. Then
+   remove `/var/tmp/release-check`.
+
+5. In this README, replace "No release does yet" in the set-up step with
+   the first release that carries the images.
 
 ### The `/dev/kvm` modes
 

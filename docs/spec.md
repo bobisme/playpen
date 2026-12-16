@@ -1739,8 +1739,25 @@ naming the holder. The lock holds off `install-guest` only; a change by
 any other writer is caught by the hash after the VMM, which fails the
 run. A run that finds an install's lock says so and waits for it at most
 30 s, then refuses. A run refuses an image that is not a regular file of
-the operator's, writable by no one else, with one link. No playpen
-command downloads the images. Firecracker is the verified copy that
+the operator's, writable by no one else, with one link. `playpen
+hostile install-guest --download [--url URL]` downloads the two with
+`curl` over HTTPS only (redirects too) from this playpen's release,
+`https://github.com/bobisme/playpen/releases/download/vVERSION/NAME`
+(VERSION its Cargo version), or from `URL/NAME`; a URL that is not
+`https://`, or that holds a user name or password (never printed), exits
+2 before anything is asked, and `--url` with DIR is a usage error. It
+works only once the release of its own version carries the images; until
+then it fails and advises building them. It reads no more of each
+than its pinned size (the lock's `output` line gives SHA-256 and size)
+plus one byte, into a new directory of its own in the cache's `playpen`
+directory. It exits 2 for an image larger or smaller than its pinned
+size and 1 for a failed transfer, a stalled one (under 1 KiB/s for
+30 s) included. `curl` dies with playpen; a killed download leaves its
+directory, which the next download removes. Then it installs that directory with
+the code of `install-guest DIR`, pin check included, and removes it.
+Nothing is installed unless both images were downloaded whole and match
+their pins (plan 14.18, "Downloading the guest images"). A run downloads
+nothing. Firecracker is the verified copy that
 `playpen hostile fetch` fetches
 (`$XDG_CACHE_HOME/playpen/firecracker/v1.18.0`): each run copies it into
 its own directory from the verified file. The kernel, root image,

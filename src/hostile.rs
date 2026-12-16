@@ -98,7 +98,7 @@ pub const PROFILE: &str = "hostile-preview";
 pub const LABEL: &str = "experimental";
 
 /// The pins of the guest kernel and root image (`output` lines).
-const LOCK: &str = include_str!("../packaging/guest/guest.lock");
+pub(crate) const LOCK: &str = include_str!("../packaging/guest/guest.lock");
 
 /// The guest images, by file name.
 pub const IMAGES: [&str; 2] = ["vmlinux", "rootfs.ext4"];
@@ -332,16 +332,43 @@ fn in_plant_net(net: crate::approval::Net) -> bool {
     }
 }
 
+/// The SHA-256 and the size of guest image `name` in `lock`, a `guest.lock`.
+///
+/// They come from its one line `output NAME SHA256 SIZE`: each `None`
+/// where that field is not well formed, and both `None` unless exactly
+/// one `output NAME` line is there, so a digest and a size never come
+/// from different lines (bn-cxk2).
+#[must_use]
+pub fn output_pin<'a>(lock: &'a str, name: &str) -> (Option<&'a str>, Option<u64>) {
+    let mut lines = lock.lines().filter(|l| {
+        let mut w = l.split_whitespace();
+        w.next() == Some("output") && w.next() == Some(name)
+    });
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return (None, None);
+    };
+    let mut w = line.split_whitespace().skip(2);
+    let sha256 = w
+        .next()
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
+    let size = w
+        .next()
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse().ok());
+    (sha256, size)
+}
+
 /// The pinned SHA-256 of a guest image, from `guest.lock`.
 #[must_use]
 pub fn pinned(name: &str) -> Option<&'static str> {
-    LOCK.lines().find_map(|l| {
-        let mut w = l.split_whitespace();
-        (w.next() == Some("output") && w.next() == Some(name))
-            .then(|| w.next())
-            .flatten()
-            .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-    })
+    output_pin(LOCK, name).0
+}
+
+/// The pinned size in bytes of a guest image, from `guest.lock`: the
+/// field after its SHA-256 (bn-cxk2).
+#[must_use]
+pub fn pinned_size(name: &str) -> Option<u64> {
+    output_pin(LOCK, name).1
 }
 
 /// Where the guest images are: `$XDG_CACHE_HOME/playpen/guest`, or
@@ -413,7 +440,8 @@ impl ImageCheck {
 /// # Errors
 /// Naming the file, where it must be and why it is refused: missing, not
 /// such a file, or another SHA-256 than the pin. `playpen hostile install-guest` puts
-/// them there ([`crate::guest_image`]); nothing downloads them.
+/// them there ([`crate::guest_image`]), from a directory or downloaded
+/// with `--download`.
 pub fn find_images(dir: &Path) -> Result<Vec<ImageCheck>, String> {
     use std::os::unix::fs::MetadataExt as _;
     let mut out = Vec::new();
@@ -463,10 +491,11 @@ pub fn find_images(dir: &Path) -> Result<Vec<ImageCheck>, String> {
 /// What the images must be and where, and how to put them there.
 fn images_help(dir: &Path) -> String {
     format!(
-        "the hostile preview needs the guest kernel vmlinux and root image rootfs.ext4 in {}, each with the SHA-256 this playpen pins (packaging/guest/guest.lock: vmlinux {}, rootfs.ext4 {}). Build them with packaging/guest/build-guest.sh build DL OUT (reproducible), then install them with playpen hostile install-guest OUT",
+        "the hostile preview needs the guest kernel vmlinux and root image rootfs.ext4 in {}, each with the SHA-256 this playpen pins (packaging/guest/guest.lock: vmlinux {}, rootfs.ext4 {}). Install them in one of two ways: build them with packaging/guest/build-guest.sh build DL OUT (reproducible) and install them with playpen hostile install-guest OUT; or download them with playpen hostile install-guest --download, which works only once the release of playpen {} carries them",
         dir.display(),
         pinned("vmlinux").unwrap_or("?"),
         pinned("rootfs.ext4").unwrap_or("?"),
+        env!("CARGO_PKG_VERSION"),
     )
 }
 
@@ -3189,6 +3218,34 @@ mod tests {
             assert_eq!(pin.len(), 64, "{name}");
         }
         assert_eq!(pinned("firecracker"), None);
+        // The sizes of the images the digests name (bn-cxk2).
+        assert_eq!(pinned_size("vmlinux"), Some(18_774_848));
+        assert_eq!(pinned_size("rootfs.ext4"), Some(134_217_728));
+        assert_eq!(pinned_size("firecracker"), None);
+    }
+
+    /// One `output` line gives an image's digest and size; a line without
+    /// a size gives the digest alone; two lines for one image give
+    /// neither, so the two never come from different lines (bn-cxk2
+    /// review, F9).
+    #[test]
+    fn an_images_digest_and_size_come_from_its_one_line() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let one = format!("suite x\noutput vmlinux {a} 10\noutput rootfs.ext4 {b} 20\n");
+        assert_eq!(output_pin(&one, "vmlinux"), (Some(a.as_str()), Some(10)));
+        assert_eq!(
+            output_pin(&one, "rootfs.ext4"),
+            (Some(b.as_str()), Some(20))
+        );
+        assert_eq!(output_pin(&one, "firecracker"), (None, None));
+        let no_size = format!("output vmlinux {a}\n");
+        assert_eq!(output_pin(&no_size, "vmlinux"), (Some(a.as_str()), None));
+        let bad = format!("output vmlinux {a} 1O\noutput rootfs.ext4 xyz 20\n");
+        assert_eq!(output_pin(&bad, "vmlinux"), (Some(a.as_str()), None));
+        assert_eq!(output_pin(&bad, "rootfs.ext4"), (None, Some(20)));
+        let two = format!("output vmlinux {a}\noutput vmlinux {b} 10\n");
+        assert_eq!(output_pin(&two, "vmlinux"), (None, None));
     }
 
     /// The config playpen writes passes; MMDS (VM-05), a snapshot, a

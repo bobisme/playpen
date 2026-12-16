@@ -50,7 +50,7 @@
 #      guest mounts it read-only).
 # OUT (new) receives vmlinux, rootfs.ext4, SHA256SUMS and BUILDINFO. When
 # no --agent is given, each output is compared with its `output` pin in
-# the lock and the build exits 1 if one differs. --only builds one of the
+# the lock (SHA-256 and size) and the build exits 1 if one differs. --only builds one of the
 # two; --agent puts FILE in the agent's place instead of agent.c (a test
 # image: no pin applies).
 #
@@ -368,21 +368,26 @@ cmd_build() {
     if [ -n "$agent" ]; then
         say "built with --agent: rootfs.ext4 is a test image, not compared with its pin"
     fi
-    local name want got bad=0
+    local name want got want_size got_size bad=0
     while read -r got name; do
         # An agent changes only the root image; the kernel keeps its pin.
         if [ -n "$agent" ] && [ "$name" = rootfs.ext4 ]; then
             continue
         fi
         want=$(awk -v n="$name" '$1 == "output" && $2 == n { print $3 }' "$lock")
-        if [ -z "$want" ]; then
-            echo "build-guest: no output pin for $name in guest.lock" >&2
+        want_size=$(awk -v n="$name" '$1 == "output" && $2 == n { print $4 }' "$lock")
+        got_size=$(stat -c %s -- "$out/$name")
+        if [ -z "$want" ] || [ -z "$want_size" ]; then
+            echo "build-guest: no output pin (SHA-256 and size) for $name in guest.lock" >&2
             bad=1
         elif [ "$want" != "$got" ]; then
             echo "build-guest: $name has SHA-256 $got; guest.lock pins $want" >&2
             bad=1
+        elif [ "$want_size" != "$got_size" ]; then
+            echo "build-guest: $name has $got_size bytes; guest.lock pins $want_size" >&2
+            bad=1
         else
-            say "$name matches its pin"
+            say "$name matches its pin ($got_size bytes)"
         fi
     done < "$out/SHA256SUMS"
     [ $bad = 0 ] || die "the build differs from the pinned outputs"
