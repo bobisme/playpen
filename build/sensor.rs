@@ -194,6 +194,25 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_PRIVATE_OWNED"],
         "sensor_private_owned.bpf.o",
     ),
+    // bn-1774: no creation record of a run's memfd.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_MEMFD_NEW"],
+        "sensor_no_memfd_new.bpf.o",
+    ),
+    // bn-1774's fix round (independent review F1): the probe that reaches
+    // memfd_new from mprotect, with the memfd_create gate and without it.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_TEST_MEMFD_PROBE"],
+        "sensor_memfd_probe.bpf.o",
+    ),
+    (
+        &[
+            "-DSENSOR_TEST",
+            "-DSENSOR_TEST_MEMFD_PROBE",
+            "-DSENSOR_PLANT_MEMFD_ANY_CALL",
+        ],
+        "sensor_memfd_probe_any_call.bpf.o",
+    ),
     // The hot programs as fentry and fexit programs, as before 14.22
     // (bn-1jih), for guest_recursion's comparison of the records.
     (
@@ -257,8 +276,15 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   `tests/bpf/refuse_cgroup_write.bpf.c`, an LSM program that refuses
 ///   one UID's writes to `cgroup.freeze` and `cgroup.kill`, into
 ///   `out/refuse_cgroup_write.bpf.o`; and for its socket release cases
-///   (bn-1wy5), a sensor that writes no release (`SENSOR_PLANT_NO_RELEASE`)
-///   into `out/sensor_no_release.bpf.o`;
+///   (bn-1wy5), a sensor that writes no release (`SENSOR_PLANT_NO_RELEASE`),
+///   of a socket or a memfd, into `out/sensor_no_release.bpf.o`; and for
+///   its memfd cases (bn-1774), a sensor that writes no memfd creation
+///   record (`SENSOR_PLANT_NO_MEMFD_NEW`) into
+///   `out/sensor_no_memfd_new.bpf.o`, and the probe that reaches the memfd
+///   creation from `mprotect` (`SENSOR_TEST_MEMFD_PROBE`) into
+///   `out/sensor_memfd_probe.bpf.o`, the same without the `memfd_create`
+///   gate (`SENSOR_PLANT_MEMFD_ANY_CALL`) into
+///   `out/sensor_memfd_probe_any_call.bpf.o`;
 /// - for `tests/guest_observed.rs`'s stop cases (bn-g5qr): a sensor that
 ///   writes no cgroup move record (`SENSOR_PLANT_NO_CGROUP_ATTACH`) into
 ///   `out/sensor_no_cgroup_attach.bpf.o`; and for `tests/guest_cgroup.rs`,

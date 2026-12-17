@@ -170,12 +170,14 @@ pub const KINDS: &[u16] = &[
     90, 91, // UDP over IPv6 sockets (bn-2f2p)
     92, // a socket's release (K_SK_RELEASE, bn-1wy5)
     93, // a send through no hooked function (K_SEND_UNHOOKED, bn-sfo4)
+    94, // a memfd a run task created (K_MEMFD_NEW, bn-1774)
 ];
 
-/// The kind of a socket's release (`K_SK_RELEASE` in the sensor, bn-1wy5).
+/// The kind of a socket's release (`K_SK_RELEASE` in the sensor, bn-1wy5),
+/// and of a memfd's that a run task created (bn-1774).
 ///
 /// `a1` is the connection serial the socket held (0: none), `a2` the
-/// instance of a Unix socket a run task created (0: none), with its
+/// instance of a Unix socket or memfd a run task created (0: none), with its
 /// identity in `dev` and `ino`; `a3` the run slot's sequence counter just
 /// after the serial was given, `ret` the same for the instance (0 for a
 /// value the record does not carry). It carries no sequence number, and

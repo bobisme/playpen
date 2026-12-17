@@ -35,7 +35,9 @@
 // (SENSOR_PLANT_THREAD_CONNECT), and one that writes no K_FIFO record (SENSOR_PLANT_NO_FIFO). The UDP
 // tests (bn-2f2p) add two: one that names a send's destination from its socket's peer at exit
 // (SENSOR_PLANT_UDP_PEER), and one that ignores every GSO segment size (SENSOR_PLANT_NO_GSO). The
-// release tests (bn-1wy5) add one that writes no K_SK_RELEASE record (SENSOR_PLANT_NO_RELEASE). The
+// release tests (bn-1wy5) add one that writes no K_SK_RELEASE record (SENSOR_PLANT_NO_RELEASE), for a
+// socket or a memfd. The memfd tests (bn-1774) add one that writes no K_MEMFD_NEW record
+// (SENSOR_PLANT_NO_MEMFD_NEW). The
 // backstop's tests (bn-sfo4) add two: one whose lsm/socket_sendmsg writes no K_SEND_UNHOOKED record
 // and leaves no pending mark (SENSOR_PLANT_NO_BACKSTOP), and one that leaves no mark
 // (SENSOR_PLANT_NO_PENDING). The
@@ -68,6 +70,7 @@ enum {
 	K_UDP6_ENTRY = 90, K_UDP6, // bn-2f2p
 	K_SK_RELEASE = 92,         // bn-1wy5
 	K_SEND_UNHOOKED = 93,      // bn-sfo4
+	K_MEMFD_NEW = 94,          // bn-1774
 };
 
 struct ev {
@@ -4151,10 +4154,20 @@ int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned
 	return ret;
 }
 
+#ifdef SENSOR_TEST_MEMFD_PROBE
+static __always_inline void memfd_new(struct inode *i, struct origin *o);
+#endif
+
 SEC("lsm/file_mprotect")
 int BPF_PROG(guard_file_mprotect, struct vm_area_struct *vma, unsigned long reqprot, unsigned long prot, int ret)
 {
 	struct origin *o = cur_origin();
+#ifdef SENSOR_TEST_MEMFD_PROBE
+	struct file *probed = vma->vm_file;
+	struct inode *probed_inode = probed ? probed->f_inode : NULL;
+	if (!ret && o && probed_inode)
+		memfd_new(probed_inode, o);
+#endif
 	if (ret || !o || !mprotect_refused(vma, reqprot | prot, o))
 		return ret;
 	return ret ? ret : deny(GD_MPROTECT);
@@ -4173,8 +4186,114 @@ static __always_inline int anon_refused_name(const struct qstr *name)
 }
 #endif
 
+// ---- a memfd a run task created (bn-1774; docs/sandbox-plan.md 14.27) ----
+//
+// The judge holds a memfd a run task made as the run's by its identity alone: memfd_alloc_file puts
+// every memfd but a huge one on the kernel's internal shm mount (shm_mnt, never unmounted), and
+// shmem_reserve_inode numbers an SB_KERNMOUNT tmpfs superblock's inodes from a 64-bit counter of the
+// superblock that never repeats (mm/shmem.c), so no other object has the memfd's device and inode
+// while the run is judged, before or after the memfd is freed. So later records of a file on it need
+// no instance, and a write, truncate, allocation, metadata change or read of the run's own memfd is
+// judged the run's. lsm/inode_init_security_anon, which memfd_alloc_file calls in the creating task
+// on the new inode, writes one K_MEMFD_NEW record for a regular inode on an SB_KERNMOUNT tmpfs
+// superblock, and only when the task's system call is memfd_create(2) (orig_ax 319, x86_64's own
+// number): the memfd as its object, a1 its instance (next_serial). memfd_alloc_file's other caller,
+// memfd_luo_retrieve (mm/memfd_luo.c, the Live Update retrieve ioctl and a session's finish), hands
+// the task a memfd preserved across kexec that the session keeps and returns again on every
+// retrieve: a host-held object, not the run's (independent review F1). Its call is an ioctl or a
+// close, so it gets no record and a write to it stays an outside write. x86_64 numbers are not
+// reused by another ABI's memfd_create: an ia32 call's 319 is epoll_pwait, and an x32 or ia32
+// memfd_create (0x4000013f, 356) gets no record, so its memfd's writes read violated; under playpen
+// run seccomp kills ia32 calls and gives x32 calls ENOSYS. io_uring has no memfd operation. A huge memfd is on hugetlbfs,
+// whose inode numbers come from get_next_ino's wrapping 32-bit counter: no record, and a write to it
+// stays an outside write. A lost record (the ring full) is loss, and the run is incomplete; the
+// memfd's writes are then judged outside writes, never the run's.
+//
+// The memfd's instance, identity and run slot, with the slot's sequence counter just after the
+// instance was given, are kept in the inode's own BPF storage (ino_own, freed with the inode: no
+// capacity shared between runs, so one run cannot evict another's). lsm/inode_free_security, which
+// runs for each inode freed, before the BPF LSM frees the inode's storage (security/bpf/hooks.c
+// registers bpf_inode_storage_free after the attach point), writes the memfd's release from it: a
+// K_SK_RELEASE record with no serial, a2 the instance and the identity as dev and ino, ret the
+// counter, for the run the storage names (as a socket's, see above), so the judge's creation budget
+// counts live memfds. A release that is lost leaves the memfd in the budget: never a write read
+// clean. With SENSOR_PLANT_NO_MEMFD_NEW (test builds), no K_MEMFD_NEW is written; with
+// SENSOR_PLANT_NO_RELEASE, no release.
+//
+// Test builds: SENSOR_PLANT_MEMFD_ANY_CALL writes the record whatever the system call (the gate
+// removed); SENSOR_TEST_MEMFD_PROBE also calls memfd_new from lsm/file_mprotect on the mapping's
+// file, so that a shared anonymous mapping's inode (a regular inode on shm_mnt, made in mmap and
+// reached here in mprotect) shows what the gate does with a creation outside memfd_create.
+#if (defined(SENSOR_PLANT_NO_MEMFD_NEW) || defined(SENSOR_PLANT_MEMFD_ANY_CALL) ||                     \
+     defined(SENSOR_TEST_MEMFD_PROBE)) &&                                                              \
+	!defined(SENSOR_TEST)
+#error "the memfd plants and probe are for test builds"
+#endif
+
+#define NR_MEMFD_CREATE 319 // __NR_memfd_create on x86_64
+
+#define SB_KERNMOUNT_ (1ul << 22)
+#define S_IFREG_ 0100000
+
+struct ino_own {
+	u64 inst;     // the memfd's instance (K_MEMFD_NEW a1); 0: none
+	u64 inst_seq; // the run slot's sequence counter just after inst was given
+	u64 dev, ino; // its identity, as K_MEMFD_NEW named it
+	u32 inst_run; // the run slot of the task that made it
+	u32 pad;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_INODE_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct ino_own);
+} ino_own SEC(".maps");
+
+// The creation record of inode i, if it is a memfd, by the task of origin o.
+static __always_inline void memfd_new(struct inode *i, struct origin *o)
+{
+#ifdef SENSOR_PLANT_NO_MEMFD_NEW
+	if (i)
+		return;
+#endif
+	struct super_block *s = BPF_CORE_READ(i, i_sb);
+	if (!s || BPF_CORE_READ(s, s_magic) != TMPFS_MAGIC_ || !(BPF_CORE_READ(s, s_flags) & SB_KERNMOUNT_) ||
+	    (BPF_CORE_READ(i, i_mode) & S_IFMT_) != S_IFREG_)
+		return;
+#ifndef SENSOR_PLANT_MEMFD_ANY_CALL
+	struct pt_regs *regs = (struct pt_regs *)bpf_task_pt_regs(bpf_get_current_task_btf());
+	if (!regs || BPF_CORE_READ(regs, orig_ax) != NR_MEMFD_CREATE)
+		return;
+#endif
+	u64 inst = next_serial();
+	struct obj ob = obj_of(i);
+	emit_obj(K_MEMFD_NEW, 0, inst, 0, 0, ob);
+	struct ino_own *v = bpf_inode_storage_get(&ino_own, i, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!v)
+		return;
+	v->dev = ob.dev;
+	v->ino = ob.ino;
+	v->inst_run = o->run;
+	v->inst_seq = run_seq_now(o->run);
+	v->inst = inst;
+}
+
+// A void hook: a memfd a run task made is freed (above).
+SEC("lsm/inode_free_security")
+int BPF_PROG(memfd_free, struct inode *inode)
+{
+#ifdef SENSOR_PLANT_NO_RELEASE
+	if (inode)
+		return 0;
+#endif
+	struct ino_own *v = bpf_inode_storage_get(&ino_own, inode, 0, 0);
+	if (v && v->inst)
+		release_rec(v->inst_run, 0, 0, v->inst, v->inst_seq, v->dev, v->ino);
+	return 0;
+}
+
 // A memfd (memfd_alloc_file) and the other secure anonymous inodes, in the creating task: marked
-// as the run's. A task of a run enrolled with a policy (O_POLICY) is refused a userfaultfd and an
+// as the run's, and a memfd's creation recorded (above). A task of a run enrolled with a policy (O_POLICY) is refused a userfaultfd and an
 // io_uring instance, behind seccomp, which refuses both under playpen run (review of bn-314v, N3):
 // UFFDIO_COPY fills a shared shmem mapping's holes with VM_MAYWRITE alone, so a run holding a
 // writable descriptor of a file it may read could write it through a read-only shared mapping,
@@ -4190,6 +4309,7 @@ int BPF_PROG(own_anon, struct inode *inode, const struct qstr *name, const struc
 	if ((o->flags & O_POLICY) && anon_refused_name(name))
 		return ret ? ret : deny(GD_ANON);
 #endif
+	memfd_new(inode, o);
 	own_mark(inode);
 	return ret;
 }

@@ -4711,3 +4711,96 @@ fn a_move_that_moved_nothing_is_no_departure() {
     let mut d = Detector::new(judge());
     assert_eq!(d.event(&nothing.bytes()), None);
 }
+
+// ---- a memfd a run task created (bn-1774) ----
+
+const K_MEMFD_NEW: u16 = 94;
+const K_VFS_READ: u16 = 40;
+/// The kernel's internal shm mount, as a memfd's records name it.
+const SHM_FS: u64 = 15;
+
+/// A memfd the run created: `ino` on the shm mount, instance `inst`.
+fn memfd_new(ino: u64, inst: u64) -> SensorRecord {
+    SensorRecord {
+        dev: SHM_FS,
+        ino,
+        a1: inst,
+        mode: S_IFREG,
+        ..event(0, K_MEMFD_NEW)
+    }
+}
+
+/// A memfd's release: no serial, its identity and instance.
+fn memfd_release(ino: u64, inst: u64) -> SensorRecord {
+    SensorRecord {
+        dev: SHM_FS,
+        ino,
+        a2: inst,
+        ..event(0, K_SK_RELEASE)
+    }
+}
+
+/// The shm mount's unique ID, as each record of a memfd names it.
+const SHM_MOUNT: u64 = 777;
+
+/// What a run does to its memfd `ino`: sizes it, allocates, writes, reads.
+fn memfd_uses(ino: u64) -> [SensorRecord; 4] {
+    [
+        via(SHM_MOUNT, rec(K_DO_TRUNCATE, SHM_FS, ino, 0)),
+        via(SHM_MOUNT, rec(K_VFS_FALLOCATE, SHM_FS, ino, 0)),
+        via(SHM_MOUNT, rec(K_VFS_WRITE, SHM_FS, ino, 8)),
+        via(SHM_MOUNT, rec(K_VFS_READ, SHM_FS, ino, 8)),
+    ]
+}
+
+/// A `K_MEMFD_NEW` record is the memfd's creation by identity, with its
+/// instance.
+#[test]
+fn a_memfd_creation_record_is_a_creation_by_identity() {
+    assert_eq!(
+        effect_of(&memfd_new(40, 0x71)),
+        Meaning::Effect(Effect::Created {
+            object: Some(ObjectId {
+                sb: SHM_FS,
+                ino: 40,
+            }),
+            instance: Some(0x71),
+            by_identity: true,
+        })
+    );
+}
+
+/// bn-1774: a run that makes a memfd and truncates, allocates, writes and
+/// reads it is clean, in its journal and live, and its memfd's release
+/// takes it out of the budget. The same uses of a memfd it did not make
+/// (handed in, or another run's), or of its own memfd with no creation
+/// record (the planted sensor), read violated, and the live detector
+/// finds each. After the memfd's release, its identity is no longer the
+/// run's.
+#[test]
+fn a_run_s_own_memfd_is_clean_and_another_memfd_is_violated() {
+    let mut own = vec![memfd_new(40, 0x71)];
+    own.extend(memfd_uses(40));
+    own.push(memfd_release(40, 0x71));
+    let v = verdict_of("memfd-own", &run_with_releases(&own));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    let mut d = Detector::new(judge());
+    assert_eq!(live_all(&mut d, &own), Vec::<Finding>::new());
+    assert_eq!(d.created_objects(), 0);
+
+    let mut handed_in = vec![memfd_new(41, 0x72)];
+    handed_in.extend(memfd_uses(40));
+    let uncreated: Vec<SensorRecord> = memfd_uses(40).to_vec();
+    let mut after_release = vec![memfd_new(40, 0x71), memfd_release(40, 0x71)];
+    after_release.extend(memfd_uses(40));
+    for (case, events) in [
+        ("handed in", handed_in),
+        ("no creation record", uncreated),
+        ("after its release", after_release),
+    ] {
+        let v = verdict_of("memfd-other", &run_with_releases(&events));
+        assert_eq!(v.class, Class::Violated, "{case}: {}", v.render());
+        let mut d = Detector::new(judge());
+        assert!(!live_all(&mut d, &events).is_empty(), "{case}");
+    }
+}

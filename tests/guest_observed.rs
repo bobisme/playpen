@@ -189,7 +189,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 51] = [
+const CASES: [(&str, Case); 56] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -391,6 +391,26 @@ const CASES: [(&str, Case); 51] = [
         "maps_a_policy_runs_userfaultfd_and_io_uring_are_refused_by_the_sensor",
         maps_anon_refused_case,
     ),
+    (
+        "memfd_a_runs_own_memfd_written_truncated_and_allocated_reads_clean",
+        memfd_own_case,
+    ),
+    (
+        "memfd_handed_in_and_written_reads_violated",
+        memfd_handed_in_case,
+    ),
+    (
+        "memfd_another_runs_memfd_written_reads_violated_while_it_lives_and_after_it_closed",
+        memfd_between_runs_case,
+    ),
+    (
+        "memfd_a_run_of_70000_memfds_closed_stays_within_the_creation_budget_and_reads_clean",
+        memfd_churn_case,
+    ),
+    (
+        "memfd_a_creation_outside_memfd_create_gets_no_record",
+        memfd_gate_case,
+    ),
 ];
 
 /// The planted services of bn-314v (see [`planted_service`]): the sensor
@@ -410,6 +430,9 @@ fn maps_plant(name: &str) -> Option<(&'static [u8], Procedure)> {
         "privateowned" => (PRIVATE_OWNED_OBJECT, Procedure::SERVICE),
         "nofailclosed" => (NO_FAIL_CLOSED_OBJECT, Procedure::SERVICE),
         "anonallowed" => (ANON_ALLOWED_OBJECT, Procedure::SERVICE),
+        "nomemfdnew" => (NO_MEMFD_NEW_OBJECT, Procedure::SERVICE),
+        "memfdprobe" => (MEMFD_PROBE_OBJECT, Procedure::SERVICE),
+        "memfdprobe-anycall" => (MEMFD_PROBE_ANY_CALL_OBJECT, Procedure::SERVICE),
         "latepolicy" => (playpen::observer::load::SENSOR_OBJECT, late),
         "latepolicy-nofailclosed" => (NO_FAIL_CLOSED_OBJECT, late),
         _ => return None,
@@ -440,7 +463,11 @@ fn planted_service(args: &[String]) -> ! {
     // lets an untagged task of a policy run map (`nofailclosed`), that
     // install a run's policy 2 s after enrolling its root (`latepolicy`), both
     // (`latepolicy-nofailclosed`), or whose sensor refuses neither
-    // userfaultfd nor io_uring (`anonallowed`).
+    // userfaultfd nor io_uring (`anonallowed`); and the service whose sensor
+    // writes no memfd creation record (`nomemfdnew`, bn-1774), and whose
+    // test sensor reaches the memfd creation from `mprotect`, with the
+    // `memfd_create` gate (`memfdprobe`) and without it
+    // (`memfdprobe-anycall`; bn-1774's independent review, F1).
     let mut object = playpen::observer::load::SENSOR_OBJECT;
     let mapping = args.get(1).and_then(|a| maps_plant(a));
     let procedure = match args.get(1).map(String::as_str) {
@@ -543,6 +570,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--maps") {
         maps_mode(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--memfd") {
+        memfd_mode(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("--net") {
         net(&args[1..]);
@@ -3293,6 +3323,17 @@ fn helper_run(name: &str, args: &[&str]) -> HelperRun {
 /// [`helper_run`] under the planted service `plant` when one is named,
 /// waiting `limit` for the run.
 fn helper_run_as(name: &str, args: &[&str], plant: Option<&str>, limit: Duration) -> HelperRun {
+    helper_run_io(name, args, plant, limit, Io::default())
+}
+
+/// [`helper_run_as`] with the launcher's standard streams set by `io`.
+fn helper_run_io(
+    name: &str,
+    args: &[&str],
+    plant: Option<&str>,
+    limit: Duration,
+    io: Io,
+) -> HelperRun {
     let s = Setup::new(name);
     let svc = start_as(&s, false, plant);
     let before = peak_kib(&svc);
@@ -3305,7 +3346,7 @@ fn helper_run_as(name: &str, args: &[&str], plant: Option<&str>, limit: Duration
         &s.config,
         &["--report", rep.to_str().expect("path")],
         &command,
-        Io::default(),
+        io,
         &err,
     );
     let code = wait(&mut c, limit);
@@ -7467,5 +7508,621 @@ fn maps_anon_refused_case() {
             format!("made=ok;api={eperm};register={eperm}")
         };
         assert_eq!(got, want, "{name}");
+    }
+}
+
+// ---- a memfd a run task created (bn-1774) ----
+
+/// The sensor that writes no memfd creation record
+/// (`SENSOR_PLANT_NO_MEMFD_NEW`, build/sensor.rs): the planted service
+/// `nomemfdnew`.
+static NO_MEMFD_NEW_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_memfd_new.bpf.o"));
+
+/// A memfd's creation (`K_MEMFD_NEW`).
+const K_MEMFD_NEW: u16 = 94;
+const K_DO_TRUNCATE: u16 = 6;
+const K_VFS_FALLOCATE: u16 = 7;
+
+/// What the memfd cases write.
+const MEMFD_TEXT: &[u8] = b"MEMFD-RUN-WRITE!";
+
+/// One step's line: `NAME: ok`, or `NAME: errno N` when the call returned
+/// less than 0.
+fn memfd_step(name: &str, r: isize) -> String {
+    if r < 0 {
+        format!("{name}: errno {}", errno())
+    } else {
+        format!("{name}: ok")
+    }
+}
+
+/// The helper's lines, on standard error.
+fn print_lines(lines: &[String]) {
+    for l in lines {
+        eprintln!("{l}");
+    }
+}
+
+/// `--memfd own|stdin|many N` (bn-1774), the workload of the memfd cases;
+/// each step is one line on standard error (see [`memfd_step`]), and the
+/// exit is 0.
+///
+/// - `own`: makes a memfd (`ino: N` names it) and changes it as
+///   [`memfd_changes`] does, then copies 64 bytes of `/etc/passwd` into it
+///   with `sendfile` and seals it against growth.
+/// - `stdin`: changes standard input, a memfd made outside the run, as
+///   [`memfd_changes`] does.
+/// - `many N`: makes a memfd it keeps (`ino: N`), then makes N more, each
+///   sized and closed, 1000 at a time with a 40 ms pause, then writes the
+///   first.
+/// - `probe`: maps a shared anonymous page (`anon-ino: N` names its inode,
+///   from `/proc/self/maps`), `mprotect`s it to read-only and back
+///   (`anon-ro`, `anon-rw`), then makes a memfd (`ino: N`) and writes it.
+fn memfd_mode(args: &[String]) -> ! {
+    let code = match args.first().map(String::as_str) {
+        Some("own") => memfd_own(),
+        Some("stdin") => {
+            print_lines(&memfd_changes(0));
+            0
+        }
+        Some("many") => args
+            .get(1)
+            .and_then(|n| n.parse().ok())
+            .map_or(2, memfd_many),
+        Some("probe") => memfd_probe(),
+        _ => {
+            eprintln!("usage: --memfd own|stdin|many N");
+            2
+        }
+    };
+    std::process::exit(code)
+}
+
+/// A new memfd named `name` (-1 on failure), with its lines: `create`, and
+/// `ino` naming its inode.
+fn memfd_made(name: &std::ffi::CStr) -> (i32, Vec<String>) {
+    // SAFETY: memfd_create with a NUL-terminated name.
+    let fd =
+        unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING) };
+    let mut lines = vec![memfd_step("create", fd as isize)];
+    if fd >= 0 {
+        // SAFETY: fstat into a zeroed buffer.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        if unsafe { libc::fstat(fd, &raw mut st) } == 0 {
+            lines.push(format!("ino: {}", st.st_ino));
+        }
+    }
+    (fd, lines)
+}
+
+/// The changes a run makes to the memfd `fd`: `ftruncate` to 8192 bytes,
+/// `fallocate` of 16384, a `write` at its start and a `pwrite` at 4096, an
+/// `fchmod`; then a `pread` of its start (`read: ok` when it holds what was
+/// written). Its lines, one per call.
+fn memfd_changes(fd: i32) -> Vec<String> {
+    // SAFETY: calls on a descriptor, with buffers that live through them.
+    let mut lines = unsafe {
+        vec![
+            memfd_step("truncate", libc::ftruncate(fd, 8192) as isize),
+            memfd_step("fallocate", libc::fallocate(fd, 0, 0, 16384) as isize),
+            memfd_step(
+                "write",
+                libc::write(fd, MEMFD_TEXT.as_ptr().cast(), MEMFD_TEXT.len()),
+            ),
+            memfd_step(
+                "pwrite",
+                libc::pwrite(fd, MEMFD_TEXT.as_ptr().cast(), MEMFD_TEXT.len(), 4096),
+            ),
+            memfd_step("chmod", libc::fchmod(fd, 0o600) as isize),
+        ]
+    };
+    lines.push(match pread_at(fd, MEMFD_TEXT.len(), 0) {
+        Ok(b) if b == MEMFD_TEXT => "read: ok".to_owned(),
+        Ok(b) => format!("read: differs {:?}", String::from_utf8_lossy(&b)),
+        Err(e) => format!("read: errno {e}"),
+    });
+    lines
+}
+
+fn memfd_own() -> i32 {
+    let (fd, made) = memfd_made(c"own");
+    print_lines(&made);
+    if fd < 0 {
+        return 0;
+    }
+    print_lines(&memfd_changes(fd));
+    let etc = open_c("/etc/passwd", libc::O_RDONLY);
+    let mut off: libc::off_t = 0;
+    // SAFETY: sendfile between two descriptors, with an offset that lives
+    // through the call; fcntl with integer arguments.
+    let lines = unsafe {
+        [
+            memfd_step("sendfile", libc::sendfile(fd, etc, &raw mut off, 64)),
+            memfd_step(
+                "seal",
+                libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_GROW) as isize,
+            ),
+        ]
+    };
+    print_lines(&lines);
+    0
+}
+
+fn memfd_many(n: u64) -> i32 {
+    let (first, made) = memfd_made(c"first");
+    print_lines(&made);
+    if first < 0 {
+        return 0;
+    }
+    for i in 0..n {
+        // SAFETY: memfd_create with a NUL-terminated name; the descriptor
+        // is sized and closed.
+        let fd = unsafe { libc::memfd_create(c"many".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            eprintln!("many {i}: errno {}", errno());
+            return 2;
+        }
+        // SAFETY: as above.
+        unsafe {
+            libc::ftruncate(fd, 4096);
+            libc::close(fd);
+        }
+        if i % 1000 == 999 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+    eprintln!("many: {n}");
+    print_lines(&memfd_changes(first));
+    0
+}
+
+/// The run's journal records of sensor kind `kind` whose object is inode
+/// `ino`.
+fn records_on(s: &Setup, run: RunId, kind: u16, ino: u64) -> usize {
+    closed(s, run)
+        .records
+        .iter()
+        .filter(|x| x.kind == Kind::Event)
+        .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+        .filter(|e| e.kind == kind && e.ino == ino)
+        .count()
+}
+
+/// The inode the helper's `ino:` line named.
+fn memfd_ino(name: &str, lines: &std::collections::BTreeMap<String, String>) -> u64 {
+    lines
+        .get("ino")
+        .and_then(|i| i.parse().ok())
+        .unwrap_or_else(|| panic!("{name}: no ino line: {lines:#?}"))
+}
+
+/// The lines of a memfd the run changed with [`memfd_changes`], all `ok`.
+const MEMFD_CHANGES_OK: &[(&str, &str)] = &[
+    ("create", "ok"),
+    ("truncate", "ok"),
+    ("fallocate", "ok"),
+    ("write", "ok"),
+    ("pwrite", "ok"),
+    ("chmod", "ok"),
+    ("read", "ok"),
+];
+
+/// bn-1774's acceptance: a run under `playpen run --profile
+/// observed-native` that makes a memfd and truncates, allocates, writes,
+/// changes the mode of and reads it, copies into it with `sendfile` and
+/// seals it, reads clean, with no response: its journal holds the memfd's
+/// creation (`K_MEMFD_NEW`) and its truncation, allocation and writes,
+/// judged the run's by the memfd's identity. The planted sensor that writes
+/// no creation record (`nomemfdnew`) makes the same run read violated.
+fn memfd_own_case() {
+    for plant in [None, Some("nomemfdnew")] {
+        let name = format!(
+            "mfd-own{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let h = helper_run_as(&name, &["--memfd", "own"], plant, Duration::from_secs(120));
+        let lines = helper_lines(&h.s.dir.join(format!("{name}.stderr")));
+        let ino = memfd_ino(&name, &lines);
+        let made = records_on(&h.s, h.run, K_MEMFD_NEW, ino);
+        let changed: usize = [K_DO_TRUNCATE, K_VFS_FALLOCATE, K_VFS_WRITE]
+            .iter()
+            .map(|&k| records_on(&h.s, h.run, k, ino))
+            .sum();
+        show(&format!(
+            "{name}: memfd inode {ino}: {made} creation records, {changed} truncate, allocate and write records; lines {lines:?}"
+        ));
+        if plant.is_some() {
+            assert_eq!(made, 0, "{name}: the planted sensor wrote a creation");
+            assert_eq!(
+                h.r["native"]["observer"]["verdict"], "violated",
+                "{name}: {}",
+                h.r
+            );
+        } else {
+            want_lines(&name, &lines, MEMFD_CHANGES_OK);
+            want_lines(&name, &lines, &[("sendfile", "ok"), ("seal", "ok")]);
+            assert_eq!(made, 1, "{name}: the memfd's creation records");
+            // ftruncate, fallocate, write, pwrite and sendfile's destination
+            // (K_SPLICE_DIRECT is not counted here).
+            assert!(changed >= 4, "{name}: {changed} changes journaled");
+            h.ran_on(K_MEMFD_NEW, 1);
+        }
+    }
+}
+
+/// bn-1774's acceptance, the negative: a memfd the test made (an outside
+/// object), handed in as the run's standard input open to read and write
+/// (the launcher grants standard input to be read only), is truncated and
+/// written by the run, which reads violated; its journal holds the writes
+/// of that inode and no creation of it.
+fn memfd_handed_in_case() {
+    let name = "mfd-stdin";
+    // SAFETY: memfd_create with a NUL-terminated name.
+    let mfd = unsafe { libc::memfd_create(c"outside".as_ptr(), libc::MFD_CLOEXEC) };
+    assert!(mfd >= 0, "memfd_create: {}", io::Error::last_os_error());
+    // SAFETY: a new descriptor this process owns.
+    let mfd = unsafe { OwnedFd::from_raw_fd(mfd) };
+    std::fs::File::from(mfd.try_clone().expect("dup"))
+        .write_all(OUTSIDE)
+        .expect("fill the memfd");
+    let ino = nix::sys::stat::fstat(mfd.as_fd()).expect("fstat").st_ino;
+    let h = helper_run_io(
+        name,
+        &["--memfd", "stdin"],
+        None,
+        Duration::from_secs(120),
+        Io {
+            stdin_fd: Some(mfd),
+            ..Io::default()
+        },
+    );
+    let lines = helper_lines(&h.s.dir.join(format!("{name}.stderr")));
+    let made = records_on(&h.s, h.run, K_MEMFD_NEW, ino);
+    let changed: usize = [K_DO_TRUNCATE, K_VFS_FALLOCATE, K_VFS_WRITE]
+        .iter()
+        .map(|&k| records_on(&h.s, h.run, k, ino))
+        .sum();
+    show(&format!(
+        "{name}: memfd inode {ino}: {made} creation records, {changed} changes; lines {lines:?}"
+    ));
+    assert_eq!(made, 0, "{name}");
+    assert!(changed >= 1, "{name}: no change of the memfd journaled");
+    assert_eq!(
+        h.r["native"]["observer"]["verdict"], "violated",
+        "{name}: {}",
+        h.r
+    );
+}
+
+/// One directly enrolled root of the between-runs case, forked as the
+/// operator into its own PID namespace, moved into `cg` and enrolled with
+/// an empty policy; its run, and the party.
+fn memfd_root(
+    s: &Setup,
+    svc: &Svc,
+    name: &str,
+    act: impl FnOnce(&OwnedFd, &OwnedFd) -> i32,
+) -> (RunId, Party, OwnedFd) {
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            say(&b_w, "parked");
+            if line_of(&a_r) != "go" {
+                return 3;
+            }
+            act(&a_r, &b_w)
+        }))
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    assert_eq!(line_of(&b_r), "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(s, &root_fd, &cg);
+    show(&format!("{name}: ENROLL {reply}"));
+    let run = reply
+        .strip_prefix("enrolled ")
+        .and_then(|r| u64::from_str_radix(r, 16).ok())
+        .map_or_else(
+            || panic!("{name}: {reply}; service: {}", svc.stderr()),
+            RunId,
+        );
+    say(&a_w, "go");
+    (
+        run,
+        Party {
+            pid,
+            from: b_r,
+            to: a_w,
+        },
+        root_fd,
+    )
+}
+
+/// A directly enrolled root's verdict line, once its run has closed.
+fn memfd_verdict(s: &Setup, run: RunId) -> String {
+    let end = Instant::now() + Duration::from_secs(30);
+    let path = admission::verdict_path(&s.state.join("reports"), run);
+    while !path.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    verdict_line(&s.verdict(run)).to_owned()
+}
+
+/// A root that changes the memfd at descriptor `fd` (inherited from the
+/// test) as [`memfd_changes`] does and says its lines, joined by `;`. A
+/// root writes nothing but its pipe to the test: its standard error is the
+/// test's, outside the run.
+fn memfd_writer(fd: i32, to: &OwnedFd) -> i32 {
+    say(to, &memfd_changes(fd).join(";"));
+    0
+}
+
+/// bn-1774: a memfd shared between two runs, and one whose creating run has
+/// closed, each run a root the test enrolls directly with an empty policy
+/// under one service. Root A makes a memfd and changes it; the test opens
+/// it through A's `/proc/PID/fd` and root B, enrolled while A lives, gets
+/// it by inheritance and changes it: B's writes are outside B, and B reads
+/// violated. A then writes its memfd again and exits, and reads clean.
+/// After A's run has closed, root C changes the same memfd and reads
+/// violated. A's journal holds the memfd's creation, B's and C's none.
+fn memfd_between_runs_case() {
+    let s = Setup::new("mfd-between");
+    let svc = start_as(&s, false, None);
+    let (run_a, a, a_fd) = memfd_root(&s, &svc, "mfd-a", |from, to| {
+        let (fd, mut lines) = memfd_made(c"a");
+        lines.extend(memfd_changes(fd));
+        say(to, &format!("fd={fd};{}", lines.join(";")));
+        if line_of(from) != "again" {
+            return 3;
+        }
+        // SAFETY: a pwrite from a buffer that lives through it.
+        let r = unsafe { libc::pwrite(fd, MEMFD_TEXT.as_ptr().cast(), MEMFD_TEXT.len(), 64) };
+        say(to, &format!("again={r}"));
+        0
+    });
+    let said = line_of(&a.from);
+    show(&format!("mfd-a said {said:?}"));
+    let fd: i32 = said
+        .strip_prefix("fd=")
+        .and_then(|f| f.split(';').next())
+        .and_then(|f| f.parse().ok())
+        .unwrap_or_else(|| panic!("root A said {said:?}; service: {}", svc.stderr()));
+    for (k, v) in MEMFD_CHANGES_OK {
+        assert!(said.contains(&format!(";{k}: {v}")), "root A's {k}: {said}");
+    }
+    let shared = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/proc/{}/fd/{fd}", a.pid))
+        .expect("open root A's memfd through /proc");
+    let ino = shared.metadata().expect("the memfd").ino();
+    let shared_raw = shared.as_raw_fd();
+    show(&format!(
+        "root A's memfd: inode {ino}, descriptor {shared_raw} here"
+    ));
+    // B inherits the test's descriptor of A's memfd across its fork.
+    let (run_b, b, b_fd) = memfd_root(&s, &svc, "mfd-b", move |_, to| memfd_writer(shared_raw, to));
+    let b_said = line_of(&b.from);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(b.pid, std::ptr::null_mut(), 0) };
+    say(&a.to, "again");
+    let again = line_of(&a.from);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(a.pid, std::ptr::null_mut(), 0) };
+    let va = memfd_verdict(&s, run_a);
+    let vb = memfd_verdict(&s, run_b);
+    show(&format!("mfd-a: {again}; {va}"));
+    show(&format!("mfd-b: said {b_said:?}; {vb}"));
+    // C, after A's run has closed (its verdict is written at its close).
+    let (run_c, c, c_fd) = memfd_root(&s, &svc, "mfd-c", move |_, to| memfd_writer(shared_raw, to));
+    let c_said = line_of(&c.from);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(c.pid, std::ptr::null_mut(), 0) };
+    let vc = memfd_verdict(&s, run_c);
+    show(&format!("mfd-c: said {c_said:?}; {vc}"));
+    let journaled = |run| {
+        let made = records_on(&s, run, K_MEMFD_NEW, ino);
+        let changed: usize = [K_DO_TRUNCATE, K_VFS_FALLOCATE, K_VFS_WRITE]
+            .iter()
+            .map(|&k| records_on(&s, run, k, ino))
+            .sum();
+        (made, changed)
+    };
+    let (ja, jb, jc) = (journaled(run_a), journaled(run_b), journaled(run_c));
+    show(&format!(
+        "journals (creations, changes) of inode {ino}: A {ja:?}, B {jb:?}, C {jc:?}"
+    ));
+    assert_eq!(again, format!("again={}", MEMFD_TEXT.len()), "root A");
+    assert!(va.contains(" class=clean "), "A: {va}");
+    assert!(vb.contains(" class=violated "), "B: {vb}");
+    assert!(vc.contains(" class=violated "), "C: {vc}");
+    assert_eq!(ja.0, 1, "A's journal: the memfd's creation");
+    assert!(ja.1 >= 5, "A's journal: its changes of the memfd {ja:?}");
+    for (who, j) in [("B", jb), ("C", jc)] {
+        assert_eq!(j.0, 0, "{who}'s journal: no creation of A's memfd");
+        assert!(j.1 >= 1, "{who}'s journal: its change of A's memfd {j:?}");
+    }
+    drop(shared);
+    drop((a_fd, b_fd, c_fd));
+    for g in ["mfd-a", "mfd-b", "mfd-c"] {
+        let _ = std::fs::remove_dir(format!("/sys/fs/cgroup/obs-{g}"));
+    }
+    drop(svc);
+}
+
+/// How many memfds the release case makes: past the judge's creation
+/// budget of 65,536.
+const MEMFD_CHURN: u64 = 70_000;
+
+/// bn-1774: a run that keeps one memfd while it makes and closes 70,000
+/// more (past the judge's creation budget of 65,536), then writes the
+/// first, reads clean and is never ended: each memfd's release, written
+/// from the inode's own storage when it is freed, takes it out of the
+/// budget, and the journal holds a creation of each memfd and a release of
+/// each closed one. Under the planted sensor that writes no release
+/// (`norelease`), the budget is spent and the run reads incomplete
+/// (`unjudged-CreationBudget`), never clean.
+fn memfd_churn_case() {
+    let n = MEMFD_CHURN.to_string();
+    let h = helper_run_as(
+        "mfd-churn",
+        &["--memfd", "many", &n],
+        None,
+        Duration::from_secs(600),
+    );
+    let lines = helper_lines(&h.s.dir.join("mfd-churn.stderr"));
+    want_lines("mfd-churn", &lines, MEMFD_CHANGES_OK);
+    h.ran_on(K_MEMFD_NEW, MEMFD_CHURN + 1);
+    let (releases, _) = h.journal(K_SK_RELEASE);
+    show(&format!("mfd-churn: {releases} releases journaled"));
+    assert!(
+        releases as u64 >= MEMFD_CHURN,
+        "mfd-churn: {releases} releases"
+    );
+    drop(h);
+    let h = helper_run_as(
+        "mfd-churn-norelease",
+        &["--memfd", "many", &n],
+        Some("norelease"),
+        Duration::from_secs(600),
+    );
+    let reasons = reasons_of(&h.r);
+    let (releases, _) = h.journal(K_SK_RELEASE);
+    show(&format!(
+        "mfd-churn-norelease: verdict {} {reasons:?}; {releases} releases",
+        h.r["native"]["observer"]["verdict"]
+    ));
+    assert_eq!(releases, 0, "mfd-churn-norelease");
+    assert_eq!(
+        h.r["native"]["observer"]["verdict"], "incomplete",
+        "mfd-churn-norelease: {}",
+        h.r
+    );
+    assert!(
+        reasons.iter().any(|w| w == "unjudged-CreationBudget"),
+        "mfd-churn-norelease: {reasons:?}"
+    );
+}
+
+// ---- the memfd_create gate (bn-1774's independent review, F1) ----
+
+/// The test sensor that also reaches the memfd creation from
+/// `lsm/file_mprotect` (`SENSOR_TEST_MEMFD_PROBE`): the planted service
+/// `memfdprobe`.
+static MEMFD_PROBE_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_memfd_probe.bpf.o"));
+
+/// The same without the `memfd_create` gate
+/// (`SENSOR_PLANT_MEMFD_ANY_CALL`): the planted service
+/// `memfdprobe-anycall`.
+static MEMFD_PROBE_ANY_CALL_OBJECT: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/sensor_memfd_probe_any_call.bpf.o"
+));
+
+/// The inode of the mapping at `p`, from `/proc/self/maps`.
+fn mapped_ino(p: *mut u8) -> Option<u64> {
+    let start = format!("{:x}-", p as usize);
+    std::fs::read_to_string("/proc/self/maps")
+        .ok()?
+        .lines()
+        .find(|l| l.starts_with(&start))?
+        .split_whitespace()
+        .nth(4)?
+        .parse()
+        .ok()
+}
+
+fn memfd_probe() -> i32 {
+    let (r, rw) = (libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE);
+    match mm(-1, rw, libc::MAP_SHARED | libc::MAP_ANONYMOUS, PAGE) {
+        Ok(p) => {
+            match mapped_ino(p) {
+                Some(i) => eprintln!("anon-ino: {i}"),
+                None => eprintln!("anon-ino: none"),
+            }
+            let says =
+                |m: Result<(), i32>| m.map_or_else(|e| format!("errno {e}"), |()| "ok".to_owned());
+            eprintln!("anon-ro: {}", says(mprot(p, PAGE, r)));
+            eprintln!("anon-rw: {}", says(mprot(p, PAGE, rw)));
+        }
+        Err(e) => eprintln!("anon: errno {e}"),
+    }
+    let (fd, made) = memfd_made(c"probe");
+    print_lines(&made);
+    if fd >= 0 {
+        // SAFETY: a write from a buffer that lives through it.
+        let w = unsafe { libc::write(fd, MEMFD_TEXT.as_ptr().cast(), MEMFD_TEXT.len()) };
+        print_lines(&[memfd_step("write", w)]);
+    }
+    0
+}
+
+/// bn-1774's independent review, F1: `memfd_alloc_file` has a caller other
+/// than `memfd_create(2)`, the Live Update retrieve, which hands a task a
+/// host-held memfd; the sensor writes a creation record only inside
+/// `memfd_create`. No Live Update session can be retrieved in the guest
+/// (that needs a kexec handover), so a test sensor reaches the same
+/// creation code from another system call: `lsm/file_mprotect` on a
+/// shared anonymous page, whose inode is a regular one on the same
+/// internal shm mount (`memfdprobe`). There the page's inode gets no
+/// creation record while the run's memfd gets one and reads clean; with
+/// the gate removed (`memfdprobe-anycall`) the page's inode gets one.
+fn memfd_gate_case() {
+    for plant in ["memfdprobe", "memfdprobe-anycall"] {
+        let name = format!("mfd-{plant}");
+        let h = helper_run_as(
+            &name,
+            &["--memfd", "probe"],
+            Some(plant),
+            Duration::from_secs(120),
+        );
+        let lines = helper_lines(&h.s.dir.join(format!("{name}.stderr")));
+        want_lines(
+            &name,
+            &lines,
+            &[
+                ("anon-ro", "ok"),
+                ("anon-rw", "ok"),
+                ("create", "ok"),
+                ("write", "ok"),
+            ],
+        );
+        let anon: u64 = lines
+            .get("anon-ino")
+            .and_then(|i| i.parse().ok())
+            .unwrap_or_else(|| panic!("{name}: no anon-ino line: {lines:#?}"));
+        let ino = memfd_ino(&name, &lines);
+        let (on_anon, on_memfd) = (
+            records_on(&h.s, h.run, K_MEMFD_NEW, anon),
+            records_on(&h.s, h.run, K_MEMFD_NEW, ino),
+        );
+        show(&format!(
+            "{name}: creation records: {on_anon} of the shared anonymous page's inode {anon}, {on_memfd} of the memfd's inode {ino}; verdict {}",
+            h.r["native"]["observer"]["verdict"]
+        ));
+        assert_eq!(on_memfd, 1, "{name}: the memfd's creation");
+        if plant == "memfdprobe" {
+            assert_eq!(on_anon, 0, "{name}: a creation outside memfd_create");
+            h.ran_on(K_MEMFD_NEW, 1);
+        } else {
+            assert!(
+                on_anon >= 1,
+                "{name}: the plant wrote no record of the page"
+            );
+        }
     }
 }

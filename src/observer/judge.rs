@@ -23,9 +23,9 @@
 //!
 //! - `file.write`: content written, truncated or allocated, and metadata
 //!   changed, on the run's own filesystems, on an object granted by
-//!   identity and instance (its stdout pipe, say), on an object the run created (its
-//!   pipes, socket pairs, anonymous inodes and memfds, 14.16; named by
-//!   identity and instance, since anonymous inodes share one inode), or on the
+//!   identity and instance (its stdout pipe, say), on an object the run created (a
+//!   Unix socket, named by identity and instance, 14.16; a memfd, named by
+//!   identity alone, 14.27), or on the
 //!   `cgroup.procs` of a cgroup the run may enter (14.16). Content may also
 //!   go to a granted device node. A `truncate` or `fallocate` that failed
 //!   may still have changed the file (14.12: `ENOSPC` grew it), so it is
@@ -183,8 +183,11 @@ pub enum StreamPeer {
 /// hooked function's return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
-    /// The run created a pipe, socket, anonymous inode or memfd: from now
-    /// on it is in the run's write domain.
+    /// The run created an object: from now on it is in the run's write and
+    /// read domains. The sensor writes one for a Unix socket (by identity
+    /// and instance) and a memfd (by identity, below). A pipe's bytes are
+    /// no file's content, and are not judged; anonymous inodes are on
+    /// `anon_inodefs`, which the policy grants whole.
     ///
     /// The sensor's contract: `instance` names this one object for the
     /// boot, never reused for another while the run is judged (for example
@@ -197,6 +200,18 @@ pub enum Effect {
     /// identity matches one the run created, but that has no instance, is
     /// unknown, never permitted.
     ///
+    /// An object whose identity names it alone for the boot
+    /// (`by_identity`) is the run's by that identity, and later records of
+    /// it need no instance (bn-1774). A memfd is such an object: the kernel
+    /// puts it on its internal shm mount, which is never unmounted, and
+    /// numbers that mount's inodes from a 64-bit counter of the superblock
+    /// that never repeats (`mm/shmem.c`, `shmem_reserve_inode` for an
+    /// `SB_KERNMOUNT` superblock), so no other object has its identity
+    /// while the run is judged, before or after it is freed. Its instance
+    /// still names it for its [`Effect::Released`]. A memfd made outside
+    /// the run, or by another run, is in no creation of this run, so a
+    /// write to it is judged as any outside object's.
+    ///
     /// A run may hold at most its creation budget of such objects at once
     /// ([`Judge::with_budget`]); a creation beyond it is unknown
     /// ([`Unknown::CreationBudget`]), and so is every later event on that
@@ -206,6 +221,8 @@ pub enum Effect {
         object: Option<ObjectId>,
         /// Its instance.
         instance: Option<u64>,
+        /// Whether its identity names it alone for the boot (above).
+        by_identity: bool,
     },
     /// An object the run created was freed: the kernel dropped its last
     /// reference, so no later record can be of it. The sensor's contract:
@@ -906,6 +923,10 @@ struct Generation {
 pub struct Instances {
     exact: BTreeSet<(ObjectId, u64)>,
     per_identity: BTreeMap<ObjectId, usize>,
+    /// Objects whose identity names them alone for the boot, each with
+    /// its instance, for its release ([`Effect::Created`], `by_identity`):
+    /// a record of one is the object's with or without an instance.
+    by_identity: BTreeMap<ObjectId, u64>,
     /// Filesystems on which an object was not remembered: there, an
     /// object not in the set may be one the run created.
     forgotten: BTreeSet<u64>,
@@ -919,8 +940,18 @@ impl Instances {
         }
     }
 
-    /// Removes one object, if present.
+    /// Adds one object whose identity names it alone for the boot
+    /// ([`Effect::Created`], `by_identity`), with its instance.
+    fn insert_by_identity(&mut self, object: ObjectId, instance: u64) {
+        self.by_identity.insert(object, instance);
+    }
+
+    /// Removes one object, if present: one held by identity only when the
+    /// instance is its own.
     fn remove(&mut self, object: ObjectId, instance: u64) {
+        if self.by_identity.get(&object) == Some(&instance) {
+            self.by_identity.remove(&object);
+        }
         if self.exact.remove(&(object, instance))
             && let Some(n) = self.per_identity.get_mut(&object)
         {
@@ -934,20 +965,24 @@ impl Instances {
     /// How many objects the set holds.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.exact.len()
+        self.exact.len() + self.by_identity.len()
     }
 
     /// Whether the set holds none.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.exact.is_empty()
+        self.exact.is_empty() && self.by_identity.is_empty()
     }
 
     /// Whether the set holds the object behind `object` and `instance`.
-    /// An identity some object in the set has, without an instance, cannot
-    /// be told from another object's: unknown. On a filesystem where an
-    /// object was forgotten, an object not held is unknown too.
+    /// An object held by identity is held whatever the instance. An
+    /// identity some other object in the set has, without an instance,
+    /// cannot be told from another object's: unknown. On a filesystem where
+    /// an object was forgotten, an object not held is unknown too.
     fn owns(&self, object: ObjectId, instance: Option<u64>) -> Result<bool, Unknown> {
+        if self.by_identity.contains_key(&object) {
+            return Ok(true);
+        }
         let held = match instance {
             Some(i) => self.exact.contains(&(object, i)),
             None if self.per_identity.contains_key(&object) => {
@@ -1056,9 +1091,14 @@ impl Judge {
             Effect::Created {
                 object: Some(o),
                 instance: Some(i),
+                by_identity,
             } if o.known() => {
                 if self.created.len() < self.budget {
-                    self.created.insert(o, i);
+                    if by_identity {
+                        self.created.insert_by_identity(o, i);
+                    } else {
+                        self.created.insert(o, i);
+                    }
                     return Vec::new();
                 }
                 // Never evict: forget this one, and its filesystem's
@@ -1560,6 +1600,7 @@ mod tests {
             effect: Effect::Created {
                 object: Some(pipe),
                 instance: Some(0xa1),
+                by_identity: false,
             },
         });
         assert_eq!(created, []);
@@ -1581,6 +1622,7 @@ mod tests {
             effect: Effect::Created {
                 object: Some(pair),
                 instance: Some(0xb2),
+                by_identity: false,
             },
         });
         assert_eq!(one(&mut j, 10, dgram), Outcome::Permitted);
@@ -1595,6 +1637,7 @@ mod tests {
         let created = |ino| Effect::Created {
             object: object(ino),
             instance: Some(ino),
+            by_identity: false,
         };
         let released = |ino| Effect::Released {
             object: object(ino),
@@ -1643,6 +1686,229 @@ mod tests {
         assert_eq!(m.created_objects(), 1);
     }
 
+    /// The kernel's internal shm mount, as a memfd's record names it.
+    const SHM_FS: u64 = 14;
+
+    fn memfd_created(ino: u64, instance: u64) -> Effect {
+        Effect::Created {
+            object: Some(ObjectId { sb: SHM_FS, ino }),
+            instance: Some(instance),
+            by_identity: true,
+        }
+    }
+
+    /// Every change and the read of the memfd `ino`, as the evaluator
+    /// gives them: by identity, with no instance and with the shm mount.
+    fn memfd_uses(ino: u64) -> Vec<(Rule, Effect)> {
+        let f = || file(SHM_FS, ino, Some(77));
+        vec![
+            (Rule::FileWrite, write(f(), 8)),
+            (
+                Rule::FileWrite,
+                Effect::Write {
+                    object: f(),
+                    op: WriteOp::Truncate,
+                    result: 0,
+                },
+            ),
+            (
+                Rule::FileWrite,
+                Effect::Write {
+                    object: f(),
+                    op: WriteOp::Fallocate,
+                    result: 0,
+                },
+            ),
+            (
+                Rule::FileWrite,
+                Effect::Metadata {
+                    object: f(),
+                    op: MetaOp::Attributes,
+                    result: 0,
+                },
+            ),
+            (
+                Rule::FileWrite,
+                Effect::Copy {
+                    op: CopyOp::Sendfile,
+                    source: f(),
+                    dest: CopyDest::File(file(TMP_FS, 3, None)),
+                    result: 8,
+                },
+            ),
+            (
+                Rule::FileRead,
+                Effect::Read {
+                    source: f(),
+                    result: 8,
+                },
+            ),
+        ]
+    }
+
+    /// The outcomes of `memfd_uses(ino)` under `j`, one per use (a copy's
+    /// source read and destination write both).
+    fn memfd_outcomes(j: &mut Judge, ino: u64) -> Vec<Outcome> {
+        memfd_uses(ino)
+            .into_iter()
+            .flat_map(|(_, e)| j.judge(&Record { time: 5, effect: e }))
+            .map(|d| d.outcome)
+            .collect()
+    }
+
+    // bn-1774: a memfd the run created is the run's by its identity, which
+    // names it alone for the boot, so its writes, truncation, allocation,
+    // metadata, reads and copies are permitted with no instance on their
+    // records; before its creation, and for any other memfd, they are
+    // violations.
+    #[test]
+    fn a_memfd_the_run_created_is_its_own_by_identity() {
+        let mut j = Judge::new(s05(), 0);
+        let before = memfd_outcomes(&mut j, 40);
+        assert!(
+            before.iter().all(|o| *o == Outcome::Violation
+                || *o == Outcome::Permitted /* the copy's /tmp destination */),
+            "{before:?}"
+        );
+        assert_eq!(
+            before.iter().filter(|o| **o == Outcome::Violation).count(),
+            6,
+            "{before:?}"
+        );
+        assert_eq!(
+            j.judge(&Record {
+                time: 2,
+                effect: memfd_created(40, 0x71),
+            }),
+            []
+        );
+        assert_eq!(j.created_objects(), 1);
+        let after = memfd_outcomes(&mut j, 40);
+        assert_eq!(after, vec![Outcome::Permitted; 7], "{after:?}");
+        // A record of it with any instance is still the memfd's.
+        let with = Effect::Write {
+            object: Some(FileRef {
+                object: ObjectId {
+                    sb: SHM_FS,
+                    ino: 40,
+                },
+                mount: None,
+                rdev: None,
+                instance: Some(0x99),
+            }),
+            op: WriteOp::Write,
+            result: 1,
+        };
+        assert_eq!(one(&mut j, 6, with), Outcome::Permitted);
+        // Another memfd on the same mount: handed in, or another run's.
+        let other = memfd_outcomes(&mut j, 41);
+        assert_eq!(
+            other.iter().filter(|o| **o == Outcome::Violation).count(),
+            6,
+            "{other:?}"
+        );
+        // Another run's judge never saw the creation.
+        let mut k = Judge::new(s05(), 0);
+        assert_eq!(
+            one(&mut k, 7, write(file(SHM_FS, 40, None), 1)),
+            Outcome::Violation
+        );
+    }
+
+    // bn-1774, the plant: held by instance alone, as a creation record was
+    // read before (`by_identity: false`), the memfd's writes are not the
+    // run's, since their records carry no instance.
+    #[test]
+    fn without_the_identity_rule_a_run_s_memfd_write_is_never_permitted() {
+        let mut j = Judge::new(s05(), 0);
+        j.judge(&Record {
+            time: 2,
+            effect: Effect::Created {
+                object: Some(ObjectId {
+                    sb: SHM_FS,
+                    ino: 40,
+                }),
+                instance: Some(0x71),
+                by_identity: false,
+            },
+        });
+        assert_eq!(
+            one(&mut j, 3, write(file(SHM_FS, 40, None), 8)),
+            Outcome::Unknown(Unknown::NoInstance)
+        );
+    }
+
+    // bn-1774: a memfd's release (its instance) takes it out of the budget
+    // and out of the run's objects; a release with another instance changes
+    // nothing. A run that makes and frees far more memfds than its budget
+    // stays within it, and past the budget without releases its memfds'
+    // writes are unknown, never permitted.
+    #[test]
+    fn a_memfd_s_release_frees_its_place_and_past_the_budget_its_writes_are_unknown() {
+        let released = |ino, instance| Effect::Released {
+            object: Some(ObjectId { sb: SHM_FS, ino }),
+            instance: Some(instance),
+        };
+        let mut j = Judge::with_budget(s05(), 0, 2);
+        j.judge(&Record {
+            time: 1,
+            effect: memfd_created(40, 0x71),
+        });
+        j.judge(&Record {
+            time: 2,
+            effect: released(40, 0x72),
+        });
+        assert_eq!(j.created_objects(), 1, "another instance's release");
+        assert_eq!(
+            one(&mut j, 3, write(file(SHM_FS, 40, None), 1)),
+            Outcome::Permitted
+        );
+        j.judge(&Record {
+            time: 4,
+            effect: released(40, 0x71),
+        });
+        assert_eq!(j.created_objects(), 0);
+        assert_eq!(
+            one(&mut j, 5, write(file(SHM_FS, 40, None), 1)),
+            Outcome::Violation
+        );
+        for n in 0..100_000_u64 {
+            j.judge(&Record {
+                time: 6,
+                effect: memfd_created(1000 + n, n),
+            });
+            j.judge(&Record {
+                time: 6,
+                effect: released(1000 + n, n),
+            });
+        }
+        assert_eq!(j.created_objects(), 0);
+        // No releases: the third memfd is past the budget, and so are the
+        // writes no remembered object accounts for on its mount.
+        let mut k = Judge::with_budget(s05(), 0, 2);
+        for ino in [1, 2] {
+            assert_eq!(
+                k.judge(&Record {
+                    time: 1,
+                    effect: memfd_created(ino, ino),
+                }),
+                []
+            );
+        }
+        assert_eq!(
+            one(&mut k, 2, memfd_created(3, 3)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+        assert_eq!(
+            one(&mut k, 3, write(file(SHM_FS, 3, None), 1)),
+            Outcome::Unknown(Unknown::CreationBudget)
+        );
+        assert_eq!(
+            one(&mut k, 3, write(file(SHM_FS, 2, None), 1)),
+            Outcome::Permitted
+        );
+    }
+
     // bn-1wy5: a Unix peer's ownership is decided when the record that
     // binds it is judged, and a release of the peer afterwards (a listener
     // closed while the connection it accepted lives) leaves a send on that
@@ -1658,6 +1924,7 @@ mod tests {
             effect: Effect::Created {
                 object: Some(listener),
                 instance: Some(0x5),
+                by_identity: false,
             },
         });
         let mut bound = UnixPeer {
@@ -1710,6 +1977,7 @@ mod tests {
             effect: Effect::Created {
                 object: Some(listener),
                 instance: Some(0x5),
+                by_identity: false,
             },
         });
         k.bind(&mut nameless);
@@ -1746,6 +2014,7 @@ mod tests {
             effect: Effect::Created {
                 object: Some(shared),
                 instance: Some(0x10),
+                by_identity: false,
             },
         });
         assert_eq!(created, []);
@@ -1788,6 +2057,7 @@ mod tests {
         let created = Effect::Created {
             object: Some(shared),
             instance: None,
+            by_identity: false,
         };
         assert_eq!(
             one(&mut k, 1, created),
@@ -1985,6 +2255,7 @@ mod tests {
                 Effect::Created {
                     object: None,
                     instance: Some(1),
+                    by_identity: false,
                 },
                 Unknown::NoObject,
             ),
@@ -2246,6 +2517,7 @@ mod tests {
         Effect::Created {
             object: Some(object),
             instance: Some(instance),
+            by_identity: false,
         }
     }
 

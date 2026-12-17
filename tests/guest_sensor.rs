@@ -61,6 +61,8 @@ const MAPS: &[&str] = &[
     "map_run",
     "map_own",
     "map_shm",
+    // bn-1774: a run's memfds, for their release.
+    "ino_own",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not
@@ -96,7 +98,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         show(&format!("attached {} {}", spec.section(), spec.name));
     }
     assert_eq!(sensor.programs(), specs.as_slice());
-    assert_eq!(specs.len(), 97);
+    assert_eq!(specs.len(), 98);
     assert_ne!(sensor.epoch(), 0);
 
     let active = std::fs::read_to_string(load::LSM_LIST).expect("read the LSM list");

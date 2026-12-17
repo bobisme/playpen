@@ -1471,6 +1471,7 @@ mod tests {
         "lsm/mmap_file",
         "lsm/file_mprotect",
         "lsm/inode_init_security_anon",
+        "lsm/inode_free_security",
         "fexit/shmem_zero_setup",
         "fexit/shmem_zero_setup_desc",
         "lsm/shm_alloc_security",
@@ -1617,7 +1618,7 @@ mod tests {
             sections.iter().any(|s| s == "iter/task"),
             "the response's walk missing from {sections:?}"
         );
-        assert_eq!(specs.len(), 97, "{sections:?}");
+        assert_eq!(specs.len(), 98, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
@@ -1726,6 +1727,7 @@ mod tests {
         "file_set_fowner",
         "file_free_security",
         "shm_free_security",
+        "inode_free_security",
     ];
 
     /// The LSM programs that may refuse, and the one form their refusal

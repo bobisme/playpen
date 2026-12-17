@@ -176,12 +176,21 @@
 //!   run's own. Neither proves which process reads the bytes. Whether a
 //!   Unix peer is a socket the run created is decided when the record that
 //!   binds it is judged, and kept with the binding ([`Peers::decide`]).
+//! - a memfd a run task created (`K_MEMFD_NEW`, bn-1774) becomes
+//!   [`Effect::Created`] by identity: the kernel's internal shm mount
+//!   numbers its inodes so that the identity names the memfd alone for the
+//!   boot, so every later write, truncate, allocation, metadata change or
+//!   read of a file on it is the run's own, with no instance on its record.
+//!   A memfd made outside the run, or by another run, has no such record in
+//!   this run, and a write to it is judged as any outside object's.
 //! - a socket's release (`K_SK_RELEASE`, bn-1wy5) lets its connection's
 //!   serial go and becomes [`Effect::Released`] of the Unix socket a run
-//!   task created, so the creation budget counts live sockets. It has no
-//!   sequence number and is not counted among the run's events: the sensor
-//!   writes it wherever and whenever the socket is destroyed (see
-//!   [`release`]).
+//!   task created, so the creation budget counts live sockets; the sensor
+//!   writes the same record when a memfd a run task created is freed
+//!   (bn-1774), with its instance and identity, so the budget counts live
+//!   memfds too. It has no sequence number and is not counted among the
+//!   run's events: the sensor writes it wherever and whenever the object is
+//!   destroyed (see [`release`]).
 //! - a UDP send from an IPv4 or IPv6 socket (`K_UDP`, `K_UDP6`; bn-2f2p)
 //!   becomes [`Effect::Udp`] to the destination the sensor read from the
 //!   headers of the datagram the call built (`ino` the family and port,
@@ -520,6 +529,7 @@ pub const SENSOR_KINDS: &[u16] = &[
     90, 91, // UDP over IPv6 sockets (bn-2f2p)
     92, // a socket's release (bn-1wy5)
     93, // a send through no hooked function (bn-sfo4)
+    94, // a memfd a run task created (bn-1774)
 ];
 
 /// Sensor record kinds the evaluator gives meaning to (`K_*`).
@@ -576,6 +586,9 @@ mod k {
     pub const UNIX_PEER: u16 = 67;
     /// A Unix socket a run task created.
     pub const UNIX_NEW: u16 = 68;
+    /// A memfd a run task created (bn-1774): its identity in `dev` and
+    /// `ino`, `a1` its instance.
+    pub const MEMFD_NEW: u16 = 94;
     /// One named-FIFO end of a read, write, splice or copy.
     pub const FIFO: u16 = 69;
     /// A socket's release (bn-1wy5): `a1` the connection serial it held,
@@ -868,6 +881,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
             result: r.ret,
         }),
         k::FIFO | k::UNIX_NEW => channel_meaning(r),
+        k::MEMFD_NEW => memfd_created(r),
         k::UDP | k::UDP6 => Meaning::Effect(Effect::Udp {
             dest: udp_dest(r),
             netns: Some(r.dev),
@@ -1273,6 +1287,20 @@ fn named_fifo_ends(r: &SensorRecord) -> Vec<(u64, u64)> {
     ends
 }
 
+/// What a `K_MEMFD_NEW` record means (bn-1774): the memfd is the run's by
+/// its identity, which names it alone for the boot ([`Effect::Created`]),
+/// with its instance for its release.
+fn memfd_created(r: &SensorRecord) -> Meaning {
+    Meaning::Effect(Effect::Created {
+        object: Some(ObjectId {
+            sb: r.dev,
+            ino: r.ino,
+        }),
+        instance: (r.a1 != 0).then_some(r.a1),
+        by_identity: true,
+    })
+}
+
 /// What a `K_FIFO` or `K_UNIX_NEW` record means (bn-14b9): bytes into a
 /// named FIFO are a write of it, bytes out of it a read of it, by its inode
 /// and the mount it was reached through; a Unix socket a run task created
@@ -1286,6 +1314,7 @@ fn channel_meaning(r: &SensorRecord) -> Meaning {
         return Meaning::Effect(Effect::Created {
             object: Some(object),
             instance: (r.a1 != 0).then_some(r.a1),
+            by_identity: false,
         });
     }
     let fifo = Some(FileRef {
@@ -2393,7 +2422,8 @@ const fn move_judged(e: &SensorRecord, outcome: Option<Outcome>) -> MoveJudged {
 /// A socket's release (`K_SK_RELEASE`, bn-1wy5): the connection serial it
 /// held (`a1`) leaves the table, and the Unix socket a run task created
 /// (`a2`, with its identity in `dev` and `ino`) the judge's budget
-/// ([`Effect::Released`]). It has no sequence number and is not one of the
+/// ([`Effect::Released`]). A memfd's release (bn-1774) is the same record
+/// with its instance and identity and no serial. It has no sequence number and is not one of the
 /// run's effects: the sensor writes it wherever the socket is destroyed,
 /// maybe after the run's last task, and the collector admits it outside the
 /// run's numbers. No send can name the serial after it (the send's record
