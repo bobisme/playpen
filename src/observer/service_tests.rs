@@ -741,6 +741,10 @@ fn the_service_ignores_sigpipe_whatever_it_inherited() {
 struct Backlog {
     left: u64,
     read: u64,
+    /// The sensor's lost socket releases (`G_RELEASE_LOST`).
+    lost: u64,
+    /// Their read fails with this errno.
+    lost_fails: Option<i32>,
 }
 
 impl collect::Source for Backlog {
@@ -761,6 +765,14 @@ impl collect::Source for Backlog {
     }
     fn fown_lost(&self) -> std::io::Result<u64> {
         Ok(0)
+    }
+    fn release_lost(&self) -> std::io::Result<u64> {
+        self.lost_fails
+            .map_or(Ok(self.lost), |e| Err(std::io::Error::from_raw_os_error(e)))
+    }
+    /// One unit a record, as the positions count.
+    fn ring_bytes(&self) -> u64 {
+        1000
     }
     fn positions(&self) -> collect::RingPositions {
         collect::RingPositions {
@@ -794,7 +806,12 @@ fn the_serving_loop_waits_only_once_the_ring_is_drained() {
     };
     let mut c = Collector::new(1, start(&config(&dir)), cfg, &[]).expect("collector");
     assert_eq!(serving_wait(&c), Duration::ZERO, "no turn has run yet");
-    let mut src = Backlog { left: 250, read: 0 };
+    let mut src = Backlog {
+        left: 250,
+        read: 0,
+        lost: 0,
+        lost_fails: None,
+    };
     let turn = c.poll(&mut src, Instant::now());
     assert_eq!((turn.read, turn.drained), (100, false));
     assert_eq!(serving_wait(&c), Duration::ZERO, "records are left");
@@ -806,4 +823,208 @@ fn the_serving_loop_waits_only_once_the_ring_is_drained() {
     let turn = c.poll(&mut src, Instant::now());
     assert_eq!((turn.read, turn.drained), (1, true));
     assert_eq!(serving_wait(&c), IDLE);
+}
+
+/// bn-ut3f: once each [`LAG_EVERY`] at most, the serving loop says when the
+/// collector fell behind the ring since its last line: the turns that ended
+/// behind, the ring's fill at its peak, the longest journal sync wait and
+/// the sensor's lost socket releases; a `STATUS=` and a status-log line.
+/// A look within [`LAG_EVERY`] of the last says nothing, however far
+/// behind; one that finds the collector kept up after a line says so in
+/// `STATUS=` alone; a rise in the lost releases is said with no turn
+/// behind.
+#[test]
+fn the_lag_line_says_how_far_the_collector_fell_behind_at_most_once_each_interval() {
+    use crate::observer::journal::tests::{config, start, tmpdir};
+    let dir = tmpdir("lag-line");
+    let cfg = collect::Config {
+        turn_records: 100,
+        ..collect::Config::default()
+    };
+    let mut c = Collector::new(1, start(&config(&dir)), cfg, &[]).expect("collector");
+    let mut src = Backlog {
+        left: 250,
+        read: 0,
+        lost: 0,
+        lost_fails: None,
+    };
+    let mut r = LagReport::default();
+    let t0 = Instant::now();
+    assert_eq!(lag_turn(&mut c, &src, t0, &mut r), None, "nothing to say");
+    // A turn ends behind with 250 records of a ring of 1000 at its peak.
+    let turn = c.poll(&mut src, t0);
+    assert_eq!((turn.read, turn.drained), (100, false));
+    assert_eq!(
+        lag_turn(&mut c, &src, t0 + LAG_EVERY / 2, &mut r),
+        None,
+        "within the interval of the last look"
+    );
+    let line = lag_turn(&mut c, &src, t0 + LAG_EVERY, &mut r).expect("a line");
+    assert_eq!(
+        line.status,
+        "STATUS=collector behind the ring in 1 turn(s): peak fill 25.0% of 1000 bytes, longest journal sync wait 0 ms, socket releases lost 0"
+    );
+    assert_eq!(
+        line.log.as_deref(),
+        Some(
+            "LAG behind-turns=1 peak-fill=25.0% peak-bytes=250 ring-bytes=1000 sync-wait-ms=0 release-lost=0"
+        )
+    );
+    // Behind again at once: the peak started over (150 left), and the next
+    // line waits for the interval.
+    let turn = c.poll(&mut src, t0);
+    assert_eq!((turn.read, turn.drained), (100, false));
+    let t1 = t0 + LAG_EVERY;
+    for after in [
+        Duration::from_millis(1),
+        LAG_EVERY / 2,
+        LAG_EVERY.saturating_sub(Duration::from_millis(1)),
+    ] {
+        assert_eq!(
+            lag_turn(&mut c, &src, t1 + after, &mut r),
+            None,
+            "{after:?} after a line"
+        );
+    }
+    let line = lag_turn(&mut c, &src, t1 + LAG_EVERY, &mut r).expect("a second line");
+    assert_eq!(
+        line.log.as_deref(),
+        Some(
+            "LAG behind-turns=1 peak-fill=15.0% peak-bytes=150 ring-bytes=1000 sync-wait-ms=0 release-lost=0"
+        )
+    );
+    // Drained: the next look says the collector keeps up, in STATUS= alone,
+    // and the one after says nothing.
+    let turn = c.poll(&mut src, t0);
+    assert!(turn.drained);
+    let t2 = t1 + LAG_EVERY;
+    let line = lag_turn(&mut c, &src, t2 + LAG_EVERY, &mut r).expect("keeping up");
+    assert_eq!(
+        line,
+        LagLine {
+            status: "STATUS=collector keeping up with the ring".to_owned(),
+            log: None
+        }
+    );
+    assert_eq!(lag_turn(&mut c, &src, t2 + 2 * LAG_EVERY, &mut r), None);
+    // Lost releases rising are said with no turn behind, as lost releases
+    // and not as a collector behind (review th-32qt7q).
+    src.lost = 3;
+    let line = lag_turn(&mut c, &src, t2 + 3 * LAG_EVERY, &mut r).expect("releases lost");
+    assert_eq!(
+        line.status,
+        "STATUS=socket releases lost for want of ring space: peak fill 5.0% of 1000 bytes, longest journal sync wait 0 ms, socket releases lost 3"
+    );
+    assert_eq!(
+        line.log.as_deref(),
+        Some(
+            "LAG behind-turns=0 peak-fill=5.0% peak-bytes=50 ring-bytes=1000 sync-wait-ms=0 release-lost=3"
+        )
+    );
+    // The next look with no new loss clears that STATUS=, and the one
+    // after says nothing.
+    assert_eq!(
+        lag_turn(&mut c, &src, t2 + 4 * LAG_EVERY, &mut r),
+        Some(LagLine {
+            status: "STATUS=collector keeping up with the ring".to_owned(),
+            log: None
+        }),
+        "the releases' STATUS= cleared"
+    );
+    assert_eq!(
+        lag_turn(&mut c, &src, t2 + 5 * LAG_EVERY, &mut r),
+        None,
+        "said"
+    );
+}
+
+/// bn-ut3f, review th-33opii: a look that cannot read the sensor's lost
+/// socket releases says so once, and an unknown count is not taken for
+/// recovery: the warning stays until they read again.
+#[test]
+fn an_unreadable_release_count_is_said_and_does_not_clear_the_warning() {
+    use crate::observer::journal::tests::{config, start, tmpdir};
+    let dir = tmpdir("lag-unread");
+    let mut c = Collector::new(1, start(&config(&dir)), collect::Config::default(), &[])
+        .expect("collector");
+    let mut src = Backlog {
+        left: 0,
+        read: 0,
+        lost: 0,
+        lost_fails: None,
+    };
+    let mut r = LagReport::default();
+    // Lost releases said, then unreadable: the failed read is said once,
+    // and an unknown count does not clear the warning (review th-33opii).
+    src.lost = 5;
+    let t3 = Instant::now();
+    assert!(
+        lag_turn(&mut c, &src, t3, &mut r).is_some(),
+        "releases lost"
+    );
+    src.lost_fails = Some(libc::EIO);
+    let line = lag_turn(&mut c, &src, t3 + LAG_EVERY, &mut r).expect("the read failed");
+    assert_eq!(
+        line.status,
+        "STATUS=socket releases lost cannot be read: peak fill 0.0% of 1000 bytes, longest journal sync wait 0 ms, socket releases lost unread(5)"
+    );
+    assert_eq!(
+        line.log.as_deref(),
+        Some(
+            "LAG behind-turns=0 peak-fill=0.0% peak-bytes=0 ring-bytes=1000 sync-wait-ms=0 release-lost=unread(5)"
+        )
+    );
+    for k in 2..4 {
+        assert_eq!(
+            lag_turn(&mut c, &src, t3 + k * LAG_EVERY, &mut r),
+            None,
+            "still unread: neither said again nor cleared"
+        );
+    }
+    // Read again, with no new loss: cleared.
+    src.lost_fails = None;
+    assert_eq!(
+        lag_turn(&mut c, &src, t3 + 4 * LAG_EVERY, &mut r),
+        Some(LagLine {
+            status: "STATUS=collector keeping up with the ring".to_owned(),
+            log: None
+        }),
+        "read again"
+    );
+    // A first look that cannot read them says so too.
+    let mut fresh = LagReport::default();
+    src.lost_fails = Some(libc::EPERM);
+    let line = lag_turn(&mut c, &src, t3 + 5 * LAG_EVERY, &mut fresh).expect("unread at once");
+    assert!(
+        line.status
+            .starts_with("STATUS=socket releases lost cannot be read: "),
+        "{}",
+        line.status
+    );
+}
+
+/// bn-ut3f: the service reads `G_RELEASE_LOST` from the `gc` slot the
+/// sensor counts it in.
+#[test]
+fn the_release_lost_slot_is_the_sensors() {
+    let src = include_str!("bpf/sensor.bpf.c");
+    let line = src
+        .lines()
+        .find(|l| l.starts_with("enum { G_RESERVE_NORUN"))
+        .expect("the gc enum");
+    let names: Vec<&str> = line
+        .trim_start_matches("enum {")
+        .trim_end_matches("};")
+        .split(',')
+        .map(|n| n.split('=').next().unwrap_or("").trim())
+        .collect();
+    let at = |name: &str| names.iter().position(|n| *n == name).expect(name);
+    assert_eq!(
+        u32::try_from(at("G_RELEASE_LOST")).ok(),
+        Some(crate::observer::guard::G_RELEASE_LOST)
+    );
+    assert_eq!(
+        u32::try_from(at("G_FOWN_LOST")).ok(),
+        Some(crate::observer::guard::G_FOWN_LOST)
+    );
 }

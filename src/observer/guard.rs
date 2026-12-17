@@ -216,14 +216,33 @@ pub const G_FOWN_LOST: u32 = 3;
 ///
 /// When the sensor has no `gc` map or the slot cannot be read.
 pub fn fown_lost(sensor: &Sensor) -> io::Result<u64> {
+    gc_slot(sensor, G_FOWN_LOST)
+}
+
+/// The `gc` slot that counts the socket releases the sensor had no ring
+/// space for (`G_RELEASE_LOST` in the sensor; bn-1wy5).
+pub const G_RELEASE_LOST: u32 = 4;
+
+/// The socket releases the sensor could not record (`gc`
+/// [`G_RELEASE_LOST`]), read as [`fown_lost`] is (bn-ut3f).
+///
+/// # Errors
+///
+/// When the sensor has no `gc` map or the slot cannot be read.
+pub fn release_lost(sensor: &Sensor) -> io::Result<u64> {
+    gc_slot(sensor, G_RELEASE_LOST)
+}
+
+/// The sensor's `gc` counter `slot`, through its own map descriptor.
+fn gc_slot(sensor: &Sensor, slot: u32) -> io::Result<u64> {
     let map = sensor
         .ebpf()
         .map("gc")
         .ok_or_else(|| io::Error::other("the sensor has no gc map"))?;
     let a: Array<&MapData, u64> =
         Array::try_from(map).map_err(|e| io::Error::other(format!("the gc map: {e}")))?;
-    a.get(&G_FOWN_LOST, 0)
-        .map_err(|e| io::Error::other(format!("gc slot {G_FOWN_LOST}: {e}")))
+    a.get(&slot, 0)
+        .map_err(|e| io::Error::other(format!("gc slot {slot}: {e}")))
 }
 
 /// The cgroup2 mount the service finds its own cgroup under.

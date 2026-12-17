@@ -60,6 +60,14 @@
 //!   is said on the service's stderr before it exits, and the next start
 //!   marks it. The service's output is read through a runtime drop-in
 //!   (bn-2wci; reviews R1, R5 of its second Mythos review).
+//! - `a_collector_behind_the_ring_is_said`: a run of a million one-byte
+//!   writes loads the installed service's ring faster than its collector
+//!   drains it. The service says so, at most once each `LAG_EVERY`: the
+//!   unit's `StatusText` reads `collector behind the ring in N turn(s)`
+//!   with the ring's peak fill, the longest journal sync wait and the
+//!   sensor's lost socket releases, and the status log has a `LAG` line
+//!   with the same; once the ring is drained, `StatusText` says the
+//!   collector keeps up (bn-ut3f).
 //! - `a_run_with_only_its_registration_is_open_until_answered`: a run a
 //!   killed service left with its registration and no journal (taken
 //!   away, as a failed journal creation leaves it) is retried by each
@@ -218,10 +226,14 @@ const RELEASE: &str = "/etc/guest/playpen-release";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 38] = [
+const CASES: [(&str, Case); 39] = [
     (
         "a_real_service_marks_unmarked_closed_journals_after_its_start",
         a_real_service_marks_unmarked_closed_journals_after_its_start,
+    ),
+    (
+        "a_collector_behind_the_ring_is_said",
+        a_collector_behind_the_ring_is_said,
     ),
     (
         "install_run_clean_uninstall_leaves_nothing",
@@ -1328,6 +1340,104 @@ fn a_real_service_marks_unmarked_closed_journals_after_its_start() {
     drop(log);
     uninstall(&["--purge"]);
     assert!(!cfg.state_dir.exists(), "--purge left the state directory");
+}
+
+/// The value of `word=` in a status-log line, parsed.
+fn lag_field(line: &str, word: &str) -> u64 {
+    line.split(' ')
+        .find_map(|w| w.strip_prefix(word)?.strip_prefix('='))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or_else(|| panic!("no {word}= in {line:?}"))
+}
+
+/// See the module documentation (bn-ut3f).
+fn a_collector_behind_the_ring_is_said() {
+    use playpen::observer::service::LAG_EVERY;
+    put_binary(PLAYPEN);
+    install();
+    let cfg = config();
+    let mut root = Root::start(Path::new("/tmp/run-lag"));
+    let a = admit(&cfg, &root);
+    // The unit's StatusText, each one seen, from before the writes until
+    // the ring is drained again: a line lasts until the next look.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (statuses, wrote) = std::thread::scope(|t| {
+        let watch = t.spawn(|| {
+            let mut seen: Vec<String> = Vec::new();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let st = unit(&["StatusText"])
+                    .remove("StatusText")
+                    .unwrap_or_default();
+                if seen.last() != Some(&st) {
+                    seen.push(st);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            seen
+        });
+        let started = Instant::now();
+        root.write(1_000_000);
+        let wrote = started.elapsed();
+        // Behind turns after the last line are said at the next look, and
+        // the look after says the collector keeps up.
+        let end = Instant::now() + 3 * LAG_EVERY;
+        while Instant::now() < end
+            && unit(&["StatusText"])["StatusText"] != "collector keeping up with the ring"
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        (watch.join().expect("the StatusText watch"), wrote)
+    });
+    show(&format!(
+        "1,000,000 writes in {wrote:?}; StatusText seen: {statuses:#?}"
+    ));
+    root.exit();
+    let s = wait_journal(&cfg, a.run, "closed", |s| {
+        s.records.last().is_some_and(|r| r.kind == Kind::Close)
+    });
+    show(&format!(
+        "run {}: {} writes journaled",
+        a.run,
+        writes_to(&s, root.ino)
+    ));
+    let log = status_log(&cfg);
+    let lags: Vec<&str> = log.lines().filter(|l| l.starts_with("LAG ")).collect();
+    show(&format!("LAG lines: {lags:#?}"));
+    assert!(!lags.is_empty(), "no LAG line in the status log:\n{log}");
+    let ring = 1_u64 << 24;
+    for l in &lags {
+        assert_eq!(lag_field(l, "ring-bytes"), ring, "{l}");
+        assert_eq!(lag_field(l, "release-lost"), 0, "no socket: {l}");
+        lag_field(l, "sync-wait-ms");
+        assert!(lag_field(l, "peak-bytes") <= ring, "{l}");
+    }
+    assert!(
+        lags.iter()
+            .any(|l| lag_field(l, "behind-turns") > 0 && lag_field(l, "peak-bytes") > 0),
+        "no LAG line with a turn behind: {lags:?}"
+    );
+    let behind: Vec<&String> = statuses
+        .iter()
+        .filter(|s| s.starts_with("collector behind the ring in "))
+        .collect();
+    assert!(
+        !behind.is_empty(),
+        "StatusText never said the collector was behind: {statuses:?}"
+    );
+    for st in &behind {
+        assert!(
+            st.contains(&format!("% of {ring} bytes, longest journal sync wait "))
+                && st.ends_with(" ms, socket releases lost 0"),
+            "{st}"
+        );
+    }
+    assert_eq!(
+        statuses.last().map(String::as_str),
+        Some("collector keeping up with the ring"),
+        "once drained: {statuses:?}"
+    );
+    uninstall(&["--purge"]);
 }
 
 /// A run with its registration and no journal is open until a start

@@ -904,6 +904,10 @@ struct RunJournal {
     written_len: u64,
     /// The last successful sync (or the journal's opening).
     synced_at: std::time::Instant,
+    /// When the oldest record not yet synced was appended, while one is
+    /// ([`Journals::take_longest_deferral`]; bn-ut3f): taken once per
+    /// unsynced stretch, not per record.
+    unsynced_since: Option<std::time::Instant>,
     /// The next journal sequence number.
     next_jseq: u64,
     /// Encoded records not yet written.
@@ -933,6 +937,7 @@ impl RunJournal {
             synced_jseq: records,
             written_len: len,
             synced_at: std::time::Instant::now(),
+            unsynced_since: None,
             next_jseq: records,
             buf: Vec::new(),
             dropped: 0,
@@ -954,6 +959,17 @@ impl RunJournal {
     fn push(&mut self, run: RunId, kind: Kind, payload: &[u8]) {
         encode(&mut self.buf, self.next_jseq, run, kind, payload);
         self.next_jseq += 1;
+        if self.unsynced_since.is_none() {
+            self.unsynced_since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// How long the oldest record not yet synced has waited for its sync,
+    /// at `now`; zero when every record is synced.
+    fn unsynced_for(&self, now: std::time::Instant) -> std::time::Duration {
+        self.unsynced_since.map_or(std::time::Duration::ZERO, |t| {
+            now.saturating_duration_since(t)
+        })
     }
 
     /// Writes the buffer, and syncs the journal when `sync` is set and
@@ -972,6 +988,7 @@ impl RunJournal {
         self.synced_len = self.written_len;
         self.synced_jseq = self.next_jseq;
         self.synced_at = std::time::Instant::now();
+        self.unsynced_since = None;
         Ok(true)
     }
 
@@ -983,6 +1000,7 @@ impl RunJournal {
         self.buf.clear();
         self.next_jseq = self.synced_jseq;
         self.written_len = self.synced_len;
+        self.unsynced_since = None;
         (n, self.file.set_len(self.synced_len))
     }
 }
@@ -1955,6 +1973,9 @@ pub struct Journals {
     closed_order: VecDeque<RunId>,
     /// Journal syncs made ([`Journals::syncs`]).
     syncs: u64,
+    /// The longest a synced record waited for its sync since
+    /// [`Journals::take_longest_deferral`] last took it (bn-ut3f).
+    longest_deferral: std::time::Duration,
     /// Closed marks [`Journals::close`] could not write, and the last such
     /// failure ([`Journals::unwritten_marks`]; review F8 of bn-2wci's
     /// Mythos review).
@@ -2083,6 +2104,7 @@ impl Journals {
             closed: BTreeMap::new(),
             closed_order: VecDeque::new(),
             syncs: 0,
+            longest_deferral: std::time::Duration::ZERO,
             unwritten_marks: (0, None),
             cfg,
         };
@@ -2379,6 +2401,23 @@ impl Journals {
     #[must_use]
     pub const fn syncs(&self) -> u64 {
         self.syncs
+    }
+
+    /// The longest a record waited for its journal's sync (bn-ut3f): over
+    /// the syncs made since the last call, and the records of the open
+    /// journals still waiting at `now`. Each journal is synced at most
+    /// once per [`Config::sync_every`] while the collector writes
+    /// (bn-314e), so this is about that much, and more when the
+    /// collector's turns or a sync itself take longer. It starts over at
+    /// zero.
+    pub fn take_longest_deferral(&mut self, now: std::time::Instant) -> std::time::Duration {
+        let waiting = self
+            .runs
+            .values()
+            .map(|j| j.unsynced_for(now))
+            .max()
+            .unwrap_or_default();
+        std::mem::take(&mut self.longest_deferral).max(waiting)
     }
 
     /// The closed marks [`Journals::close`] synced a `CLOSE` for and could
@@ -3179,9 +3218,13 @@ impl Journals {
         let Some(j) = self.runs.get_mut(&run) else {
             return;
         };
+        let waited = j.unsynced_since;
         let (op, e) = match j.write_out(sync) {
             Ok(synced) => {
                 self.syncs += u64::from(synced);
+                if let (true, Some(t)) = (synced, waited) {
+                    self.longest_deferral = self.longest_deferral.max(t.elapsed());
+                }
                 return;
             }
             Err(f) => f,

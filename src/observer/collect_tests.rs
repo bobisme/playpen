@@ -148,6 +148,12 @@ impl Source for Fake {
         }
         Ok(self.fown_lost)
     }
+    fn release_lost(&self) -> io::Result<u64> {
+        Ok(0)
+    }
+    fn ring_bytes(&self) -> u64 {
+        1 << 24
+    }
 
     fn positions(&self) -> RingPositions {
         RingPositions {
@@ -1022,6 +1028,12 @@ fn a_turn_stops_at_its_time_bound() {
         }
         fn fown_lost(&self) -> io::Result<u64> {
             self.0.fown_lost()
+        }
+        fn release_lost(&self) -> io::Result<u64> {
+            self.0.release_lost()
+        }
+        fn ring_bytes(&self) -> u64 {
+            self.0.ring_bytes()
         }
         fn positions(&self) -> RingPositions {
             self.0.positions()
@@ -3955,6 +3967,12 @@ fn a_batch_reads_each_runs_counter_once_and_still_rejects_a_forgery() {
         }
         fn fown_lost(&self) -> io::Result<u64> {
             self.0.fown_lost()
+        }
+        fn release_lost(&self) -> io::Result<u64> {
+            self.0.release_lost()
+        }
+        fn ring_bytes(&self) -> u64 {
+            self.0.ring_bytes()
         }
         fn positions(&self) -> RingPositions {
             self.0.positions()

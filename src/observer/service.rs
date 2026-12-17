@@ -111,6 +111,118 @@ const fn serving_wait(c: &Collector) -> Duration {
     if c.behind() { Duration::ZERO } else { IDLE }
 }
 
+/// How often, at most, the serving loop looks at how far the collector
+/// fell behind the ring, and says so ([`lag_turn`]; bn-ut3f).
+///
+/// Each line is a `STATUS=` and a synced status-log line, and the look
+/// reads the sensor's `gc` map, one system call, so neither is made per
+/// turn of a loop that does not wait while the collector is behind.
+pub const LAG_EVERY: Duration = Duration::from_secs(5);
+
+/// What the serving loop's lag line last said ([`lag_turn`]).
+#[derive(Debug, Default)]
+pub(crate) struct LagReport {
+    /// The last look; none before the first.
+    looked: Option<Instant>,
+    /// The sensor's lost socket releases when last said.
+    release_lost: u64,
+    /// The last `STATUS=` said lag (behind, or releases lost), so the
+    /// next look that finds none says the collector keeps up (review
+    /// th-32qt7q).
+    said_lag: bool,
+    /// The last look could not read the lost releases: said once, and no
+    /// look clears a lag `STATUS=` until they read again (review
+    /// th-33opii).
+    unread: bool,
+}
+
+/// A lag line ([`lag_turn`]): the `STATUS=` notification, and the
+/// status-log line when there is one (not for the line that says the
+/// collector keeps up again).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LagLine {
+    pub status: String,
+    pub log: Option<String>,
+}
+
+/// A turn of the serving loop's look at how far the collector `c` fell
+/// behind the ring of `src` (bn-ut3f), at most once each [`LAG_EVERY`]
+/// (`r` holds the last look): a line when, since the last line, a poll
+/// turn ended with records left ([`Collector::behind`]) or the sensor's
+/// lost socket releases (`G_RELEASE_LOST`, bn-1wy5) rose. It gives the
+/// turns that ended behind, the ring's fill at its peak
+/// ([`collect::Lag::peak_used`]), the longest a record waited for its
+/// journal's sync ([`Collector::take_longest_deferral`]; deferred up to
+/// 50 ms by bn-314e), and the lost releases since the start; the peak and
+/// the wait then start over. A line for lost releases alone, with no turn
+/// behind, says that and not that the collector is behind (review
+/// th-32qt7q). A look that cannot read the lost releases says so once,
+/// and an unknown count is not taken for recovery: no look clears a lag
+/// `STATUS=` until they read again (review th-33opii). Once a look finds
+/// none of that after any such line, a `STATUS=` says the collector keeps
+/// up. Per record the
+/// collector does nothing more: it reads the ring's positions from their
+/// mapped pages once a batch.
+pub(crate) fn lag_turn(
+    c: &mut Collector,
+    src: &dyn collect::Source,
+    now: Instant,
+    r: &mut LagReport,
+) -> Option<LagLine> {
+    if r.looked
+        .is_some_and(|t| now.saturating_duration_since(t) < LAG_EVERY)
+    {
+        return None;
+    }
+    r.looked = Some(now);
+    let lag = c.lag();
+    let lost = src.release_lost();
+    let rose = matches!(lost, Ok(n) if n > r.release_lost);
+    let unread = lost.is_err();
+    let newly_unread = unread && !r.unread;
+    r.unread = unread;
+    if lag.behind_turns == 0 && !rose && !newly_unread {
+        if !r.said_lag || unread {
+            return None;
+        }
+        r.said_lag = false;
+        return Some(LagLine {
+            status: "STATUS=collector keeping up with the ring".to_owned(),
+            log: None,
+        });
+    }
+    c.reset_lag();
+    let waited = c.take_longest_deferral(now);
+    let ring = src.ring_bytes().max(1);
+    let permille = (u128::from(lag.peak_used) * 1000 / u128::from(ring)).min(1000);
+    let fill = format!("{}.{}%", permille / 10, permille % 10);
+    let lost = match lost {
+        Ok(n) => {
+            r.release_lost = n;
+            n.to_string()
+        }
+        Err(e) => format!("unread({})", e.raw_os_error().unwrap_or(0)),
+    };
+    let ms = waited.as_millis();
+    r.said_lag = true;
+    let what = if lag.behind_turns > 0 {
+        format!("collector behind the ring in {} turn(s)", lag.behind_turns)
+    } else if rose {
+        "socket releases lost for want of ring space".to_owned()
+    } else {
+        "socket releases lost cannot be read".to_owned()
+    };
+    Some(LagLine {
+        status: format!(
+            "STATUS={what}: peak fill {fill} of {ring} bytes, longest journal sync wait {ms} ms, socket releases lost {lost}"
+        ),
+        log: Some(format!(
+            "LAG behind-turns={} peak-fill={fill} peak-bytes={} ring-bytes={ring} sync-wait-ms={ms} release-lost={lost}",
+            lag.behind_turns, lag.peak_used
+        )),
+    })
+}
+
 /// The service's configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -1871,6 +1983,7 @@ fn serve_ready(
 ) -> i32 {
     let pending = || stop_pending(stop);
     let mut unwritten_said = 0;
+    let mut lag = LagReport::default();
     let serving = collect_until(&mut c, src, |c, src| {
         if let Some(sig) = stop_requested(stop) {
             sayln!("playpen observer: signal {sig}: stopping");
@@ -1878,6 +1991,14 @@ fn serve_ready(
         }
         for line in backfill_turn(c, &mut backfill, &mut unwritten_said) {
             sayln!("{line}");
+        }
+        if let Some(line) = lag_turn(c, &*src, Instant::now(), &mut lag) {
+            if let Some(n) = notify {
+                let _ = n.send_now(&line.status);
+            }
+            if let Some(log) = &line.log {
+                c.status_line(log);
+            }
         }
         let wait = serving_wait(c);
         adm.turn(

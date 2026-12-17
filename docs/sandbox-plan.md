@@ -2164,7 +2164,7 @@ Its costs:
 - Several enrolled runs at once. Each journal syncs on its own 50 ms clock, so K busy runs cost K syncs each 50 ms (7–14 ms each after the change) while they share one ring.
 - A crash while a journal held written, unsynced records, or after a close. The durability statements above are from reading the code and from unit tests with a journal that refuses `fsync`.
 - The enrolled build's recursion misses: one run in 20, both before and after this change. They are a separate loss: bn-1jih.
-- Nothing shows an operator that the collector is behind or that a sync is waiting; loss itself is reported. That is bn-ut3f.
+- Nothing showed an operator that the collector is behind or that a sync is waiting; loss itself is reported. §14.24 adds that (bn-ut3f).
 
 ### 14.20 Socket release in the sensor (bn-1wy5)
 
@@ -2209,7 +2209,7 @@ Had one reached the later run, it would still change nothing: it names a serial 
 
 **A release that is lost.** A release can be lost in three ways:
 
-- the ring was full (counted in the sensor's global counters as `G_RELEASE_LOST`, which the service does not read yet: bn-ut3f);
+- the ring was full (counted in the sensor's global counters as `G_RELEASE_LOST`, which the service shows in its lag line, §14.24);
 - the recursion guard skipped the program;
 - the storage could not be read (hard interrupt context).
 
@@ -2412,6 +2412,47 @@ The same bench after the review round, in a release build (`cargo test --release
 In the release build the gate with marks is about 4 times faster than reading whole for 7.6 KB journals and about 100 times for 270 KB ones (the test build's 270 times was its slow whole reads; the Mythos review measured the same). Marking is 5 to 20 ms a journal, almost all of it the three `fsync`s, and varies with the disk's other load (the 79 s row ran while the host's other work synced); that is the time F1 took out of recovery. The log is `bench-release-fix.log` in the bone's evidence.
 
 With marks the gate reads 136 bytes and recovery 248 bytes of each closed journal, whatever its size, and recovery reads none whole; time grows with the number of runs (listing and opening), not with their bytes. The first start after an upgrade reads each closed journal whole; the service then syncs and marks each once after `READY=1`, and most of that time is the `fsync`s. The unit tests count bytes, not time: `recovery_reads_closed_journals_by_their_marks` (300 runs, at most 400 bytes each, none whole; unmarked, 300 read whole and marked, and the next start reads none whole) and `closed_journals_with_their_mark_are_not_read_whole` (2,000 journals of 34 KiB pass a 1 MiB bound with marks and are refused without them). Eleven plants, each caught by an assertion: the mark trusted without its `CLOSE` read, no size bound in the mark check, no size bound in the backfill, the mark written before the `CLOSE` is written and synced, the mark written whatever the sync did, the gate ignoring marks, the gate taking a bad mark as no mark, recovery ignoring marks, recovery taking a bad mark as closed, no backfill, and a backfill of a journal with a torn tail. `a_marked_journal_past_the_evaluators_bound_is_open` and `a_journal_past_the_evaluators_bound_is_not_closed_by_a_mark` check sparse journals of exactly 1 GiB (closed by its mark) and one byte more (open, and not marked by the backfill). A test-only hook records, at the start of each whole-file write, the journal syncs counted so far, so `a_mark_is_begun_only_after_its_journal_is_synced` sees the order (review F4): the close's mark begins only after the `CLOSE`'s sync, and the backfill's only after its own `fsync` of the journal. No test loses power between the two. The guest case `a_mark_without_its_close_keeps_the_run_open` (guest_lifecycle) checks a real service's mark (owner, mode, text), cuts the `CLOSE` under it, and finds uninstall and `--purge` refused, the run `EPOCHLOST` with a `CLOSED-MARK-BAD` line at the next start, and the mark kept.
+
+### 14.24 The collector's lag, shown to an operator (bn-ut3f)
+
+Loss is reported in each run's verdict, but before bn-ut3f nothing showed an operator that the collector was falling behind the ring or how long a journal sync was deferred (§14.19), or the sensor's lost socket releases (`G_RELEASE_LOST`, §14.20).
+
+The serving loop looks at most once every `LAG_EVERY` (5 s; `service::lag_turn`). If a poll turn ended at its bound with records left (`Collector::behind`) since the last line, or `G_RELEASE_LOST` rose, it says:
+
+- `STATUS=collector behind the ring in N turn(s): peak fill P% of B bytes, longest journal sync wait W ms, socket releases lost L`;
+- the same in the status log, synced: `LAG behind-turns=N peak-fill=P% peak-bytes=U ring-bytes=B sync-wait-ms=W release-lost=L` (no `run=` word, so the evaluator charges it to no run).
+
+When only the lost releases rose, with no turn behind, the `STATUS=` begins `socket releases lost for want of ring space` instead of saying the collector is behind (review th-32qt7q). A look that cannot read `G_RELEASE_LOST` says `socket releases lost cannot be read` once (`release-lost=unread(errno)` in the log line), and an unknown count is never taken for recovery: no `STATUS=` is cleared until the count reads again (review th-33opii). The peak fill and the sync wait then start over. At the first look that finds neither after any such line, `STATUS=collector keeping up with the ring` (no status-log line).
+
+- **Peak fill.** The producer position minus the consumer position, sampled at each poll batch (at most 256 records) from the ring's two position pages, which the collector already maps. That is two atomic loads and no system call. The ring's size is read once from the map's `max_entries` when the ring is opened.
+- **Sync wait.** The longest any record waited between being appended and its journal's `fsync`, plus waits still running at the look. Each journal takes the clock once per unsynced stretch, at its first record (a vDSO `clock_gettime`).
+- **`G_RELEASE_LOST`.** Read from the sensor's `gc` map, as the guard's `G_FOWN_LOST` is: one `bpf` call per look.
+
+So nothing is added per record but a branch on an `Option`. Measured with `strace -f -c`, which counted every system call of a test process that put 100,000 and 200,000 records of one open run through `Collector::poll` from the unit tests' fake ring, on this change and on main 4d3b0665:
+
+| | 100,000 records | 200,000 records | difference |
+|---|---|---|---|
+| main | 4,793 | 9,166 | 4,373 |
+| bn-ut3f | 4,807 | 9,183 | 4,376 |
+
+Almost all of the difference is the journal's `write`s, the same on both (the change made 2 fewer). The constant differences are the harness's opens and stats, and one `fsync` either way from the 50 ms sync clock. The look, the `STATUS=` (`MSG_DONTWAIT`) and the synced status-log line each happen at most once per `LAG_EVERY`.
+
+**Seen in a guest.** The installed service ran with an admitted run of 1,000,000 one-byte writes in 0.7 s (`a_collector_behind_the_ring_is_said` in guest_lifecycle). It said `collector behind the ring in 49 turn(s): peak fill 99.9% of 16777216 bytes, longest journal sync wait 73 ms, socket releases lost 0`. Only 202,380 of those writes were journaled: the ring overran, and the run's verdict reads that loss. Once the ring was drained, it said `collector keeping up with the ring`.
+
+**Plants**, each caught:
+
+- no line: the unit test fails;
+- no rate limit: the unit test fails;
+- no fill sample: the unit test fails (peak 0.0 %);
+- the synced wait not kept: the journal unit test fails;
+- a releases-only line not marked to be cleared (th-32qt7q): the unit test fails;
+- an unreadable count taken for recovery, or a failed read not said (th-33opii): its unit test fails;
+- the serving loop not calling `lag_turn`: the guest case fails ("no LAG line in the status log").
+
+**Not covered.**
+
+- An operator's alert on the line. The line informs; it does not throttle a run (§14.19: no backpressure).
+- A run that falls behind for less than one poll turn's bound is not counted behind, but its fill still raises the next line's peak.
 
 ## 15. Required on-machine research before committing the architecture
 

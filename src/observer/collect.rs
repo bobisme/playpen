@@ -606,6 +606,17 @@ pub trait Source {
     ///
     /// When they cannot be read.
     fn fown_lost(&self) -> io::Result<u64>;
+    /// The socket releases the sensor had no ring space for (`gc` slot
+    /// [`super::guard::G_RELEASE_LOST`]; bn-1wy5): not loss (a lost release
+    /// leaves its socket to the detector's eviction), shown in the
+    /// service's lag line (bn-ut3f).
+    ///
+    /// # Errors
+    ///
+    /// When they cannot be read.
+    fn release_lost(&self) -> io::Result<u64>;
+    /// The ring's size in bytes, for its fill fraction.
+    fn ring_bytes(&self) -> u64;
     /// The ring's positions now, consumer and producer, as the kernel
     /// keeps them: every record reserved before the producer position was
     /// read lies before it, committed or not. `next_record` returning
@@ -658,6 +669,8 @@ impl RingPositions {
 /// programs' recursion misses.
 pub struct Live<'a> {
     ring: RingBuf<MapData>,
+    /// The ring's size (its `max_entries`), read once at the open.
+    bytes: u64,
     consumer: PosPage,
     producer: PosPage,
     sensor: &'a Sensor,
@@ -685,6 +698,10 @@ impl<'a> Live<'a> {
     fn open_pin(pin: &Path, sensor: &'a Sensor, origins: &'a Origins) -> io::Result<Self> {
         let data = MapData::from_pin(pin)
             .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
+        let bytes = data
+            .info()
+            .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?
+            .max_entries();
         let map = Map::from_map_data(data)
             .map_err(|e| io::Error::other(format!("{}: {e}", pin.display())))?;
         let ring: RingBuf<MapData> = RingBuf::try_from(map)
@@ -698,6 +715,7 @@ impl<'a> Live<'a> {
         let producer = PosPage::map(std::os::fd::AsFd::as_fd(&ring), page, page)?;
         Ok(Self {
             ring,
+            bytes: u64::from(bytes),
             consumer,
             producer,
             sensor,
@@ -726,6 +744,14 @@ impl Source for Live<'_> {
 
     fn fown_lost(&self) -> io::Result<u64> {
         super::guard::fown_lost(self.sensor)
+    }
+
+    fn release_lost(&self) -> io::Result<u64> {
+        super::guard::release_lost(self.sensor)
+    }
+
+    fn ring_bytes(&self) -> u64 {
+        self.bytes
     }
 
     fn epoch(&self) -> u64 {
@@ -1394,6 +1420,21 @@ pub struct Collector {
     stats: Stats,
     /// [`Collector::behind`].
     behind: bool,
+    /// [`Collector::lag`].
+    lag: Lag,
+}
+
+/// How far the collector fell behind the ring since [`Collector::reset_lag`]
+/// (bn-ut3f), for the service's lag line ([`super::service::lag_turn`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lag {
+    /// The most bytes reserved and not yet read, producer position minus
+    /// consumer position, at any [`Collector::poll`] batch: read from the
+    /// ring's mapped position pages, so no system call.
+    pub peak_used: u64,
+    /// [`Collector::poll`] turns that ended at a bound with records left
+    /// ([`Collector::behind`]).
+    pub behind_turns: u64,
 }
 
 /// Every program's misses that are loss, summed.
@@ -1440,6 +1481,7 @@ impl Collector {
             isolations: Vec::new(),
             stats: Stats::default(),
             behind: true,
+            lag: Lag::default(),
         })
     }
 
@@ -1481,6 +1523,35 @@ impl Collector {
     #[must_use]
     pub const fn behind(&self) -> bool {
         self.behind
+    }
+
+    /// How far the collector fell behind the ring since the last
+    /// [`Collector::reset_lag`] (bn-ut3f).
+    #[must_use]
+    pub const fn lag(&self) -> Lag {
+        self.lag
+    }
+
+    /// Starts [`Collector::lag`] over.
+    pub fn reset_lag(&mut self) {
+        self.lag = Lag::default();
+    }
+
+    /// The longest a record waited for its journal's sync since this was
+    /// last called, the waits still running at `now` included
+    /// ([`Journals::take_longest_deferral`]; bn-ut3f).
+    pub fn take_longest_deferral(&mut self, now: Instant) -> Duration {
+        self.journals.take_longest_deferral(now)
+    }
+
+    /// Takes the ring's fill, `p`, into [`Lag::peak_used`]: two loads from
+    /// the mapped position pages per batch, not per record.
+    const fn sample_fill(&mut self, p: RingPositions) {
+        let used = p.producer.wrapping_sub(p.consumer);
+        // A consumer ahead of a producer read just before it is no fill.
+        if used.cast_signed() > 0 && used > self.lag.peak_used {
+            self.lag.peak_used = used;
+        }
     }
 
     /// Whether a run is open now ([`Collector::open_runs`] not empty),
@@ -2331,6 +2402,7 @@ impl Collector {
         // Behind until this turn drains the ring.
         self.behind = true;
         while turn.read < self.cfg.turn_records && started.elapsed() < self.cfg.turn_time {
+            self.sample_fill(src.positions());
             // No batch reads past the next check or the turn's end: a check
             // runs at or before every check_records records.
             let batch = BATCH
@@ -2361,6 +2433,9 @@ impl Collector {
                 turn.checks += 1;
                 unchecked = 0;
             }
+        }
+        if self.behind {
+            self.lag.behind_turns += 1;
         }
         self.check(src, now);
         turn.checks += 1;

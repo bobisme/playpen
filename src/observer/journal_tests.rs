@@ -2543,6 +2543,44 @@ fn a_flush_writes_at_once_and_syncs_at_most_once_per_interval() {
     assert_eq!(j2.syncs(), 1, "nothing written since: no sync");
 }
 
+/// bn-ut3f: the longest a record waited for its journal's sync, a wait
+/// still running included, is taken and starts over.
+#[test]
+fn the_longest_wait_for_a_sync_is_taken_and_starts_over() {
+    use std::time::{Duration, Instant};
+    let dir = tmpdir("sync-wait");
+    let mut cfg = config(&dir);
+    cfg.sync_every = Duration::from_secs(3600);
+    let mut j = start(&cfg);
+    let run = RunId(32);
+    j.create(run).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        j.take_longest_deferral(Instant::now()),
+        Duration::ZERO,
+        "nothing waits"
+    );
+    events(&mut j, run, 10);
+    j.flush_due();
+    assert_eq!(j.syncs(), 0, "written, not synced");
+    let later = Instant::now() + Duration::from_millis(300);
+    assert!(
+        j.take_longest_deferral(later) >= Duration::from_millis(300),
+        "a wait still running"
+    );
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(j.sync(run));
+    let waited = j.take_longest_deferral(Instant::now());
+    assert!(
+        waited >= Duration::from_millis(40) && waited < Duration::from_secs(60),
+        "the synced records' wait: {waited:?}"
+    );
+    assert_eq!(
+        j.take_longest_deferral(Instant::now()),
+        Duration::ZERO,
+        "started over"
+    );
+}
+
 /// The gap a failure gave `run`'s journal, and its events on disk.
 fn failure_gap(j: &Journals, run: RunId) -> (Gap, u64) {
     let scan = read(j, run);
