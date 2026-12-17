@@ -8,8 +8,8 @@
 //! takes from the kernel itself, not from the sensor: each task's pidfs
 //! inode (`pidfd_open` and `fstat`), its PID namespace (`NS_GET_ID`) and its
 //! cgroup (the cgroup directory's inode). Green does not prove S06's corpus
-//! (storms, `io_uring` workers, PID reuse, nested namespaces); the
-//! origin-stress work does.
+//! (storms, `io_uring` workers, PID reuse, nested namespaces);
+//! `guest_origin_corpus` runs it (bn-znw9).
 //!
 //! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
 //! lists them as ignored. The tests take turns: each loads a sensor of its

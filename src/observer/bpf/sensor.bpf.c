@@ -547,12 +547,32 @@ extern __u64 *bpf_session_cookie(void *ctx) __ksym;
 
 // A session's arguments, from its entry to its return, under an ID the entry draws (kseq) and keeps
 // in the call's cookie. IDs are never reused within a load.
+//
+// Only a task with an origin keeps arguments, one entry for each session it is inside, and the hooked
+// functions nest at most three deep: write(2) or writev(2) on an IPv6 UDP socket to an IPv4-mapped
+// address goes vfs_write -> udpv6_sendmsg -> udp_sendmsg (14.27). So every live run task (the live
+// lineage and one root a run slot) inside three sessions at once fits: a full map means returns
+// were skipped before, which is already loss. With 16,384 entries, 20,000 run tasks blocked in
+// read(2) at once lost the records of every task past the 16,384th (bn-znw9, 14.27).
+// Test builds may name the tasks it is sized for (KARGS_TASKS) and, for a plant, the depth
+// (KARGS_DEPTH): guest_origin_corpus runs one task through the three-deep write with room for one
+// task, and the plant with a depth of two loses that write's innermost record.
+#if (defined(KARGS_TASKS) || defined(KARGS_DEPTH)) && !defined(SENSOR_TEST)
+#error "KARGS_TASKS and KARGS_DEPTH are for test builds"
+#endif
+#ifndef KARGS_TASKS
+#define KARGS_TASKS (LINEAGE_ENTRIES + MAXRUN)
+#endif
+#ifndef KARGS_DEPTH
+#define KARGS_DEPTH 3
+#endif
+#define KARGS_ENTRIES (KARGS_DEPTH * KARGS_TASKS)
 struct kargs {
 	u64 a[4];
 };
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 16384);
+	__uint(max_entries, KARGS_ENTRIES);
 	__type(key, u64);
 	__type(value, struct kargs);
 } kargs SEC(".maps");

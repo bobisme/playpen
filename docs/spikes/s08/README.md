@@ -2,7 +2,7 @@
 
 Throwaway spike code for plan §14.14 and §15 S08 (bn-253y). It goes once the journal and evaluator have
 tests of their own (§15: "When the feature is built, the spike's check becomes one of its tests and the
-script goes"). The harness follows `docs/spikes/s06/`.
+script goes"). The harness follows the S06 spike's (`docs/spikes/s06/`, removed by bn-znw9; in the history before it).
 
 ## Rerun
 

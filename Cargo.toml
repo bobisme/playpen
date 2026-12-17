@@ -103,6 +103,13 @@ harness = false
 name = "guest_respond"
 harness = false
 
+# The groups' roots are forked from main and exec this binary as the
+# workload's driver, so it has no libtest harness
+# (tests/guest_origin_corpus.rs).
+[[test]]
+name = "guest_origin_corpus"
+harness = false
+
 # The host stage forks the receiver, so this target runs its cases from
 # its own main (tests/guest_channel.rs).
 [[test]]

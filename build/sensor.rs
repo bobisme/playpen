@@ -40,6 +40,11 @@ pub const INPUTS: &[&str] = &[
 /// The test-only sensors: their defines and object names (see [`build`]).
 const TEST_SENSORS: &[(&[&str], &str)] = &[
     (&["-DSENSOR_TEST", "-DRB_BYTES=4096"], "sensor_ring4k.bpf.o"),
+    (&["-DSENSOR_TEST", "-DKARGS_TASKS=1"], "sensor_kargs1.bpf.o"),
+    (
+        &["-DSENSOR_TEST", "-DKARGS_TASKS=1", "-DKARGS_DEPTH=2"],
+        "sensor_kargs1_depth2.bpf.o",
+    ),
     (
         &["-DSENSOR_TEST", "-DLINEAGE_ENTRIES=16"],
         "sensor_lineage16.bpf.o",
@@ -231,6 +236,10 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   stage) into `out/sensor_test.bpf.o`, and with `SENSOR_PLANT_SKIP_THREADS`
 ///   as well (threads get no origin) into `out/sensor_skip_threads.bpf.o`,
 ///   for `tests/guest_origin.rs`;
+/// - for `tests/guest_origin_corpus.rs` (bn-znw9), the sensor with
+///   `SENSOR_TEST` and `kargs` sized for one task (`KARGS_TASKS=1`) into
+///   `out/sensor_kargs1.bpf.o`, and that two sessions deep
+///   (`KARGS_DEPTH=2`, the plant) into `out/sensor_kargs1_depth2.bpf.o`;
 /// - for `tests/guest_collect.rs`, the collector's loss tests: the sensor
 ///   with `SENSOR_TEST` and a 4 KiB ring (`RB_BYTES=4096`) into
 ///   `out/sensor_ring4k.bpf.o`, with a lineage map of 16 entries
