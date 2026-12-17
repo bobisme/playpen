@@ -1265,3 +1265,125 @@ fn the_runs_that_fit_under_the_limit_are_counted_by_the_refusals_rule() {
     );
     assert!(!none.words().contains("run="));
 }
+
+/// Sends `ADMIT <label>\n` with this process's pidfd on `s` without
+/// reading; the send's errno, 0 when it was sent whole.
+fn send_admit(s: &UnixStream, label: &str) -> i32 {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    let root = own_pidfd();
+    let frame = format!("ADMIT {label}\n");
+    let iov = [io::IoSlice::new(frame.as_bytes())];
+    match sendmsg::<()>(
+        s.as_raw_fd(),
+        &iov,
+        &[ControlMessage::ScmRights(&[root.as_raw_fd()])],
+        MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
+        None,
+    ) {
+        Ok(n) if n == frame.len() => 0,
+        Ok(_) => -1,
+        Err(e) => e as i32,
+    }
+}
+
+/// bn-3pn8: a connection shut for eviction ([`stop_and_take`]) still
+/// gives the frame its peer sent before, and the peer's later send fails
+/// with `EPIPE`, so no frame is lost between the service's last read and
+/// its close: either it is decided or its sender knows it was not taken.
+#[test]
+fn a_connection_shut_for_eviction_keeps_a_frame_sent_before_and_refuses_one_after() {
+    let (client, server) = UnixStream::pair().expect("pair");
+    assert_eq!(send_admit(&client, "before"), 0);
+    match stop_and_take(server.as_fd()) {
+        (Got::Message(m), 0) => {
+            assert_eq!(m.bytes, b"ADMIT before\n");
+            assert_eq!(m.rights.len(), 1);
+        }
+        (Got::Message(_), e) => panic!("the shutdown failed: errno {e}"),
+        (Got::Nothing, _) => panic!("the frame sent before the shutdown was not read"),
+        (Got::Gone, _) => panic!("the frame sent before the shutdown was lost"),
+    }
+    assert_eq!(send_admit(&client, "after"), libc::EPIPE);
+    assert!(matches!(recv(server.as_fd()), Got::Gone));
+
+    // Nothing sent: the read finds the connection empty and shut, and the
+    // frame that comes after fails to send.
+    let (client, server) = UnixStream::pair().expect("pair");
+    assert!(matches!(stop_and_take(server.as_fd()), (Got::Gone, 0)));
+    assert_eq!(send_admit(&client, "late"), libc::EPIPE);
+    assert!(matches!(recv(server.as_fd()), Got::Gone));
+
+    // A shutdown that fails is said (review cr-2xnam0): here on a pipe,
+    // which is no socket.
+    let (r, _w) = nix::unistd::pipe().expect("pipe");
+    assert_eq!(stop_and_take(r.as_fd()).1, libc::ENOTSOCK);
+}
+
+/// bn-3pn8: a request evicted before its frame was sent gets the
+/// service's refusal, on the launcher's paths ([`request`], [`enroll`]),
+/// instead of a bare `EPIPE`; anything but a refusal, or no reply, leaves
+/// the send's error.
+#[test]
+fn a_request_evicted_before_its_frame_reads_the_refusal() {
+    let evicted = |by| Reply::Refused(Refusal::Evicted { by }.to_string());
+    let shut = |reply: Option<&Reply>| {
+        let (client, server) = UnixStream::pair().expect("pair");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        assert!(!matches!(
+            stop_and_take(server.as_fd()),
+            (Got::Message(_), _)
+        ));
+        if let Some(r) = reply {
+            send_reply(server.as_fd(), r);
+        }
+        drop(server);
+        client
+    };
+    let same = evicted(EvictedBy::SameUid(7));
+    assert_eq!(same, Reply::Refused("evicted by=same-uid pid=7".into()));
+    let other = evicted(EvictedBy::OtherUid);
+    assert_eq!(other, Reply::Refused("evicted by=other-uid".into()));
+    let root = own_pidfd();
+    assert_eq!(
+        request(&shut(Some(&same)), "late", root.as_fd()).expect("the refusal"),
+        same
+    );
+    let (memfd_, dir) = (own_pidfd(), own_pidfd());
+    let fds = EnrollFds {
+        root: root.as_fd(),
+        cgroup: dir.as_fd(),
+        freeze: dir.as_fd(),
+        kill: dir.as_fd(),
+        policy: memfd_.as_fd(),
+    };
+    assert_eq!(
+        enroll(&shut(Some(&other)), "late", "digest", fds).expect("the refusal"),
+        other
+    );
+    // No reply, or a reply that is no refusal: the send's own error.
+    let none = request(&shut(None), "late", root.as_fd()).expect_err("no reply");
+    assert_eq!(none.raw_os_error(), Some(libc::EPIPE));
+    let ok = Reply::Admitted {
+        run: RunId(1),
+        slot: 2,
+    };
+    let forged = request(&shut(Some(&ok)), "late", root.as_fd()).expect_err("an OK");
+    assert_eq!(forged.raw_os_error(), Some(libc::EPIPE));
+}
+
+/// bn-3pn8: of what a connection shut for eviction held, every message is
+/// taken as any message is but an `ENROLL` frame, whose run could not keep
+/// a connection shut for reading as its launcher's link.
+#[test]
+fn an_enroll_frame_found_at_eviction_is_not_decided() {
+    assert!(decided_at_eviction(b"ADMIT run-1\n"));
+    assert!(decided_at_eviction(b"ADMIT"));
+    assert!(decided_at_eviction(b"garbage\n"));
+    assert!(decided_at_eviction(b""));
+    assert!(!decided_at_eviction(
+        b"ENROLL run-1 0000000000000000000000000000000000000000000000000000000000000000\n"
+    ));
+    assert!(!decided_at_eviction(b"ENROLL"));
+}

@@ -2814,22 +2814,217 @@ fn evicted_against(plant: Option<&str>) -> Vec<(String, Duration)> {
     reqs
 }
 
+/// The operator asks, as its own process, for `root`'s admission on
+/// `sock` with the frame sent at once after the connect and the root's
+/// pidfd, as [`ask`] and the launcher do, noting whether the frame's send
+/// worked: the reply (or the error), whether the frame was sent, and the
+/// time from connect to reply.
+fn operator_asks_noting(sock: &Path, root: libc::pid_t, label: &str) -> (String, bool, Duration) {
+    let sock = sock.to_owned();
+    let label = label.to_owned();
+    let mut p = fork(move |ctl| {
+        become_user(OPERATOR, OPERATOR);
+        let t = Instant::now();
+        let mut sent = false;
+        let r = outcome((|| {
+            let s = UnixStream::connect(&sock)?;
+            s.set_read_timeout(Some(Duration::from_millis(2500)))?;
+            let fd = pidfd_open(root)?;
+            let errno = send_frame_errno(s.as_raw_fd(), &label, fd.as_raw_fd());
+            sent = errno == 0;
+            if !sent {
+                show(&format!(
+                    "  ({label}: the frame's send failed, errno {errno})"
+                ));
+            }
+            admission::read_reply(&s)
+        })());
+        ctl.say(&format!("{} {sent} {r}", t.elapsed().as_micros()));
+        0
+    });
+    let line = p.recv(Duration::from_secs(10));
+    p.wait(Duration::from_secs(10));
+    let mut it = line.splitn(3, ' ');
+    let us: u64 = it.next().and_then(|u| u.parse().ok()).expect("micros");
+    let sent = it.next() == Some("true");
+    let r = it.next().unwrap_or_default().to_owned();
+    (r, sent, Duration::from_micros(us))
+}
+
+/// Sends `ADMIT <label>\n` with `root` on `fd`, blocking, as
+/// [`admission::request`] does; the send's errno, 0 when sent whole.
+fn send_frame_errno(fd: RawFd, label: &str, root: RawFd) -> i32 {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    let frame = format!("ADMIT {label}\n");
+    let iov = [io::IoSlice::new(frame.as_bytes())];
+    match sendmsg::<()>(
+        fd,
+        &iov,
+        &[ControlMessage::ScmRights(&[root])],
+        MsgFlags::MSG_NOSIGNAL,
+        None,
+    ) {
+        Ok(n) if n == frame.len() => 0,
+        Ok(_) => -1,
+        Err(e) => e as i32,
+    }
+}
+
 /// The operator's own UID floods its own socket, as the helpers that pass
 /// connections into a run do, while the operator asks on it with the frame
-/// sent at once, as the launcher does; the operator's requests.
-fn own_flood() -> Vec<(String, Duration)> {
+/// sent at once, as the launcher does; what is wrong with the operator's
+/// requests.
+///
+/// The flood replaces the operator pool's 8 connections each time the
+/// holder refills (every 0.2 ms), so a request whose frame is not sent by
+/// then is evicted (bn-3pn8: once, 109 µs after its connect). Each request
+/// must be admitted within the bound, or, its frame's send failing, be
+/// refused `NO evicted by=same-uid pid=<the holder>`: a frame that was
+/// sent is always decided, and an evicted request is told so and by whom.
+fn own_flood() -> Vec<String> {
     let s = Setup::new("evict-own", false);
     let svc = start(&s, None);
     let mut roots = roots(5, &s);
     let mut hs = vec![holder(OPERATOR, s.operator(), 16, Hold::Idle)];
+    let by = format!("NO evicted by=same-uid pid={}", hs[0].pid);
     std::thread::sleep(Duration::from_millis(500));
-    let reqs = five_requests(&s, &roots, Duration::from_millis(300));
+    let mut bad = Vec::new();
+    for (k, r) in roots.iter().enumerate() {
+        if k > 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let (reply, sent, t) = operator_asks_noting(&s.operator(), r.pid, &format!("op-{k}"));
+        show(&format!(
+            "operator request {k}: {reply} (sent {sent}) in {t:?}"
+        ));
+        let admitted = sent && reply.starts_with("OK ") && t < C9_BOUND;
+        let evicted = !sent && reply == by;
+        if !admitted && !evicted {
+            bad.push(format!(
+                "under its own UID's flood, request {k}: {reply} (frame sent {sent}) in {t:?}"
+            ));
+        }
+    }
     let stats = end_holders(&mut hs);
     show(&format!("own flood: {stats:?}"));
     release(&mut roots);
     svc.stop();
     show_waits(&s, "own flood");
-    reqs
+    show(&format!(
+        "own flood: {:#?}",
+        admission_lines(&s)
+            .into_iter()
+            .filter(|l| l.starts_with("ADMIT-STATS"))
+            .collect::<Vec<_>>()
+    ));
+    bad
+}
+
+/// The operator's own connects evict its request before the frame is sent
+/// (bn-3pn8), driven event by event: two requests' connections, then as
+/// many more connections as the operator's pool holds, all of the
+/// operator's own process, so the service, at the last two accepts,
+/// evicts the two requests (the oldest of the one UID). Only once each
+/// has been closed by the service does the request send its frame: by a
+/// plain send, which must fail with `EPIPE` and then read `NO evicted
+/// by=same-uid pid=<this process>`, and by [`admission::request`] (the
+/// launcher's path), which must return that refusal, not `EPIPE`. A
+/// request sent after, with nothing else connecting, is admitted; neither
+/// evicted request is. What is wrong.
+fn evicted_before_the_frame() -> Vec<String> {
+    let s = Setup::new("evict-unsent", false);
+    let svc = start(&s, None);
+    let mut roots = roots(3, &s);
+    let pids: Vec<libc::pid_t> = roots.iter().map(|r| r.pid).collect();
+    let sock = s.operator();
+    let slots = Rules::SERVICE.operator.expect("operator pools").slots;
+    let mut p = fork(move |ctl| {
+        become_user(OPERATOR, OPERATOR);
+        // SAFETY: getpid has no preconditions.
+        let me = unsafe { libc::getpid() };
+        ctl.say(&format!("pid {me}"));
+        let first = UnixStream::connect(&sock).expect("the first request");
+        let second = UnixStream::connect(&sock).expect("the second request");
+        let more: Vec<UnixStream> = (0..slots)
+            .map(|_| UnixStream::connect(&sock).expect("a connection"))
+            .collect();
+        for (name, c) in [("first", &first), ("second", &second)] {
+            // The event: the service has written to or closed it.
+            let mut pf = libc::pollfd {
+                fd: c.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: polling one live pollfd.
+            let n = unsafe { libc::poll(&raw mut pf, 1, 30_000) };
+            ctl.say(&format!("{name} closed {}", n == 1));
+        }
+        let root = pidfd_open(pids[0]).expect("a root");
+        let errno = send_frame_errno(first.as_raw_fd(), "evicted-raw", root.as_raw_fd());
+        first
+            .set_read_timeout(Some(Duration::from_millis(2500)))
+            .expect("timeout");
+        ctl.say(&format!(
+            "raw errno={errno} then {}",
+            outcome(admission::read_reply(&first))
+        ));
+        second
+            .set_read_timeout(Some(Duration::from_millis(2500)))
+            .expect("timeout");
+        let root = pidfd_open(pids[1]).expect("a root");
+        ctl.say(&format!(
+            "request {}",
+            outcome(admission::request(&second, "evicted-request", root.as_fd()))
+        ));
+        ctl.say(&format!(
+            "after {}",
+            outcome(ask(&sock, pids[2], "after-eviction"))
+        ));
+        drop(more);
+        0
+    });
+    let me = p.recv(Duration::from_secs(10));
+    let me = me.strip_prefix("pid ").expect("the party's pid").to_owned();
+    let said: Vec<String> = (0..5).map(|_| p.recv(Duration::from_secs(60))).collect();
+    assert_eq!(p.wait(Duration::from_secs(10)), 0, "the party: {said:?}");
+    release(&mut roots);
+    svc.stop();
+    let lines = admission_lines(&s);
+    show(&format!("{said:#?}\n{lines:#?}"));
+    let refusal = format!("NO evicted by=same-uid pid={me}");
+    let mut bad = Vec::new();
+    for (k, want) in [
+        "first closed true".to_owned(),
+        "second closed true".to_owned(),
+        format!("raw errno={} then {refusal}", libc::EPIPE),
+        format!("request {refusal}"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if said[k] != *want {
+            bad.push(format!("wanted {want:?}, got {:?}", said[k]));
+        }
+    }
+    if !said[4].starts_with("after OK ") {
+        bad.push(format!("the request after: {:?}", said[4]));
+    }
+    let evicted = lines
+        .iter()
+        .filter(|l| {
+            l.starts_with("ADMIT-CONN-CLOSE socket=operator-1000 reason=evicted ")
+                && l.ends_with(&format!("by_uid={OPERATOR} by_pid={me}"))
+        })
+        .count();
+    // The two requests, and one of the others for the request after.
+    if evicted != 3 {
+        bad.push(format!("{evicted} eviction lines, not 3"));
+    }
+    let admits = admit_lines(&s);
+    if admits.iter().any(|l| l.contains("label=evicted-")) {
+        bad.push(format!("an evicted request was admitted: {admits:?}"));
+    }
+    bad
 }
 
 /// Ten operators: nine each hold one connection to the shared socket,
@@ -2869,8 +3064,8 @@ fn many_operators_against(plant: Option<&str>) -> Vec<(String, Duration)> {
 }
 
 /// A genuine operator connection evicted by another operator's connect
-/// (bn-389u case 6). Every part runs, and the case fails with all that was
-/// wrong.
+/// (bn-389u case 6), and by the operator's own (bn-3pn8). Every part runs,
+/// and the case fails with all that was wrong.
 fn operator_evicted() {
     let mut bad = Vec::new();
     let service = evicted_against(None);
@@ -2887,10 +3082,12 @@ fn operator_evicted() {
             "the planted share8 service kept the operator: {share8:?}"
         ));
     }
-    let own = own_flood();
-    if !kept(&own) {
-        bad.push(format!("under its own UID's flood: {own:?}"));
-    }
+    bad.extend(own_flood());
+    bad.extend(
+        evicted_before_the_frame()
+            .into_iter()
+            .map(|b| format!("evicted before the frame: {b}")),
+    );
     let oldest = evicted_against(Some("oldest"));
     if kept(&oldest) {
         bad.push(format!(

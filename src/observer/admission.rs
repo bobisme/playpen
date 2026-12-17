@@ -27,7 +27,14 @@
 //! frame), then evicts a connection without a complete frame: the oldest
 //! of the peer UID that holds the most, the new connection counted
 //! ([`Evict::LargestHolder`]), so that another operator's connects never
-//! evict an operator's last one (bn-389u).
+//! evict an operator's last one (bn-389u). The evicted connection is shut
+//! for reading first and read once more: an `ADMIT` frame sent before is
+//! decided (an `ENROLL` one is refused undecided, [`decided_at_eviction`]),
+//! and a sender whose frame comes after finds its send failing (`EPIPE`)
+//! and reads `NO evicted by=…` ([`Refusal::Evicted`], [`refusal_after`]).
+//! An operator holding the most can so lose a request whose frame it has
+//! not yet sent, to its own processes' connects (bn-3pn8: a flood by the
+//! operator's own UID evicted a request 109 µs after its connect).
 //!
 //! A connection that has not delivered its frame 1 s after accept
 //! ([`DEADLINE`], by the monotonic clock) is closed with a status-log line.
@@ -532,24 +539,49 @@ impl Reply {
 ///
 /// When the request cannot be sent, or no whole reply comes before the
 /// stream ends: [`io::ErrorKind::UnexpectedEof`] when the service closed
-/// it without one.
+/// it without one. A connection the service evicted before the frame was
+/// sent is not an error: its refusal is returned
+/// ([`Refusal::Evicted`], [`refusal_after`]).
 pub fn request(stream: &UnixStream, label: &str, root: BorrowedFd<'_>) -> io::Result<Reply> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
     let frame = format!("ADMIT {label}\n");
     let fds = [root.as_raw_fd()];
     let iov = [io::IoSlice::new(frame.as_bytes())];
-    let n = sendmsg::<()>(
+    let n = match sendmsg::<()>(
         stream.as_raw_fd(),
         &iov,
         &[ControlMessage::ScmRights(&fds)],
         MsgFlags::MSG_NOSIGNAL,
         None,
-    )
-    .map_err(io::Error::from)?;
+    ) {
+        Ok(n) => n,
+        Err(e) => return refusal_after(stream, io::Error::from(e)),
+    };
     if n != frame.len() {
         return Err(io::Error::other("a short send of the frame"));
     }
     read_reply(stream)
+}
+
+/// What a request whose send failed with `sent` gets: the service's
+/// refusal when one waits to be read, else `sent` (bn-3pn8).
+///
+/// A connection the service evicts before its frame arrives has been shut
+/// for reading first, so the frame's send fails (`EPIPE`) and the frame is
+/// never taken; the refusal ([`Refusal::Evicted`]) was sent before the
+/// close. Only a refusal is taken here: no frame was sent, so nothing can
+/// have been admitted.
+///
+/// # Errors
+///
+/// `sent`, when no refusal waits.
+pub fn refusal_after(stream: &UnixStream, sent: io::Error) -> io::Result<Reply> {
+    if matches!(sent.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET))
+        && let Ok(refused @ Reply::Refused(_)) = read_reply(stream)
+    {
+        return Ok(refused);
+    }
+    Err(sent)
 }
 
 /// The descriptors of an `ENROLL` request ([`ENROLL_RIGHTS`]).
@@ -590,14 +622,16 @@ pub fn enroll(
         fds.policy.as_raw_fd(),
     ];
     let iov = [io::IoSlice::new(frame.as_bytes())];
-    let n = sendmsg::<()>(
+    let n = match sendmsg::<()>(
         stream.as_raw_fd(),
         &iov,
         &[ControlMessage::ScmRights(&raw)],
         MsgFlags::MSG_NOSIGNAL,
         None,
-    )
-    .map_err(io::Error::from)?;
+    ) {
+        Ok(n) => n,
+        Err(e) => return refusal_after(stream, io::Error::from(e)),
+    };
     if n != frame.len() {
         return Err(io::Error::other("a short send of the frame"));
     }
@@ -690,6 +724,24 @@ pub enum Refusal {
     /// The run's mapping policy could not be given to the sensor
     /// ([`super::mappings`], bn-314v).
     Mappings(String),
+    /// The connection was evicted before its frame arrived, for a
+    /// connect by `by` (bn-3pn8): never a decision, as no frame was taken.
+    Evicted {
+        /// Who connected: the same peer UID (its process ID, as the
+        /// service sees it at its connect), or another UID.
+        by: EvictedBy,
+    },
+}
+
+/// Who connected when a connection was evicted ([`Refusal::Evicted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvictedBy {
+    /// A process of the evicted connection's own peer UID, with this
+    /// process ID.
+    SameUid(i32),
+    /// A process of another UID: another operator's in the operators'
+    /// share, or root's. Its UID and process are not said.
+    OtherUid,
 }
 
 impl std::fmt::Display for Refusal {
@@ -717,6 +769,12 @@ impl std::fmt::Display for Refusal {
             },
             Self::NoDescriptor(e) => write!(f, "descriptors none-for-journal errno={e}"),
             Self::Mappings(why) => write!(f, "mappings {}", words(why)),
+            Self::Evicted {
+                by: EvictedBy::SameUid(pid),
+            } => write!(f, "evicted by=same-uid pid={pid}"),
+            Self::Evicted {
+                by: EvictedBy::OtherUid,
+            } => f.write_str("evicted by=other-uid"),
         }
     }
 }
@@ -743,6 +801,7 @@ impl Refusal {
             Self::Boundary(_) => "boundary",
             Self::Descriptors { .. } | Self::NoDescriptor(_) => "descriptors",
             Self::Mappings(_) => "mappings",
+            Self::Evicted { .. } => "evicted",
         }
     }
 }
@@ -1337,6 +1396,44 @@ enum Got {
     Nothing,
     Gone,
     Message(Message),
+}
+
+/// Shuts `fd` for reading, then reads what its peer sent before (bn-3pn8).
+///
+/// After `shutdown(SHUT_RD)` the peer's sends fail with `EPIPE`, and what
+/// was queued before stays readable. So a connection chosen for eviction
+/// either holds the frame sent before this call, which is then decided
+/// ([`decided_at_eviction`]: an `ENROLL` one is refused undecided), or its
+/// sender learns from the failed send that no frame was taken: no frame
+/// is lost unanswered between the last read and the close. An empty queue
+/// reads as [`Got::Gone`] once shut.
+///
+/// The second value is the shutdown's errno, 0 when it worked. A shutdown
+/// refused (a syscall filter or an LSM of the deployment's) leaves the
+/// race this closes open, so the caller says so (review cr-2xnam0); what
+/// is queued is read all the same.
+fn stop_and_take(fd: BorrowedFd<'_>) -> (Got, i32) {
+    // SAFETY: shutdown on a live socket; a failure leaves it as it was.
+    let shut = if unsafe { libc::shutdown(fd.as_raw_fd(), libc::SHUT_RD) } == 0 {
+        0
+    } else {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)
+    };
+    (recv(fd), shut)
+}
+
+/// Whether a message read from a connection shut for eviction
+/// ([`stop_and_take`]) is taken as any message is (bn-3pn8): every one
+/// but an `ENROLL` frame. An enrolled run keeps its connection as the link
+/// on which its launcher answers the service (`RunObserved::link`), and a
+/// connection shut for reading cannot carry those answers, so such a frame
+/// is refused `NO evicted …` undecided, its descriptors closed: nothing is
+/// admitted, and the launcher, refused, ends its root.
+#[must_use]
+fn decided_at_eviction(bytes: &[u8]) -> bool {
+    !bytes.starts_with(b"ENROLL")
 }
 
 /// Reads one message, taking every descriptor it carried.
@@ -2077,16 +2174,32 @@ impl Admission {
             match on_accept(&rules, &shown, uid) {
                 OnAccept::Take => {}
                 OnAccept::Evict(v) => {
-                    let gone = self.pools[i].conns.remove(held[v].0);
-                    self.count(i, "evicted");
-                    self.line(
-                        t.c,
-                        &format!("{label}-evicted"),
-                        &format!(
-                            "ADMIT-CONN-CLOSE socket={label} reason=evicted peer_uid={} peer_pid={} by_uid={uid} by_pid={pid}",
-                            gone.peer_uid, gone.peer_pid
-                        ),
-                    );
+                    // An ADMIT frame sent before the shutdown is decided,
+                    // not evicted; after it the sender's send fails, and
+                    // it reads why (bn-3pn8).
+                    let victim = held[v].0;
+                    let (got, shut) = stop_and_take(self.pools[i].conns[victim].fd.as_fd());
+                    if shut != 0 {
+                        // The frame of a sender that sends now may be
+                        // closed unread and unanswered: said, not hidden.
+                        self.count(i, "evict-unshut");
+                        self.line(
+                            t.c,
+                            &format!("{label}-evict-unshut"),
+                            &format!(
+                                "ADMIT-EVICT-UNSHUT socket={label} errno={shut} peer_uid={} peer_pid={}",
+                                self.pools[i].conns[victim].peer_uid,
+                                self.pools[i].conns[victim].peer_pid
+                            ),
+                        );
+                    }
+                    let decide = matches!(&got, Got::Message(m) if decided_at_eviction(&m.bytes));
+                    if decide && !self.take(t, i, victim, got) {
+                        // Read and closed: its slot is free now.
+                        self.count(i, "read-at-eviction");
+                    } else {
+                        self.evict(t, i, victim, &label, (uid, pid));
+                    }
                 }
                 refuse @ (OnAccept::Full | OnAccept::UidCap) => {
                     let why = if refuse == OnAccept::Full {
@@ -2158,10 +2271,51 @@ impl Admission {
         }
     }
 
+    /// Closes connection `at` of pool `pool`, evicted for a connect by
+    /// `(by_uid, by_pid)` with nothing read from it, telling its sender
+    /// why ([`Refusal::Evicted`], bn-3pn8). The caller has shut it for
+    /// reading ([`stop_and_take`]), so the sender's frame, if it sends one
+    /// now, fails to send and is not taken.
+    fn evict(
+        &mut self,
+        t: &mut Turn<'_, '_>,
+        pool: usize,
+        at: usize,
+        label: &str,
+        by_peer: (u32, i32),
+    ) {
+        let gone = self.pools[pool].conns.remove(at);
+        let by = if gone.peer_uid == by_peer.0 {
+            EvictedBy::SameUid(by_peer.1)
+        } else {
+            EvictedBy::OtherUid
+        };
+        send_reply(
+            gone.fd.as_fd(),
+            &Reply::Refused(Refusal::Evicted { by }.to_string()),
+        );
+        self.count(pool, "evicted");
+        self.line(
+            t.c,
+            &format!("{label}-evicted"),
+            &format!(
+                "ADMIT-CONN-CLOSE socket={label} reason=evicted peer_uid={} peer_pid={} by_uid={} by_pid={}",
+                gone.peer_uid, gone.peer_pid, by_peer.0, by_peer.1
+            ),
+        );
+    }
+
     /// Reads connection `at` of pool `pool` once and acts on what came;
     /// whether the connection is still held.
     fn read_one(&mut self, turn: &mut Turn<'_, '_>, pool: usize, at: usize) -> bool {
-        let mut msg = match recv(self.pools[pool].conns[at].fd.as_fd()) {
+        let got = recv(self.pools[pool].conns[at].fd.as_fd());
+        self.take(turn, pool, at, got)
+    }
+
+    /// Acts on `got`, read from connection `at` of pool `pool`; whether
+    /// the connection is still held.
+    fn take(&mut self, turn: &mut Turn<'_, '_>, pool: usize, at: usize, got: Got) -> bool {
+        let mut msg = match got {
             Got::Nothing => return true,
             Got::Gone => {
                 self.pools[pool].conns.remove(at);
