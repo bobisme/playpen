@@ -192,6 +192,9 @@ pub enum LoadError {
         /// The error.
         error: String,
     },
+    /// The operations of the packet devices built into the kernel could not
+    /// be found or given to the sensor (bn-1bh9).
+    Devices(String),
 }
 
 impl fmt::Display for LoadError {
@@ -229,6 +232,10 @@ impl fmt::Display for LoadError {
                     "cannot read bpf_prog_info of sensor program {name}: {error}"
                 )
             }
+            Self::Devices(e) => write!(
+                f,
+                "cannot give the sensor the packet devices built into the kernel: {e}"
+            ),
         }
     }
 }
@@ -396,6 +403,21 @@ impl Sensor {
             )));
         }
         set_epoch(&mut ebpf, epoch)?;
+        let kallsyms = std::fs::read_to_string(KALLSYMS)
+            .map_err(|e| LoadError::Devices(format!("{KALLSYMS}: {e}")))?;
+        let release = nix::sys::utsname::uname()
+            .map_err(|e| LoadError::Devices(format!("uname: {e}")))?
+            .release()
+            .to_string_lossy()
+            .into_owned();
+        let list = format!("/lib/modules/{release}/modules.builtin");
+        let modules = std::fs::read_to_string(&list).map_err(|e| {
+            LoadError::Devices(format!(
+                "{list}: {e}; without it the sensor cannot tell which packet drivers are built into the kernel"
+            ))
+        })?;
+        let builtin = builtin_device_fops(&kallsyms, &modules).map_err(LoadError::Devices)?;
+        set_device_fops(&mut ebpf, &builtin)?;
         let mut links = Vec::with_capacity(specs.len());
         for spec in specs.iter().filter(|s| !s.kind.is_kprobe()) {
             let link = attach(&mut ebpf, spec, &btf).map_err(|error| LoadError::Program {
@@ -454,6 +476,18 @@ impl Sensor {
     /// The loaded object, for the collector and enrollment.
     pub const fn ebpf_mut(&mut self) -> &mut Ebpf {
         &mut self.ebpf
+    }
+
+    /// Replaces the sensor's table of built-in packet drivers' operations
+    /// (`dev_builtin`), which the load fills from `/proc/kallsyms`: for a
+    /// test that names a module's operations there.
+    ///
+    /// # Errors
+    ///
+    /// [`LoadError::Devices`] when there are too many, or the map cannot be
+    /// written.
+    pub fn set_builtin_devices(&mut self, list: &[(u64, &str)]) -> Result<(), LoadError> {
+        set_device_fops(&mut self.ebpf, list)
     }
 
     /// The kernel's ID of a program of the sensor.
@@ -543,6 +577,175 @@ impl Sensor {
         }
         Ok(out)
     }
+}
+
+/// The kernel's symbol table.
+const KALLSYMS: &str = "/proc/kallsyms";
+
+/// The packet drivers' file operations, by symbol, each with its driver.
+///
+/// A descriptor of one of these drivers puts packets on a network without
+/// a socket send (bn-1bh9). The driver is its module's name; `dev_module`
+/// in the sensor names the same drivers.
+pub const DEVICE_FOPS: &[(&str, &str)] = &[
+    ("tun_fops", "tun"),
+    ("tap_fops", "tap"),
+    ("vhost_net_fops", "vhost_net"),
+    ("vhost_vdpa_fops", "vhost_vdpa"),
+    ("vhost_vsock_fops", "vhost_vsock"),
+    ("ppp_device_fops", "ppp_generic"),
+    ("uverbs_fops", "ib_uverbs"),
+    ("uverbs_mmap_fops", "ib_uverbs"),
+    ("umad_fops", "ib_umad"),
+    ("umad_sm_fops", "ib_umad"),
+    ("ucma_fops", "rdma_ucm"),
+    ("vfio_device_fops", "vfio"),
+    ("uio_fops", "uio"),
+];
+
+/// The sensor's room for built-in drivers' operations (`DEV_BUILTIN_N`).
+pub const DEV_BUILTIN_N: usize = 16;
+
+/// The sensor's `struct dev_builtin`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DevBuiltin {
+    n: u64,
+    fops: [u64; DEV_BUILTIN_N],
+    name: [[u64; 2]; DEV_BUILTIN_N],
+}
+
+// SAFETY: plain integers, with no padding.
+unsafe impl aya::Pod for DevBuiltin {}
+
+/// The packet drivers `modules_builtin` (the text of the kernel's
+/// `modules.builtin`) lists as built into the kernel.
+#[must_use]
+pub fn builtin_drivers(modules_builtin: &str) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::new();
+    for line in modules_builtin.lines() {
+        let Some(file) = line.trim().rsplit('/').next() else {
+            continue;
+        };
+        let Some(stem) = file.strip_suffix(".ko") else {
+            continue;
+        };
+        let stem = stem.replace('-', "_");
+        if let Some((_, d)) = DEVICE_FOPS.iter().find(|(_, d)| *d == stem)
+            && !out.contains(d)
+        {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The operations of `DEVICE_FOPS` built into the kernel, with drivers.
+///
+/// They are those `kallsyms` (the text of `/proc/kallsyms`) lists outside
+/// a module, by their name or by it with a suffix from link-time
+/// optimization (`tun_fops.llvm.123`): their files have no owning module
+/// for the sensor to name. A driver built as a module is named by its
+/// module, loaded before or after the sensor. Every packet driver that
+/// `modules_builtin` (the kernel's `modules.builtin`) lists must have one
+/// every one of its tables, or the sensor would read its files' use
+/// clean (reviews th-2t1mrm and th-3q3ohx of cr-8hysdm).
+///
+/// # Errors
+///
+/// When a built-in driver lacks one of its tables, such a symbol's address is hidden (0:
+/// `kptr_restrict`, or a reader without `CAP_SYSLOG`), or there are more
+/// than [`DEV_BUILTIN_N`].
+pub fn builtin_device_fops(
+    kallsyms: &str,
+    modules_builtin: &str,
+) -> Result<Vec<(u64, &'static str)>, String> {
+    let mut out = Vec::new();
+    let mut found: Vec<&'static str> = Vec::new();
+    for line in kallsyms.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(addr), Some(_), Some(sym), None) = (f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let base = sym.split_once(".llvm.").map_or(sym, |(b, _)| b);
+        let Some((name, driver)) = DEVICE_FOPS.iter().find(|(s, _)| *s == base) else {
+            continue;
+        };
+        found.push(*name);
+        let addr = u64::from_str_radix(addr, 16)
+            .map_err(|e| format!("{KALLSYMS}: the address of {sym}, {addr}: {e}"))?;
+        if addr == 0 {
+            return Err(format!(
+                "{KALLSYMS} hides the address of {sym}, built into the kernel"
+            ));
+        }
+        out.push((addr, *driver));
+    }
+    if out.len() > DEV_BUILTIN_N {
+        return Err(format!(
+            "{} operations of packet devices are built into the kernel; the sensor has room for {DEV_BUILTIN_N}",
+            out.len()
+        ));
+    }
+    for d in builtin_drivers(modules_builtin) {
+        // Every table of the driver: the kernel picks one per device (RDMA
+        // verbs: uverbs_mmap_fops for a device that maps, uverbs_fops
+        // otherwise), so one found does not cover the other (review
+        // th-3q3ohx of cr-8hysdm).
+        let missing: Vec<&str> = DEVICE_FOPS
+            .iter()
+            .filter(|(sym, o)| *o == d && !found.contains(sym))
+            .map(|(sym, _)| *sym)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "the packet driver {d} is built into the kernel, but {KALLSYMS} lists not all of its operations outside a module: {} missing",
+                missing.join(", ")
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// A driver's name as the sensor compares it: 16 bytes, NUL-padded,
+/// little-endian.
+fn driver_words(name: &str) -> [u64; 2] {
+    let mut b = [0_u8; 16];
+    for (d, s) in b.iter_mut().zip(name.bytes().take(15)) {
+        *d = s;
+    }
+    let (lo, hi) = b.split_at(8);
+    [
+        u64::from_le_bytes(lo.try_into().unwrap_or_default()),
+        u64::from_le_bytes(hi.try_into().unwrap_or_default()),
+    ]
+}
+
+/// Gives the sensor the built-in drivers' operations (`dev_builtin`).
+fn set_device_fops(ebpf: &mut Ebpf, list: &[(u64, &str)]) -> Result<(), LoadError> {
+    if list.len() > DEV_BUILTIN_N {
+        return Err(LoadError::Devices(format!(
+            "{} operations; the sensor has room for {DEV_BUILTIN_N}",
+            list.len()
+        )));
+    }
+    let mut v = DevBuiltin {
+        n: u64::try_from(list.len()).unwrap_or(u64::MAX),
+        fops: [0; DEV_BUILTIN_N],
+        name: [[0; 2]; DEV_BUILTIN_N],
+    };
+    for (i, (addr, driver)) in list.iter().enumerate() {
+        v.fops[i] = *addr;
+        v.name[i] = driver_words(driver);
+    }
+    let map = ebpf
+        .map_mut("dev_builtin")
+        .ok_or_else(|| LoadError::Devices("no dev_builtin map".to_owned()))?;
+    let mut a: Array<&mut aya::maps::MapData, DevBuiltin> = Array::try_from(map)
+        .map_err(|e| LoadError::Devices(format!("dev_builtin: {}", chain(&e))))?;
+    a.set(0, &v, 0)
+        .map_err(|e| LoadError::Devices(format!("dev_builtin: {}", chain(&e))))
 }
 
 /// An error and its sources, on one line.
@@ -1267,6 +1470,129 @@ mod tests {
         "lsm/mmap_file",
         "lsm/task_setpgid",
     ];
+
+    /// Only the operations of drivers built into the kernel are taken (a
+    /// module's line names its module), each with its driver; a hidden
+    /// address, or more than the sensor has room for, fails the load.
+    #[test]
+    fn the_built_in_packet_drivers_operations_come_from_kallsyms() {
+        let text = "ffffffff81000000 T _stext\n\
+                    ffffffffc0a01000 r tun_fops\t[tun]\n\
+                    ffffffff82e0a0c0 r tap_fops\n\
+                    ffffffff82e0b000 d uverbs_fops\n\
+                    ffffffff82e0b100 d uverbs_mmap_fops.llvm.8812\n\
+                    ffffffff82e0c000 r tun_fops_other\n";
+        let builtin = "kernel/drivers/net/tap.ko\nkernel/drivers/infiniband/core/ib_uverbs.ko\n";
+        assert_eq!(
+            builtin_device_fops(text, builtin),
+            Ok(vec![
+                (0xffff_ffff_82e0_a0c0, "tap"),
+                (0xffff_ffff_82e0_b000, "ib_uverbs"),
+                (0xffff_ffff_82e0_b100, "ib_uverbs"),
+            ])
+        );
+        assert_eq!(
+            builtin_device_fops("ffffffff81000000 T _stext\n", "kernel/fs/ext4/ext4.ko\n"),
+            Ok(vec![])
+        );
+        let hidden = builtin_device_fops("0000000000000000 r tun_fops\n", "");
+        assert!(
+            hidden
+                .as_ref()
+                .is_err_and(|e| e.contains("hides the address of tun_fops")),
+            "{hidden:?}"
+        );
+        assert_eq!(
+            builtin_device_fops("0000000000000000 r tun_fops\t[tun]\n", ""),
+            Ok(vec![])
+        );
+        let many: String = (0..=DEV_BUILTIN_N).fold(String::new(), |mut t, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(t, "ffffffff8200{i:04x} r ucma_fops");
+            t
+        });
+        let too_many = builtin_device_fops(&many, "");
+        assert!(
+            too_many
+                .as_ref()
+                .is_err_and(|e| e.contains("has room for 16")),
+            "{too_many:?}"
+        );
+    }
+
+    /// A packet driver `modules.builtin` lists whose operations
+    /// `/proc/kallsyms` does not name outside a module (absent, renamed,
+    /// or only a module's) fails the load: its files would have no owner
+    /// and no address to match (review th-2t1mrm of cr-8hysdm).
+    #[test]
+    fn a_built_in_packet_driver_without_its_operations_fails_the_load() {
+        let builtin = "kernel/drivers/net/tun.ko\nkernel/drivers/net/ppp/ppp_generic.ko\n";
+        assert_eq!(builtin_drivers(builtin), ["tun", "ppp_generic"]);
+        assert_eq!(
+            builtin_drivers("kernel/drivers/vhost/vhost-net.ko\n"),
+            ["vhost_net"]
+        );
+        for kallsyms in [
+            "ffffffff82e0a0c0 r ppp_device_fops\n",
+            "ffffffff82e0a0c0 r ppp_device_fops\nffffffff82e0a100 r tun_fops_renamed\n",
+            "ffffffff82e0a0c0 r ppp_device_fops\nffffffffc0a01000 r tun_fops\t[tun]\n",
+        ] {
+            let r = builtin_device_fops(kallsyms, builtin);
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("packet driver tun is built into the kernel")),
+                "{kallsyms}: {r:?}"
+            );
+        }
+        // A driver with two tables needs both (th-3q3ohx).
+        let verbs = "kernel/drivers/infiniband/core/ib_uverbs.ko\n";
+        let one = builtin_device_fops("ffffffff82e0a0c0 r uverbs_fops\n", verbs);
+        assert!(
+            one.as_ref()
+                .is_err_and(|e| e.contains("ib_uverbs") && e.contains("uverbs_mmap_fops missing")),
+            "{one:?}"
+        );
+        assert_eq!(
+            builtin_device_fops(
+                "ffffffff82e0a0c0 r uverbs_fops\nffffffff82e0a100 r uverbs_mmap_fops\n",
+                verbs
+            )
+            .map(|v| v.len()),
+            Ok(2)
+        );
+        let both = "ffffffff82e0a0c0 r ppp_device_fops\nffffffff82e0a100 r tun_fops.llvm.42\n";
+        assert_eq!(
+            builtin_device_fops(both, builtin),
+            Ok(vec![
+                (0xffff_ffff_82e0_a0c0, "ppp_generic"),
+                (0xffff_ffff_82e0_a100, "tun")
+            ])
+        );
+    }
+
+    /// Every driver the loader can name is one the sensor's `dev_module`
+    /// names by its module, in the same 16-byte form.
+    #[test]
+    fn the_loader_and_the_sensor_name_the_same_packet_drivers() {
+        let start = SENSOR_SOURCE
+            .find("static __always_inline int dev_module(")
+            .expect("dev_module in the source");
+        let body =
+            &SENSOR_SOURCE[start..start + SENSOR_SOURCE[start..].find("\n}\n").expect("its end")];
+        let mut drivers: Vec<&str> = DEVICE_FOPS.iter().map(|(_, d)| *d).collect();
+        drivers.dedup();
+        assert_eq!(body.matches("DEV_IS(").count(), drivers.len(), "{body}");
+        for d in drivers {
+            let [lo, hi] = driver_words(d);
+            let want = format!("DEV_IS({lo:#x}ULL, {hi:#x}ULL)");
+            assert!(body.contains(&want), "{d}: {want} not in {body}");
+            assert!(
+                body.contains(&format!("// \"{d}\"")),
+                "{d} not named in {body}"
+            );
+        }
+        assert_eq!(driver_words("tun"), [0x6e_7574, 0]);
+    }
 
     #[test]
     fn the_embedded_object_names_every_program_with_its_attach_point() {

@@ -3445,6 +3445,126 @@ int BPF_PROG(guard_task_setpgid, struct task_struct *p, pid_t pgid, int ret)
 	return ret ? ret : deny(GD_SETPGID);
 }
 
+// ---- Devices that put packets on a network without a send (bn-1bh9) ----
+//
+// A descriptor of a tun or tap device, of /dev/vhost-net, of an RDMA device, and of a few other
+// drivers moves packets onto a network with no socket send: a write to a tun descriptor is a packet
+// the host receives from the tun interface; vhost-net's worker (a thread of the device's owner)
+// calls its backend socket's sendmsg directly, past lsm/socket_sendmsg; an RDMA device sends what
+// a queue pair names, after verbs commands by ioctl and a mapping of its queues or doorbell. Making
+// such a descriptor needs CAP_NET_ADMIN or a device node the run's root does not have, so a run
+// gets one handed in (SCM_RIGHTS, or as a standard stream, which playpen run grants by its device
+// number). Every transmit of these needs a write, an ioctl or a mapping of the device's file by a
+// task of the run (vhost-net: VHOST_SET_OWNER, without which every other command is refused; RDMA:
+// the commands that make a queue pair, by ioctl, and its mapping). So the guard's programs on
+// those hooks, which run for every task already and return at once for one with no origin, record
+// each such call of a run task on a file of one of these drivers as an unhooked send
+// (K_SEND_UNHOOKED with R_SEND_DEVICE), read as `unhooked-send-device-<driver>`: a1 the call
+// (DEV_WRITE, DEV_IOCTL, DEV_MMAP) in its low 8 bits and the ioctl command or the mapping's
+// protection in its high 32; a2 and a3 the driver's name (16 bytes, NUL-padded, little-endian);
+// the file as the object. It is written before the call, whatever the call then returns, and not
+// when this program or an earlier BPF LSM program refused it. This errs broad: a run that only
+// configures such a device, or reads from it after a mapping, reads incomplete too. Reads are not
+// recorded: a read from a tun descriptor is a packet the run received.
+//
+// The driver is the module that owns the file's operations (f_op->owner): every one of them sets
+// it, and the misc and character-device layers put the driver's own operations in the file at open.
+// A driver built into the kernel has no owner; the loader puts the address of each such driver's
+// operations that /proc/kallsyms lists outside a module, with the driver's name, in dev_builtin.
+// The drivers: tun (tun and tap), tap (macvtap, ipvtap), vhost_net, vhost_vdpa, vhost_vsock,
+// ppp_generic (a PPP unit or channel), ib_uverbs, ib_umad, rdma_ucm, vfio (a device a run could
+// drive, a network card among them), uio (the same, for user-space drivers).
+//
+// With SENSOR_PLANT_NO_DEVICE (test builds), nothing is recorded; with SENSOR_PLANT_DEVICE_NO_OWNER,
+// the owner is not looked at, and only dev_builtin names a driver.
+#if (defined(SENSOR_PLANT_NO_DEVICE) || defined(SENSOR_PLANT_DEVICE_NO_OWNER)) && !defined(SENSOR_TEST)
+#error "the device plants are for test builds"
+#endif
+
+#define R_SEND_DEVICE 0x4000000 // a K_SEND_UNHOOKED record of a packet device's file, not a socket
+#define DEV_WRITE 1
+#define DEV_IOCTL 2
+#define DEV_MMAP 3
+#define DEV_BUILTIN_N 16
+
+// The operations of drivers built into the kernel, from the loader: n entries.
+struct dev_builtin {
+	u64 n;
+	u64 fops[DEV_BUILTIN_N];
+	u64 name[DEV_BUILTIN_N][2];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct dev_builtin);
+} dev_builtin SEC(".maps");
+
+#ifndef SENSOR_PLANT_DEVICE_NO_OWNER
+#define DEV_IS(lo, hi) (nm[0] == (lo) && nm[1] == (hi))
+
+// Whether nm, a module's name read NUL-padded into 16 bytes, is one of the drivers.
+static __always_inline int dev_module(const u64 *nm)
+{
+	return DEV_IS(0x6e7574ULL, 0x0ULL) ||			   // "tun"
+	       DEV_IS(0x706174ULL, 0x0ULL) ||			   // "tap"
+	       DEV_IS(0x656e5f74736f6876ULL, 0x74ULL) ||	   // "vhost_net"
+	       DEV_IS(0x64765f74736f6876ULL, 0x6170ULL) ||	   // "vhost_vdpa"
+	       DEV_IS(0x73765f74736f6876ULL, 0x6b636fULL) ||	   // "vhost_vsock"
+	       DEV_IS(0x656e65675f707070ULL, 0x636972ULL) ||	   // "ppp_generic"
+	       DEV_IS(0x62726576755f6269ULL, 0x73ULL) ||	   // "ib_uverbs"
+	       DEV_IS(0x64616d755f6269ULL, 0x0ULL) ||		   // "ib_umad"
+	       DEV_IS(0x6d63755f616d6472ULL, 0x0ULL) ||	   // "rdma_ucm"
+	       DEV_IS(0x6f696676ULL, 0x0ULL) ||			   // "vfio"
+	       DEV_IS(0x6f6975ULL, 0x0ULL);			   // "uio"
+}
+#endif
+
+// The driver of a file, into nm: 1 when it is one of the drivers.
+static __always_inline int dev_driver(struct file *file, u64 *nm)
+{
+	const struct file_operations *fop = BPF_CORE_READ(file, f_op);
+	if (!fop)
+		return 0;
+#ifndef SENSOR_PLANT_DEVICE_NO_OWNER
+	struct module *owner = BPF_CORE_READ(fop, owner);
+	if (owner) {
+		bpf_probe_read_kernel_str(nm, 16, &owner->name);
+		return dev_module(nm);
+	}
+#endif
+	u32 zero = 0;
+	struct dev_builtin *b = bpf_map_lookup_elem(&dev_builtin, &zero);
+	if (!b)
+		return 0;
+	for (int i = 0; i < DEV_BUILTIN_N; i++) {
+		if (i >= b->n)
+			break;
+		if (b->fops[i] == (u64)fop) {
+			nm[0] = b->name[i][0];
+			nm[1] = b->name[i][1];
+			return 1;
+		}
+	}
+	return 0;
+}
+
+// A run task's call on a file: an unhooked send when the file is a packet device's.
+static __always_inline void device_check(struct file *file, u64 call)
+{
+#ifdef SENSOR_PLANT_NO_DEVICE
+	if (file)
+		return;
+#endif
+	struct origin *o = cur_origin();
+	u64 nm[2] = {};
+	if (!o || !file || !dev_driver(file, nm))
+		return;
+	unhooked_rec(o, bpf_get_current_task_btf(), call, nm[0], nm[1], 0, obj_of(finode(file)), R_SEND_DEVICE,
+		     0);
+}
+
 // An ioctl of the current task refused: an owner command with no room for its record, or a
 // terminal command that could signal a process outside its run.
 static __always_inline int ioctl_refused(struct file *file, unsigned int cmd)
@@ -3457,17 +3577,23 @@ static __always_inline int ioctl_refused(struct file *file, unsigned int cmd)
 SEC("lsm/file_ioctl")
 int BPF_PROG(guard_file_ioctl, struct file *file, unsigned int cmd, unsigned long arg, int ret)
 {
-	if (ret || !guarded() || !ioctl_refused(file, cmd))
+	if (ret || !guarded())
 		return ret;
-	return ret ? ret : deny(GD_IOCTL);
+	if (ioctl_refused(file, cmd))
+		return ret ? ret : deny(GD_IOCTL);
+	device_check(file, DEV_IOCTL | (u64)cmd << 32);
+	return ret;
 }
 
 SEC("lsm/file_ioctl_compat")
 int BPF_PROG(guard_file_ioctl_compat, struct file *file, unsigned int cmd, unsigned long arg, int ret)
 {
-	if (ret || !guarded() || !ioctl_refused(file, cmd))
+	if (ret || !guarded())
 		return ret;
-	return ret ? ret : deny(GD_IOCTL_COMPAT);
+	if (ioctl_refused(file, cmd))
+		return ret ? ret : deny(GD_IOCTL_COMPAT);
+	device_check(file, DEV_IOCTL | (u64)cmd << 32);
+	return ret;
 }
 
 // A void hook, after the kernel set the file's owner: owner becomes the current task's run, in place
@@ -3570,17 +3696,24 @@ SEC("lsm/file_permission")
 int BPF_PROG(guard_file_permission, struct file *file, int mask, int ret)
 {
 	u64 run = guarded();
-	if (ret || !run || !(prot_file(file) || ((mask & MAY_WRITE_) && write_refused(file, run))))
+	if (ret || !run)
 		return ret;
-	return ret ? ret : deny(GD_FILE_PERMISSION);
+	if (prot_file(file) || ((mask & MAY_WRITE_) && write_refused(file, run)))
+		return ret ? ret : deny(GD_FILE_PERMISSION);
+	if (mask & MAY_WRITE_)
+		device_check(file, DEV_WRITE);
+	return ret;
 }
 
 SEC("lsm/mmap_file")
 int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)
 {
-	if (ret || !guarded() || !prot_file(file))
+	if (ret || !guarded())
 		return ret;
-	return ret ? ret : deny(GD_MMAP);
+	if (prot_file(file))
+		return ret ? ret : deny(GD_MMAP);
+	device_check(file, DEV_MMAP | (u64)prot << 32);
+	return ret;
 }
 
 // ---- the response (bn-1yt3) ----

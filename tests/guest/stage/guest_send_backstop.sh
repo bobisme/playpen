@@ -1,8 +1,9 @@
 # Staging for tests/guest_send_backstop.rs (bn-sfo4), sourced by runner.sh with its put, die, $D and $R: the
 # running kernel's gcm and tls modules, decompressed, at /etc/guest/gcm.ko and /etc/guest/tls.ko, for the
-# kernel TLS case (the guest has no module but overlay; the test loads them with finit_module); and a test
-# module, below.
-for m in gcm tls; do
+# kernel TLS case (the guest has no module but overlay; the test loads them with finit_module); its tun,
+# tap, vhost, RDMA (ib_core, ib_uverbs, soft iWARP) and PPP modules the same way, for the device cases
+# (bn-1bh9); and a test module, below.
+for m in gcm tls tun vhost_iotlb vhost tap vhost_net ib_core ib_uverbs_support ib_uverbs siw slhc ppp_generic; do
 	src=$(modinfo -k "$(uname -r)" -n "$m") || die "guest_send_backstop: no module $m for $(uname -r)"
 	case $src in
 	*.ko.zst)

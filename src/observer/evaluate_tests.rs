@@ -4100,6 +4100,41 @@ fn unhooked_cases() -> Vec<(&'static str, SensorRecord, &'static str)> {
     ]
 }
 
+/// The packet-device cases (bn-1bh9): a device's file, the call in `a1`
+/// (write 1, ioctl 2 with its command, mmap 3 with its protection), the
+/// driver in `a2` and `a3`; `a1` is not read as a family.
+fn device_cases() -> Vec<(&'static str, SensorRecord, &'static str)> {
+    vec![
+        ("a tun write", device_rec(1, b"tun"), "device-tun"),
+        (
+            "a vhost-net ioctl",
+            device_rec(2 | 0xaf01 << 32, b"vhost_net"),
+            "device-vhost_net",
+        ),
+        (
+            "an RDMA mapping",
+            device_rec(3 | 3 << 32, b"ib_uverbs"),
+            "device-ib_uverbs",
+        ),
+        (
+            "an odd driver name",
+            device_rec(1, b"x y\n0123456789a"),
+            "device-x\\x20y\\x0a0123456789a",
+        ),
+    ]
+}
+
+/// A `K_SEND_UNHOOKED` record of a packet device's file (bn-1bh9): the
+/// call in `a1`, the driver's name, the device node as the object.
+fn device_rec(call: u64, driver: &[u8]) -> SensorRecord {
+    SensorRecord {
+        a1: call,
+        ret: 0,
+        mode: 0o020_600,
+        ..unhooked_rec(0, 0, 0, driver, 0, SensorRecord::SEND_DEVICE)
+    }
+}
+
 /// A send through no function the sensor hooks makes the run incomplete
 /// whatever it returned, naming the protocol, and is no effect to judge:
 /// the sensor saw the call, not where its bytes went. A send the sensor
@@ -4108,7 +4143,7 @@ fn unhooked_cases() -> Vec<(&'static str, SensorRecord, &'static str)> {
 /// as every byte from a record.
 #[test]
 fn a_send_through_no_hooked_function_is_incomplete_naming_its_protocol() {
-    for (case, r, name) in unhooked_cases() {
+    for (case, r, name) in unhooked_cases().into_iter().chain(device_cases()) {
         assert_eq!(unhooked_protocol(&r), name, "{case}");
         assert_eq!(effect_of(&r), Meaning::Note, "{case}");
         let v = verdict_of("unhooked", &run_of(&[r]));

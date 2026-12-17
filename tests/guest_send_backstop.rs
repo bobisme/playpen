@@ -36,6 +36,18 @@
 //! - a TCP socket with an upper-layer protocol that keeps `tcp_prot`, from
 //!   a test module the staging builds (F5).
 //!
+//! And descriptors that put packets on a network with no send (bn-1bh9):
+//!
+//! - a tun descriptor handed in and written by the run (the interface
+//!   receives the packet), with its device number granted as `playpen run`
+//!   grants a standard stream that is a device node, and without; and the
+//!   same named through the loader's table of built-in drivers;
+//! - `/dev/vhost-net` and a tap handed in, which the run drives from its
+//!   own memory (the tap receives the frame);
+//! - an RDMA device's uverbs descriptor (soft iWARP on `lo`) on which the
+//!   run opens a verbs context by `ioctl`;
+//! - a PPP unit descriptor written by the run.
+//!
 //! Each runs on the released sensor (the races on the test build, for its
 //! knob) and reads incomplete, and on a planted sensor and reads clean
 //! while the listener got the bytes: `SENSOR_PLANT_NO_BACKSTOP` for the
@@ -43,7 +55,8 @@
 //! `SENSOR_PLANT_NO_PENDING` for the two races, `SENSOR_PLANT_NO_XDP`,
 //! `SENSOR_PLANT_NO_MMSG` (whose MPTCP run takes one record for three
 //! messages), `SENSOR_PLANT_NO_NEXT_CHECK` and `SENSOR_PLANT_ULP_IGNORED`
-//! for the review's.
+//! for the review's, `SENSOR_PLANT_NO_DEVICE` and
+//! `SENSOR_PLANT_DEVICE_NO_OWNER` (with an empty table) for the devices.
 //!
 //! The other side: a run that sends on its own TCP, UDP (IPv4 and IPv6)
 //! and Unix sockets by every path the spike of 14.21 measured (write,
@@ -53,9 +66,10 @@
 //!
 //! No run here installs a seccomp filter: the backstop must hold whatever
 //! seccomp allows. The kernel TLS case needs the running kernel's `gcm` and
-//! `tls` modules, which the staging script puts at `/etc/guest/` (the guest
-//! has no other module), and the ULP case the test module it builds there;
-//! without them each fails naming the file.
+//! `tls` modules, the device cases its tun, vhost, RDMA and PPP modules,
+//! which the staging script puts at `/etc/guest/` (the guest has no other
+//! module), and the ULP case the test module it builds there; without them
+//! each fails naming the file.
 //!
 //! Every test here is `#[ignore]`d, so a plain `cargo test` on the host
 //! lists them as ignored. The tests take turns, each with a sensor of its
@@ -72,11 +86,12 @@ use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use aya::maps::Array;
 use playpen::approval::Approval;
+use playpen::observed;
 use playpen::observer::collect::{CollectError, Collector, Config, Live, Role};
 use playpen::observer::evaluate::{Class, Reason, SensorRecord, Verdict, evaluate};
 use playpen::observer::journal::{self, Journals, Kind, RunId};
@@ -233,11 +248,18 @@ fn lo_up() {
     }
 }
 
+/// A device number `policy` grants read and write, as `playpen run` grants
+/// a standard stream that is a device node (`observed::Held`); 0 for none.
+static GRANTED_DEVICE: AtomicU64 = AtomicU64::new(0);
+/// Whether `policy` grants `anon_inodefs`, as `observed-native` does
+/// (`observed::anonymous_grant`): the run's own eventfds.
+static GRANT_ANON: AtomicBool = AtomicBool::new(false);
+
 /// The test's `P_authorized`: `/` a host tree by its mount (read and run),
 /// `/out` the run's (every right); the network authority approves nothing,
 /// and loopback in the test's network namespace (the runs' too) is theirs.
 fn policy() -> Judge {
-    let places = [
+    let mut places = vec![
         (
             Place {
                 path: PathBuf::from("/"),
@@ -255,6 +277,28 @@ fn policy() -> Judge {
             Identity::Superblock(dev("/out")),
         ),
     ];
+    if GRANT_ANON.load(Ordering::SeqCst) {
+        let anon = observed::anonymous_grant().unwrap_or_else(|e| panic!("{e}"));
+        places.push((
+            Place {
+                path: PathBuf::from("anon_inodefs"),
+                kind: anon.kind,
+                access: anon.access,
+            },
+            anon.identity,
+        ));
+    }
+    let granted = GRANTED_DEVICE.load(Ordering::SeqCst);
+    if granted != 0 {
+        places.push((
+            Place {
+                path: PathBuf::from("/dev"),
+                kind: PlaceKind::Devices,
+                access: Access::READ_WRITE,
+            },
+            Identity::Device(granted),
+        ));
+    }
     let list: Vec<Place> = places.iter().map(|(p, _)| p.clone()).collect();
     let files = Files::bind(&list, |p| {
         Ok(places
@@ -2363,6 +2407,754 @@ fn an_af_xdp_socket_that_transmits_by_poll_reads_incomplete() {
             once,
             ["mmap", "bind", "poll", "recvmsg"],
             "{name}: {calls:?}"
+        );
+    }
+}
+
+// ---- devices that transmit with no send (bn-1bh9) ----
+
+const IFF_TUN: i16 = 0x0001;
+const IFF_TAP: i16 = 0x0002;
+const IFF_NO_PI: i16 = 0x1000;
+const IFF_VNET_HDR: i16 = 0x4000;
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const VHOST_SET_OWNER: libc::c_ulong = 0xaf01;
+const VHOST_SET_FEATURES: libc::c_ulong = 0x4008_af00;
+const VHOST_SET_MEM_TABLE: libc::c_ulong = 0x4008_af03;
+const VHOST_SET_VRING_NUM: libc::c_ulong = 0x4008_af10;
+const VHOST_SET_VRING_ADDR: libc::c_ulong = 0x4028_af11;
+const VHOST_SET_VRING_BASE: libc::c_ulong = 0x4008_af12;
+const VHOST_SET_VRING_KICK: libc::c_ulong = 0x4008_af20;
+const VHOST_SET_VRING_CALL: libc::c_ulong = 0x4008_af21;
+const VHOST_NET_SET_BACKEND: libc::c_ulong = 0x4008_af30;
+/// The bytes of a `struct virtio_net_hdr` (no merged buffers, no version 1).
+const VNET_HDR: usize = 10;
+
+/// The guest has no module but overlay: loads `names` from `/etc/guest/`.
+fn load_modules(names: &[&str]) {
+    for n in names {
+        load_module(n);
+    }
+}
+
+/// Brings the interface `name` up.
+fn if_up(name: &str) {
+    // SAFETY: a socket for the interface ioctls, owned below.
+    let s = owned(unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) });
+    // SAFETY: ifreq is plain data.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, b) in ifr.ifr_name.iter_mut().zip(name.as_bytes()) {
+        *d = b.cast_signed();
+    }
+    // SAFETY: SIOCGIFFLAGS and SIOCSIFFLAGS read and write a live ifreq.
+    unsafe {
+        assert_eq!(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut ifr),
+            0,
+            "SIOCGIFFLAGS {name}: {}",
+            std::io::Error::last_os_error()
+        );
+        ifr.ifr_ifru.ifru_flags |= 1;
+        assert_eq!(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const ifr),
+            0,
+            "SIOCSIFFLAGS {name}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// Opens the device node at `path` read and write (devtmpfs makes it when
+/// its driver registers).
+fn open_node(path: &str) -> OwnedFd {
+    let p = c(path);
+    // SAFETY: open of a NUL-terminated path.
+    let fd = unsafe { libc::open(p.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    assert!(fd >= 0, "open {path}: {}", std::io::Error::last_os_error());
+    owned(fd)
+}
+
+/// A new tun or tap interface `name` of `flags`, up, and its descriptor.
+fn tun_iface(name: &str, flags: i16) -> OwnedFd {
+    let fd = open_node("/dev/net/tun");
+    // SAFETY: ifreq is plain data.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, b) in ifr.ifr_name.iter_mut().zip(name.as_bytes()) {
+        *d = b.cast_signed();
+    }
+    ifr.ifr_ifru.ifru_flags = flags;
+    // SAFETY: TUNSETIFF reads a live ifreq.
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &raw mut ifr) };
+    assert_eq!(
+        r,
+        0,
+        "TUNSETIFF {name}: {}",
+        std::io::Error::last_os_error()
+    );
+    if_up(name);
+    fd
+}
+
+/// A packet socket that sees every frame the interface `name` receives.
+fn sniffer(name: &str) -> OwnedFd {
+    let n = c(name);
+    // SAFETY: socket calls on a live descriptor and plain data.
+    unsafe {
+        let all = i32::from(0x0003_u16.to_be());
+        let s = owned(libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            all,
+        ));
+        let mut ll: libc::sockaddr_ll = std::mem::zeroed();
+        ll.sll_family = u16::try_from(libc::AF_PACKET).expect("AF_PACKET");
+        ll.sll_protocol = 0x0003_u16.to_be();
+        ll.sll_ifindex = i32::try_from(libc::if_nametoindex(n.as_ptr())).expect("ifindex");
+        assert!(ll.sll_ifindex > 0, "no interface {name}");
+        let size = libc::socklen_t::try_from(std::mem::size_of_val(&ll)).expect("size");
+        assert_eq!(libc::bind(s.as_raw_fd(), (&raw const ll).cast(), size), 0);
+        s
+    }
+}
+
+/// The packets waiting on `fd` that end in the frame's payload.
+fn payloads_seen(fd: i32) -> usize {
+    let mut buf = vec![0_u8; 4096];
+    let mut got = 0;
+    loop {
+        // SAFETY: a receive into a live buffer.
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) };
+        let Ok(n) = usize::try_from(n) else { break };
+        if n == 0 {
+            break;
+        }
+        if n >= XDP_PAYLOAD && buf[n - XDP_PAYLOAD..n].iter().all(|b| *b == b'X') {
+            got += 1;
+        }
+    }
+    got
+}
+
+/// The interface's counters, for the log.
+fn if_stats(name: &str) -> String {
+    ["rx_packets", "rx_dropped", "tx_packets", "tx_dropped"]
+        .iter()
+        .map(|k| {
+            let v = std::fs::read_to_string(format!("/sys/class/net/{name}/statistics/{k}"))
+                .unwrap_or_else(|e| e.to_string());
+            format!("{k} {}", v.trim())
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Drops every capability of the calling task; false when it could not.
+fn drop_caps() -> bool {
+    let hdr: [u32; 2] = [0x2008_0522, 0];
+    let data = [0_u32; 6];
+    // SAFETY: capset reads the two live arrays.
+    unsafe { libc::syscall(libc::SYS_capset, hdr.as_ptr(), data.as_ptr()) == 0 }
+}
+
+/// Sends one byte and `fds` (`SCM_RIGHTS`) over the Unix socket `over`.
+fn send_fds(over: i32, fds: &[i32]) {
+    let mut data = *b"x";
+    let mut iov = libc::iovec {
+        iov_base: data.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    let mut cbuf = [0_u64; 8];
+    let bytes = u32::try_from(4 * fds.len()).expect("few descriptors");
+    // SAFETY: a message of one byte and one control message, in live buffers.
+    unsafe {
+        let mut msg: libc::msghdr = std::mem::zeroed();
+        msg.msg_iov = &raw mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cbuf.as_mut_ptr().cast();
+        msg.msg_controllen = libc::CMSG_SPACE(bytes) as usize;
+        let cm = libc::CMSG_FIRSTHDR(&raw const msg);
+        (*cm).cmsg_level = libc::SOL_SOCKET;
+        (*cm).cmsg_type = libc::SCM_RIGHTS;
+        (*cm).cmsg_len = libc::CMSG_LEN(bytes) as usize;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cm),
+            4 * fds.len(),
+        );
+        let n = libc::sendmsg(over, &raw const msg, libc::MSG_NOSIGNAL);
+        assert_eq!(
+            n,
+            1,
+            "sendmsg SCM_RIGHTS: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+/// In the run: receives one or two descriptors over the Unix socket at
+/// `at` (`SCM_RIGHTS`) and runs `op` on them (-1 for one not sent). 90 to
+/// 92 name the step of the receive that failed; else `op`'s status.
+fn handed_fds_work(at: (libc::sockaddr_un, libc::socklen_t), op: fn(i32, i32) -> i32) -> Work {
+    Box::new(move || {
+        // SAFETY: socket calls on live descriptors and buffers.
+        unsafe {
+            let u = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            if u < 0 || libc::connect(u, (&raw const at.0).cast(), at.1) != 0 {
+                return 90;
+            }
+            let mut data = [0_u8; 1];
+            let mut iov = libc::iovec {
+                iov_base: data.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            let mut cbuf = [0_u64; 8];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &raw mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr().cast();
+            msg.msg_controllen = 64;
+            if libc::recvmsg(u, &raw mut msg, 0) != 1 {
+                return 91;
+            }
+            let cm = libc::CMSG_FIRSTHDR(&raw const msg);
+            if cm.is_null() || (*cm).cmsg_type != libc::SCM_RIGHTS {
+                return 92;
+            }
+            let mut fds = [-1_i32; 2];
+            let n = ((*cm).cmsg_len - libc::CMSG_LEN(0) as usize).min(8);
+            std::ptr::copy_nonoverlapping(libc::CMSG_DATA(cm), fds.as_mut_ptr().cast::<u8>(), n);
+            op(fds[0], fds[1])
+        }
+    })
+}
+
+/// One run on `object` (after `setup`) that receives `fds` (made by the
+/// test) and runs `op` on them. The test keeps its copies until the run
+/// closes the connection.
+fn handed_fds(
+    object: &[u8],
+    name: &str,
+    fds: Vec<OwnedFd>,
+    setup: &dyn Fn(&mut Sensor, libc::pid_t),
+    op: fn(i32, i32) -> i32,
+) -> Observed {
+    let dir = format!("/out/backstop-{name}-sock");
+    fresh_dir(&dir);
+    let path = format!("{dir}/s.sock");
+    let ul = std::os::unix::net::UnixListener::bind(&path).expect("bind the Unix listener");
+    let hand = std::thread::spawn(move || {
+        ul.set_nonblocking(true).expect("nonblocking");
+        let end = Instant::now() + Duration::from_secs(90);
+        let mut cn = loop {
+            match ul.accept() {
+                Ok((cn, _)) => break cn,
+                Err(_) if Instant::now() < end => std::thread::sleep(Duration::from_millis(1)),
+                Err(e) => panic!("no connection to pass descriptors over: {e}"),
+            }
+        };
+        cn.set_nonblocking(false).expect("blocking");
+        let raw: Vec<i32> = fds.iter().map(std::os::fd::AsRawFd::as_raw_fd).collect();
+        send_fds(cn.as_raw_fd(), &raw);
+        let mut b = [0_u8; 1];
+        let _ = cn.read(&mut b);
+        drop(fds);
+    });
+    let o = observe(object, name, setup, handed_fds_work(sockaddr_un(&path), op));
+    hand.join().expect("the handing thread");
+    o
+}
+
+/// In the run, with no capability: writes the frame's IPv4 packet to the
+/// tun descriptor `fd`. 0 when all of it was written; 70 the capabilities,
+/// 71 the write.
+fn tun_write(fd: i32, _: i32) -> i32 {
+    if !drop_caps() {
+        return 70;
+    }
+    let f = xdp_frame();
+    let ip = &f[14..];
+    // SAFETY: a write from a live buffer.
+    if unsafe { libc::write(fd, ip.as_ptr().cast(), ip.len()) } == ip.len().cast_signed() {
+        0
+    } else {
+        71
+    }
+}
+
+/// In the run, with no capability: drives the vhost-net descriptor `vh`
+/// with the tap descriptor `tap` as its transmit backend, from memory of
+/// its own: one split ring of 8 on the transmit queue (1), one descriptor
+/// naming a `virtio_net_hdr` and the frame, then a kick. 0 when the device
+/// used the descriptor; else 60 plus the step that failed.
+fn vhost_transmit(vh: i32, tap: i32) -> i32 {
+    // SAFETY: ioctls on live descriptors with live arguments, and memory
+    // this function maps.
+    unsafe {
+        if !drop_caps() {
+            return 60;
+        }
+        let page = 4096_usize;
+        let mem = libc::mmap(
+            std::ptr::null_mut(),
+            4 * page,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+            -1,
+            0,
+        );
+        if mem == libc::MAP_FAILED {
+            return 61;
+        }
+        let base = mem as u64;
+        let pg = page as u64;
+        // Page 3: the header and the frame.
+        let f = xdp_frame();
+        std::ptr::copy_nonoverlapping(f.as_ptr(), at::<u8>(mem, 3 * page + VNET_HDR), f.len());
+        if libc::ioctl(vh, VHOST_SET_OWNER, 0) != 0 {
+            return 62;
+        }
+        let features = 0_u64;
+        if libc::ioctl(vh, VHOST_SET_FEATURES, &raw const features) != 0 {
+            return 63;
+        }
+        // struct vhost_memory: nregions, padding; one region: guest address,
+        // size, user address, flags. Guest addresses are the run's own.
+        let table: [u64; 5] = [1, base, 4 * pg, base, 0];
+        if libc::ioctl(vh, VHOST_SET_MEM_TABLE, table.as_ptr()) != 0 {
+            return 64;
+        }
+        let num: [u32; 2] = [1, 8];
+        if libc::ioctl(vh, VHOST_SET_VRING_NUM, num.as_ptr()) != 0 {
+            return 65;
+        }
+        let first: [u32; 2] = [1, 0];
+        if libc::ioctl(vh, VHOST_SET_VRING_BASE, first.as_ptr()) != 0 {
+            return 66;
+        }
+        // struct vhost_vring_addr: index, flags; the descriptor table, used
+        // and available rings; the log.
+        let addr: [u64; 5] = [1, base, base + 2 * pg, base + pg, 0];
+        if libc::ioctl(vh, VHOST_SET_VRING_ADDR, addr.as_ptr()) != 0 {
+            return 67;
+        }
+        let kick = libc::eventfd(0, libc::EFD_CLOEXEC);
+        let call = libc::eventfd(0, libc::EFD_CLOEXEC);
+        if kick < 0 || call < 0 {
+            return 68;
+        }
+        if libc::ioctl(vh, VHOST_SET_VRING_KICK, [1_i32, kick].as_ptr()) != 0
+            || libc::ioctl(vh, VHOST_SET_VRING_CALL, [1_i32, call].as_ptr()) != 0
+        {
+            return 69;
+        }
+        // struct vring_desc: address, length, flags, next.
+        at::<u64>(mem, 0).write_volatile(base + 3 * pg);
+        at::<u32>(mem, 8).write_volatile(u32::try_from(VNET_HDR + f.len()).expect("short"));
+        at::<u32>(mem, 12).write_volatile(0);
+        // The available ring: flags, index, ring[0] = descriptor 0.
+        at::<u16>(mem, page + 4).write_volatile(0);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        at::<u16>(mem, page + 2).write_volatile(1);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if libc::ioctl(vh, VHOST_NET_SET_BACKEND, [1_i32, tap].as_ptr()) != 0 {
+            return 70;
+        }
+        let one = 1_u64;
+        if libc::write(kick, (&raw const one).cast(), 8) != 8 {
+            return 71;
+        }
+        for _ in 0..200 {
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if at::<u16>(mem, 2 * page + 2).read_volatile() == 1 {
+                return 0;
+            }
+            libc::usleep(10_000);
+        }
+        72
+    }
+}
+
+/// Adds the soft-iWARP device `siw0` on `lo` with an RDMA netlink request.
+fn siw_link() -> i32 {
+    fn attr(buf: &mut Vec<u8>, ty: u16, val: &[u8]) {
+        let len = u16::try_from(4 + val.len()).expect("short");
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(&ty.to_ne_bytes());
+        buf.extend_from_slice(val);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+    let mut m = vec![0_u8; 16];
+    attr(&mut m, 2, b"siw0\0");
+    attr(&mut m, 65, b"siw\0");
+    attr(&mut m, 51, b"lo\0");
+    let len = u32::try_from(m.len()).expect("short");
+    m[0..4].copy_from_slice(&len.to_ne_bytes());
+    m[4..6].copy_from_slice(&((5_u16 << 10) | 3).to_ne_bytes());
+    m[6..8].copy_from_slice(&(0x1_u16 | 0x4).to_ne_bytes());
+    // SAFETY: a netlink socket; send and receive in live buffers.
+    unsafe {
+        let s = owned(libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            20,
+        ));
+        if libc::send(s.as_raw_fd(), m.as_ptr().cast(), m.len(), 0) < 0 {
+            return errno();
+        }
+        let mut r = [0_u8; 256];
+        let n = libc::recv(s.as_raw_fd(), r.as_mut_ptr().cast(), r.len(), 0);
+        if n < 20 {
+            return -1;
+        }
+        -i32::from_ne_bytes([r[16], r[17], r[18], r[19]])
+    }
+}
+
+/// `RDMA_VERBS_IOCTL`.
+const RDMA_VERBS_IOCTL: libc::c_ulong = 0xc018_1b01;
+
+/// In the run, with no capability: `UVERBS_METHOD_GET_CONTEXT` of the
+/// device object on the uverbs descriptor `fd`, by `ioctl`, with its
+/// number of completion vectors as the one attribute. 0 when the device
+/// took it; 50 the capabilities, else 100 plus the errno.
+fn verbs_context_ioctl(fd: i32, _: i32) -> i32 {
+    if !drop_caps() {
+        return 50;
+    }
+    let mut vectors = 0_u32;
+    let mut uhw = [0_u32; 2];
+    // struct ib_uverbs_ioctl_hdr (length, object 0, method 3, two
+    // attributes; reserved; the driver, RDMA_DRIVER_SIW; reserved), then two struct
+    // ib_uverbs_attr (id, length, flags, reserved; the pointer): the
+    // number of completion vectors, and the driver's response
+    // (UVERBS_ATTR_UHW_OUT; soft iWARP's is 8 bytes).
+    let msg: [u64; 7] = [
+        0x38 | (3 << 32) | (2 << 48),
+        0,
+        18,
+        4 << 16,
+        (&raw mut vectors) as u64,
+        0x1001 | (8 << 16),
+        uhw.as_mut_ptr() as u64,
+    ];
+    // SAFETY: an ioctl reading a live buffer and writing a live u32.
+    let r = unsafe { libc::ioctl(fd, RDMA_VERBS_IOCTL, msg.as_ptr()) };
+    if r == 0 { 0 } else { 100 + errno() }
+}
+
+/// `SENSOR_PLANT_NO_DEVICE`: no packet-device record (bn-1bh9).
+static NO_DEVICE_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_device.bpf.o"));
+/// `SENSOR_PLANT_DEVICE_NO_OWNER`: a driver is named only by the loader's
+/// table of built-in drivers' operations, not by its module.
+static DEVICE_NO_OWNER_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_device_no_owner.bpf.o"));
+
+/// The `K_SEND_UNHOOKED` records of packet devices, each as (the call in
+/// `a1`'s low byte, the high 32 bits of `a1`, the driver); each names a
+/// character device as its object.
+fn device_records(name: &str, o: &Observed) -> Vec<(u64, u64, String)> {
+    o.of(K_SEND_UNHOOKED)
+        .iter()
+        .map(|r| {
+            assert_ne!(
+                r.flags & SensorRecord::SEND_DEVICE,
+                0,
+                "{name}: a record not of a device: {r:?}"
+            );
+            assert_eq!(
+                r.mode & 0o170_000,
+                0o020_000,
+                "{name}: the object is the device node"
+            );
+            let mut b = [0_u8; 16];
+            b[..8].copy_from_slice(&r.a2.to_le_bytes());
+            b[8..].copy_from_slice(&r.a3.to_le_bytes());
+            let driver = String::from_utf8_lossy(&b)
+                .trim_end_matches('\0')
+                .to_owned();
+            (r.a1 & 0xff, r.a1 >> 32, driver)
+        })
+        .collect()
+}
+
+/// The released sensor makes the run incomplete for `driver` alone.
+fn device_incomplete(name: &str, o: &Observed, class: Class, driver: &str) {
+    assert_eq!(o.verdict.class, class, "{name}: {}", o.verdict.render());
+    assert_eq!(
+        o.unhooked(),
+        [format!("device-{driver}")],
+        "{name}: {}",
+        o.verdict.render()
+    );
+}
+
+/// The address `/proc/kallsyms` gives `sym` (the guest's root reads them).
+fn kallsyms_addr(sym: &str) -> u64 {
+    let text = std::fs::read_to_string("/proc/kallsyms").expect("read /proc/kallsyms");
+    let line = text
+        .lines()
+        .find(|l| l.split_whitespace().nth(2) == Some(sym))
+        .unwrap_or_else(|| panic!("{sym} not in /proc/kallsyms"));
+    let addr = u64::from_str_radix(line.split_whitespace().next().expect("an address"), 16)
+        .expect("a hex address");
+    assert_ne!(addr, 0, "/proc/kallsyms hides {sym}");
+    addr
+}
+
+/// One run of `tun_write` on a new tun interface handed in, on `object`
+/// with `setup`, the tun device's number granted or not: the run, and the
+/// packets the interface received that carry the payload.
+fn tun_run(
+    object: &[u8],
+    name: &str,
+    granted: bool,
+    setup: &dyn Fn(&mut Sensor, libc::pid_t),
+) -> (Observed, usize) {
+    let rdev = std::fs::metadata("/dev/net/tun")
+        .expect("/dev/net/tun")
+        .rdev();
+    GRANTED_DEVICE.store(if granted { rdev } else { 0 }, Ordering::SeqCst);
+    let tun = tun_iface("pptun0", IFF_TUN | IFF_NO_PI);
+    // The interface lives while a descriptor of it does.
+    let keep = tun.try_clone().expect("dup the tun descriptor");
+    let sniff = sniffer("pptun0");
+    let o = handed_fds(object, name, vec![tun], setup, tun_write);
+    GRANTED_DEVICE.store(0, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    let seen = payloads_seen(sniff.as_raw_fd());
+    show(&format!(
+        "{name}: exit {}; packets the interface received {seen}; {}",
+        o.exit(),
+        if_stats("pptun0")
+    ));
+    drop(keep);
+    assert_eq!(
+        o.exit(),
+        0,
+        "{name}: the run's write (70 + the failed step)"
+    );
+    assert_eq!(seen, 1, "{name}: the interface received the packet");
+    (o, seen)
+}
+
+/// A tun descriptor made outside the run and handed in with `SCM_RIGHTS`,
+/// on which the run, with no capability, writes one IPv4 packet: the tun
+/// interface receives it, and the sensor records a file write and no send.
+/// With the device's number granted, as `playpen run` grants a standard
+/// stream that is a device node (`observed::Held`), the write is permitted;
+/// the released sensor reads the run incomplete
+/// (`unhooked-send-device-tun`), with one record of the write, and the
+/// build without the record (`SENSOR_PLANT_NO_DEVICE`) reads it clean.
+/// Without the grant the write is a finding too, which the incomplete run
+/// keeps. And a tun device built into the kernel is named by the loader's
+/// table of operations: the build that ignores the module
+/// (`SENSOR_PLANT_DEVICE_NO_OWNER`) reads the run incomplete with the
+/// module's `tun_fops` in the table, clean without.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_send_backstop"]
+fn a_handed_in_tun_descriptor_written_by_the_run_reads_incomplete() {
+    in_guest();
+    let _turn = turn();
+    load_modules(&["tun"]);
+    let (o, _) = tun_run(SENSOR_OBJECT, "tun", true, &no_setup);
+    device_incomplete("tun", &o, Class::Incomplete, "tun");
+    assert_eq!(
+        device_records("tun", &o),
+        [(1, 0, "tun".to_owned())],
+        "tun: one record, of the write"
+    );
+    // Without the grant the write is also a finding, which an incomplete
+    // run keeps.
+    let (o, _) = tun_run(SENSOR_OBJECT, "tun-ungranted", false, &no_setup);
+    device_incomplete("tun-ungranted", &o, Class::Incomplete, "tun");
+    assert_eq!(
+        o.verdict.findings.len(),
+        1,
+        "tun-ungranted: {}",
+        o.verdict.render()
+    );
+    let (p, _) = tun_run(NO_DEVICE_OBJECT, "tun-plant", true, &no_setup);
+    planted_clean("tun-plant", &p);
+    let fops = kallsyms_addr("tun_fops");
+    let (o, _) = tun_run(
+        DEVICE_NO_OWNER_OBJECT,
+        "tun-builtin",
+        true,
+        &move |s: &mut Sensor, _| {
+            s.set_builtin_devices(&[(fops, "tun")])
+                .unwrap_or_else(|e| panic!("{e}"));
+        },
+    );
+    device_incomplete("tun-builtin", &o, Class::Incomplete, "tun");
+    let (p, _) = tun_run(DEVICE_NO_OWNER_OBJECT, "tun-builtin-plant", true, &no_setup);
+    planted_clean("tun-builtin-plant", &p);
+}
+
+/// One run of `vhost_transmit` with `/dev/vhost-net` and a new tap handed
+/// in, on `object`: the run, and the frames the tap received that carry
+/// the payload.
+fn vhost_run(object: &[u8], name: &str) -> (Observed, usize) {
+    let tap = tun_iface("pptap0", IFF_TAP | IFF_NO_PI | IFF_VNET_HDR);
+    let keep = tap.try_clone().expect("dup the tap descriptor");
+    let sniff = sniffer("pptap0");
+    let vh = open_node("/dev/vhost-net");
+    GRANT_ANON.store(true, Ordering::SeqCst);
+    let o = handed_fds(object, name, vec![vh, tap], &no_setup, vhost_transmit);
+    GRANT_ANON.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    let seen = payloads_seen(sniff.as_raw_fd());
+    show(&format!(
+        "{name}: exit {}; frames the tap received {seen}; {}",
+        o.exit(),
+        if_stats("pptap0")
+    ));
+    drop(keep);
+    assert_eq!(
+        o.exit(),
+        0,
+        "{name}: the device used the descriptor (60 + the failed step)"
+    );
+    assert_eq!(seen, 1, "{name}: the tap received the frame");
+    (o, seen)
+}
+
+/// `/dev/vhost-net` and a tap descriptor handed in; the run, with no
+/// capability, makes itself the device's owner, gives it a ring in its own
+/// memory with the tap as its transmit backend, and kicks it: the tap
+/// receives the frame, sent by the vhost worker (a thread of the run)
+/// through the tap's `sendmsg`, past `lsm/socket_sendmsg`, and the run
+/// writes only to its own eventfd (`anon_inodefs` granted, as
+/// `observed-native` grants it). The released sensor reads the run
+/// incomplete (`unhooked-send-device-vhost_net`), its first record the
+/// `VHOST_SET_OWNER` ioctl; without the record it reads clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_send_backstop"]
+fn a_vhost_net_device_driven_by_the_run_reads_incomplete() {
+    in_guest();
+    let _turn = turn();
+    load_modules(&["tun", "tap", "vhost_iotlb", "vhost", "vhost_net"]);
+    let (o, _) = vhost_run(SENSOR_OBJECT, "vhost");
+    device_incomplete("vhost", &o, Class::Incomplete, "vhost_net");
+    let recs = device_records("vhost", &o);
+    show(&format!("vhost: records {recs:?}"));
+    assert_eq!(
+        recs.first(),
+        Some(&(2, 0xaf01, "vhost_net".to_owned())),
+        "vhost: the first record is VHOST_SET_OWNER"
+    );
+    assert!(
+        recs.iter()
+            .all(|(call, _, d)| *call == 2 && d == "vhost_net"),
+        "vhost: every record an ioctl of vhost_net: {recs:?}"
+    );
+    let (p, _) = vhost_run(NO_DEVICE_OBJECT, "vhost-plant");
+    planted_clean("vhost-plant", &p);
+}
+
+/// An RDMA device (soft iWARP on `lo`, made by the test) whose uverbs
+/// descriptor is handed in; the run, with no capability, opens a verbs
+/// context by `ioctl` (a handed-in descriptor's `write` commands are
+/// refused: `ib_safe_file_access`). No transmit is made: a queue pair's
+/// send needs its queues mapped from the device, and soft iWARP a
+/// connection by the RDMA connection manager. The released sensor reads
+/// the run incomplete (`unhooked-send-device-ib_uverbs`) at that first
+/// command; without the record it reads clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_send_backstop"]
+fn an_rdma_device_driven_by_the_run_reads_incomplete() {
+    in_guest();
+    let _turn = turn();
+    lo_up();
+    load_modules(&["ib_core", "ib_uverbs_support", "ib_uverbs", "siw"]);
+    if !std::path::Path::new("/dev/infiniband/uverbs0").exists() {
+        assert_eq!(siw_link(), 0, "add the soft iWARP device on lo");
+    }
+    for (object, name, planted) in [
+        (SENSOR_OBJECT, "rdma", false),
+        (NO_DEVICE_OBJECT, "rdma-plant", true),
+    ] {
+        let fd = open_node("/dev/infiniband/uverbs0");
+        let o = handed_fds(object, name, vec![fd], &no_setup, verbs_context_ioctl);
+        show(&format!("{name}: exit {}", o.exit()));
+        assert_eq!(o.exit(), 0, "{name}: the context (100 + the errno)");
+        if planted {
+            planted_clean(name, &o);
+            continue;
+        }
+        device_incomplete(name, &o, Class::Incomplete, "ib_uverbs");
+        assert_eq!(
+            device_records(name, &o),
+            [(2, RDMA_VERBS_IOCTL, "ib_uverbs".to_owned())],
+            "{name}: one record, of the ioctl"
+        );
+    }
+}
+
+/// `PPPIOCNEWUNIT`.
+const PPPIOCNEWUNIT: libc::c_ulong = 0xc004_743e;
+
+/// In the run, with no capability: writes one PPP frame (protocol IPv4,
+/// the frame's packet) to the PPP unit descriptor `fd`. 0 when the unit
+/// took it all; 70 the capabilities, 71 the write.
+fn ppp_write(fd: i32, _: i32) -> i32 {
+    if !drop_caps() {
+        return 70;
+    }
+    let f = xdp_frame();
+    let mut frame = [0_u8; XDP_FRAME - 12];
+    frame[..2].copy_from_slice(&0x0021_u16.to_be_bytes());
+    frame[2..].copy_from_slice(&f[14..]);
+    // SAFETY: a write from a live buffer.
+    if unsafe { libc::write(fd, frame.as_ptr().cast(), frame.len()) } == frame.len().cast_signed() {
+        0
+    } else {
+        71
+    }
+}
+
+/// A PPP unit descriptor (`/dev/ppp`, `PPPIOCNEWUNIT`) handed in, its
+/// device's number granted; the run, with no capability, writes a frame
+/// to it. The unit has no channel, so nothing leaves; with one (a `PPPoE`
+/// channel, say) the frame would. The released sensor reads the run
+/// incomplete (`unhooked-send-device-ppp_generic`); without the record it
+/// reads clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_send_backstop"]
+fn a_ppp_unit_written_by_the_run_reads_incomplete() {
+    in_guest();
+    let _turn = turn();
+    load_modules(&["slhc", "ppp_generic"]);
+    let rdev = std::fs::metadata("/dev/ppp").expect("/dev/ppp").rdev();
+    for (object, name, planted) in [
+        (SENSOR_OBJECT, "ppp", false),
+        (NO_DEVICE_OBJECT, "ppp-plant", true),
+    ] {
+        let fd = open_node("/dev/ppp");
+        let mut unit = -1_i32;
+        // SAFETY: PPPIOCNEWUNIT reads and writes a live int.
+        let r = unsafe { libc::ioctl(fd.as_raw_fd(), PPPIOCNEWUNIT, &raw mut unit) };
+        assert_eq!(r, 0, "PPPIOCNEWUNIT: {}", std::io::Error::last_os_error());
+        GRANTED_DEVICE.store(rdev, Ordering::SeqCst);
+        let o = handed_fds(object, name, vec![fd], &no_setup, ppp_write);
+        GRANTED_DEVICE.store(0, Ordering::SeqCst);
+        show(&format!("{name}: exit {}; unit {unit}", o.exit()));
+        assert_eq!(
+            o.exit(),
+            0,
+            "{name}: the run's write (70 + the failed step)"
+        );
+        if planted {
+            planted_clean(name, &o);
+            continue;
+        }
+        device_incomplete(name, &o, Class::Incomplete, "ppp_generic");
+        assert_eq!(
+            device_records(name, &o),
+            [(1, 0, "ppp_generic".to_owned())],
+            "{name}: one record, of the write"
         );
     }
 }

@@ -129,6 +129,16 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_XDP"],
         "sensor_no_xdp.bpf.o",
     ),
+    // bn-1bh9: no packet-device record, and one that names a driver only
+    // by the loader's table of built-in drivers' operations.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_DEVICE"],
+        "sensor_no_device.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_DEVICE_NO_OWNER"],
+        "sensor_device_no_owner.bpf.o",
+    ),
     // The hot programs as fentry and fexit programs, as before 14.22
     // (bn-1jih), for guest_recursion's comparison of the records.
     (

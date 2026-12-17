@@ -386,6 +386,14 @@ ovl=/usr/lib/modules/$(uname -r)/kernel/fs/overlayfs/overlay.ko.zst
 if [ -r "$ovl" ] && command -v zstd > /dev/null; then
 	zstd -dq -o "$R/etc/guest/overlay.ko" -- "$ovl" || die "cannot decompress $ovl"
 fi
+# The running kernel's modules.builtin, at its path: the sensor's load reads it to know which packet drivers are
+# built into the kernel (bn-1bh9), and fails without it. A guest booted from another kernel image looks for its
+# own release's file, and a test that loads the sensor fails naming it.
+mb=/usr/lib/modules/$(uname -r)/modules.builtin
+if [ -r "$mb" ]; then
+	mkdir -p -- "$R/usr/lib/modules/$(uname -r)"
+	put "$mb" "$R$mb"
+fi
 stage=$HERE/stage/${name%-*}.sh
 if [ -f "$stage" ]; then
 	# shellcheck source=/dev/null

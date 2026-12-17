@@ -204,7 +204,10 @@
 //!   message of `sendmmsg` too, at the entry of `____sys_sendmsg`), for a
 //!   send it let through as TCP or UDP that reached none of them
 //!   (`SEND_UNREACHED`), and for a bind, ring mapping, poll or receive on
-//!   an `AF_XDP` socket, which transmits with no send. It makes the run incomplete
+//!   an `AF_XDP` socket, which transmits with no send; and for a write,
+//!   ioctl or mapping by a run task of a file of a driver that puts
+//!   packets on a network with no send (`SEND_DEVICE`, bn-1bh9: a tun or
+//!   tap descriptor, `/dev/vhost-net`, an RDMA device). It makes the run incomplete
 //!   (`unhooked-send-<protocol>`, [`unhooked_protocol`]) whatever the send
 //!   returned, and is not otherwise judged: no record holds where its
 //!   bytes went.
@@ -652,6 +655,10 @@ impl SensorRecord {
     /// let through as hooked that reached no hooked function
     /// (`R_SEND_UNREACHED`, bn-sfo4).
     pub const SEND_UNREACHED: u32 = 0x200_0000;
+    /// The `flags` bit of a `K_SEND_UNHOOKED` record for a run task's
+    /// write, ioctl or mapping of a packet device's file (`R_SEND_DEVICE`,
+    /// bn-1bh9): `a2` and `a3` name the driver, `a1` the call.
+    pub const SEND_DEVICE: u32 = 0x400_0000;
 
     /// Whether the call was a stacked filesystem's own.
     #[must_use]
@@ -905,7 +912,9 @@ const fn udp_unqualified(r: &SensorRecord) -> Option<&'static str> {
 /// `tcp-replaced` or `udp-replaced` for a TCP or UDP socket whose send
 /// functions are not the kernel's own (a sockmap's); `-unreached` after
 /// the name for a send the sensor let through as hooked that reached no
-/// hooked function. The upper-layer protocol's name is escaped.
+/// hooked function. The upper-layer protocol's name is escaped. A packet
+/// device's record (`SEND_DEVICE`) names its driver, escaped: `device-tun`,
+/// `device-vhost_net`, `device-ib_uverbs`, ….
 #[must_use]
 pub fn unhooked_protocol(r: &SensorRecord) -> String {
     let family = r.a1 & 0xffff;
@@ -915,6 +924,9 @@ pub fn unhooked_protocol(r: &SensorRecord) -> String {
     ulp[..8].copy_from_slice(&r.a2.to_le_bytes());
     ulp[8..].copy_from_slice(&r.a3.to_le_bytes());
     let ulp = &ulp[..ulp.iter().position(|&b| b == 0).unwrap_or(ulp.len())];
+    if r.flags & SensorRecord::SEND_DEVICE != 0 {
+        return format!("device-{}", escape(ulp));
+    }
     let unreached = r.flags & SensorRecord::SEND_UNREACHED != 0;
     let name = match (family, ty, protocol) {
         (2 | 10, 1, 6) if !ulp.is_empty() => format!("tcp-ulp-{}", escape(ulp)),

@@ -54,6 +54,7 @@ const MAPS: &[&str] = &[
     "kargs",
     "kseq",
     "send_sk",
+    "dev_builtin",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not
