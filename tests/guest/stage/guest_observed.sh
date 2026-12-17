@@ -45,3 +45,19 @@ mkdir -p "$R/etc/apparmor"
 [ ! -f /etc/apparmor/parser.conf ] || put /etc/apparmor/parser.conf "$R/etc/apparmor/parser.conf"
 mkdir -p "$R/etc/guest/apparmor"
 put "$HERE_OBSERVED/../../../packaging/apparmor/playpen" "$R/etc/guest/apparmor/playpen"
+# The packet drivers' modules (bn-1zpi), decompressed, in /etc/guest/pkt/, in load order in
+# /etc/guest/pkt/order: the test loads them, makes a tun interface whose descriptor it gives `playpen run`
+# as a standard stream, and checks that every name src/packet_device.rs refuses by is what the running
+# kernel registers.
+mkdir -p "$R/etc/guest/pkt"
+for m in tun tap macvlan macvtap ipvlan ipvtap vhost_iotlb vhost vhost_net vdpa irqbypass vhost_vdpa vsock \
+	vmw_vsock_virtio_transport_common vhost_vsock slhc ppp_generic ib_core ib_uverbs_support ib_uverbs ib_umad \
+	iw_cm ib_cm rdma_cm rdma_ucm uio iommufd vfio; do
+	src=$(modinfo -k "$(uname -r)" -n "$m") || die "guest_observed: no module $m for $(uname -r)"
+	case $src in
+	*.ko.zst) zstd -dq -o "$R/etc/guest/pkt/$m.ko" -- "$src" || die "cannot decompress $src" ;;
+	*.ko) put "$src" "$R/etc/guest/pkt/$m.ko" ;;
+	*) die "guest_observed: module $m is $src, neither .ko nor .ko.zst" ;;
+	esac
+	printf '%s\n' "$m" >> "$R/etc/guest/pkt/order"
+done

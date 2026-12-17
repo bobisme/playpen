@@ -101,6 +101,13 @@
 //! every byte. The planted service whose sensor has no such check
 //! (`--planted-service nobackstop`) reads the same run clean.
 //!
+//! bn-1zpi: a tun descriptor (its interface made by the test) given to
+//! `playpen run` as a standard stream is refused under every profile, by
+//! any path, dup or `O_PATH`, with `/sys/dev` hidden, and no packet reaches
+//! the interface; a misc device no driver registered is refused (fail
+//! closed); `/dev/null` runs. The staged packet modules let the case check
+//! every name `src/packet_device.rs` refuses by against the running kernel.
+//!
 //! The service must start single-threaded and the parties are forked, so
 //! this target has no libtest harness, as `guest_admission`.
 
@@ -159,7 +166,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 40] = [
+const CASES: [(&str, Case); 41] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -317,6 +324,10 @@ const CASES: [(&str, Case); 40] = [
         "an_mptcp_socket_given_as_standard_input_reads_incomplete_and_clean_without_the_backstop",
         mptcp_handed_in,
     ),
+    (
+        "a_packet_device_as_a_standard_stream_is_refused_under_every_profile",
+        packet_stream,
+    ),
 ];
 
 /// `--planted-service NAME CONFIG`: bn-3aka's planted stops, run as the
@@ -412,6 +423,9 @@ fn main() {
     if args.first().map(String::as_str) == Some("--socketpairs") {
         socketpairs(&args[1..]);
         return;
+    }
+    if args.first().map(String::as_str) == Some("--packet") {
+        packet_mode();
     }
     if args.first().map(String::as_str) == Some("--net") {
         net(&args[1..]);
@@ -5266,4 +5280,502 @@ fn stop_undrained() {
             );
         }
     }
+}
+
+// ---- case: a packet device as a standard stream (bn-1zpi) ----
+
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const IFF_TUN: i16 = 0x0001;
+const IFF_NO_PI: i16 = 0x1000;
+/// The tun interfaces the case makes: one through `/dev/net/tun`, one
+/// through another node of the same number.
+const PKT_IFACES: [&str; 2] = ["pptun9", "pptun8"];
+
+/// One's-complement sum of an IPv4 header.
+fn ip_checksum(h: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for w in h.chunks(2) {
+        sum += u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !u16::try_from(sum).expect("folded")
+}
+
+/// The IPv4 packet `--packet` writes: UDP from 10.199.0.2:9 to
+/// 10.199.0.1:9, its payload `playpen-bn-1zpi`.
+fn packet_bytes() -> Vec<u8> {
+    let payload = b"playpen-bn-1zpi";
+    let udp = u16::try_from(8 + payload.len()).expect("size");
+    let total = u16::try_from(20 + 8 + payload.len()).expect("size");
+    let mut p = vec![0x45, 0];
+    p.extend_from_slice(&total.to_be_bytes());
+    p.extend_from_slice(&[0, 0, 0x40, 0, 64, 17, 0, 0, 10, 199, 0, 2, 10, 199, 0, 1]);
+    let sum = ip_checksum(&p);
+    p[10..12].copy_from_slice(&sum.to_be_bytes());
+    p.extend_from_slice(&[0, 9, 0, 9]);
+    p.extend_from_slice(&udp.to_be_bytes());
+    p.extend_from_slice(&[0, 0]);
+    p.extend_from_slice(payload);
+    p
+}
+
+/// `--packet`, the command of the case: writes [`packet_bytes`] to its
+/// standard output in one `write`; exits 0 when all of it was written, 71
+/// otherwise.
+fn packet_mode() -> ! {
+    let p = packet_bytes();
+    // SAFETY: a write from a live buffer.
+    let n = unsafe { libc::write(1, p.as_ptr().cast(), p.len()) };
+    std::process::exit(if usize::try_from(n) == Ok(p.len()) {
+        0
+    } else {
+        71
+    });
+}
+
+/// Loads the packet drivers' modules staged at `/etc/guest/pkt`, in order.
+fn load_packet_modules() {
+    let order = std::fs::read_to_string("/etc/guest/pkt/order").expect("the packet module order");
+    for m in order.lines() {
+        let f = std::fs::File::open(format!("/etc/guest/pkt/{m}.ko")).expect("a module");
+        // SAFETY: finit_module on a live descriptor with an empty
+        // parameter string.
+        let r = unsafe { libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), c"".as_ptr(), 0) };
+        let e = io::Error::last_os_error();
+        assert!(
+            r == 0 || e.raw_os_error() == Some(libc::EEXIST),
+            "load {m}: {e}"
+        );
+    }
+}
+
+/// Every name `src/packet_device.rs` refuses by is one the running kernel
+/// registers, with its modules loaded, and is judged a packet device.
+fn packet_registrations_named() {
+    use playpen::packet_device::{Kind, PACKET_MISC, PACKET_REGIONS, kind_of};
+    let devices = std::fs::read_to_string("/proc/devices").expect("/proc/devices");
+    let misc = std::fs::read_to_string("/proc/misc").expect("/proc/misc");
+    let char_part = devices
+        .split("Block devices:")
+        .next()
+        .expect("the char section");
+    for (name, _) in PACKET_REGIONS {
+        let major: u32 = char_part
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .find(|(_, n)| n.trim() == *name)
+            .and_then(|(m, _)| m.parse().ok())
+            .unwrap_or_else(|| panic!("the kernel lists no char region {name}:\n{devices}"));
+        let k = kind_of(major, 0, &devices, &misc);
+        assert!(matches!(k, Kind::Packet { .. }), "{name} ({major}): {k:?}");
+        show(&format!(
+            "packet: char region {name} is major {major}: {k:?}"
+        ));
+    }
+    for (name, driver) in PACKET_MISC {
+        let minor: u32 = misc
+            .lines()
+            .filter_map(|l| l.trim().split_once(' '))
+            .find(|(_, n)| n.trim() == *name)
+            .and_then(|(m, _)| m.parse().ok())
+            .unwrap_or_else(|| panic!("the kernel lists no misc device {name}:\n{misc}"));
+        let k = kind_of(10, minor, &devices, &misc);
+        assert!(
+            matches!(&k, Kind::Packet { driver: d, .. } if d == driver),
+            "{name} (10:{minor}): {k:?}"
+        );
+        show(&format!("packet: misc device {name} is 10:{minor}: {k:?}"));
+    }
+}
+
+/// Opens `path` with `flags`.
+fn open_flags(path: &str, flags: libc::c_int) -> OwnedFd {
+    let p = std::ffi::CString::new(path).expect("path");
+    // SAFETY: open of a NUL-terminated path.
+    let fd = unsafe { libc::open(p.as_ptr(), flags | libc::O_CLOEXEC) };
+    assert!(fd >= 0, "open {path}: {}", io::Error::last_os_error());
+    // SAFETY: the descriptor just opened, owned once.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+/// A new tun interface `name`, up, through the tun node `node`; its
+/// descriptor.
+fn packet_tun(node: &str, name: &str) -> OwnedFd {
+    let fd = open_flags(node, libc::O_RDWR);
+    // SAFETY: ifreq is plain data.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (d, b) in ifr.ifr_name.iter_mut().zip(name.as_bytes()) {
+        *d = b.cast_signed();
+    }
+    ifr.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI;
+    // SAFETY: TUNSETIFF reads a live ifreq.
+    check(
+        unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF, &raw mut ifr) },
+        &format!("TUNSETIFF {name}"),
+    );
+    // SAFETY: a socket for the interface ioctls, owned below.
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(s >= 0, "socket: {}", io::Error::last_os_error());
+    // SAFETY: the socket just made, owned once.
+    let s = unsafe { OwnedFd::from_raw_fd(s) };
+    // SAFETY: SIOCGIFFLAGS and SIOCSIFFLAGS read and write a live ifreq.
+    unsafe {
+        check(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCGIFFLAGS, &raw mut ifr),
+            "SIOCGIFFLAGS",
+        );
+        ifr.ifr_ifru.ifru_flags |= 1;
+        check(
+            libc::ioctl(s.as_raw_fd(), libc::SIOCSIFFLAGS, &raw const ifr),
+            "SIOCSIFFLAGS",
+        );
+    }
+    fd
+}
+
+/// What the case's tun interfaces received: packets and bytes of each.
+fn packet_rx() -> Vec<(String, u64, u64)> {
+    let stat = |i: &str, k: &str| -> u64 {
+        std::fs::read_to_string(format!("/sys/class/net/{i}/statistics/{k}"))
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    PKT_IFACES
+        .iter()
+        .map(|i| ((*i).to_owned(), stat(i, "rx_packets"), stat(i, "rx_bytes")))
+        .collect()
+}
+
+/// What a launch's own mount namespace changes in the launcher's view.
+#[derive(Clone)]
+enum Hide {
+    /// Nothing: the launch keeps the test's mount namespace.
+    Nothing,
+    /// `/sys/dev` under an empty tmpfs.
+    SysDev,
+    /// The first file bound over the second.
+    Over(std::ffi::CString, std::ffi::CString),
+}
+
+/// Runs `playpen run ARGS -- guest-observed-helper --packet` as the
+/// operator with the streams given, in a mount namespace of its own
+/// changed as `hide` says; its exit code and standard error.
+fn packet_launch(
+    name: &str,
+    args: &[&str],
+    stdin: Stdio,
+    stdout: Stdio,
+    hide: Hide,
+) -> (i32, String) {
+    let err = PathBuf::from(format!("{OBS}/pkt-{name}.stderr"));
+    let mut cmd = Command::new(PLAYPEN);
+    cmd.arg("run")
+        .args(args)
+        .args(["--", "/usr/bin/guest-observed-helper", "--packet"])
+        .env_clear()
+        .env("PATH", "/usr/bin")
+        .env("HOME", "/home/op")
+        .env("PLAYPEN_NEWUIDMAP", format!("{OBS}/bin/newuidmap"))
+        .env("PLAYPEN_NEWGIDMAP", format!("{OBS}/bin/newgidmap"))
+        .current_dir("/tmp")
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(std::fs::File::create(&err).expect("stderr file"));
+    // SAFETY: pre_exec makes mount and credential calls before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            let own = || {
+                libc::unshare(libc::CLONE_NEWNS) == 0
+                    && libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) == 0
+            };
+            let ok = match &hide {
+                Hide::Nothing => true,
+                Hide::SysDev => {
+                    own()
+                        && libc::mount(
+                            c"none".as_ptr(),
+                            c"/sys/dev".as_ptr(),
+                            c"tmpfs".as_ptr(),
+                            0,
+                            std::ptr::null(),
+                        ) == 0
+                }
+                Hide::Over(from, to) => {
+                    own()
+                        && libc::mount(
+                            from.as_ptr(),
+                            to.as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_BIND,
+                            std::ptr::null(),
+                        ) == 0
+                }
+            };
+            if !ok {
+                return Err(io::Error::last_os_error());
+            }
+            become_user(OPERATOR, OPERATOR)
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn playpen");
+    let code = wait(&mut child, Duration::from_secs(120));
+    (code, std::fs::read_to_string(&err).unwrap_or_default())
+}
+
+/// A launch that must be refused before anything runs, naming `want`, and
+/// put no packet on either interface.
+fn packet_refused(name: &str, args: &[&str], stdin: Stdio, stdout: Stdio, hide: Hide, want: &str) {
+    let before = packet_rx();
+    let (code, err) = packet_launch(name, args, stdin, stdout, hide);
+    std::thread::sleep(Duration::from_millis(200));
+    let after = packet_rx();
+    show(&format!(
+        "{name}: exit {code}; received {after:?}; {}",
+        err.trim()
+    ));
+    assert_eq!(
+        after, before,
+        "{name}: the run's packet reached the host's tun interface (rx packets and bytes {before:?} -> {after:?}); exit {code}; {err}"
+    );
+    assert_eq!(code, 2, "{name}: {err}");
+    assert!(err.contains(want), "{name}: wanted {want:?} in {err}");
+    assert!(err.contains("nothing was run"), "{name}: {err}");
+}
+
+/// bn-1zpi: a tun descriptor given to `playpen run` as a standard stream
+/// is refused under every profile (default, native, observed-native and
+/// the hostile preview), naming the stream and the device, and no packet
+/// reaches the host's tun interface; so are the same descriptor as
+/// standard input, with `/sys/dev` hidden, a tun opened through another
+/// node of its number and through a bind mount of `/dev/net/tun`, an
+/// `O_PATH` descriptor of it, a launcher whose `/proc/misc` is a procfs file
+/// the test wrote mounted over it (review th-3mi4d6; without the check
+/// the kernel refuses that run's procfs mount, so no packet goes there
+/// either), and a node of a misc minor no driver
+/// registered (fail closed). With `/dev/null` the run runs, under default
+/// and native. First, as controls: every registration
+/// `src/packet_device.rs` names is one the running kernel makes, and the
+/// command's packet written to the interface by the test arrives. With the
+/// refusal planted away, the default profile's run writes the packet and
+/// the interface receives it, which the first assertion reports.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one case: its controls, then each route in turn"
+)]
+fn packet_stream() {
+    load_packet_modules();
+    packet_registrations_named();
+    let tun = packet_tun("/dev/net/tun", PKT_IFACES[0]);
+    // The control: the packet, written to the descriptor, arrives.
+    let before = packet_rx();
+    let p = packet_bytes();
+    // SAFETY: a write from a live buffer.
+    let n = unsafe { libc::write(tun.as_raw_fd(), p.as_ptr().cast(), p.len()) };
+    assert_eq!(
+        usize::try_from(n).ok(),
+        Some(p.len()),
+        "{}",
+        io::Error::last_os_error()
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let after = packet_rx();
+    assert_eq!(after[0].1, before[0].1 + 1, "{before:?} -> {after:?}");
+    show(&format!(
+        "packet: control write arrived: {before:?} -> {after:?}"
+    ));
+    let default: &[&str] = &["--no-network"];
+    let native: &[&str] = &["--profile", "native", "--no-network", "--without-limits"];
+    let observed: &[&str] = &[
+        "--profile",
+        "observed-native",
+        "--observer-config",
+        "/run/obs/no-such-config",
+        "--no-network",
+    ];
+    let hostile: &[&str] = &[
+        "--profile",
+        "hostile-preview",
+        "--experimental-hostile-preview",
+    ];
+    let tun_out = "standard output is /dev/net/tun (character device 10:200, misc device \"tun\" of the packet driver tun)";
+    let dup = |f: &OwnedFd| Stdio::from(f.try_clone().expect("dup"));
+    for (p, args) in [
+        ("default", default),
+        ("native", native),
+        ("observed-native", observed),
+        ("hostile", hostile),
+    ] {
+        packet_refused(
+            &format!("{p}-stdout"),
+            args,
+            Stdio::null(),
+            dup(&tun),
+            Hide::Nothing,
+            tun_out,
+        );
+    }
+    packet_refused(
+        "default-stdin",
+        default,
+        dup(&tun),
+        Stdio::null(),
+        Hide::Nothing,
+        "standard input is /dev/net/tun (character device 10:200, misc device \"tun\" of the packet driver tun)",
+    );
+    packet_refused(
+        "native-no-sysfs",
+        native,
+        Stdio::null(),
+        dup(&tun),
+        Hide::SysDev,
+        tun_out,
+    );
+    // Another node of the same number, made with mknod, with an interface
+    // of its own.
+    let alt = format!("{OBS}/alt-tun");
+    let c_alt = std::ffi::CString::new(alt.clone()).expect("path");
+    // SAFETY: mknod of a NUL-terminated path.
+    check(
+        unsafe {
+            libc::mknod(
+                c_alt.as_ptr(),
+                libc::S_IFCHR | 0o666,
+                libc::makedev(10, 200),
+            )
+        },
+        "mknod alt-tun",
+    );
+    let alt_tun = packet_tun(&alt, PKT_IFACES[1]);
+    packet_refused(
+        "default-other-node",
+        default,
+        Stdio::null(),
+        dup(&alt_tun),
+        Hide::Nothing,
+        &format!(
+            "standard output is {alt} (character device 10:200, misc device \"tun\" of the packet driver tun)"
+        ),
+    );
+    // A bind mount of /dev/net/tun, and an O_PATH descriptor of it.
+    let bind = format!("{OBS}/bind-tun");
+    std::fs::write(&bind, "").expect("the bind target");
+    nix::mount::mount(
+        Some(Path::new("/dev/net/tun")),
+        Path::new(&bind),
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .expect("bind /dev/net/tun");
+    packet_refused(
+        "default-bind-mount",
+        default,
+        Stdio::null(),
+        Stdio::from(open_flags(&bind, libc::O_RDWR)),
+        Hide::Nothing,
+        &format!("standard output is {bind} (character device 10:200, misc device \"tun\""),
+    );
+    nix::mount::umount(Path::new(&bind)).expect("umount the bind");
+    packet_refused(
+        "native-o-path",
+        native,
+        Stdio::null(),
+        Stdio::from(open_flags("/dev/net/tun", libc::O_PATH)),
+        Hide::Nothing,
+        tun_out,
+    );
+    // Review th-3mi4d6 of cr-23q8g9: the launcher's own mount namespace,
+    // its /proc/misc a procfs file whose content the test writes (this
+    // thread's name, "200 harmless"), which names 10:200 something else.
+    // SAFETY: gettid cannot fail.
+    let tid = unsafe { libc::gettid() };
+    let comm = format!("/proc/{}/task/{tid}/comm", std::process::id());
+    let old_name = std::fs::read_to_string(&comm).expect("comm");
+    // SAFETY: PR_SET_NAME reads a NUL-terminated name.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_NAME, c"200 harmless".as_ptr()) },
+        "PR_SET_NAME",
+    );
+    assert_eq!(
+        std::fs::read_to_string(&comm).expect("comm"),
+        "200 harmless\n"
+    );
+    packet_refused(
+        "default-forged-proc-misc",
+        default,
+        Stdio::null(),
+        dup(&tun),
+        Hide::Over(
+            std::ffi::CString::new(comm).expect("path"),
+            c"/proc/misc".to_owned(),
+        ),
+        "standard output is /dev/net/tun (character device 10:200), whose driver playpen cannot name (/proc/misc is not procfs's own: something is mounted over it)",
+    );
+    let name = std::ffi::CString::new(old_name.trim_end()).expect("name");
+    // SAFETY: PR_SET_NAME reads a NUL-terminated name.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) },
+        "PR_SET_NAME",
+    );
+    // Fail closed: a misc minor no driver registered.
+    let misc = std::fs::read_to_string("/proc/misc").expect("/proc/misc");
+    let free = (100..255_u32)
+        .find(|m| {
+            !misc
+                .lines()
+                .any(|l| l.split_whitespace().next() == Some(&m.to_string()))
+        })
+        .expect("a free misc minor");
+    let none = format!("{OBS}/no-driver");
+    let c_none = std::ffi::CString::new(none.clone()).expect("path");
+    // SAFETY: mknod of a NUL-terminated path.
+    check(
+        unsafe {
+            libc::mknod(
+                c_none.as_ptr(),
+                libc::S_IFCHR | 0o666,
+                libc::makedev(10, free),
+            )
+        },
+        "mknod no-driver",
+    );
+    packet_refused(
+        "default-unnamed",
+        default,
+        Stdio::null(),
+        Stdio::from(open_flags(&none, libc::O_PATH)),
+        Hide::Nothing,
+        &format!(
+            "standard output is {none} (character device 10:{free}), whose driver playpen cannot name (/proc/misc lists no misc device {free})"
+        ),
+    );
+    // Ordinary streams run.
+    for (p, args) in [("default", default), ("native", native)] {
+        let null = std::fs::File::options()
+            .write(true)
+            .open("/dev/null")
+            .expect("/dev/null");
+        let (code, err) = packet_launch(
+            &format!("{p}-null"),
+            args,
+            Stdio::null(),
+            Stdio::from(null),
+            Hide::Nothing,
+        );
+        show(&format!("{p}-null: exit {code}; {}", err.trim()));
+        assert_eq!(code, 0, "{p} with /dev/null: {err}");
+    }
+    drop((tun, alt_tun));
+    let _ = std::fs::remove_file(&alt);
+    let _ = std::fs::remove_file(&none);
+    let _ = std::fs::remove_file(&bind);
 }

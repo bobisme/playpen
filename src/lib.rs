@@ -46,6 +46,7 @@ mod nft_readback;
 pub mod observed;
 pub mod observer;
 pub mod overlay;
+pub mod packet_device;
 pub mod pass;
 pub mod pasta;
 pub mod probe;

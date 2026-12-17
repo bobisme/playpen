@@ -539,6 +539,25 @@ pointed anywhere: a connected stream or sequenced-packet socket, or a
 listening one. A datagram socket, connected or not, and an unconnected
 stream socket are refused in that mode.
 
+A packet device is refused too, under every profile, the hostile preview
+included (bn-1zpi): a character device of a tun or tap, macvtap or ipvtap,
+vhost (net, vDPA, vsock), PPP, RDMA (verbs, MAD, connection manager),
+VFIO or UIO driver. A write, `ioctl` or mapping of one puts packets on
+the host's network with no socket at all: a run with stdout on a tun
+descriptor delivered its IPv4 packet to the host's interface. The device
+is judged by its number, so any path, a `dup`, a bind mount or an
+`O_PATH` descriptor is the same device, and by the name its driver
+registered in `/proc/devices` (or `/proc/misc` for major 10), not by
+sysfs. The two tables are read only as procfs's own entries: `/proc`
+must be a procfs root, and each is opened beneath it crossing no mount
+and following no link, so a file the caller mounted over one (in a
+mount namespace of its own) is found, and the device is unknown. A character device whose driver cannot be named there is refused
+as well (fails closed); an open device is always listed, so on a working
+`/proc` that refuses only static nodes of drivers not loaded, opened
+`O_PATH`. `/dev/null`, `/dev/zero`, `/dev/urandom`, terminals and
+pseudo-terminals, `/dev/tty` and the console are named (`mem`, `tty`,
+`pts`, …) and let through.
+
 **Job control.** In an attached job the command stays in the terminal's foreground process
 group, as without playpen, so Ctrl-C, Ctrl-\, resizes and reading from the
 terminal reach it directly from the kernel. Ctrl-Z needed work: in v0.1 it

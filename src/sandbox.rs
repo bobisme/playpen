@@ -697,8 +697,16 @@ fn blocked_set() -> SigSet {
     set
 }
 
-/// Refuses standard input, output or error that is a socket through which
-/// the command could reach the network outside the filter.
+/// Refuses standard input, output or error that is a socket or a packet
+/// device through which the command could reach the network outside the
+/// filter.
+///
+/// First, under every profile (the hostile preview checks the same in
+/// `cli::hostile`): a character device of a packet driver (tun and tap,
+/// macvtap and ipvtap, vhost, PPP, RDMA, VFIO, UIO), or one whose driver
+/// cannot be named, which writes, `ioctl`s and mappings on it can turn
+/// into packets on the host's network with no socket at all
+/// ([`crate::packet_device`], bn-1zpi).
 ///
 /// They come from the caller, so they belong to the host's network
 /// namespace, and stay there whatever the command does with them. Allowed:
@@ -722,6 +730,7 @@ pub fn check_stdio(landlock: bool) -> Result<(), String> {
     use nix::sys::socket::{SockaddrLike as _, SockaddrStorage, getpeername, getsockname};
     use nix::sys::socket::{getsockopt, sockopt};
     use std::os::fd::AsRawFd as _;
+    crate::packet_device::check_stdio()?;
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();

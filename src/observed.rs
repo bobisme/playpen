@@ -806,7 +806,10 @@ pub fn preflight(config: &Path, workload: Option<(u32, u32)>) -> Result<Service,
 /// which is safe only while it cannot be freed and its inode number given
 /// to another file; so the launcher keeps a descriptor of each open until
 /// the run's verdict is read. A stream on a device node is granted by its
-/// device number. A pipe or socket needs no grant: bytes through one
+/// device number, except a packet device or a character device whose
+/// driver cannot be named, which is refused, as `check_stdio` refuses it
+/// before (bn-1zpi): its number would grant every descriptor of the
+/// device in the run. A pipe or socket needs no grant: bytes through one
 /// change no file.
 #[derive(Debug)]
 pub struct Held {
@@ -820,7 +823,8 @@ impl Held {
     ///
     /// # Errors
     ///
-    /// When a descriptor cannot be copied or read.
+    /// When a descriptor cannot be copied or read, or is a packet device or
+    /// a character device whose driver cannot be named.
     pub fn of(fds: &[(BorrowedFd<'_>, bool)]) -> Result<Self, String> {
         let mut held = Self {
             fds: Vec::new(),
@@ -834,6 +838,12 @@ impl Held {
             let st = nix::sys::stat::fstat(copy.as_fd())
                 .map_err(|e| format!("cannot read the standard stream {}: {e}", fd.as_raw_fd()))?;
             let access = if written { Access::WRITE } else { Access::READ };
+            if let Some(why) = crate::packet_device::stream_refusal(
+                &format!("the standard stream {}", fd.as_raw_fd()),
+                copy.as_fd(),
+            ) {
+                return Err(why);
+            }
             let grant = match st.st_mode & libc::S_IFMT {
                 libc::S_IFREG => Some(Grant {
                     kind: PlaceKind::Held,
@@ -1543,6 +1553,32 @@ mod tests {
         drop(held);
         drop((r, w));
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A device-node stream is granted by its number, but a packet device
+    /// is refused, so its number never grants the run its other
+    /// descriptors (bn-1zpi): `/dev/null` is granted, `/dev/net/tun` (opened
+    /// `O_PATH`, which opens no driver) refused.
+    #[test]
+    fn a_packet_device_stream_is_refused_not_granted() {
+        let null = std::fs::File::open("/dev/null").unwrap_or_else(|e| panic!("{e}"));
+        let held = Held::of(&[(null.as_fd(), true)]).unwrap_or_else(|e| panic!("{e}"));
+        let rdev = std::fs::metadata("/dev/null")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .rdev();
+        assert_eq!(held.grants().len(), 1);
+        assert_eq!(held.grants()[0].identity, Identity::Device(rdev));
+        // SAFETY: open of a NUL-terminated path.
+        let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
+        if fd < 0 {
+            eprintln!("no /dev/net/tun on this host");
+            return;
+        }
+        // SAFETY: the descriptor just opened, owned once.
+        let tun = unsafe { OwnedFd::from_raw_fd(fd) };
+        let e = Held::of(&[(null.as_fd(), true), (tun.as_fd(), true)])
+            .expect_err("a tun stream granted");
+        assert!(e.contains("/dev/net/tun (character device 10:200"), "{e}");
     }
 
     /// The anonymous inodes' grant names the superblock of a signalfd as

@@ -310,6 +310,259 @@ fn a_unix_socket_on_stdout_cannot_reach_host_abstract_sockets() {
     }
 }
 
+/// `/dev/net/tun`, open to read and write (no interface attached, which
+/// needs no privilege on a host whose `tun` is loaded) or else `O_PATH`
+/// (which loads nothing); `None` without the node.
+fn tun_node() -> Option<OwnedFd> {
+    let loaded = std::fs::read_to_string("/proc/misc").is_ok_and(|m| {
+        m.lines()
+            .any(|l| l.split_whitespace().nth(1) == Some("tun"))
+    });
+    let flags = if loaded {
+        libc::O_RDWR | libc::O_CLOEXEC
+    } else {
+        libc::O_PATH | libc::O_CLOEXEC
+    };
+    // SAFETY: open of a NUL-terminated path.
+    let fd = unsafe { libc::open(c"/dev/net/tun".as_ptr(), flags) };
+    // SAFETY: the descriptor just opened, owned once.
+    (fd >= 0).then(|| unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) })
+}
+
+/// A packet device as a standard stream (bn-1zpi): the command could put
+/// packets on the host's network through it without a socket, past the
+/// filter. `playpen run` refuses `/dev/net/tun` as standard output, and as
+/// standard input, under every profile, naming the stream and the device,
+/// before anything runs; with `/dev/null` or `/dev/zero` the same run
+/// runs. (A tun with an interface attached, whose packet reaches the
+/// host, needs root: `tests/guest_observed.rs`.)
+#[test]
+fn a_packet_device_as_a_standard_stream_is_refused_under_every_profile() {
+    let Some(tun) = tun_node() else {
+        eprintln!("SKIPPED: no /dev/net/tun");
+        return;
+    };
+    let profiles: [&[&str]; 4] = [
+        &["--no-network"],
+        &["--profile", "native", "--no-network"],
+        &["--profile", "observed-native", "--no-network"],
+        &[
+            "--profile",
+            "hostile-preview",
+            "--experimental-hostile-preview",
+        ],
+    ];
+    for profile in profiles {
+        for stream in ["input", "output"] {
+            let mut c = Command::new(bin());
+            c.arg("run").args(profile).args(["--", "/usr/bin/true"]);
+            c.stderr(Stdio::piped());
+            let fd = Stdio::from(tun.try_clone().unwrap_or_else(|e| panic!("{e}")));
+            if stream == "input" {
+                c.stdin(fd).stdout(Stdio::null());
+            } else {
+                c.stdin(Stdio::null()).stdout(fd);
+            }
+            let out = c.output().unwrap_or_else(|e| panic!("{e}"));
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{profile:?} {stream}: {err}");
+            assert!(
+                err.contains(&format!(
+                    "standard {stream} is /dev/net/tun (character device 10:200"
+                )),
+                "{profile:?} {stream}: {err}"
+            );
+            assert!(
+                err.contains("nothing was run"),
+                "{profile:?} {stream}: {err}"
+            );
+        }
+    }
+    require_sandbox!();
+    for node in ["/dev/null", "/dev/zero"] {
+        let out = Command::new(bin())
+            .args(["run", "--no-network", "--", "/usr/bin/true"])
+            .stdin(Stdio::null())
+            .stdout(
+                File::options()
+                    .write(true)
+                    .open(node)
+                    .unwrap_or_else(|e| panic!("{e}")),
+            )
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out.status.code(), Some(0), "{node}: {}", text(&out.stderr));
+    }
+}
+
+/// Writes `text` to the file at the NUL-terminated `path`; in a child
+/// before exec, so only libc calls.
+fn write_proc_self(path: &std::ffi::CStr, text: &[u8]) -> std::io::Result<()> {
+    // SAFETY: open of a NUL-terminated path, a write from a live buffer
+    // and a close of the descriptor opened.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let n = libc::write(fd, text.as_ptr().cast(), text.len());
+        libc::close(fd);
+        if usize::try_from(n).ok() != Some(text.len()) {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// `playpen run PROFILE -- /usr/bin/true`, its standard output `tun`, in
+/// a user and mount namespace of its own (IDs mapped to themselves, so
+/// playpen runs as the caller) with `fake` bound over `target`.
+fn run_with_forged_proc(
+    profile: &[&str],
+    tun: &OwnedFd,
+    fake: &Path,
+    target: &std::ffi::CStr,
+    uid_map: &str,
+    gid_map: &str,
+) -> Output {
+    let fake_c = std::ffi::CString::new(fake.as_os_str().as_encoded_bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (target, uid_map, gid_map) = (target.to_owned(), uid_map.to_owned(), gid_map.to_owned());
+    let mut c = Command::new(bin());
+    c.arg("run")
+        .args(profile)
+        .args(["--", "/usr/bin/true"])
+        // Not /dev/null: with /proc/devices forged every character
+        // device is unknown, and standard input is judged first.
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(
+            tun.try_clone().unwrap_or_else(|e| panic!("{e}")),
+        ))
+        .stderr(Stdio::piped());
+    // SAFETY: namespace, mount and file calls before exec.
+    unsafe {
+        c.pre_exec(move || {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            write_proc_self(c"/proc/self/setgroups", b"deny")?;
+            write_proc_self(c"/proc/self/uid_map", uid_map.as_bytes())?;
+            write_proc_self(c"/proc/self/gid_map", gid_map.as_bytes())?;
+            if libc::mount(
+                std::ptr::null(),
+                c"/".as_ptr(),
+                std::ptr::null(),
+                libc::MS_REC | libc::MS_PRIVATE,
+                std::ptr::null(),
+            ) != 0
+                || libc::mount(
+                    fake_c.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    c.output().unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Review th-3mi4d6 of cr-23q8g9: the caller decides playpen's mount
+/// namespace. One who may make namespaces (here unprivileged: a user and
+/// mount namespace of its own) mounts a file over `/proc/misc` that names
+/// 10:200 "harmless" (a regular file, or a procfs file whose content it
+/// writes: its thread's name), or over `/proc/devices`, and gives `playpen run` a
+/// tun as standard output. The tables are read only as procfs's own
+/// entries, so the stand-in is found and the device refused as unknown
+/// (with `/proc/devices` forged, any character device is).
+#[test]
+fn a_table_mounted_over_procfs_does_not_let_a_packet_device_through() {
+    let Some(tun) = tun_node() else {
+        eprintln!("SKIPPED: no /dev/net/tun");
+        return;
+    };
+    let max = std::fs::read_to_string("/proc/sys/user/max_user_namespaces").unwrap_or_default();
+    if max.trim().is_empty() || max.trim() == "0" {
+        eprintln!("SKIPPED: no user namespaces");
+        return;
+    }
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    // A procfs file whose content this thread writes: its name, which
+    // reads "200 harmless\n", the line a forged /proc/misc needs. A check
+    // of the entry's filesystem alone lets it through.
+    // SAFETY: gettid cannot fail.
+    let tid = unsafe { libc::gettid() };
+    let comm = format!("/proc/{}/task/{tid}/comm", std::process::id());
+    let old_name = std::fs::read_to_string(&comm).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: PR_SET_NAME reads a NUL-terminated name.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_NAME, c"200 harmless".as_ptr()) },
+        0
+    );
+    assert_eq!(
+        std::fs::read_to_string(&comm).unwrap_or_else(|e| panic!("{e}")),
+        "200 harmless\n"
+    );
+    for (entry, forged) in [
+        ("misc", None),
+        ("misc", Some("200 harmless\n")),
+        (
+            "devices",
+            Some("Character devices:\n 10 misc\n\nBlock devices:\n"),
+        ),
+    ] {
+        let fake = forged.map_or_else(
+            || PathBuf::from(&comm),
+            |text| {
+                let f = dir.join(format!("forged-{entry}-{}", std::process::id()));
+                std::fs::write(&f, text).unwrap_or_else(|e| panic!("{e}"));
+                f
+            },
+        );
+        let target =
+            std::ffi::CString::new(format!("/proc/{entry}")).unwrap_or_else(|e| panic!("{e}"));
+        // SAFETY: getuid and getgid cannot fail.
+        let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+        let uid_map = format!("{uid} {uid} 1\n");
+        let gid_map = format!("{gid} {gid} 1\n");
+        // The hostile preview first: it mounts no procfs of its own on
+        // the host, so there nothing but this check stands. The default
+        // profile and native mount a procfs for their PID namespace, which
+        // the kernel refuses while anything is mounted over the host's
+        // (`EPERM`), so a launch past this check fails there too.
+        for profile in [
+            &[
+                "--profile",
+                "hostile-preview",
+                "--experimental-hostile-preview",
+            ][..],
+            &["--no-network"],
+            &["--profile", "native", "--no-network"],
+        ] {
+            let out = run_with_forged_proc(profile, &tun, &fake, &target, &uid_map, &gid_map);
+            let err = text(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "{entry} {profile:?}: {err}");
+            assert!(
+                err.contains(&format!(
+                    "standard output is /dev/net/tun (character device 10:200), whose driver playpen cannot name (/proc/{entry} is not procfs's own: something is mounted over it)"
+                )),
+                "{entry} {profile:?}: {err}"
+            );
+        }
+        if forged.is_some() {
+            let _ = std::fs::remove_file(&fake);
+        }
+    }
+    let name = std::ffi::CString::new(old_name.trim_end()).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: PR_SET_NAME reads a NUL-terminated name.
+    unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr()) };
+}
+
 // ------------------------------------------------- pseudo-terminal
 
 /// A host `bash -i` on a pseudo-terminal the test drives, as an operator

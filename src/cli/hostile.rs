@@ -174,6 +174,10 @@ fn check(args: &RunArgs, stdout_report: bool) -> Result<Plan, String> {
             "--profile {PROFILE} is experimental and runs only with {OPT_IN}: give it to accept a preview that claims no protection against VMM or KVM exploits, has no IPv6 and does not attribute the guest's processes (docs/spec.md, \"The hostile preview\")"
         ));
     }
+    // The guest's output is copied to playpen's standard output and error
+    // after the run, a write the command's bytes decide: on a packet
+    // device those writes are packets on the host's network (bn-1zpi).
+    crate::packet_device::check_stdio()?;
     for (given, option, why) in not_taken(args) {
         if given {
             return Err(format!("--profile {PROFILE} does not take {option}: {why}"));
