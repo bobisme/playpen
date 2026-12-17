@@ -418,21 +418,19 @@ impl Sensor {
         })?;
         let builtin = builtin_device_fops(&kallsyms, &modules).map_err(LoadError::Devices)?;
         set_device_fops(&mut ebpf, &builtin)?;
-        let mut links = Vec::with_capacity(specs.len());
-        for spec in specs.iter().filter(|s| !s.kind.is_kprobe()) {
-            let link = attach(&mut ebpf, spec, &btf).map_err(|error| LoadError::Program {
-                name: spec.name.clone(),
-                section: spec.section(),
-                error,
-            })?;
-            links.push((spec.name.clone(), link));
-        }
-        let kprobes = attach_kprobes(object, &ebpf, &btf, &specs)?;
+        // Each link is pinned, and its descriptor closed, as it is made: the
+        // pin holds it, and the service never uses the descriptor. Held to
+        // the end, they made the load need one descriptor a program above
+        // what the service keeps (bn-3c03).
         make_pin_dir(pin_dir)?;
-        if let Err(e) = pin_all(&ebpf, links, &kprobes, pin_dir) {
-            remove_pins(pin_dir);
-            return Err(e);
-        }
+        let kprobes = match attach_all(object, &mut ebpf, &btf, &specs, pin_dir) {
+            Ok(k) => k,
+            Err(e) => {
+                let maps: Vec<String> = ebpf.maps().map(|(n, _)| n.to_owned()).collect();
+                drop(ebpf);
+                return Err(unpin_failed_load(pin_dir, &specs, &maps, e));
+            }
+        };
         Ok(Self {
             ebpf,
             kprobes,
@@ -883,24 +881,20 @@ fn attach_kprobes(
     obj.resolve_externs(Some(btf))
         .map_err(|e| reloc(chain(&e)))?;
     let defs = obj.maps.clone();
+    // The maps aya made, by their own descriptors, which `ebpf` keeps open
+    // past every load below: no copy, so the load needs no descriptor a
+    // map above what the service keeps (bn-3c03).
     let mut fds = Vec::with_capacity(defs.len());
     for name in defs.keys() {
         let map = ebpf
             .map(name)
             .ok_or_else(|| reloc(format!("aya made no map {name}")))?;
-        let fd = map_data(map)
-            .fd()
-            .as_fd()
-            .try_clone_to_owned()
-            .map_err(|e| reloc(format!("map {name}: {e}")))?;
-        fds.push((name.clone(), fd));
+        fds.push((name.clone(), map_data(map).fd().as_fd().as_raw_fd()));
     }
     let text: HashSet<usize> = obj.functions.keys().map(|(i, _)| *i).collect();
     obj.relocate_maps(
-        fds.iter().filter_map(|(name, fd)| {
-            defs.get(name)
-                .map(|d| (name.as_str(), fd.as_fd().as_raw_fd(), d))
-        }),
+        fds.iter()
+            .filter_map(|(name, fd)| defs.get(name).map(|d| (name.as_str(), *fd, d))),
         &text,
     )
     .map_err(|e| reloc(chain(&e)))?;
@@ -946,6 +940,33 @@ fn attach_kprobes(
         });
     }
     Ok(out)
+}
+
+/// Attaches every program of `specs` and pins each link in `pin_dir` as it
+/// is made, then pins the maps; the kprobe programs, whose program and link
+/// descriptors are kept.
+fn attach_all(
+    object: &[u8],
+    ebpf: &mut Ebpf,
+    btf: &Btf,
+    specs: &[ProgramSpec],
+    pin_dir: &Path,
+) -> Result<Vec<KprobeProgram>, LoadError> {
+    for spec in specs.iter().filter(|s| !s.kind.is_kprobe()) {
+        let link = attach(ebpf, spec, btf).map_err(|error| LoadError::Program {
+            name: spec.name.clone(),
+            section: spec.section(),
+            error,
+        })?;
+        let path = pin_dir.join(format!("link-{}", spec.name));
+        link.pin(&path).map_err(|e| LoadError::Pin {
+            path: path.clone(),
+            error: chain(&e),
+        })?;
+    }
+    let kprobes = attach_kprobes(object, ebpf, btf, specs)?;
+    pin_all(ebpf, &kprobes, pin_dir)?;
+    Ok(kprobes)
 }
 
 /// The map's data, whatever its type.
@@ -1236,22 +1257,10 @@ fn make_pin_dir(dir: &Path) -> Result<(), LoadError> {
     Ok(())
 }
 
-fn pin_all(
-    ebpf: &Ebpf,
-    links: Vec<(String, FdLink)>,
-    kprobes: &[KprobeProgram],
-    dir: &Path,
-) -> Result<(), LoadError> {
+fn pin_all(ebpf: &Ebpf, kprobes: &[KprobeProgram], dir: &Path) -> Result<(), LoadError> {
     for (name, map) in ebpf.maps() {
         let path = dir.join(format!("map-{name}"));
         pin_map(map, &path)?;
-    }
-    for (name, link) in links {
-        let path = dir.join(format!("link-{name}"));
-        link.pin(&path).map_err(|e| LoadError::Pin {
-            path: path.clone(),
-            error: chain(&e),
-        })?;
     }
     for k in kprobes {
         let path = dir.join(format!("link-{}", k.name));
@@ -1270,9 +1279,53 @@ fn pin_map(map: &Map, path: &Path) -> Result<(), LoadError> {
     })
 }
 
-/// Removes the pins in `dir` and `dir` itself, after a failed load or a
-/// service start that failed before its drop. Best effort: the failure's
-/// error is what is reported.
+/// Removes every pin a failed load can have made in `dir` (a link for
+/// each of `specs`, each of `maps`), and `dir`, by name; `error` is the
+/// load's failure. Links are pinned as they are made, so a pin left would
+/// keep its program attached after the load failed. The caller has closed
+/// the load's descriptors first, and `unlink` and `rmdir` take none, so this
+/// works when the failure was the descriptor limit itself, where reading the
+/// directory would not (review cr-uhgg0h of bn-3c03). A pin that exists and
+/// cannot be removed is added to the error.
+fn unpin_failed_load(
+    dir: &Path,
+    specs: &[ProgramSpec],
+    maps: &[String],
+    error: LoadError,
+) -> LoadError {
+    let names = specs
+        .iter()
+        .map(|s| format!("link-{}", s.name))
+        .chain(maps.iter().map(|m| format!("map-{m}")));
+    let mut left = Vec::new();
+    for name in names {
+        let path = dir.join(&name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => left.push(format!("{}: {e}", path.display())),
+        }
+    }
+    if let Err(e) = std::fs::remove_dir(dir)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        left.push(format!("{}: {e}", dir.display()));
+    }
+    if left.is_empty() {
+        return error;
+    }
+    LoadError::Pin {
+        path: dir.to_owned(),
+        error: format!(
+            "{error}; removing the failed load's pins left {}",
+            left.join(", ")
+        ),
+    }
+}
+
+/// Removes the pins in `dir` and `dir` itself, after a service start that
+/// failed before its drop. Best effort: the failure's error is what is
+/// reported.
 pub fn remove_pins(dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {

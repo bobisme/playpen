@@ -724,8 +724,10 @@ pub enum Refusal {
     /// The run's mapping policy could not be given to the sensor
     /// ([`super::mappings`], bn-314v).
     Mappings(String),
-    /// The connection was evicted before its frame arrived, for a
-    /// connect by `by` (bn-3pn8): never a decision, as no frame was taken.
+    /// The connection was evicted for a connect by `by` (bn-3pn8), its
+    /// request undecided: before its frame arrived, or with an `ENROLL`
+    /// frame read and refused at the eviction (bn-3pn8's independent
+    /// review, F2).
     Evicted {
         /// Who connected: the same peer UID (its process ID, as the
         /// service sees it at its connect), or another UID.

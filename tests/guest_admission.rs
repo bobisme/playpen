@@ -2408,15 +2408,12 @@ fn at_the_limit(s: &Setup) -> Vec<String> {
     bad
 }
 
-/// The service with a descriptor limit `base` + 100, too low for one run
-/// (review F4 of bn-389u): with one operator a run needs 104 free (8 for
-/// it, 64 spare, 32 pool slots), while the sensor's load needs more than
-/// 40 above `base` to start at all. It says so at start (the ready line's
+/// The service with a descriptor limit `limit`, too low for one run
+/// (review F4 of bn-389u): it says so at start (the ready line's
 /// `runs-fit=0`, stderr, an `ADMIT-NOFILE` status line), and an
 /// operator's request is refused `NO descriptors` within the bound. What
 /// was wrong.
-fn no_room(base: u64) -> Vec<String> {
-    let limit = base + 100;
+fn no_room(limit: u64) -> Vec<String> {
     let s = Setup::new("fd-none", false);
     let mut svc = spawn_limited(&s, None, Some(limit));
     svc.wait_ready();
@@ -2448,18 +2445,305 @@ fn no_room(base: u64) -> Vec<String> {
     bad
 }
 
+/// The word `key=N` of a ready line, as a number.
+fn ready_word(ready: &str, key: &str) -> Option<u64> {
+    ready
+        .split(' ')
+        .find_map(|w| w.strip_prefix(&format!("{key}=")))
+        .and_then(|n| n.parse().ok())
+}
+
+/// The service's open descriptors by what they are: `bpf-prog`,
+/// `bpf_link`, `bpf-map`, `btf` and other anonymous inodes by name,
+/// `socket`, `pipe`, `file` (a path) and `other`.
+fn fd_kinds(pid: u32) -> std::collections::BTreeMap<String, u64> {
+    let mut kinds = std::collections::BTreeMap::new();
+    for e in std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let target = std::fs::read_link(e.path())
+            .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
+        let kind = match target.strip_prefix("anon_inode:") {
+            Some(a) => a.trim_matches(|c| c == '[' || c == ']').to_owned(),
+            None if target.starts_with("socket:") => "socket".to_owned(),
+            None if target.starts_with("pipe:") => "pipe".to_owned(),
+            None if target.starts_with('/') => "file".to_owned(),
+            None => "other".to_owned(),
+        };
+        *kinds.entry(kind).or_insert(0) += 1;
+    }
+    kinds
+}
+
+/// How many BPF programs the kernel has loaded (`BPF_PROG_GET_NEXT_ID`).
+fn bpf_programs() -> u64 {
+    let mut n = 0;
+    let mut id = 0_u32;
+    loop {
+        // union bpf_attr's start_id, next_id, open_flags.
+        let mut attr = [id, 0_u32, 0, 0];
+        // SAFETY: bpf(BPF_PROG_GET_NEXT_ID) with an attribute of 16 bytes.
+        let r = unsafe { libc::syscall(libc::SYS_bpf, 11, attr.as_mut_ptr(), 16) };
+        if r != 0 {
+            return n;
+        }
+        id = attr[1];
+        n += 1;
+    }
+}
+
+/// The BPF programs loaded with no service running, once the count has
+/// held for a second (a stopped service's programs are freed after an RCU
+/// grace period), within 30 s.
+fn idle_programs() -> u64 {
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut last = bpf_programs();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = bpf_programs();
+        if (now == last && !Path::new(PIN_DIR).exists()) || Instant::now() > end {
+            return now;
+        }
+        last = now;
+    }
+}
+
+/// After a start at `limit` that failed, the service exited: the pin
+/// directory is gone and the kernel holds `idle` programs again, within
+/// 10 s (a freed program goes after an RCU grace period), or what is wrong
+/// (review cr-uhgg0h of bn-3c03: a load that fails at the descriptor limit
+/// must leave no pinned link attached). Checked before the case's own
+/// [`Svc`] drops, which removes the pins.
+fn nothing_left(limit: u64, idle: u64) -> Option<String> {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pinned = Path::new(PIN_DIR).exists();
+        let progs = bpf_programs();
+        if !pinned && progs == idle {
+            return None;
+        }
+        if Instant::now() > end {
+            let names: Vec<String> = std::fs::read_dir(PIN_DIR).map_or_else(
+                |_| Vec::new(),
+                |d| {
+                    d.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                },
+            );
+            return Some(format!(
+                "after the start at {limit}: {progs} BPF programs loaded, {idle} before; pins left {names:?}"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether the service starts (says its ready line) with `RLIMIT_NOFILE`
+/// `limit`: the ready line, or its stderr; and, when its sensor's load
+/// failed, what that left ([`nothing_left`], against `idle` programs). A
+/// start that fails after the privilege drop leaves the sensor pinned for
+/// the next start to remove (`lock_and_unpin`), so is not checked.
+fn starts_at(limit: u64, idle: u64) -> (Result<String, String>, Option<String>) {
+    static TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let k = TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let s = Setup::new(&format!("fdmin-{k}-{limit}"), false);
+    let mut svc = spawn_limited(&s, None, Some(limit));
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        if svc.ready() {
+            let ready = svc.ready_line();
+            svc.stop();
+            return (Ok(ready), None);
+        }
+        if let Some(st) = svc.exit_within(Duration::from_millis(20)) {
+            let err = svc.stderr();
+            let left = if err.contains("did not load and attach") {
+                nothing_left(limit, idle)
+            } else {
+                None
+            };
+            return (Err(format!("exited {st}: {err}")), left);
+        }
+        assert!(
+            Instant::now() < end,
+            "not ready or exited in 120 s at {limit}: {}",
+            svc.stderr()
+        );
+    }
+}
+
+/// The most the service's start may need above what it holds once ready
+/// (bn-3c03). The sensor's load opens each program and map once and keeps
+/// them, and closes each link once it is pinned, so what it opens and
+/// closes again is its own working set (the kernel's BTF, the object's,
+/// the files it reads), not one descriptor a program or map. A load that
+/// holds a descriptor of each program or map until the end crosses this
+/// by the count of programs or maps. Measured: 108 with 98 programs and 32
+/// maps when the load held every link and a copy of every map to its end
+/// (main at b963a09f), which left a service with too few descriptors for a
+/// run unable to start and say so; 4 once each link is pinned as it is
+/// made and the maps are not copied.
+const START_TRANSIENT_MAX: u64 = 32;
+
+/// The lowest `RLIMIT_NOFILE` the service starts at, searched between
+/// `held` (what it holds once ready) and `limit`, or above `limit` past
+/// `open` when it does not start there; and what was wrong.
+fn lowest_start(held: u64, limit: u64, open: u64) -> (u64, Vec<String>) {
+    let mut bad = Vec::new();
+    // The lowest limit the service starts at: between what it holds and
+    // the limit above when its start needs little more than it holds.
+    // A start that fails leaves no pin and no program.
+    let idle = idle_programs();
+    show(&format!("{idle} BPF programs loaded with no service"));
+    let start = |l: u64, bad: &mut Vec<String>| {
+        let (r, left) = starts_at(l, idle);
+        if let Err(e) = &r {
+            show(&format!("no start at {l}: {e}"));
+        }
+        bad.extend(left);
+        r
+    };
+    // Starts that fail in the sensor's attach, after links are pinned: 20
+    // under what the service holds, among the kprobe programs, which keep
+    // two descriptors each and are attached last; and 60 under, among the
+    // others (review cr-uhgg0h).
+    for l in [held - 20, held - 60] {
+        match start(l, &mut bad) {
+            Err(e) if e.contains("did not load and attach") => {}
+            other => bad.push(format!(
+                "the start at {l} did not fail in the sensor's attach: {other:?}"
+            )),
+        }
+    }
+    let (mut lo, mut hi) = (held, limit);
+    match start(hi, &mut bad) {
+        Ok(_) => {
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if start(mid, &mut bad).is_ok() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+        }
+        Err(e) => {
+            bad.push(format!(
+                "the service does not start at {limit}, below one run's room above the {open} it holds: {e}"
+            ));
+            hi = (limit..=open + 400)
+                .step_by(8)
+                .find(|&l| start(l, &mut bad).is_ok())
+                .unwrap_or(u64::MAX);
+        }
+    }
+    (hi, bad)
+}
+
+/// The map descriptors the service opens besides the sensor's own, one a
+/// pinned map: the collector's ring (`rb`, from its pin), the mapping
+/// policy's `map_run` and `map_pol`, and enrollment's `origin`, `rc` and
+/// `runs`.
+const SERVICE_MAP_COPIES: u64 = 6;
+
+/// What the service holds once ready, and what its start needs (bn-3c03):
+/// its ready line's `nofile-open` is what `/proc/PID/fd` lists; the
+/// sensor's descriptors are one a program, one a kprobe program's link
+/// (the other links are pinned and closed) and the response walk's link
+/// (from its pin), and one a pinned map and [`SERVICE_MAP_COPIES`]; the
+/// lowest limit it starts at is at most [`START_TRANSIENT_MAX`] above what
+/// it holds, and leaves a limit at which it starts and fits no run. The
+/// limit for [`no_room`], computed from the ready line, and what was
+/// wrong.
+fn descriptor_accounting() -> (u64, Vec<String>) {
+    let mut bad = Vec::new();
+    let s = Setup::new("fdbase-none", false);
+    let svc = start(&s, None);
+    let ready = svc.ready_line();
+    let held = fds_of(svc.pid);
+    let kinds = fd_kinds(svc.pid);
+    let mut pinned: Vec<String> = std::fs::read_dir(PIN_DIR).map_or_else(
+        |_| Vec::new(),
+        |d| {
+            d.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("map-"))
+                .collect()
+        },
+    );
+    pinned.sort();
+    show(&format!("maps pinned: {pinned:?}"));
+    let maps = pinned.len() as u64;
+    svc.stop();
+    let specs = playpen::observer::load::programs(playpen::observer::load::SENSOR_OBJECT)
+        .expect("the sensor's programs");
+    let kprobes = specs.iter().filter(|p| p.kind.is_kprobe()).count() as u64;
+    show(&format!(
+        "once ready: {held} descriptors {kinds:?}; {} programs ({kprobes} kprobe), {maps} maps pinned; {ready}",
+        specs.len()
+    ));
+    let open = ready_word(&ready, "nofile-open");
+    let need = ready_word(&ready, "nofile-need");
+    if open != Some(held) {
+        bad.push(format!(
+            "the ready line's nofile-open {open:?} is not the {held} descriptors the service holds"
+        ));
+    }
+    let kind = |k: &str| kinds.get(k).copied().unwrap_or(0);
+    if kind("bpf-prog") != specs.len() as u64 {
+        bad.push(format!(
+            "{} program descriptors for {} programs",
+            kind("bpf-prog"),
+            specs.len()
+        ));
+    }
+    let links = kind("bpf_link") + kind("bpf-link");
+    if links != kprobes + 1 {
+        bad.push(format!(
+            "{links} link descriptors held; only the {kprobes} kprobe programs' links and the response walk's are kept"
+        ));
+    }
+    if kind("bpf-map") != maps + SERVICE_MAP_COPIES {
+        bad.push(format!(
+            "{} map descriptors for {maps} pinned maps and the service's {SERVICE_MAP_COPIES} copies",
+            kind("bpf-map")
+        ));
+    }
+    let (Some(open), Some(need)) = (open, need) else {
+        bad.push(format!("the ready line: {ready}"));
+        return (0, bad);
+    };
+    // The highest limit at which no run fits, with half a run's room
+    // either way for a count that differs by a few at the start.
+    let limit = open + need - admission::RUN_DESCRIPTORS / 2;
+    let (hi, search) = lowest_start(held, limit, open);
+    bad.extend(search);
+    let transient = hi.saturating_sub(held);
+    show(&format!(
+        "the lowest limit the service starts at: {hi}, {transient} above the {held} it holds once ready; no run fits up to {}",
+        open + need - 1
+    ));
+    if transient > START_TRANSIENT_MAX {
+        bad.push(format!(
+            "the start needs {transient} descriptors above what the service holds once ready, more than {START_TRANSIENT_MAX}"
+        ));
+    }
+    (limit, bad)
+}
+
 /// Descriptor exhaustion of the service (bn-389u case 3).
 fn descriptors() {
     let bad = descriptors_against(None);
     assert!(bad.is_empty(), "the service: {bad:#?}");
-    let base = {
-        let s = Setup::new("fdbase-none", false);
-        let svc = start(&s, None);
-        let n = fds_of(svc.pid);
-        svc.stop();
-        n
-    };
-    let none = no_room(base);
+    let (limit, accounting) = descriptor_accounting();
+    assert!(
+        accounting.is_empty(),
+        "the service's descriptors: {accounting:#?}"
+    );
+    let none = no_room(limit);
     assert!(none.is_empty(), "with no room for a run: {none:#?}");
     let plant = descriptors_against(Some("nofdreserve"));
     show(&format!("nofdreserve: caught {plant:#?}"));
@@ -2818,8 +3102,15 @@ fn evicted_against(plant: Option<&str>) -> Vec<(String, Duration)> {
 /// `sock` with the frame sent at once after the connect and the root's
 /// pidfd, as [`ask`] and the launcher do, noting whether the frame's send
 /// worked: the reply (or the error), whether the frame was sent, and the
-/// time from connect to reply.
-fn operator_asks_noting(sock: &Path, root: libc::pid_t, label: &str) -> (String, bool, Duration) {
+/// time from connect to reply. With `late`, the frame is sent only once
+/// the service has closed the connection (or after 5 s): a launcher that
+/// sends its frame late, the plant of [`own_flood`].
+fn operator_asks_noting(
+    sock: &Path,
+    root: libc::pid_t,
+    label: &str,
+    late: bool,
+) -> (String, bool, Duration) {
     let sock = sock.to_owned();
     let label = label.to_owned();
     let mut p = fork(move |ctl| {
@@ -2830,6 +3121,15 @@ fn operator_asks_noting(sock: &Path, root: libc::pid_t, label: &str) -> (String,
             let s = UnixStream::connect(&sock)?;
             s.set_read_timeout(Some(Duration::from_millis(2500)))?;
             let fd = pidfd_open(root)?;
+            if late {
+                let mut pf = libc::pollfd {
+                    fd: s.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: polling one live pollfd.
+                unsafe { libc::poll(&raw mut pf, 1, 5_000) };
+            }
             let errno = send_frame_errno(s.as_raw_fd(), &label, fd.as_raw_fd());
             sent = errno == 0;
             if !sent {
@@ -2881,29 +3181,47 @@ fn send_frame_errno(fd: RawFd, label: &str, root: RawFd) -> i32 {
 /// must be admitted within the bound, or, its frame's send failing, be
 /// refused `NO evicted by=same-uid pid=<the holder>`: a frame that was
 /// sent is always decided, and an evicted request is told so and by whom.
-fn own_flood() -> Vec<String> {
-    let s = Setup::new("evict-own", false);
+/// At least one must be admitted (bn-3pn8's independent review, F1): with
+/// the frame sent at once, all 5 evicted is no outcome of the rule, and
+/// would be a regression (connections evicted before the service reads
+/// their frames, or the frame sent late). With `late`, the plant, each
+/// frame is sent only after the service has closed its connection.
+fn own_flood(late: bool) -> Vec<String> {
+    let s = Setup::new(if late { "evict-own-late" } else { "evict-own" }, false);
     let svc = start(&s, None);
     let mut roots = roots(5, &s);
     let mut hs = vec![holder(OPERATOR, s.operator(), 16, Hold::Idle)];
     let by = format!("NO evicted by=same-uid pid={}", hs[0].pid);
     std::thread::sleep(Duration::from_millis(500));
     let mut bad = Vec::new();
+    let (mut admitted_n, mut evicted_n) = (0_usize, 0_usize);
     for (k, r) in roots.iter().enumerate() {
         if k > 0 {
             std::thread::sleep(Duration::from_millis(300));
         }
-        let (reply, sent, t) = operator_asks_noting(&s.operator(), r.pid, &format!("op-{k}"));
+        let (reply, sent, t) = operator_asks_noting(&s.operator(), r.pid, &format!("op-{k}"), late);
         show(&format!(
             "operator request {k}: {reply} (sent {sent}) in {t:?}"
         ));
         let admitted = sent && reply.starts_with("OK ") && t < C9_BOUND;
         let evicted = !sent && reply == by;
+        admitted_n += usize::from(admitted);
+        evicted_n += usize::from(evicted);
         if !admitted && !evicted {
             bad.push(format!(
                 "under its own UID's flood, request {k}: {reply} (frame sent {sent}) in {t:?}"
             ));
         }
+    }
+    show(&format!(
+        "own flood (late {late}): {admitted_n} of {} admitted, {evicted_n} evicted before the frame",
+        roots.len()
+    ));
+    if admitted_n == 0 {
+        bad.push(format!(
+            "under its own UID's flood, no request admitted ({evicted_n} of {} evicted)",
+            roots.len()
+        ));
     }
     let stats = end_holders(&mut hs);
     show(&format!("own flood: {stats:?}"));
@@ -3082,7 +3400,16 @@ fn operator_evicted() {
             "the planted share8 service kept the operator: {share8:?}"
         ));
     }
-    bad.extend(own_flood());
+    bad.extend(own_flood(false));
+    // The plant (bn-3pn8's independent review, F1): every frame sent late,
+    // so every request is evicted, and only the floor catches it.
+    let late = own_flood(true);
+    show(&format!("own flood, frames sent late: caught {late:#?}"));
+    if !late.iter().any(|b| b.contains("no request admitted")) {
+        bad.push(format!(
+            "with every frame sent late the own-flood case caught nothing: {late:#?}"
+        ));
+    }
     bad.extend(
         evicted_before_the_frame()
             .into_iter()

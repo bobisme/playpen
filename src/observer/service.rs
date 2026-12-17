@@ -1861,8 +1861,9 @@ fn announce_ready(
 /// The line the service says on stdout once it is ready: its identity,
 /// the epoch `epoch`, the probe's writes and what `recovery` found, its
 /// descriptor limit and the runs that fit under it (`cap`, review F4 of
-/// bn-389u), with the closed journals it is to mark after `READY=1`
-/// (bn-2wci), last.
+/// bn-389u), the descriptors it held when it counted them and what the
+/// first run needs free (`nofile-open`, `nofile-need`; bn-3c03), with the
+/// closed journals it is to mark after `READY=1` (bn-2wci), last.
 fn ready_line(
     cfg: &Config,
     epoch: u64,
@@ -1871,7 +1872,7 @@ fn ready_line(
     cap: &super::admission::Capacity,
 ) -> String {
     format!(
-        "playpen observer: ready pid={} uid={} gid={} epoch={epoch:016x} probe-writes={} resumed={} epoch-lost={} unjournaled={} nofile={}/{} runs-fit={} to-mark={}",
+        "playpen observer: ready pid={} uid={} gid={} epoch={epoch:016x} probe-writes={} resumed={} epoch-lost={} unjournaled={} nofile={}/{} runs-fit={} nofile-open={} nofile-need={} to-mark={}",
         std::process::id(),
         cfg.service_uid,
         cfg.service_gid,
@@ -1882,6 +1883,9 @@ fn ready_line(
         cap.soft,
         cap.hard,
         cap.fit,
+        cap.open
+            .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+        cap.need,
         recovery.to_mark.len()
     )
 }
