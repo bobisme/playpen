@@ -144,7 +144,7 @@ use super::service::Config;
 
 /// The guard's programs, in the order of their counter slots (`GD_*` in
 /// the sensor).
-pub const COUNTERS: [&str; 20] = [
+pub const COUNTERS: [&str; 22] = [
     "guard_bpf",
     "guard_task_kill",
     "guard_ptrace",
@@ -165,6 +165,8 @@ pub const COUNTERS: [&str; 20] = [
     "guard_file_permission",
     "guard_mmap_file",
     "guard_task_setpgid",
+    "guard_file_mprotect",
+    "own_anon",
 ];
 
 /// A protected file the service hands to one run through a descriptor.

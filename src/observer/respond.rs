@@ -758,6 +758,10 @@ pub struct Forcing {
     /// The stop's drain of the ring times out at once: the runs are judged
     /// without it.
     pub no_drain: bool,
+    /// When not zero, an `ENROLL`ed run's mapping policy is installed after
+    /// its root's enrollment and this long after it, as before the review of
+    /// bn-314v, not before it (the planted service `latepolicy`).
+    pub late_policy: Duration,
 }
 
 impl Forcing {
@@ -766,6 +770,7 @@ impl Forcing {
         fail_signals: Duration::ZERO,
         fail_walks: Duration::ZERO,
         no_drain: false,
+        late_policy: Duration::ZERO,
     };
 
     /// Whether it forces no walk and no signal to fail.

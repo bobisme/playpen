@@ -48,6 +48,12 @@ pub const O_ROOT: u32 = 2;
 pub const O_STAGE2: u32 = 4;
 /// [`Origin::flags`]: counted in its run's live count.
 pub const O_COUNTED: u32 = 8;
+/// [`Origin::flags`]: of a run enrolled with a policy (`ENROLL`).
+///
+/// The service installed the policy in the sensor before the enrollment; the sensor passes
+/// it to every task the run makes and refuses such a task every file
+/// mapping while its run's slot has no policy (bn-314v).
+pub const O_POLICY: u32 = 0x10;
 
 /// `struct origin` of the sensor: one task's origin.
 #[repr(C)]
@@ -454,6 +460,21 @@ impl Origins {
     /// process that made the handle. A failure after the claim undoes only
     /// what this call did: the live count it set, then its own claim.
     pub fn enroll(&self, run: u64, root: BorrowedFd<'_>) -> Result<Enrolled, EnrollError> {
+        self.enroll_with(run, root, 0)
+    }
+
+    /// [`Origins::enroll`], with `flags` (such as [`O_POLICY`]) in the root's
+    /// origin beside [`O_ROOT`] and [`O_COUNTED`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Origins::enroll`].
+    pub fn enroll_with(
+        &self,
+        run: u64,
+        root: BorrowedFd<'_>,
+        flags: u32,
+    ) -> Result<Enrolled, EnrollError> {
         self.in_own_process().map_err(EnrollError::Handle)?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         let key = u32::try_from(run)
@@ -498,7 +519,7 @@ impl Origins {
             birth: ROOT_BIRTH | pidfs,
             parent_birth: 0,
             pidfs,
-            flags: O_ROOT | O_COUNTED,
+            flags: O_ROOT | O_COUNTED | flags,
             pend: 0,
         };
         let fd = root.as_raw_fd();
@@ -780,7 +801,7 @@ pub(super) fn map_delete<K>(map: BorrowedFd<'_>, key: &K) -> io::Result<()> {
     map_call::<K, u8>(BPF_MAP_DELETE_ELEM, map, key, std::ptr::null(), 0)
 }
 
-fn map_lookup<K, V>(map: BorrowedFd<'_>, key: &K, value: &mut V) -> io::Result<()> {
+pub(super) fn map_lookup<K, V>(map: BorrowedFd<'_>, key: &K, value: &mut V) -> io::Result<()> {
     map_call(
         BPF_MAP_LOOKUP_ELEM,
         map,

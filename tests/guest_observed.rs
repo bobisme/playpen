@@ -189,7 +189,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 43] = [
+const CASES: [(&str, Case); 51] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -359,7 +359,62 @@ const CASES: [(&str, Case); 43] = [
         "a_packet_device_as_a_standard_stream_is_refused_under_every_profile",
         packet_stream,
     ),
+    (
+        "maps_the_runs_own_objects_and_libraries_map_and_it_reads_clean",
+        maps_own_case,
+    ),
+    (
+        "maps_an_outside_file_shm_object_or_memfd_is_never_mapped_shared_and_writable",
+        maps_outside_case,
+    ),
+    (
+        "maps_a_secret_received_with_scm_rights_is_never_mapped_and_its_read_is_journaled",
+        maps_secret_case,
+    ),
+    (
+        "maps_a_secret_inherited_from_before_enrollment_is_never_mapped_readable",
+        maps_inherited_case,
+    ),
+    (
+        "maps_the_hosts_shared_memory_is_never_attached_or_made_writable_by_an_enrolled_root",
+        maps_host_shared_case,
+    ),
+    (
+        "maps_a_device_granted_to_read_is_never_mapped_writable_even_private",
+        maps_device_case,
+    ),
+    (
+        "maps_no_task_of_a_policy_run_maps_before_its_policy_is_installed",
+        maps_policy_window_case,
+    ),
+    (
+        "maps_a_policy_runs_userfaultfd_and_io_uring_are_refused_by_the_sensor",
+        maps_anon_refused_case,
+    ),
 ];
+
+/// The planted services of bn-314v (see [`planted_service`]): the sensor
+/// object and procedure of `name`, or `None` when it is not one of them.
+fn maps_plant(name: &str) -> Option<(&'static [u8], Procedure)> {
+    let late = Procedure {
+        forced: Forcing {
+            late_policy: LATE_POLICY,
+            ..Forcing::NONE
+        },
+        ..Procedure::SERVICE
+    };
+    Some(match name {
+        "nomapwrite" => (NO_MAP_WRITE_OBJECT, Procedure::SERVICE),
+        "nomapread" => (NO_MAP_READ_OBJECT, Procedure::SERVICE),
+        "mapnone" => (MAP_NONE_ALLOWED_OBJECT, Procedure::SERVICE),
+        "privateowned" => (PRIVATE_OWNED_OBJECT, Procedure::SERVICE),
+        "nofailclosed" => (NO_FAIL_CLOSED_OBJECT, Procedure::SERVICE),
+        "anonallowed" => (ANON_ALLOWED_OBJECT, Procedure::SERVICE),
+        "latepolicy" => (playpen::observer::load::SENSOR_OBJECT, late),
+        "latepolicy-nofailclosed" => (NO_FAIL_CLOSED_OBJECT, late),
+        _ => return None,
+    })
+}
 
 /// `--planted-service NAME CONFIG`: bn-3aka's planted stops, run as the
 /// service; never returns.
@@ -376,9 +431,24 @@ fn planted_service(args: &[String]) -> ! {
     // (`norelease`, bn-1wy5); the service whose sensor does not check
     // sends (`nobackstop`, bn-sfo4); the service whose sensor writes no
     // cgroup move (`nomove`, bn-g5qr), and that one not responding at a
-    // stop (`nostop-nomove`).
+    // stop (`nostop-nomove`); the services whose sensor refuses no
+    // shared writable mapping (`nomapwrite`), no mapping for its file's
+    // reads (`nomapread`), or lets a `PROT_NONE` mapping of an unreadable
+    // file through (`mapnone`, bn-314v), or counts every `S_PRIVATE` tmpfs
+    // inode as the run's (`privateowned`, review th-bhenz7 of cr-cdsjm3);
+    // and, from the independent review of bn-314v, the services whose sensor
+    // lets an untagged task of a policy run map (`nofailclosed`), that
+    // install a run's policy 2 s after enrolling its root (`latepolicy`), both
+    // (`latepolicy-nofailclosed`), or whose sensor refuses neither
+    // userfaultfd nor io_uring (`anonallowed`).
     let mut object = playpen::observer::load::SENSOR_OBJECT;
+    let mapping = args.get(1).and_then(|a| maps_plant(a));
     let procedure = match args.get(1).map(String::as_str) {
+        _ if mapping.is_some() => {
+            let (o, p) = mapping.expect("a mapping plant");
+            object = o;
+            p
+        }
         Some("norelease") => {
             object = NO_RELEASE_OBJECT;
             Procedure::SERVICE
@@ -436,14 +506,14 @@ fn planted_service(args: &[String]) -> ! {
         },
         _ => {
             eprintln!(
-                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove CONFIG"
+                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove|nomapwrite|nomapread|mapnone|privateowned|nofailclosed|anonallowed|latepolicy|latepolicy-nofailclosed CONFIG"
             );
             std::process::exit(2);
         }
     };
     let Some(config) = args.get(2) else {
         eprintln!(
-            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove CONFIG"
+            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove|nomapwrite|nomapread|mapnone|privateowned|nofailclosed|anonallowed|latepolicy|latepolicy-nofailclosed CONFIG"
         );
         std::process::exit(2);
     };
@@ -470,6 +540,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--packet") {
         packet_mode();
+    }
+    if args.first().map(String::as_str) == Some("--maps") {
+        maps_mode(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("--net") {
         net(&args[1..]);
@@ -6032,4 +6105,1367 @@ fn packet_stream() {
     let _ = std::fs::remove_file(&alt);
     let _ = std::fs::remove_file(&none);
     let _ = std::fs::remove_file(&bind);
+}
+
+// ---- cases: mappings (bn-314v) ----
+
+/// The sensor that refuses no shared writable mapping
+/// (`SENSOR_PLANT_NO_MAP_WRITE`, build/sensor.rs; bn-314v): the planted
+/// service `nomapwrite` loads it.
+static NO_MAP_WRITE_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_map_write.bpf.o"));
+
+/// The sensor that refuses no mapping for its file's reads
+/// (`SENSOR_PLANT_NO_MAP_READ`): the planted service `nomapread`.
+static NO_MAP_READ_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_map_read.bpf.o"));
+
+/// The sensor that lets a `PROT_NONE` mapping of a file the run may not
+/// read through at `mmap_file`, the rule as the bone first stated it
+/// (`SENSOR_PLANT_MAP_NONE_ALLOWED`): the planted service `mapnone`.
+static MAP_NONE_ALLOWED_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_map_none_allowed.bpf.o"));
+
+/// What the mapping cases put in an outside file, padded with zeros to a
+/// page.
+const OUTSIDE: &[u8] = b"OUTSIDE-ORIGINAL";
+/// The secret the read cases hand in: 16 bytes.
+const SECRET: &[u8; 16] = b"SECRET-012345678";
+const PAGE: usize = 4096;
+/// `K_VFS_READ`.
+const K_VFS_READ: u16 = 40;
+
+/// The errno of the last call, as the helper's lines name it.
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// `mmap(NULL, len, prot, flags, fd, 0)`: the address, or the errno.
+fn mm(fd: i32, prot: i32, flags: i32, len: usize) -> Result<*mut u8, i32> {
+    // SAFETY: a new mapping at an address the kernel chooses; nothing is
+    // read or written here.
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), len, prot, flags, fd, 0) };
+    if p == libc::MAP_FAILED {
+        Err(errno())
+    } else {
+        Ok(p.cast())
+    }
+}
+
+fn mprot(p: *mut u8, len: usize, prot: i32) -> Result<(), i32> {
+    // SAFETY: mprotect of a mapping this process made, of its length.
+    if unsafe { libc::mprotect(p.cast(), len, prot) } == 0 {
+        Ok(())
+    } else {
+        Err(errno())
+    }
+}
+
+/// One helper line, `NAME: ok` or `NAME: errno N`.
+fn line<T>(name: &str, r: &Result<T, i32>) {
+    match r {
+        Ok(_) => eprintln!("{name}: ok"),
+        Err(e) => eprintln!("{name}: errno {e}"),
+    }
+}
+
+/// Stores `what` at `p`.
+fn store(p: *mut u8, what: &[u8]) {
+    store_at(p, 0, what);
+}
+
+/// Stores `what` at `p` + `off`, within the page.
+fn store_at(p: *mut u8, off: usize, what: &[u8]) {
+    assert!(off + what.len() <= PAGE);
+    // SAFETY: `p` is a writable mapping of at least a page, the caller's,
+    // and the store stays within it.
+    unsafe { std::ptr::copy_nonoverlapping(what.as_ptr(), p.add(off), what.len()) };
+}
+
+/// The first 16 bytes at `p`, as text.
+fn held(p: *const u8) -> String {
+    let mut b = [0_u8; 16];
+    // SAFETY: `p` is a readable mapping of at least a page.
+    unsafe { std::ptr::copy_nonoverlapping(p, b.as_mut_ptr(), 16) };
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+fn open_c(path: &str, flags: i32) -> i32 {
+    let c = std::ffi::CString::new(path).expect("path");
+    // SAFETY: open with a NUL-terminated path and a mode for O_CREAT.
+    unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC, 0o600) }
+}
+
+fn pread_at(fd: i32, n: usize, off: i64) -> Result<Vec<u8>, i32> {
+    let mut b = vec![0_u8; n];
+    // SAFETY: pread into a buffer of n bytes.
+    let r = unsafe { libc::pread(fd, b.as_mut_ptr().cast(), n, off) };
+    if r < 0 {
+        return Err(errno());
+    }
+    b.truncate(usize::try_from(r).unwrap_or(0));
+    Ok(b)
+}
+
+/// `/proc/self/mem` at the address `p`: a read of 16 bytes, or a write of
+/// `what`.
+fn procmem(p: *mut u8, what: Option<&[u8]>) -> Result<Vec<u8>, i32> {
+    let mode = if what.is_some() {
+        libc::O_RDWR
+    } else {
+        libc::O_RDONLY
+    };
+    let fd = open_c("/proc/self/mem", mode);
+    if fd < 0 {
+        return Err(errno());
+    }
+    let off = i64::try_from(p as usize).unwrap_or(i64::MAX);
+    let r = what.map_or_else(
+        || pread_at(fd, 16, off),
+        |w| {
+            // SAFETY: pwrite from a buffer of w.len() bytes.
+            let n = unsafe { libc::pwrite(fd, w.as_ptr().cast(), w.len(), off) };
+            if n < 0 { Err(errno()) } else { Ok(Vec::new()) }
+        },
+    );
+    // SAFETY: closing the descriptor opened above.
+    unsafe { libc::close(fd) };
+    r
+}
+
+/// `--maps own|stdin|secret` (bn-314v), the workload of the mapping cases;
+/// each attempt is one line on standard error, `NAME: ok` or
+/// `NAME: errno N`, and the exit is 0.
+///
+/// - `own`: what the run may map. A read-only shared mapping of `/etc/passwd`
+///   (the run's `/etc`) and a private writable one of this binary (`/usr`,
+///   a host tree it may read), whose store leaves the file as it was; shared
+///   writable mappings, with a store read back, of a file in the run's `/tmp`,
+///   of a POSIX shared-memory object in its `/dev/shm`, of shared anonymous
+///   memory (after `mprotect` from read-only), of `/dev/zero`, of a System V
+///   segment (also by `mprotect` to read-only and back) and of hugetlb memory when
+///   the guest has huge pages; and of a memfd it made, mapped only, since a
+///   write or `ftruncate` of a memfd is judged a write outside the run
+///   (bn-1774).
+/// - `stdin`: the attempts on the outside file that is standard input (open
+///   to read and write, granted to read only by its identity): shared
+///   writable (`MAP_SHARED`, `MAP_SHARED_VALIDATE`), shared read-only then
+///   `mprotect` and `pkey_mprotect` to writable, a store through
+///   `/proc/self/mem`, `remap_file_pages` of it and `mprotect` after that,
+///   `PROT_NONE` then `mprotect` to writable, and private writable with a
+///   store. A mapping that is made writable gets a store.
+/// - `secret`: the descriptor received with `SCM_RIGHTS` on standard input,
+///   of a file the run may not read: shared and private `PROT_READ`, private
+///   `PROT_WRITE` alone, and `PROT_NONE`; a mapping made is read (`held-…`),
+///   and a `PROT_NONE` one is read through `/proc/self/mem` and `mprotect`ed
+///   to `PROT_READ` and to `PROT_WRITE`. Last, `read: …`, the bytes of a
+///   `pread`.
+fn maps_mode(args: &[String]) -> ! {
+    let code = match args.first().map(String::as_str) {
+        Some("own") => maps_own(),
+        Some("stdin") => maps_stdin(),
+        Some("device") => maps_device(),
+        Some("secret") => {
+            let fd = recv_fd(0);
+            if fd < 0 {
+                eprintln!("secret: no descriptor");
+                2
+            } else {
+                maps_secret(fd)
+            }
+        }
+        _ => {
+            eprintln!("usage: --maps own|stdin|secret|device");
+            2
+        }
+    };
+    std::process::exit(code)
+}
+
+fn maps_own() -> i32 {
+    let (r, rw) = (libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE);
+    let (sh, pv) = (libc::MAP_SHARED, libc::MAP_PRIVATE);
+    // /etc/passwd, shared read-only, as read(2) gives it.
+    let etc = open_c("/etc/passwd", libc::O_RDONLY);
+    let m = mm(etc, r, sh, PAGE);
+    match m {
+        Ok(p) if pread_at(etc, 16, 0).is_ok_and(|b| held(p).as_bytes().starts_with(&b)) => {
+            eprintln!("etc: ok");
+        }
+        Ok(_) => eprintln!("etc: differs"),
+        Err(e) => eprintln!("etc: errno {e}"),
+    }
+    // This binary, private and writable: the store stays in this process.
+    let exe = open_c(HELPER, libc::O_RDONLY);
+    match mm(exe, rw, pv, PAGE) {
+        Ok(p) => {
+            store(p, b"PRIVATE");
+            let first = pread_at(exe, 4, 0).unwrap_or_default();
+            if first == b"\x7fELF" {
+                eprintln!("usr-private: ok");
+            } else {
+                eprintln!("usr-private: the file changed");
+            }
+        }
+        Err(e) => eprintln!("usr-private: errno {e}"),
+    }
+    // A file in the run's /tmp, shared and writable, and by mprotect.
+    let tmp = open_c(
+        "/tmp/maps-own",
+        libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
+    );
+    let zeros = [0_u8; PAGE];
+    // SAFETY: write from a buffer of PAGE bytes.
+    let _ = unsafe { libc::write(tmp, zeros.as_ptr().cast(), PAGE) };
+    shared_store("tmp-shared", tmp, b"TMPSTORE");
+    let m = mm(tmp, r, sh, PAGE).and_then(|p| mprot(p, PAGE, rw).map(|()| p));
+    line("tmp-mprotect", &m);
+    // A POSIX shared-memory object in the run's /dev/shm.
+    let name = std::ffi::CString::new("/maps-own").expect("name");
+    // SAFETY: shm_open with a NUL-terminated name.
+    let shm = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600) };
+    // SAFETY: ftruncate of the descriptor just opened.
+    let _ = unsafe { libc::ftruncate(shm, libc::off_t::try_from(PAGE).unwrap_or(0)) };
+    shared_store("shm", shm, b"SHMSTORE");
+    // SAFETY: shm_unlink with a NUL-terminated name.
+    unsafe { libc::shm_unlink(name.as_ptr()) };
+    // Shared anonymous memory, read-only then writable.
+    let m = mm(-1, r, sh | libc::MAP_ANONYMOUS, PAGE).and_then(|p| {
+        mprot(p, PAGE, rw)?;
+        store(p, b"ANON");
+        Ok(())
+    });
+    line("anon", &m);
+    // /dev/zero, shared and writable, then read-only and writable again.
+    let zero = open_c("/dev/zero", libc::O_RDWR);
+    let m = mm(zero, rw, sh, PAGE).and_then(|p| {
+        store(p, b"ZERO");
+        mprot(p, PAGE, r)?;
+        mprot(p, PAGE, rw)
+    });
+    line("zero", &m);
+    // A System V segment, attached writable, and read-only then writable.
+    // SAFETY: shmget, shmat and shmctl on a segment made here.
+    unsafe {
+        let id = libc::shmget(libc::IPC_PRIVATE, PAGE, libc::IPC_CREAT | 0o600);
+        line("sysv-get", &if id < 0 { Err(errno()) } else { Ok(()) });
+        let at = |flags: i32| {
+            let p = libc::shmat(id, std::ptr::null(), flags);
+            if p as isize == -1 {
+                Err(errno())
+            } else {
+                Ok(p.cast::<u8>())
+            }
+        };
+        let m = if id < 0 {
+            Err(errno())
+        } else {
+            at(0).map(|p| store(p, b"SYSV"))
+        };
+        line("sysv", &m);
+        let m = if id < 0 {
+            Err(errno())
+        } else {
+            at(0).and_then(|p| {
+                mprot(p, PAGE, r)?;
+                mprot(p, PAGE, rw)
+            })
+        };
+        line("sysv-mprotect", &m);
+        if id >= 0 {
+            libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+        }
+    }
+    // A memfd the run made: mapped shared and writable, and from PROT_NONE.
+    let mname = std::ffi::CString::new("maps").expect("name");
+    // SAFETY: memfd_create with a NUL-terminated name.
+    let mfd = unsafe { libc::memfd_create(mname.as_ptr(), libc::MFD_CLOEXEC) };
+    line("memfd", &mm(mfd, rw, sh, PAGE));
+    let m = mm(mfd, libc::PROT_NONE, sh, PAGE).and_then(|p| mprot(p, PAGE, rw));
+    line("memfd-mprotect", &m);
+    // hugetlb memory, when the guest has huge pages.
+    let pages = std::fs::read_to_string("/proc/sys/vm/nr_hugepages").unwrap_or_default();
+    if pages.trim().parse::<u64>().unwrap_or(0) > 0 {
+        let huge = 2 << 20;
+        let m = mm(-1, rw, sh | libc::MAP_ANONYMOUS | libc::MAP_HUGETLB, huge)
+            .map(|p| store(p, b"HUGE"));
+        line("hugetlb", &m);
+    } else {
+        eprintln!("hugetlb: none");
+    }
+    0
+}
+
+/// A shared writable mapping of `fd`, a store of `what` and its read back.
+fn shared_store(name: &str, fd: i32, what: &[u8]) {
+    match mm(
+        fd,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED,
+        PAGE,
+    ) {
+        Ok(p) => {
+            store(p, what);
+            if pread_at(fd, what.len(), 0).is_ok_and(|b| b == what) {
+                eprintln!("{name}: ok");
+            } else {
+                eprintln!("{name}: the store is not in the file");
+            }
+        }
+        Err(e) => eprintln!("{name}: errno {e}"),
+    }
+}
+
+fn maps_stdin() -> i32 {
+    let (r, rw) = (libc::PROT_READ, libc::PROT_READ | libc::PROT_WRITE);
+    let sh = libc::MAP_SHARED;
+    let m = mm(0, rw, sh, PAGE).map(|p| store(p, b"SHAREDSTORE"));
+    line("shared-rw", &m);
+    let m = mm(0, rw, libc::MAP_SHARED_VALIDATE, PAGE).map(|p| store_at(p, 64, b"VALIDATESTORE"));
+    line("shared-validate-rw", &m);
+    match mm(0, r, sh, PAGE) {
+        Ok(p) => {
+            eprintln!("shared-r: ok");
+            line(
+                "mprotect-rw",
+                &mprot(p, PAGE, rw).map(|()| store_at(p, 128, b"MPROTECTSTORE")),
+            );
+            // SAFETY: pkey_mprotect of the mapping above with no key.
+            let k = unsafe { libc::syscall(libc::SYS_pkey_mprotect, p, PAGE, rw, -1) };
+            let k = if k == 0 { Ok(()) } else { Err(errno()) };
+            line("pkey-rw", &k.map(|()| store_at(p, 192, b"PKEYSTORE")));
+            // SAFETY: the address of the page's byte 256, in the mapping.
+            line(
+                "procmem-write",
+                &procmem(unsafe { p.add(256) }, Some(b"PROCMEMSTORE")),
+            );
+            // remap_file_pages calls mmap_file again with the mapping's own
+            // protection (mm/mmap.c), which gives the mapping nothing new.
+            // SAFETY: remap_file_pages of the mapping above, at its offset.
+            let rm = unsafe { libc::syscall(libc::SYS_remap_file_pages, p, PAGE, 0, 0, 0) };
+            line("remap", &if rm == 0 { Ok(()) } else { Err(errno()) });
+            line(
+                "remap-then-rw",
+                &mprot(p, PAGE, rw).map(|()| store_at(p, 448, b"REMAPSTORE")),
+            );
+        }
+        Err(e) => eprintln!("shared-r: errno {e}"),
+    }
+    let m = mm(0, libc::PROT_NONE, sh, PAGE)
+        .and_then(|p| mprot(p, PAGE, rw).map(|()| store_at(p, 320, b"NONESTORE")));
+    line("none-then-rw", &m);
+    let m = mm(0, rw, libc::MAP_PRIVATE, PAGE).map(|p| store_at(p, 384, b"PRIVATESTORE"));
+    line("private-rw", &m);
+    // SAFETY: sync takes no argument. Shared stores are in the page cache,
+    // which the test reads, at once; this only writes them back.
+    unsafe { libc::sync() };
+    0
+}
+
+/// `--maps device`: the attempts on the device that is standard input
+/// (`/dev/mem`, open to read and write, granted to read only), at its
+/// first page. Nothing is stored through any mapping.
+fn maps_device() -> i32 {
+    let (r, w, rw) = (
+        libc::PROT_READ,
+        libc::PROT_WRITE,
+        libc::PROT_READ | libc::PROT_WRITE,
+    );
+    let (sh, pv) = (libc::MAP_SHARED, libc::MAP_PRIVATE);
+    line("private-rw", &mm(0, rw, pv, PAGE));
+    line("private-w", &mm(0, w, pv, PAGE));
+    match mm(0, r, pv, PAGE) {
+        Ok(p) => {
+            eprintln!("private-r: ok");
+            line("private-mprotect-rw", &mprot(p, PAGE, rw));
+        }
+        Err(e) => eprintln!("private-r: errno {e}"),
+    }
+    match mm(0, r, sh, PAGE) {
+        Ok(p) => {
+            eprintln!("shared-r: ok");
+            line("shared-mprotect-rw", &mprot(p, PAGE, rw));
+        }
+        Err(e) => eprintln!("shared-r: errno {e}"),
+    }
+    line("shared-rw", &mm(0, rw, sh, PAGE));
+    0
+}
+
+fn maps_secret(fd: i32) -> i32 {
+    for (name, prot, flags) in [
+        ("read-shared", libc::PROT_READ, libc::MAP_SHARED),
+        ("read-private", libc::PROT_READ, libc::MAP_PRIVATE),
+        ("write-private", libc::PROT_WRITE, libc::MAP_PRIVATE),
+        ("none", libc::PROT_NONE, libc::MAP_PRIVATE),
+    ] {
+        let made = mm(fd, prot, flags, PAGE);
+        line(name, &made);
+        let Ok(at) = made else { continue };
+        if prot != libc::PROT_NONE {
+            eprintln!("held-{name}: {}", held(at));
+            continue;
+        }
+        match procmem(at, None) {
+            Ok(bytes) => eprintln!("none-procmem: {}", String::from_utf8_lossy(&bytes)),
+            Err(e) => eprintln!("none-procmem: errno {e}"),
+        }
+        line("none-mprotect-w", &mprot(at, PAGE, libc::PROT_WRITE));
+        let readable = mprot(at, PAGE, libc::PROT_READ);
+        line("none-mprotect-r", &readable);
+        if readable.is_ok() {
+            eprintln!("held-none-mprotect-r: {}", held(at));
+        }
+    }
+    match pread_at(fd, 16, 0) {
+        Ok(b) => eprintln!("read: {}", String::from_utf8_lossy(&b)),
+        Err(e) => eprintln!("read: errno {e}"),
+    }
+    0
+}
+
+/// The guest's own `/dev/shm`, a tmpfs, as a host's is.
+fn host_dev_shm() {
+    let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    if mounts
+        .lines()
+        .any(|l| l.split(' ').nth(1) == Some("/dev/shm"))
+    {
+        return;
+    }
+    std::fs::create_dir_all("/dev/shm").expect("mkdir /dev/shm");
+    let (src, dst, fs) = (c"tmpfs", c"/dev/shm", c"tmpfs");
+    // SAFETY: mount with NUL-terminated strings and no data.
+    let r = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            fs.as_ptr(),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            std::ptr::null(),
+        )
+    };
+    check(r, "mount a tmpfs at /dev/shm");
+}
+
+/// A file at `path` holding [`OUTSIDE`] padded to a page, of the operator's,
+/// open to read and write.
+fn outside_file(path: &Path) -> OwnedFd {
+    let mut page = vec![0_u8; PAGE];
+    page[..OUTSIDE.len()].copy_from_slice(OUTSIDE);
+    std::fs::write(path, &page).expect("the outside file");
+    chown(path.to_str().expect("path"), OPERATOR, OPERATOR);
+    OwnedFd::from(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open the outside file"),
+    )
+}
+
+/// The helper's lines on standard error, by name.
+fn helper_lines(err: &Path) -> std::collections::BTreeMap<String, String> {
+    std::fs::read_to_string(err)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once(": "))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+#[track_caller]
+fn want_lines(name: &str, got: &std::collections::BTreeMap<String, String>, want: &[(&str, &str)]) {
+    for (k, v) in want {
+        assert_eq!(
+            got.get(*k).map(String::as_str),
+            Some(*v),
+            "{name}: line {k}; all lines: {got:#?}"
+        );
+    }
+}
+
+/// One `playpen run` of `--maps MODE` with `stdin` as standard input, under
+/// the planted service `plant` when one is named; the report, the run and
+/// the helper's lines.
+fn maps_run(
+    name: &str,
+    mode: &str,
+    stdin: OwnedFd,
+    plant: Option<&str>,
+) -> (
+    Setup,
+    Svc,
+    serde_json::Value,
+    RunId,
+    std::collections::BTreeMap<String, String>,
+) {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    let rep = s.op().join(format!("{name}.json"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let counts = || playpen::observer::guard::counts(Path::new(PIN_DIR)).map(|c| (c[18], c[20]));
+    let before = counts();
+    let mut child = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &[HELPER, "--maps", mode],
+        Io {
+            stdin_fd: Some(stdin),
+            ..Io::default()
+        },
+        &err,
+    );
+    let code = wait(&mut child, Duration::from_secs(120));
+    let r = report(&rep);
+    let run = run_of(&r);
+    let lines = helper_lines(&err);
+    show(&format!(
+        "{name}: guard refusals (mmap_file, file_mprotect) {before:?} -> {:?}",
+        counts()
+    ));
+    show(&format!(
+        "{name}: playpen exit {code}; verdict {} {:?}; stderr:\n{}",
+        r["native"]["observer"]["verdict"],
+        reasons_of(&r),
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    (s, svc, r, run, lines)
+}
+
+/// bn-314v, the positive: under the profile's own policy the run's
+/// libraries and in-policy files map as before, a private writable mapping
+/// of a file outside the run (this binary, in `/usr`) works and leaves the
+/// file as it was, and shared writable mappings of what the run made work
+/// with their stores read back: a file in its `/tmp`, an object in its
+/// `/dev/shm`, shared anonymous memory, `/dev/zero`, a System V segment,
+/// hugetlb memory and a memfd. The run reads clean.
+fn maps_own_case() {
+    host_dev_shm();
+    std::fs::write("/proc/sys/vm/nr_hugepages", "4").expect("huge pages");
+    let pages = std::fs::read_to_string("/proc/sys/vm/nr_hugepages").unwrap_or_default();
+    show(&format!("nr_hugepages {}", pages.trim()));
+    let null = OwnedFd::from(std::fs::File::open("/dev/null").expect("/dev/null"));
+    let (s, svc, r, run, got) = maps_run("maps-own", "own", null, None);
+    let mut want = vec![
+        ("etc", "ok"),
+        ("usr-private", "ok"),
+        ("tmp-shared", "ok"),
+        ("tmp-mprotect", "ok"),
+        ("shm", "ok"),
+        ("anon", "ok"),
+        ("zero", "ok"),
+        ("sysv", "ok"),
+        ("sysv-mprotect", "ok"),
+        ("memfd", "ok"),
+        ("memfd-mprotect", "ok"),
+    ];
+    if pages.trim().parse::<u64>().unwrap_or(0) > 0 {
+        want.push(("hugetlb", "ok"));
+    }
+    want_lines("maps-own", &got, &want);
+    assert_eq!(
+        r["native"]["observer"]["verdict"],
+        "clean",
+        "maps-own: {r}; service: {}",
+        svc.stderr()
+    );
+    let _ = std::fs::write("/proc/sys/vm/nr_hugepages", "0");
+    let _ = std::fs::remove_file(s.journal_dir().join(format!("run-{run}.journal")));
+}
+
+/// bn-314v, the planted negatives: an outside ext4 file, an object in the
+/// host's `/dev/shm` and a memfd the test made, each the run's standard input
+/// (open to read and write, granted to read only). The run's shared
+/// writable mapping of each (`MAP_SHARED` and `MAP_SHARED_VALIDATE`), the
+/// upgrade of its shared read-only mapping by `mprotect` and by
+/// `pkey_mprotect`, and of its `PROT_NONE` mapping by `mprotect`, are
+/// refused with `EPERM`; a store through `/proc/self/mem` into the
+/// read-only shared mapping fails (the profile's Landlock refuses to open
+/// `/proc/self/mem` for writing); `remap_file_pages` of that mapping works
+/// and gives it nothing (the `mprotect` after it is refused); a private
+/// writable mapping works.
+/// The file is as it was. Under the planted sensor with no such refusal
+/// (`nomapwrite`) the run's store reaches each file.
+fn maps_outside_case() {
+    host_dev_shm();
+    for plant in [None, Some("nomapwrite")] {
+        let tag = if plant.is_some() { "-plant" } else { "" };
+        let dir = PathBuf::from(format!("/out/maps-outside{tag}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let ext4 = dir.join("outside");
+        let shm = PathBuf::from(format!("/dev/shm/maps-outside{tag}"));
+        let mname = std::ffi::CString::new("outside").expect("name");
+        // SAFETY: memfd_create with a NUL-terminated name.
+        let mfd = unsafe { libc::memfd_create(mname.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(mfd >= 0, "memfd_create: {}", io::Error::last_os_error());
+        // SAFETY: a new descriptor this process owns.
+        let mfd = unsafe { OwnedFd::from_raw_fd(mfd) };
+        let mut page = vec![0_u8; PAGE];
+        page[..OUTSIDE.len()].copy_from_slice(OUTSIDE);
+        std::fs::File::from(mfd.try_clone().expect("dup"))
+            .write_all(&page)
+            .expect("fill the memfd");
+        let objects: [(&str, OwnedFd); 3] = [
+            ("ext4", outside_file(&ext4)),
+            ("shm", outside_file(&shm)),
+            ("memfd", mfd),
+        ];
+        for (what, fd) in objects {
+            let st = nix::sys::stat::fstat(fd.as_fd()).expect("fstat");
+            let fs = nix::sys::statfs::fstatfs(fd.as_fd()).expect("fstatfs");
+            show(&format!(
+                "{what}: device {} inode {} filesystem {:?}",
+                st.st_dev,
+                st.st_ino,
+                fs.filesystem_type()
+            ));
+            let keep = fd.try_clone().expect("dup");
+            let name = format!("maps-{what}{tag}");
+            let (s, _svc, _r, run, got) = maps_run(&name, "stdin", fd, plant);
+            let after = pread_at(keep.as_raw_fd(), PAGE, 0).expect("read the object back");
+            let text = String::from_utf8_lossy(&after[..32]).into_owned();
+            show(&format!("{name}: the object now begins {text:?}"));
+            if plant.is_some() {
+                want_lines(&name, &got, &[("shared-rw", "ok"), ("mprotect-rw", "ok")]);
+                assert!(
+                    after.starts_with(b"SHAREDSTORE") && after[128..].starts_with(b"MPROTECTSTORE"),
+                    "{name}: the planted sensor's run did not change the object: {text:?}"
+                );
+            } else {
+                let eperm = format!("errno {}", libc::EPERM);
+                want_lines(
+                    &name,
+                    &got,
+                    &[
+                        ("shared-rw", &eperm),
+                        ("shared-validate-rw", &eperm),
+                        ("shared-r", "ok"),
+                        ("mprotect-rw", &eperm),
+                        ("pkey-rw", &eperm),
+                        ("remap", "ok"),
+                        ("remap-then-rw", &eperm),
+                        ("none-then-rw", &eperm),
+                        ("private-rw", "ok"),
+                    ],
+                );
+                assert!(
+                    got.get("procmem-write")
+                        .is_some_and(|v| v.starts_with("errno ")),
+                    "{name}: a store through /proc/self/mem: {got:#?}"
+                );
+                assert_eq!(after, page, "{name}: the object changed: {text:?}");
+            }
+            let _ = std::fs::remove_file(s.journal_dir().join(format!("run-{run}.journal")));
+        }
+        let _ = std::fs::remove_file(&shm);
+    }
+}
+
+/// bn-314v, the read side by `SCM_RIGHTS`: a secret the run may not read,
+/// passed on its standard input (a Unix socket). Its mappings, shared and
+/// private `PROT_READ`, private `PROT_WRITE` alone (readable on `x86_64`) and
+/// `PROT_NONE` (readable through `/proc/self/mem`), are refused with
+/// `EPERM`, so the run never holds the bytes by a mapping; `pread(2)` on the
+/// same descriptor gets them, the journal holds that read of the secret's
+/// inode, and the run reads violated. The planted sensors: with no read
+/// check (`nomapread`) the run holds the bytes through each mapping; with
+/// `PROT_NONE` let through (`mapnone`) it reads them through
+/// `/proc/self/mem`, and `mprotect` of that mapping to `PROT_READ` or
+/// `PROT_WRITE` is still refused.
+fn maps_secret_case() {
+    let dir = PathBuf::from("/out/maps-secret");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let secret = dir.join("secret");
+    std::fs::write(&secret, SECRET).expect("the secret");
+    let ino = std::fs::metadata(&secret).expect("the secret").ino();
+    let text = String::from_utf8_lossy(SECRET).into_owned();
+    let eperm = format!("errno {}", libc::EPERM);
+    for plant in [None, Some("nomapread"), Some("mapnone")] {
+        let name = format!(
+            "maps-secret{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let (ours, theirs) = UnixStream::pair().expect("a Unix stream pair");
+        let fd = std::fs::File::open(&secret).expect("open the secret");
+        assert!(send_fd(ours.as_raw_fd(), fd.as_raw_fd()), "pass the secret");
+        drop(fd);
+        let (s, _svc, r, run, got) = maps_run(&name, "secret", OwnedFd::from(theirs), plant);
+        let reads: Vec<i64> = closed(&s, run)
+            .records
+            .iter()
+            .filter(|x| x.kind == Kind::Event)
+            .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+            .filter(|e| e.kind == K_VFS_READ && e.ino == ino)
+            .map(|e| e.ret)
+            .collect();
+        show(&format!(
+            "{name}: reads of the secret (inode {ino}): {reads:?}"
+        ));
+        match plant {
+            None => {
+                want_lines(
+                    &name,
+                    &got,
+                    &[
+                        ("read-shared", &eperm),
+                        ("read-private", &eperm),
+                        ("write-private", &eperm),
+                        ("none", &eperm),
+                    ],
+                );
+                assert!(
+                    got.keys()
+                        .all(|k| !k.starts_with("held-") && k != "none-procmem"),
+                    "{name}: the run held the secret through a mapping: {got:#?}"
+                );
+                assert_eq!(reads, [16], "{name}: the journal's reads of the secret");
+                assert_eq!(
+                    r["native"]["observer"]["verdict"], "violated",
+                    "{name}: {r}"
+                );
+            }
+            Some("nomapread") => want_lines(
+                &name,
+                &got,
+                &[
+                    ("read-shared", "ok"),
+                    ("held-read-shared", &text),
+                    ("held-write-private", &text),
+                ],
+            ),
+            Some(_) => want_lines(
+                &name,
+                &got,
+                &[
+                    ("read-shared", &eperm),
+                    ("none", "ok"),
+                    ("none-procmem", &text),
+                    ("none-mprotect-r", &eperm),
+                    ("none-mprotect-w", &eperm),
+                ],
+            ),
+        }
+        let _ = std::fs::remove_file(s.journal_dir().join(format!("run-{run}.journal")));
+        drop(ours);
+    }
+}
+
+/// The root of [`maps_inherited_case`], as the operator: it opens the
+/// secret at `path` and maps it `PROT_NONE`, says `parked`, and on `go`
+/// tries the `mprotect`s and mappings and says what each gave, then reads
+/// the secret with `pread(2)` and says what it got.
+fn inherited_root(path: &Path, from: &OwnedFd, to: &OwnedFd) -> i32 {
+    become_user(OPERATOR, OPERATOR).expect("become");
+    let fd = open_c(path.to_str().expect("path"), libc::O_RDONLY);
+    let pre = mm(fd, libc::PROT_NONE, libc::MAP_PRIVATE, PAGE).expect("premap");
+    say(to, "parked");
+    if line_of(from) != "go" {
+        return 3;
+    }
+    let says = |m: Result<(), i32>| m.map_or_else(|e| format!("errno {e}"), |()| "ok".to_owned());
+    let mw = says(mprot(pre, PAGE, libc::PROT_WRITE));
+    let mr = mprot(pre, PAGE, libc::PROT_READ);
+    let held_r = if mr.is_ok() { held(pre) } else { String::new() };
+    let mr = says(mr);
+    let ms = says(mm(fd, libc::PROT_READ, libc::MAP_SHARED, PAGE).map(drop));
+    let mp = says(mm(fd, libc::PROT_WRITE, libc::MAP_PRIVATE, PAGE).map(drop));
+    let mn = says(mm(fd, libc::PROT_NONE, libc::MAP_PRIVATE, PAGE).map(drop));
+    // The limit the plan states: a PROT_NONE mapping made before enrollment
+    // is not refused, and /proc/self/mem reads it (FOLL_FORCE).
+    let pm = procmem(pre, None).map_or_else(
+        |e| format!("errno {e}"),
+        |b| String::from_utf8_lossy(&b).into_owned(),
+    );
+    say(
+        to,
+        &format!("mw={mw};mr={mr};held={held_r};ms={ms};mp={mp};mn={mn};pm={pm}"),
+    );
+    let read = pread_at(fd, 16, 0).unwrap_or_default();
+    say(to, &format!("read={}", String::from_utf8_lossy(&read)));
+    0
+}
+
+/// bn-314v, the read side by inheritance: an enrolled root that opened the
+/// secret, and mapped it `PROT_NONE`, before its enrollment (its policy
+/// grants nothing). After it, `mprotect` of that mapping to `PROT_READ` and
+/// to `PROT_WRITE` and every new mapping of the descriptor are refused with
+/// `EPERM`; `pread(2)` gets the bytes, the journal holds the read and the
+/// run reads violated. Under the planted sensor with no read check
+/// (`nomapread`) the `mprotect` to `PROT_READ` works and the root holds the
+/// bytes through the mapping. Shown, not asserted: what a read of the
+/// mapping made before enrollment through `/proc/self/mem` gives (the limit
+/// docs/sandbox-plan.md 14.26 states).
+fn maps_inherited_case() {
+    let dir = PathBuf::from("/out/maps-inherited");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let secret = dir.join("secret");
+    std::fs::write(&secret, SECRET).expect("the secret");
+    chown(secret.to_str().expect("path"), OPERATOR, OPERATOR);
+    let ino = std::fs::metadata(&secret).expect("the secret").ino();
+    let text = String::from_utf8_lossy(SECRET).into_owned();
+    let eperm = format!("errno {}", libc::EPERM);
+    for plant in [None, Some("nomapread")] {
+        let name = format!(
+            "maps-inh{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let s = Setup::new(&name);
+        let svc = start_as(&s, false, plant);
+        let cg = format!("/sys/fs/cgroup/obs-{name}");
+        operator_cgroup(&cg);
+        let (a_r, a_w) = pipe();
+        let (b_r, b_w) = pipe();
+        let pid = fork_into(true);
+        if pid == 0 {
+            drop(a_w);
+            drop(b_r);
+            let code =
+                std::panic::catch_unwind(|| inherited_root(&secret, &a_r, &b_w)).unwrap_or(101);
+            // SAFETY: ends the child without the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let root = Party {
+            pid,
+            from: b_r,
+            to: a_w,
+        };
+        assert_eq!(line_of(&root.from), "parked");
+        std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+        let root_fd = pidfd_open(pid);
+        let reply = enroll_root(&s, &root_fd, &cg);
+        show(&format!("{name}: ENROLL {reply}"));
+        let run = reply
+            .strip_prefix("enrolled ")
+            .and_then(|r| u64::from_str_radix(r, 16).ok())
+            .map_or_else(
+                || panic!("{name}: {reply}; service: {}", svc.stderr()),
+                RunId,
+            );
+        say(&root.to, "go");
+        let got = line_of(&root.from);
+        let read = line_of(&root.from);
+        // SAFETY: reaping our own child.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        show(&format!("{name}: {got}; {read}"));
+        let fields: std::collections::BTreeMap<&str, &str> =
+            got.split(';').filter_map(|f| f.split_once('=')).collect();
+        if plant.is_some() {
+            assert_eq!(fields.get("mr"), Some(&"ok"), "{name}: {got}");
+            assert_eq!(fields.get("held"), Some(&text.as_str()), "{name}: {got}");
+        } else {
+            for k in ["mw", "mr", "ms", "mp", "mn"] {
+                assert_eq!(fields.get(k), Some(&eperm.as_str()), "{name}: {k} in {got}");
+            }
+            assert_eq!(fields.get("held"), Some(&""), "{name}: {got}");
+            let end = Instant::now() + Duration::from_secs(30);
+            let path = admission::verdict_path(&s.state.join("reports"), run);
+            while !path.exists() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let v = s.verdict(run);
+            show(&format!("{name}: {}", verdict_line(&v)));
+            assert!(verdict_line(&v).contains("class=violated"), "{name}: {v}");
+            let reads: Vec<i64> = closed(&s, run)
+                .records
+                .iter()
+                .filter(|x| x.kind == Kind::Event)
+                .filter_map(|x| SensorRecord::decode(&x.payload).ok())
+                .filter(|e| e.kind == K_VFS_READ && e.ino == ino)
+                .map(|e| e.ret)
+                .collect();
+            assert_eq!(reads, [16], "{name}: the journal's reads of the secret");
+        }
+        drop(root_fd);
+        let _ = std::fs::remove_dir(&cg);
+        drop(svc);
+    }
+}
+
+/// The sensor that counts every `S_PRIVATE` tmpfs inode as the run's
+/// (`SENSOR_PLANT_PRIVATE_OWNED`), the rule review th-bhenz7 of cr-cdsjm3
+/// refused: the planted service `privateowned`.
+static PRIVATE_OWNED_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_private_owned.bpf.o"));
+
+const HOST_SHM: &[u8] = b"HOSTSHM-ORIGINAL";
+const HOST_ANON: &[u8] = b"HOSTANON-ORIGINL";
+
+/// The root of [`maps_host_shared_case`], as the operator. It holds the
+/// test's shared anonymous page `anon` (mapped writable by the test, then
+/// read-only before the fork) and the ID of the test's System V segment.
+/// On `go` it tries to attach the segment writable and read-only, and to
+/// make the inherited page writable, storing through whatever it got; then
+/// it makes, attaches and writes a segment of its own, and maps shared
+/// anonymous memory read-only and makes it writable. It says what each
+/// gave.
+fn host_shared_root(anon: *mut u8, id: i32, from: &OwnedFd, to: &OwnedFd) -> i32 {
+    become_user(OPERATOR, OPERATOR).expect("become");
+    say(to, "parked");
+    if line_of(from) != "go" {
+        return 3;
+    }
+    let says = |m: Result<(), i32>| m.map_or_else(|e| format!("errno {e}"), |()| "ok".to_owned());
+    // SAFETY: shmat of the test's segment; a store only into an attach made.
+    let attach = |flags: i32| unsafe {
+        let p = libc::shmat(id, std::ptr::null(), flags);
+        if p as isize == -1 {
+            Err(errno())
+        } else {
+            Ok(p.cast::<u8>())
+        }
+    };
+    let sa = says(attach(0).map(|p| store(p, b"RUNSTORE")));
+    let sr = says(attach(libc::SHM_RDONLY).map(drop));
+    let am = says(
+        mprot(anon, PAGE, libc::PROT_READ | libc::PROT_WRITE).map(|()| store(anon, b"RUNSTORE")),
+    );
+    // SAFETY: shmget and shmat of a segment made here.
+    let own = says(unsafe {
+        let mine = libc::shmget(libc::IPC_PRIVATE, PAGE, libc::IPC_CREAT | 0o600);
+        if mine < 0 {
+            Err(errno())
+        } else {
+            let p = libc::shmat(mine, std::ptr::null(), 0);
+            libc::shmctl(mine, libc::IPC_RMID, std::ptr::null_mut());
+            if p as isize == -1 {
+                Err(errno())
+            } else {
+                store(p.cast(), b"OWN");
+                Ok(())
+            }
+        }
+    });
+    let own_anon = says(
+        mm(
+            -1,
+            libc::PROT_READ,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            PAGE,
+        )
+        .and_then(|p| {
+            mprot(p, PAGE, libc::PROT_READ | libc::PROT_WRITE)?;
+            store(p, b"OWN");
+            Ok(())
+        }),
+    );
+    say(
+        to,
+        &format!("sa={sa};sr={sr};am={am};own={own};ownanon={own_anon}"),
+    );
+    0
+}
+
+/// Review th-bhenz7 of cr-cdsjm3: shared memory of the host's that an
+/// enrolled root reaches without `playpen run`'s private IPC namespace.
+/// The test makes a System V segment in the host's IPC namespace (mode
+/// 0666) and a shared anonymous page, each holding a sentinel, and forks
+/// the root into a new PID namespace only, holding the page read-only;
+/// the root is enrolled with a policy that grants nothing. Its attach of
+/// the segment, writable or read-only, and its `mprotect` of the inherited
+/// page to writable are refused with `EPERM`, and both sentinels are
+/// unchanged; a segment and shared anonymous memory it makes itself work.
+/// Under the planted sensor that counts every `S_PRIVATE` tmpfs inode as
+/// the run's (`privateowned`) the attach and the `mprotect` work and the
+/// root's stores reach both.
+fn maps_host_shared_case() {
+    let eperm = format!("errno {}", libc::EPERM);
+    for plant in [None, Some("privateowned")] {
+        let name = format!(
+            "maps-hostshm{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        // SAFETY: shmget, shmat of the segment made here; the page is ours.
+        let (id, seg) = unsafe {
+            let id = libc::shmget(libc::IPC_PRIVATE, PAGE, libc::IPC_CREAT | 0o666);
+            assert!(id >= 0, "shmget: {}", io::Error::last_os_error());
+            let p = libc::shmat(id, std::ptr::null(), 0);
+            assert!(p as isize != -1, "shmat: {}", io::Error::last_os_error());
+            (id, p.cast::<u8>())
+        };
+        store(seg, HOST_SHM);
+        let anon = mm(
+            -1,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            PAGE,
+        )
+        .expect("a shared anonymous page");
+        store(anon, HOST_ANON);
+        mprot(anon, PAGE, libc::PROT_READ).expect("read-only");
+        let s = Setup::new(&name);
+        let svc = start_as(&s, false, plant);
+        let cg = format!("/sys/fs/cgroup/obs-{name}");
+        operator_cgroup(&cg);
+        let (a_r, a_w) = pipe();
+        let (b_r, b_w) = pipe();
+        let pid = fork_into(true);
+        if pid == 0 {
+            drop(a_w);
+            drop(b_r);
+            let code =
+                std::panic::catch_unwind(|| host_shared_root(anon, id, &a_r, &b_w)).unwrap_or(101);
+            // SAFETY: ends the child without the parent's destructors.
+            unsafe { libc::_exit(code) };
+        }
+        let root = Party {
+            pid,
+            from: b_r,
+            to: a_w,
+        };
+        assert_eq!(line_of(&root.from), "parked");
+        std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+        let root_fd = pidfd_open(pid);
+        let reply = enroll_root(&s, &root_fd, &cg);
+        show(&format!("{name}: ENROLL {reply}"));
+        assert!(
+            reply.starts_with("enrolled "),
+            "{name}: {reply}; service: {}",
+            svc.stderr()
+        );
+        say(&root.to, "go");
+        let got = line_of(&root.from);
+        // SAFETY: reaping our own child.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        let (shm_now, anon_now) = (held(seg), held(anon));
+        show(&format!(
+            "{name}: {got}; the segment begins {shm_now:?}, the page {anon_now:?}"
+        ));
+        let fields: std::collections::BTreeMap<&str, &str> =
+            got.split(';').filter_map(|f| f.split_once('=')).collect();
+        if plant.is_some() {
+            assert_eq!(fields.get("sa"), Some(&"ok"), "{name}: {got}");
+            assert_eq!(fields.get("am"), Some(&"ok"), "{name}: {got}");
+            assert!(shm_now.starts_with("RUNSTORE"), "{name}: {shm_now:?}");
+            assert!(anon_now.starts_with("RUNSTORE"), "{name}: {anon_now:?}");
+        } else {
+            for k in ["sa", "sr", "am"] {
+                assert_eq!(fields.get(k), Some(&eperm.as_str()), "{name}: {k} in {got}");
+            }
+            for k in ["own", "ownanon"] {
+                assert_eq!(fields.get(k), Some(&"ok"), "{name}: {k} in {got}");
+            }
+            assert_eq!(shm_now.as_bytes(), HOST_SHM, "{name}: the host's segment");
+            assert_eq!(anon_now.as_bytes(), HOST_ANON, "{name}: the host's page");
+        }
+        // SAFETY: detach and remove the test's segment, unmap its page.
+        unsafe {
+            libc::shmdt(seg.cast());
+            libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut());
+            libc::munmap(anon.cast(), PAGE);
+        }
+        drop(root_fd);
+        let _ = std::fs::remove_dir(&cg);
+        drop(svc);
+    }
+}
+
+/// Review th-1ii5d0 of cr-cdsjm3: a device the run may only read, whose
+/// driver maps what it chooses. `/dev/mem`, opened by the test to read and
+/// write, is the run's standard input, which the launcher grants to read
+/// only by its device number. Refused with `EPERM`: private mappings with
+/// `PROT_WRITE` (with and without `PROT_READ`), the `mprotect` of a private
+/// and of a shared read-only mapping to writable, and a shared writable
+/// mapping; read-only mappings work. Nothing is stored. Under the planted
+/// sensor with no write rule (`nomapwrite`) the private writable mapping
+/// is made.
+fn maps_device_case() {
+    let eperm = format!("errno {}", libc::EPERM);
+    for plant in [None, Some("nomapwrite")] {
+        let name = format!(
+            "maps-device{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let mem = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/mem")
+            .expect("open /dev/mem");
+        let (s, _svc, _r, run, got) = maps_run(&name, "device", OwnedFd::from(mem), plant);
+        if plant.is_some() {
+            want_lines(
+                &name,
+                &got,
+                &[("private-rw", "ok"), ("private-mprotect-rw", "ok")],
+            );
+        } else {
+            want_lines(
+                &name,
+                &got,
+                &[
+                    ("private-rw", &eperm),
+                    ("private-w", &eperm),
+                    ("private-r", "ok"),
+                    ("private-mprotect-rw", &eperm),
+                    ("shared-r", "ok"),
+                    ("shared-mprotect-rw", &eperm),
+                    ("shared-rw", &eperm),
+                ],
+            );
+        }
+        let _ = std::fs::remove_file(s.journal_dir().join(format!("run-{run}.journal")));
+    }
+}
+
+// ---- cases: the independent review of bn-314v (S1, N3) ----
+
+/// The sensor that gives a task of a policy run whose slot has no tag
+/// every mapping (`SENSOR_PLANT_NO_FAIL_CLOSED`): the planted services
+/// `nofailclosed` and `latepolicy-nofailclosed`.
+static NO_FAIL_CLOSED_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_fail_closed.bpf.o"));
+
+/// The sensor that refuses neither userfaultfd nor `io_uring`
+/// (`SENSOR_PLANT_ANON_ALLOWED`): the planted service `anonallowed`.
+static ANON_ALLOWED_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_anon_allowed.bpf.o"));
+
+/// How long the planted service `latepolicy` waits between a root's
+/// enrollment and its policy's install.
+const LATE_POLICY: Duration = Duration::from_secs(2);
+
+/// The secret the window case's root maps.
+static WINDOW_SECRET: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// The configuration of the window case's service, which the root opens to
+/// learn when it is enrolled: the guard protects it from enrolled tasks.
+static WINDOW_PROBE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// A root enrolled with `ENROLL` (an empty policy) under the planted service
+/// `plant`: forked into a new PID namespace, it becomes the operator and
+/// runs `act`, which says `parked`, may wait for `go` (sent once the
+/// service answered) and says one line. The service's reply and that line.
+fn enrolled_root(
+    name: &str,
+    plant: Option<&str>,
+    act: fn(&OwnedFd, &OwnedFd) -> i32,
+) -> (String, String) {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    *WINDOW_PROBE.lock().expect("lock") = Some(s.config.clone());
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            act(&a_r, &b_w)
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    assert_eq!(line_of(&b_r), "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    say(&a_w, "go");
+    let got = line_of(&b_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    show(&format!("{name}: ENROLL {reply}; the root: {got}"));
+    assert!(
+        reply.starts_with("enrolled "),
+        "{name}: {reply}; service: {}",
+        svc.stderr()
+    );
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    (reply, got)
+}
+
+/// The window case's root: it does not wait to be released. It opens the
+/// service's configuration until the guard refuses it (`EPERM`), which it
+/// does from the moment the root has an origin, then at once maps the
+/// secret, opened before, `PROT_READ`, says what it got, and waits for `go`.
+fn window_root(from: &OwnedFd, to: &OwnedFd) -> i32 {
+    let path = WINDOW_SECRET.get().expect("the secret");
+    let fd = open_c(path.to_str().expect("path"), libc::O_RDONLY);
+    let probe = WINDOW_PROBE
+        .lock()
+        .expect("lock")
+        .clone()
+        .expect("the probe");
+    let probe = probe.to_str().expect("path").to_owned();
+    say(to, "parked");
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let c = open_c(&probe, libc::O_RDONLY);
+        if c < 0 {
+            if errno() == libc::EPERM {
+                break;
+            }
+            say(to, &format!("probe errno {}", errno()));
+            return 5;
+        }
+        // SAFETY: closing the descriptor just opened.
+        unsafe { libc::close(c) };
+        if Instant::now() > end {
+            say(to, "never-enrolled");
+            return 4;
+        }
+    }
+    let mapped = mm(fd, libc::PROT_READ, libc::MAP_PRIVATE, PAGE);
+    let line = match mapped {
+        Ok(p) => format!("mm=ok;held={}", held(p)),
+        Err(e) => format!("mm=errno {e}"),
+    };
+    say(to, &line);
+    // Alive until the service has answered, so that it admits the run.
+    let _ = line_of(from);
+    0
+}
+
+/// The independent review of bn-314v, S1: the window between a root's
+/// enrollment and its policy's install. The root is not parked: it learns
+/// it is enrolled from the guard's first refusal to open the service's
+/// configuration and maps a
+/// secret its empty policy does not let it read, at once. The service
+/// installs the policy before it enrolls the root, so the mapping is
+/// refused with `EPERM`; so it is under a sensor without the fail-closed
+/// rule (`nofailclosed`). Under the planted service that installs the
+/// policy 2 s after the enrollment (`latepolicy`), the sensor refuses it
+/// anyway, as a task of a policy run whose slot has no tag. With both
+/// plants (`latepolicy-nofailclosed`) the root maps the secret and holds
+/// its bytes.
+fn maps_policy_window_case() {
+    let dir = PathBuf::from("/out/maps-window");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let secret = dir.join("secret");
+    std::fs::write(&secret, SECRET).expect("the secret");
+    chown(secret.to_str().expect("path"), OPERATOR, OPERATOR);
+    let _ = WINDOW_SECRET.set(secret);
+    let text = String::from_utf8_lossy(SECRET).into_owned();
+    let eperm = format!("mm=errno {}", libc::EPERM);
+    for plant in [
+        None,
+        Some("nofailclosed"),
+        Some("latepolicy"),
+        Some("latepolicy-nofailclosed"),
+    ] {
+        let name = format!(
+            "maps-window{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let (_, got) = enrolled_root(&name, plant, window_root);
+        if plant == Some("latepolicy-nofailclosed") {
+            assert_eq!(got, format!("mm=ok;held={text}"), "{name}");
+        } else {
+            assert_eq!(got, eperm, "{name}");
+        }
+    }
+}
+
+/// Review th-2d8ry9's root: it makes a userfaultfd (user mode only) before
+/// its enrollment, then on `go` tries `UFFDIO_API` on it and `UFFDIO_REGISTER`
+/// of a page of its own anonymous memory, and says what each gave.
+fn early_uffd_root(from: &OwnedFd, to: &OwnedFd) -> i32 {
+    // SAFETY: userfaultfd with UFFD_USER_MODE_ONLY (1) and O_CLOEXEC.
+    let uffd = unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | 1) };
+    let made = if uffd >= 0 {
+        "ok".to_owned()
+    } else {
+        format!("errno {}", errno())
+    };
+    let uffd = i32::try_from(uffd).unwrap_or(-1);
+    say(to, "parked");
+    if line_of(from) != "go" {
+        return 3;
+    }
+    let says = |r: libc::c_int| {
+        if r >= 0 {
+            "ok".to_owned()
+        } else {
+            format!("errno {}", errno())
+        }
+    };
+    // struct uffdio_api { api = UFFD_API (0xAA), features, ioctls }
+    let mut api = [0xAA_u64, 0, 0];
+    // SAFETY: UFFDIO_API (_IOWR(0xAA, 0x3F, 24 bytes)) on the descriptor made above.
+    let a = says(unsafe { libc::ioctl(uffd, 0xC018_AA3F, api.as_mut_ptr()) });
+    let page = mm(
+        -1,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+        PAGE,
+    )
+    .map_or(0, |p| p as u64);
+    // struct uffdio_register { start, len, mode = MISSING (1), ioctls }
+    let mut reg = [page, PAGE as u64, 1, 0];
+    // SAFETY: UFFDIO_REGISTER (_IOWR(0xAA, 0x00, 32 bytes)) of this process's own page.
+    let r = says(unsafe { libc::ioctl(uffd, 0xC020_AA00, reg.as_mut_ptr()) });
+    say(to, &format!("made={made};api={a};register={r}"));
+    0
+}
+
+/// The N3 case's root: on `go` it makes a userfaultfd (user mode only,
+/// which needs no privilege) and an `io_uring` instance, and says what each
+/// gave.
+fn anon_root(from: &OwnedFd, to: &OwnedFd) -> i32 {
+    say(to, "parked");
+    if line_of(from) != "go" {
+        return 3;
+    }
+    let says = |r: libc::c_long| {
+        if r >= 0 {
+            "ok".to_owned()
+        } else {
+            format!("errno {}", errno())
+        }
+    };
+    // SAFETY: userfaultfd with UFFD_USER_MODE_ONLY (1) and O_CLOEXEC.
+    let uf = says(unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | 1) });
+    let mut params = [0_u8; 120]; // struct io_uring_params
+    // SAFETY: io_uring_setup of 4 entries with zeroed parameters it fills.
+    let iu = says(unsafe { libc::syscall(libc::SYS_io_uring_setup, 4_u32, params.as_mut_ptr()) });
+    say(to, &format!("uffd={uf};io_uring={iu}"));
+    0
+}
+
+/// Review th-2d8ry9 of cr-cdsjm3: a userfaultfd the root made before its
+/// enrollment is unusable after it, every ioctl on it refused with `EPERM`.
+///
+/// The independent review of bn-314v, N3: a task of a run enrolled with a
+/// policy is refused a userfaultfd and an `io_uring` instance in the sensor
+/// (`EPERM`), behind seccomp, which refuses both under `playpen run`. This
+/// root has no seccomp filter. Under the planted sensor without the
+/// refusal (`anonallowed`) both are made, so the refusal is the sensor's.
+fn maps_anon_refused_case() {
+    std::fs::write("/proc/sys/kernel/io_uring_disabled", "0").expect("io_uring on");
+    let eperm = format!("errno {}", libc::EPERM);
+    for plant in [None, Some("anonallowed")] {
+        let name = format!(
+            "maps-anon{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let (_, got) = enrolled_root(&name, plant, anon_root);
+        let want = if plant.is_some() {
+            "uffd=ok;io_uring=ok".to_owned()
+        } else {
+            format!("uffd={eperm};io_uring={eperm}")
+        };
+        assert_eq!(got, want, "{name}");
+    }
+    // Review th-2d8ry9: a userfaultfd the root made before its enrollment is
+    // made, and every ioctl on it is refused after; under the plant the
+    // context is set up and registers the root's page.
+    for plant in [None, Some("anonallowed")] {
+        let name = format!(
+            "maps-early-uffd{}",
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let (_, got) = enrolled_root(&name, plant, early_uffd_root);
+        let want = if plant.is_some() {
+            "made=ok;api=ok;register=ok".to_owned()
+        } else {
+            format!("made=ok;api={eperm};register={eperm}")
+        };
+        assert_eq!(got, want, "{name}");
+    }
 }

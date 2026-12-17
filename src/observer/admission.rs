@@ -102,6 +102,10 @@ use super::origin::{EnrollError, Enrolled, MAX_RUN, Origin, Origins};
 use super::respond::{self, Ask, Procedure, Walker};
 use super::service::Config;
 
+/// A slot, its root's enrollment, and the run's mapping policy as
+/// installed ([`Admission::enroll_free`]).
+type Enrolled3 = (u64, Enrolled, Option<super::mappings::Installed>);
+
 /// The file name of each admission socket in its directory.
 pub const SOCKET: &str = "admit.sock";
 
@@ -683,6 +687,9 @@ pub enum Refusal {
     /// a descriptor (`EMFILE`, `ENFILE`): the run is not registered, and
     /// the journals have not failed (bn-389u).
     NoDescriptor(i32),
+    /// The run's mapping policy could not be given to the sensor
+    /// ([`super::mappings`], bn-314v).
+    Mappings(String),
 }
 
 impl std::fmt::Display for Refusal {
@@ -709,6 +716,7 @@ impl std::fmt::Display for Refusal {
                 None => write!(f, "descriptors open=unknown limit={limit} need={need}"),
             },
             Self::NoDescriptor(e) => write!(f, "descriptors none-for-journal errno={e}"),
+            Self::Mappings(why) => write!(f, "mappings {}", words(why)),
         }
     }
 }
@@ -734,6 +742,7 @@ impl Refusal {
             Self::Guard(_) => "guard",
             Self::Boundary(_) => "boundary",
             Self::Descriptors { .. } | Self::NoDescriptor(_) => "descriptors",
+            Self::Mappings(_) => "mappings",
         }
     }
 }
@@ -1709,6 +1718,9 @@ struct RunObserved {
     /// Its descriptors, kept for the response: the directory,
     /// `cgroup.freeze` and `cgroup.kill`.
     fds: [OwnedFd; 3],
+    /// Its mapping policy in the sensor (bn-314v), taken out when it
+    /// closes.
+    mapped: Option<super::mappings::Installed>,
     /// The run's events judged as they are admitted, until the first
     /// violation.
     detector: super::evaluate::Detector,
@@ -1730,6 +1742,9 @@ struct RunObserved {
 pub struct Observing {
     /// The guard's `guard_inodes`, held from before the drop.
     pub guard: super::guard::Registry,
+    /// The sensor's mapping policy maps, held from before the drop
+    /// (bn-314v).
+    pub mappings: super::mappings::Mappings,
     /// The sensor load's epoch.
     pub epoch: u64,
     /// The LSM programs attached.
@@ -2326,29 +2341,87 @@ impl Admission {
     }
 
     /// Enrolls `root` in the first free slot.
+    ///
+    /// An `ENROLL`ed run's mapping policy (`maps`) is installed at the slot
+    /// before the root is enrolled there with [`super::origin::O_POLICY`],
+    /// so no task of the run exists without it (bn-314v; the independent
+    /// review's S1), and taken out again when that enrollment fails. A slot
+    /// whose tag is still set is skipped. Returns the installed policy.
     fn enroll_free(
         &self,
         t: &Turn<'_, '_>,
         root: BorrowedFd<'_>,
-    ) -> Result<(u64, super::origin::Enrolled), Refusal> {
+        maps: Option<&super::mappings::Entries>,
+    ) -> Result<Enrolled3, Refusal> {
+        let errno = |e: io::Error| {
+            Refusal::Mappings(format!("errno={}", e.raw_os_error().unwrap_or(libc::EIO)))
+        };
+        let mappings = self
+            .observing
+            .as_ref()
+            .map(|o| (&o.mappings, o.procedure.forced.late_policy));
+        let flags = if maps.is_some() {
+            super::origin::O_POLICY
+        } else {
+            0
+        };
         let open: Vec<u64> = t.c.open_runs().iter().map(|&(s, _)| s).collect();
         for slot in FIRST_SLOT..MAX_RUN {
             if open.contains(&slot) || self.runs.contains_key(&slot) {
                 continue;
             }
-            match t.origins.enroll(slot, root) {
-                Ok(e) => return Ok((slot, e)),
-                Err(EnrollError::RunClaimed(_) | EnrollError::RunLive { .. }) => {}
+            if let Some((m, _)) = mappings
+                && m.tag(slot).map_err(errno)? != 0
+            {
+                continue;
+            }
+            let installed = match (mappings, maps) {
+                (Some((m, late)), Some(e)) if late.is_zero() => {
+                    Some(m.install(slot, e).map_err(errno)?)
+                }
+                _ => None,
+            };
+            let undo = || {
+                if let (Some((m, _)), Some(i)) = (mappings, installed.as_ref()) {
+                    m.remove(i);
+                }
+            };
+            match t.origins.enroll_with(slot, root, flags) {
+                Ok(e) => {
+                    // The planted service's old order: the policy after the
+                    // root's enrollment, late.
+                    let installed = match (mappings, maps) {
+                        (Some((m, late)), Some(ents)) if !late.is_zero() => {
+                            std::thread::sleep(late);
+                            m.install(slot, ents).ok()
+                        }
+                        _ => installed,
+                    };
+                    return Ok((slot, e, installed));
+                }
+                Err(EnrollError::RunClaimed(_) | EnrollError::RunLive { .. }) => undo(),
                 Err(EnrollError::Origin(e)) => {
+                    undo();
                     return Err(Refusal::Enroll(format!(
                         "origin errno={}",
                         e.raw_os_error().unwrap_or(libc::EIO)
                     )));
                 }
-                Err(e) => return Err(Refusal::Enroll(e.to_string())),
+                Err(e) => {
+                    undo();
+                    return Err(Refusal::Enroll(e.to_string()));
+                }
             }
         }
         Err(Refusal::Enroll("no-free-slot".to_owned()))
+    }
+
+    /// Takes a run's mapping policy out of the sensor, if one was
+    /// installed.
+    fn unmap(&self, installed: Option<&super::mappings::Installed>) {
+        if let (Some(o), Some(m)) = (self.observing.as_ref(), installed) {
+            o.mappings.remove(m);
+        }
     }
 
     /// An `ENROLL` request's policy and cgroup, checked; `None` for
@@ -2427,7 +2500,8 @@ impl Admission {
             (Some(o), true) => Some(run_boundary(o.boot, || o.walker.boundary(holder))?),
             _ => None,
         };
-        let (slot, enrolled) = self.enroll_free(t, root.as_fd())?;
+        let (slot, enrolled, mut mapped) =
+            self.enroll_free(t, root.as_fd(), observed.as_ref().map(|c| &c.maps))?;
         // Until it is registered, what the enrolled root does is no run's:
         // its records are counted, not charged to the open runs (review FR1
         // of bn-1yt3). A refusal from here on leaves it so.
@@ -2437,6 +2511,7 @@ impl Admission {
         // So the root must still be alone now.
         if let Err(why) = root_task(root.as_fd()).and_then(|t| root_shape(&self.rules, &t)) {
             self.orphans.push(enrolled);
+            self.unmap(mapped.as_ref());
             return Err(Refusal::Root(why));
         }
         // The run's cgroup is the guard's before the reply, and so before
@@ -2444,6 +2519,7 @@ impl Admission {
         // make or remove anything in it (comment 2 of bn-1szh).
         if let Err(why) = self.guard_cgroup(observed.as_mut()) {
             self.orphans.push(enrolled);
+            self.unmap(mapped.as_ref());
             return Err(why);
         }
         let mut last = None;
@@ -2469,6 +2545,7 @@ impl Admission {
                         policy: o.policy,
                         cgroup: o.cgroup,
                         fds: o.fds,
+                        mapped: mapped.take(),
                         responded: false,
                         overflow_told: false,
                         link: None,
@@ -2496,20 +2573,37 @@ impl Admission {
                 }
             }
         }
-        // Enrolled and not registered: its root is the launcher's to end;
-        // the slot is given back once the run has no live task.
+        Err(self.not_registered(enrolled, observed.as_ref(), mapped.as_ref(), last))
+    }
+
+    /// A run enrolled and not registered, for `last` (the registration's
+    /// error): its root is the launcher's to end, and the slot is given back
+    /// once the run has no live task; its cgroup leaves the guard and its
+    /// mapping policy the sensor. The refusal.
+    fn not_registered(
+        &mut self,
+        enrolled: super::origin::Enrolled,
+        observed: Option<&Checked>,
+        mapped: Option<&super::mappings::Installed>,
+        last: Option<CollectError>,
+    ) -> Refusal {
         self.orphans.push(enrolled);
-        if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed.as_ref()) {
-            let _ = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1);
+        if let Some(o) = self.observing.as_mut() {
+            if let Some(obs) = observed {
+                let _ = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1);
+            }
+            if let Some(m) = mapped {
+                o.mappings.remove(m);
+            }
         }
-        Err(match last {
+        match last {
             Some(CollectError::Journal(journal::Error::Failed(_))) => Refusal::JournalFailed,
             Some(CollectError::Journal(journal::Error::NoDescriptor { errno, .. })) => {
                 Refusal::NoDescriptor(errno)
             }
             Some(e) => Refusal::Register(e.to_string()),
             None => Refusal::Register("no-fresh-id".to_owned()),
-        })
+        }
     }
 
     /// Whether the service has descriptors for one more run (bn-389u):
@@ -2722,6 +2816,9 @@ impl Admission {
                 "ADMIT-GUARD-REMOVE-FAIL admitted={id} error={}",
                 words(&e.to_string()).replace(' ', "-")
             ));
+        }
+        if let Some(m) = obs.mapped.take() {
+            o.mappings.remove(&m);
         }
         let status = super::evaluate::Status::read(&o.status_log);
         let verdict =
@@ -3283,6 +3380,8 @@ impl respond::Launcher for LauncherLink<'_> {
 /// The policy and cgroup of an `ENROLL` request, checked.
 struct Checked {
     judge: Judge,
+    /// The run's `P_authorized` as the sensor's mapping checks read it.
+    maps: super::mappings::Entries,
     policy: String,
     cgroup: (u64, u64),
     fds: [OwnedFd; 3],
@@ -3312,6 +3411,7 @@ fn observed_of(digest: &str, fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
     // it itself: no `cgroup.procs` is granted.
     authorized.cgroups.push(CgroupGrant { id, procs: None });
     Ok(Checked {
+        maps: super::mappings::entries(&authorized.files),
         judge: Judge::new(authorized, 0),
         policy: digest.to_owned(),
         cgroup: (0, 0),

@@ -1469,6 +1469,14 @@ mod tests {
         "lsm/file_truncate",
         "lsm/file_permission",
         "lsm/mmap_file",
+        "lsm/file_mprotect",
+        "lsm/inode_init_security_anon",
+        "fexit/shmem_zero_setup",
+        "fexit/shmem_zero_setup_desc",
+        "lsm/shm_alloc_security",
+        "lsm/shm_free_security",
+        "lsm/shm_shmat",
+        "fexit/hugetlb_file_setup",
         "lsm/task_setpgid",
     ];
 
@@ -1609,7 +1617,7 @@ mod tests {
             sections.iter().any(|s| s == "iter/task"),
             "the response's walk missing from {sections:?}"
         );
-        assert_eq!(specs.len(), 89, "{sections:?}");
+        assert_eq!(specs.len(), 97, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
@@ -1713,7 +1721,12 @@ mod tests {
     /// (`include/linux/lsm_hook_defs.h` on 7.3.6:
     /// `LSM_HOOK(void, LSM_RET_VOID, task_free, struct task_struct *task)`):
     /// no verdict reaches the program, and the kernel ignores its return.
-    const VOID_LSM_HOOKS: &[&str] = &["task_free", "file_set_fowner", "file_free_security"];
+    const VOID_LSM_HOOKS: &[&str] = &[
+        "task_free",
+        "file_set_fowner",
+        "file_free_security",
+        "shm_free_security",
+    ];
 
     /// The LSM programs that may refuse, and the one form their refusal
     /// may take: it keeps an earlier denial (`ret`), and refuses with
@@ -1757,6 +1770,11 @@ mod tests {
         ),
         ("guard_mmap_file", "return ret ? ret : deny(GD_MMAP)"),
         ("guard_task_setpgid", "return ret ? ret : deny(GD_SETPGID)"),
+        (
+            "guard_file_mprotect",
+            "return ret ? ret : deny(GD_MPROTECT)",
+        ),
+        ("own_anon", "return ret ? ret : deny(GD_ANON)"),
     ];
 
     /// `guard::COUNTERS` names the guard's programs in the order of the

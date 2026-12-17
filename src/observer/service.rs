@@ -1596,15 +1596,23 @@ pub fn serve_planted_sensor(
 }
 
 /// The handles kept for after the drop: the guard's registry, through
-/// which each enrolled run's cgroup is registered (bn-1szh), the
-/// enrollment handle, and the response's task walk (bn-1yt3), whose link
-/// only root can open from its pin.
-fn handles(sensor: &mut Sensor) -> Result<(super::guard::Registry, Origins, Walker), String> {
+/// which each enrolled run's cgroup is registered (bn-1szh), the mapping
+/// policy maps (bn-314v), the enrollment handle, and the response's task
+/// walk (bn-1yt3), whose link only root can open from its pin.
+type Handles = (
+    (super::guard::Registry, super::mappings::Mappings),
+    Origins,
+    Walker,
+);
+
+fn handles(sensor: &mut Sensor) -> Result<Handles, String> {
     let registry =
         super::guard::Registry::take(sensor).map_err(|e| format!("the guard's registry: {e}"))?;
+    let mappings = super::mappings::Mappings::take(sensor)
+        .map_err(|e| format!("the mapping policy maps: {e}"))?;
     let origins = Origins::of(sensor).map_err(|e| format!("the enrollment handle: {e}"))?;
     let walker = Walker::take(sensor).map_err(|e| format!("the response's walk: {e}"))?;
-    Ok((registry, origins, walker))
+    Ok(((registry, mappings), origins, walker))
 }
 
 /// What admission needs to enroll runs (bn-1szh): the guard's registry,
@@ -1612,13 +1620,14 @@ fn handles(sensor: &mut Sensor) -> Result<(super::guard::Registry, Origins, Walk
 fn observing(
     cfg: &Config,
     sensor: &Sensor,
-    guard: super::guard::Registry,
+    (guard, mappings): (super::guard::Registry, super::mappings::Mappings),
     walker: Walker,
     boot: Option<respond::BootId>,
     procedure: Procedure,
 ) -> Observing {
     Observing {
         guard,
+        mappings,
         walker,
         boot,
         procedure,
@@ -1749,7 +1758,7 @@ fn run(
         super::load::remove_pins(Path::new(PIN_DIR));
         return Err(failed(format!("the guard's protected inodes: {e}")));
     }
-    let (registry, origins, mut walker) = match handles(&mut sensor) {
+    let (guard, origins, mut walker) = match handles(&mut sensor) {
         Ok(t) => t,
         Err(e) => {
             drop(sensor);
@@ -1806,7 +1815,7 @@ fn run(
     let boot = boot_id();
     let recovery = recover(&mut c, &src, &mut walker, boot, RECOVERY_RESPONSES)?;
     let adm = Admission::new(listeners, *rules, cfg.operators.clone())
-        .observing(observing(&cfg, &sensor, registry, walker, boot, procedure));
+        .observing(observing(&cfg, &sensor, guard, walker, boot, procedure));
     let cap = announce_ready(&mut c, notify.as_ref(), &adm)?;
     outln!(
         "{}",

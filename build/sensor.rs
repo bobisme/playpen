@@ -163,6 +163,37 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_MOVE_NAMED_ONLY"],
         "sensor_move_named_only.bpf.o",
     ),
+    // bn-314v: no shared writable mapping refused, no mapping refused for
+    // its file's reads, and a PROT_NONE mapping of an unreadable file let
+    // through at mmap_file.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_MAP_WRITE"],
+        "sensor_no_map_write.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_MAP_READ"],
+        "sensor_no_map_read.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_MAP_NONE_ALLOWED"],
+        "sensor_map_none_allowed.bpf.o",
+    ),
+    // The independent review of bn-314v: no fail-closed refusal for a task
+    // whose run's policy is missing (S1), and userfaultfd and io_uring
+    // allowed (N3).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_FAIL_CLOSED"],
+        "sensor_no_fail_closed.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_ANON_ALLOWED"],
+        "sensor_anon_allowed.bpf.o",
+    ),
+    // Review th-bhenz7 of cr-cdsjm3: every S_PRIVATE tmpfs inode the run's.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_PRIVATE_OWNED"],
+        "sensor_private_owned.bpf.o",
+    ),
     // The hot programs as fentry and fexit programs, as before 14.22
     // (bn-1jih), for guest_recursion's comparison of the records.
     (

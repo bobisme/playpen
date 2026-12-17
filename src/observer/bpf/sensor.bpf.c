@@ -120,6 +120,7 @@ struct origin {
 #define O_ROOT 2    // enrolled by the service, not created by a run task
 #define O_STAGE2 4  // the second stage ran for this task
 #define O_COUNTED 8 // counted in its run's live count (and, unless a root, in the lineage map)
+#define O_POLICY 0x10 // of a run enrolled with a policy (ENROLL): its mappings need the run's tag (bn-314v)
 
 #define ENOMEM 12
 #define TASK_NEW 0x00000800 // include/linux/sched.h: created, never woken
@@ -2992,7 +2993,7 @@ int BPF_PROG(task_alloc, struct task_struct *task, unsigned long clone_flags, in
 	co->birth = birth;
 	co->parent_birth = pbirth;
 	co->pidfs = 0;
-	co->flags = O_COUNTED;
+	co->flags = O_COUNTED | (po->flags & O_POLICY);
 	if (c)
 		__sync_fetch_and_add(&c->live, 1);
 	return ret;
@@ -3177,7 +3178,7 @@ int BPF_PROG(task_free, struct task_struct *task)
 enum {
 	GD_BPF, GD_KILL, GD_PTRACE, GD_OPEN, GD_UNLINK, GD_RENAME, GD_TRUNCATE, GD_LINK, GD_MKNOD, GD_MKDIR,
 	GD_SYMLINK, GD_RMDIR, GD_SIGIO, GD_FCNTL, GD_IOCTL, GD_IOCTL_COMPAT, GD_FILE_TRUNCATE,
-	GD_FILE_PERMISSION, GD_MMAP, GD_SETPGID, GD_N = 20
+	GD_FILE_PERMISSION, GD_MMAP, GD_SETPGID, GD_MPROTECT, GD_ANON, GD_N = 22
 };
 
 #define GUARD_DEPTH 16 // ancestors of a dentry looked up in guard_inodes
@@ -3703,13 +3704,38 @@ static __always_inline void device_check(struct file *file, u64 call)
 		     0);
 }
 
-// An ioctl of the current task refused: an owner command with no room for its record, or a
-// terminal command that could signal a process outside its run.
+// An ioctl on a userfaultfd by a task of a run enrolled with a policy (O_POLICY; bn-314v, review
+// th-2d8ry9 of cr-cdsjm3). UFFDIO_COPY fills a hole of a shared shmem mapping its context
+// registered with VM_MAYWRITE alone, so a run could write a file it may only read through a
+// permitted read-only shared mapping; and a userfaultfd made outside the run acts on its maker's
+// memory. The creation of one is refused in the run (own_anon), but a root may hold one made
+// before its enrollment, or receive one. So every ioctl on such a file is refused: the file of a
+// userfaultfd is the anonymous inode named "[userfaultfd]". With SENSOR_PLANT_ANON_ALLOWED (test
+// builds) none is.
+static __always_inline int uffd_ioctl_refused(struct file *file)
+{
+#ifdef SENSOR_PLANT_ANON_ALLOWED
+	return 0;
+#else
+	struct origin *o = cur_origin();
+	if (!o || !(o->flags & O_POLICY) || BPF_CORE_READ(file, f_inode, i_sb, s_magic) != 0x09041934 /* anon */)
+		return 0;
+	u64 nm[2] = {};
+	const unsigned char *p = BPF_CORE_READ(file, f_path.dentry, d_name.name);
+	if (!p || bpf_probe_read_kernel_str(nm, sizeof(nm), p) < 0)
+		return 0;
+	return nm[0] == 0x756166726573755bULL && nm[1] == 0x5d6466746cULL; // "[userfaultfd]"
+#endif
+}
+
+// An ioctl of the current task refused: an owner command with no room for its record, a
+// terminal command that could signal a process outside its run, or an ioctl on a userfaultfd by a
+// task of a policy run.
 static __always_inline int ioctl_refused(struct file *file, unsigned int cmd)
 {
 	if (fown_ioctl(cmd) && fown_unreserved(file, cmd == FIOASYNC_))
 		return 1;
-	return tty_refused(file, cmd, guarded());
+	return tty_refused(file, cmd, guarded()) || uffd_ioctl_refused(file);
 }
 
 SEC("lsm/file_ioctl")
@@ -3843,15 +3869,401 @@ int BPF_PROG(guard_file_permission, struct file *file, int mask, int ret)
 	return ret;
 }
 
+// ---- Mappings (bn-314v; docs/sandbox-plan.md 14.12, 14.17, 14.26) ----
+//
+// Stores and loads through a mapping raise no hook (S07), so a run task may map only what the run's
+// P_authorized makes harmless to map:
+//
+// - Any mapping of a file the run may not read is refused, PROT_NONE included, at lsm/mmap_file;
+//   a protection other than PROT_NONE on one, at lsm/file_mprotect, for a mapping made before
+//   enrollment. On x86_64 a private PROT_WRITE-only mapping is readable (review cr-215ji0), and
+//   /proc/self/mem reads a PROT_NONE mapping (FOLL_FORCE honours VM_MAYREAD, mm/gup.c
+//   check_vma_flags, with CONFIG_PROC_MEM_ALWAYS_FORCE=y on the reference kernel), so no mapping
+//   of such a file is safe. Judged on the mapped file itself, however the descriptor came to the
+//   task (opened, inherited, received with SCM_RIGHTS).
+// - A shared mapping with PROT_WRITE (at mmap_file, or VM_SHARED and PROT_WRITE at file_mprotect)
+//   is refused unless the file is on one of the run's own filesystems that it may write, or is an
+//   object of the run's (below), or is /dev/zero, whose shared mapping is new anonymous memory
+//   (mmap_zero). Outside files, POSIX shared memory outside the run's /dev/shm, a memfd the run
+//   did not create and an anonymous inode's file (anon_inodefs holds every one of the host's) are
+//   refused. A private mapping of a file is copied on write and stores into no file, so it is judged
+//   by the read rule only. A device's is not judged so (review th-1ii5d0 of cr-cdsjm3): a driver
+//   maps what it chooses (/dev/mem remaps physical page frames), so a writable mapping of a
+//   character or block device, private or shared, needs the device's write grant, and a shared
+//   one is refused but for /dev/zero.
+//
+// What the run may read and write is the launcher's policy, bound to kernel identities: the
+// service writes it into map_pol, under a tag of its own, and the tag into map_run at the run's
+// slot, before it enrolls the root, so no task of the run exists without them; the root's origin
+// carries O_POLICY, which task_alloc passes to every task the run makes
+// (src/observer/mappings.rs, src/observer/admission.rs). The lookups
+// follow the judge's Domain::holds (src/observer/judge.rs): a run filesystem by its superblock, a
+// held object by device and inode, a device node by its number, a host tree by the mount the file
+// was reached through (only off the run's filesystems), and an object the run created. A socket is
+// never refused by the read rule: its bytes are no file, and the judge does not judge them. A task
+// with O_POLICY whose slot has no tag gets no file mapping at all: its policy is missing (fail
+// closed; with SENSOR_PLANT_NO_FAIL_CLOSED, test builds, it gets every one). A task without
+// O_POLICY and no tag is not checked: a run admitted with ADMIT, which carries no policy, the
+// service's own probe, and a task the library enrolls with no admission (tests).
+//
+// The run's objects are those a run task created, marked in map_own by inode with the run's tag,
+// its inode number, superblock and generation, which the check compares, so an entry left by a
+// freed inode names no other:
+// - a memfd, and the other secure anonymous inodes, at lsm/inode_init_security_anon, which
+//   memfd_alloc_file calls in the creating task;
+// - shared anonymous memory (MAP_SHARED with MAP_ANONYMOUS, or a shared mapping of /dev/zero), at
+//   the exits of shmem_zero_setup and shmem_zero_setup_desc, with the file they put in the
+//   mapping;
+// - hugetlb memory (a MAP_HUGETLB mapping, a huge segment, a huge memfd), at the exit of
+//   hugetlb_file_setup;
+// - a System V segment: lsm/shm_alloc_security records in map_shm, by its kern_ipc_perm, the tag
+//   of the run whose task made it (lsm/shm_free_security forgets it), and lsm/shm_shmat, which
+//   do_shmat calls before mmap_file, marks the segment's inode when the attaching task's run made
+//   it. So a segment made outside the run is not the run's, whatever IPC namespace the run shares
+//   (review th-bhenz7 of cr-cdsjm3: an earlier build counted every S_PRIVATE tmpfs inode, shared
+//   anonymous memory and segments, as the run's, which held only with a private IPC namespace and
+//   no inherited mapping, and the service enforces neither for ENROLL).
+// A mark the maps have no room for, or a skipped exit (loss, read as such), refuses the run's own
+// object, never another's. Not by vm_ops: shmem_mmap_prepare gives every unlinked shmem file, a
+// memfd included, shmem_anon_vm_ops.
+//
+// With SENSOR_PLANT_NO_MAP_WRITE (test builds) no shared writable mapping is refused; with
+// SENSOR_PLANT_NO_MAP_READ no mapping is refused for its file's reads; with
+// SENSOR_PLANT_MAP_NONE_ALLOWED a PROT_NONE mapping of a file the run may not read is let through
+// at mmap_file (the rule the bone first stated); with SENSOR_PLANT_PRIVATE_OWNED every S_PRIVATE
+// tmpfs inode is the run's (the rule th-bhenz7 refused).
+#if (defined(SENSOR_PLANT_NO_MAP_WRITE) || defined(SENSOR_PLANT_NO_MAP_READ) ||                         \
+     defined(SENSOR_PLANT_MAP_NONE_ALLOWED) || defined(SENSOR_PLANT_PRIVATE_OWNED) ||                    \
+     defined(SENSOR_PLANT_NO_FAIL_CLOSED) || defined(SENSOR_PLANT_ANON_ALLOWED)) &&                      \
+	!defined(SENSOR_TEST)
+#error "the mapping plants are for test builds"
+#endif
+
+#define PROT_READ_ 1
+#define PROT_WRITE_ 2
+#define PROT_EXEC_ 4
+#define MAP_TYPE_ 0x0f
+#define MAP_SHARED_ 1
+#define MAP_SHARED_VALIDATE_ 3
+#define VM_SHARED_ 0x8
+#define S_IFSOCK_ 0140000
+#define S_IFBLK_ 0060000
+#define ANON_INODE_FS_MAGIC_ 0x09041934
+#define MKDEV_ZERO ((1u << 20) | 5) // /dev/zero, as the kernel's dev_t
+#define S_PRIVATE_ (1 << 9)
+#define TMPFS_MAGIC_ 0x01021994
+
+enum { MP_SB = 1, MP_MNT = 2, MP_DEV = 3, MP_HELD = 4 };
+#define MA_READ 1  // judge::Access::READ
+#define MA_WRITE 2 // judge::Access::WRITE
+
+struct mpol_key {
+	u64 tag, kind, a, b;
+};
+
+// The runs' policies: (tag, kind, identity) -> the access bits granted there. MP_SB is a run
+// filesystem's superblock (a = dev), MP_MNT a host tree's mount (a = its unique ID), MP_DEV a
+// device node (a = its number as stat gives it), MP_HELD an object held by identity (a = dev,
+// b = ino).
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct mpol_key);
+	__type(value, u32);
+} map_pol SEC(".maps");
+
+// The tag of the policy of the run in each slot; 0: none.
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAXRUN);
+	__type(key, u32);
+	__type(value, u64);
+} map_run SEC(".maps");
+
+struct own {
+	u64 tag, ino, sb;
+	u32 gen, pad;
+};
+
+// System V segments run tasks made, by their kern_ipc_perm address: the run's tag.
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, u64);
+	__type(value, u64);
+} map_shm SEC(".maps");
+
+// Objects run tasks created, by inode address (see above).
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, u64);
+	__type(value, struct own);
+} map_own SEC(".maps");
+
+static __always_inline u64 run_tag(u64 run)
+{
+	if (!run || run >= MAXRUN)
+		return 0;
+	u32 k = run;
+	u64 *t = bpf_map_lookup_elem(&map_run, &k);
+	return t ? *t : 0;
+}
+
+static __always_inline u32 pol(u64 tag, u64 kind, u64 a, u64 b)
+{
+	struct mpol_key k = {.tag = tag, .kind = kind, .a = a, .b = b};
+	u32 *v = bpf_map_lookup_elem(&map_pol, &k);
+	return v ? *v : 0;
+}
+
+// Marks inode i as created by the current task's run.
+static __always_inline void own_mark(struct inode *i)
+{
+	struct origin *o = cur_origin();
+	u64 tag = o ? run_tag(o->run) : 0;
+	if (!i || !tag)
+		return;
+	u64 key = (u64)i;
+	struct own v = {
+		.tag = tag,
+		.ino = BPF_CORE_READ(i, i_ino),
+		.sb = (u64)BPF_CORE_READ(i, i_sb),
+		.gen = BPF_CORE_READ(i, i_generation),
+	};
+	bpf_map_update_elem(&map_own, &key, &v, BPF_ANY);
+}
+
+// Whether inode i is an object the run of tag created (see above).
+static __always_inline int owned(struct inode *i, u64 tag)
+{
+#ifdef SENSOR_PLANT_PRIVATE_OWNED
+	if ((BPF_CORE_READ(i, i_flags) & S_PRIVATE_) && BPF_CORE_READ(i, i_sb, s_magic) == TMPFS_MAGIC_)
+		return 1;
+#endif
+	u64 key = (u64)i;
+	struct own *v = bpf_map_lookup_elem(&map_own, &key);
+	return v && v->tag == tag && v->ino == BPF_CORE_READ(i, i_ino) && v->sb == (u64)BPF_CORE_READ(i, i_sb) &&
+	       v->gen == BPF_CORE_READ(i, i_generation);
+}
+
+// Whether the run of tag may read file (its inode i), as the judge decides a read of it.
+static __always_inline int map_readable(struct file *file, struct inode *i, u64 tag)
+{
+#ifdef SENSOR_PLANT_NO_MAP_READ
+	if (file)
+		return 1;
+#endif
+	u32 fmt = BPF_CORE_READ(i, i_mode) & S_IFMT_;
+	if (fmt == S_IFSOCK_)
+		return 1;
+	u64 dev = sb_dev(BPF_CORE_READ(i, i_sb));
+	u32 sb = pol(tag, MP_SB, dev, 0);
+	if (sb & MA_READ)
+		return 1;
+	if (pol(tag, MP_HELD, dev, BPF_CORE_READ(i, i_ino)) & MA_READ)
+		return 1;
+	if ((fmt == S_IFCHR_ || fmt == S_IFBLK_) && (pol(tag, MP_DEV, dev_enc(BPF_CORE_READ(i, i_rdev)), 0) & MA_READ))
+		return 1;
+	if (owned(i, tag))
+		return 1;
+	return !sb && (pol(tag, MP_MNT, mnt_of(file), 0) & MA_READ);
+}
+
+// Whether a writable mapping of inode i, shared or not, is refused to the run of tag (see above).
+static __always_inline int map_write_refused(struct inode *i, u64 tag, int shared)
+{
+#ifdef SENSOR_PLANT_NO_MAP_WRITE
+	if (i)
+		return 0;
+#endif
+	u32 fmt = BPF_CORE_READ(i, i_mode) & S_IFMT_;
+	int dev = fmt == S_IFCHR_ || fmt == S_IFBLK_;
+	if (!shared && !dev)
+		return 0;
+	if (owned(i, tag))
+		return 0;
+	if (fmt == S_IFCHR_ && BPF_CORE_READ(i, i_rdev) == MKDEV_ZERO)
+		return 0;
+	if (dev)
+		return shared || !(pol(tag, MP_DEV, dev_enc(BPF_CORE_READ(i, i_rdev)), 0) & MA_WRITE);
+	struct super_block *s = BPF_CORE_READ(i, i_sb);
+	if (BPF_CORE_READ(s, s_magic) == ANON_INODE_FS_MAGIC_)
+		return 1;
+	return !(pol(tag, MP_SB, sb_dev(s), 0) & MA_WRITE);
+}
+
+// No tag for the task of origin o: refused (1) when its run was enrolled with a policy, which is
+// then missing; not checked (0) otherwise.
+static __always_inline int untagged(struct origin *o)
+{
+#ifdef SENSOR_PLANT_NO_FAIL_CLOSED
+	return 0;
+#else
+	return (o->flags & O_POLICY) != 0;
+#endif
+}
+
+// A mapping of file with protection prot and mmap flags by the task of origin o: refused?
+static __always_inline int mmap_refused(struct file *file, u64 prot, u64 flags, struct origin *o)
+{
+	u64 tag = run_tag(o->run);
+	struct inode *i = finode(file);
+	if (!i)
+		return 0;
+	if (!tag)
+		return untagged(o);
+#ifdef SENSOR_PLANT_MAP_NONE_ALLOWED
+	if ((prot & (PROT_READ_ | PROT_WRITE_ | PROT_EXEC_)) && !map_readable(file, i, tag))
+		return 1;
+#else
+	if (!map_readable(file, i, tag))
+		return 1;
+#endif
+	u64 type = flags & MAP_TYPE_;
+	return (prot & PROT_WRITE_) && map_write_refused(i, tag, type == MAP_SHARED_ || type == MAP_SHARED_VALIDATE_);
+}
+
+// A change of vma's protection to prot by the task of origin o: refused?
+static __always_inline int mprotect_refused(struct vm_area_struct *vma, u64 prot, struct origin *o)
+{
+	u64 tag = run_tag(o->run);
+	struct file *file = BPF_CORE_READ(vma, vm_file);
+	struct inode *i = finode(file);
+	if (!i)
+		return 0;
+	if (!tag)
+		return untagged(o);
+	if ((prot & (PROT_READ_ | PROT_WRITE_ | PROT_EXEC_)) && !map_readable(file, i, tag))
+		return 1;
+	return (prot & PROT_WRITE_) && map_write_refused(i, tag, (BPF_CORE_READ(vma, vm_flags) & VM_SHARED_) != 0);
+}
+
 SEC("lsm/mmap_file")
 int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)
 {
-	if (ret || !guarded())
+	struct origin *o = cur_origin();
+	if (ret || !o)
 		return ret;
-	if (prot_file(file))
+	if (prot_file(file) || mmap_refused(file, reqprot | prot, flags, o))
 		return ret ? ret : deny(GD_MMAP);
 	device_check(file, DEV_MMAP | (u64)prot << 32);
 	return ret;
+}
+
+SEC("lsm/file_mprotect")
+int BPF_PROG(guard_file_mprotect, struct vm_area_struct *vma, unsigned long reqprot, unsigned long prot, int ret)
+{
+	struct origin *o = cur_origin();
+	if (ret || !o || !mprotect_refused(vma, reqprot | prot, o))
+		return ret;
+	return ret ? ret : deny(GD_MPROTECT);
+}
+
+#ifndef SENSOR_PLANT_ANON_ALLOWED
+// Whether name, an anonymous inode's, is "[userfaultfd]" or "[io_uring]".
+static __always_inline int anon_refused_name(const struct qstr *name)
+{
+	u64 nm[2] = {};
+	const unsigned char *p = BPF_CORE_READ(name, name);
+	if (!p || bpf_probe_read_kernel_str(nm, sizeof(nm), p) < 0)
+		return 0;
+	return (nm[0] == 0x756166726573755bULL && nm[1] == 0x5d6466746cULL) || // "[userfaultfd]"
+	       (nm[0] == 0x6e6972755f6f695bULL && nm[1] == 0x5d67ULL);          // "[io_uring]"
+}
+#endif
+
+// A memfd (memfd_alloc_file) and the other secure anonymous inodes, in the creating task: marked
+// as the run's. A task of a run enrolled with a policy (O_POLICY) is refused a userfaultfd and an
+// io_uring instance, behind seccomp, which refuses both under playpen run (review of bn-314v, N3):
+// UFFDIO_COPY fills a shared shmem mapping's holes with VM_MAYWRITE alone, so a run holding a
+// writable descriptor of a file it may read could write it through a read-only shared mapping,
+// and an io_uring request reaches files and sockets past several of the sensor's hooks. With
+// SENSOR_PLANT_ANON_ALLOWED (test builds) neither is refused.
+SEC("lsm/inode_init_security_anon")
+int BPF_PROG(own_anon, struct inode *inode, const struct qstr *name, const struct inode *context_inode, int ret)
+{
+	struct origin *o = cur_origin();
+	if (ret || !o)
+		return ret;
+#ifndef SENSOR_PLANT_ANON_ALLOWED
+	if ((o->flags & O_POLICY) && anon_refused_name(name))
+		return ret ? ret : deny(GD_ANON);
+#endif
+	own_mark(inode);
+	return ret;
+}
+
+// Shared anonymous memory: the file shmem_zero_setup put in the new mapping (mmap_region), and the
+// one shmem_zero_setup_desc put in a mapping's description (a shared mapping of /dev/zero).
+SEC("fexit/shmem_zero_setup")
+int BPF_PROG(x_shmem_zero_setup, struct vm_area_struct *vma, int ret)
+{
+	if (!cur_origin() || ret)
+		return 0;
+	own_mark(finode(BPF_CORE_READ(vma, vm_file)));
+	return 0;
+}
+
+SEC("fexit/shmem_zero_setup_desc")
+int BPF_PROG(x_shmem_zero_setup_desc, struct vm_area_desc *desc, int ret)
+{
+	if (!cur_origin() || ret)
+		return 0;
+	own_mark(finode(BPF_CORE_READ(desc, vm_file)));
+	return 0;
+}
+
+// A System V segment made by a run task: its run's tag, by the segment's kern_ipc_perm. One a task
+// with no origin makes forgets any entry left at the address.
+SEC("lsm/shm_alloc_security")
+int BPF_PROG(own_shm_alloc, struct kern_ipc_perm *perm, int ret)
+{
+	struct origin *o = cur_origin();
+	u64 tag = o ? run_tag(o->run) : 0;
+	u64 key = (u64)perm;
+	if (!ret && tag)
+		bpf_map_update_elem(&map_shm, &key, &tag, BPF_ANY);
+	else if (!ret && bpf_map_lookup_elem(&map_shm, &key))
+		bpf_map_delete_elem(&map_shm, &key);
+	return ret;
+}
+
+// A void hook: a freed segment's entry goes with it.
+SEC("lsm/shm_free_security")
+int BPF_PROG(own_shm_free, struct kern_ipc_perm *perm)
+{
+	u64 key = (u64)perm;
+	if (bpf_map_lookup_elem(&map_shm, &key))
+		bpf_map_delete_elem(&map_shm, &key);
+	return 0;
+}
+
+// An attach by a run task of a segment its run made marks the segment's inode as the run's, before
+// do_shmat's mmap_file judges it.
+SEC("lsm/shm_shmat")
+int BPF_PROG(own_shm_shmat, struct kern_ipc_perm *perm, char *shmaddr, int shmflg, int ret)
+{
+	struct origin *o = cur_origin();
+	u64 tag = o ? run_tag(o->run) : 0;
+	u64 key = (u64)perm;
+	u64 *made = (!ret && tag) ? bpf_map_lookup_elem(&map_shm, &key) : NULL;
+	if (made && *made == tag) {
+		struct shmid_kernel *shp = (void *)perm - bpf_core_field_offset(struct shmid_kernel, shm_perm);
+		own_mark(finode(BPF_CORE_READ(shp, shm_file)));
+	}
+	return ret;
+}
+
+// hugetlb memory: a MAP_HUGETLB mapping's file (made before mmap_file sees it), a segment, a memfd.
+SEC("fexit/hugetlb_file_setup")
+int BPF_PROG(x_hugetlb_file_setup, const char *name, size_t size, u64 acct, int creat_flags,
+	     int page_size_log, struct file *ret)
+{
+	if (!cur_origin() || (u64)ret >= (u64)-4095 || !ret)
+		return 0;
+	own_mark(finode(ret));
+	return 0;
 }
 
 // ---- the response (bn-1yt3) ----

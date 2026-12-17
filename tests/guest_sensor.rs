@@ -56,6 +56,11 @@ const MAPS: &[&str] = &[
     "send_sk",
     "dev_builtin",
     "cg_note",
+    // bn-314v: the runs' mapping policies and their objects.
+    "map_pol",
+    "map_run",
+    "map_own",
+    "map_shm",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not
@@ -91,7 +96,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         show(&format!("attached {} {}", spec.section(), spec.name));
     }
     assert_eq!(sensor.programs(), specs.as_slice());
-    assert_eq!(specs.len(), 89);
+    assert_eq!(specs.len(), 97);
     assert_ne!(sensor.epoch(), 0);
 
     let active = std::fs::read_to_string(load::LSM_LIST).expect("read the LSM list");
@@ -170,7 +175,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         .collect();
     let read: Vec<&str> = misses.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(read, tracing);
-    assert_eq!(tracing.len(), 60);
+    assert_eq!(tracing.len(), 63);
 
     // A second load into the same directory is refused; another load draws
     // another epoch.
