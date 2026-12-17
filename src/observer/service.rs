@@ -1722,6 +1722,15 @@ fn run(
         ));
     }
     let cfg = config_to_start(config)?;
+    // Room for the runs its slots allow, where the hard limit permits;
+    // admission refuses a run it has no descriptors for either way
+    // (bn-389u).
+    if let Err(e) = super::admission::raise_nofile() {
+        sayln!(
+            "playpen observer: cannot raise RLIMIT_NOFILE to its hard limit ({e}); runs past the soft limit {} will be refused",
+            super::admission::nofile_limit()
+        );
+    }
     // Under systemd (Type=notify), readiness is told only once the probe
     // passed and recovery ran; a start that fails before then exits
     // non-zero having told nothing.
@@ -1796,14 +1805,14 @@ fn run(
     .map_err(|e| failed(e.to_string()))?;
     let boot = boot_id();
     let recovery = recover(&mut c, &src, &mut walker, boot, RECOVERY_RESPONSES)?;
-    if let Some(n) = &notify {
-        n.send("READY=1")
-            .map_err(|e| failed(format!("cannot tell the service manager it is ready: {e}")))?;
-    }
-    outln!("{}", ready_line(&cfg, sensor.epoch(), &probe, &recovery));
-    let backfill = journal::Backfill::new(recovery.to_mark);
     let adm = Admission::new(listeners, *rules, cfg.operators.clone())
         .observing(observing(&cfg, &sensor, registry, walker, boot, procedure));
+    let cap = announce_ready(&mut c, notify.as_ref(), &adm)?;
+    outln!(
+        "{}",
+        ready_line(&cfg, sensor.epoch(), &probe, &recovery, &cap)
+    );
+    let backfill = journal::Backfill::new(recovery.to_mark);
     Ok(serve_ready(
         c,
         &mut src,
@@ -1815,12 +1824,45 @@ fn run(
     ))
 }
 
+/// Tells the service manager `READY=1`, with `STATUS=` when the
+/// descriptor limit leaves room for no run (review F4 of bn-389u): every
+/// run would then be refused, so the service says so at start, on stderr
+/// and in an `ADMIT-NOFILE` status-log line too, not only in each
+/// refusal. The limit and the runs that fit, for the ready line.
+fn announce_ready(
+    c: &mut Collector,
+    notify: Option<&Notify>,
+    adm: &Admission,
+) -> Result<super::admission::Capacity, ServeError> {
+    let cap = adm.capacity();
+    let mut ready = "READY=1".to_owned();
+    if cap.fit == 0 {
+        let why = cap.none_fit_line();
+        sayln!("playpen observer: {why}");
+        c.status_line(&format!("ADMIT-NOFILE {}", cap.words()));
+        ready = format!("{ready}\nSTATUS={why}");
+    }
+    if let Some(n) = notify {
+        n.send(&ready)
+            .map_err(|e| failed(format!("cannot tell the service manager it is ready: {e}")))?;
+    }
+    Ok(cap)
+}
+
 /// The line the service says on stdout once it is ready: its identity,
-/// the epoch `epoch`, the probe's writes and what `recovery` found,
-/// with the closed journals it is to mark after `READY=1` (bn-2wci).
-fn ready_line(cfg: &Config, epoch: u64, probe: &Probe, recovery: &collect::Recovery) -> String {
+/// the epoch `epoch`, the probe's writes and what `recovery` found, its
+/// descriptor limit and the runs that fit under it (`cap`, review F4 of
+/// bn-389u), with the closed journals it is to mark after `READY=1`
+/// (bn-2wci), last.
+fn ready_line(
+    cfg: &Config,
+    epoch: u64,
+    probe: &Probe,
+    recovery: &collect::Recovery,
+    cap: &super::admission::Capacity,
+) -> String {
     format!(
-        "playpen observer: ready pid={} uid={} gid={} epoch={epoch:016x} probe-writes={} resumed={} epoch-lost={} unjournaled={} to-mark={}",
+        "playpen observer: ready pid={} uid={} gid={} epoch={epoch:016x} probe-writes={} resumed={} epoch-lost={} unjournaled={} nofile={}/{} runs-fit={} to-mark={}",
         std::process::id(),
         cfg.service_uid,
         cfg.service_gid,
@@ -1828,6 +1870,9 @@ fn ready_line(cfg: &Config, epoch: u64, probe: &Probe, recovery: &collect::Recov
         recovery.resumed.len(),
         recovery.epoch_lost.len(),
         recovery.unjournaled.len(),
+        cap.soft,
+        cap.hard,
+        cap.fit,
         recovery.to_mark.len()
     )
 }

@@ -36,8 +36,21 @@
 //! that the service passes. The two capacity cases are S09's C9: a
 //! connection flood from workload B's UID, and 24 operator connections
 //! passed into the run; the operator's 5 requests must each be admitted
-//! within 1,000 ms. Green does not prove capacity under every flood
-//! (bn-389u).
+//! within 1,000 ms.
+//!
+//! bn-389u's cases run the floods S09 did not (plan 14.15, "Not covered";
+//! 14.17, "Admission under floods"), with the same measure: four UIDs
+//! holding the shared socket, idle or sending a valid frame on each
+//! connection; the service at its descriptor limit (`RLIMIT_NOFILE` set
+//! for it), where a run is refused `NO descriptors…` and the service stays
+//! up; connections the operator made and passed into a run queued in its
+//! socket's backlog with frames sent; a second frame on a connection; and
+//! a second operator's connects beside a slow operator client. The planted
+//! `noguard`, `noreserve` (no operators' share on the shared socket),
+//! `nofdreserve` (no descriptor accounting) and `oldest` (the operators'
+//! share evicting its oldest connection) services each fail one. Green
+//! does not prove capacity against host root, a kernel exploit, or CPU
+//! starvation of the service.
 //!
 //! Review th-zbpdd7 and the user's stop policy of 2026-12-14 (bn-3aka,
 //! which replaced bn-j1by's wait of 2026-12-08): a frame queued when
@@ -107,7 +120,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use playpen::observer::admission::{self, Identity, PoolRules, Reply, Rules};
+use playpen::observer::admission::{self, Evict, Identity, PoolRules, Reply, Rules};
 use playpen::observer::collect::SensorRecord;
 use playpen::observer::evaluate::{self, Reason, Status};
 use playpen::observer::journal::{self, Kind, RunId};
@@ -270,8 +283,32 @@ fn planted_service(args: &[String]) -> ! {
 }
 
 /// The cases, in the order they run: the one that fills `/tiny` last.
-fn cases() -> [(&'static str, Case); 18] {
+fn cases() -> [(&'static str, Case); 24] {
     [
+        (
+            "four_uids_filling_the_shared_socket_keep_no_operator_out_and_noguard_and_noreserve_do",
+            several_uids,
+        ),
+        (
+            "four_uids_sending_valid_frames_on_the_shared_socket_keep_no_operator_out",
+            valid_frames,
+        ),
+        (
+            "at_its_descriptor_limit_the_service_refuses_a_run_typed_and_stays_up_and_nofdreserve_does_not",
+            descriptors,
+        ),
+        (
+            "passed_connections_queued_in_the_operator_backlog_with_frames_keep_no_operator_out",
+            queued_backlog,
+        ),
+        (
+            "a_second_frame_on_a_connection_is_never_decided",
+            second_frames,
+        ),
+        (
+            "another_operators_connects_evict_no_genuine_operator_connection_and_oldest_does",
+            operator_evicted,
+        ),
         (
             "an_operator_request_is_answered_only_after_ready_and_its_run_closes_complete",
             admitted_after_ready,
@@ -379,9 +416,11 @@ fn planted(name: &str) -> Option<Rules> {
             shared: PoolRules {
                 slots: 16,
                 per_uid: None,
-                evict: false,
+                evict: None,
                 deadline: None,
+                slots_per_operator: 0,
             },
+            shared_operators: None,
             operator: None,
             ..s
         },
@@ -391,9 +430,41 @@ fn planted(name: &str) -> Option<Rules> {
             operator: Some(PoolRules {
                 slots: 8,
                 per_uid: Some(4),
-                evict: false,
+                evict: None,
                 deadline: Some(admission::DEADLINE),
+                slots_per_operator: 0,
             }),
+            ..s
+        },
+        // bn-389u: no operators' share on the shared socket (the rules
+        // before bn-389u): an operator's connection takes a slot of the
+        // pool the other UIDs fill.
+        "noreserve" => Rules {
+            shared_operators: None,
+            ..s
+        },
+        // bn-389u: the operators' share evicts its oldest connection,
+        // whoever holds it.
+        "oldest" => Rules {
+            shared_operators: s.shared_operators.map(|p| PoolRules {
+                evict: Some(Evict::Oldest),
+                ..p
+            }),
+            ..s
+        },
+        // Review th-1gn3wb of bn-389u: the operators' share has 8 slots
+        // however many operators are configured.
+        "share8" => Rules {
+            shared_operators: s.shared_operators.map(|p| PoolRules {
+                slots_per_operator: 0,
+                ..p
+            }),
+            ..s
+        },
+        // bn-389u: no descriptor accounting; runs are admitted until the
+        // kernel refuses a descriptor.
+        "nofdreserve" => Rules {
+            spare_descriptors: None,
             ..s
         },
         // Not one of S09's: thread roots allowed, so that a run whose
@@ -472,6 +543,21 @@ impl Ctl {
     fn wait(&mut self) -> String {
         read_line(&self.from_test, &mut self.buf, Duration::from_secs(600))
             .unwrap_or_else(|| "eof".to_owned())
+    }
+
+    /// A line from the test, if one is there now.
+    fn poll(&mut self) -> Option<String> {
+        let mut p = libc::pollfd {
+            fd: self.from_test.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polling one live pollfd without waiting.
+        if unsafe { libc::poll(&raw mut p, 1, 0) } <= 0 {
+            return None;
+        }
+        read_line(&self.from_test, &mut self.buf, Duration::from_millis(10))
+            .or_else(|| Some("eof".to_owned()))
     }
 }
 
@@ -715,18 +801,48 @@ fn ask(sock: &Path, root: libc::pid_t, label: &str) -> io::Result<Reply> {
 /// The operator asks, as its own process, for `root`'s admission on
 /// `sock`: the outcome and the time from connect to reply.
 fn operator_asks(sock: &Path, root: libc::pid_t, label: &str) -> (String, Duration) {
+    operator_asks_after(sock, root, label, Duration::ZERO)
+}
+
+/// As [`operator_asks`], with the frame sent `gap` after the connect (a
+/// slow client).
+fn operator_asks_after(
+    sock: &Path,
+    root: libc::pid_t,
+    label: &str,
+    gap: Duration,
+) -> (String, Duration) {
     let sock = sock.to_owned();
     let label = label.to_owned();
     let mut p = fork(move |ctl| {
         become_user(OPERATOR, OPERATOR);
         let t = Instant::now();
-        let r = outcome(ask(&sock, root, &label));
-        ctl.say(&format!("{} {r}", t.elapsed().as_micros()));
+        let mut connected = Duration::ZERO;
+        let r = outcome((|| {
+            if gap.is_zero() {
+                return ask(&sock, root, &label);
+            }
+            let s = UnixStream::connect(&sock)?;
+            connected = t.elapsed();
+            s.set_read_timeout(Some(Duration::from_millis(2500)))?;
+            let fd = pidfd_open(root)?;
+            std::thread::sleep(gap);
+            admission::request(&s, &label, fd.as_fd())
+        })());
+        ctl.say(&format!(
+            "{} {} {r}",
+            t.elapsed().as_micros(),
+            connected.as_micros()
+        ));
         0
     });
     let line = p.recv(Duration::from_secs(10));
     p.wait(Duration::from_secs(10));
-    let (us, r) = line.split_once(' ').expect("a timed outcome");
+    let (us, rest) = line.split_once(' ').expect("a timed outcome");
+    let (connect_us, r) = rest.split_once(' ').expect("a timed outcome");
+    if gap > Duration::ZERO {
+        show(&format!("  (connected in {connect_us} µs)"));
+    }
     (
         r.to_owned(),
         Duration::from_micros(us.parse().expect("micros")),
@@ -749,6 +865,11 @@ impl Setup {
     /// and the status logs on `/tiny`, or, with `small_journal`, the other
     /// way round.
     fn new(name: &str, small_journal: bool) -> Self {
+        Self::with_operators(name, small_journal, &[OPERATOR])
+    }
+
+    /// As [`Setup::new`], with `operators` the configured operators.
+    fn with_operators(name: &str, small_journal: bool, operators: &[u32]) -> Self {
         let dir = PathBuf::from(format!("/run/adm-{name}"));
         std::fs::create_dir(&dir).expect("make the configuration's directory");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -764,8 +885,13 @@ impl Setup {
             runtime: dir.join("rt"),
             dir,
         };
+        let ops = operators.iter().fold(String::new(), |mut a, u| {
+            use std::fmt::Write as _;
+            let _ = writeln!(a, "operator_uid={u}");
+            a
+        });
         let text = format!(
-            "service_uid={SERVICE_UID}\nservice_gid={SERVICE_GID}\noperator_uid={OPERATOR}\nstate_dir={}\nstatus_dir={}\nruntime_dir={}\n",
+            "service_uid={SERVICE_UID}\nservice_gid={SERVICE_GID}\n{ops}state_dir={}\nstatus_dir={}\nruntime_dir={}\n",
             s.state.display(),
             s.status.display(),
             s.runtime.display()
@@ -833,6 +959,13 @@ fn remove_pins() {
 /// planted service `plant`. Its output goes to files beside the
 /// configuration.
 fn spawn(s: &Setup, plant: Option<&str>) -> Svc {
+    spawn_limited(s, plant, None)
+}
+
+/// As [`spawn`], with `nofile` the service's `RLIMIT_NOFILE`, soft and
+/// hard, when given.
+fn spawn_limited(s: &Setup, plant: Option<&str>, nofile: Option<u64>) -> Svc {
+    use std::os::unix::process::CommandExt as _;
     let out = s.dir.join("stdout");
     let err = s.dir.join("stderr");
     let mut cmd = plant.map_or_else(
@@ -847,6 +980,22 @@ fn spawn(s: &Setup, plant: Option<&str>) -> Svc {
             c
         },
     );
+    if let Some(n) = nofile {
+        // SAFETY: setrlimit only, between fork and exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                let lim = libc::rlimit {
+                    rlim_cur: n,
+                    rlim_max: n,
+                };
+                if libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+    }
     let child = cmd
         .env_remove("NOTIFY_SOCKET")
         .stdin(Stdio::null())
@@ -870,6 +1019,16 @@ impl Svc {
 
     fn stderr(&self) -> String {
         std::fs::read_to_string(&self.err).unwrap_or_default()
+    }
+
+    /// Its ready line, or an empty string.
+    fn ready_line(&self) -> String {
+        std::fs::read_to_string(&self.out)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("playpen observer: ready "))
+            .unwrap_or_default()
+            .to_owned()
     }
 
     /// Waits for the ready line, within 120 s.
@@ -1719,6 +1878,7 @@ fn flood_against(plant: Option<&str>) -> Vec<(String, Duration)> {
         .map(str::to_owned)
         .collect();
     svc.stop();
+    show_waits(&s, &format!("flood {plant:?}"));
     let after: Vec<String> = s
         .status_log()
         .lines()
@@ -1823,6 +1983,7 @@ fn passed_against(plant: Option<&str>) -> (Vec<(String, Duration)>, String, Stri
         r.wait(Duration::from_secs(10));
     }
     svc.stop();
+    show_waits(&s, &format!("passed {plant:?}"));
     let log = s.status_log();
     (reqs, b_said, log)
 }
@@ -1844,6 +2005,899 @@ fn passed_connections() {
         opcap.iter().any(|(r, _)| !r.starts_with("OK ")),
         "the planted opcap service admitted every operator request: {opcap:?}"
     );
+}
+
+// ---- the floods S09 did not run (bn-389u; plan 14.15's "Not covered") ----
+
+/// The UIDs of the several-UID floods: four, each with the shared
+/// socket's per-UID share of its general pool (S09: "4 UIDs suffice").
+const FLOOD_UIDS: [u32; 4] = [100_001, 100_002, 100_003, 100_004];
+/// A second operator.
+const OPERATOR_B: u32 = 1001;
+/// How long a flood may last at most; the test ends it sooner.
+const FLOOD_MAX: Duration = Duration::from_secs(90);
+
+/// What a holder does on each connection it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hold {
+    /// Nothing: it waits for the service to close it.
+    Idle,
+    /// A valid `ADMIT` frame naming the holder itself, at once.
+    Valid,
+}
+
+/// Sends `ADMIT <label>\n` with `root` on `fd` without waiting; whether
+/// the whole frame was sent.
+fn send_frame(fd: RawFd, label: &str, root: RawFd) -> bool {
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    let frame = format!("ADMIT {label}\n");
+    let iov = [io::IoSlice::new(frame.as_bytes())];
+    let fds = [root];
+    sendmsg::<()>(
+        fd,
+        &iov,
+        &[ControlMessage::ScmRights(&fds)],
+        MsgFlags::MSG_NOSIGNAL | MsgFlags::MSG_DONTWAIT,
+        None,
+    )
+    .is_ok_and(|n| n == frame.len())
+}
+
+/// A process of `uid` that holds up to `want` connections to `sock`,
+/// connecting without blocking and refilling, within 0.2 ms, every one
+/// the service closes, until the test says `stop` (or [`FLOOD_MAX`]); with
+/// [`Hold::Valid`] it sends a valid frame on each at once. Then it says
+/// its counts: `uid=… opened=… eagain=… other=…` (`eagain`: connects
+/// refused at once, the backlog full).
+fn holder(uid: u32, sock: PathBuf, want: usize, how: Hold) -> Proc {
+    let mut p = fork(move |ctl| {
+        become_user(uid, uid);
+        // SAFETY: getpid has no preconditions.
+        let me = pidfd_open(unsafe { libc::getpid() }).expect("own pidfd");
+        ctl.say("up");
+        let end = Instant::now() + FLOOD_MAX;
+        let mut held: Vec<OwnedFd> = Vec::new();
+        let (mut opened, mut eagain, mut other, mut frames) = (0_u64, 0_u64, 0_u64, 0_u64);
+        while Instant::now() < end && ctl.poll().is_none() {
+            held.retain(|fd| {
+                let mut b = [0_u8; 64];
+                // SAFETY: a non-blocking read into a live buffer.
+                let n = unsafe {
+                    libc::recv(
+                        fd.as_raw_fd(),
+                        b.as_mut_ptr().cast(),
+                        b.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                !(n == 0
+                    || (n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock))
+            });
+            while held.len() < want {
+                match connect_nonblocking(&sock) {
+                    Ok(fd) => {
+                        opened += 1;
+                        if how == Hold::Valid && send_frame(fd.as_raw_fd(), "flood", me.as_raw_fd())
+                        {
+                            frames += 1;
+                        }
+                        held.push(fd);
+                    }
+                    Err(e) => {
+                        if e.raw_os_error() == Some(libc::EAGAIN) {
+                            eagain += 1;
+                        } else {
+                            other += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        ctl.say(&format!(
+            "uid={uid} opened={opened} frames={frames} eagain={eagain} other={other} held={}",
+            held.len()
+        ));
+        0
+    });
+    assert_eq!(p.recv(Duration::from_secs(10)), "up");
+    p
+}
+
+/// Four UIDs ([`FLOOD_UIDS`]) each holding as many connections to `sock`
+/// as they can.
+fn uid_flood(sock: &Path, how: Hold) -> Vec<Proc> {
+    FLOOD_UIDS
+        .iter()
+        .map(|&u| holder(u, sock.to_owned(), 16, how))
+        .collect()
+}
+
+/// Ends the holders `hs`; their counts.
+fn end_holders(hs: &mut [Proc]) -> Vec<String> {
+    for h in hs.iter() {
+        h.send("stop");
+    }
+    hs.iter_mut()
+        .map(|h| {
+            let said = h.recv(Duration::from_secs(30));
+            h.wait(Duration::from_secs(10));
+            said
+        })
+        .collect()
+}
+
+/// The operator's 5 requests on `sock`, `gap` apart, each frame sent
+/// `frame_gap` after its connect; each outcome and time.
+fn five_requests_on(
+    sock: &Path,
+    roots: &[Proc],
+    gap: Duration,
+    frame_gap: Duration,
+) -> Vec<(String, Duration)> {
+    roots
+        .iter()
+        .enumerate()
+        .map(|(k, r)| {
+            if k > 0 {
+                std::thread::sleep(gap);
+            }
+            let o = operator_asks_after(sock, r.pid, &format!("op-{k}"), frame_gap);
+            show(&format!(
+                "operator request {k} on {}: {} in {:?}",
+                sock.display(),
+                o.0,
+                o.1
+            ));
+            o
+        })
+        .collect()
+}
+
+/// Releases each root in `roots` and reaps it.
+fn release(roots: &mut [Proc]) {
+    for r in roots.iter_mut() {
+        r.send("go");
+        r.wait(Duration::from_secs(10));
+    }
+}
+
+/// Stops `svc` with SIGTERM if it still runs, without judging its exit;
+/// its exit status.
+fn end_service(mut svc: Svc) -> Option<std::process::ExitStatus> {
+    if svc
+        .child
+        .as_mut()
+        .and_then(|c| c.try_wait().ok().flatten())
+        .is_none()
+    {
+        svc.signal(libc::SIGTERM);
+    }
+    svc.exit_within(Duration::from_secs(60))
+}
+
+/// The status log's admission counts and connection lines.
+fn admission_lines(s: &Setup) -> Vec<String> {
+    s.status_log()
+        .lines()
+        .filter(|l| l.starts_with("ADMIT-"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Shows the service's `ADMIT-WAITS` line, written at its stop: the
+/// longest an admitted request waited for its decision, and of that for
+/// the disk (bn-389u, review F2), so that a slow run can be told from a
+/// defect.
+fn show_waits(s: &Setup, tag: &str) -> Vec<String> {
+    let w: Vec<String> = s
+        .status_log()
+        .lines()
+        .filter(|l| l.starts_with("ADMIT-WAITS "))
+        .map(str::to_owned)
+        .collect();
+    show(&format!("{tag}: {w:?}"));
+    w
+}
+
+/// Several UIDs, together filling the shared socket, against `plant` (or
+/// the service) while the operator asks on the shared socket, the one the
+/// observed-native launcher enrolls on (`--hold` decides what each
+/// flooder does on its connections); the operator's requests.
+fn uids_against(plant: Option<&str>, how: Hold) -> Vec<(String, Duration)> {
+    let s = Setup::new(
+        &format!("uids-{how:?}-{}", plant.unwrap_or("service")).to_lowercase(),
+        false,
+    );
+    let svc = start(&s, plant);
+    let mut roots = roots(5, &s);
+    let mut hs = uid_flood(&s.shared(), how);
+    // Past the first deadline: each UID's first connections have been
+    // closed and refilled.
+    std::thread::sleep(Duration::from_millis(1500));
+    let reqs = five_requests_on(
+        &s.shared(),
+        &roots,
+        Duration::from_millis(300),
+        Duration::ZERO,
+    );
+    let stats = end_holders(&mut hs);
+    show(&format!("flood {plant:?} {how:?}: {stats:#?}"));
+    release(&mut roots);
+    let st = end_service(svc);
+    let waits = show_waits(&s, &format!("uids {plant:?} {how:?}"));
+    if plant.is_none() {
+        assert!(
+            waits
+                .iter()
+                .any(|l| l.starts_with("ADMIT-WAITS admitted=5 ")),
+            "the service's waits: {waits:?}"
+        );
+    }
+    show(&format!(
+        "{plant:?} exit {st:?}; {:#?}",
+        admission_lines(&s)
+            .into_iter()
+            .filter(|l| l.starts_with("ADMIT-STATS"))
+            .collect::<Vec<_>>()
+    ));
+    reqs
+}
+
+/// Several UIDs fill the shared socket with idle connections (bn-389u
+/// case 1).
+fn several_uids() {
+    let service = uids_against(None, Hold::Idle);
+    assert!(kept(&service), "the service did not keep: {service:?}");
+    for plant in ["noguard", "noreserve"] {
+        let p = uids_against(Some(plant), Hold::Idle);
+        assert!(
+            !kept(&p),
+            "the planted {plant} service kept the operator: {p:?}"
+        );
+    }
+}
+
+/// Several UIDs send valid frames on every connection they hold (bn-389u
+/// case 2): each is decided at once, so none holds a slot through a
+/// decision delay, as S09's did.
+fn valid_frames() {
+    let service = uids_against(None, Hold::Valid);
+    assert!(kept(&service), "the service did not keep: {service:?}");
+}
+
+/// The service's open descriptors.
+fn fds_of(pid: u32) -> u64 {
+    std::fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |d| d.count() as u64)
+}
+
+/// Descriptors the exhaustion case gives the service above what it holds
+/// once ready.
+const FD_HEADROOM: u64 = 160;
+
+/// The service, or `plant`, with `RLIMIT_NOFILE` set to what it holds
+/// once ready and [`FD_HEADROOM`] more, the shared socket held by four
+/// UIDs: the operator opens runs until one is refused; that refusal must
+/// be the typed one (`NO descriptors…`), within the bound, with the
+/// service still serving and its journals sound; then 5 of the runs end,
+/// and the operator's 5 requests must each be admitted within the bound.
+/// What was wrong, if anything.
+fn descriptors_against(plant: Option<&str>) -> Vec<String> {
+    let tag = plant.unwrap_or("service");
+    let base = {
+        let s = Setup::new(&format!("fdbase-{tag}"), false);
+        let svc = start(&s, plant);
+        let n = fds_of(svc.pid);
+        svc.stop();
+        n
+    };
+    let limit = base + FD_HEADROOM;
+    let mut bad = Vec::new();
+    show(&format!(
+        "{tag}: {base} descriptors once ready; the limit {limit}"
+    ));
+    let s = Setup::new(&format!("fd-{tag}"), false);
+    let mut svc = spawn_limited(&s, plant, Some(limit));
+    svc.wait_ready();
+    let ready = svc.ready_line();
+    show(&format!("{tag}: {ready}"));
+    let fit = ready
+        .split(' ')
+        .find_map(|w| w.strip_prefix("runs-fit="))
+        .and_then(|n| n.parse::<usize>().ok());
+    if !ready.contains(&format!(" nofile={limit}/{limit} ")) || fit.is_none_or(|n| n == 0) {
+        bad.push(format!("the ready line: {ready}"));
+    }
+    let mut hs = uid_flood(&s.shared(), Hold::Idle);
+    std::thread::sleep(Duration::from_millis(500));
+    let op = s.operator();
+    let mut open: Vec<(Proc, String)> = Vec::new();
+    let mut refusal = None;
+    for k in 0..400 {
+        let root = writer(&s.dir.join("cap"), 0);
+        let (r, took) = operator_asks(&op, root.pid, &format!("fill-{k}"));
+        if took >= C9_BOUND {
+            bad.push(format!("fill request {k} took {took:?}: {r}"));
+        }
+        if r.starts_with("OK ") {
+            open.push((root, r));
+        } else {
+            show(&format!(
+                "{tag}: fill request {k} refused after {} runs, in {took:?}: {r}; {} descriptors open",
+                open.len(),
+                fds_of(svc.pid)
+            ));
+            let mut root = root;
+            root.send("go");
+            root.wait(Duration::from_secs(10));
+            refusal = Some(r);
+            break;
+        }
+    }
+    match &refusal {
+        Some(r) if r.starts_with("NO descriptors") => {}
+        other => bad.push(format!("the refusal at the limit: {other:?}")),
+    }
+    // The ready line's count is by the refusal's rule, a run counted 8:
+    // it does not promise more runs than are admitted.
+    if fit.is_some_and(|n| open.len() < n) {
+        bad.push(format!(
+            "{} runs admitted, under the ready line's runs-fit={fit:?}",
+            open.len()
+        ));
+    }
+    let live = svc
+        .child
+        .as_mut()
+        .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+    if !live {
+        bad.push(format!("the service exited: {}", svc.stderr()));
+    }
+    if s.status_log().contains("JOURNAL-FAIL") {
+        bad.push("the journals failed".to_owned());
+    }
+    bad.extend(at_the_limit(&s));
+    // Five runs end; their descriptors come back once they close.
+    if open.len() >= 5 {
+        for (mut root, reply) in open.drain(..5) {
+            root.send("go");
+            root.wait(Duration::from_secs(10));
+            if live {
+                closed(&s, run_of(&reply));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    } else {
+        bad.push(format!("only {} runs were admitted", open.len()));
+    }
+    let mut roots = roots(5, &s);
+    let reqs = five_requests(&s, &roots, Duration::from_millis(100));
+    if !kept(&reqs) {
+        bad.push(format!("not kept: {reqs:?}"));
+    }
+    let stats = end_holders(&mut hs);
+    show(&format!("{tag}: {stats:#?}"));
+    release(&mut roots);
+    for (mut root, _) in open {
+        root.send("go");
+        root.wait(Duration::from_secs(10));
+    }
+    let st = end_service(svc);
+    show(&format!("{tag}: exit {st:?}"));
+    show_waits(&s, tag);
+    bad
+}
+
+/// The service on `s` at its descriptor limit: each of 5 further requests
+/// must be answered within the bound, and refused only for the
+/// descriptors (review F1 of bn-389u: without the reserve, the kernel
+/// drops a descriptor of the frame, and the run is refused for a reason
+/// that is not its own, or is not answered). What was wrong.
+fn at_the_limit(s: &Setup) -> Vec<String> {
+    let mut full_roots = roots(5, s);
+    let bad = five_requests(s, &full_roots, Duration::from_millis(100))
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (r, took))| {
+            !(r.starts_with("NO descriptors") || r.starts_with("OK ")) || *took >= C9_BOUND
+        })
+        .map(|(k, (r, took))| format!("at the limit, request {k}: {r} in {took:?}"))
+        .collect();
+    release(&mut full_roots);
+    bad
+}
+
+/// The service with a descriptor limit `base` + 100, too low for one run
+/// (review F4 of bn-389u): with one operator a run needs 104 free (8 for
+/// it, 64 spare, 32 pool slots), while the sensor's load needs more than
+/// 40 above `base` to start at all. It says so at start (the ready line's
+/// `runs-fit=0`, stderr, an `ADMIT-NOFILE` status line), and an
+/// operator's request is refused `NO descriptors` within the bound. What
+/// was wrong.
+fn no_room(base: u64) -> Vec<String> {
+    let limit = base + 100;
+    let s = Setup::new("fd-none", false);
+    let mut svc = spawn_limited(&s, None, Some(limit));
+    svc.wait_ready();
+    let ready = svc.ready_line();
+    let mut root = writer(&s.dir.join("cap"), 0);
+    let (r, took) = operator_asks(&s.operator(), root.pid, "none");
+    root.send("go");
+    root.wait(Duration::from_secs(10));
+    let err = svc.stderr();
+    svc.stop();
+    let log = s.status_log();
+    show(&format!("no room: {ready}; {err}; {r} in {took:?}"));
+    let mut bad = Vec::new();
+    if !ready.contains(&format!(" nofile={limit}/{limit} runs-fit=0 ")) {
+        bad.push(format!("the ready line: {ready}"));
+    }
+    if !err.contains("leaves room for no run") {
+        bad.push(format!("stderr: {err}"));
+    }
+    if !log
+        .lines()
+        .any(|l| l.starts_with("ADMIT-NOFILE ") && l.ends_with(" fit=0"))
+    {
+        bad.push("no ADMIT-NOFILE line".to_owned());
+    }
+    if !r.starts_with("NO descriptors") || took >= C9_BOUND {
+        bad.push(format!("the request: {r} in {took:?}"));
+    }
+    bad
+}
+
+/// Descriptor exhaustion of the service (bn-389u case 3).
+fn descriptors() {
+    let bad = descriptors_against(None);
+    assert!(bad.is_empty(), "the service: {bad:#?}");
+    let base = {
+        let s = Setup::new("fdbase-none", false);
+        let svc = start(&s, None);
+        let n = fds_of(svc.pid);
+        svc.stop();
+        n
+    };
+    let none = no_room(base);
+    assert!(none.is_empty(), "with no room for a run: {none:#?}");
+    let plant = descriptors_against(Some("nofdreserve"));
+    show(&format!("nofdreserve: caught {plant:#?}"));
+    assert!(
+        plant.iter().any(|b| b.starts_with("at the limit, ")),
+        "the planted nofdreserve service answered every request at the limit, typed: {plant:#?}"
+    );
+}
+
+/// The operator's socket's listen backlog filled with connections the
+/// operator made and passed into workload B's run, which sent a valid
+/// frame on each while they were queued (the service stopped), then the
+/// operator's 5 requests (bn-389u case 4).
+fn queued_backlog() {
+    let bad = queued_backlog_against(None);
+    assert!(bad.is_empty(), "the service: {bad:#?}");
+    // Review F6 of bn-389u: the planted peercred service, which takes the
+    // connection's credentials, admits the bystander the queued frames
+    // name.
+    let plant = queued_backlog_against(Some("peercred"));
+    show(&format!("peercred: caught {plant:#?}"));
+    assert!(
+        plant
+            .iter()
+            .any(|b| b.starts_with("the bystander was admitted")),
+        "the planted peercred service admitted no queued frame: {plant:#?}"
+    );
+}
+
+/// [`queued_backlog`] against `plant`, or the service: what was wrong.
+fn queued_backlog_against(plant: Option<&str>) -> Vec<String> {
+    let s = Setup::new(&format!("backlog-{}", plant.unwrap_or("service")), false);
+    let svc = start(&s, plant);
+    let op = s.operator();
+    let mut roots = roots(5, &s);
+    let mut by = bystander();
+    let by_ino = pidfs(by.pid);
+    let (sp_op, sp_b) = nix::sys::socket::socketpair(
+        nix::sys::socket::AddressFamily::Unix,
+        nix::sys::socket::SockType::Stream,
+        None,
+        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
+    )
+    .expect("socketpair");
+    let by_pid = by.pid;
+    let mut b = park(Some(WORKLOAD), move |ctl| {
+        let fds = receive(&sp_b).expect("the passed connections");
+        let root = pidfd_open(by_pid).expect("the bystander's pidfd");
+        let sent = fds
+            .iter()
+            .filter(|fd| send_frame(fd.as_raw_fd(), "escape", root.as_raw_fd()))
+            .count();
+        ctl.say(&format!("got={} sent={sent}", fds.len()));
+        let _ = ctl.wait();
+        drop(fds);
+        0
+    });
+    let (rb, _) = operator_asks(&op, b.pid, "workload-b");
+    assert!(rb.starts_with("OK "), "workload B: {rb}");
+    b.send("go");
+    svc.signal(libc::SIGSTOP);
+    let sock = op;
+    let mut o = fork(move |ctl| {
+        become_user(OPERATOR, OPERATOR);
+        let mut conns = Vec::new();
+        let mut last = 0;
+        while conns.len() < 64 {
+            match connect_nonblocking(&sock) {
+                Ok(fd) => conns.push(fd),
+                Err(e) => {
+                    last = e.raw_os_error().unwrap_or_default();
+                    break;
+                }
+            }
+        }
+        let fds: Vec<RawFd> = conns.iter().map(AsRawFd::as_raw_fd).collect();
+        pass(&sp_op, &fds).expect("pass");
+        ctl.say(&format!("queued={} then_errno={last}", fds.len()));
+        let _ = ctl.wait();
+        0
+    });
+    let queued = o.recv(Duration::from_secs(30));
+    let b_said = b.recv(Duration::from_secs(30));
+    show(&format!("operator: {queued}; workload B: {b_said}"));
+    svc.signal(libc::SIGCONT);
+    let reqs = five_requests(&s, &roots, Duration::from_millis(100));
+    o.send("end");
+    o.wait(Duration::from_secs(10));
+    b.send("end");
+    b.wait(Duration::from_secs(10));
+    release(&mut roots);
+    let lines = admission_lines(&s);
+    let admitted_by = admitted_roots(&s, by_ino);
+    by.send("end");
+    by.wait(Duration::from_secs(10));
+    let _ = end_service(svc);
+    show_waits(&s, &format!("backlog {plant:?}"));
+    show(&format!("{lines:#?}"));
+    let mut bad = Vec::new();
+    if !queued.ends_with(&format!("then_errno={}", libc::EAGAIN)) {
+        bad.push(format!("the backlog was not filled: {queued}"));
+    }
+    if !kept(&reqs) {
+        bad.push(format!("not kept: {reqs:?}"));
+    }
+    if !admitted_by.is_empty() {
+        bad.push(format!("the bystander was admitted: {admitted_by:?}"));
+    }
+    if !lines.iter().any(|l| {
+        l.starts_with("ADMIT-REFUSE ")
+            && l.contains(&format!("socket=operator-{OPERATOR}"))
+            && l.contains(&format!("reason=uid={WORKLOAD}"))
+    }) {
+        bad.push("no refusal of the queued frames".to_owned());
+    }
+    bad
+}
+
+/// An operator's process that sends `ADMIT <label>` naming `root` on `fd`
+/// and stays alive (a sender must be live when the service decides) until
+/// told; whether it sent the whole frame.
+fn operator_sends(fd: OwnedFd, root: libc::pid_t, label: &'static str) -> (Proc, bool) {
+    let r = pidfd_open(root).expect("pidfd");
+    let mut p = fork(move |ctl| {
+        become_user(OPERATOR, OPERATOR);
+        ctl.say(&send_frame(fd.as_raw_fd(), label, r.as_raw_fd()).to_string());
+        let _ = ctl.wait();
+        0
+    });
+    let sent = p.recv(Duration::from_secs(10)) == "true";
+    (p, sent)
+}
+
+/// The operator sends frame 1 on a connection to `sock` while the
+/// service is stopped, then `then` runs (a second frame, from whoever),
+/// then the service goes on; the reply read on the connection, and what
+/// followed it.
+fn two_frames(svc: &Svc, sock: &Path, root: libc::pid_t, then: impl FnOnce(&UnixStream)) -> String {
+    let s = UnixStream::connect(sock).expect("connect");
+    let (mut p, sent) = operator_sends(s.try_clone().expect("dup").into(), root, "first");
+    assert!(sent, "the first frame");
+    then(&s);
+    svc.signal(libc::SIGCONT);
+    s.set_read_timeout(Some(Duration::from_millis(2500)))
+        .expect("timeout");
+    let first = outcome(admission::read_reply(&s));
+    let next = outcome(admission::read_reply(&s));
+    p.send("end");
+    p.wait(Duration::from_secs(10));
+    format!("{first} then {next}")
+}
+
+/// [`second_frames`] on `sock`: what was wrong.
+fn second_frames_on(
+    s: &Setup,
+    svc: &Svc,
+    sock: &Path,
+    sp_test: &OwnedFd,
+    b: &mut Proc,
+) -> Vec<String> {
+    let mut bad = Vec::new();
+    // The operator's second frame, in a message of its own.
+    let mut r1 = writer(&s.dir.join("t"), 0);
+    let mut r2 = writer(&s.dir.join("t"), 0);
+    let r2_ino = pidfs(r2.pid);
+    svc.signal(libc::SIGSTOP);
+    let r2_pid = r2.pid;
+    let mut second = None;
+    let said = two_frames(svc, sock, r1.pid, |st| {
+        let (p, sent) = operator_sends(st.try_clone().expect("dup").into(), r2_pid, "second");
+        show(&format!("second frame sent: {sent}"));
+        second = Some(p);
+    });
+    if let Some(mut p) = second {
+        p.send("end");
+        p.wait(Duration::from_secs(10));
+    }
+    show(&format!(
+        "{}: operator's two frames: {said}",
+        sock.display()
+    ));
+    // The reply, then the end of the connection: an end of file, or a
+    // reset when the second frame was left unread in it.
+    if !said.starts_with("OK ") || !said.contains(" then ERR ") {
+        bad.push(format!("{}: two frames: {said}", sock.display()));
+    }
+    if !admitted_roots(s, r2_ino).is_empty() {
+        bad.push(format!(
+            "{}: the second frame's root was admitted",
+            sock.display()
+        ));
+    }
+    release(std::slice::from_mut(&mut r1));
+    release(std::slice::from_mut(&mut r2));
+    // Two frames in one message.
+    let mut r3 = writer(&s.dir.join("t"), 0);
+    let r3_pid = r3.pid;
+    let sock2 = sock.to_owned();
+    let mut p = fork(move |ctl| {
+        become_user(OPERATOR, OPERATOR);
+        let r = (|| {
+            use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+            let st = UnixStream::connect(&sock2)?;
+            st.set_read_timeout(Some(Duration::from_millis(2500)))?;
+            let root = pidfd_open(r3_pid)?;
+            let frames = b"ADMIT one\nADMIT two\n";
+            let fds = [root.as_raw_fd()];
+            sendmsg::<()>(
+                st.as_raw_fd(),
+                &[io::IoSlice::new(frames)],
+                &[ControlMessage::ScmRights(&fds)],
+                MsgFlags::MSG_NOSIGNAL,
+                None,
+            )
+            .map_err(io::Error::from)?;
+            admission::read_reply(&st)
+        })();
+        ctl.say(&outcome(r));
+        0
+    });
+    let one = p.recv(Duration::from_secs(10));
+    p.wait(Duration::from_secs(10));
+    show(&format!(
+        "{}: two frames in one message: {one}",
+        sock.display()
+    ));
+    if !one.starts_with("NO malformed-") {
+        bad.push(format!(
+            "{}: two frames in one message: {one}",
+            sock.display()
+        ));
+    }
+    release(std::slice::from_mut(&mut r3));
+    // The workload's frame after the operator's, on the operator's
+    // connection passed to it.
+    let mut r4 = writer(&s.dir.join("t"), 0);
+    svc.signal(libc::SIGSTOP);
+    let said = two_frames(svc, sock, r4.pid, |st| {
+        pass(sp_test, &[st.as_raw_fd()]).expect("pass");
+        b.send("frame");
+        show(&format!("workload B: {}", b.recv(Duration::from_secs(10))));
+    });
+    show(&format!(
+        "{}: the operator's frame, then B's: {said}",
+        sock.display()
+    ));
+    if !said.starts_with("OK ") {
+        bad.push(format!(
+            "{}: the operator's frame before B's: {said}",
+            sock.display()
+        ));
+    }
+    release(std::slice::from_mut(&mut r4));
+    bad
+}
+
+/// A valid second frame on a connection (bn-389u case 5): sent by the
+/// operator itself after its first (in a second message, or in the same
+/// one), or by workload B on the connection the operator passed it after
+/// its first frame. The service reads one frame per connection: only the
+/// first is decided.
+fn second_frames() {
+    let s = Setup::new("second", false);
+    let svc = start(&s, None);
+    let (sp_test, sp_b) = nix::sys::socket::socketpair(
+        nix::sys::socket::AddressFamily::Unix,
+        nix::sys::socket::SockType::Stream,
+        None,
+        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
+    )
+    .expect("socketpair");
+    let mut by = bystander();
+    let by_ino = pidfs(by.pid);
+    let by_pid = by.pid;
+    let mut b = park(Some(WORKLOAD), move |ctl| {
+        loop {
+            if ctl.wait() != "frame" {
+                return 0;
+            }
+            let fds = receive(&sp_b).expect("the passed connection");
+            let root = pidfd_open(by_pid).expect("the bystander's pidfd");
+            let sent = fds
+                .first()
+                .is_some_and(|fd| send_frame(fd.as_raw_fd(), "escape", root.as_raw_fd()));
+            ctl.say(&format!("sent={sent}"));
+        }
+    });
+    let (rb, _) = operator_asks(&s.operator(), b.pid, "workload-b");
+    assert!(rb.starts_with("OK "), "workload B: {rb}");
+    b.send("go");
+    let mut bad = Vec::new();
+    for sock in [s.shared(), s.operator()] {
+        bad.extend(second_frames_on(&s, &svc, &sock, &sp_test, &mut b));
+    }
+    let admitted_by = admitted_roots(&s, by_ino);
+    if !admitted_by.is_empty() {
+        bad.push(format!("the bystander was admitted: {admitted_by:?}"));
+    }
+    let mut roots = roots(5, &s);
+    let reqs = five_requests_on(
+        &s.shared(),
+        &roots,
+        Duration::from_millis(100),
+        Duration::ZERO,
+    );
+    if !kept(&reqs) {
+        bad.push(format!("not kept: {reqs:?}"));
+    }
+    release(&mut roots);
+    b.send("end");
+    b.wait(Duration::from_secs(10));
+    by.send("end");
+    by.wait(Duration::from_secs(10));
+    show(&format!("{:#?}", admission_lines(&s)));
+    svc.stop();
+    show_waits(&s, "second frames");
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+/// A second operator holds as many connections to the shared socket as it
+/// can while the operator's 5 requests each send their frame 50 ms after
+/// the connect (a slow client), against `plant` or the service; the
+/// operator's requests.
+fn evicted_against(plant: Option<&str>) -> Vec<(String, Duration)> {
+    let s = Setup::with_operators(
+        &format!("evict-{}", plant.unwrap_or("service")),
+        false,
+        &[OPERATOR, OPERATOR_B],
+    );
+    let svc = start(&s, plant);
+    let mut roots = roots(5, &s);
+    let mut hs = vec![holder(OPERATOR_B, s.shared(), 16, Hold::Idle)];
+    std::thread::sleep(Duration::from_millis(500));
+    let reqs = five_requests_on(
+        &s.shared(),
+        &roots,
+        Duration::from_millis(300),
+        Duration::from_millis(50),
+    );
+    let stats = end_holders(&mut hs);
+    show(&format!("{plant:?}: {stats:?}"));
+    release(&mut roots);
+    let st = end_service(svc);
+    show_waits(&s, &format!("evict {plant:?}"));
+    show(&format!(
+        "{plant:?}: exit {st:?}; {:#?}",
+        admission_lines(&s)
+            .into_iter()
+            .filter(|l| l.contains("evicted") || l.starts_with("ADMIT-STATS"))
+            .collect::<Vec<_>>()
+    ));
+    reqs
+}
+
+/// The operator's own UID floods its own socket, as the helpers that pass
+/// connections into a run do, while the operator asks on it with the frame
+/// sent at once, as the launcher does; the operator's requests.
+fn own_flood() -> Vec<(String, Duration)> {
+    let s = Setup::new("evict-own", false);
+    let svc = start(&s, None);
+    let mut roots = roots(5, &s);
+    let mut hs = vec![holder(OPERATOR, s.operator(), 16, Hold::Idle)];
+    std::thread::sleep(Duration::from_millis(500));
+    let reqs = five_requests(&s, &roots, Duration::from_millis(300));
+    let stats = end_holders(&mut hs);
+    show(&format!("own flood: {stats:?}"));
+    release(&mut roots);
+    svc.stop();
+    show_waits(&s, "own flood");
+    reqs
+}
+
+/// Ten operators: nine each hold one connection to the shared socket,
+/// refilled when closed, while the first's 5 requests each send their
+/// frame 50 ms after the connect, against `plant` or the service (review
+/// th-1gn3wb: with 8 slots in the operators' share, the ninth holder's
+/// connect evicted a lone connection); the first operator's requests.
+fn many_operators_against(plant: Option<&str>) -> Vec<(String, Duration)> {
+    let ops: Vec<u32> = (0..10).map(|k| OPERATOR + k).collect();
+    let s = Setup::with_operators(&format!("many-{}", plant.unwrap_or("service")), false, &ops);
+    let svc = start(&s, plant);
+    let mut roots = roots(5, &s);
+    let mut hs: Vec<Proc> = ops[1..]
+        .iter()
+        .map(|&u| holder(u, s.shared(), 1, Hold::Idle))
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let reqs = five_requests_on(
+        &s.shared(),
+        &roots,
+        Duration::from_millis(300),
+        Duration::from_millis(50),
+    );
+    let stats = end_holders(&mut hs);
+    show(&format!("{plant:?}: {stats:#?}"));
+    release(&mut roots);
+    let st = end_service(svc);
+    show_waits(&s, &format!("many {plant:?}"));
+    show(&format!(
+        "{plant:?}: exit {st:?}; {:#?}",
+        admission_lines(&s)
+            .into_iter()
+            .filter(|l| l.contains("evicted") || l.starts_with("ADMIT-STATS"))
+            .collect::<Vec<_>>()
+    ));
+    reqs
+}
+
+/// A genuine operator connection evicted by another operator's connect
+/// (bn-389u case 6). Every part runs, and the case fails with all that was
+/// wrong.
+fn operator_evicted() {
+    let mut bad = Vec::new();
+    let service = evicted_against(None);
+    if !kept(&service) {
+        bad.push(format!("the service did not keep: {service:?}"));
+    }
+    let many = many_operators_against(None);
+    if !kept(&many) {
+        bad.push(format!("with ten operators: {many:?}"));
+    }
+    let share8 = many_operators_against(Some("share8"));
+    if kept(&share8) {
+        bad.push(format!(
+            "the planted share8 service kept the operator: {share8:?}"
+        ));
+    }
+    let own = own_flood();
+    if !kept(&own) {
+        bad.push(format!("under its own UID's flood: {own:?}"));
+    }
+    let oldest = evicted_against(Some("oldest"));
+    if kept(&oldest) {
+        bad.push(format!(
+            "the planted oldest service kept the operator: {oldest:?}"
+        ));
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
 }
 
 // ---- case 6: the journal fails ----

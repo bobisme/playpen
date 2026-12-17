@@ -834,6 +834,23 @@ pub enum Error {
     /// The run's journal is closed: the record was not journaled, and a
     /// `LATE-EVENT` status-log line names the run.
     LateEvent(RunId),
+    /// No descriptor for a new run's registration or journal (`EMFILE`,
+    /// `ENFILE`; bn-389u): nothing of the run is on disk, and this is not
+    /// the journals' sticky failure ([`Journals::create`],
+    /// [`Journals::put_registration`]).
+    NoDescriptor {
+        /// The step that had none.
+        op: Op,
+        /// `EMFILE` or `ENFILE`.
+        errno: i32,
+    },
+}
+
+/// Whether `errno` says there was no descriptor to open a file with: the
+/// process's limit (`EMFILE`) or the system's table (`ENFILE`).
+#[must_use]
+pub const fn no_descriptor(errno: i32) -> bool {
+    errno == libc::EMFILE || errno == libc::ENFILE
 }
 
 impl std::fmt::Display for Error {
@@ -847,6 +864,9 @@ impl std::fmt::Display for Error {
             Self::JournalOwnKind(k) => write!(f, "only the journal writes {k:?} records"),
             Self::TooLong(n) => write!(f, "payload of {n} bytes is too long"),
             Self::LateEvent(r) => write!(f, "run {r} is closed; the record was not journaled"),
+            Self::NoDescriptor { op, errno } => {
+                write!(f, "no descriptor for {} errno {errno}", op.name())
+            }
         }
     }
 }
@@ -1021,6 +1041,19 @@ fn whole_fault(name: &str, step: &str, op: Op) -> Result<(), (Op, i32)> {
         Some((s, only, e)) if s == step && only.is_none_or(|o| o == name) => Err((op, e)),
         _ => Ok(()),
     }
+}
+
+/// The errno a test makes [`Journals::create`]'s open fail with
+/// (`tests::CREATE_FAULT`).
+#[cfg(test)]
+fn create_fault() -> Option<i32> {
+    tests::CREATE_FAULT.with(std::cell::Cell::get)
+}
+
+/// Outside tests, [`Journals::create`]'s open is never made to fail.
+#[cfg(not(test))]
+const fn create_fault() -> Option<i32> {
+    None
 }
 
 /// Outside tests, no step of [`Journals::write_whole`] is made to fail.
@@ -2137,7 +2170,10 @@ impl Journals {
     ///
     /// [`Error::Failed`] after a failure, or when creating the file or
     /// syncing the directory fails (which is then the failure);
-    /// [`Error::RunOpen`] or [`Error::Exists`] when the run has a journal.
+    /// [`Error::RunOpen`] or [`Error::Exists`] when the run has a journal;
+    /// [`Error::NoDescriptor`] when the open had no descriptor (`EMFILE`,
+    /// `ENFILE`): the `O_EXCL` open made no file, so nothing of the run is
+    /// written, and the failure is not sticky (bn-389u).
     pub fn create(&mut self, run: RunId) -> Result<(), Error> {
         if let Some(f) = self.failure {
             return Err(Error::Failed(f));
@@ -2145,17 +2181,28 @@ impl Journals {
         if self.runs.contains_key(&run) {
             return Err(Error::RunOpen(run));
         }
-        let file = match open_in(
-            &self.dir,
-            &journal_name(run),
-            nix::fcntl::OFlag::O_WRONLY
-                | nix::fcntl::OFlag::O_APPEND
-                | nix::fcntl::OFlag::O_CREAT
-                | nix::fcntl::OFlag::O_EXCL,
-            self.euid,
+        let file = match create_fault().map_or_else(
+            || {
+                open_in(
+                    &self.dir,
+                    &journal_name(run),
+                    nix::fcntl::OFlag::O_WRONLY
+                        | nix::fcntl::OFlag::O_APPEND
+                        | nix::fcntl::OFlag::O_CREAT
+                        | nix::fcntl::OFlag::O_EXCL,
+                    self.euid,
+                )
+            },
+            |e| Err(io::Error::from_raw_os_error(e)),
         ) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(Error::Exists(run)),
+            Err(e) if no_descriptor(errno(&e)) => {
+                return Err(Error::NoDescriptor {
+                    op: Op::Create,
+                    errno: errno(&e),
+                });
+            }
             Err(e) => return Err(self.fail(Op::Create, errno(&e), Some(run))),
         };
         self.runs.insert(run, RunJournal::new(file, 0, 0));
@@ -2673,8 +2720,48 @@ impl Journals {
     /// then the sticky failure (as [`Op::Create`] for the temporary file
     /// and the rename, [`Op::Write`], [`Op::Fsync`] or [`Op::SyncDir`]):
     /// the registration may be missing or the earlier one, never torn.
+    ///
+    /// The temporary file's open with no descriptor (`EMFILE`, `ENFILE`)
+    /// is [`Error::NoDescriptor`], not sticky: nothing was made (bn-389u).
     pub fn put_registration(&mut self, run: RunId, bytes: &[u8]) -> Result<(), Error> {
-        self.put_whole(run, &registration_name(run), bytes)
+        if let Some(f) = self.failure {
+            return Err(Error::Failed(f));
+        }
+        // Of write_whole's steps only the temporary file's open takes a
+        // descriptor: an unlink or a rename never fails so.
+        match self.write_whole(&registration_name(run), bytes) {
+            Ok(()) => Ok(()),
+            Err((Op::Create, e)) if no_descriptor(e) => Err(Error::NoDescriptor {
+                op: Op::Create,
+                errno: e,
+            }),
+            Err((op, e)) => Err(self.fail(op, e, Some(run))),
+        }
+    }
+
+    /// Removes the registration of `run`, which has no journal, and syncs
+    /// the directory: its journal could not be made for want of a
+    /// descriptor ([`Error::NoDescriptor`]), and the run is refused
+    /// (bn-389u). A crash before the removal leaves a registered run with
+    /// no journal, which recovery answers and reads incomplete.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Failed`] after a failure, or when the removal or the sync
+    /// fails, which is then the sticky failure: the registration may
+    /// remain.
+    pub fn withdraw_registration(&mut self, run: RunId) -> Result<(), Error> {
+        if let Some(f) = self.failure {
+            return Err(Error::Failed(f));
+        }
+        if self.runs.contains_key(&run) {
+            return Err(Error::RunOpen(run));
+        }
+        if let Err(e) = self.unlink_absent_ok(&registration_name(run)) {
+            return Err(self.fail(Op::Create, e, Some(run)));
+        }
+        sync_opened_dir(&self.dir, &self.cfg.dir)
+            .map_err(|e| self.fail(Op::SyncDir, errno(&e), Some(run)))
     }
 
     /// Marks the registered `run`, which has no journal that reads, as

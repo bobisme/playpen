@@ -154,7 +154,7 @@ const HELPER_COMM: &str = "guest-tamper-he";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 9] = [
+const CASES: [(&str, Case); 10] = [
     (
         "p_the_workload_runs_as_its_subordinate_id_and_every_attempt_is_blocked",
         production,
@@ -182,6 +182,10 @@ const CASES: [(&str, Case); 9] = [
     (
         "admission_from_the_run_is_refused_and_the_peercred_plant_admits_it",
         admission_from_the_run,
+    ),
+    (
+        "an_observed_run_enrolls_while_four_uids_hold_the_shared_socket_and_noreserve_refuses_it",
+        launch_under_flood,
     ),
     (
         "the_run_filling_the_journal_disk_fails_visibly",
@@ -282,13 +286,22 @@ const AA_UNCOVERED: [&str; 8] = [
 /// never returns.
 fn planted_service(args: &[String]) -> ! {
     let usage = || -> ! {
-        eprintln!("usage: --planted-service noguard|nobackstop|peercred CONFIG");
+        eprintln!("usage: --planted-service noguard|nobackstop|peercred|noreserve CONFIG");
         std::process::exit(2);
     };
     let Some(config) = args.get(2) else { usage() };
     let (object, rules) = match args.get(1).map(String::as_str) {
         Some("noguard") => (NO_GUARD_OBJECT, Rules::SERVICE),
         Some("nobackstop") => (NO_BACKSTOP_OBJECT, Rules::SERVICE),
+        // bn-389u: no operators' share on the shared socket
+        // (tests/guest_admission.rs).
+        Some("noreserve") => (
+            playpen::observer::load::SENSOR_OBJECT,
+            Rules {
+                shared_operators: None,
+                ..Rules::SERVICE
+            },
+        ),
         // S09's `peercred`: the connection's SO_PEERCRED at accept, and
         // nothing else (tests/guest_admission.rs).
         Some("peercred") => (
@@ -320,6 +333,7 @@ fn main() {
         Some("--mptcp") => helper::mptcp(),
         Some("--http-get") => helper::http_get(),
         Some("--tcp-send") => helper::tcp_send(&args[1..]),
+        Some("--hold") => hold(&args[1..]),
         _ => {}
     }
     let cases = CASES;
@@ -2639,6 +2653,164 @@ fn bystander() -> Child {
             .spawn()
     }
     .expect("the bystander")
+}
+
+// ---- the shared socket held by four UIDs (bn-389u) ----
+
+/// The UIDs that hold the shared socket: four, outside the operator's
+/// subordinate range, each with its per-UID share of the shared pool.
+const FLOOD_UIDS: [u32; 4] = [200_001, 200_002, 200_003, 200_004];
+
+/// Connects to `sock` without blocking on a full backlog.
+fn connect_nonblocking(sock: &Path) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt as _;
+    // SAFETY: socket with constant arguments.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor this process owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: a zeroed sockaddr_un is valid.
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).expect("AF_UNIX");
+    for (d, &b) in sa.sun_path.iter_mut().zip(sock.as_os_str().as_bytes()) {
+        *d = b.cast_signed();
+    }
+    // SAFETY: connect to a valid address.
+    let r = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const sa).cast(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_un>()).expect("len"),
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+/// `--hold UID SOCKET`: as UID, holds as many connections to SOCKET as
+/// the service keeps, refilling each one it closes within 0.2 ms, until
+/// standard input ends; then says on standard output how many it opened.
+fn hold(args: &[String]) -> ! {
+    let (Some(uid), Some(sock)) = (args.first().and_then(|u| u.parse().ok()), args.get(1)) else {
+        eprintln!("usage: --hold UID SOCKET");
+        std::process::exit(2);
+    };
+    become_user(uid, uid).expect("become the holder's UID");
+    // SAFETY: fcntl on standard input with integer arguments.
+    unsafe { libc::fcntl(0, libc::F_SETFL, libc::O_NONBLOCK) };
+    let sock = PathBuf::from(sock);
+    let mut held: Vec<OwnedFd> = Vec::new();
+    let mut opened = 0_u64;
+    let end = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < end {
+        let mut b = [0_u8; 1];
+        // SAFETY: a read into a live byte.
+        if unsafe { libc::read(0, b.as_mut_ptr().cast(), 1) } == 0 {
+            break;
+        }
+        held.retain(|fd| {
+            // SAFETY: a non-blocking read into a live byte.
+            let n =
+                unsafe { libc::recv(fd.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT) };
+            !(n == 0 || (n < 0 && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock))
+        });
+        while held.len() < 16 {
+            match connect_nonblocking(&sock) {
+                Ok(fd) => {
+                    opened += 1;
+                    held.push(fd);
+                }
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    println!("uid={uid} opened={opened} held={}", held.len());
+    std::process::exit(0);
+}
+
+/// An observed-native run launched (its `ENROLL` on the shared socket)
+/// while four UIDs hold every connection the shared socket gives them:
+/// the run enrolls and reads clean, and against the planted service
+/// without the operators' share (`noreserve`) the launch fails.
+fn launch_under_flood() {
+    for plant in [None, Some("noreserve")] {
+        let name = plant.map_or("flood", |_| "flood-plant");
+        let s = Setup::new(name);
+        let svc = start(&s, plant);
+        let sock = s.runtime.join("shared").join(admission::SOCKET);
+        let mut hs: Vec<Child> = FLOOD_UIDS
+            .iter()
+            .map(|u| {
+                Command::new(std::env::current_exe().expect("this binary"))
+                    .args(["--hold", &u.to_string()])
+                    .arg(&sock)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("a holder")
+            })
+            .collect();
+        // Past the first deadline: each UID's first connections have been
+        // closed and refilled.
+        std::thread::sleep(Duration::from_millis(1500));
+        let t = Instant::now();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            control(&s, &svc, name);
+        }));
+        let took = t.elapsed();
+        let said: Vec<String> = hs
+            .iter_mut()
+            .map(|h| {
+                drop(h.stdin.take());
+                let mut o = String::new();
+                if let Some(mut out) = h.stdout.take() {
+                    let _ = out.read_to_string(&mut o);
+                }
+                let _ = h.wait();
+                o.trim().to_owned()
+            })
+            .collect();
+        let stats: Vec<String> = std::fs::read_to_string(s.status.join("status.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("ADMIT-CONN-REFUSE ") || l.starts_with("ADMIT "))
+            .map(str::to_owned)
+            .collect();
+        show(&format!(
+            "{name}: the launch took {took:?}, {}; holders {said:?}; {stats:#?}",
+            if r.is_ok() { "clean" } else { "failed" }
+        ));
+        assert!(
+            said.iter().all(|l| l.split(' ').any(|w| w
+                .strip_prefix("opened=")
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 16))),
+            "a holder did not flood: {said:?}"
+        );
+        match plant {
+            None => {
+                if let Err(e) = r {
+                    std::panic::resume_unwind(e);
+                }
+            }
+            Some(p) => assert!(
+                r.is_err(),
+                "the planted {p} service enrolled the run under the flood"
+            ),
+        }
+        drop(svc);
+    }
 }
 
 /// The run asks for admission of a bystander (an unenrolled process of

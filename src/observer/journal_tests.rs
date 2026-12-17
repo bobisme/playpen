@@ -17,6 +17,12 @@ thread_local! {
 }
 
 thread_local! {
+    /// The errno [`Journals::create`]'s open fails with on this thread
+    /// (bn-389u).
+    pub(crate) static CREATE_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
     /// The bytes of the status log `unwritten_tries` read on this thread.
     pub(crate) static STATUS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -3374,4 +3380,59 @@ fn the_first_record_is_read_alone() {
         record_len(4) as u64
     );
     assert_eq!(j.first_record(RunId(77)), None);
+}
+
+/// bn-389u, with the real limit, no fault injected: in a child whose
+/// descriptors are all taken, a new run's journal and registration fail
+/// with `EMFILE` and are [`Error::NoDescriptor`], the journals have not
+/// failed, nothing of the run is on disk, and once a descriptor is free
+/// both are made.
+#[test]
+fn with_every_descriptor_taken_a_new_run_is_not_a_journal_failure() {
+    let dir = tmpdir("nofd-real");
+    let cfg = config(&dir);
+    let jdir = cfg.dir.clone();
+    // SAFETY: the child runs only this process's own code and ends with
+    // _exit; it uses no lock the harness's other threads may hold but
+    // the allocator's, as the other forking tests here do.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        let code = std::panic::catch_unwind(|| {
+            let mut j = start(&cfg);
+            let run = RunId(0x99);
+            // Take every descriptor left.
+            let mut held = Vec::new();
+            while let Ok(fd) = nix::unistd::dup(std::io::stdin()) {
+                held.push(fd);
+            }
+            let reg = j.put_registration(run, b"registration");
+            let journal = j.create(run);
+            let ok = matches!(
+                reg,
+                Err(Error::NoDescriptor {
+                    errno: libc::EMFILE,
+                    ..
+                })
+            ) && matches!(
+                journal,
+                Err(Error::NoDescriptor {
+                    errno: libc::EMFILE,
+                    ..
+                })
+            ) && j.failure().is_none();
+            drop(held.pop());
+            let made = j.put_registration(run, b"registration").is_ok() && j.create(run).is_ok();
+            i32::from(!(ok && made))
+        })
+        .unwrap_or(2);
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(code) };
+    }
+    let mut st = 0;
+    // SAFETY: our own child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut st, 0) }, pid);
+    assert!(libc::WIFEXITED(st), "{st:#x}");
+    assert_eq!(libc::WEXITSTATUS(st), 0, "the child's checks failed");
+    assert!(jdir.join("run-0000000000000099.journal").exists());
 }

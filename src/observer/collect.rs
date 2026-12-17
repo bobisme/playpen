@@ -1665,15 +1665,35 @@ impl Collector {
             state: State::Open,
         };
         // A run id is used once: an earlier run's registration is never
-        // overwritten (one that cannot be read counts as there).
-        if !matches!(
-            (self.journals.registration(id), self.journals.read_run(id)),
-            (Ok(None), Ok(None))
-        ) {
+        // overwritten (one that cannot be read counts as there). A look
+        // with no descriptor to open them with says nothing of either: the
+        // run is refused for that (bn-389u).
+        let (registered, journaled) = (self.journals.registration(id), self.journals.read_run(id));
+        for e in [registered.as_ref().err(), journaled.as_ref().err()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(n) = e.raw_os_error().filter(|&n| journal::no_descriptor(n)) {
+                return Err(CollectError::Journal(Error::NoDescriptor {
+                    op: journal::Op::Create,
+                    errno: n,
+                }));
+            }
+        }
+        if !matches!((registered, journaled), (Ok(None), Ok(None))) {
             return Err(CollectError::Journal(Error::Exists(id)));
         }
+        // With no descriptor for its registration or journal, the run is
+        // refused, and the journals do not fail: nothing of the run is
+        // written but its registration, which is withdrawn (bn-389u). Every
+        // open run's journal is open already and needs none to be written.
         self.journals.put_registration(id, &reg.encode())?;
-        self.journals.create(id)?;
+        if let Err(e) = self.journals.create(id) {
+            if matches!(e, Error::NoDescriptor { .. }) {
+                self.journals.withdraw_registration(id)?;
+            }
+            return Err(CollectError::Journal(e));
+        }
         let open = Open {
             epoch: self.epoch,
             slot,

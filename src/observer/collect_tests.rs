@@ -5238,3 +5238,86 @@ fn a_journal_changed_since_its_read_is_not_marked() {
     assert!(closed_mark(&dir, 104).exists());
     let _ = c.finish();
 }
+
+// ---- no descriptor for a new run (bn-389u) ----
+
+/// Registers run `id` on `slot`; the error.
+fn try_register(c: &mut Collector, src: &mut Fake, slot: u64, id: u64) -> Result<(), CollectError> {
+    let enrolled = counters(0, 1);
+    src.counters.insert(slot, enrolled);
+    c.register(
+        slot,
+        RunId(id),
+        Role::Run,
+        holder(slot),
+        &enrolled,
+        src,
+        Instant::now(),
+    )
+}
+
+/// bn-389u: a new run's journal or registration that cannot be opened for
+/// want of a descriptor (`EMFILE`, `ENFILE`) refuses that run only: the
+/// journals do not fail, its registration is withdrawn, the slot can be
+/// registered again, and the run already open closes complete with every
+/// record. Any other errno at the same open is the sticky failure, as it
+/// was.
+#[test]
+fn a_run_with_no_descriptor_for_its_journal_is_refused_and_the_journals_go_on() {
+    use crate::observer::journal::tests::{CREATE_FAULT, WHOLE_FAULT};
+    for (at, e) in [
+        ("journal", libc::EMFILE),
+        ("journal", libc::ENFILE),
+        ("registration", libc::EMFILE),
+        ("registration", libc::ENFILE),
+    ] {
+        let dir = tmpdir(&format!("nofd-{at}-{e}"));
+        let mut src = Fake::default();
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        let t = Instant::now();
+        let first: Vec<u64> = (0..3).map(|_| src.issue(1)).collect();
+        for &s in &first {
+            src.put(1, s);
+        }
+        c.poll(&mut src, t);
+        if at == "journal" {
+            CREATE_FAULT.with(|f| f.set(Some(e)));
+        } else {
+            WHOLE_FAULT.with(|f| f.set(Some(("create", None, e))));
+        }
+        let r = try_register(&mut c, &mut src, 2, 12);
+        CREATE_FAULT.with(|f| f.set(None));
+        WHOLE_FAULT.with(|f| f.set(None));
+        match r {
+            Err(CollectError::Journal(Error::NoDescriptor { errno, .. })) if errno == e => {}
+            other => panic!("{at} {e}: {other:?}"),
+        }
+        assert_eq!(c.journals().failure(), None, "{at} {e}");
+        for name in ["run-000000000000000c.reg", "run-000000000000000c.journal"] {
+            assert!(!dir.path.join(name).exists(), "{at} {e}: {name} is left");
+        }
+        // The slot takes a run again, and the open run goes on.
+        register(&mut c, &mut src, 2, 13, 0);
+        let more: Vec<u64> = (0..3).map(|_| src.issue(1)).collect();
+        for &s in &more {
+            src.put(1, s);
+        }
+        c.poll(&mut src, t + Duration::from_millis(10));
+        let closure = closed(&mut c, &mut src, 1, t + Duration::from_millis(20));
+        assert!(closure.complete, "{at} {e}: {closure:?}");
+        let all: Vec<u64> = first.iter().chain(&more).copied().collect();
+        assert_clean(&c, 11, &all);
+    }
+    // Another errno at the journal's open is the journals' failure.
+    let dir = tmpdir("nofd-eio");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    CREATE_FAULT.with(|f| f.set(Some(libc::EIO)));
+    let r = try_register(&mut c, &mut src, 2, 12);
+    CREATE_FAULT.with(|f| f.set(None));
+    assert!(
+        matches!(r, Err(CollectError::Journal(Error::Failed(_)))),
+        "{r:?}"
+    );
+    assert!(c.journals().failure().is_some());
+}

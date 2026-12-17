@@ -154,19 +154,27 @@ fn the_service_rules_are_s09s() {
         PoolRules {
             slots: 16,
             per_uid: Some(4),
-            evict: false,
+            evict: None,
             deadline: Some(Duration::from_secs(1)),
+            slots_per_operator: 0,
         }
     );
+    let operators = PoolRules {
+        slots: 8,
+        per_uid: None,
+        evict: Some(Evict::LargestHolder),
+        deadline: Some(Duration::from_secs(1)),
+        slots_per_operator: 1,
+    };
+    assert_eq!(r.shared_operators, Some(operators));
     assert_eq!(
         r.operator,
         Some(PoolRules {
-            slots: 8,
-            per_uid: None,
-            evict: true,
-            deadline: Some(Duration::from_secs(1)),
+            slots_per_operator: 0,
+            ..operators
         })
     );
+    assert_eq!(r.spare_descriptors, Some(SPARE_DESCRIPTORS));
 }
 
 /// A pidfd of this process, for a sender whose pidfd must exist.
@@ -384,11 +392,192 @@ fn a_full_operator_pool_evicts_its_oldest_connection_and_caps_no_uid() {
     assert_eq!(on_accept(&r, &held, 1000), OnAccept::Evict(7));
     let opcap = PoolRules {
         per_uid: Some(4),
-        evict: false,
+        evict: None,
         ..r
     };
     assert_eq!(on_accept(&opcap, &held[..4], 1000), OnAccept::UidCap);
     assert_eq!(on_accept(&opcap, &held, 1001), OnAccept::Full);
+}
+
+/// bn-389u: in a full operators' share, another operator's connect evicts
+/// its own oldest connection once it holds the most, never the other
+/// operator's; the planted oldest-first rule evicts the other's.
+#[test]
+fn a_full_operator_share_evicts_from_the_uid_that_holds_the_most() {
+    let r = Rules::SERVICE.shared_operators.expect("operators' share");
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    // Operator 1000's genuine connection is the oldest; 1001 holds 7.
+    let mut held: Vec<(u32, Instant)> = vec![(1000, at(0))];
+    held.extend((1..8).map(|k| (1001, at(k))));
+    assert_eq!(on_accept(&r, &held, 1001), OnAccept::Evict(1));
+    let oldest = PoolRules {
+        evict: Some(Evict::Oldest),
+        ..r
+    };
+    assert_eq!(on_accept(&oldest, &held, 1001), OnAccept::Evict(0));
+    // 1000's connect when 1001 holds 7: one of 1001's goes.
+    assert_eq!(on_accept(&r, &held, 1000), OnAccept::Evict(1));
+    // 4 and 4: the newcomer's own UID holds the most with it counted.
+    let even: Vec<(u32, Instant)> = (0..8).map(|k| (1000 + (k % 2), at(u64::from(k)))).collect();
+    assert_eq!(on_accept(&r, &even, 1001), OnAccept::Evict(1));
+    assert_eq!(on_accept(&r, &even, 1000), OnAccept::Evict(0));
+    // A UID that holds none: the oldest of the one that holds the most.
+    let mixed: Vec<(u32, Instant)> = vec![
+        (1000, at(0)),
+        (1001, at(1)),
+        (1001, at(2)),
+        (1002, at(3)),
+        (1002, at(4)),
+        (1002, at(5)),
+        (1003, at(6)),
+        (1003, at(7)),
+    ];
+    assert_eq!(on_accept(&r, &mixed, 1004), OnAccept::Evict(3));
+    // Eight UIDs with one each and a ninth: the oldest of them.
+    let ones: Vec<(u32, Instant)> = (0..8).map(|k| (2000 + k, at(u64::from(k)))).collect();
+    assert_eq!(on_accept(&r, &ones, 3000), OnAccept::Evict(0));
+    // With room, nothing is evicted.
+    assert_eq!(on_accept(&r, &held[..7], 1001), OnAccept::Take);
+    // Review F3 (the independent review's probe): what the rule promises
+    // is that no operator's connect evicts another's only connection, and
+    // that the largest holder loses its own oldest, whoever connects. So
+    // an operator holding the most loses a connection to another's
+    // connect: with A holding 5 and B 3, B's connect evicts A's oldest.
+    let (a, b) = (1000, 1001);
+    let four_four: Vec<(u32, Instant)> = (0..8_u32)
+        .map(|k| (if k < 4 { a } else { b }, at(u64::from(k))))
+        .collect();
+    assert_eq!(on_accept(&r, &four_four, a), OnAccept::Evict(0));
+    assert_eq!(on_accept(&r, &four_four, b), OnAccept::Evict(4));
+    let five_three: Vec<(u32, Instant)> = (0..8_u32)
+        .map(|k| (if k < 5 { a } else { b }, at(u64::from(k))))
+        .collect();
+    assert_eq!(on_accept(&r, &five_three, b), OnAccept::Evict(0));
+    assert_eq!(on_accept(&r, &five_three, a), OnAccept::Evict(0));
+}
+
+/// Every count of `slots` connections over `n` UIDs.
+fn fillings(n: usize, slots: usize) -> Vec<Vec<usize>> {
+    if n == 1 {
+        return vec![vec![slots]];
+    }
+    (0..=slots)
+        .flat_map(|k| {
+            fillings(n - 1, slots - k).into_iter().map(move |mut rest| {
+                rest.insert(0, k);
+                rest
+            })
+        })
+        .collect()
+}
+
+/// Review th-1gn3wb: the operators' share has a slot for each configured
+/// operator, and then no operator's connect evicts the connection of a
+/// UID that holds only one, whatever the share holds (every way of
+/// filling it, for up to 6 operators, and with spare slots too); with 8
+/// slots for 9 operators each holding one, a ninth's connect did.
+#[test]
+fn an_operator_share_with_a_slot_per_operator_never_evicts_a_lone_connection() {
+    let share = Rules::SERVICE.shared_operators.expect("operators' share");
+    let t0 = Instant::now();
+    // Each filling in two orders of ages that group the UIDs (the rule
+    // looks only at counts and ages).
+    for n in 1..=6_u32 {
+        let operators = usize::try_from(n).expect("a few");
+        for extra in [0, 3] {
+            let r = PoolRules { slots: 1, ..share }.for_operators(operators);
+            let slots = r.slots + extra;
+            let r = PoolRules { slots, ..r };
+            for counts in fillings(operators, slots) {
+                for oldest_first in [false, true] {
+                    let mut held: Vec<(u32, Instant)> = Vec::new();
+                    for (u, &c) in (1000_u32..).zip(&counts) {
+                        for _ in 0..c {
+                            let age = held.len() as u64;
+                            let at = if oldest_first {
+                                t0 + Duration::from_millis(1000 - age)
+                            } else {
+                                t0 + Duration::from_millis(age)
+                            };
+                            held.push((u, at));
+                        }
+                    }
+                    for x in 0..n {
+                        let newcomer = 1000 + x;
+                        match on_accept(&r, &held, newcomer) {
+                            OnAccept::Evict(i) => {
+                                let (victim, at) = held[i];
+                                let lone = held.iter().filter(|(u, _)| *u == victim).count() == 1;
+                                assert!(
+                                    victim == newcomer || !lone,
+                                    "n={n} counts={counts:?} newcomer={newcomer}: evicted {victim}'s only connection"
+                                );
+                                // Review F3: the victim is a largest
+                                // holder, the newcomer counted, and its
+                                // own oldest connection.
+                                let count = |u: u32| {
+                                    held.iter().filter(|(h, _)| *h == u).count()
+                                        + usize::from(u == newcomer)
+                                };
+                                let most = held
+                                    .iter()
+                                    .map(|&(u, _)| count(u))
+                                    .chain([count(newcomer)])
+                                    .max()
+                                    .unwrap_or(0);
+                                assert_eq!(
+                                    count(victim),
+                                    most,
+                                    "n={n} counts={counts:?} newcomer={newcomer}: {victim} is not a largest holder"
+                                );
+                                assert!(
+                                    held.iter().all(|&(u, t)| u != victim || t >= at),
+                                    "n={n} counts={counts:?} newcomer={newcomer}: not {victim}'s oldest"
+                                );
+                            }
+                            other => panic!("a full share: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(share.for_operators(1).slots, 8);
+    assert_eq!(share.for_operators(8).slots, 8);
+    assert_eq!(share.for_operators(9).slots, 9);
+    assert_eq!(share.for_operators(200).slots, 200);
+    let shared = Rules::SERVICE.shared;
+    assert_eq!(shared.for_operators(200), shared);
+    let pool = Rules::SERVICE.operator.expect("operator pool");
+    assert_eq!(pool.for_operators(200), pool);
+    // The boundary the review found: 8 slots for 9 operators, each of 8
+    // holding one; the ninth's connect evicts a lone connection.
+    let eight = PoolRules { slots: 8, ..share };
+    let ones: Vec<(u32, Instant)> = (0..8)
+        .map(|k| (1000 + k, t0 + Duration::from_millis(u64::from(k))))
+        .collect();
+    assert_eq!(on_accept(&eight, &ones, 1008), OnAccept::Evict(0));
+    assert_eq!(
+        on_accept(&share.for_operators(9), &ones, 1008),
+        OnAccept::Take
+    );
+}
+
+#[test]
+fn a_descriptor_refusal_says_what_it_counted() {
+    let r = Refusal::Descriptors {
+        open: Some(300),
+        limit: 306,
+        need: 104,
+    };
+    assert_eq!(r.to_string(), "descriptors open=300 limit=306 need=104");
+    let u = Refusal::Descriptors {
+        open: None,
+        limit: 306,
+        need: 104,
+    };
+    assert_eq!(u.to_string(), "descriptors open=unknown limit=306 need=104");
 }
 
 #[test]
@@ -1044,4 +1233,35 @@ fn a_retry_counts_for_the_grace_whatever_it_signalled() {
         },
         "a retry whose walk failed"
     );
+}
+
+/// Review F4 of bn-389u: the runs that fit by the refusal's own rule, and
+/// what the service says when none does.
+#[test]
+fn the_runs_that_fit_under_the_limit_are_counted_by_the_refusals_rule() {
+    // One operator: 16 + 8 + 8 slots unheld, 64 spare, 8 a run.
+    let unheld = 32;
+    assert_eq!(runs_that_fit(150, 1024, unheld, SPARE_DESCRIPTORS), 97);
+    // Exactly one run's room, and one descriptor short of it.
+    let one = 150 + unheld + SPARE_DESCRIPTORS + RUN_DESCRIPTORS;
+    assert_eq!(runs_that_fit(150, one, unheld, SPARE_DESCRIPTORS), 1);
+    assert_eq!(runs_that_fit(150, one - 1, unheld, SPARE_DESCRIPTORS), 0);
+    // A limit below what is open already.
+    assert_eq!(runs_that_fit(150, 100, unheld, SPARE_DESCRIPTORS), 0);
+    let none = Capacity {
+        soft: 200,
+        hard: 200,
+        open: Some(150),
+        need: 104,
+        fit: 0,
+    };
+    assert_eq!(none.words(), "soft=200 hard=200 open=150 need=104 fit=0");
+    assert!(
+        none.none_fit_line().starts_with(
+            "RLIMIT_NOFILE 200/200 leaves room for no run (150 descriptors open, 104 needed free"
+        ),
+        "{}",
+        none.none_fit_line()
+    );
+    assert!(!none.words().contains("run="));
 }

@@ -9,19 +9,37 @@
 //! connection waits in the listen backlog, unanswered.
 //!
 //! - The shared socket, `shared/admit.sock` in the runtime directory (the
-//!   service's, mode 0666): a pool of 16 connections, at most 4 for one peer
-//!   UID. The peer UID is `SO_PEERCRED` at accept: a resource hint, never
-//!   authority.
+//!   service's, mode 0666), where the observed-native launcher enrolls: a
+//!   pool of 16 connections, at most 4 for one peer UID, and an operators'
+//!   share for connections whose peer UID is a configured operator's: 8
+//!   slots, or one for each operator when there are more
+//!   ([`PoolRules::for_operators`]) (bn-389u). The peer UID is
+//!   `SO_PEERCRED` at accept: a resource hint, never authority. Without
+//!   the share, four UIDs holding their 4 each kept every operator out
+//!   (bn-389u's first case).
 //! - One operator socket per configured operator,
 //!   `operator/<uid>/admit.sock` (the operator's, mode 0600, in the
 //!   operator's 0700 directory): a pool of 8 with no per-UID cap, since a
 //!   connection an operator passes on keeps the operator's `SO_PEERCRED`.
-//!   When the pool is full, the service first reads what each connection
-//!   has sent (deciding every complete frame), then evicts the oldest
-//!   connection without a complete frame.
+//!
+//! When the operators' share or an operator's pool is full, the service
+//! first reads what each connection has sent (deciding every complete
+//! frame), then evicts a connection without a complete frame: the oldest
+//! of the peer UID that holds the most, the new connection counted
+//! ([`Evict::LargestHolder`]), so that another operator's connects never
+//! evict an operator's last one (bn-389u).
 //!
 //! A connection that has not delivered its frame 1 s after accept
 //! ([`DEADLINE`], by the monotonic clock) is closed with a status-log line.
+//!
+//! **Descriptors.** The service raises its soft `RLIMIT_NOFILE` to the
+//! hard one at start ([`raise_nofile`]), and refuses a run, `NO
+//! descriptors …`, when admitting it would leave fewer descriptors free
+//! than its pools' empty slots and [`SPARE_DESCRIPTORS`] need
+//! ([`RUN_DESCRIPTORS`] counted for the run). Without that, a run admitted
+//! near the limit made a later descriptor fail: an operator's pidfd, which
+//! the kernel then drops (`NO no-pidfd`), an accept, or a run's journal,
+//! which fails the journals and ends the service (bn-389u).
 //!
 //! **One frame per connection.** A request is one message: the bytes
 //! `ADMIT <label>\n` ([`parse_frame`]) with exactly one descriptor passed by
@@ -137,6 +155,23 @@ pub enum Identity {
     PeerCred,
 }
 
+/// Which connection a full pool evicts for a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evict {
+    /// The oldest: a planted service's rule (bn-389u).
+    ///
+    /// Another operator's connects then evict a genuine operator
+    /// connection before its frame is read.
+    Oldest,
+    /// The oldest of the peer UID that holds the most (bn-389u).
+    ///
+    /// The new connection is counted for its own UID, and its own UID is
+    /// chosen first when it is one of those. So one UID's connects evict
+    /// only its own connections once it holds the most, never another
+    /// UID's last one; with one UID this is [`Evict::Oldest`].
+    LargestHolder,
+}
+
 /// One socket's connection pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolRules {
@@ -144,12 +179,41 @@ pub struct PoolRules {
     pub slots: usize,
     /// The most connections one peer UID (`SO_PEERCRED`) may hold.
     pub per_uid: Option<usize>,
-    /// When the pool is full, evict the oldest connection without a
-    /// complete frame, after reading what each has sent; otherwise a new
+    /// When the pool is full, evict a connection without a complete frame,
+    /// chosen so, after reading what each has sent; `None`: a new
     /// connection is closed at accept.
-    pub evict: bool,
+    pub evict: Option<Evict>,
     /// A connection without its frame this long after accept is closed.
     pub deadline: Option<Duration>,
+    /// Slots for each configured operator, when that is more than
+    /// [`PoolRules::slots`] ([`PoolRules::for_operators`]; review
+    /// th-1gn3wb of bn-389u).
+    pub slots_per_operator: usize,
+}
+
+impl PoolRules {
+    /// These rules for a service with `operators` configured operators:
+    /// [`PoolRules::slots`], or [`PoolRules::slots_per_operator`] for each
+    /// operator when that is more.
+    ///
+    /// The operators' share needs a slot for each operator (review
+    /// th-1gn3wb of bn-389u). Under [`Evict::LargestHolder`], a full pool
+    /// of at least as many slots as the UIDs that may take one never
+    /// evicts, for another UID's connect, the connection of a UID that
+    /// holds only one: a newcomer whose UID holds one already counts two
+    /// and is a largest holder, so it evicts its own; one whose UID holds
+    /// none finds the slots held by fewer UIDs than there are slots, so
+    /// some UID holds two or more. With fewer slots than operators, each
+    /// operator holding one, a further operator's connect evicted the
+    /// oldest of them, a genuine request.
+    #[must_use]
+    pub const fn for_operators(self, operators: usize) -> Self {
+        let per = self.slots_per_operator.saturating_mul(operators);
+        Self {
+            slots: if per > self.slots { per } else { self.slots },
+            ..self
+        }
+    }
 }
 
 /// The admission rules.
@@ -164,14 +228,25 @@ pub struct Rules {
     /// Admit only a root that is a thread-group leader with no other
     /// thread, before and after its enrollment.
     pub leader: bool,
-    /// The shared socket's pool.
+    /// The shared socket's pool, for connections whose peer UID is no
+    /// operator's (all of them when [`Rules::shared_operators`] is
+    /// `None`).
     pub shared: PoolRules,
+    /// The shared socket's share for connections whose peer UID
+    /// (`SO_PEERCRED` at accept) is an operator's (bn-389u); `None`: they
+    /// take slots of [`Rules::shared`] (a planted service).
+    pub shared_operators: Option<PoolRules>,
     /// Each operator socket's pool; `None`: no operator sockets.
     pub operator: Option<PoolRules>,
+    /// Refuse a run that would leave fewer descriptors free than the
+    /// pools' connections need and this many more
+    /// ([`Refusal::Descriptors`], bn-389u); `None`: a planted service
+    /// that admits until the kernel refuses a descriptor.
+    pub spare_descriptors: Option<u64>,
 }
 
 impl Rules {
-    /// The service's rules (plan 14.15).
+    /// The service's rules (plan 14.15, 14.17).
     pub const SERVICE: Self = Self {
         identity: Identity::Message,
         origin: true,
@@ -180,17 +255,42 @@ impl Rules {
         shared: PoolRules {
             slots: 16,
             per_uid: Some(4),
-            evict: false,
+            evict: None,
             deadline: Some(DEADLINE),
+            slots_per_operator: 0,
         },
+        shared_operators: Some(PoolRules {
+            slots: 8,
+            per_uid: None,
+            evict: Some(Evict::LargestHolder),
+            deadline: Some(DEADLINE),
+            slots_per_operator: 1,
+        }),
         operator: Some(PoolRules {
             slots: 8,
             per_uid: None,
-            evict: true,
+            evict: Some(Evict::LargestHolder),
             deadline: Some(DEADLINE),
+            slots_per_operator: 0,
         }),
+        spare_descriptors: Some(SPARE_DESCRIPTORS),
     };
 }
+
+/// Descriptors one more run needs free (bn-389u).
+///
+/// The root's pidfd and the run's journal; an observed run's cgroup
+/// directory, `cgroup.freeze`, `cgroup.kill` and launcher connection; and
+/// two to spare.
+pub const RUN_DESCRIPTORS: u64 = 8;
+
+/// Descriptors kept free beyond the pools' connections (bn-389u).
+///
+/// So that what the service must open while serving never fails for want
+/// of one: a message's (up to six passed and a pidfd), an accept, and what
+/// a turn opens (a response's walk, a verdict, a journal's mark, a status
+/// line's reopening).
+pub const SPARE_DESCRIPTORS: u64 = 64;
 
 // ---- frames and replies ----
 
@@ -567,6 +667,22 @@ pub enum Refusal {
     /// An observed run has no boundary to record for its response once
     /// its lineage is lost ([`run_boundary`], review th-q0gtf2).
     Boundary(String),
+    /// One more run would leave the service fewer descriptors than its
+    /// reserve ([`Rules::spare_descriptors`], bn-389u): `open` of `limit`
+    /// (`RLIMIT_NOFILE`), and `need` the room one more run needs; `open`
+    /// is `None` when the service could not count its own.
+    Descriptors {
+        /// The descriptors open, if known.
+        open: Option<u64>,
+        /// The soft limit.
+        limit: u64,
+        /// Free descriptors one more run needs.
+        need: u64,
+    },
+    /// The run's registration or journal could not be opened for want of
+    /// a descriptor (`EMFILE`, `ENFILE`): the run is not registered, and
+    /// the journals have not failed (bn-389u).
+    NoDescriptor(i32),
 }
 
 impl std::fmt::Display for Refusal {
@@ -588,6 +704,11 @@ impl std::fmt::Display for Refusal {
             Self::Cgroup(why) => write!(f, "cgroup {}", words(why)),
             Self::Guard(why) => write!(f, "guard {}", words(why)),
             Self::Boundary(why) => write!(f, "boundary {}", words(why)),
+            Self::Descriptors { open, limit, need } => match open {
+                Some(n) => write!(f, "descriptors open={n} limit={limit} need={need}"),
+                None => write!(f, "descriptors open=unknown limit={limit} need={need}"),
+            },
+            Self::NoDescriptor(e) => write!(f, "descriptors none-for-journal errno={e}"),
         }
     }
 }
@@ -612,6 +733,7 @@ impl Refusal {
             Self::Cgroup(_) => "cgroup",
             Self::Guard(_) => "guard",
             Self::Boundary(_) => "boundary",
+            Self::Descriptors { .. } | Self::NoDescriptor(_) => "descriptors",
         }
     }
 }
@@ -968,6 +1090,9 @@ struct Listener {
     /// The socket's name in status lines: `shared` or `operator-<uid>`.
     name: String,
     rules: PoolRules,
+    /// The share of connections whose peer UID is an operator's, on the
+    /// shared socket ([`Rules::shared_operators`]).
+    operators: Option<PoolRules>,
 }
 
 /// The admission sockets, bound and listening, accepting nothing yet.
@@ -1136,6 +1261,7 @@ impl Listeners {
     ///
     /// The first socket that could not be made, named.
     pub fn bind(cfg: &Config, rules: &Rules) -> Result<Self, String> {
+        let n = cfg.operators.len();
         let mut list = vec![Listener {
             fd: bind_at(
                 &cfg.runtime_dir,
@@ -1145,7 +1271,8 @@ impl Listeners {
                 0o666,
             )?,
             name: "shared".to_owned(),
-            rules: rules.shared,
+            rules: rules.shared.for_operators(n),
+            operators: rules.shared_operators.map(|p| p.for_operators(n)),
         }];
         if let Some(op) = rules.operator {
             for &uid in &cfg.operators {
@@ -1158,7 +1285,8 @@ impl Listeners {
                         0o600,
                     )?,
                     name: format!("operator-{uid}"),
-                    rules: op,
+                    rules: op.for_operators(n),
+                    operators: None,
                 });
             }
         }
@@ -1178,6 +1306,9 @@ struct Conn {
     peer_pid: i32,
     /// `SO_PEERPIDFD` at accept, for [`Identity::PeerCred`] only.
     peer_pidfd: Option<OwnedFd>,
+    /// Held in the operators' share of the shared socket
+    /// ([`Rules::shared_operators`]).
+    operator_share: bool,
     accepted: Instant,
     /// The first message's sender, for [`Identity::FirstMessage`] only.
     first: Option<Sender>,
@@ -1383,14 +1514,34 @@ pub enum OnAccept {
 #[must_use]
 pub fn on_accept(rules: &PoolRules, held: &[(u32, Instant)], peer_uid: u32) -> OnAccept {
     if held.len() >= rules.slots {
-        if !rules.evict {
-            return OnAccept::Full;
-        }
-        return held
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, (_, at))| *at)
-            .map_or(OnAccept::Full, |(i, _)| OnAccept::Evict(i));
+        let oldest_of = |pick: &dyn Fn(u32) -> bool| {
+            held.iter()
+                .enumerate()
+                .filter(|(_, (u, _))| pick(*u))
+                .min_by_key(|(_, (_, at))| *at)
+                .map_or(OnAccept::Full, |(i, _)| OnAccept::Evict(i))
+        };
+        return match rules.evict {
+            None => OnAccept::Full,
+            Some(Evict::Oldest) => oldest_of(&|_| true),
+            Some(Evict::LargestHolder) => {
+                // Each UID's count, the new connection counted for its own.
+                let count = |uid: u32| {
+                    held.iter().filter(|(u, _)| *u == uid).count() + usize::from(uid == peer_uid)
+                };
+                let most = held
+                    .iter()
+                    .map(|&(u, _)| count(u))
+                    .max()
+                    .unwrap_or(0)
+                    .max(count(peer_uid));
+                if count(peer_uid) == most && held.iter().any(|(u, _)| *u == peer_uid) {
+                    oldest_of(&|u| u == peer_uid)
+                } else {
+                    oldest_of(&|u| count(u) == most)
+                }
+            }
+        };
     }
     if let Some(cap) = rules.per_uid
         && held.iter().filter(|(u, _)| *u == peer_uid).count() >= cap
@@ -1398,6 +1549,139 @@ pub fn on_accept(rules: &PoolRules, held: &[(u32, Instant)], peer_uid: u32) -> O
         return OnAccept::UidCap;
     }
     OnAccept::Take
+}
+
+// ---- descriptors (bn-389u) ----
+
+/// The soft `RLIMIT_NOFILE`; 0 when it cannot be read, so nothing fits.
+#[must_use]
+pub fn nofile_limit() -> u64 {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit into a live rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut l) } != 0 {
+        return 0;
+    }
+    l.rlim_cur
+}
+
+/// The hard `RLIMIT_NOFILE`; 0 when it cannot be read.
+#[must_use]
+pub fn nofile_hard() -> u64 {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit into a live rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut l) } != 0 {
+        return 0;
+    }
+    l.rlim_max
+}
+
+/// How many runs fit under `limit` descriptors with `open` open, `unheld`
+/// pool slots not yet holding a connection and `spare` kept free, each
+/// run counted [`RUN_DESCRIPTORS`] ([`Admission::room`]'s rule).
+#[must_use]
+pub const fn runs_that_fit(open: u64, limit: u64, unheld: u64, spare: u64) -> u64 {
+    limit
+        .saturating_sub(open)
+        .saturating_sub(unheld)
+        .saturating_sub(spare)
+        / RUN_DESCRIPTORS
+}
+
+/// The service's descriptor limit and the runs that fit under it, at
+/// start (review F4 of bn-389u).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Capacity {
+    /// The soft `RLIMIT_NOFILE`.
+    pub soft: u64,
+    /// The hard one.
+    pub hard: u64,
+    /// The descriptors open, if they could be counted.
+    pub open: Option<u64>,
+    /// What the first run needs free: its own, the pools' slots and the
+    /// spare.
+    pub need: u64,
+    /// The runs that fit now, none held; 0 when the open descriptors
+    /// cannot be counted.
+    pub fit: u64,
+}
+
+impl Capacity {
+    /// `soft=… hard=… open=… need=… fit=…`, for a status line.
+    #[must_use]
+    pub fn words(&self) -> String {
+        format!(
+            "soft={} hard={} open={} need={} fit={}",
+            self.soft,
+            self.hard,
+            self.open
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+            self.need,
+            self.fit
+        )
+    }
+
+    /// The sentence the service says when no run fits.
+    #[must_use]
+    pub fn none_fit_line(&self) -> String {
+        format!(
+            "RLIMIT_NOFILE {}/{} leaves room for no run ({} descriptors open, {} needed free for the first): every run will be refused (NO descriptors); raise LimitNOFILE",
+            self.soft,
+            self.hard,
+            self.open
+                .map_or_else(|| "unknown".to_owned(), |n| n.to_string()),
+            self.need
+        )
+    }
+}
+
+/// Raises the soft `RLIMIT_NOFILE` to the hard one; the soft and hard
+/// limits after.
+///
+/// So the service holds as many runs as its slots allow where the hard
+/// limit permits (a service manager's soft default is often 1,024).
+///
+/// # Errors
+///
+/// When the limits cannot be read or set.
+pub fn raise_nofile() -> io::Result<(u64, u64)> {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit into a live rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut l) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if l.rlim_cur < l.rlim_max {
+        l.rlim_cur = l.rlim_max;
+        // SAFETY: setrlimit from a live rlimit; a soft limit up to the
+        // hard one needs no privilege.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const l) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((l.rlim_cur, l.rlim_max))
+}
+
+/// The descriptors this process has open, the one that lists them not
+/// counted.
+///
+/// # Errors
+///
+/// When `/proc/self/fd` cannot be read.
+pub fn open_descriptors() -> io::Result<u64> {
+    let mut n = 0_u64;
+    for e in std::fs::read_dir("/proc/self/fd")? {
+        e?;
+        n += 1;
+    }
+    Ok(n.saturating_sub(1))
 }
 
 // ---- the service's side ----
@@ -1520,6 +1804,41 @@ pub fn verdict_path(reports_dir: &Path, run: RunId) -> PathBuf {
     reports_dir.join(format!("run-{run}.verdict"))
 }
 
+/// How long admitted requests waited (bn-389u): each is decided at once,
+/// but its registration, journal and `ADMIT` line are synced to disk before
+/// the reply, so the bound on an operator's request holds only while those
+/// syncs are fast. Said at the stop as an `ADMIT-WAITS` status line.
+#[derive(Debug, Default)]
+struct Waits {
+    /// Requests admitted.
+    admitted: u64,
+    /// The longest from the decision's start to the `OK`.
+    decide_max: Duration,
+    /// The longest of that spent registering the run (its registration and
+    /// journal made and synced) and writing and syncing its `ADMIT` line.
+    disk_max: Duration,
+    /// The registration's time of the request being decided.
+    registered: Duration,
+}
+
+impl Waits {
+    fn note(&mut self, decide: Duration, disk: Duration) {
+        self.admitted += 1;
+        self.decide_max = self.decide_max.max(decide);
+        self.disk_max = self.disk_max.max(disk);
+    }
+
+    /// `ADMIT-WAITS admitted=N decide_max_us=… disk_max_us=…`.
+    fn line(&self) -> String {
+        format!(
+            "ADMIT-WAITS admitted={} decide_max_us={} disk_max_us={}",
+            self.admitted,
+            self.decide_max.as_micros(),
+            self.disk_max.as_micros()
+        )
+    }
+}
+
 /// Counts of one socket.
 #[derive(Debug, Default)]
 struct Counts(BTreeMap<String, u64>);
@@ -1556,6 +1875,8 @@ pub struct Admission {
     /// Each retried run's last `RESPOND-AGAIN` line, and when it was
     /// written ([`again_line_due`]).
     again_said: BTreeMap<u64, (String, Instant)>,
+    /// How long admitted requests waited ([`Waits`]).
+    waits: Waits,
 }
 
 /// What a turn needs of the service.
@@ -1596,6 +1917,7 @@ impl Admission {
             stopped: None,
             first_response: None,
             again_said: BTreeMap::new(),
+            waits: Waits::default(),
         }
     }
 
@@ -1688,17 +2010,6 @@ impl Admission {
     /// Accepts on pool `i` what its rules allow.
     fn accept(&mut self, t: &mut Turn<'_, '_>, i: usize) {
         for _ in 0..ACCEPTS_PER_TURN {
-            let rules = self.pools[i].l.rules;
-            if self.pools[i].conns.len() >= rules.slots && rules.evict {
-                // Read what each sent first: a frame already there is
-                // decided, not evicted.
-                self.serve(t, i);
-            }
-            let held: Vec<(u32, Instant)> = self.pools[i]
-                .conns
-                .iter()
-                .map(|c| (c.peer_uid, c.accepted))
-                .collect();
             // The choice needs the new peer's UID, so it is accepted
             // first, and closed when the choice is not to take it.
             // SAFETY: accept4 on a live listening socket, no address.
@@ -1717,17 +2028,47 @@ impl Admission {
             let fd = unsafe { OwnedFd::from_raw_fd(raw) };
             self.count(i, "accepted");
             let (uid, pid) = peer_cred(fd.as_fd());
+            // An operator's connection to the shared socket takes the
+            // operators' share, where the other UIDs cannot fill its slots
+            // (bn-389u).
+            let share = self.pools[i]
+                .l
+                .operators
+                .filter(|_| self.operators.contains(&uid));
+            let operator_share = share.is_some();
+            let rules = share.unwrap_or(self.pools[i].l.rules);
+            let in_share = |c: &Conn| c.operator_share == operator_share;
+            if rules.evict.is_some()
+                && self.pools[i].conns.iter().filter(|c| in_share(c)).count() >= rules.slots
+            {
+                // Read what each sent first: a frame already there is
+                // decided, not evicted.
+                self.serve(t, i);
+            }
+            let held: Vec<(usize, u32, Instant)> = self.pools[i]
+                .conns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| in_share(c))
+                .map(|(k, c)| (k, c.peer_uid, c.accepted))
+                .collect();
+            let shown: Vec<(u32, Instant)> = held.iter().map(|&(_, u, at)| (u, at)).collect();
             let name = self.pools[i].l.name.clone();
-            match on_accept(&rules, &held, uid) {
+            let label = if operator_share {
+                format!("{name} share=operators")
+            } else {
+                name
+            };
+            match on_accept(&rules, &shown, uid) {
                 OnAccept::Take => {}
                 OnAccept::Evict(v) => {
-                    let gone = self.pools[i].conns.remove(v);
+                    let gone = self.pools[i].conns.remove(held[v].0);
                     self.count(i, "evicted");
                     self.line(
                         t.c,
-                        &format!("{name}-evicted"),
+                        &format!("{label}-evicted"),
                         &format!(
-                            "ADMIT-CONN-CLOSE socket={name} reason=evicted peer_uid={} peer_pid={} by_pid={pid}",
+                            "ADMIT-CONN-CLOSE socket={label} reason=evicted peer_uid={} peer_pid={} by_uid={uid} by_pid={pid}",
                             gone.peer_uid, gone.peer_pid
                         ),
                     );
@@ -1741,9 +2082,9 @@ impl Admission {
                     self.count(i, why);
                     self.line(
                         t.c,
-                        &format!("{name}-{why}"),
+                        &format!("{label}-{why}"),
                         &format!(
-                            "ADMIT-CONN-REFUSE socket={name} reason={why} peer_uid={uid} peer_pid={pid}"
+                            "ADMIT-CONN-REFUSE socket={label} reason={why} peer_uid={uid} peer_pid={pid}"
                         ),
                     );
                     continue;
@@ -1759,6 +2100,7 @@ impl Admission {
                 peer_uid: uid,
                 peer_pid: pid,
                 peer_pidfd,
+                operator_share,
                 accepted: Instant::now(),
                 first: None,
             });
@@ -1774,8 +2116,13 @@ impl Admission {
         let now = Instant::now();
         let mut k = 0;
         while k < self.pools[i].conns.len() {
-            let deadline = self.pools[i].l.rules.deadline;
             let c = &self.pools[i].conns[k];
+            let listener = &self.pools[i].l;
+            let deadline = if c.operator_share {
+                listener.operators.unwrap_or(listener.rules).deadline
+            } else {
+                listener.rules.deadline
+            };
             if deadline.is_some_and(|d| now.saturating_duration_since(c.accepted) >= d) {
                 let gone = self.pools[i].conns.remove(k);
                 let name = self.pools[i].l.name.clone();
@@ -1917,7 +2264,9 @@ impl Admission {
                 .map_or_else(|| "none".to_owned(), |u| u.to_string()),
             sender.pid
         );
-        match self.admit(t, sender, root, enroll) {
+        let began = Instant::now();
+        let decided = self.admit(t, sender, root, enroll);
+        match decided {
             Ok((id, slot, root_pidfs)) => {
                 let observed = self
                     .runs
@@ -1929,9 +2278,15 @@ impl Admission {
                             o.policy, o.cgroup.0, o.cgroup.1
                         )
                     });
+                let line_at = Instant::now();
                 t.c.status_line(&format!(
                     "ADMIT admitted={id} slot={slot} root_pidfs={root_pidfs} {who}{observed}"
                 ));
+                let now = Instant::now();
+                self.waits.note(
+                    now.saturating_duration_since(began),
+                    self.waits.registered + now.saturating_duration_since(line_at),
+                );
                 // The line is synced or the journals have failed (review
                 // th-3aveqe): then the run is refused. It stays registered
                 // and enrolled with no CLOSE, so it is never clean; the
@@ -2046,6 +2401,9 @@ impl Admission {
             &|fd| group_origin(fd, &|f| origins.lookup(f)),
             &alive,
         )?;
+        if let Some(spare) = self.rules.spare_descriptors {
+            self.room(spare)?;
+        }
         let task = root_task(root.as_fd()).map_err(Refusal::Root)?;
         if task.uid != uid {
             return Err(Refusal::Root(format!("uid={}", task.uid)));
@@ -2089,8 +2447,10 @@ impl Admission {
             return Err(why);
         }
         let mut last = None;
+        let registering = Instant::now();
         for _ in 0..4 {
             let id = RunId(fresh_id());
+            self.waits.registered = registering.elapsed();
             match t.c.register_bounded(
                 slot,
                 id,
@@ -2102,6 +2462,7 @@ impl Admission {
                 Instant::now(),
             ) {
                 Ok(()) => {
+                    self.waits.registered = registering.elapsed();
                     let observed = observed.take().map(|o| RunObserved {
                         detector: super::evaluate::Detector::new(o.judge.clone()),
                         judge: o.judge,
@@ -2143,9 +2504,58 @@ impl Admission {
         }
         Err(match last {
             Some(CollectError::Journal(journal::Error::Failed(_))) => Refusal::JournalFailed,
+            Some(CollectError::Journal(journal::Error::NoDescriptor { errno, .. })) => {
+                Refusal::NoDescriptor(errno)
+            }
             Some(e) => Refusal::Register(e.to_string()),
             None => Refusal::Register("no-fresh-id".to_owned()),
         })
+    }
+
+    /// Whether the service has descriptors for one more run (bn-389u):
+    /// with it, those open now and the run's [`RUN_DESCRIPTORS`] must
+    /// leave free the slots its pools do not hold yet and `spare`, under
+    /// the soft `RLIMIT_NOFILE`. Otherwise a
+    /// run admitted near the limit would make a later descriptor fail:
+    /// an accept, which leaves an operator's connect unanswered in the
+    /// backlog; a message's pidfd, which the kernel drops; or a run's
+    /// journal, which fails the journals and ends the service.
+    fn room(&self, spare: u64) -> Result<(), Refusal> {
+        let need = RUN_DESCRIPTORS + spare + self.unheld();
+        let limit = nofile_limit();
+        let open = open_descriptors().ok();
+        match open {
+            Some(n) if n.saturating_add(need) <= limit => Ok(()),
+            _ => Err(Refusal::Descriptors { open, limit, need }),
+        }
+    }
+
+    /// The pools' slots that hold no connection.
+    fn unheld(&self) -> u64 {
+        self.pools
+            .iter()
+            .map(|p| {
+                (p.l.rules.slots + p.l.operators.map_or(0, |o| o.slots))
+                    .saturating_sub(p.conns.len()) as u64
+            })
+            .sum()
+    }
+
+    /// The descriptor limit and the runs that fit under it now, by
+    /// [`Admission::room`]'s rule (review F4 of bn-389u).
+    #[must_use]
+    pub fn capacity(&self) -> Capacity {
+        let spare = self.rules.spare_descriptors.unwrap_or(0);
+        let unheld = self.unheld();
+        let soft = nofile_limit();
+        let open = open_descriptors().ok();
+        Capacity {
+            soft,
+            hard: nofile_hard(),
+            open,
+            need: RUN_DESCRIPTORS + spare + unheld,
+            fit: open.map_or(0, |n| runs_that_fit(n, soft, unheld, spare)),
+        }
     }
 
     /// Ends each run whose root has exited, closes each ended run whose
@@ -2620,6 +3030,7 @@ impl Admission {
     /// stopping.
     pub fn finish(&mut self, c: &mut Collector) {
         use std::fmt::Write as _;
+        c.status_line(&self.waits.line());
         for p in &self.pools {
             let mut line = format!("ADMIT-STATS socket={}", p.l.name);
             for (k, v) in &p.counts.0 {
