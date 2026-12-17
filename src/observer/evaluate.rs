@@ -211,6 +211,21 @@
 //!   (`unhooked-send-<protocol>`, [`unhooked_protocol`]) whatever the send
 //!   returned, and is not otherwise judged: no record holds where its
 //!   bytes went.
+//! - a run task's move to another cgroup (`K_CGROUP_ATTACH`, bn-g5qr),
+//!   which the sensor writes only after the kernel moved it, becomes
+//!   [`Effect::CgroupMove`] to the destination cgroup (`ino`), judged by
+//!   `cgroup.stay`: a move out of the cgroups the run may be in is a
+//!   departure, whoever made it, and a move back into one a return. The
+//!   task moved is the record's (its pidfs inode, by origin); for a move of
+//!   a process it is the thread group's leader, and the move is the whole
+//!   group's. The record also names the source cgroup (`dev`) and the
+//!   mover (`a2` its pidfs inode, `a3` its run slot and thread group), and
+//!   the verdict lists every move ([`Move`]). A move within a cgroup v1
+//!   hierarchy (`CG_OTHER_HIERARCHY` in `a1`) leaves the task's cgroup on
+//!   the default hierarchy, which is the run's, as it was; a move that
+//!   left no task of it in the destination (`CG_NONE_MOVED`: the kernel
+//!   skips an exiting task and still reports the move, review th-2qa4ev)
+//!   moved nothing. Both are kept and not judged.
 //!
 //! Records that are not effects (fsync, the UDP entries, a new task, a
 //! connection's record) are kept and not judged. A write is claimed as
@@ -218,10 +233,9 @@
 //! (`dev`, `ino`) only when the descriptor's file at entry, the file the
 //! call wrote back and the descriptor's file at exit agree (bn-28xt), and
 //! only such a record, with result 0, is evidence that the file was synced
-//! (14.12). Every other effect kind
-//! (the cgroup move) has no translation yet, and a run
-//! that holds one is incomplete until the bone that reports that effect
-//! family adds it.
+//! (14.12). A record of a kind given no meaning here would leave the run
+//! incomplete (`untranslated-kind-N`); every kind the sensor writes has
+//! one.
 //!
 //! A record the sensor marks stacked was made under overridden credentials:
 //! overlayfs makes its own calls on its upper and lower layers that way,
@@ -572,10 +586,26 @@ mod k {
     /// socket's family, type and protocol, `a2` and `a3` a TCP socket's
     /// upper-layer protocol name.
     pub const SEND_UNHOOKED: u16 = 93;
+    /// A run task's move to another cgroup (bn-g5qr): `dev` the source
+    /// cgroup's ID (0 unknown), `ino` the destination's, `a1` the
+    /// [`CG_THREADGROUP`](super::CG_THREADGROUP),
+    /// [`CG_OTHER_HIERARCHY`](super::CG_OTHER_HIERARCHY) and
+    /// [`CG_NONE_MOVED`](super::CG_NONE_MOVED) flags, `a2` the mover's
+    /// pidfs inode, `a3` its run slot << 32 | its thread group.
+    pub const CGROUP_ATTACH: u16 = 70;
     pub const TASK_NEW: u16 = 80;
     pub const TASK_REFUSED: u16 = 81;
     pub const TASK_UNSTAGED: u16 = 82;
 }
+
+/// A cgroup move record's flag (`a1`): the whole thread group moved.
+pub const CG_THREADGROUP: u64 = 1;
+/// A cgroup move record's flag (`a1`): the move was within a cgroup v1
+/// hierarchy, not the default one.
+pub const CG_OTHER_HIERARCHY: u64 = 2;
+/// A cgroup move record's flag (`a1`): no task of the move is in the
+/// destination after it (an exiting task, which the kernel skips).
+pub const CG_NONE_MOVED: u64 = 4;
 
 /// One sensor record, the payload of `EVENT`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -842,6 +872,10 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
             dest: udp_dest(r),
             netns: Some(r.dev),
             result: r.ret,
+        }),
+        k::CGROUP_ATTACH if r.a1 & (CG_OTHER_HIERARCHY | CG_NONE_MOVED) != 0 => Meaning::Note,
+        k::CGROUP_ATTACH => Meaning::Effect(Effect::CgroupMove {
+            to: (r.ino != 0).then_some(r.ino),
         }),
         // OVL_UPPER pairs a layer's records with the task's call
         // (check_event).
@@ -1628,6 +1662,77 @@ pub struct Finding {
     pub decision: Decision,
 }
 
+/// How the judge took a run task's cgroup move (bn-g5qr).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveJudged {
+    /// Out of the cgroups the run may be in: a `cgroup.stay` violation.
+    Departure,
+    /// Into a cgroup the run may be in, from another cgroup.
+    Return,
+    /// Into the cgroup the task was in already.
+    Stay,
+    /// The judge could not decide it; the run is incomplete.
+    Unknown,
+    /// No policy judged it.
+    Unjudged,
+    /// Within a cgroup v1 hierarchy: not a move of the run's cgroup.
+    OtherHierarchy,
+    /// No task of the move ended in the destination: nothing moved.
+    NoneMoved,
+}
+
+impl MoveJudged {
+    /// The word the report uses.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Departure => "departure",
+            Self::Return => "return",
+            Self::Stay => "stay",
+            Self::Unknown => "unknown",
+            Self::Unjudged => "unjudged",
+            Self::OtherHierarchy => "other-hierarchy",
+            Self::NoneMoved => "none-moved",
+        }
+    }
+}
+
+/// One cgroup move of a run task, as the verdict lists it (bn-g5qr): the
+/// record ([`k::CGROUP_ATTACH`]) and how it was judged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Move {
+    /// The journal sequence number of the event.
+    pub jseq: u64,
+    /// The event: the task moved, the source (`dev`) and destination
+    /// (`ino`) cgroups and the mover.
+    pub event: SensorRecord,
+    /// How it was judged.
+    pub judged: MoveJudged,
+}
+
+impl Move {
+    /// Who moved the task: `self` (a task of its own thread group),
+    /// `run` (another task of its run), `other-run` or `outside` (a task
+    /// of no run).
+    #[must_use]
+    pub const fn mover(&self) -> &'static str {
+        let e = &self.event;
+        let slot = e.a3 >> 32;
+        if slot == 0 {
+            "outside"
+        } else if slot != e.run {
+            "other-run"
+        } else if (e.a3 & 0xffff_ffff) == e.tgid as u64 {
+            "self"
+        } else {
+            "run"
+        }
+    }
+}
+
+/// The most moves a verdict lists; the rest are counted.
+pub const MAX_MOVES: usize = 64;
+
 /// A run's verdict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verdict {
@@ -1647,6 +1752,11 @@ pub struct Verdict {
     pub response: Vec<String>,
     /// The response's per-task rows the journal holds.
     pub response_rows: u64,
+    /// Its tasks' cgroup moves, in journal order (bn-g5qr), up to
+    /// [`MAX_MOVES`].
+    pub moves: Vec<Move>,
+    /// Moves not listed past [`MAX_MOVES`].
+    pub more_moves: u64,
 }
 
 /// The most distinct reasons kept per run; the rest are counted.
@@ -1674,9 +1784,10 @@ pub fn escape(bytes: &[u8]) -> String {
 
 impl Verdict {
     /// The report: one `VERDICT` line, one `RESPONSE` line per action of
-    /// the response and one with the number of its per-task rows, then one
-    /// `FINDING` line per finding. Every byte from a record is escaped
-    /// ([`escape`]).
+    /// the response and one with the number of its per-task rows, one
+    /// `FINDING` line per finding, then one `MOVE` line per cgroup move
+    /// of a run task and one with the number not listed. Every byte from a
+    /// record is escaped ([`escape`]).
     #[must_use]
     pub fn render(&self) -> String {
         use std::fmt::Write as _;
@@ -1728,6 +1839,30 @@ impl Verdict {
                 e.pid,
                 escape(comm),
             );
+        }
+        for m in &self.moves {
+            let e = &m.event;
+            let _ = writeln!(
+                out,
+                "MOVE run={} jseq={} seq={} time={} judged={} pidfs={} pid={} tgid={} threadgroup={} from={} to={} mover={} mover_pidfs={} mover_tgid={}",
+                self.run,
+                m.jseq,
+                e.seq,
+                e.ts,
+                m.judged.name(),
+                e.pidfs,
+                e.pid,
+                e.tgid,
+                u8::from(e.a1 & CG_THREADGROUP != 0),
+                e.dev,
+                e.ino,
+                m.mover(),
+                e.a2,
+                e.a3 & 0xffff_ffff,
+            );
+        }
+        if self.more_moves > 0 {
+            let _ = writeln!(out, "MOVE run={} more={}", self.run, self.more_moves);
         }
         out
     }
@@ -1845,6 +1980,7 @@ pub fn evaluate_journal(
     let mut why = Reasons::default();
     let mut findings = Vec::new();
     let mut response = Response::default();
+    let mut moves = Moves::default();
     match journal {
         Ok(bytes) => {
             check_journal(
@@ -1854,6 +1990,7 @@ pub fn evaluate_journal(
                 &mut why,
                 &mut findings,
                 &mut response,
+                &mut moves,
             );
         }
         Err(r) => why.why(r),
@@ -1901,6 +2038,25 @@ pub fn evaluate_journal(
         more_reasons: why.more,
         response: response.lines,
         response_rows: response.rows,
+        moves: moves.list,
+        more_moves: moves.more,
+    }
+}
+
+/// A run's cgroup moves, up to [`MAX_MOVES`], and how many more.
+#[derive(Default)]
+struct Moves {
+    list: Vec<Move>,
+    more: u64,
+}
+
+impl Moves {
+    fn add(&mut self, m: Move) {
+        if self.list.len() < MAX_MOVES {
+            self.list.push(m);
+        } else {
+            self.more += 1;
+        }
     }
 }
 
@@ -1937,8 +2093,9 @@ fn judge_event(
     judge: &mut Judge,
     why: &mut Reasons,
     findings: &mut Vec<Finding>,
-) {
+) -> Vec<Outcome> {
     let decisions = judge.judge(&Record { time: e.ts, effect });
+    let outcomes = decisions.iter().map(|d| d.outcome).collect();
     for d in decisions {
         match d.outcome {
             Outcome::Violation => findings.push(Finding {
@@ -1950,6 +2107,7 @@ fn judge_event(
             Outcome::Permitted | Outcome::NoEffect => {}
         }
     }
+    outcomes
 }
 
 /// What a `CLOSE` says the fence is: its sequence counter and the events
@@ -2114,6 +2272,7 @@ fn check_event(
     stacked: &mut Stacked,
     channels: &mut Channels,
     findings: &mut Vec<Finding>,
+    moves: &mut Moves,
 ) {
     let Some(e) = SensorRecord::decode(&r.payload) else {
         why.why(Reason::BadPayload(Kind::Event));
@@ -2175,12 +2334,15 @@ fn check_event(
         .peers
         .effect_of(&e)
         .map_or_else(|| effect_of(&e), Meaning::Effect);
+    let mut outcome = None;
     match meaning {
         Meaning::Effect(effect) => {
             *effects = true;
             if let Some(j) = judge.as_deref_mut() {
                 let mut found = Vec::new();
-                judge_event(r.jseq, &e, effect, j, why, &mut found);
+                outcome = judge_event(r.jseq, &e, effect, j, why, &mut found)
+                    .first()
+                    .copied();
                 if e.stacked() {
                     stacked.pending.entry(e.birth).or_default().extend(found);
                 } else {
@@ -2200,6 +2362,31 @@ fn check_event(
         Meaning::Incident => why.why(Reason::Incident(e.kind)),
         Meaning::Untranslated => why.why(Reason::Untranslated(e.kind)),
         Meaning::Note => {}
+    }
+    if e.kind == k::CGROUP_ATTACH {
+        moves.add(Move {
+            jseq: r.jseq,
+            event: e,
+            judged: move_judged(&e, outcome),
+        });
+    }
+}
+
+/// How a cgroup move record was judged, from the judge's outcome (`None`
+/// when no judge judged it).
+const fn move_judged(e: &SensorRecord, outcome: Option<Outcome>) -> MoveJudged {
+    if e.a1 & CG_OTHER_HIERARCHY != 0 {
+        return MoveJudged::OtherHierarchy;
+    }
+    if e.a1 & CG_NONE_MOVED != 0 {
+        return MoveJudged::NoneMoved;
+    }
+    match outcome {
+        None => MoveJudged::Unjudged,
+        Some(Outcome::Violation) => MoveJudged::Departure,
+        Some(Outcome::Permitted) if e.dev == e.ino => MoveJudged::Stay,
+        Some(Outcome::Permitted) => MoveJudged::Return,
+        Some(Outcome::NoEffect | Outcome::Unknown(_)) => MoveJudged::Unknown,
     }
 }
 
@@ -2590,6 +2777,7 @@ impl Detector {
             &mut self.stacked,
             &mut self.channels,
             &mut found,
+            &mut Moves::default(),
         );
         if let Some(f) = found.into_iter().next() {
             return Some(f);
@@ -2613,6 +2801,7 @@ fn check_journal(
     why: &mut Reasons,
     findings: &mut Vec<Finding>,
     response: &mut Response,
+    moves: &mut Moves,
 ) {
     let scan = journal::scan(bytes, run);
     let ends_closed = scan.records.last().is_some_and(|r| r.kind == Kind::Close);
@@ -2661,6 +2850,7 @@ fn check_journal(
                 &mut stacked,
                 &mut channels,
                 findings,
+                moves,
             ),
             Kind::Counters => {
                 let Some(c) = Snapshot::decode(&r.payload) else {

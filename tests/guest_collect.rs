@@ -1864,8 +1864,8 @@ fn fence_of(j: &Journal) -> (String, collect::Snapshot) {
 /// and reaped, with the child's writes in it; the fence is the sequence
 /// counter read then, and the last snapshot is that fence with live 0. A
 /// run with no child closes clean at its fence. (A1's verdict is
-/// incomplete: its journal holds the child's cgroup departure, which the
-/// evaluator does not judge yet.)
+/// violated: its journal holds the child's cgroup departure, which the
+/// test made, a `cgroup.stay` violation, bn-g5qr.)
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
 #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
@@ -1964,7 +1964,7 @@ fn an_empty_cgroup_is_not_closure_and_a_run_closes_at_its_fence() {
         )),
         "{detail}"
     );
-    expect_class(&a1, Class::Incomplete);
+    expect_class(&a1, Class::Violated);
     // A2: clean, closed at its fence.
     assert_clean(&c, &a2, 10);
     let (detail, snap) = fence_of(&read(&c, &a2));

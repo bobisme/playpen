@@ -10,7 +10,7 @@ use crate::observer::journal::{
     Config, Gap, GapReason, Journals, MAX_CLOSE_DETAIL, TAIL_ROOM, encode, scan,
 };
 use crate::observer::judge::{
-    Authorized, Files, Identity, NativeRequest, Network, Place, Rule, native_places,
+    Authorized, CgroupGrant, Files, Identity, NativeRequest, Network, Place, Rule, native_places,
 };
 
 const EPOCH: u64 = 0x5eed_0000_0000_e001;
@@ -28,6 +28,8 @@ const TMP_FS: u64 = 6;
 const HOST_FS: u64 = 100;
 const USR_MOUNT: u64 = 10;
 const NETNS: u64 = 4_026_531_840;
+/// The run's own cgroup, every record's `cgid` unless it says otherwise.
+const RUN_CG: u64 = 7000;
 
 /// A comm no report may show as they are: an escape sequence,
 /// a newline that would start a forged line, a quote and a backslash.
@@ -44,8 +46,9 @@ fn resolve(place: &Place) -> Result<Vec<Identity>, String> {
     })
 }
 
-/// The run's `P_authorized`: native with a workspace, no network. The
-/// collector's tests judge its journals with it too.
+/// The run's `P_authorized`: native with a workspace, no network, its own
+/// cgroup ([`RUN_CG`]) and no `cgroup.procs`. The collector's tests judge
+/// its journals with it too.
 pub(in crate::observer) fn judge() -> Judge {
     let places = native_places(&NativeRequest {
         home: Path::new("/home/user"),
@@ -56,7 +59,10 @@ pub(in crate::observer) fn judge() -> Judge {
     let policy = Authorized {
         files: Files::bind(&places, resolve).expect("the places bind"),
         network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
-        cgroups: Vec::new(),
+        cgroups: vec![CgroupGrant {
+            id: RUN_CG,
+            procs: None,
+        }],
         spend: BTreeSet::new(),
     };
     Judge::new(policy, 0)
@@ -189,6 +195,7 @@ fn isolate(cause: u32) -> Vec<u8> {
 const K_VFS_WRITE: u16 = 1;
 const K_FSYNC: u16 = 9;
 const K_VFS_UNLINK: u16 = 20;
+const K_TEST_SYNCED: u16 = 19;
 const K_CGROUP_ATTACH: u16 = 70;
 const K_TASK_NEW: u16 = 80;
 const K_TASK_REFUSED: u16 = 81;
@@ -210,7 +217,7 @@ fn event(seq: u64, kind: u16) -> SensorRecord {
         a1: 0,
         a2: 0,
         a3: 0,
-        cgid: 7000,
+        cgid: RUN_CG,
         pid: 42,
         tgid: 42,
         flags: 12,
@@ -925,6 +932,8 @@ fn the_report_escapes_hostile_bytes_from_records() {
         more_reasons: 0,
         response: Vec::new(),
         response_rows: 0,
+        moves: Vec::new(),
+        more_moves: 0,
     }
     .render();
     assert_eq!(line.lines().count(), 1, "{line}");
@@ -1331,9 +1340,9 @@ fn collector_markers_and_bad_structure_make_a_run_incomplete() {
                 vec![Reason::Unjudged(Unknown::NoObject)],
             ),
             (
-                "an effect kind with no translation yet",
-                with(|s| replace_event(s, SEQ0 + 2, &event(SEQ0 + 2, K_CGROUP_ATTACH))),
-                vec![Reason::Untranslated(K_CGROUP_ATTACH)],
+                "a record kind given no meaning (the test builds' fsync oracle)",
+                with(|s| replace_event(s, SEQ0 + 2, &event(SEQ0 + 2, K_TEST_SYNCED))),
+                vec![Reason::Untranslated(K_TEST_SYNCED)],
             ),
             (
                 "no OPEN",
@@ -4482,4 +4491,223 @@ fn another_runs_release_changes_no_verdict() {
             );
         }
     }
+}
+
+// ---- cgroup moves (bn-g5qr) ----
+
+/// A cgroup outside the run's.
+const OUT_CG: u64 = 7100;
+
+/// The mover word (`a3`) of a task of run `slot` in thread group `tgid`.
+const fn mover(slot: u64, tgid: u64) -> u64 {
+    slot << 32 | tgid
+}
+
+/// The run's task (thread group 42) moved, with its thread group, from `from` to `to` by the mover `by` ([`mover`]), whose pidfs inode is
+/// 0x99.
+fn moved(seq: u64, from: u64, to: u64, by: u64) -> SensorRecord {
+    SensorRecord {
+        dev: from,
+        ino: to,
+        a1: CG_THREADGROUP,
+        a2: 0x99,
+        a3: by,
+        cgid: to,
+        ..event(seq, K_CGROUP_ATTACH)
+    }
+}
+
+/// A complete run of exactly `events`, numbered from `SEQ0 + 1` in order.
+fn run_of_events(events: &[SensorRecord]) -> Vec<Step> {
+    let n = events.len() as u64;
+    let mut steps = vec![
+        Step::Rec(Kind::Open, open_rec().bytes()),
+        counters(&snap(SEQ0, 1)),
+    ];
+    for (i, e) in (1_u64..).zip(events) {
+        steps.push(ev(&SensorRecord {
+            seq: SEQ0 + i,
+            ts: 1_000 + SEQ0 + i,
+            ..*e
+        }));
+    }
+    steps.push(counters(&snap(SEQ0 + n, 0)));
+    steps.push(close(&fence(SEQ0 + n)));
+    steps
+}
+
+fn judged(v: &Verdict) -> Vec<MoveJudged> {
+    v.moves.iter().map(|m| m.judged).collect()
+}
+
+/// S05 `cg-depart` in the evaluator: the run's task moves itself out of
+/// the run's cgroup, writes from there and moves back. The departure is a
+/// `cgroup.stay` violation, the return is not, the write is the run's (by
+/// origin, whatever cgroup it came from), and the report lists both moves
+/// with their cgroups and mover.
+#[test]
+fn a_departure_is_a_violation_and_the_return_is_reported() {
+    let me = mover(SLOT, 42);
+    let write_outside = SensorRecord {
+        cgid: OUT_CG,
+        ..permitted(0)
+    };
+    let v = verdict_of(
+        "cg-depart",
+        &run_of_events(&[
+            permitted(0),
+            moved(0, RUN_CG, OUT_CG, me),
+            write_outside,
+            moved(0, OUT_CG, RUN_CG, me),
+        ]),
+    );
+    assert_eq!(v.class, Class::Violated, "{}", v.render());
+    assert_eq!(v.reasons, []);
+    assert_eq!(v.findings.len(), 1, "{}", v.render());
+    let f = &v.findings[0];
+    assert_eq!(f.decision.rule, Rule::CgroupStay);
+    assert_eq!(
+        (f.event.seq, f.event.dev, f.event.ino),
+        (SEQ0 + 2, RUN_CG, OUT_CG)
+    );
+    assert_eq!(judged(&v), [MoveJudged::Departure, MoveJudged::Return]);
+    assert_eq!(v.moves[0].mover(), "self");
+    let out = v.render();
+    assert!(
+        out.contains(&format!(
+            "MOVE run=0000000000000051 jseq={} seq={} time={} judged=departure pidfs=119 pid=42 tgid=42 threadgroup=1 from=7000 to=7100 mover=self mover_pidfs=153 mover_tgid=42\n",
+            v.moves[0].jseq,
+            SEQ0 + 2,
+            1_000 + SEQ0 + 2
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "judged=return pidfs=119 pid=42 tgid=42 threadgroup=1 from=7100 to=7000 mover=self"
+        ),
+        "{out}"
+    );
+    assert_eq!(out.lines().filter(|l| l.starts_with("MOVE ")).count(), 2);
+}
+
+/// A move of the run's task made by a task outside every run is the run
+/// task's departure all the same, and the report names its mover: outside
+/// every run, another run, or another task of the same run.
+#[test]
+fn a_move_is_the_moved_tasks_whoever_made_it() {
+    for (by, word) in [
+        (mover(0, 1), "outside"),
+        (mover(SLOT + 1, 5), "other-run"),
+        (mover(SLOT, 43), "run"),
+    ] {
+        let v = verdict_of(
+            &format!("cg-mover-{word}"),
+            &run_of_events(&[moved(0, RUN_CG, OUT_CG, by), permitted(0)]),
+        );
+        assert_eq!(v.class, Class::Violated, "{word}: {}", v.render());
+        assert_eq!(v.findings[0].decision.rule, Rule::CgroupStay, "{word}");
+        assert_eq!(v.findings[0].event.pidfs, 0x77, "{word}: the moved task's");
+        assert_eq!(judged(&v), [MoveJudged::Departure], "{word}");
+        assert_eq!(v.moves[0].mover(), word);
+        assert!(v.render().contains(&format!(" mover={word} ")), "{word}");
+    }
+}
+
+/// A move into the cgroup the task is in, and a move within a cgroup v1
+/// hierarchy, leave the run clean, and are listed.
+#[test]
+fn a_stay_and_a_move_in_another_hierarchy_leave_the_run_clean() {
+    let v1 = SensorRecord {
+        a1: CG_THREADGROUP | CG_OTHER_HIERARCHY,
+        ..moved(0, RUN_CG, 31, mover(0, 1))
+    };
+    let v = verdict_of(
+        "cg-stay",
+        &run_of_events(&[moved(0, RUN_CG, RUN_CG, mover(SLOT, 42)), v1, permitted(0)]),
+    );
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    assert_eq!(judged(&v), [MoveJudged::Stay, MoveJudged::OtherHierarchy]);
+}
+
+/// A move whose destination the sensor could not read is unknown: the run
+/// is incomplete, never clean, and the move is listed as unknown.
+#[test]
+fn a_move_without_its_destination_leaves_the_run_incomplete() {
+    let v = verdict_of(
+        "cg-nodest",
+        &run_of_events(&[moved(0, RUN_CG, 0, mover(SLOT, 42))]),
+    );
+    assert_incomplete("no destination", &v, &[Reason::Unjudged(Unknown::NoObject)]);
+    assert_eq!(judged(&v), [MoveJudged::Unknown]);
+}
+
+/// Without a policy a move is listed as unjudged, and the run, which had
+/// an effect, is incomplete.
+#[test]
+fn a_move_without_a_policy_is_unjudged() {
+    let d = disk("cg-nopolicy");
+    let run = RunId(0x51);
+    let mut j = start(&d.cfg);
+    write_run(
+        &mut j,
+        run,
+        &run_of_events(&[moved(0, RUN_CG, OUT_CG, mover(SLOT, 42))]),
+    );
+    let _ = j.finish();
+    let v = evaluate(&d.cfg.dir, &d.cfg.status_log, &[run], |_| None)
+        .into_iter()
+        .find(|v| v.run == run)
+        .expect("a verdict");
+    assert_incomplete("no policy", &v, &[Reason::NoPolicy]);
+    assert_eq!(judged(&v), [MoveJudged::Unjudged]);
+}
+
+/// A run that moves its tasks without end lists [`MAX_MOVES`] moves and
+/// counts the rest.
+#[test]
+fn the_moves_listed_are_bounded_and_the_rest_counted() {
+    let events: Vec<SensorRecord> = (0..MAX_MOVES + 6)
+        .map(|_| moved(0, RUN_CG, RUN_CG, mover(SLOT, 42)))
+        .collect();
+    let v = verdict_of("cg-many", &run_of_events(&events));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    assert_eq!((v.moves.len(), v.more_moves), (MAX_MOVES, 6));
+    let out = v.render();
+    assert_eq!(
+        out.lines().filter(|l| l.starts_with("MOVE ")).count(),
+        MAX_MOVES + 1
+    );
+    assert!(out.ends_with("MOVE run=0000000000000051 more=6\n"), "{out}");
+}
+
+/// The live detector finds a departure as it is admitted, so the response
+/// starts at the departure, and finds nothing in the return.
+#[test]
+fn the_live_detector_finds_a_departure() {
+    let mut d = Detector::new(judge());
+    let out = moved(SEQ0 + 1, RUN_CG, OUT_CG, mover(0, 1));
+    let found = d.event(&out.bytes()).expect("the departure is a finding");
+    assert_eq!(found.decision.rule, Rule::CgroupStay);
+    assert_eq!(found.event, out);
+    let back = moved(SEQ0 + 2, OUT_CG, RUN_CG, mover(0, 1));
+    assert_eq!(d.event(&back.bytes()), None);
+}
+
+/// Review th-2qa4ev: a move the kernel reported with no task of it in the
+/// destination (an exiting task, which it skips) moved nothing. It is no
+/// departure, live or in the verdict, and is listed as none moved.
+#[test]
+fn a_move_that_moved_nothing_is_no_departure() {
+    let nothing = SensorRecord {
+        a1: CG_THREADGROUP | CG_NONE_MOVED,
+        cgid: RUN_CG,
+        ..moved(SEQ0 + 1, RUN_CG, OUT_CG, mover(0, 1))
+    };
+    let v = verdict_of("cg-none", &run_of_events(&[nothing, permitted(0)]));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    assert_eq!(judged(&v), [MoveJudged::NoneMoved]);
+    assert!(v.render().contains(" judged=none-moved "), "{}", v.render());
+    let mut d = Detector::new(judge());
+    assert_eq!(d.event(&nothing.bytes()), None);
 }

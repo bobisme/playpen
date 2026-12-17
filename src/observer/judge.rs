@@ -862,16 +862,20 @@ fn within(addr: IpAddr, prefix: u8, ip: IpAddr) -> bool {
     }
 }
 
-/// A cgroup the run may be in, with its `cgroup.procs`, which a move
-/// writes (14.16).
+/// A cgroup the run may be in, and maybe its `cgroup.procs`.
+///
+/// When the run may move its tasks into the cgroup itself, the grant
+/// holds its `cgroup.procs`, which such a move writes (14.16). The run's
+/// own cgroup is granted with none (bn-g5qr): a task of the run may be in
+/// it and return to it, and a write to its `cgroup.procs` is a write like
+/// any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CgroupGrant {
     /// The cgroup's ID.
     pub id: u64,
-    /// Its `cgroup.procs` file.
-    pub procs: ObjectId,
-    /// The instance of that file, as the sensor reports it.
-    pub procs_instance: u64,
+    /// Its `cgroup.procs` file and that file's instance, as the sensor
+    /// reports it, when the run may write it.
+    pub procs: Option<(ObjectId, u64)>,
 }
 
 /// The run's whole `P_authorized`, bound to kernel identities.
@@ -1087,7 +1091,9 @@ impl Judge {
                 .cgroups
                 .iter()
                 .fold(Instances::default(), |mut set, c| {
-                    set.insert(c.procs, c.procs_instance);
+                    if let Some((procs, instance)) = c.procs {
+                        set.insert(procs, instance);
+                    }
                     set
                 }),
             time: record.time,
@@ -1361,11 +1367,13 @@ mod tests {
                 .iter()
                 .map(|&id| CgroupGrant {
                     id,
-                    procs: ObjectId {
-                        sb: CGROUP_FS,
-                        ino: id + 1,
-                    },
-                    procs_instance: id + 2,
+                    procs: Some((
+                        ObjectId {
+                            sb: CGROUP_FS,
+                            ino: id + 1,
+                        },
+                        id + 2,
+                    )),
                 })
                 .collect(),
             spend: spend.iter().map(|s| (*s).to_owned()).collect(),

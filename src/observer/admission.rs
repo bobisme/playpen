@@ -97,7 +97,7 @@ use std::time::{Duration, Instant};
 
 use super::collect::{CollectError, Collector, Role, Source};
 use super::journal::{self, RunId};
-use super::judge::{Clocks, Judge};
+use super::judge::{CgroupGrant, Clocks, Judge};
 use super::origin::{EnrollError, Enrolled, MAX_RUN, Origin, Origins};
 use super::respond::{self, Ask, Procedure, Walker};
 use super::service::Config;
@@ -3305,8 +3305,12 @@ fn observed_of(digest: &str, fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
         wall: time::OffsetDateTime::now_utc(),
         mono: monotonic_ns(),
     };
-    let authorized = doc.authorized(clocks).map_err(Refusal::Policy)?;
-    check_cgroup(dir.as_fd(), freeze.as_fd(), kill.as_fd()).map_err(Refusal::Cgroup)?;
+    let mut authorized = doc.authorized(clocks).map_err(Refusal::Policy)?;
+    let id = check_cgroup(dir.as_fd(), freeze.as_fd(), kill.as_fd()).map_err(Refusal::Cgroup)?;
+    // The run's tasks may be in the run's cgroup and return to it; a move
+    // out of it is a departure (bn-g5qr). The run may not move tasks into
+    // it itself: no `cgroup.procs` is granted.
+    authorized.cgroups.push(CgroupGrant { id, procs: None });
     Ok(Checked {
         judge: Judge::new(authorized, 0),
         policy: digest.to_owned(),
@@ -3391,14 +3395,15 @@ fn root_in_cgroup(
     }
 }
 
-/// Whether `dir` is a directory of the cgroup2 filesystem, and `freeze`
+/// The cgroup's ID (its directory's inode number), if `dir` is a
+/// directory of the cgroup2 filesystem, and `freeze`
 /// and `kill` its `cgroup.freeze` and `cgroup.kill`, each open for
 /// writing (kernfs checked the opener's permission at open).
 fn check_cgroup(
     dir: BorrowedFd<'_>,
     freeze: BorrowedFd<'_>,
     kill: BorrowedFd<'_>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let cgroup2 = |fd: BorrowedFd<'_>| {
         nix::sys::statfs::fstatfs(fd)
             .is_ok_and(|s| s.filesystem_type() == nix::sys::statfs::CGROUP2_SUPER_MAGIC)
@@ -3422,7 +3427,7 @@ fn check_cgroup(
             return Err(format!("{name}-not-the-directory's"));
         }
     }
-    Ok(())
+    Ok(st.st_ino)
 }
 
 /// Writes `text` as the verdict of run `run` in `reports_dir`.

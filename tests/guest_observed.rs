@@ -49,17 +49,32 @@
 //! tasks the test moved out of the run's cgroup, ends every task of the
 //! run, the moved one too; the service exits 0, the run's verdict reads
 //! incomplete (`stopped`), and the launcher's report names the stop as its
-//! stop reason. The same check against this binary run as a planted
-//! service that does not respond at a stop (`--planted-service nostop`)
-//! finds the tasks alive.
+//! stop reason. Since bn-g5qr the released sensor records that move, a
+//! departure the live response ends first (below), so the stop's case
+//! runs the service with a sensor that records no move
+//! (`--planted-service nomove`): the task is then outside the cgroup
+//! unseen, and only the stop can end it. The same check against a planted
+//! service that also does not respond at a stop (`nostop-nomove`) finds
+//! the tasks alive.
+//!
+//! A departure (bn-g5qr): the test, a task outside every run, moves one of
+//! a run's tasks out of the run's cgroup. The released service records the
+//! move as the run task's departure, a `cgroup.stay` violation, responds,
+//! and ends every task of the run by origin, the moved one too; the
+//! verdict is violated by that one finding and lists the move, its mover
+//! outside. A write of a run task's PID into the run's own `cgroup.procs`
+//! (a move the kernel raises without moving anything) is a stay: the
+//! service grants each run its own cgroup, so nothing responds and the
+//! run reads clean.
 //!
 //! Review S5 of bn-3aka: a run its violation's response ended, whose root
 //! the test moved out of the run's cgroup and whose signals are forced to
 //! fail from that response for 15 s (`vsurvive`), keeps a stopped service
 //! up past its 5 s settle, is killed by the stop's retry once the signals
-//! work, and its verdict has its finding and no reason of the stop's (it
-//! reads incomplete for the test's move of the root, a cgroup attach the
-//! evaluator does not translate); the service then exits 0.
+//! work, and its verdict has its findings and no reason of the stop's; the
+//! service then exits 0. Since bn-g5qr the violation that starts the
+//! response is the test's move of the root (its departure), and the
+//! root's forbidden write is a second finding.
 //!
 //! Review th-i1k8ul: a stop whose drain of the ring timed out (forced,
 //! `nodrain`) ends an enrolled run with the unjudged stop record, and the
@@ -148,6 +163,14 @@ static NO_RELEASE_OBJECT: &[u8] =
 static NO_BACKSTOP_OBJECT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_backstop.bpf.o"));
 
+/// The sensor that writes no cgroup move record
+/// (`SENSOR_PLANT_NO_CGROUP_ATTACH`, build/sensor.rs; bn-g5qr): the
+/// planted services `nomove` and `nostop-nomove` load it, so that the stop
+/// cases' move of a task out of its run's cgroup goes unseen and only the
+/// stop can end that task.
+static NO_MOVE_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_cgroup_attach.bpf.o"));
+
 const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
 const SERVICE_UID: u32 = 990;
 const SERVICE_GID: u32 = 991;
@@ -166,7 +189,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 41] = [
+const CASES: [(&str, Case); 43] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -309,6 +332,14 @@ const CASES: [(&str, Case); 41] = [
         stop_after_violation,
     ),
     (
+        "a_departure_made_from_outside_the_run_is_responded_to_by_origin",
+        departure_responded,
+    ),
+    (
+        "a_move_into_the_runs_own_cgroup_is_a_stay_and_the_run_reads_clean",
+        stay_in_own_cgroup,
+    ),
+    (
         "a_task_that_outlives_a_violations_response_keeps_a_stopped_service_up_until_it_ends",
         stop_after_violation_survivor,
     ),
@@ -343,7 +374,9 @@ fn planted_service(args: &[String]) -> ! {
     // forced to fail for a while from its first response (`vsurvive`,
     // review S5); the service whose sensor writes no socket release
     // (`norelease`, bn-1wy5); the service whose sensor does not check
-    // sends (`nobackstop`, bn-sfo4).
+    // sends (`nobackstop`, bn-sfo4); the service whose sensor writes no
+    // cgroup move (`nomove`, bn-g5qr), and that one not responding at a
+    // stop (`nostop-nomove`).
     let mut object = playpen::observer::load::SENSOR_OBJECT;
     let procedure = match args.get(1).map(String::as_str) {
         Some("norelease") => {
@@ -353,6 +386,17 @@ fn planted_service(args: &[String]) -> ! {
         Some("nobackstop") => {
             object = NO_BACKSTOP_OBJECT;
             Procedure::SERVICE
+        }
+        Some("nomove") => {
+            object = NO_MOVE_OBJECT;
+            Procedure::SERVICE
+        }
+        Some("nostop-nomove") => {
+            object = NO_MOVE_OBJECT;
+            Procedure {
+                on_stop: OnStop::Nothing,
+                ..Procedure::SERVICE
+            }
         }
         Some("nostop") => Procedure {
             on_stop: OnStop::Nothing,
@@ -392,14 +436,14 @@ fn planted_service(args: &[String]) -> ! {
         },
         _ => {
             eprintln!(
-                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop CONFIG"
+                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove CONFIG"
             );
             std::process::exit(2);
         }
     };
     let Some(config) = args.get(2) else {
         eprintln!(
-            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop CONFIG"
+            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove CONFIG"
         );
         std::process::exit(2);
     };
@@ -4733,15 +4777,17 @@ fn stop_evidence(s: &Setup, rep: &Path, moved: libc::pid_t) -> Result<String, St
     Ok(format!("{rows} task rows; {responded}"))
 }
 
-/// The stop's check passes against the service and fails against the
-/// planted service that does not respond at a stop: its tasks live.
+/// The stop's check passes against the service whose sensor records no
+/// cgroup move (`nomove`: the moved task's departure unseen, so only the
+/// stop can end it) and fails against the same that does not respond at a
+/// stop (`nostop-nomove`): its tasks live.
 fn stop_ends_runs() {
-    match stop_check("stop", None) {
+    match stop_check("stop", Some("nomove")) {
         Ok(what) => show(&format!("stop: {what}")),
         Err(e) => panic!("the service: {e}"),
     }
     remove_pins();
-    match stop_check("nostop", Some("nostop")) {
+    match stop_check("nostop", Some("nostop-nomove")) {
         Ok(what) => {
             panic!("the planted stop passed the check, which therefore catches nothing: {what}")
         }
@@ -4754,6 +4800,211 @@ fn stop_ends_runs() {
         }
     }
     let _ = std::fs::remove_dir(STOP_OUT);
+}
+
+/// bn-g5qr: the test, a task outside every run, moves the first `sleep` of
+/// `sh -c 'sleep 1000 & sleep 1000'` out of the run's cgroup into
+/// [`STOP_OUT`], under the released service. The check: every task of the
+/// run ends without a stop, the moved one too, within 30 s; the status log
+/// has the run's `RESPOND … why=violation` line; the journal has a
+/// `kill-task` row that signalled the moved task with 0; the verdict is
+/// violated by one finding, `cgroup.stay`, and lists the move as a
+/// departure of the moved task by a mover outside every run. `Err` names
+/// the first that does not hold.
+fn departure_check(name: &str) -> Result<String, String> {
+    let s = Setup::new(name);
+    let mut svc = start_as(&s, false, None);
+    if !Path::new(STOP_OUT).exists() {
+        std::fs::create_dir(STOP_OUT).map_err(|e| format!("mkdir {STOP_OUT}: {e}"))?;
+    }
+    let run_cg = format!("{OP_CGROUP}/run");
+    let rep = s.op().join(format!("{name}.json"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "sleep 1000 & sleep 1000"],
+        Io::default(),
+        &err,
+    );
+    let (tasks, moved) = match stop_tasks(&s, name, &run_cg) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = c.kill();
+            let _ = c.wait();
+            return Err(e);
+        }
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while tasks.iter().any(|(_, _, fd)| !exited(fd)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let alive: Vec<(libc::pid_t, String)> = tasks
+        .iter()
+        .filter(|(_, _, fd)| !exited(fd))
+        .map(|(p, c, _)| (*p, c.clone()))
+        .collect();
+    for (_, _, fd) in &tasks {
+        // SAFETY: pidfd_send_signal on a pidfd this process holds.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            );
+        }
+    }
+    let launcher = wait(&mut c, Duration::from_secs(120));
+    let (code, _) = sigterm_and_wait(&mut svc);
+    show(&format!(
+        "{name}: playpen exit {launcher}; the service exited {code:?}; alive: {alive:?}; stderr:\n{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    if !alive.is_empty() {
+        return Err(format!(
+            "tasks of the run survived its departure's response: {alive:?} ({moved} was moved out)"
+        ));
+    }
+    let run = run_of(&report(&rep));
+    let log = s.status_log();
+    let responded = log
+        .lines()
+        .find(|l| l.starts_with(&format!("RESPOND admitted={run} ")))
+        .ok_or_else(|| format!("no RESPOND line for run {run}:\n{log}"))?;
+    if !responded.contains(" why=violation ") {
+        return Err(format!("the RESPOND line: {responded}"));
+    }
+    let scan = closed(&s, run);
+    let moved_row = format!(" pid={moved} ");
+    if !scan.records.iter().any(|x| {
+        let l = String::from_utf8_lossy(&x.payload);
+        x.kind == Kind::Respond
+            && l.starts_with("kill-task ")
+            && l.contains(&moved_row)
+            && l.contains(" err=0 ")
+    }) {
+        return Err(format!("no row signalled the moved task {moved} with 0"));
+    }
+    let verdict = s.verdict(run);
+    let want = format!("VERDICT run={run} class=violated findings=1 reasons=-");
+    let departure = verdict.lines().any(|l| {
+        l.starts_with(&format!("MOVE run={run} "))
+            && l.contains(" judged=departure ")
+            && l.contains(&moved_row)
+            && l.contains(" mover=outside ")
+    });
+    let stay = verdict
+        .lines()
+        .any(|l| l.starts_with("FINDING ") && l.contains(" rule=cgroup.stay "));
+    if verdict_line(&verdict) != want || !departure || !stay {
+        return Err(format!("the service's verdict: {verdict}"));
+    }
+    Ok(format!("{responded}; {}", verdict_line(&verdict)))
+}
+
+/// bn-g5qr: the service grants each run its own cgroup. The test writes
+/// the first `sleep`'s PID into the run's own `cgroup.procs`: the kernel
+/// moves nothing but raises the move, which the sensor records. The
+/// check: 2 s later both sleeps live and the status log has no `RESPOND`
+/// line for the run; once the test has killed the command's tasks, the
+/// verdict is clean and lists the move as a stay of that task by a mover
+/// outside every run. Without the grant the move would be a departure.
+fn stay_check(name: &str) -> Result<String, String> {
+    let s = Setup::new(name);
+    let mut svc = start_as(&s, false, None);
+    let run_cg = format!("{OP_CGROUP}/run");
+    let rep = s.op().join(format!("{name}.json"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "sleep 1000 & sleep 1000"],
+        Io::default(),
+        &err,
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    let sleeps = loop {
+        let sleeps: Vec<libc::pid_t> = procs_of(&run_cg)
+            .into_iter()
+            .filter(|&p| comm_of(p) == "sleep")
+            .collect();
+        if sleeps.len() == 2 || Instant::now() > end {
+            break sleeps;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let tasks: Tasks = procs_of(&run_cg)
+        .into_iter()
+        .map(|p| (p, comm_of(p), pidfd_open(p)))
+        .collect();
+    let stayed = sleeps.first().copied().unwrap_or(0);
+    let wrote = std::fs::write(format!("{run_cg}/cgroup.procs"), stayed.to_string());
+    std::thread::sleep(Duration::from_secs(2));
+    let alive_after = tasks.iter().filter(|(_, _, fd)| !exited(fd)).count();
+    let responded_live = s
+        .status_log()
+        .lines()
+        .any(|l| l.starts_with("RESPOND admitted="));
+    // The command's tasks end; the launcher's own report the run.
+    for (_, _, fd) in tasks.iter().filter(|(_, c, _)| c == "sh" || c == "sleep") {
+        // SAFETY: pidfd_send_signal on a pidfd this process holds.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            );
+        }
+    }
+    let launcher = wait(&mut c, Duration::from_secs(120));
+    let (code, _) = sigterm_and_wait(&mut svc);
+    show(&format!(
+        "{name}: sleeps {sleeps:?}; wrote {stayed} into the run's cgroup: {wrote:?}; {alive_after} of {} tasks alive 2 s later; playpen exit {launcher}; the service exited {code:?}",
+        tasks.len()
+    ));
+    if sleeps.len() != 2 || wrote.is_err() {
+        return Err(format!("the setup: sleeps {sleeps:?}, write {wrote:?}"));
+    }
+    if responded_live || alive_after != tasks.len() {
+        return Err(format!(
+            "the run was responded to ({responded_live}) or lost tasks ({alive_after} of {} alive) after a move into its own cgroup:\n{}",
+            tasks.len(),
+            s.status_log()
+        ));
+    }
+    let run = run_of(&report(&rep));
+    let verdict = s.verdict(run);
+    let stay = verdict.lines().any(|l| {
+        l.starts_with(&format!("MOVE run={run} "))
+            && l.contains(" judged=stay ")
+            && l.contains(&format!(" pid={stayed} "))
+            && l.contains(" mover=outside ")
+    });
+    let want = format!("VERDICT run={run} class=clean findings=0 reasons=-");
+    if verdict_line(&verdict) != want || !stay {
+        return Err(format!("the service's verdict: {verdict}"));
+    }
+    Ok(verdict_line(&verdict).to_owned())
+}
+
+fn stay_in_own_cgroup() {
+    match stay_check("stay") {
+        Ok(what) => show(&format!("stay: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
+}
+
+fn departure_responded() {
+    let r = departure_check("depart");
+    let _ = std::fs::remove_dir(STOP_OUT);
+    match r {
+        Ok(what) => show(&format!("depart: {what}")),
+        Err(e) => panic!("the service: {e}"),
+    }
 }
 
 /// A run's root, as the operator, PID 1 of a new PID namespace: on `go` it
@@ -4965,17 +5216,18 @@ const VSURVIVE_FAIL: u64 = 15;
 /// which outlives that response, stays in the stop's retries. Under the
 /// planted `vsurvive` service, an enrolled [`violating_root`] that the
 /// test moved out of the run's cgroup into [`STOP_OUT`] (so the
-/// response's cgroup steps miss it) makes its forbidden write; its kill
-/// by origin fails, forced, and the root lives. Then `SIGTERM`. The check:
-/// 8 s after the stop, past the settle, the root and the service live;
-/// the root ends once the signals work again, no sooner than
-/// [`VSURVIVE_FAIL`] - 1 s after the root was told to write (the forced
-/// window counts from the response's start, after that), by the stop's
-/// retry (the run's `RESPOND-AGAIN` lines go from `failed` to
-/// `confirmed`); once it is reaped the service exits 0, `EXIT ok`; the
-/// journal holds no stop record, and the verdict has the finding and no
-/// reason of the stop's: the root's move out of its cgroup (kind 70, not
-/// translated) is its one reason, so it reads incomplete, not violated.
+/// response's cgroup steps miss it) departs (a `cgroup.stay` violation,
+/// bn-g5qr), which starts the response, and makes its forbidden write;
+/// its kill by origin fails, forced, and the root lives. Then `SIGTERM`.
+/// The check: 8 s after the stop, past the settle, the root and the
+/// service live; the root ends once the signals work again, no sooner
+/// than [`VSURVIVE_FAIL`] - 1 s after the root was told to write (the
+/// forced window counts from the response's start, at the departure, just
+/// before that), by the stop's retry (the run's `RESPOND-AGAIN` lines go
+/// from `failed` to `confirmed`); once it is reaped the service exits 0,
+/// `EXIT ok`; the journal holds no stop record, and the verdict is
+/// violated by its two findings (the departure and the write), with no
+/// reason of the stop's.
 /// For [`stop_after_violation_survivor_check`]: a [`violating_root`]
 /// enrolled on `svc` in a cgroup of its own, then moved out of it into
 /// [`STOP_OUT`]; the cgroup, the root, its pidfd and its run.
@@ -5120,13 +5372,15 @@ fn violated_survivor_evidence(
         return Err(format!("stdout: {out}"));
     }
     let verdict = s.verdict(run);
-    // The test's move of the root out of its cgroup is a cgroup attach of
-    // the origin (kind 70), which the evaluator does not translate, so the
-    // run reads incomplete for it, with its finding: the stop adds no
-    // reason of its own (no `stopped`), as for a run it did not end.
-    let want =
-        format!("VERDICT run={run} class=incomplete findings=1 reasons=untranslated-kind-70");
-    if verdict_line(&verdict) != want {
+    // The test's move of the root out of its cgroup is its departure and
+    // its write a second violation: the stop adds no reason of its own (no
+    // `stopped`), as for a run it did not end.
+    let want = format!("VERDICT run={run} class=violated findings=2 reasons=-");
+    if verdict_line(&verdict) != want
+        || !verdict
+            .lines()
+            .any(|l| l.contains(" judged=departure ") && l.contains(" mover=outside "))
+    {
         return Err(format!("the service's verdict: {verdict}"));
     }
     Ok(format!(

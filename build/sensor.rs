@@ -139,6 +139,30 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_DEVICE_NO_OWNER"],
         "sensor_device_no_owner.bpf.o",
     ),
+    // bn-g5qr: no cgroup move record; and the same with no guard, so that
+    // a run task may write cgroup.procs.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_CGROUP_ATTACH"],
+        "sensor_no_cgroup_attach.bpf.o",
+    ),
+    (
+        &[
+            "-DSENSOR_TEST",
+            "-DSENSOR_PLANT_NO_GUARD",
+            "-DSENSOR_PLANT_NO_CGROUP_ATTACH",
+        ],
+        "sensor_no_guard_no_cgroup_attach.bpf.o",
+    ),
+    // bn-g5qr, review th-2qa4ev: a move record that trusts the tracepoint
+    // (every move moved), and one that looks only at the task it names.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_MOVE_UNCHECKED"],
+        "sensor_move_unchecked.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_MOVE_NAMED_ONLY"],
+        "sensor_move_named_only.bpf.o",
+    ),
     // The hot programs as fentry and fexit programs, as before 14.22
     // (bn-1jih), for guest_recursion's comparison of the records.
     (
@@ -203,9 +227,20 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   one UID's writes to `cgroup.freeze` and `cgroup.kill`, into
 ///   `out/refuse_cgroup_write.bpf.o`; and for its socket release cases
 ///   (bn-1wy5), a sensor that writes no release (`SENSOR_PLANT_NO_RELEASE`)
-///   into `out/sensor_no_release.bpf.o`.
+///   into `out/sensor_no_release.bpf.o`;
+/// - for `tests/guest_observed.rs`'s stop cases (bn-g5qr): a sensor that
+///   writes no cgroup move record (`SENSOR_PLANT_NO_CGROUP_ATTACH`) into
+///   `out/sensor_no_cgroup_attach.bpf.o`; and for `tests/guest_cgroup.rs`,
+///   the same whose guard refuses nothing as well (`SENSOR_PLANT_NO_GUARD`,
+///   so a run task may write `cgroup.procs`) into
+///   `out/sensor_no_guard_no_cgroup_attach.bpf.o`; and two whose move
+///   record does not establish which tasks moved: one that takes every
+///   move as made (`SENSOR_PLANT_MOVE_UNCHECKED`) into
+///   `out/sensor_move_unchecked.bpf.o`, one that looks only at the task the
+///   tracepoint names (`SENSOR_PLANT_MOVE_NAMED_ONLY`) into
+///   `out/sensor_move_named_only.bpf.o`.
 ///
-/// The sensor refuses each of those eighteen defines without `SENSOR_TEST`
+/// The sensor refuses each of those twenty-one defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors

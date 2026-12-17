@@ -160,8 +160,7 @@ fn authorized(places: &[Place], approval: Approval) -> Authorized {
         network: Network::new(approval, NETNS, None).expect("no end"),
         cgroups: vec![CgroupGrant {
             id: 7000,
-            procs: ObjectId { sb: 50, ino: 7001 },
-            procs_instance: 7002,
+            procs: Some((ObjectId { sb: 50, ino: 7001 }, 7002)),
         }],
         spend: std::collections::BTreeSet::new(),
     }

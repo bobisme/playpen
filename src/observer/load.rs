@@ -1442,6 +1442,7 @@ mod tests {
         "fexit/unix_socketpair",
         "fexit/unix_accept",
         "fentry/sk_destruct",
+        "kprobe/cgroup_attach_task",
         "tp_btf/cgroup_attach_task",
         "lsm/task_alloc",
         "tp_btf/task_newtask",
@@ -1608,7 +1609,7 @@ mod tests {
             sections.iter().any(|s| s == "iter/task"),
             "the response's walk missing from {sections:?}"
         );
-        assert_eq!(specs.len(), 88, "{sections:?}");
+        assert_eq!(specs.len(), 89, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();

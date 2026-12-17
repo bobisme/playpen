@@ -2757,25 +2757,6 @@ int x_udpv6_sendmsg(struct pt_regs *ctx)
 	return 0;
 }
 
-// ---- cgroup departure (raised only after a migration succeeded) ----
-
-SEC("tp_btf/cgroup_attach_task")
-int BPF_PROG(cgroup_attach_task, struct cgroup *dst, const char *path, struct task_struct *task,
-	     bool threadgroup)
-{
-	struct origin *o = origin_of(task);
-	if (!o)
-		return 0;
-	struct ev *e = reserve(K_CGROUP_ATTACH, o, task);
-	if (!e)
-		return 0;
-	e->a1 = BPF_CORE_READ(dst, kn, id);
-	e->a2 = threadgroup;
-	e->a3 = bpf_get_current_pid_tgid() >> 32;
-	bpf_ringbuf_submit(e, 0);
-	return 0;
-}
-
 // ---- origin (S06, S08) ----
 
 // The PID namespace ID (NS_GET_ID) of a namespace: `ns_id` is in an anonymous member of ns_common,
@@ -2793,6 +2774,163 @@ static __always_inline u64 pidfs_of(struct task_struct *t)
 {
 	struct pid *p = BPF_CORE_READ(t, thread_pid);
 	return p ? BPF_CORE_READ(p, ino) : 0;
+}
+
+// ---- cgroup departure and return (S05; bn-g5qr) ----
+//
+// The kernel raises cgroup_attach_task only after a migration through cgroup.procs or
+// cgroup.threads succeeded (cgroup_attach_task() in kernel/cgroup/cgroup.c: `if (!ret)
+// TRACE_CGROUP_PATH(attach_task, ...)`), so a move the kernel refuses (EBUSY, say) writes nothing.
+// One record names the task moved (its origin and pidfs inode; for a move of a process, the thread
+// group's leader, and the move is the whole group's), the mover (the current task), and the source
+// and destination cgroups on the default hierarchy:
+//
+//   dev  the source cgroup's ID, from the note n_cgroup_attach_task left; 0 if none was left
+//   ino  the destination cgroup's ID
+//   a1   CG_THREADGROUP for a move of the whole thread group; CG_OTHER_HIERARCHY for a move within
+//        a cgroup v1 hierarchy, which leaves the task's cgroup on the default hierarchy as it was;
+//        CG_NONE_MOVED when no task of the move is in the destination
+//   a2   the mover's pidfs inode
+//   a3   the mover's run slot << 32 | its thread group ID; slot 0 for a mover outside every run
+//
+// A run task can leave its cgroup in one other way: clone3(CLONE_INTO_CGROUP) puts a child in
+// another cgroup and raises no cgroup_attach_task (14.5). native's and observed-native's filter
+// refuse clone3 with ENOSYS, so no run task can make that call.
+//
+// Every call of cgroup_attach_task() holds cgroup_mutex (its comment, and each caller:
+// __cgroup_procs_write, cgroup1's procs write, cgroup_transfer_tasks, cgroup_attach_task_all). So
+// one tracepoint program runs at a time, and the recursion guard of a tracing program, which skips
+// a call while the same program is held on the CPU by a task preempted inside it (14.22), cannot
+// skip one: the second mover waits for the mutex the first holds. A skip would still be counted in
+// the program's recursion_misses and charged to every open run as loss, as for every tracing
+// program, so it could not pass unseen. One note at a time is likewise the whole state of the entry
+// program below.
+//
+// A successful cgroup_attach_task() does not prove that the task named moved: the kernel skips an
+// exiting task (cgroup_migrate_add_task: PF_EXITING) and still returns 0, so a zombie, or a
+// thread group whose leader has exited, raises the tracepoint with nothing, or not the leader,
+// moved (review th-2qa4ev). The program therefore looks, under the same locks (cgroup_mutex and
+// the threadgroup lock keep the process's threads and their cgroups as they are), at the tasks of
+// the move (the task, or the threads of its process, until one is found) for one now in the
+// destination. None means nothing moved (CG_NONE_MOVED): it is kept and not judged. A task already
+// in the destination before the call counts as in it too, so a move into a task's own cgroup is a
+// stay. The walk keeps no count: the verifier proves an open-coded iterator's loop by finding its
+// states equal, which a counter prevents.
+#define CG_THREADGROUP 1
+#define CG_OTHER_HIERARCHY 2
+#define CG_NONE_MOVED 4
+
+extern int bpf_iter_task_new(struct bpf_iter_task *it, struct task_struct *task,
+			     unsigned int flags) __ksym;
+extern struct task_struct *bpf_iter_task_next(struct bpf_iter_task *it) __ksym;
+extern void bpf_iter_task_destroy(struct bpf_iter_task *it) __ksym;
+
+#if defined(SENSOR_PLANT_MOVE_UNCHECKED) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_MOVE_UNCHECKED is for test builds"
+#endif
+#if defined(SENSOR_PLANT_MOVE_NAMED_ONLY) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_MOVE_NAMED_ONLY is for test builds"
+#endif
+
+#ifndef SENSOR_PLANT_NO_CGROUP_ATTACH
+// Whether a task of the move is in `dst` now: `task` alone, or with `threadgroup` any thread of
+// its process.
+static __always_inline bool in_destination(struct task_struct *task, struct cgroup *dst, bool threadgroup)
+{
+#ifdef SENSOR_PLANT_MOVE_UNCHECKED
+	return true;
+#endif
+#ifdef SENSOR_PLANT_MOVE_NAMED_ONLY
+	threadgroup = false;
+#endif
+	if (!threadgroup)
+		return (u64)BPF_CORE_READ(task, cgroups, dfl_cgrp) == (u64)dst;
+	struct bpf_iter_task it;
+	struct task_struct *t;
+	bool in = false;
+	bpf_iter_task_new(&it, task, BPF_TASK_ITER_PROC_THREADS);
+	while ((t = bpf_iter_task_next(&it))) {
+		if ((u64)BPF_CORE_READ(t, cgroups, dfl_cgrp) == (u64)dst) {
+			in = true;
+			break;
+		}
+	}
+	bpf_iter_task_destroy(&it);
+	return in;
+}
+#endif
+
+#if defined(SENSOR_PLANT_NO_CGROUP_ATTACH) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_CGROUP_ATTACH is for test builds"
+#endif
+
+struct cg_note {
+	u64 task, dst, src;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct cg_note);
+} cg_note SEC(".maps");
+
+// The source of a move: the leader's cgroup on the default hierarchy before the migration. A
+// kprobe program cannot read task storage for a task it did not get as a trusted pointer, so this
+// notes every move on the host; moves are rare, and the note is three words.
+SEC("kprobe/cgroup_attach_task")
+int BPF_KPROBE(n_cgroup_attach_task, struct cgroup *dst, struct task_struct *leader)
+{
+	u32 k = 0;
+	struct cg_note *n = bpf_map_lookup_elem(&cg_note, &k);
+	if (!n)
+		return 0;
+	n->task = (u64)leader;
+	n->dst = (u64)dst;
+	n->src = BPF_CORE_READ(leader, cgroups, dfl_cgrp, kn, id);
+	return 0;
+}
+
+SEC("tp_btf/cgroup_attach_task")
+int BPF_PROG(cgroup_attach_task, struct cgroup *dst, const char *path, struct task_struct *task,
+	     bool threadgroup)
+{
+	u32 k = 0;
+	u64 src = 0;
+	struct cg_note *n = bpf_map_lookup_elem(&cg_note, &k);
+	if (n) {
+		if (n->task == (u64)task && n->dst == (u64)dst)
+			src = n->src;
+		n->task = 0;
+		n->dst = 0;
+		n->src = 0;
+	}
+#ifdef SENSOR_PLANT_NO_CGROUP_ATTACH
+	(void)src;
+#else
+	if (!task)
+		return 0;
+	struct origin *o = origin_of(task);
+	if (!o)
+		return 0;
+	struct ev *e = reserve(K_CGROUP_ATTACH, o, task);
+	if (!e)
+		return 0;
+	struct task_struct *cur = bpf_get_current_task_btf();
+	struct origin *mo = origin_of(cur);
+	u64 flags = threadgroup ? CG_THREADGROUP : 0;
+	// The task's cgroup on the default hierarchy is always of that hierarchy's root.
+	if (BPF_CORE_READ(dst, root) != BPF_CORE_READ(task, cgroups, dfl_cgrp, root))
+		flags |= CG_OTHER_HIERARCHY;
+	else if (!in_destination(task, dst, threadgroup))
+		flags |= CG_NONE_MOVED;
+	e->dev = src;
+	e->ino = BPF_CORE_READ(dst, kn, id);
+	e->a1 = flags;
+	e->a2 = pidfs_of(cur);
+	e->a3 = (mo ? mo->run : 0) << 32 | (u32)BPF_CORE_READ(cur, tgid);
+	bpf_ringbuf_submit(e, 0);
+#endif
+	return 0;
 }
 
 // A refused task: a record of the creator (its origin and identity), a1 the reason (1: no task
