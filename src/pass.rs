@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -366,6 +366,15 @@ impl PassDir {
         Ok((dev, st.st_ino))
     }
 
+    /// The broker's end line in the held directory ([`ledger_probe`];
+    /// bn-3bdr), for `appended` ledger lines.
+    ///
+    /// # Errors
+    /// As [`ledger_probe`].
+    pub fn probe(&self, appended: u64) -> std::io::Result<EndLine> {
+        ledger_probe(self.fd.as_fd(), appended)
+    }
+
     /// Why the pass's path no longer leads into the held directory, or
     /// `None` when it still does (same device and inode).
     #[must_use]
@@ -391,6 +400,88 @@ impl PassDir {
             )),
         }
     }
+}
+
+/// Writes the pass broker's end line in the ledger's directory `dir`
+/// (bn-3bdr; docs/sandbox-plan.md 14.33).
+///
+/// The line is `{"playpen_broker_end":1,"appended":N}` and its newline,
+/// in one write(2), to a new unnamed regular file (`O_TMPFILE`).
+///
+/// Under `observed-native` the sensor captures the broker's writes to the
+/// regular files of the directory it was registered with (its superblock
+/// device and inode). This write is the broker's last as it ends, so it is
+/// one even for a run with no spend: the collector's closure reads a run
+/// whose helper the kernel never matched there as incomplete, so a
+/// directory the sensor does not match shows in every run. And it carries
+/// `appended`, the ledger lines the broker appended for the run, which the
+/// closure compares with the run's records of the broker's writes: a
+/// ledger write the sensor did not see (the ledger a mount of a file in
+/// another directory, whose writes have another parent than `dir`; a
+/// broker thread left unmarked) leaves fewer records than appends, and the
+/// run incomplete. The file has no name, so the directory is left as it
+/// was: hallpass's ledger is not made (an empty one reads as corrupt) and
+/// the pass is not opened for writing. The judge reads the line as no
+/// spend.
+///
+/// When the broker appended nothing and the line cannot be written (a
+/// filesystem with no room for it), it writes zero bytes to the file
+/// instead, which needs none: the collector reads a zero-byte write of the
+/// broker as an end line of no appends. It never stands for appends: with
+/// any, the line is the only end, and a run without it reads incomplete.
+///
+/// # Errors
+/// When the file cannot be made (a filesystem without `O_TMPFILE`, or a
+/// directory the broker cannot write) or the write fails or is short
+/// (`EPERM` once the run's broker authority is revoked). With no appends,
+/// [`EndLine::Empty`] carries the line's error when the zero-byte write
+/// stood in for it.
+pub fn ledger_probe(dir: BorrowedFd<'_>, appended: u64) -> std::io::Result<EndLine> {
+    let file = nix::fcntl::openat(
+        dir,
+        ".",
+        OFlag::O_TMPFILE | OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )?;
+    let write = |bytes: &[u8]| -> std::io::Result<()> {
+        // SAFETY: one write from a live buffer, of at most its length.
+        let r = unsafe { libc::write(file.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        if r < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if usize::try_from(r).ok() != Some(bytes.len()) {
+            return Err(std::io::Error::other(format!(
+                "short write: {r} of {} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(())
+    };
+    let line = broker_end_line(appended);
+    match write(line.as_bytes()) {
+        Ok(()) => Ok(EndLine::Line),
+        Err(e) if appended == 0 => {
+            write(&[])?;
+            Ok(EndLine::Empty(e))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What [`ledger_probe`] wrote.
+#[derive(Debug)]
+pub enum EndLine {
+    /// The end line.
+    Line,
+    /// With no appends, a write of zero bytes, the line having failed with
+    /// this error.
+    Empty(std::io::Error),
+}
+
+/// The broker's end line for `appended` ([`ledger_probe`]).
+#[must_use]
+pub fn broker_end_line(appended: u64) -> String {
+    format!("{{\"playpen_broker_end\":1,\"appended\":{appended}}}\n")
 }
 
 /// Where the directory held open as `fd` is now, as a clause for a

@@ -467,6 +467,31 @@ pub mod gap {
     /// directory than the run has helper records (bn-285i): a write no
     /// record holds. Attributable.
     pub const HELPER_UNSEEN: GapReason = GapReason(30);
+    /// At closure, the sensor never matched a write of the run's
+    /// registered helper to its ledger's directory (bn-3bdr).
+    ///
+    /// The helper entry's `matched` is 0, or the entry cannot be read or
+    /// is not the run's. The broker makes one write there as it ends
+    /// ([`crate::pass::ledger_probe`]), so a directory the sensor does not
+    /// match, whose ledger writes no record or count would show, leaves
+    /// every run with a broker incomplete. Attributable.
+    pub const HELPER_UNMATCHED: GapReason = GapReason(31);
+    /// At closure, the broker's end line says it appended more ledger
+    /// lines than the run has records of (bn-3bdr, review F1).
+    ///
+    /// The records counted are its helper's writes that wrote bytes: an
+    /// append no record holds, as when the
+    /// ledger file is a mount of a file in another directory, or a broker
+    /// thread is unmarked. Attributable; its count the difference.
+    pub const HELPER_APPENDS_UNSEEN: GapReason = GapReason(32);
+    /// At closure, the run's broker matched but sent no end line (bn-3bdr).
+    ///
+    /// The sensor matched the helper's writes to its ledger's directory,
+    /// but the run has no broker end line, and the broker's authority was
+    /// not revoked: its appends cannot be
+    /// compared with the records (a broker killed, or one whose end line
+    /// could not be written). Attributable.
+    pub const HELPER_COUNT_MISSING: GapReason = GapReason(33);
 }
 
 /// Why a record was rejected (the [`Kind::Reject`] payload's reason).
@@ -713,6 +738,26 @@ pub trait Source {
     ///
     /// When the counters or the claim cannot be read.
     fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>>;
+    /// The helper registered for slot `slot`, whose claim `holder` holds:
+    /// how many of its writes the sensor has matched to its ledger's
+    /// directory (the `helpers` entry's `matched`, bn-3bdr), and whether it
+    /// was revoked; `None` when the slot's helper entry is not that
+    /// claim's.
+    ///
+    /// # Errors
+    ///
+    /// When the entry cannot be read.
+    fn helper_matched(&self, slot: u64, holder: u64) -> io::Result<Option<HelperState>>;
+}
+
+/// The sensor's helper entry of a run, as [`Source::helper_matched`] reads
+/// it (bn-3bdr).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HelperState {
+    /// The helper's writes the sensor matched to the ledger's directory.
+    pub matched: u64,
+    /// The run's broker authority was revoked (by its response).
+    pub revoked: bool,
 }
 
 /// A ring buffer's consumer and producer positions, in bytes since the
@@ -840,6 +885,16 @@ impl Source for Live<'_> {
         self.origins
             .closure_of(slot, holder)
             .map_err(|e| io::Error::other(e.to_string()))
+    }
+
+    fn helper_matched(&self, slot: u64, holder: u64) -> io::Result<Option<HelperState>> {
+        let entry = self.origins.helper_entry(slot)?;
+        Ok(
+            (entry.root != 0 && entry.root == holder).then_some(HelperState {
+                matched: entry.matched,
+                revoked: entry.revoked != 0,
+            }),
+        )
     }
 
     fn positions(&self) -> RingPositions {
@@ -1272,6 +1327,13 @@ struct Slot {
     unreadable: u64,
     /// The run's helper's records admitted (`K_HELPER_WRITE`).
     helper_records: u64,
+    /// Of them, the records of writes the kernel counted that are each one
+    /// whole spend line (`judge::Ledger::Debits`): not the header, not the
+    /// broker's end line, not a line that does not read (bn-3bdr).
+    helper_lines: u64,
+    /// The appends the broker's end line gives, when the run has one
+    /// (the largest, should there be more).
+    broker_end: Option<u64>,
     /// The slot's `helper_writes` counter at enrollment: the slot's
     /// counters are totals across its runs.
     helper_start: u64,
@@ -1841,6 +1903,8 @@ impl Collector {
                 helper: None,
                 unreadable: 0,
                 helper_records: 0,
+                helper_lines: 0,
+                broker_end: None,
                 helper_start: enrolled.helper_writes,
             },
         );
@@ -2014,6 +2078,34 @@ impl Collector {
         // failed before the check has a record and no count.
         if rec.kind == K_HELPER_WRITE && rec.flags & R_PERMITTED != 0 {
             r.helper_records += 1;
+            // The broker's end line (bn-3bdr) gives its appends, and each
+            // spend line (a whole write that reads as one) is a record they
+            // are compared with. Nothing else counts as a record: not
+            // hallpass's header, which a first spend writes beside its
+            // line and which the broker does not count, nor a line that
+            // does not read, so no write can stand for an unseen spend
+            // (review of 7c5b27c9).
+            let line = (rec.ret > 0 && helper_whole(&rec, bytes))
+                .then(|| {
+                    let n = usize::try_from(rec.ret).unwrap_or(0);
+                    bytes.get(RECORD_LEN..RECORD_LEN + n)
+                })
+                .flatten()
+                .and_then(super::judge::Ledger::parse);
+            let end = match line {
+                Some(super::judge::Ledger::BrokerEnd(n)) => Some(n),
+                _ => None,
+            };
+            // A write of zero bytes asked for none is the broker's end
+            // line of no appends (`pass::ledger_probe`, when the line
+            // could not be written); neither hallpass nor the broker
+            // writes one otherwise.
+            let end = end.or_else(|| (rec.ret == 0 && rec.a1 == 0).then_some(0));
+            if let Some(n) = end {
+                r.broker_end = Some(r.broker_end.map_or(n, |m| m.max(n)));
+            } else if matches!(line, Some(super::judge::Ledger::Debits(_))) {
+                r.helper_lines += 1;
+            }
         }
         if let Some(w) = r.watched.as_mut() {
             w.push(bytes.to_vec());
@@ -2794,6 +2886,35 @@ impl Collector {
         if unseen > 0 {
             self.gap(slot, gap::HELPER_UNSEEN, unseen);
         }
+        // A run with a registered helper: the kernel must have matched a
+        // write of it to the ledger's directory, at least the probe the
+        // broker makes as it ends, which comes before the helper's exit
+        // and so before this closure (bn-3bdr). Otherwise the sensor was
+        // never shown to see the ledger, and no count above could show a
+        // spend it missed.
+        //
+        // And the broker's end line, written with the probe, gives how many
+        // ledger lines it appended: each must be a record of the run that
+        // wrote bytes (review F1 of bn-3bdr: a ledger file mounted from
+        // another directory, whose writes no match sees while the probe's
+        // file is matched). A run whose broker was revoked is violated
+        // already, and its end line is refused: no line is asked of it.
+        let helped = self
+            .open
+            .get(&slot)
+            .and_then(|r| r.helper.is_some().then_some((r.broker_end, r.helper_lines)));
+        if let Some((end, lines)) = helped {
+            match src.helper_matched(slot, holder) {
+                Ok(Some(h)) if h.matched > 0 => match end {
+                    Some(n) if n > lines => {
+                        self.gap(slot, gap::HELPER_APPENDS_UNSEEN, n - lines);
+                    }
+                    None if !h.revoked => self.gap(slot, gap::HELPER_COUNT_MISSING, 1),
+                    _ => {}
+                },
+                _ => self.gap(slot, gap::HELPER_UNMATCHED, 1),
+            }
+        }
         let Some(r) = self.open.remove(&slot) else {
             return Err(CollectError::Slot(slot));
         };
@@ -3396,6 +3517,8 @@ impl Collector {
                 helper: None,
                 unreadable: 0,
                 helper_records: 0,
+                helper_lines: 0,
+                broker_end: None,
                 helper_start: 0,
             },
         );

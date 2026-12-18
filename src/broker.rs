@@ -28,7 +28,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -427,6 +427,15 @@ pub struct Stats {
     pub refused: u64,
     /// Requests answered with an error.
     pub errors: u64,
+    /// Spend requests whose ledger line hallpass appended: those allowed,
+    /// and those whose error says the line was recorded (bn-3bdr). Under
+    /// `observed-native` the broker's end line gives this count.
+    #[serde(default)]
+    pub appended: u64,
+    /// Under `observed-native`, why the broker's end line could not be
+    /// written, if it could not (bn-3bdr): the run then reads incomplete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line_error: Option<String>,
 }
 
 /// P's end of the broker.
@@ -703,7 +712,35 @@ fn control_loop(shared: &Arc<Shared>, control: &OwnedFd, stats: &OwnedFd) {
             }
         }
     }
-    let counts = shared.counts.snapshot();
+    // Under observed-native, the end line (bn-3bdr): the ledger lines B
+    // appended, written in the ledger's directory, which the service's
+    // closure needs the sensor to have matched and compares with the run's
+    // records of B's writes. A failure (no O_TMPFILE there, a directory B
+    // cannot write, or the run's broker authority revoked) leaves the run
+    // incomplete, or it was already violated; B says why, on its standard
+    // error and in its stats (the report's `broker.activity`).
+    // No spend reaches hallpass from here on, and every one that may have
+    // is in `appended` (bn-3bdr; `Counts::end`).
+    let mut counts = shared.counts.end();
+    if shared.broker.observed {
+        match shared.dir.probe(counts.appended) {
+            Ok(crate::pass::EndLine::Line) => {}
+            Ok(crate::pass::EndLine::Empty(e)) => {
+                let why = format!(
+                    "the end line in the pass's directory: {e}; with no appends, a write of zero bytes stood for it"
+                );
+                sayln!("playpen: pass broker: could not write {why}");
+                counts.end_line_error = Some(why);
+            }
+            Err(e) => {
+                let why = format!("the end line in the pass's directory: {e}");
+                sayln!(
+                    "playpen: pass broker: could not write {why}; the observer reads the run incomplete unless its broker was revoked"
+                );
+                counts.end_line_error = Some(why);
+            }
+        }
+    }
     let line = serde_json::to_string(&counts).unwrap_or_default();
     crate::sandbox::write_line(stats, &line);
     // SAFETY: as in `start`: B ends here, dropping and flushing nothing.
@@ -719,11 +756,50 @@ struct Counts {
     recorded: AtomicU64,
     refused: AtomicU64,
     errors: AtomicU64,
+    /// Spends that may have appended a ledger line (bn-3bdr): each is
+    /// added before hallpass is asked ([`Counts::spend_begins`]) and taken
+    /// away once its reply says it appended none.
+    appended: AtomicU64,
+    /// Set as B ends ([`Counts::end`]): no spend begins after.
+    ending: AtomicBool,
+}
+
+impl Counts {
+    /// A spend is about to ask hallpass: counts it in `appended`, or says
+    /// `false`, and counts nothing, when B is ending (bn-3bdr).
+    ///
+    /// The add comes before the read of `ending`, and [`Counts::end`] sets
+    /// `ending` before it reads `appended`, all `SeqCst`: either this add
+    /// precedes that read and the spend is in the count, or this read
+    /// follows the set and the spend asks hallpass nothing. No append can
+    /// follow the end line's count (review of 7c5b27c9). A spend in flight
+    /// as B ends is counted though it may append nothing: a false
+    /// `incomplete`, never a clean read of an unseen append.
+    fn spend_begins(&self) -> bool {
+        self.appended.fetch_add(1, Ordering::SeqCst);
+        if self.ending.load(Ordering::SeqCst) {
+            self.appended.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    /// A spend that began appended no line, by its reply ([`appended`]).
+    fn spend_appended_nothing(&self) {
+        self.appended.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// B ends: no spend begins from now on; the stats, `appended` read
+    /// after that.
+    fn end(&self) -> Stats {
+        self.ending.store(true, Ordering::SeqCst);
+        self.snapshot()
+    }
 }
 
 impl Counts {
     fn snapshot(&self) -> Stats {
-        let get = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let get = |a: &AtomicU64| a.load(Ordering::SeqCst);
         Stats {
             connections: get(&self.connections),
             refused_connections: get(&self.refused_connections),
@@ -731,6 +807,8 @@ impl Counts {
             recorded: get(&self.recorded),
             refused: get(&self.refused),
             errors: get(&self.errors),
+            appended: get(&self.appended),
+            end_line_error: None,
         }
     }
 }
@@ -1139,6 +1217,49 @@ struct Head {
     id: Option<Value>,
 }
 
+/// Whether the reply `reply` to `op` may have appended a ledger line, as
+/// the end line's `appended` counts it (bn-3bdr; plan 14.33): a spend
+/// allowed, or one that failed unless hallpass says it recorded nothing
+/// (`recording` `not-recorded`). A line `recorded`, `uncertain` (a sync
+/// or rollback that failed), or of unknown fate (`null`) counts: the count
+/// fails closed. If such a line was not written, the run has fewer records
+/// than appends and reads incomplete, never clean; if it was and the sensor
+/// did not see the write, the same. A refused spend appends nothing.
+fn appended(op: &str, reply: &Value) -> bool {
+    is_spend(op)
+        && match reply["result"].as_str() {
+            Some("allowed") => true,
+            Some("error") => reply["error"]["recording"] != "not-recorded",
+            _ => false,
+        }
+}
+
+/// The operations that may append a ledger line.
+fn is_spend(op: &str) -> bool {
+    matches!(op, "block-spend" | "referenced-spend" | "spend-batch")
+}
+
+/// The reply `reply` to `op`, its ID and warnings added, counted.
+fn answered(shared: &Shared, op: &str, id: Option<&Value>, mut reply: Value) -> Value {
+    reply["op"] = json!(op);
+    if let Some(id) = id {
+        reply["id"] = id.clone();
+    }
+    if reply.get("warnings").is_none() {
+        reply["warnings"] = json!([]);
+    }
+    if is_spend(op) && !appended(op, &reply) {
+        shared.counts.spend_appended_nothing();
+    }
+    match reply["result"].as_str() {
+        Some("error") => bump(&shared.counts.errors),
+        Some("refused") if is_spend(op) => bump(&shared.counts.refused),
+        Some("allowed") => bump(&shared.counts.recorded),
+        _ => {}
+    }
+    reply
+}
+
 /// Answers one request line; with `watch`, also the receiver of its events.
 fn handle(shared: &Arc<Shared>, line: &[u8]) -> (Value, Option<Receiver<String>>) {
     let usage = |op: Option<&str>, id: Option<&Value>, message: String| {
@@ -1180,6 +1301,15 @@ fn handle(shared: &Arc<Shared>, line: &[u8]) -> (Value, Option<Receiver<String>>
         );
     };
     let op = op.as_str();
+    // bn-3bdr: a spend is in the end line's count before hallpass is
+    // asked, and leaves it only once its reply says no line was appended
+    // (`Counts::spend_begins`).
+    let spend = is_spend(op);
+    if spend && !shared.counts.spend_begins() {
+        bump(&shared.counts.errors);
+        let why = "the pass broker is ending; nothing was recorded";
+        return (protocol_error(Some(op), id, "broker-ending", why), None);
+    }
     let result: Result<(Value, Option<Receiver<String>>), String> = match op {
         "hello" => parse::<Bare>(&value).map(|_| (hello(shared), None)),
         "pass" => parse::<Bare>(&value).map(|_| (pass_reply(shared), None)),
@@ -1217,25 +1347,13 @@ fn handle(shared: &Arc<Shared>, line: &[u8]) -> (Value, Option<Receiver<String>>
         }
     };
     match result {
-        Ok((mut reply, watch)) => {
-            reply["op"] = json!(op);
-            if let Some(id) = id {
-                reply["id"] = id.clone();
+        Ok((reply, watch)) => (answered(shared, op, id, reply), watch),
+        Err(message) => {
+            if spend {
+                shared.counts.spend_appended_nothing();
             }
-            if reply.get("warnings").is_none() {
-                reply["warnings"] = json!([]);
-            }
-            match reply["result"].as_str() {
-                Some("error") => bump(&shared.counts.errors),
-                Some("refused") if op.ends_with("spend") || op == "spend-batch" => {
-                    bump(&shared.counts.refused);
-                }
-                Some("allowed") => bump(&shared.counts.recorded),
-                _ => {}
-            }
-            (reply, watch)
+            (usage(Some(op), id, message), None)
         }
-        Err(message) => (usage(Some(op), id, message), None),
     }
 }
 
@@ -1457,9 +1575,12 @@ fn recording(op: &str, error: &HpError) -> Option<&'static str> {
     match error {
         HpError::WitnessNotUpdated { .. } => Some("recorded"),
         HpError::AppendUncertain { .. } => Some("uncertain"),
-        HpError::LockTimeout { .. } | HpError::Usage(_) | HpError::SharedDirectory { .. } => {
-            Some("not-recorded")
-        }
+        // A failed write cut back to the ledger's bytes before it: nothing
+        // was recorded, as hallpass says it (bn-3bdr).
+        HpError::LockTimeout { .. }
+        | HpError::AppendRolledBack { .. }
+        | HpError::Usage(_)
+        | HpError::SharedDirectory { .. } => Some("not-recorded"),
         HpError::WitnessUnavailable { detail, .. }
             if !detail.contains("was recorded in the ledger") =>
         {
@@ -2463,12 +2584,103 @@ mod tests {
             detail: "d".into(),
         };
         assert_eq!(recording("referenced-spend", &append), Some("uncertain"));
+        let rolled = HpError::AppendRolledBack {
+            path: PathBuf::from("l"),
+            event: "debit".into(),
+            detail: "d".into(),
+        };
+        assert_eq!(recording("block-spend", &rolled), Some("not-recorded"));
         let io = HpError::Io {
             path: PathBuf::from("l"),
             message: "m".into(),
         };
         assert_eq!(recording("referenced-spend", &io), None);
         assert_eq!(recording("receipt", &io), Some("not-recorded"));
+    }
+
+    /// bn-3bdr: the end line counts every spend that may have appended a
+    /// line, failing closed: allowed, recorded, uncertain, and of unknown
+    /// fate. Not one hallpass says recorded nothing, a refusal, or another
+    /// operation.
+    #[test]
+    fn the_end_line_counts_every_spend_that_may_have_appended() {
+        let error =
+            |recording: Value| json!({"result": "error", "error": {"recording": recording}});
+        let cases = [
+            ("block-spend", json!({"result": "allowed"}), true),
+            ("spend-batch", json!({"result": "allowed"}), true),
+            ("referenced-spend", error(json!("recorded")), true),
+            ("referenced-spend", error(json!("uncertain")), true),
+            ("block-spend", error(Value::Null), true),
+            ("block-spend", json!({"result": "error", "error": {}}), true),
+            ("block-spend", error(json!("not-recorded")), false),
+            ("block-spend", json!({"result": "refused"}), false),
+            ("receipt", json!({"result": "allowed"}), false),
+            ("hello", error(json!("uncertain")), false),
+        ];
+        for (op, reply, want) in cases {
+            assert_eq!(appended(op, &reply), want, "{op} {reply}");
+        }
+        // An uncertain append is counted as the broker answers it.
+        let append = HpError::AppendUncertain {
+            path: PathBuf::from("l"),
+            event: "debit".into(),
+            detail: "d".into(),
+        };
+        assert!(appended(
+            "referenced-spend",
+            &error_json("referenced-spend", &append)
+        ));
+    }
+
+    /// bn-3bdr (review of 7c5b27c9): once B ends, no spend begins, and
+    /// every spend that began, appended or not, is in the count `end`
+    /// reads, unless it said it appended nothing before. Threads begin
+    /// spends and "append" (a second counter) while B ends at a varying
+    /// point; the appends made, read after every thread is done, are never
+    /// more than the count.
+    #[test]
+    fn no_append_follows_the_end_lines_count() {
+        let c = Counts::default();
+        assert!(c.spend_begins());
+        assert!(c.spend_begins());
+        c.spend_appended_nothing();
+        assert_eq!(c.end().appended, 1);
+        assert!(!c.spend_begins(), "a spend began after the end");
+        assert_eq!(c.snapshot().appended, 1);
+        for round in 0..200_u32 {
+            let c = Arc::new(Counts::default());
+            let made = Arc::new(AtomicU64::new(0));
+            let workers: Vec<_> = (0..4)
+                .map(|w| {
+                    let (c, made) = (Arc::clone(&c), Arc::clone(&made));
+                    std::thread::spawn(move || {
+                        for i in 0_u32.. {
+                            if !c.spend_begins() {
+                                return;
+                            }
+                            if (i + w) % 3 == 0 {
+                                c.spend_appended_nothing();
+                            } else {
+                                made.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for _ in 0..(round % 50) * 20 {
+                std::hint::spin_loop();
+            }
+            let counted = c.end().appended;
+            for w in workers {
+                w.join().expect("a worker");
+            }
+            let made = made.load(Ordering::SeqCst);
+            assert!(
+                made <= counted,
+                "round {round}: {made} appends, {counted} counted"
+            );
+        }
     }
 
     #[test]

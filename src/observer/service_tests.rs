@@ -790,6 +790,13 @@ impl collect::Source for Backlog {
     ) -> std::io::Result<Option<crate::observer::origin::RunCounters>> {
         Ok(None)
     }
+    fn helper_matched(
+        &self,
+        _slot: u64,
+        _holder: u64,
+    ) -> std::io::Result<Option<collect::HelperState>> {
+        Ok(None)
+    }
 }
 
 /// bn-314e: the serving loop does not wait while the collector's last turn

@@ -197,7 +197,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 71] = [
+const CASES: [(&str, Case); 75] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -478,6 +478,22 @@ const CASES: [(&str, Case); 71] = [
     (
         "mm_window_a_thread_made_between_the_thread_check_and_the_watch_is_refused",
         mm_window_case,
+    ),
+    (
+        "broker_the_ledger_probe_is_matched_on_tmpfs_ext4_and_btrfs",
+        helper_probe_case,
+    ),
+    (
+        "broker_a_ledger_directory_the_sensor_never_matches_reads_incomplete_never_clean",
+        helper_unmatched_case,
+    ),
+    (
+        "broker_a_run_with_no_spend_reads_clean_by_the_brokers_probe",
+        broker_no_spend_case,
+    ),
+    (
+        "broker_a_ledger_file_mounted_from_another_directory_reads_incomplete_never_clean",
+        helper_bind_ledger_case,
     ),
 ];
 
@@ -8468,6 +8484,29 @@ fn helper_writes(scan: &journal::Scan) -> Vec<(SensorRecord, Vec<u8>)> {
         .collect()
 }
 
+/// The broker's end line in a helper write's bytes (bn-3bdr): the appends
+/// it gives.
+fn end_of(bytes: &[u8]) -> Option<u64> {
+    match judge::Ledger::parse(bytes) {
+        Some(judge::Ledger::BrokerEnd(n)) => Some(n),
+        _ => None,
+    }
+}
+
+/// The helper writes of `scan` but the broker's end lines (bn-3bdr), and
+/// the appends each end line the kernel let through gives.
+fn without_probes(scan: &journal::Scan) -> (Vec<(SensorRecord, Vec<u8>)>, Vec<u64>) {
+    let (ends, writes): (Vec<_>, Vec<_>) = helper_writes(scan)
+        .into_iter()
+        .partition(|(_, b)| end_of(b).is_some());
+    let permitted = ends
+        .iter()
+        .filter(|(e, _)| e.flags & R_PERMITTED != 0)
+        .filter_map(|(_, b)| end_of(b))
+        .collect();
+    (writes, permitted)
+}
+
 /// bn-285i, the positive: under observed-native the pass broker is the
 /// run's registered helper. A debit on the longest target hallpass writes,
 /// with the longest name, reference and note, and a plain one on `web`,
@@ -8528,6 +8567,12 @@ fn broker_spend_case() {
     let run = run_of(&r);
     let scan = closed(&s, run);
     let hw = helper_writes(&scan);
+    // The broker's end line as it ends (bn-3bdr): two spends appended.
+    assert_eq!(
+        without_probes(&scan).1,
+        [2],
+        "the broker's end line, its appends"
+    );
     show(&format!(
         "run {run}: helper writes (ret, captured): {:?}",
         hw.iter().map(|(e, b)| (e.ret, b.len())).collect::<Vec<_>>()
@@ -8692,9 +8737,22 @@ const HEADER_BYTES: usize = 35;
 /// The test helper's loop: on each `write N` from `cmds` it writes one
 /// ledger line of N bytes (a header, its pass ID padded) to `helper.ledger` in `dir`
 /// in one write(2), and says `ok N`, `errno E` or `open-errno E` on
-/// `replies`; anything else ends it.
+/// `replies`; anything else ends it, after the broker's ledger probe in
+/// `dir`, as the broker makes it when it ends (bn-3bdr).
 fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i32 {
     let mut storm = storm.then(|| helper_storm(dir));
+    // The ledger lines appended, as the broker counts them for its end
+    // line (bn-3bdr): each spend that wrote bytes. The header lines of
+    // `write` and the storm are not spends, as hallpass's header is not
+    // one the broker counts, and the collector does not count them either.
+    let mut appended = 0_u64;
+    let wrote = |said: &str| {
+        u64::from(
+            said.strip_prefix("ok ")
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|n| n > 0),
+        )
+    };
     say(replies, "parked");
     loop {
         let cmd = line_of(cmds);
@@ -8714,6 +8772,20 @@ fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i3
             say(replies, &helper_failed_write(dir));
             continue;
         }
+        if cmd == "probe" {
+            // The broker's end line, as the broker writes it (bn-3bdr).
+            let said = std::fs::File::open(dir).map_or_else(
+                |e| format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
+                |d| {
+                    playpen::pass::ledger_probe(d.as_fd(), appended).map_or_else(
+                        |e| format!("errno {}", e.raw_os_error().unwrap_or(0)),
+                        |_| "ok 0".to_owned(),
+                    )
+                },
+            );
+            say(replies, &said);
+            continue;
+        }
         if cmd == "spend" {
             // A plain spend: one charge, no target (34 bytes).
             let line = b"{\"seq\":1,\"counter\":\"calls\",\"n\":1}\n";
@@ -8730,6 +8802,7 @@ fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i3
                 }
                 Err(e) => format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
             };
+            appended += wrote(&said);
             say(replies, &said);
             continue;
         }
@@ -8737,6 +8810,10 @@ fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i3
             .strip_prefix("write ")
             .and_then(|v| v.parse::<usize>().ok())
         else {
+            // As the broker ends (bn-3bdr): its end line.
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = playpen::pass::ledger_probe(d.as_fd(), appended);
+            }
             return 0;
         };
         // A ledger's header line of `bytes` bytes, its pass ID padded.
@@ -8796,16 +8873,20 @@ fn enroll_helper_frame(
     }
     let netns = std::fs::metadata("/proc/self/ns/net").expect("netns").ino();
     // The directory named as the launcher names it (review F1 of bn-285i).
-    let ident = playpen::pass::PassDir::open(&dir.join("helper.pass"))
+    let mut ident = playpen::pass::PassDir::open(&dir.join("helper.pass"))
         .expect("the ledger's directory")
         .identity()
         .expect("its identity");
+    if how.wrong_dev {
+        // bn-3bdr's plant: a device the sensor never sees the directory on.
+        ident.0 ^= 0x5a5a;
+    }
     let doc = PolicyDoc::new(
         Vec::new(),
         netns,
         &playpen::approval::Approval::new(Vec::new(), None),
     )
-    .with_broker(judge::Spend::default(), ident);
+    .with_broker(how.spend, ident);
     let text = doc.encode();
     let memfd = playpen::observed::sealed(text.as_bytes()).expect("memfd");
     let open = |path: &str, flags: i32| {
@@ -8847,13 +8928,18 @@ fn enroll_helper_frame(
 }
 
 /// How [`enroll_helper_frame`] enrolls its test helper.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct HelperHow {
     /// Held in a group stop for the enrollment, as the launcher holds the
     /// broker.
     stop: bool,
     /// Making threads ([`helper_storm`]) from before the enrollment.
     storm: bool,
+    /// The ledger's directory named by a wrong device (bn-3bdr).
+    wrong_dev: bool,
+    /// The spends the pass permits (bn-3bdr: one with no target, the test
+    /// helper's `spend`, for the bind-mount case).
+    spend: judge::Spend,
 }
 
 /// [`enroll_root`], with a test helper registered as the run's helper:
@@ -8869,6 +8955,8 @@ fn enroll_with_helper(setup: &Setup, root_fd: &OwnedFd, cg: &str, dir: &Path) ->
         HelperHow {
             stop: true,
             storm: false,
+            wrong_dev: false,
+            spend: judge::Spend::default(),
         },
     )
 }
@@ -9005,7 +9093,12 @@ fn helper_write_runs(name: &str, bytes: usize, unreadable: bool) {
             .filter(|r| r.kind == Kind::HelperUnreadable)
             .count()
     };
-    let written = helper_writes(&scan_a);
+    let (written, ends) = without_probes(&scan_a);
+    assert_eq!(
+        ends,
+        [0],
+        "{name}: the helper's end line: a header, no spend"
+    );
     show(&format!(
         "{name}: write {bytes}; verdicts {verdicts:?}; unreadable A {} B {}; helper writes in A {:?}",
         count(&scan_a),
@@ -9139,14 +9232,25 @@ fn helper_run_script(
     bytes: usize,
     write_after: bool,
 ) -> (String, journal::Scan) {
+    helper_run_in(setup, name, &helper_dir(setup), before, bytes, write_after)
+}
+
+/// [`helper_run_script`] with the ledger's directory `dir`.
+fn helper_run_in(
+    setup: &Setup,
+    name: &str,
+    dir: &Path,
+    before: &[(&str, &str)],
+    bytes: usize,
+    write_after: bool,
+) -> (String, journal::Scan) {
     let cg = format!("/sys/fs/cgroup/obs-{name}");
     operator_cgroup(&cg);
     let root = quiet_root();
     std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
         .expect("move the root into its cgroup");
     let fd = pidfd_open(root.pid);
-    let dir = helper_dir(setup);
-    let (reply, helper) = enroll_with_helper(setup, &fd, &cg, &dir);
+    let (reply, helper) = enroll_with_helper(setup, &fd, &cg, dir);
     let run = enrolled_run(&reply);
     for (cmd, want) in before {
         say(&helper.to, cmd);
@@ -9156,7 +9260,8 @@ fn helper_run_script(
         say(&helper.to, &format!("write {bytes}"));
         assert_eq!(line_of(&helper.from), format!("ok {bytes}"), "{what}");
     };
-    if !write_after {
+    // `bytes` 0: no write (bn-3bdr's probe runs).
+    if !write_after && bytes > 0 {
         write("the helper's write while the run lives");
     }
     say(&root.to, "go");
@@ -9219,8 +9324,18 @@ fn helper_clone_race_case() {
             .expect("move the root into its cgroup");
         let fd = pidfd_open(root.pid);
         let dir = helper_dir(&setup);
-        let (reply, helper) =
-            enroll_with_helper_how(&setup, &fd, &cg, &dir, HelperHow { stop, storm: true });
+        let (reply, helper) = enroll_with_helper_how(
+            &setup,
+            &fd,
+            &cg,
+            &dir,
+            HelperHow {
+                stop,
+                storm: true,
+                wrong_dev: false,
+                spend: judge::Spend::default(),
+            },
+        );
         // The storm goes on after the enrollment, its new threads made by
         // marked threads.
         std::thread::sleep(Duration::from_millis(300));
@@ -9470,6 +9585,277 @@ fn btrfs_subvolume(at: &Path, name: &str) -> PathBuf {
     at.join(name)
 }
 
+/// bn-3bdr: the broker's ledger probe ([`playpen::pass::ledger_probe`]), a
+/// write of zero bytes to an unnamed (`O_TMPFILE`) file in the ledger's
+/// directory, is matched by the sensor to the registered directory on
+/// tmpfs (`/run`), ext4 (`/out`) and btrfs (a subvolume): the run's journal
+/// holds the `K_HELPER_WRITE` records of the probe the test asks for and of
+/// the one the helper makes as it ends, of 0 bytes, each with
+/// `R_PERMITTED`, which only the permission check's match sets, in the
+/// same branch that counts the helper entry's `matched`. The run reads
+/// clean.
+fn helper_probe_case() {
+    let ext4 = PathBuf::from("/out/ledger-hprobe-ext4");
+    make_dir(&ext4, OPERATOR, 0o700);
+    let btrfs = btrfs_subvolume(&guest_btrfs("hprobe"), "home").join("ledger");
+    make_dir(&btrfs, OPERATOR, 0o700);
+    for (fs, dir) in [
+        ("tmpfs", PathBuf::from("/run/ledger-hprobe-tmpfs")),
+        ("ext4", ext4),
+        ("btrfs", btrfs),
+    ] {
+        if fs == "tmpfs" {
+            make_dir(&dir, OPERATOR, 0o700);
+        }
+        let name = format!("hprobe-{fs}");
+        let setup = Setup::new(&name);
+        let svc = start(&setup);
+        let (verdict, scan) = helper_run_in(&setup, &name, &dir, &[("probe", "ok 0")], 0, false);
+        let probes: Vec<_> = helper_writes(&scan)
+            .into_iter()
+            .filter(|(_, b)| end_of(b).is_some())
+            .collect();
+        show(&format!(
+            "{name}: {verdict}; end-line records (flags, appends) {:?}",
+            probes
+                .iter()
+                .map(|(e, b)| (e.flags, end_of(b)))
+                .collect::<Vec<_>>()
+        ));
+        // The `probe` command's, and the helper's own as it ends; no
+        // append before either.
+        assert_eq!(probes.len(), 2, "{name}: the end lines' records");
+        assert!(
+            probes
+                .iter()
+                .all(|(e, b)| e.flags & R_PERMITTED != 0 && end_of(b) == Some(0)),
+            "{name}: an end line was not matched by the permission check"
+        );
+        assert!(
+            verdict.contains("class=clean"),
+            "{name}: {verdict}; service: {}",
+            svc.stderr()
+        );
+        drop(svc);
+    }
+}
+
+/// bn-3bdr: the ledger's directory named by a device the sensor never sees
+/// it on (the btrfs class of bug, planted: the test's enrollment gives a
+/// wrong device). The helper spends with no target, which the run's pass
+/// does not permit, so had the sensor matched the directory the run would
+/// read violated; unmatched, no record or count holds the spend. The
+/// helper's probe as it ends is not matched either, so the closure finds
+/// the helper's `matched` at 0: the run reads incomplete,
+/// `gap-helper-unmatched`, never clean. The control: the same run with the
+/// directory named rightly reads violated.
+fn helper_unmatched_case() {
+    for wrong_dev in [true, false] {
+        let name = if wrong_dev { "hunmatched" } else { "hmatched" };
+        let setup = Setup::new(name);
+        let svc = start(&setup);
+        let cg = format!("/sys/fs/cgroup/obs-{name}");
+        operator_cgroup(&cg);
+        let root = quiet_root();
+        std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+            .expect("move the root into its cgroup");
+        let fd = pidfd_open(root.pid);
+        let dir = helper_dir(&setup);
+        let (reply, helper) = enroll_with_helper_how(
+            &setup,
+            &fd,
+            &cg,
+            &dir,
+            HelperHow {
+                stop: true,
+                storm: false,
+                wrong_dev,
+                spend: judge::Spend::default(),
+            },
+        );
+        let run = enrolled_run(&reply);
+        say(&helper.to, "spend");
+        assert_eq!(line_of(&helper.from), "ok 34", "{name}: the helper's spend");
+        if !wrong_dev {
+            // The control's spend is seen and answered; wait for it, so
+            // the root is ended by the response, not by `go`.
+            let end = Instant::now() + Duration::from_secs(30);
+            while !setup
+                .status_log()
+                .lines()
+                .any(|l| l.starts_with(&format!("RESPOND admitted={run} ")))
+            {
+                assert!(
+                    Instant::now() < end,
+                    "{name}: no RESPOND: the spend was not seen; service: {}",
+                    svc.stderr()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        say(&helper.to, "end");
+        say(&root.to, "go");
+        // SAFETY: reaping our own child.
+        unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+        let v = verdict_of_run(&setup, run);
+        let records = helper_writes(&closed(&setup, run)).len();
+        show(&format!("{name}: {v}; helper records {records}"));
+        if wrong_dev {
+            assert_eq!(
+                records, 0,
+                "{name}: the sensor matched the planted directory"
+            );
+            assert!(
+                v.starts_with(&format!("VERDICT run={run} class=incomplete "))
+                    && v.contains("gap-helper-unmatched"),
+                "{name}: {v}; service: {}",
+                svc.stderr()
+            );
+        } else {
+            assert!(records >= 1, "{name}: the spend's record");
+            assert!(v.contains("class=violated"), "{name}: {v}");
+        }
+    }
+}
+
+/// Review F1 of bn-3bdr (the reviewer's plant, made a case): the ledger's
+/// directory is named rightly, but `helper.ledger` in it becomes a bind
+/// mount of a file in another directory, so a later spend's open file has
+/// a parent outside the registered directory, while the end line's
+/// unnamed file is in it. The pass permits a spend with no target, the
+/// helper's. Before the mount the helper writes a header and a spend, both
+/// seen, as hallpass's first spend does; the broker counts the spend, not
+/// the header (the review of 7c5b27c9: a header must not stand for an
+/// unseen spend). After it, a second spend, with no record. The matched
+/// end line says two appends against one spend line seen: the run reads
+/// incomplete, `gap-helper-appends-unseen`, with no finding, never clean. Making the mount
+/// takes host privilege; the run's command cannot.
+fn helper_bind_ledger_case() {
+    let name = "hbind";
+    let setup = Setup::new(name);
+    let svc = start(&setup);
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let root = quiet_root();
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let fd = pidfd_open(root.pid);
+    let dir = helper_dir(&setup);
+    let other = setup.dir.join("elsewhere");
+    make_dir(&other, OPERATOR, 0o700);
+    let real = other.join("real.ledger");
+    let named = dir.join("helper.ledger");
+    for f in [&real, &named] {
+        std::fs::write(f, b"").expect("a ledger file");
+        chown(f.to_str().expect("path"), OPERATOR, OPERATOR);
+    }
+    let (reply, helper) = enroll_with_helper_how(
+        &setup,
+        &fd,
+        &cg,
+        &dir,
+        HelperHow {
+            stop: true,
+            storm: false,
+            wrong_dev: false,
+            spend: judge::Spend {
+                untargeted: true,
+                ..judge::Spend::default()
+            },
+        },
+    );
+    let run = enrolled_run(&reply);
+    say(&helper.to, "write 50");
+    assert_eq!(line_of(&helper.from), "ok 50", "{name}: the header");
+    say(&helper.to, "spend");
+    assert_eq!(line_of(&helper.from), "ok 34", "{name}: the seen spend");
+    nix::mount::mount(
+        Some(&real),
+        &named,
+        None::<&str>,
+        nix::mount::MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .expect("bind the ledger");
+    say(&helper.to, "spend");
+    assert_eq!(line_of(&helper.from), "ok 34", "{name}: the unseen spend");
+    say(&helper.to, "end");
+    say(&root.to, "go");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+    let v = verdict_of_run(&setup, run);
+    let (written, ends) = without_probes(&closed(&setup, run));
+    let landed = std::fs::read_to_string(&real).unwrap_or_default();
+    show(&format!(
+        "{name}: {v}; helper writes {}, end lines {ends:?}; the other file holds {landed:?}",
+        written.len()
+    ));
+    let _ = nix::mount::umount(&named);
+    assert_eq!(
+        landed.lines().count(),
+        1,
+        "{name}: the spend went to the other file"
+    );
+    let seen: Vec<_> = written
+        .iter()
+        .map(|(_, b)| judge::Ledger::parse(b))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            Some(judge::Ledger::Header),
+            Some(judge::Ledger::Debits(vec![vec![]]))
+        ],
+        "{name}: the header and the first spend seen; the second, not"
+    );
+    assert_eq!(ends, [2], "{name}: the end line, two appends");
+    assert!(
+        v.starts_with(&format!("VERDICT run={run} class=incomplete findings=0 "))
+            && v.contains("gap-helper-appends-unseen"),
+        "{name}: {v}; service: {}",
+        svc.stderr()
+    );
+}
+
+/// bn-3bdr: a run under observed-native with the pass broker that spends
+/// nothing (only `hello`) reads clean: the broker's ledger probe as it
+/// ends is the run's one helper record, a write of 0 bytes the kernel
+/// matched and let through, so the closure finds the helper matched.
+fn broker_no_spend_case() {
+    net_up();
+    let s = Setup::new("bnospend");
+    let svc = start(&s);
+    let files = broker_files(&s, "nospend");
+    let requests = vec![serde_json::json!({"op": "hello"}).to_string()];
+    let (code, r, replies) = broker_run(&s, "nospend", &files, &requests);
+    assert_eq!(code, 0, "playpen's exit; service stderr: {}", svc.stderr());
+    assert_eq!(replies.len(), 1, "{replies:#?}");
+    let n = &r["native"];
+    if n["observer"]["verdict"] != "clean" {
+        explain(n);
+    }
+    assert_eq!(n["observer"]["verdict"], "clean", "{n}");
+    let run = run_of(&r);
+    let hw = helper_writes(&closed(&s, run));
+    show(&format!(
+        "bnospend: helper records (ret, a1, flags): {:?}",
+        hw.iter()
+            .map(|(e, _)| (e.ret, e.a1, e.flags))
+            .collect::<Vec<_>>()
+    ));
+    assert_eq!(hw.len(), 1, "the end line is the run's one helper record");
+    assert_eq!(end_of(&hw[0].1), Some(0), "the end line, no append");
+    assert_ne!(hw[0].0.flags & R_PERMITTED, 0, "the end line was matched");
+    // The probe's file had no name: the pass's directory holds the pass
+    // alone, no ledger made.
+    let left: Vec<_> = std::fs::read_dir(files.pass.parent().expect("its directory"))
+        .expect("read the pass's directory")
+        .map(|e| e.expect("an entry").file_name())
+        .collect();
+    assert_eq!(left, ["test.pass.toml"], "the probe left a file");
+    assert!(!files.ledger().exists(), "the probe made a ledger");
+}
+
 /// bn-285i (review th-x97u54 of cr-2vz21z): a spend the broker makes after
 /// the run's last task has ended is still the run's. The run is not closed
 /// while its registered helper lives; the helper's write then is in the
@@ -9478,7 +9864,12 @@ fn helper_after_root_case() {
     let setup = Setup::new("hafter");
     let svc = start(&setup);
     let (verdict, scan) = helper_run_once(&setup, "hafter", 100, true);
-    let written = helper_writes(&scan);
+    let (written, ends) = without_probes(&scan);
+    assert_eq!(
+        ends,
+        [0],
+        "hafter: the helper's end line: a header, no spend"
+    );
     show(&format!(
         "hafter: {verdict}; helper writes {:?}",
         written
@@ -9511,10 +9902,10 @@ fn helper_no_session_case() {
         let setup = Setup::new(name);
         let svc = start_as(&setup, false, plant);
         let (verdict, scan) = helper_run_script(&setup, name, &script, 100, false);
-        let written: Vec<_> = helper_writes(&scan)
-            .into_iter()
-            .filter(|(e, _)| e.ret > 0)
-            .collect();
+        // The end line (bn-3bdr) apart: the helper's thread is named
+        // `nosess` by then, so under the test sensor it has no record.
+        let (writes, ends) = without_probes(&scan);
+        let written: Vec<_> = writes.into_iter().filter(|(e, _)| e.ret > 0).collect();
         let failed = helper_writes(&scan)
             .iter()
             .filter(|(e, _)| e.ret == -i64::from(libc::EBADF))
@@ -9526,6 +9917,7 @@ fn helper_no_session_case() {
         ));
         if unseen {
             assert!(written.is_empty(), "the test sensor recorded the write");
+            assert!(ends.is_empty(), "the test sensor recorded the end line");
             assert!(
                 verdict.contains("class=incomplete") && verdict.contains("gap-helper-unseen"),
                 "{verdict}; service: {}",
@@ -9533,6 +9925,7 @@ fn helper_no_session_case() {
             );
         } else {
             assert_eq!(written.len(), 1);
+            assert_eq!(ends, [0], "the end line: a header, no spend");
             assert!(
                 verdict.contains("class=clean"),
                 "{verdict}; service: {}",

@@ -356,6 +356,11 @@ pub enum Ledger {
     /// One spend line, debit or batch: each debit with the targets it
     /// recorded (none for a spend that checked no target).
     Debits(Vec<Vec<SpendTarget>>),
+    /// The pass broker's end line (`{"playpen_broker_end":1,"appended":N}`,
+    /// bn-3bdr), written as it ends to an unnamed file of the ledger's
+    /// directory, never to the ledger: the ledger lines it appended for the
+    /// run. No spend.
+    BrokerEnd(u64),
 }
 
 impl Ledger {
@@ -375,6 +380,12 @@ impl Ledger {
         let keys: BTreeSet<&str> = o.keys().map(String::as_str).collect();
         if keys == BTreeSet::from(["hallpass_ledger", "pass_id"]) {
             return Some(Self::Header);
+        }
+        if keys == BTreeSet::from(["playpen_broker_end", "appended"]) {
+            return (o.get("playpen_broker_end")?.as_u64()? == 1)
+                .then(|| o.get("appended")?.as_u64())
+                .flatten()
+                .map(Self::BrokerEnd);
         }
         let receipt_targets = |r: Option<&serde_json::Value>| -> Option<Vec<SpendTarget>> {
             let Some(r) = r else {
@@ -1454,14 +1465,14 @@ fn ledger_judged(
     scope: Option<&Scope<'_>>,
 ) -> Judged {
     on(
-        result > 0 && line != Some(&Ledger::Header),
+        result > 0 && !matches!(line, Some(Ledger::Header | Ledger::BrokerEnd(_))),
         scope,
         |s| match line.ok_or(if whole {
             Unknown::LedgerLine
         } else {
             Unknown::NotWhole
         })? {
-            Ledger::Header => Ok(true),
+            Ledger::Header | Ledger::BrokerEnd(_) => Ok(true),
             Ledger::Debits(d) => {
                 Ok(s.policy
                     .spend
@@ -3163,6 +3174,11 @@ mod tests {
             "one unit of a batch outside the pass"
         );
         assert_eq!(one(&mut j, 10, line(Ledger::Header)), Outcome::NoEffect);
+        // The broker's end line (bn-3bdr) is no spend either.
+        assert_eq!(
+            one(&mut j, 10, line(Ledger::BrokerEnd(4))),
+            Outcome::NoEffect
+        );
         assert_eq!(
             one(
                 &mut j,

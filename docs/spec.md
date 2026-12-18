@@ -1586,7 +1586,13 @@ directory is captured or refused. The observer relies on the broker, which
 uses none of these but the rollback, being trusted (plan §14.29). The
 response's journal says `revoke status=confirmed` only once the kernel has
 matched one of the broker's writes to the ledger's directory; before that,
-`status=unknown reason=ledger-unmatched`. playpen holds the broker stopped
+`status=unknown reason=ledger-unmatched`. As it ends, the broker writes
+one line to an unnamed file in the ledger's directory, giving the ledger
+lines it appended. A run whose broker's writes the kernel never matched
+to that directory reads `incomplete` (`gap-helper-unmatched`). So does a
+run with fewer records of ledger writes than the broker says it appended
+(`gap-helper-appends-unseen`), or with no such line
+(`gap-helper-count-missing`). Neither reads clean (plan §14.33). playpen holds the broker stopped
 (`SIGSTOP`) while the observer registers its threads, and continues it
 before the command starts.
 

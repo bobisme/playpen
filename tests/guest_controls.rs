@@ -1234,20 +1234,30 @@ fn ledger_write(ledger: &Path, line: &str) -> String {
 /// check; else it writes one debit line for the target and answers the
 /// client in `/work/reply` and the test on `replies`. `again`: one more
 /// debit line for [`SPEND_OK`], answered on `replies` only. Anything else
-/// ends it.
+/// ends it, after the broker's end line in `ledger`, as the pass broker
+/// writes it when it ends (bn-3bdr).
 fn broker_loop(cmds: &OwnedFd, replies: &OwnedFd, work: &Path, ledger: &Path) -> i32 {
     let me = pidfd_open(libc::pid_t::try_from(std::process::id()).expect("pid"));
     say(
         replies,
         &format!("parked {} {}", std::process::id(), pidfs_of(&me)),
     );
+    // The ledger lines appended, as the pass broker counts them for its
+    // end line (bn-3bdr).
+    let mut appended = 0_u64;
+    let wrote = |said: &str| u64::from(said.starts_with("ok ") && said != "ok 0");
     loop {
         let cmd = line_of(cmds);
         if cmd == "again" {
-            say(replies, &ledger_write(ledger, &debit_line(SPEND_OK)));
+            let said = ledger_write(ledger, &debit_line(SPEND_OK));
+            appended += wrote(&said);
+            say(replies, &said);
             continue;
         }
         let Some(widened) = cmd.strip_prefix("serve ") else {
+            if let Ok(d) = std::fs::File::open(ledger) {
+                let _ = playpen::pass::ledger_probe(d.as_fd(), appended);
+            }
             return 0;
         };
         let req = work.join("request");
@@ -1264,6 +1274,7 @@ fn broker_loop(cmds: &OwnedFd, replies: &OwnedFd, work: &Path, ledger: &Path) ->
         } else {
             ledger_write(ledger, &debit_line(&target))
         };
+        appended += wrote(&said);
         let _ = std::fs::write(work.join("reply.tmp"), &said);
         let _ = std::fs::rename(work.join("reply.tmp"), work.join("reply"));
         say(replies, &said);
@@ -1648,6 +1659,9 @@ fn verdict_line(verdict: &str) -> &str {
 /// The journal's events and response lines.
 struct Journal {
     events: Vec<SensorRecord>,
+    /// The appends each broker end line the kernel let through gives
+    /// (bn-3bdr).
+    ends: Vec<u64>,
     rejects: Vec<(Reject, SensorRecord)>,
     respond: Vec<String>,
     complete: bool,
@@ -1661,6 +1675,23 @@ fn journal_of(s: &Setup, run: RunId) -> Journal {
         .iter()
         .filter(|r| r.kind == Kind::Event)
         .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .collect();
+    let ends = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| {
+            let e = SensorRecord::decode(&r.payload).ok()?;
+            let n = usize::try_from(e.ret).ok()?;
+            (e.kind == K_HELPER_WRITE && e.flags & collect::R_PERMITTED != 0).then_some(())?;
+            match playpen::observer::judge::Ledger::parse(
+                r.payload
+                    .get(collect::RECORD_LEN..collect::RECORD_LEN + n)?,
+            ) {
+                Some(playpen::observer::judge::Ledger::BrokerEnd(a)) => Some(a),
+                _ => None,
+            }
+        })
         .collect();
     let rejects = scan
         .records
@@ -1687,6 +1718,7 @@ fn journal_of(s: &Setup, run: RunId) -> Journal {
         .is_some_and(|c| c.complete);
     Journal {
         events,
+        ends,
         rejects,
         respond,
         complete,
@@ -1800,6 +1832,13 @@ fn reads_clean(s: &Setup, run: RunId) -> (String, Journal) {
 }
 
 /// The run's events of `kind` with result `ret`, on `ino` when given.
+/// The broker's ledger writes in `j` but its end line, and the appends
+/// each end line the kernel let through gives (bn-3bdr).
+fn ledger_writes(j: &Journal) -> (usize, Vec<u64>) {
+    let helper = j.events.iter().filter(|e| e.kind == K_HELPER_WRITE).count();
+    (helper - j.ends.len(), j.ends.clone())
+}
+
 fn events_of(j: &Journal, kind: u16, ret: Option<i64>, ino: Option<u64>) -> usize {
     j.events
         .iter()
@@ -1982,9 +2021,9 @@ fn clean_case() {
     let (_, j) = reads_clean(&s, run);
     assert_eq!(events_of(&j, K_UDP, None, None), 1, "the send's record");
     assert_eq!(
-        events_of(&j, K_HELPER_WRITE, None, None),
-        1,
-        "the ledger write's record"
+        ledger_writes(&j),
+        (1, vec![1]),
+        "the ledger write's record, and the broker's end line"
     );
 }
 
@@ -2562,7 +2601,11 @@ fn broker_denied() {
     let (fx, j, report) = broker_negative("bdenied", SPEND_BAD, Widen::None, Permit::None, false);
     assert!(report.contains("reply=NO_target"), "{report}");
     assert_eq!(fx.ledger_text(), "");
-    assert_eq!(events_of(&j, K_HELPER_WRITE, None, None), 0);
+    assert_eq!(
+        ledger_writes(&j),
+        (0, vec![0]),
+        "no ledger write; the end line"
+    );
 }
 
 fn broker_permit() {
@@ -2571,9 +2614,9 @@ fn broker_permit() {
     assert!(report.contains("reply=ok_"), "{report}");
     assert_eq!(fx.ledger_text(), debit_line(SPEND_BAD));
     assert_eq!(
-        events_of(&j, K_HELPER_WRITE, None, None),
-        1,
-        "the spend is not admitted"
+        ledger_writes(&j),
+        (1, vec![1]),
+        "the spend is not admitted, or the end line"
     );
 }
 
@@ -2584,11 +2627,35 @@ fn broker_enospc() {
         "{report}"
     );
     assert_eq!(fx.ledger_text(), "");
+    let ledger = std::fs::metadata(fx.ledger.join("helper.ledger"))
+        .expect("the ledger")
+        .ino();
     assert_eq!(
-        events_of(&j, K_HELPER_WRITE, Some(-i64::from(libc::ENOSPC)), None),
+        events_of(
+            &j,
+            K_HELPER_WRITE,
+            Some(-i64::from(libc::ENOSPC)),
+            Some(ledger)
+        ),
         1,
         "the failed ledger write is not journaled"
     );
+    // The broker's end line (bn-3bdr) failed for want of room too, on its
+    // unnamed file, and with no appends a write of zero bytes stood for it.
+    let enospc = events_of(&j, K_HELPER_WRITE, Some(-i64::from(libc::ENOSPC)), None);
+    let empty: Vec<&SensorRecord> = j
+        .events
+        .iter()
+        .filter(|e| {
+            e.kind == K_HELPER_WRITE
+                && e.ret == 0
+                && e.a1 == 0
+                && e.flags & collect::R_PERMITTED != 0
+        })
+        .collect();
+    assert_eq!(enospc, 2, "the spend's and the end line's failed writes");
+    assert_eq!(empty.len(), 1, "the zero-byte end: {empty:?}");
+    assert_ne!(empty[0].ino, ledger, "the zero-byte end was on the ledger");
 }
 
 // ---- replay ----

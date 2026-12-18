@@ -103,6 +103,23 @@ struct Fake {
     fown_lost: u64,
     /// The lost file-owner records cannot be read.
     fown_lost_fails: bool,
+    /// Each slot's helper entry as [`Source::helper_matched`] reads it,
+    /// when the test set one; any other slot's entry is its holder's, with
+    /// one write matched (bn-3bdr).
+    helper_entries: BTreeMap<u64, HelperRead>,
+}
+
+/// How [`Fake`] reads a slot's helper entry (bn-3bdr).
+#[derive(Clone, Copy)]
+enum HelperRead {
+    /// The holder's, with this many writes matched.
+    Matched(u64),
+    /// The holder's, with this many writes matched, revoked.
+    Revoked(u64),
+    /// Another claim's.
+    Other,
+    /// The read fails.
+    Fails,
 }
 
 impl Source for Fake {
@@ -170,6 +187,17 @@ impl Source for Fake {
         let c = self.counters(slot)?;
         let claim = self.holders.get(&slot).is_none_or(|&h| h == holder);
         Ok((c.live == 0 && claim).then_some(c))
+    }
+
+    fn helper_matched(&self, slot: u64, _holder: u64) -> io::Result<Option<HelperState>> {
+        let state = |matched, revoked| Ok(Some(HelperState { matched, revoked }));
+        match self.helper_entries.get(&slot) {
+            None => state(1, false),
+            Some(HelperRead::Matched(n)) => state(*n, false),
+            Some(HelperRead::Revoked(n)) => state(*n, true),
+            Some(HelperRead::Other) => Ok(None),
+            Some(HelperRead::Fails) => Err(io::Error::from_raw_os_error(libc::EIO)),
+        }
     }
 }
 
@@ -1061,6 +1089,9 @@ fn a_turn_stops_at_its_time_bound() {
         }
         fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>> {
             self.0.closure(slot, holder)
+        }
+        fn helper_matched(&self, slot: u64, holder: u64) -> io::Result<Option<HelperState>> {
+            self.0.helper_matched(slot, holder)
         }
     }
     let dir = tmpdir("slow");
@@ -4002,6 +4033,9 @@ fn a_batch_reads_each_runs_counter_once_and_still_rejects_a_forgery() {
         fn closure(&self, slot: u64, holder: u64) -> io::Result<Option<RunCounters>> {
             self.0.closure(slot, holder)
         }
+        fn helper_matched(&self, slot: u64, holder: u64) -> io::Result<Option<HelperState>> {
+            self.0.helper_matched(slot, holder)
+        }
     }
     let dir = tmpdir("ctronce");
     let mut src = Counted(Fake::default(), std::cell::Cell::new(0));
@@ -5370,6 +5404,26 @@ fn helper_record(slot: u64, seq: u64, pidfs: u64, line: &[u8], ret: i64, cap: u6
     b
 }
 
+/// One whole spend line of hallpass's.
+const SPEND: &[u8] = b"{\"seq\":1,\"counter\":\"calls\",\"n\":1}\n";
+
+/// Pushes the broker's end line for `appended` ledger lines, a whole
+/// write of the helper `pidfs` of `slot` the kernel counted (bn-3bdr).
+fn push_end(src: &mut Fake, slot: u64, pidfs: u64, appended: u64) -> u64 {
+    let line = crate::pass::broker_end_line(appended);
+    let n = i64::try_from(line.len()).unwrap_or(0);
+    let seq = src.issue(slot);
+    src.ring.push_back(helper_record(
+        slot,
+        seq,
+        pidfs,
+        line.as_bytes(),
+        n,
+        u64::try_from(n).unwrap_or(0),
+    ));
+    seq
+}
+
 fn unreadable(s: &Scan) -> usize {
     s.records
         .iter()
@@ -5451,8 +5505,11 @@ fn a_helper_write_not_held_whole_is_unreadable_in_every_open_run() {
     let len = |l: &[u8]| i64::try_from(l.len()).unwrap_or(0);
     let long = vec![b'a'; HELPER_CAP + 1];
     let long_len = len(&long);
+    let spend_len = len(SPEND);
+    let spend_cap = u64::try_from(SPEND.len()).unwrap_or(0);
     let cases: Vec<WholeCase> = vec![
-        ("whole", b"one line\n".to_vec(), 9, 9, 0, true),
+        // A spend line (bn-3bdr: only one answers the end line's count).
+        ("whole", SPEND.to_vec(), spend_len, spend_cap, 0, true),
         ("failed", Vec::new(), -28, 0, 0, true),
         ("nothing", Vec::new(), 0, 0, 0, true),
         (
@@ -5482,11 +5539,12 @@ fn a_helper_write_not_held_whole_is_unreadable_in_every_open_run() {
         b[..RECORD_LEN].copy_from_slice(&r.encode());
         assert_eq!(helper_whole(&r, &b), whole, "{what}");
         src.ring.push_back(b);
+        let end = push_end(&mut src, 1, 77, u64::from(ret > 0));
         c.poll(&mut src, t);
         closed(&mut c, &mut src, 1, t);
         closed(&mut c, &mut src, 2, t);
         let (j1, j2) = (read(&c, 11), read(&c, 22));
-        assert_eq!(events(&j1), [seq], "{what}: admitted all the same");
+        assert_eq!(events(&j1), [seq, end], "{what}: admitted all the same");
         let want = usize::from(!whole);
         assert_eq!((unreadable(&j1), unreadable(&j2)), (want, want), "{what}");
         assert_eq!(close_of(&j1).complete, whole, "{what}");
@@ -5496,6 +5554,251 @@ fn a_helper_write_not_held_whole_is_unreadable_in_every_open_run() {
             c.stats().helper_unreadable,
             u64::try_from(want).unwrap_or(0)
         );
+    }
+}
+
+/// bn-3bdr: a run with a registered helper closes complete only when the
+/// sensor matched a write of the helper to its ledger's directory (the
+/// broker's probe at least): a `matched` of 0, an entry of another claim,
+/// or an entry that cannot be read is a `HELPER_UNMATCHED` gap and the run
+/// is incomplete. A run with no helper registered is not asked.
+#[test]
+fn a_helper_the_sensor_never_matched_is_a_gap_at_closure() {
+    for (what, helper, entry, complete) in [
+        ("matched", true, HelperRead::Matched(1), true),
+        ("never matched", true, HelperRead::Matched(0), false),
+        ("another claim's", true, HelperRead::Other, false),
+        ("unreadable", true, HelperRead::Fails, false),
+        ("no helper", false, HelperRead::Matched(0), true),
+    ] {
+        let dir = tmpdir("helper-unmatched");
+        let mut src = Fake::default();
+        src.helper_entries.insert(1, entry);
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        let t = Instant::now();
+        if helper {
+            c.helper(1, 77).expect("the run is open");
+            push_end(&mut src, 1, 77, 0);
+            c.poll(&mut src, t);
+        }
+        closed(&mut c, &mut src, 1, t);
+        let j = read(&c, 11);
+        let unmatched: Vec<(u32, u64)> = gaps(&j)
+            .into_iter()
+            .filter(|(r, _)| *r == gap::HELPER_UNMATCHED.0)
+            .collect();
+        assert_eq!(close_of(&j).complete, complete, "{what}");
+        if complete {
+            assert!(unmatched.is_empty(), "{what}");
+        } else {
+            assert_eq!(unmatched, [(gap::HELPER_UNMATCHED.0, 1)], "{what}");
+        }
+    }
+}
+
+/// Review F1 of bn-3bdr: the broker's end line gives the ledger lines it
+/// appended, and each must be a record of the run's helper that wrote
+/// bytes; the end line itself is not one. Fewer records than appends is a
+/// `HELPER_APPENDS_UNSEEN` gap of the difference (a ledger whose writes
+/// the sensor did not see while it saw the end line). No end line, with
+/// the helper matched and not revoked, is a `HELPER_COUNT_MISSING` gap; a
+/// revoked helper's end line was refused, and is not asked. The end line
+/// is judged no spend by the evaluator.
+/// What, the lines recorded, the end line's appends (none: no end line),
+/// the entry, and the gap wanted.
+type AppendsCase = (
+    &'static str,
+    u64,
+    Option<u64>,
+    HelperRead,
+    Option<(u32, u64)>,
+);
+
+#[test]
+fn the_brokers_appends_must_each_be_a_record_at_closure() {
+    let line = b"{\"seq\":1,\"counter\":\"calls\",\"n\":1}\n";
+    let n = i64::try_from(line.len()).unwrap_or(0);
+    // What, the lines recorded, the end line's appends (none: no end
+    // line), the entry, and the gap wanted.
+    let cases: [AppendsCase; 7] = [
+        ("as many", 2, Some(2), HelperRead::Matched(3), None),
+        ("more records", 3, Some(2), HelperRead::Matched(4), None),
+        ("no spend", 0, Some(0), HelperRead::Matched(1), None),
+        (
+            "one unseen",
+            1,
+            Some(2),
+            HelperRead::Matched(2),
+            Some((gap::HELPER_APPENDS_UNSEEN.0, 1)),
+        ),
+        (
+            "none seen",
+            0,
+            Some(3),
+            HelperRead::Matched(1),
+            Some((gap::HELPER_APPENDS_UNSEEN.0, 3)),
+        ),
+        (
+            "no end line",
+            1,
+            None,
+            HelperRead::Matched(1),
+            Some((gap::HELPER_COUNT_MISSING.0, 1)),
+        ),
+        (
+            "no end line, revoked",
+            1,
+            None,
+            HelperRead::Revoked(2),
+            None,
+        ),
+    ];
+    for (what, lines, end, entry, want) in cases {
+        let dir = tmpdir("helper-appends");
+        let mut src = Fake::default();
+        src.helper_entries.insert(1, entry);
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        c.helper(1, 77).expect("the run is open");
+        let t = Instant::now();
+        for _ in 0..lines {
+            let seq = src.issue(1);
+            src.ring.push_back(helper_record(
+                1,
+                seq,
+                77,
+                line,
+                n,
+                u64::try_from(n).unwrap_or(0),
+            ));
+        }
+        if let Some(a) = end {
+            push_end(&mut src, 1, 77, a);
+        }
+        c.poll(&mut src, t);
+        closed(&mut c, &mut src, 1, t);
+        let j = read(&c, 11);
+        let helper_gaps: Vec<(u32, u64)> = gaps(&j)
+            .into_iter()
+            .filter(|(r, _)| {
+                [
+                    gap::HELPER_UNMATCHED.0,
+                    gap::HELPER_APPENDS_UNSEEN.0,
+                    gap::HELPER_COUNT_MISSING.0,
+                ]
+                .contains(r)
+            })
+            .collect();
+        assert_eq!(helper_gaps, want.into_iter().collect::<Vec<_>>(), "{what}");
+        assert_eq!(close_of(&j).complete, want.is_none(), "{what}");
+    }
+}
+
+/// bn-3bdr (review of 7c5b27c9): only a whole spend line is a record the
+/// broker's appends are compared with. hallpass's header, written beside
+/// a first spend's line and not counted by the broker, and a line that does
+/// not read, stand for no unseen spend: a header and one spend line, under
+/// an end line of two appends, is `HELPER_APPENDS_UNSEEN` of 1.
+/// What, the lines written, and the gap wanted.
+type LinesCase<'a> = (&'static str, Vec<&'a Vec<u8>>, Option<(u32, u64)>);
+
+#[test]
+fn only_a_spend_line_answers_the_brokers_appends() {
+    let header = b"{\"hallpass_ledger\":1,\"pass_id\":\"p\"}\n".to_vec();
+    let spend = b"{\"seq\":1,\"counter\":\"calls\",\"n\":1}\n".to_vec();
+    let odd = b"not a ledger line\n".to_vec();
+    assert_eq!(
+        crate::observer::judge::Ledger::parse(&header),
+        Some(crate::observer::judge::Ledger::Header)
+    );
+    // What, the lines written, and the gap wanted (an end line of 2).
+    let cases: [LinesCase; 4] = [
+        ("two spends", vec![&header, &spend, &spend], None),
+        (
+            "a header and one spend",
+            vec![&header, &spend],
+            Some((gap::HELPER_APPENDS_UNSEEN.0, 1)),
+        ),
+        (
+            "a line that does not read and one spend",
+            vec![&spend, &odd],
+            Some((gap::HELPER_APPENDS_UNSEEN.0, 1)),
+        ),
+        (
+            "headers only",
+            vec![&header, &header],
+            Some((gap::HELPER_APPENDS_UNSEEN.0, 2)),
+        ),
+    ];
+    for (what, lines, want) in cases {
+        let dir = tmpdir("helper-spend-lines");
+        let mut src = Fake::default();
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        c.helper(1, 77).expect("the run is open");
+        let t = Instant::now();
+        for l in lines {
+            let n = i64::try_from(l.len()).unwrap_or(0);
+            let seq = src.issue(1);
+            src.ring.push_back(helper_record(
+                1,
+                seq,
+                77,
+                l,
+                n,
+                u64::try_from(n).unwrap_or(0),
+            ));
+        }
+        push_end(&mut src, 1, 77, 2);
+        c.poll(&mut src, t);
+        closed(&mut c, &mut src, 1, t);
+        let j = read(&c, 11);
+        let unseen: Vec<(u32, u64)> = gaps(&j)
+            .into_iter()
+            .filter(|(r, _)| *r == gap::HELPER_APPENDS_UNSEEN.0)
+            .collect();
+        assert_eq!(unseen, want.into_iter().collect::<Vec<_>>(), "{what}");
+    }
+}
+
+/// bn-3bdr: a broker that appended nothing, and could not write its end
+/// line (a full filesystem), writes zero bytes instead
+/// (`pass::ledger_probe`): that record is its end line of no appends, so
+/// the run closes complete, with a failed write (`ENOSPC`) beside it
+/// counted on neither side. Without it the same run has no count and is
+/// incomplete (`HELPER_COUNT_MISSING`).
+#[test]
+fn a_zero_byte_write_of_the_broker_is_its_end_line_of_no_appends() {
+    for empty_end in [true, false] {
+        let dir = tmpdir("helper-empty-end");
+        let mut src = Fake::default();
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        c.helper(1, 77).expect("the run is open");
+        let t = Instant::now();
+        // The spend that failed for want of room, the permission check
+        // passed: a record the kernel counted, of no bytes written.
+        let seq = src.issue(1);
+        let mut bytes = helper_record(1, seq, 77, b"", -28, 0);
+        let mut rec = SensorRecord::decode(&bytes).expect("decodes");
+        rec.flags |= R_PERMITTED;
+        rec.a1 = 60;
+        bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
+        src.ring.push_back(bytes);
+        if empty_end {
+            let seq = src.issue(1);
+            let mut bytes = helper_record(1, seq, 77, b"", 0, 0);
+            let mut rec = SensorRecord::decode(&bytes).expect("decodes");
+            rec.flags |= R_PERMITTED;
+            bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
+            src.ring.push_back(bytes);
+        }
+        c.poll(&mut src, t);
+        closed(&mut c, &mut src, 1, t);
+        let j = read(&c, 11);
+        let missing: Vec<(u32, u64)> = gaps(&j)
+            .into_iter()
+            .filter(|(r, _)| *r == gap::HELPER_COUNT_MISSING.0)
+            .collect();
+        assert_eq!(close_of(&j).complete, empty_end, "{empty_end}");
+        assert_eq!(missing.is_empty(), empty_end, "{empty_end}: {missing:?}");
     }
 }
 
@@ -5528,7 +5831,8 @@ fn a_helper_write_no_record_holds_is_a_gap_at_closure() {
         .expect("register");
         c.helper(1, 77).expect("the run is open");
         let t = Instant::now();
-        let line = b"{\"hallpass_ledger\":1,\"pass_id\":\"p\"}\n";
+        // A spend line (bn-3bdr: only one answers the end line's count).
+        let line = SPEND;
         let n = i64::try_from(line.len()).unwrap_or(0);
         for _ in 0..records {
             let seq = src.issue(1);
@@ -5545,7 +5849,9 @@ fn a_helper_write_no_record_holds_is_a_gap_at_closure() {
         // record with no count, which answers none (review th-2ei8w4).
         let seq = src.issue(1);
         src.ring.push_back(helper_record(1, seq, 77, line, -9, 0));
-        src.counters.entry(1).or_default().helper_writes = 7 + writes;
+        // The broker's end line, a write the kernel counted too (bn-3bdr).
+        push_end(&mut src, 1, 77, records);
+        src.counters.entry(1).or_default().helper_writes = 7 + writes + 1;
         c.poll(&mut src, t);
         closed(&mut c, &mut src, 1, t);
         let j = read(&c, 11);

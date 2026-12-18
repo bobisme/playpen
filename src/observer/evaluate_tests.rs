@@ -5149,3 +5149,47 @@ fn the_detector_judges_a_helper_spend_live() {
     let found = d.event(&whole(elsewhere.as_bytes())).expect("a violation");
     assert_eq!(found.decision.rule, Rule::SpendTarget);
 }
+
+/// bn-3bdr (review F4): the collector's helper gaps are named in a
+/// verdict's reasons: 31 `helper-unmatched`, 32 `helper-appends-unseen`,
+/// 33 `helper-count-missing`, beside 30 `helper-unseen`.
+#[test]
+fn the_helper_gap_reasons_have_their_names() {
+    use crate::observer::collect::gap;
+    for (code, name) in [
+        (gap::HELPER_UNSEEN.0, "gap-helper-unseen"),
+        (gap::HELPER_UNMATCHED.0, "gap-helper-unmatched"),
+        (gap::HELPER_APPENDS_UNSEEN.0, "gap-helper-appends-unseen"),
+        (gap::HELPER_COUNT_MISSING.0, "gap-helper-count-missing"),
+    ] {
+        assert_eq!(Reason::Gap(Some(code)).to_string(), name, "{code}");
+    }
+}
+
+/// bn-3bdr: the broker's end line is no spend: it parses as
+/// `BrokerEnd`, and the judge finds no effect in it, under any pass. A
+/// line of another shape, or of another version, is no end line.
+#[test]
+fn the_brokers_end_line_is_no_spend() {
+    let line = crate::pass::broker_end_line(5);
+    assert_eq!(line, "{\"playpen_broker_end\":1,\"appended\":5}\n");
+    assert_eq!(Ledger::parse(line.as_bytes()), Some(Ledger::BrokerEnd(5)));
+    for other in [
+        &b"{\"playpen_broker_end\":2,\"appended\":5}\n"[..],
+        b"{\"playpen_broker_end\":1,\"appended\":5,\"seq\":1}\n",
+        b"{\"playpen_broker_end\":1,\"appended\":-1}\n",
+        b"{\"playpen_broker_end\":1,\"appended\":5}",
+    ] {
+        assert_ne!(
+            Ledger::parse(other),
+            Some(Ledger::BrokerEnd(5)),
+            "{}",
+            String::from_utf8_lossy(other)
+        );
+        assert!(
+            !matches!(Ledger::parse(other), Some(Ledger::BrokerEnd(_))),
+            "{}",
+            String::from_utf8_lossy(other)
+        );
+    }
+}
