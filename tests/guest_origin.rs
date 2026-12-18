@@ -92,9 +92,45 @@ fn in_guest() {
     );
 }
 
-fn load(object: &[u8], name: &str) -> Sensor {
+/// A test's sensor, whose pins are removed when the test drops it, so its
+/// programs detach. Pinned links outlive the `Sensor`: kept, every load
+/// of this target stayed attached, each holding two of the kernel's 38
+/// trampoline links on `__x64_sys_fsync` (its fentry and fexit), and with
+/// one more test a late load failed to attach there with `E2BIG`
+/// (bn-3fix).
+struct Loaded {
+    sensor: Sensor,
+    dir: PathBuf,
+}
+
+impl std::ops::Deref for Loaded {
+    type Target = Sensor;
+    fn deref(&self) -> &Sensor {
+        &self.sensor
+    }
+}
+
+impl std::ops::DerefMut for Loaded {
+    fn deref_mut(&mut self) -> &mut Sensor {
+        &mut self.sensor
+    }
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for e in entries.flatten() {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn load(object: &[u8], name: &str) -> Loaded {
     let dir = PathBuf::from(format!("/sys/fs/bpf/playpen-origin-{name}"));
-    Sensor::load_object(object, &dir).unwrap_or_else(|e| panic!("{e}"))
+    let sensor = Sensor::load_object(object, &dir).unwrap_or_else(|e| panic!("{e}"));
+    Loaded { sensor, dir }
 }
 
 fn set_tcfg(sensor: &mut Sensor, slot: u32, value: u64) {
@@ -1827,6 +1863,182 @@ fn an_enrollment_waits_for_a_closure_in_progress() {
     });
     origins.release(second).unwrap_or_else(|e| panic!("{e}"));
     origins.release(enrolled).unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A task a run's registered helper made holds the run's slot while it
+/// lives (bn-2nnh, docs/sandbox-plan.md 14.35; bn-3fix): with the run's
+/// last task gone (live 0), the closure fence gives no snapshot, the
+/// release is refused with `HelperLive`, and an enrollment that finds the
+/// count above 0 on a slot it could claim is refused with `HelperLive`
+/// and gives the claim back; once the task is freed, all three succeed.
+///
+/// The count is raised through real paths of the shipped sensor: the
+/// test registers a helper for the run (`set_helper`, leader the broker's
+/// pidfs inode), marks the broker (`mark_helper_thread`), and the broker
+/// forks a child, which `task_alloc` counts. Admission's own wait does
+/// not come between, so the fence and the release are reached alone.
+///
+/// A claim is never given back while the count is above 0 (the release
+/// refuses), so for the enrollment's check the test deletes the slot's
+/// claim from the sensor's `runs` map itself. That is the state a
+/// release reaches when a broker of a refused registration, still marked,
+/// forks between the release's read of the count and its delete of the
+/// claim; that race itself is not reproduced.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn a_task_the_helper_made_holds_the_fence_the_release_and_the_next_enrollment() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut sensor = load(playpen::observer::load::SENSOR_OBJECT, "helper-live");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let run = 14_u32;
+    let slot = u64::from(run);
+    let enrolled = closed_enrollment(&origins, slot);
+    let ours = enrolled.origin().pidfs;
+    // The broker: once marked, it forks a child that holds until the test
+    // closes the hold pipe, reports the child's PID, and reaps it.
+    let broker = park(|c| {
+        let child = fork_into(c, 1, || {
+            hold(c);
+            exit0()
+        });
+        say(c, 1, u64::try_from(child).unwrap_or(0));
+        let mut status = 0;
+        // SAFETY: reaping the broker's own child.
+        if unsafe { libc::waitpid(child, &raw mut status, 0) } != child {
+            fail(c, 2);
+        }
+        exit0()
+    });
+    let leader = inode(&broker.pidfd);
+    let root_dir = std::fs::metadata("/").expect("stat /");
+    origins
+        .set_helper(&enrolled, (root_dir.dev(), root_dir.ino()), leader)
+        .unwrap_or_else(|e| panic!("register the helper: {e}"));
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|e| panic!("mark the broker: {e}")),
+        "the broker was marked already"
+    );
+    assert_eq!(origins.counters(slot).expect("counters").helper_live, 0);
+    broker.release();
+    let child = broker.reports(1)[0];
+    assert_eq!(child.0, 1, "{child:?}");
+    // task_alloc ran in the fork, before it returned in the broker.
+    let held = origins.counters(slot).expect("counters");
+    show(&format!(
+        "the broker's child {} made: live {} helper_live {}",
+        child.1, held.live, held.helper_live
+    ));
+    assert_eq!(
+        (held.live, held.helper_live),
+        (0, 1),
+        "the broker's child was not counted: {held:?}"
+    );
+
+    // The fence.
+    let got = origins.closure(&enrolled).expect("closure");
+    show(&format!("closure with the helper's child alive: {got:?}"));
+    assert_eq!(got, None, "the fence closed a run its helper's child holds");
+    let got = origins.closure_of(slot, ours).expect("closure_of");
+    assert_eq!(
+        got, None,
+        "closure_of closed a run its helper's child holds"
+    );
+
+    // The release.
+    let unreleased = origins
+        .release(enrolled)
+        .expect_err("a release while the helper's child lives");
+    show(&format!(
+        "release with the helper's child alive: {unreleased}"
+    ));
+    assert!(
+        matches!(
+            unreleased.error,
+            origin::EnrollError::HelperLive { run: r, tasks: 1 } if r == slot
+        ),
+        "{unreleased}"
+    );
+    let enrolled = unreleased.enrolled;
+    assert_eq!(
+        claim(&sensor, run),
+        Some(ours),
+        "the refused release gave the claim back"
+    );
+
+    // The next enrollment, on a slot whose claim is gone.
+    let next = park(|c| {
+        hold(c);
+        exit0()
+    });
+    let set_claim = |sensor: &mut Sensor, holder: Option<u64>| {
+        let mut runs: HashMap<&mut MapData, u32, u64> =
+            HashMap::try_from(sensor.ebpf_mut().map_mut("runs").expect("runs map")).expect("runs");
+        match holder {
+            Some(h) => runs.insert(&run, &h, 0).expect("write the claim"),
+            None => runs.remove(&run).expect("delete the claim"),
+        }
+    };
+    set_claim(&mut sensor, None);
+    let err = origins
+        .enroll(slot, next.pidfd.as_fd())
+        .expect_err("an enrollment while the helper's child lives");
+    show(&format!("enrollment with the helper's child alive: {err}"));
+    assert!(
+        matches!(err, origin::EnrollError::HelperLive { run: r, tasks: 1 } if r == slot),
+        "{err}"
+    );
+    assert_eq!(
+        claim(&sensor, run),
+        None,
+        "the refused enrollment kept its claim"
+    );
+    assert_eq!(
+        origins.lookup(next.pidfd.as_fd()).expect("look up"),
+        None,
+        "the refused enrollment wrote the root's origin"
+    );
+    let after = origins.counters(slot).expect("counters");
+    assert_eq!(
+        (after.live, after.helper_live),
+        (0, 1),
+        "the refused enrollment changed the counts: {after:?}"
+    );
+    set_claim(&mut sensor, Some(ours));
+    assert_eq!(origins.closure(&enrolled).expect("closure"), None);
+
+    // The child ends: all three succeed.
+    assert_eq!(broker.finish(), 0, "the broker or its child failed");
+    wait_for("the helper's child is uncounted", || {
+        origins.counters(slot).is_ok_and(|c| c.helper_live == 0)
+    });
+    let got = origins.closure(&enrolled).expect("closure");
+    show(&format!("closure once the helper's child is gone: {got:?}"));
+    assert!(
+        got.is_some_and(|c| c.live == 0 && c.helper_live == 0),
+        "{got:?}"
+    );
+    origins
+        .release(enrolled)
+        .unwrap_or_else(|e| panic!("release once the helper's child is gone: {e}"));
+    assert_eq!(claim(&sensor, run), None);
+    let second = origins
+        .enroll(slot, next.pidfd.as_fd())
+        .unwrap_or_else(|e| panic!("enroll once the helper's child is gone: {e}"));
+    assert_eq!(claim(&sensor, run), Some(inode(&next.pidfd)));
+    next.release();
+    assert_eq!(next.finish(), 0);
+    wait_for("the next run's live count reaches 0", || {
+        origins.counters(slot).is_ok_and(|c| c.live == 0)
+    });
+    origins
+        .release(second)
+        .unwrap_or_else(|e| panic!("release the next run: {e}"));
 }
 
 /// In a fork of the process that made `origins`: tries enroll (of `spare`

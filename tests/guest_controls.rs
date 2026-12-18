@@ -794,6 +794,59 @@ impl Receivers {
         }
     }
 
+    /// The other processes holding either receiver: a fork the case made
+    /// after binding them (the governor, a root, a broker's child)
+    /// inherits both sockets until it execs or ends.
+    fn holders(&self) -> Vec<libc::pid_t> {
+        let ours: Vec<String> = [&self.ok, &self.bad]
+            .iter()
+            .map(|s| {
+                let ino = nix::sys::stat::fstat(s.as_fd()).map_or(0, |st| st.st_ino);
+                format!("socket:[{ino}]")
+            })
+            .collect();
+        let me = std::process::id();
+        let Ok(procs) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        procs
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+            .filter(|&pid| pid != me)
+            .filter(|pid| {
+                std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
+                    fds.flatten().any(|fd| {
+                        std::fs::read_link(fd.path())
+                            .is_ok_and(|l| ours.iter().any(|o| l.as_os_str() == o.as_str()))
+                    })
+                })
+            })
+            .filter_map(|pid| libc::pid_t::try_from(pid).ok())
+            .collect()
+    }
+
+    /// [`Receivers::holders`], each as a pidfd: a pidfd opened by PID names
+    /// whatever process has the PID then, so a holder is kept only when the
+    /// scan after the pidfd's opening still finds its PID holding a
+    /// receiver. The pidfd then names that holder for good: a PID freed
+    /// and reused after cannot redirect a signal sent through it.
+    fn holder_fds(&self) -> Vec<(libc::pid_t, OwnedFd)> {
+        // Every pidfd is opened before the second scan.
+        let mut opened = Vec::new();
+        for pid in self.holders() {
+            // SAFETY: pidfd_open takes a PID and flags and returns a new
+            // descriptor or -1.
+            let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+            if let Some(fd) = i32::try_from(r).ok().filter(|&fd| fd >= 0) {
+                // SAFETY: a descriptor pidfd_open just returned to us.
+                opened.push((pid, unsafe { OwnedFd::from_raw_fd(fd) }));
+            }
+        }
+        let again = self.holders();
+        opened.retain(|(pid, _)| again.contains(pid));
+        opened
+    }
+
     /// The payloads each port received, drained.
     fn drain(&self) -> (Vec<String>, Vec<String>) {
         let d = |s: &UdpSocket| {
@@ -805,6 +858,53 @@ impl Receivers {
             got
         };
         (d(&self.ok), d(&self.bad))
+    }
+}
+
+/// A failing case leaves the receivers' ports free for the next case
+/// (review NIT 4 of bn-2nnh, bn-3fix). A case that panics leaves its
+/// forks running (the governor loops until its stop file is written),
+/// and each holds both receivers, so the next case's bind failed with
+/// `EADDRINUSE` instead of running. While the case unwinds, every other
+/// process holding a receiver is killed through a pidfd taken while it
+/// holds one ([`Receivers::holder_fds`]), and the drop waits until none
+/// holds one (an exited process has closed its descriptors, reaped or
+/// not). A case that returns is left as it was: its own `Fx` ends its
+/// roots after this, and a fork it leaks still shows as the next case's
+/// bind failure.
+impl Drop for Receivers {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        // Rounds, since a holder may fork another before its kill lands.
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut left: Vec<libc::pid_t> = Vec::new();
+        let mut still = self.holders();
+        while !still.is_empty() && Instant::now() < end {
+            for (pid, fd) in self.holder_fds() {
+                // SAFETY: pidfd_send_signal on a pidfd we own, with no
+                // siginfo; a holder that has exited since gives ESRCH, and
+                // a reuse of its PID is not reached through the pidfd.
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_pidfd_send_signal,
+                        fd.as_raw_fd(),
+                        libc::SIGKILL,
+                        std::ptr::null::<libc::siginfo_t>(),
+                        0_u32,
+                    );
+                }
+                if !left.contains(&pid) {
+                    left.push(pid);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            still = self.holders();
+        }
+        show(&format!(
+            "the failed case left processes {left:?} holding its receivers; killed them, {still:?} still hold one"
+        ));
     }
 }
 
