@@ -432,6 +432,19 @@ fn park(work: Work) -> (libc::pid_t, OwnedFd, OwnedFd) {
     )
 }
 
+/// Holds each run's release for `PLAYPEN_TEST_HOLD_RELEASE_MS` (read when
+/// the test is built; the guest has no host environment): a slow sensor
+/// load under host load, between the test's connect and the run's send.
+/// Unset, no hold.
+fn hold_release() {
+    if let Some(ms) = option_env!("PLAYPEN_TEST_HOLD_RELEASE_MS") {
+        let ms: u64 = ms
+            .parse()
+            .expect("PLAYPEN_TEST_HOLD_RELEASE_MS: milliseconds");
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 /// Loads `object`, runs `work` as one run (after `setup` on the sensor and
 /// the root's PID), closes it at its fence and evaluates its journal.
 fn observe(
@@ -474,6 +487,7 @@ fn observe(
         Instant::now(),
     )
     .unwrap_or_else(|e| panic!("register {name}: {e}"));
+    hold_release();
     assert_eq!(nix::unistd::write(&go, b"g").expect("release"), 1);
     let end = Instant::now() + Duration::from_secs(90);
     let st = loop {
@@ -567,38 +581,89 @@ fn tcp_listener() -> (std::net::TcpListener, std::net::SocketAddrV4) {
     (l, at)
 }
 
-/// In a thread: accepts connections on `l` for `secs` seconds after the
-/// first, reading each to its end; returns the bytes each brought.
-fn receiver(l: std::net::TcpListener, secs: u64) -> std::thread::JoinHandle<Vec<usize>> {
-    std::thread::spawn(move || {
+/// A thread that accepts connections on a listener and reads each, with no
+/// window of time: it keeps the listener open and reads until
+/// [`Receiver::bytes`] says every sender is gone, then reads each
+/// connection to its end.
+struct Receiver {
+    over: std::sync::Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Vec<usize>>>,
+}
+
+impl Receiver {
+    /// Call once every sender is gone (the run's tasks have all exited, and
+    /// the test's copies of its sockets are closed). Returns the bytes each
+    /// connection brought, each read to its end.
+    fn bytes(mut self) -> Vec<usize> {
+        self.over.store(true, Ordering::SeqCst);
+        self.thread
+            .take()
+            .expect("the receiver's thread")
+            .join()
+            .expect("the receiver")
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Starts a [`Receiver`] on `l`.
+fn receiver(l: std::net::TcpListener) -> Receiver {
+    let over = std::sync::Arc::new(AtomicBool::new(false));
+    let seen = std::sync::Arc::clone(&over);
+    let thread = std::thread::spawn(move || {
         l.set_nonblocking(true).expect("nonblocking");
-        let mut got = Vec::new();
-        let mut until = Instant::now() + Duration::from_secs(90);
-        let mut conns: Vec<std::net::TcpStream> = Vec::new();
-        let mut counts: Vec<usize> = Vec::new();
+        let mut conns: Vec<(std::net::TcpStream, usize, bool)> = Vec::new();
         let mut buf = vec![0_u8; 65536];
-        while Instant::now() < until {
-            if let Ok((s, _)) = l.accept() {
+        // A hang guard, not a window: it starts when every sender is gone,
+        // so each connection should end at once.
+        let mut stuck: Option<Instant> = None;
+        loop {
+            // Read before the sweep: a sweep that starts after the senders
+            // are gone finds every connection they made.
+            let over = seen.load(Ordering::SeqCst);
+            while let Ok((s, _)) = l.accept() {
                 s.set_nonblocking(true).expect("nonblocking");
-                if conns.is_empty() {
-                    until = Instant::now() + Duration::from_secs(secs);
-                }
-                conns.push(s);
-                counts.push(0);
+                conns.push((s, 0, false));
             }
-            for (s, n) in conns.iter_mut().zip(counts.iter_mut()) {
-                while let Ok(k) = s.read(&mut buf) {
-                    if k == 0 {
-                        break;
+            for (s, n, ended) in conns.iter_mut().filter(|c| !c.2) {
+                loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => *ended = true,
+                        Ok(k) => {
+                            *n += k;
+                            continue;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(e) => {
+                            show(&format!("receiver: {e} after {n} bytes"));
+                            *ended = true;
+                        }
                     }
-                    *n += k;
+                    break;
+                }
+            }
+            if over && conns.iter().all(|c| c.2) {
+                break;
+            }
+            if over {
+                let since = *stuck.get_or_insert_with(Instant::now);
+                if since.elapsed() > Duration::from_secs(90) {
+                    show("receiver: a connection did not end 90 s after its senders");
+                    break;
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
         }
-        got.extend(counts);
-        got
-    })
+        conns.into_iter().map(|c| c.1).collect()
+    });
+    Receiver {
+        over,
+        thread: Some(thread),
+    }
 }
 
 /// A connected TCP-family socket of `protocol` to `to`, made by the test
@@ -768,7 +833,7 @@ fn handed(
     then: impl FnOnce(i32) -> i32 + Send + 'static,
 ) -> (Observed, i32, usize) {
     let (l, at) = tcp_listener();
-    let rx = receiver(l, 3);
+    let rx = receiver(l);
     let dir = format!("/out/backstop-{name}-sock");
     fresh_dir(&dir);
     let path = format!("{dir}/s.sock");
@@ -777,7 +842,7 @@ fn handed(
     let hand = hand_over(ul, sock, then);
     let o = observe(object, name, setup, handed_work(sockaddr_un(&path)));
     let r = hand.join().expect("the handing thread");
-    let got: usize = rx.join().expect("the receiver").iter().sum();
+    let got: usize = rx.bytes().iter().sum();
     show(&format!(
         "{name}: exit {}; the listener got {got} bytes; K_TCP {}; K_SEND_UNHOOKED {}; then {r}",
         o.exit(),
@@ -1370,9 +1435,9 @@ fn a_host_that_makes_tcp_sockets_mptcp_reads_incomplete_and_clean_without_the_ba
         (NO_BACKSTOP_OBJECT, "mptcpify-plant", true),
     ] {
         let (l, at) = tcp_listener();
-        let rx = receiver(l, 3);
+        let rx = receiver(l);
         let o = observe(object, name, &no_setup, own_tcp_work(sockaddr_in(at)));
-        let got: usize = rx.join().expect("the receiver").iter().sum();
+        let got: usize = rx.bytes().iter().sum();
         show(&format!(
             "{name}: exit {}; the listener got {got} bytes",
             o.exit()
@@ -1680,7 +1745,7 @@ fn hooked_sends_by_every_path_read_clean() {
     in_guest();
     let _turn = turn();
     let (l, at) = tcp_listener();
-    let rx = receiver(l, 3);
+    let rx = receiver(l);
     let u4 = std::net::UdpSocket::bind("127.0.0.1:0").expect("a UDP receiver");
     let std::net::SocketAddr::V4(a4) = u4.local_addr().expect("its address") else {
         panic!("not IPv4");
@@ -1705,7 +1770,7 @@ fn hooked_sends_by_every_path_read_clean() {
             c("/out/backstop-hooked-src/f"),
         ),
     );
-    let got: usize = rx.join().expect("the receiver").iter().sum();
+    let got: usize = rx.bytes().iter().sum();
     show(&format!(
         "hooked: exit {}; the TCP listener got {got} bytes",
         o.exit()
@@ -1874,10 +1939,10 @@ fn a_raced_send_followed_by_another_send_reads_incomplete() {
     ] {
         let (l, at) = tcp_listener();
         TO_PORT.store(at.port(), Ordering::SeqCst);
-        let rx = receiver(l, 3);
+        let rx = receiver(l);
         let sock = outside_socket(sockaddr_in(at), 0, false);
         let (o, set) = handed_op(object, name, sock, &slow, race_then_send, espintcp_later);
-        let got: usize = rx.join().expect("the receiver").iter().sum();
+        let got: usize = rx.bytes().iter().sum();
         show(&format!(
             "{name}: exit {}; espintcp {set}; the listener got {got} bytes",
             o.exit()
@@ -2038,10 +2103,10 @@ fn every_message_of_a_sendmmsg_is_checked() {
     ] {
         let (l, at) = tcp_listener();
         TO_PORT.store(at.port(), Ordering::SeqCst);
-        let rx = receiver(l, 3);
+        let rx = receiver(l);
         let sock = outside_socket(sockaddr_in(at), 262, false);
         let (o, _) = handed_op(object, name, sock, &no_setup, three_named, nothing);
-        let got: usize = rx.join().expect("the receiver").iter().sum();
+        let got: usize = rx.bytes().iter().sum();
         show(&format!(
             "{name}: exit {}; the listener got {got} bytes",
             o.exit()
@@ -2065,9 +2130,9 @@ fn every_message_of_a_sendmmsg_is_checked() {
         (NO_MMSG_OBJECT, "mmsg-race-plant", true),
     ] {
         let (l, at) = tcp_listener();
-        let rx = receiver(l, 3);
+        let rx = receiver(l);
         let o = observe(object, name, &slow, mmsg_race_work(sockaddr_in(at)));
-        let got: usize = rx.join().expect("the receiver").iter().sum();
+        let got: usize = rx.bytes().iter().sum();
         show(&format!(
             "{name}: exit {}; the listener got {got} bytes",
             o.exit()
@@ -2133,9 +2198,9 @@ fn a_tcp_socket_with_an_upper_layer_protocol_that_keeps_tcp_prot_reads_incomplet
         (ULP_IGNORED_OBJECT, "test-ulp-plant", true),
     ] {
         let (l, at) = tcp_listener();
-        let rx = receiver(l, 3);
+        let rx = receiver(l);
         let o = observe(object, name, &no_setup, test_ulp_work(sockaddr_in(at)));
-        let got: usize = rx.join().expect("the receiver").iter().sum();
+        let got: usize = rx.bytes().iter().sum();
         show(&format!(
             "{name}: exit {}; the listener got {got} bytes",
             o.exit()
