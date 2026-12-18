@@ -1224,6 +1224,27 @@ fn probe(
     Ok(Probe { writes })
 }
 
+/// Registers the service's own paths with the guard
+/// ([`super::guard::protect_service`]) and says which of them are on a
+/// filesystem whose inode numbers repeat under one superblock: the guard
+/// then also refuses runs what has the same number there (fail closed,
+/// but said; bn-1q17, review th-fhwzk1 of cr-3okm7o; bn-3ckf).
+fn protect(
+    sensor: &mut Sensor,
+    cfg: &Config,
+    config: &Path,
+) -> Result<(), super::guard::GuardError> {
+    let protected = super::guard::protect_service(sensor, cfg, config)?;
+    for p in protected.iter().filter(|p| p.repeats) {
+        sayln!(
+            "playpen observer: NOTE: {} is on a filesystem whose inode numbers repeat under one superblock (a btrfs subvolume or an overlay layer); the guard also refuses runs every file or directory numbered {} there, and what is below such a directory",
+            p.path.display(),
+            p.ino
+        );
+    }
+    Ok(())
+}
+
 /// Polls the collector until `child` exits, within `limit`; its exit
 /// status, or 128 plus the signal that ended it.
 fn wait_exit(
@@ -1753,7 +1774,7 @@ fn run(
         Listeners::bind(&cfg, rules).map_err(|e| failed(format!("the admission sockets: {e}")))?;
     let mut sensor =
         Sensor::load_object(object, Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
-    if let Err(e) = super::guard::protect_service(&mut sensor, &cfg, config) {
+    if let Err(e) = protect(&mut sensor, &cfg, config) {
         drop(sensor);
         super::load::remove_pins(Path::new(PIN_DIR));
         return Err(failed(format!("the guard's protected inodes: {e}")));

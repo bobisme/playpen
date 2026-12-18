@@ -197,7 +197,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 63] = [
+const CASES: [(&str, Case); 64] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -446,6 +446,10 @@ const CASES: [(&str, Case); 63] = [
     (
         "broker_a_spend_on_btrfs_is_seen_and_revoked",
         helper_btrfs_case,
+    ),
+    (
+        "broker_a_run_whose_broker_socket_is_on_btrfs_is_refused",
+        broker_socket_btrfs_case,
     ),
 ];
 
@@ -8310,6 +8314,17 @@ fn broker_run(
     files: &BrokerFiles,
     requests: &[String],
 ) -> (i32, serde_json::Value, Vec<serde_json::Value>) {
+    broker_run_env(s, name, files, requests, &[])
+}
+
+/// [`broker_run`] with more environment for the launcher.
+fn broker_run_env(
+    s: &Setup,
+    name: &str,
+    files: &BrokerFiles,
+    requests: &[String],
+    more: &[(&'static str, &'static str)],
+) -> (i32, serde_json::Value, Vec<serde_json::Value>) {
     let rep = s.op().join(format!("{name}.json"));
     let out = s.dir.join(format!("{name}.stdout"));
     let err = s.dir.join(format!("{name}.stderr"));
@@ -8337,7 +8352,9 @@ fn broker_run(
         &command,
         Io {
             stdout_file: Some(out.clone()),
-            env: vec![("XDG_STATE_HOME", state)],
+            env: std::iter::once(("XDG_STATE_HOME", state))
+                .chain(more.iter().copied())
+                .collect(),
             network: true,
             ..Io::default()
         },
@@ -9268,6 +9285,54 @@ fn helper_btrfs_case() {
             .any(|l| l.starts_with("revoke ") && l.ends_with(" reason=ledger-unmatched")),
         "{steps:#?}"
     );
+}
+
+/// bn-1q17: the pass broker's run socket on btrfs. With no runtime
+/// directory the launcher makes the broker's directory in the temporary
+/// one, here a btrfs subvolume, where `st_dev` is the subvolume's own
+/// device and never the superblock's, which the sensor names the socket
+/// by. The command would connect to the broker, granted by the socket's
+/// identity (`observed::socket_grant`). Granted by `st_dev`, that grant
+/// matched nothing; granted by the superblock's device, it would also grant
+/// the same-numbered socket of every other subvolume (review th-3zfmja of
+/// cr-3okm7o). So the launcher refuses the run: nothing runs, and it says
+/// why and to set `XDG_RUNTIME_DIR` to a directory on tmpfs.
+fn broker_socket_btrfs_case() {
+    net_up();
+    let at = guest_btrfs("bsock");
+    let tmp = btrfs_subvolume(&at, "tmp");
+    make_dir(&tmp, OPERATOR, 0o700);
+    let f = std::fs::File::open(&tmp).expect("open");
+    let sb = playpen::observer::journal::sensor_device(f.as_fd()).expect("its superblock");
+    let st_dev = f.metadata().expect("fstat").dev();
+    show(&format!("bsock: st_dev {st_dev:#x}, superblock {sb:#x}"));
+    assert_ne!(st_dev, sb, "btrfs gave the superblock's device");
+    let tmp_env: &'static str = Box::leak(tmp.to_str().expect("path").to_owned().into_boxed_str());
+    let s = Setup::new("bsock");
+    let svc = start(&s);
+    let files = broker_files(&s, "bsock");
+    let requests = vec![serde_json::json!({"op": "hello"}).to_string()];
+    let (code, r, replies) = broker_run_env(&s, "bsock", &files, &requests, &[("TMPDIR", tmp_env)]);
+    show(&format!(
+        "bsock: exit {code}; outcome {}; message {}; replies {replies:?}",
+        r["outcome"], r["message"]
+    ));
+    assert_ne!(
+        code,
+        0,
+        "the run was not refused; service: {}",
+        svc.stderr()
+    );
+    assert!(replies.is_empty(), "the command ran: {replies:#?}");
+    assert_ne!(r["native"]["observer"]["verdict"], "clean", "{r}");
+    let msg = r["message"].as_str().unwrap_or_default();
+    for want in [
+        "the pass broker's socket",
+        "inode numbers repeat under one superblock",
+        "set XDG_RUNTIME_DIR to a directory on tmpfs",
+    ] {
+        assert!(msg.contains(want), "{want:?} not in {msg:?}");
+    }
 }
 
 /// A new btrfs of 160 MiB in a sparse image on the guest's `/tmp`, mounted

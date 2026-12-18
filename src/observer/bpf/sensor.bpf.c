@@ -3410,10 +3410,10 @@ int BPF_PROG(task_free, struct task_struct *task)
 //   path_symlink, path_rmdir: an open, unlink, rename, truncate or link of a protected inode or of
 //   anything below a protected directory, and a new entry (a file made by open with O_CREAT or
 //   mknod, a directory, a symbolic link) or an rmdir there. The service registers the inodes in
-//   guard_inodes at start, by device (as stat gives it) and number: its configuration, its state,
-//   journal, probe, reports, status and runtime directories, the pin directory and its own
-//   cgroup's directory (src/observer/guard.rs). A dentry is protected when it or one of its first
-//   GUARD_DEPTH ancestors, up to its mount's root, is registered.
+//   guard_inodes at start, by superblock device (sb_dev, not st_dev) and number: its
+//   configuration, its state, journal, probe, reports, status and runtime directories, the pin
+//   directory and its own cgroup's directory (src/observer/guard.rs). A dentry is protected
+//   when it or one of its first GUARD_DEPTH ancestors, up to its mount's root, is registered.
 // - lsm/file_truncate, file_permission, mmap_file: an ftruncate, a read or write (also fallocate,
 //   copy_file_range, splice and sendfile, which check MAY_WRITE or MAY_READ through
 //   file_permission) or an mmap through a descriptor of a protected inode, or of anything below a
@@ -3475,7 +3475,7 @@ enum {
 #define GUARD_DEPTH 16 // ancestors of a dentry looked up in guard_inodes
 
 struct guard_key {
-	u64 dev, ino; // dev as stat(2) gives it (sb_dev)
+	u64 dev, ino; // the superblock's device (sb_dev), not st_dev, which differs on btrfs (bn-1q17)
 };
 
 struct {

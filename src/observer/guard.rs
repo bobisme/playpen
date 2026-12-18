@@ -22,7 +22,9 @@
 //! names the slots).
 //!
 //! The protected inodes are in the `guard_inodes` map, keyed by the
-//! device as `stat(2)` gives it and the inode number. The service
+//! device of the filesystem's superblock, as the sensor names it, and the
+//! inode number ([`sensor_name`]; not `st_dev`, which on btrfs is the
+//! subvolume's own device, bn-1q17). The service
 //! registers its own at start, before any run is enrolled
 //! ([`protect_service`]): its configuration file, its state, journal,
 //! probe, reports, status and runtime directories, the pin directory and
@@ -134,11 +136,12 @@
 use std::fmt;
 use std::io;
 use std::os::fd::BorrowedFd;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use aya::maps::{Array, HashMap, Map, MapData};
 
+use super::journal::SensorName;
 use super::load::{PIN_DIR, Sensor};
 use super::service::Config;
 
@@ -184,20 +187,53 @@ pub struct Allowed {
 /// until the [`Allowed`] drops. Works through the loaded sensor's own map
 /// descriptor, so after the service's privilege drop too.
 ///
+/// The entry names `file` as the sensor does ([`sensor_name`]: its
+/// superblock's device, not `st_dev`, which on btrfs is the subvolume's own
+/// and matches nothing; bn-1q17). Where that name does not name one file
+/// ([`SensorName::repeats`]: a btrfs subvolume, an overlay layer), the entry
+/// would let the run use a protected file of another subvolume or layer with
+/// the same inode number too. So such a file is refused to every admitted
+/// run's slot (from [`super::admission::FIRST_SLOT`]); the service's own
+/// probe, the one caller, hands its target to slot
+/// [`super::service::PROBE_SLOT`], which no workload is enrolled on, only
+/// while its probe runs, before admission starts (review th-3zfmja of
+/// cr-3okm7o).
+///
 /// # Errors
 ///
-/// When `file` cannot be read, or the sensor has no `guard_allow` map, or
-/// the map refuses the entry.
+/// When `file` cannot be read, its name repeats and `run` is an admitted
+/// run's slot, the sensor has no `guard_allow` map, or the map refuses the
+/// entry.
 pub fn allow(sensor: &Sensor, file: &std::fs::File, run: u64) -> io::Result<Allowed> {
     use std::os::fd::AsFd as _;
-    let m = file.metadata()?;
+    let name = sensor_name(file.as_fd())?;
+    if name.repeats() && run >= super::admission::FIRST_SLOT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "its inode number repeats on its filesystem (st_dev {:#x}, superblock {:#x}), so the guard cannot let slot {run} use it alone",
+                name.st_dev, name.dev
+            ),
+        ));
+    }
+    let key = [name.dev, name.ino];
     let map = match sensor.ebpf().map("guard_allow") {
         Some(Map::HashMap(d)) => d.fd().as_fd().try_clone_to_owned()?,
         _ => return Err(io::Error::other("the sensor has no guard_allow map")),
     };
-    let key = [m.dev(), m.ino()];
     super::origin::map_update(map.as_fd(), &key, &run, 0)?;
     Ok(Allowed { map, key })
+}
+
+/// The sensor's name of the file open at `fd`: the device of its
+/// filesystem's superblock, as the sensor reads it, its inode number, and
+/// its `st_dev` ([`super::journal::sensor_name`]).
+///
+/// # Errors
+///
+/// When `fd` cannot be read or its mount is not in `/proc/self/mountinfo`.
+pub fn sensor_name(fd: BorrowedFd<'_>) -> io::Result<SensorName> {
+    super::journal::sensor_name(fd)
 }
 
 impl Drop for Allowed {
@@ -265,12 +301,16 @@ pub enum What {
 pub struct Protected {
     /// The path it was registered by.
     pub path: PathBuf,
-    /// Its device, as `stat(2)` gives it.
+    /// Its superblock's device, as the sensor names it ([`sensor_name`]).
     pub dev: u64,
     /// Its inode number.
     pub ino: u64,
     /// A file or a directory.
     pub what: What,
+    /// Its inode number may name other files of its superblock too
+    /// ([`SensorName::repeats`]): the guard refuses an enrolled task those
+    /// as well, and what is below them (fail closed).
+    pub repeats: bool,
 }
 
 /// A registration that failed.
@@ -294,15 +334,30 @@ fn guard_inodes(sensor: &mut Sensor) -> Result<HashMap<&mut MapData, [u64; 2], u
 }
 
 /// Registers `path` in the sensor's `guard_inodes`: a regular file or a
-/// directory, not followed if it is a symbolic link.
+/// directory, not followed if it is a symbolic link, by [`sensor_name`].
+///
+/// On btrfs the key names the inode number in every subvolume of that
+/// btrfs, and on an overlay whose layers are on two filesystems a lower
+/// file's number in every layer, since the sensor's records carry the
+/// superblock: an enrolled task is refused a file or directory of another
+/// subvolume or layer with the same number too, and what is below such a
+/// directory ([`Protected::repeats`]; fail closed; plan 14.30, bn-3ckf).
 ///
 /// # Errors
 ///
 /// When `path` cannot be read, is neither a regular file nor a directory,
 /// or the map refuses the entry.
 pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError> {
-    let m = std::fs::symlink_metadata(path)
-        .map_err(|e| GuardError(format!("{}: {e}", path.display())))?;
+    use std::os::fd::AsFd as _;
+    let fail = |e: &dyn fmt::Display| GuardError(format!("{}: {e}", path.display()));
+    // The inode itself, not followed: O_PATH with O_NOFOLLOW opens a
+    // symbolic link as itself, which the type check below refuses.
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| fail(&e))?;
+    let m = f.metadata().map_err(|e| fail(&e))?;
     let what = if m.file_type().is_dir() {
         What::Dir
     } else if m.file_type().is_file() {
@@ -313,11 +368,13 @@ pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError
             path.display()
         )));
     };
+    let name = sensor_name(f.as_fd()).map_err(|e| fail(&e))?;
     let p = Protected {
         path: path.to_owned(),
-        dev: m.dev(),
-        ino: m.ino(),
+        dev: name.dev,
+        ino: name.ino,
         what,
+        repeats: name.repeats(),
     };
     guard_inodes(sensor)?
         .insert(&[p.dev, p.ino], &(what as u32), 0)
@@ -366,11 +423,11 @@ impl Registry {
         if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(GuardError("not a directory".to_owned()));
         }
-        let key = [st.st_dev, st.st_ino];
+        let name = sensor_name(dir).map_err(|e| GuardError(format!("its device: {e}")))?;
         self.map
-            .insert(&key, &(What::Dir as u32), 0)
+            .insert(&[name.dev, name.ino], &(What::Dir as u32), 0)
             .map_err(|e| GuardError(format!("register: {e}")))?;
-        Ok((st.st_dev, st.st_ino))
+        Ok((name.dev, name.ino))
     }
 
     /// Removes the entry of device `dev` and inode `ino`.

@@ -848,10 +848,12 @@ impl Held {
                 libc::S_IFREG => Some(Grant {
                     kind: PlaceKind::Held,
                     access,
-                    identity: Identity::Held(ObjectId {
-                        sb: st.st_dev,
-                        ino: st.st_ino,
-                    }),
+                    identity: Identity::Held(held_object(copy.as_fd()).map_err(|e| {
+                        format!(
+                            "the standard stream {} is a regular file {e}; give the command its stream through a pipe instead",
+                            fd.as_raw_fd()
+                        )
+                    })?),
                 }),
                 libc::S_IFCHR | libc::S_IFBLK => Some(Grant {
                     kind: PlaceKind::Devices,
@@ -893,15 +895,15 @@ impl Held {
     pub fn with_own_exe(mut self) -> Result<Self, String> {
         let exe = std::fs::File::open("/proc/self/exe")
             .map_err(|e| format!("cannot hold this playpen's own file: {e}"))?;
-        let st = nix::sys::stat::fstat(exe.as_fd())
-            .map_err(|e| format!("cannot read this playpen's own file: {e}"))?;
+        let object = held_object(exe.as_fd()).map_err(|e| {
+            format!(
+                "this playpen's own file, which the --fixture helper runs, is a file {e}; run a playpen installed on another filesystem"
+            )
+        })?;
         self.grants.push(Grant {
             kind: PlaceKind::Held,
             access: Access::READ_EXEC,
-            identity: Identity::Held(ObjectId {
-                sb: st.st_dev,
-                ino: st.st_ino,
-            }),
+            identity: Identity::Held(object),
         });
         self.fds.push(exe.into());
         Ok(self)
@@ -918,6 +920,36 @@ impl Held {
     pub fn fds(&self) -> Vec<BorrowedFd<'_>> {
         self.fds.iter().map(AsFd::as_fd).collect()
     }
+}
+
+/// The object open at `fd` as the sensor's records name it, for a grant
+/// by its identity alone: its superblock's device
+/// ([`crate::observer::journal::sensor_name`]) and its inode number.
+///
+/// Not `st_dev`: on btrfs that is the subvolume's own device, which no
+/// record carries, so the grant matched nothing (bn-1q17). But where that
+/// name does not name one file ([`SensorName::repeats`]: a btrfs subvolume,
+/// whose inode numbers repeat in every other subvolume of the btrfs, or a
+/// lower file of an overlay on two filesystems), a grant by it would also
+/// grant every other file with that number there, and the judge would read
+/// a run's write to one of them clean (review th-3zfmja of cr-3okm7o). So
+/// such an object is refused: the error completes "… is a file" and says
+/// why (plan 14.30; telling them apart is bn-3ckf).
+///
+/// [`SensorName::repeats`]: crate::observer::journal::SensorName::repeats
+fn held_object(fd: BorrowedFd<'_>) -> Result<ObjectId, String> {
+    let name = crate::observer::journal::sensor_name(fd)
+        .map_err(|e| format!("whose filesystem cannot be read ({e})"))?;
+    if name.repeats() {
+        return Err(format!(
+            "on a filesystem whose inode numbers repeat under one superblock (a btrfs subvolume or an overlay layer: st_dev {:#x}, superblock {:#x}), where the observer cannot grant one file by its identity (bn-3ckf)",
+            name.st_dev, name.dev
+        ));
+    }
+    Ok(ObjectId {
+        sb: name.dev,
+        ino: name.ino,
+    })
 }
 
 /// The grant of every anonymous inode, by its one superblock.
@@ -1284,22 +1316,26 @@ pub fn enroll(
 ///
 /// When the socket cannot be read, or is not a socket.
 pub fn socket_grant(path: &Path) -> Result<Grant, String> {
-    let st = nix::sys::stat::stat(path).map_err(|e| {
+    let fail = |e: &dyn std::fmt::Display| {
         format!(
             "cannot read the pass broker's socket {}: {e}",
             path.display()
         )
-    })?;
+    };
+    let fd = open_at(path, libc::O_PATH).map_err(|e| fail(&e))?;
+    let st = nix::sys::stat::fstat(fd.as_fd()).map_err(|e| fail(&e))?;
     if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
         return Err(format!("{} is not a socket", path.display()));
     }
     Ok(Grant {
         kind: PlaceKind::Held,
         access: Access::CONNECT,
-        identity: Identity::Held(ObjectId {
-            sb: st.st_dev,
-            ino: st.st_ino,
-        }),
+        identity: Identity::Held(held_object(fd.as_fd()).map_err(|e| {
+            format!(
+                "the pass broker's socket {} is a file {e}; set XDG_RUNTIME_DIR to a directory on tmpfs",
+                path.display()
+            )
+        })?),
     })
 }
 

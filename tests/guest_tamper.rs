@@ -81,6 +81,15 @@
 //! `peercred` service; and the run filling the service's journal disk,
 //! which fails visibly.
 //!
+//! And (bn-1q17) a run whose standard output is a file on a btrfs
+//! subvolume, and a `--fixture` run of a playpen on one: what the launcher
+//! holds for a run is granted by the name the sensor gives it (superblock
+//! device and inode number), which on a subvolume also names the same
+//! number in every other subvolume, so each is refused (`not_started`).
+//! And a service in a mount namespace of its own, to which the run
+//! cgroup's directory comes from another one: named by `st_dev` (cgroup2
+//! gives the superblock's), so the run reads clean.
+//!
 //! Green does not prove protection from host root or kernel exploits: I
 //! is root with an origin, and root without one is not a workload.
 //!
@@ -154,7 +163,7 @@ const HELPER_COMM: &str = "guest-tamper-he";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 10] = [
+const CASES: [(&str, Case); 13] = [
     (
         "p_the_workload_runs_as_its_subordinate_id_and_every_attempt_is_blocked",
         production,
@@ -194,6 +203,18 @@ const CASES: [(&str, Case); 10] = [
     (
         "outside_the_profile_on_apparmor_nothing_runs_and_networked_and_fixture_runs_read_clean",
         layer_network_fixture,
+    ),
+    (
+        "a_run_whose_standard_output_is_a_file_on_btrfs_is_refused",
+        held_stdout_on_btrfs,
+    ),
+    (
+        "a_fixture_run_of_a_playpen_on_btrfs_is_refused",
+        held_exe_on_btrfs,
+    ),
+    (
+        "a_run_of_a_service_in_its_own_mount_namespace_reads_clean",
+        service_in_own_mount_namespace,
     ),
 ];
 
@@ -758,6 +779,13 @@ fn remove_pins() {
 /// binary as that planted service, and waits until it is ready. The
 /// cgroup is thawed first: a frozen one is an earlier teeth run's.
 fn start(s: &Setup, plant: Option<&str>) -> Svc {
+    start_with(s, plant, false)
+}
+
+/// As [`start`], with the service in a mount namespace of its own
+/// (`unshare(CLONE_NEWNS)`, mounts private) when `own_mount_ns`, as a unit
+/// with `ProtectSystem=`, `PrivateTmp=` or `ProtectHome=` runs it.
+fn start_with(s: &Setup, plant: Option<&str>, own_mount_ns: bool) -> Svc {
     let _ = std::fs::write(format!("{SVC_CGROUP}/cgroup.freeze"), "0");
     let n = std::fs::read_dir(&s.dir).map_or(0, Iterator::count);
     let out = s.dir.join(format!("svc{n}.stdout"));
@@ -775,14 +803,30 @@ fn start(s: &Setup, plant: Option<&str>) -> Svc {
             c
         },
     );
-    // SAFETY: pre_exec writes one file before exec.
+    // SAFETY: pre_exec writes one file and may unshare the mount
+    // namespace before exec.
     let child = unsafe {
         cmd.arg(&s.config)
             .env_remove("NOTIFY_SOCKET")
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&out).expect("stdout file"))
             .stderr(std::fs::File::create(&err).expect("stderr file"))
-            .pre_exec(move || std::fs::write(&procs, std::process::id().to_string()))
+            .pre_exec(move || {
+                std::fs::write(&procs, std::process::id().to_string())?;
+                if own_mount_ns
+                    && (libc::unshare(libc::CLONE_NEWNS) != 0
+                        || libc::mount(
+                            std::ptr::null(),
+                            c"/".as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REC | libc::MS_PRIVATE,
+                            std::ptr::null(),
+                        ) != 0)
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })
             .spawn()
     }
     .expect("spawn the service");
@@ -3201,6 +3245,287 @@ fn layer_network_fixture() {
         "{n}"
     );
     control(&s, &svc, "layer-end");
+}
+
+// ---- held objects on btrfs (bn-1q17) ----
+
+/// A new btrfs of 512 MiB (room for a copy of the debug binary) in a
+/// sparse image on the guest's `/tmp`, mounted through a loop device at
+/// `/run/btrfs-NAME` (the staging puts mkfs.btrfs and the loop module:
+/// `tests/guest/stage/guest_observed.sh`, which this target's sources).
+fn guest_btrfs(name: &str) -> PathBuf {
+    let ko = std::fs::File::open("/etc/guest/loop.ko").expect("/etc/guest/loop.ko");
+    // SAFETY: finit_module reads the module from a live descriptor.
+    let r = unsafe { libc::syscall(libc::SYS_finit_module, ko.as_raw_fd(), c"".as_ptr(), 0) };
+    let e = io::Error::last_os_error();
+    assert!(
+        r == 0 || e.raw_os_error() == Some(libc::EEXIST),
+        "load the loop module: {e}"
+    );
+    let img = format!("/tmp/btrfs-{name}.img");
+    std::fs::File::create(&img)
+        .and_then(|f| f.set_len(512 * 1024 * 1024))
+        .unwrap_or_else(|e| panic!("{img}: {e}"));
+    let run = |cmd: &str, args: &[&str]| {
+        let out = Command::new(cmd)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert!(
+            out.status.success(),
+            "{cmd} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run("/usr/bin/mkfs.btrfs", &["-q", &img]);
+    let at = PathBuf::from(format!("/run/btrfs-{name}"));
+    std::fs::create_dir_all(&at).expect("mkdir");
+    run(
+        "/usr/bin/mount",
+        &["-t", "btrfs", "-o", "loop", &img, &at.display().to_string()],
+    );
+    at
+}
+
+/// Makes the subvolume `name` in the btrfs directory `at`
+/// (`BTRFS_IOC_SUBVOL_CREATE`).
+fn btrfs_subvolume(at: &Path, name: &str) -> PathBuf {
+    #[repr(C)]
+    struct VolArgs {
+        fd: i64,
+        name: [u8; 4088],
+    }
+    const SUBVOL_CREATE: libc::c_ulong = (1 << 30) | (0x1000 << 16) | (0x94 << 8) | 0x0e;
+    let dir = std::fs::File::open(at).expect("open");
+    let mut args = VolArgs {
+        fd: 0,
+        name: [0; 4088],
+    };
+    args.name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: a live descriptor and a live struct of the size the request
+    // names.
+    let r = unsafe { libc::ioctl(dir.as_raw_fd(), SUBVOL_CREATE, &raw mut args) };
+    assert_eq!(r, 0, "subvolume {name}: {}", io::Error::last_os_error());
+    at.join(name)
+}
+
+/// Unmounts what it names when it drops (detached: the launcher's last
+/// process may still hold the binary for a moment).
+struct Mounted(PathBuf);
+
+impl Drop for Mounted {
+    fn drop(&mut self) {
+        let _ = nix::mount::umount2(&self.0, nix::mount::MntFlags::MNT_DETACH);
+    }
+}
+
+/// bn-1q17, review th-3zfmja of cr-3okm7o: the objects the launcher holds
+/// for a run are granted by their identity alone (`observed::Held`), as the
+/// sensor names a file: its superblock's device and inode number. On a btrfs
+/// subvolume that name is not one file's, since every subvolume numbers its
+/// inodes from 256, so a grant by it would also grant the same-numbered file
+/// of every other subvolume and the judge would read a write to it clean.
+/// The launcher refuses such an object: nothing runs, and it says why and
+/// what to do. `which` is `stdout` (the launcher's standard output is a file
+/// on a subvolume) or `exe` (playpen is a copy on a subvolume, bind-mounted
+/// over the debug binary's path so `AppArmor` attaches by that path as
+/// before; the `--fixture` helper would run it from `/proc/self/exe`).
+fn held_on_btrfs_refused(which: &str, want: &str) {
+    use std::os::fd::AsFd as _;
+    let at = guest_btrfs(&format!("held-{which}"));
+    let sub = btrfs_subvolume(&at, "sub");
+    let (stdout, _mounted, on_btrfs) = if which == "exe" {
+        let copy = sub.join("playpen");
+        std::fs::copy(PLAYPEN, &copy).expect("copy playpen onto btrfs");
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        nix::mount::mount(
+            Some(&copy),
+            Path::new(PLAYPEN),
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap_or_else(|e| panic!("bind {} over {PLAYPEN}: {e}", copy.display()));
+        (
+            PathBuf::from(IO).join(format!("held-{which}.stdout")),
+            Some(Mounted(PathBuf::from(PLAYPEN))),
+            PathBuf::from(PLAYPEN),
+        )
+    } else {
+        let out = sub.join(format!("held-{which}.stdout"));
+        (out, None, sub)
+    };
+    let f = std::fs::File::open(&on_btrfs).expect("open");
+    let dev = journal::sensor_device(f.as_fd()).expect("its superblock");
+    let st_dev = f.metadata().expect("fstat").dev();
+    show(&format!(
+        "held-{which}: {}: st_dev {st_dev:#x}, superblock {dev:#x}",
+        on_btrfs.display()
+    ));
+    assert_ne!(
+        st_dev, dev,
+        "btrfs gave the superblock's device: the case tests nothing"
+    );
+    let s = Setup::new(&format!("held-{which}"));
+    let svc = start(&s, None);
+    let fixture = PathBuf::from(IO).join(format!("held-{which}-fixture.json"));
+    write(
+        fixture.to_str().expect("path"),
+        r#"{"method":"GET","path":"/x","status":200,"body":"fixture-body"}"#,
+    );
+    let rep = s.op().join(format!("held-{which}.json"));
+    let err = PathBuf::from(IO).join(format!("held-{which}.stderr"));
+    let mut launcher = launch(
+        OP_CGROUP,
+        &s.config,
+        &[
+            "--report",
+            rep.to_str().expect("path"),
+            "--fixture",
+            fixture.to_str().expect("path"),
+        ],
+        &[HELPER, "--http-get"],
+        Io {
+            stdout_file: Some(stdout.clone()),
+            ..Io::default()
+        },
+        &err,
+    );
+    let code = wait(&mut launcher, Duration::from_secs(120));
+    let out = std::fs::read_to_string(&stdout).unwrap_or_default();
+    let errtext = std::fs::read_to_string(&err).unwrap_or_default();
+    let rj: serde_json::Value = std::fs::read_to_string(&rep)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    show(&format!(
+        "held-{which}: exit {code}; outcome {}; message {}; out {:?}; stderr {errtext}",
+        rj["outcome"],
+        rj["message"],
+        out.trim()
+    ));
+    assert_ne!(code, 0, "the run was not refused: {errtext}");
+    assert_eq!(out, "", "the command ran");
+    assert_eq!(rj["outcome"], "not_started", "{rj}");
+    assert!(rj["started_at"].is_null(), "{rj}");
+    let msg = rj["message"].as_str().unwrap_or_default();
+    assert!(msg.contains(want), "{want:?} not in {msg:?}");
+    assert!(
+        msg.contains("inode numbers repeat under one superblock"),
+        "the refusal does not say why: {msg:?}"
+    );
+    assert!(errtext.contains("nothing was run"), "{errtext}");
+    drop(svc);
+}
+
+fn held_stdout_on_btrfs() {
+    held_on_btrfs_refused(
+        "stdout",
+        "the standard stream 1 is a regular file on a filesystem",
+    );
+}
+
+fn held_exe_on_btrfs() {
+    held_on_btrfs_refused(
+        "exe",
+        "this playpen's own file, which the --fixture helper runs",
+    );
+}
+
+/// bn-1q17, independent review F1: the service in a mount namespace of its
+/// own, as a unit with `ProtectSystem=` or `PrivateTmp=` runs it. The run
+/// cgroup's directory, which the launcher opens in the host's namespace and
+/// passes at enrollment, is on a mount missing from the service's
+/// mountinfo; the guard registers it (`Registry::protect_dir`) by
+/// `st_dev`, since cgroup2 gives `stat(2)` the superblock's device, and
+/// the run goes ahead: exit 0, its output (on the guest's ext4 `/out`)
+/// there and journaled, clean. At 74c07a6e admission refused it (plant
+/// P11). (A launcher in a mount namespace of its own is refused before
+/// this by `--profile native`'s ID lock under `/run/user`.)
+fn service_in_own_mount_namespace() {
+    use std::os::fd::AsFd as _;
+    let s = Setup::new("ownns");
+    let io_dir = PathBuf::from("/out/ownns-io");
+    std::fs::create_dir_all(&io_dir).expect("mkdir /out/ownns-io");
+    let stdout = io_dir.join("ownns.stdout");
+    // The case tests something only if a new mount namespace's mountinfo
+    // lacks the mount a directory of the cgroup tree was opened on.
+    {
+        let f = std::fs::File::open(OP_CGROUP).expect("the operator's cgroup");
+        // SAFETY: the child makes system calls and _exits.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            // SAFETY: unshare with flags; then _exit.
+            unsafe {
+                let gone = libc::unshare(libc::CLONE_NEWNS) == 0
+                    && journal::sensor_device(f.as_fd()).is_err();
+                libc::_exit(i32::from(!gone));
+            }
+        }
+        let mut st = 0;
+        // SAFETY: our own child.
+        unsafe { libc::waitpid(pid, &raw mut st, 0) };
+        assert_eq!(
+            libc::WEXITSTATUS(st),
+            0,
+            "a new mount namespace still lists the cgroup mount: the case tests nothing"
+        );
+    }
+    let svc = start_with(&s, None, true);
+    let fixture = PathBuf::from(IO).join("ownns-fixture.json");
+    write(
+        fixture.to_str().expect("path"),
+        r#"{"method":"GET","path":"/x","status":200,"body":"fixture-body"}"#,
+    );
+    let rep = s.op().join("ownns.json");
+    let err = PathBuf::from(IO).join("ownns.stderr");
+    let mut launcher = launch(
+        OP_CGROUP,
+        &s.config,
+        &[
+            "--report",
+            rep.to_str().expect("path"),
+            "--fixture",
+            fixture.to_str().expect("path"),
+        ],
+        &[HELPER, "--http-get"],
+        Io {
+            stdout_file: Some(stdout.clone()),
+            ..Io::default()
+        },
+        &err,
+    );
+    let code = wait(&mut launcher, Duration::from_secs(120));
+    let out = std::fs::read_to_string(&stdout).unwrap_or_default();
+    let errtext = std::fs::read_to_string(&err).unwrap_or_default();
+    let rj: serde_json::Value = std::fs::read_to_string(&rep)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let native = &rj["native"];
+    show(&format!(
+        "ownns: exit {code}; outcome {}; message {}; out {:?}; observer {}",
+        rj["outcome"],
+        rj["message"],
+        out.trim(),
+        native["observer"]
+    ));
+    assert_eq!(code, 0, "the run: {errtext}; service: {}", svc.stderr());
+    assert_eq!(native["observer"]["verdict"], "clean", "the run: {native}");
+    assert!(
+        out.contains("BODY fixture-body"),
+        "the run's output: {out} {errtext}"
+    );
+    let run = run_of(&rj);
+    let scan = closed(&s, run);
+    let ino = std::fs::metadata(&stdout).expect("stdout").ino();
+    let written = writes(&scan);
+    assert!(
+        written.iter().any(|(i, ret, _)| *i == ino && *ret > 0),
+        "no write to the held stdout (ino {ino}) in run {run}'s journal: {written:?}"
+    );
+    drop(svc);
 }
 
 // ---- the journal fault ----

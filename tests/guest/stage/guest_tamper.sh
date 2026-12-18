@@ -6,7 +6,8 @@
 #
 # - this test binary as /usr/bin/guest-tamper-helper: the workload of every attempt runs it in its
 #   helper modes (`--attempt`, `--starve`, `--canary`);
-# - (the AppArmor parser and the profile, ip, pasta and the dummy and tun modules come from
+# - (the AppArmor parser and the profile, ip, pasta, the dummy and tun modules, and mkfs.btrfs and the
+#   loop module for the btrfs case, bn-1q17, come from
 #   guest_observed's script);
 HERE_TAMPER=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=tests/guest/stage/guest_observed.sh

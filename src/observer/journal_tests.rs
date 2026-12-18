@@ -3436,3 +3436,113 @@ fn with_every_descriptor_taken_a_new_run_is_not_a_journal_failure() {
     assert_eq!(libc::WEXITSTATUS(st), 0, "the child's checks failed");
     assert!(jdir.join("run-0000000000000099.journal").exists());
 }
+
+/// bn-1q17: a memfd is on a kernel-internal tmpfs mount that no mountinfo
+/// lists; `sensor_name` names it by its `st_dev`, which there is the
+/// superblock's, so the name does not repeat. A pipe, on pipefs, also
+/// missing from mountinfo, is still an error.
+#[test]
+fn a_memfd_is_named_by_its_st_dev_and_a_pipe_is_refused() {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let fd = nix::sys::memfd::memfd_create(c"sensor-name", nix::sys::memfd::MFdFlags::MFD_CLOEXEC)
+        .expect("memfd_create");
+    let f = File::from(fd);
+    assert!(
+        sensor_device(f.as_fd()).is_err(),
+        "the memfd's mount is in mountinfo: the case tests nothing"
+    );
+    let name = sensor_name(f.as_fd()).expect("the memfd's name");
+    let m = f.metadata().expect("fstat");
+    assert_eq!((name.dev, name.ino), (m.dev(), m.ino()));
+    assert!(!name.repeats());
+    let (r, _w) = nix::unistd::pipe().expect("pipe");
+    let e = sensor_name(r.as_fd()).expect_err("a pipe was named");
+    assert!(e.to_string().contains("mountinfo"), "{e}");
+}
+
+/// bn-1q17, independent review F2: the filesystems whose `st_dev` a file
+/// missing from mountinfo is named by. btrfs and overlayfs give `stat(2)` a
+/// device that is not the superblock's, so naming by it fails open in
+/// `guard::protect`; they and anything unknown stay out (plant RP1 adds
+/// btrfs and fails this).
+#[test]
+fn only_filesystems_whose_st_dev_is_the_superblocks_fall_back_to_st_dev() {
+    for (magic, fs) in [
+        (0x0102_1994, "tmpfs"),
+        (0x9584_58f6, "hugetlbfs"),
+        (0x6367_7270, "cgroup2"),
+        (0xef53, "ext4"),
+        (0x5846_5342, "xfs"),
+        (0xf2f5_2010, "f2fs"),
+    ] {
+        assert!(st_dev_is_superblock(magic), "{fs} ({magic:#x}) is refused");
+    }
+    for (magic, fs) in [
+        (0x9123_683e, "btrfs"),
+        (0x794c_7630, "overlayfs"),
+        (0xca45_1a4e, "bcachefs"),
+        (0x00c3_6400, "ceph"),
+        (0x6969, "nfs"),
+        (0x0102_1997, "9p"),
+        (0x6573_5546, "fuse"),
+        (0, "unknown"),
+    ] {
+        assert!(
+            !st_dev_is_superblock(magic),
+            "{fs} ({magic:#x}) falls back to st_dev"
+        );
+    }
+}
+
+/// bn-1q17, independent review F1 (the reviewer's R3): a cgroup directory
+/// opened in one mount namespace and named in another, as the service names
+/// the run cgroup's directory a launcher in its own mount namespace passes
+/// it. Its mount is not in the other namespace's mountinfo; cgroup2's
+/// `st_dev` is the superblock's, so it is named by it, as here. At
+/// 74c07a6e this was an error and admission refused every such run.
+#[test]
+fn a_cgroup_directory_from_another_mount_namespace_is_named() {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = File::open("/sys/fs/cgroup").expect("open /sys/fs/cgroup");
+    let here = sensor_name(dir.as_fd()).expect("named here");
+    assert_eq!(here.dev, dir.metadata().expect("fstat").dev());
+    let (r, w) = nix::unistd::pipe().expect("pipe");
+    // SAFETY: the child makes system calls, writes one line and _exits.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        drop(r);
+        let mut w = File::from(w);
+        // SAFETY: unshare with flags only.
+        let line = if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+            format!("unshare {}", io::Error::last_os_error())
+        } else if sensor_device(dir.as_fd()).is_ok() {
+            "still in mountinfo".to_owned()
+        } else {
+            match sensor_name(dir.as_fd()) {
+                Ok(n) => format!("ok {} {} {}", n.dev, n.ino, n.st_dev),
+                Err(e) => format!("err {e}"),
+            }
+        };
+        let _ = io::Write::write_all(&mut w, line.as_bytes());
+        // SAFETY: end the forked child without running the parent's exits.
+        unsafe { libc::_exit(0) };
+    }
+    drop(w);
+    let mut line = String::new();
+    let _ = io::Read::read_to_string(&mut File::from(r), &mut line);
+    let mut st = 0;
+    // SAFETY: our own child.
+    unsafe { libc::waitpid(pid, &raw mut st, 0) };
+    assert!(
+        !line.starts_with("unshare") && line != "still in mountinfo",
+        "the case tests nothing: {line}"
+    );
+    assert_eq!(
+        line,
+        format!("ok {} {} {}", here.dev, here.ino, here.st_dev),
+        "the cgroup directory was not named in another mount namespace"
+    );
+}

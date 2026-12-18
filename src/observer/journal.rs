@@ -1207,6 +1207,106 @@ pub fn sensor_device(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
     Ok(libc::makedev(major, minor))
 }
 
+/// How the sensor's records name a file: its superblock's device and its
+/// inode number ([`sensor_name`]), with the `st_dev` `stat(2)` gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SensorName {
+    /// The superblock's device, as [`sensor_device`] gives it.
+    pub dev: u64,
+    /// The inode number.
+    pub ino: u64,
+    /// The device `stat(2)` gives.
+    pub st_dev: u64,
+}
+
+impl SensorName {
+    /// Whether another file of the same superblock may have this inode
+    /// number: its filesystem gives `stat(2)` another device than its
+    /// superblock's, which a filesystem does when it numbers inodes in more
+    /// than one space under one superblock. btrfs gives each subvolume its
+    /// own device and numbers its inodes from 256; an overlay whose layers
+    /// are on two filesystems, without `xino`, gives a non-directory its
+    /// layer's device and that layer's inode number. The sensor's records
+    /// carry the superblock, so `(dev, ino)` does not name one file there
+    /// (bn-1q17, review of cr-3okm7o; bn-3ckf).
+    #[must_use]
+    pub const fn repeats(&self) -> bool {
+        self.st_dev != self.dev
+    }
+}
+
+/// The filesystems (by `statfs` magic) whose `stat(2)` device is always the
+/// superblock's (`inode->i_sb->s_dev`), with one inode-number space per
+/// superblock. In Linux 7.3: `shmem_getattr` (tmpfs), hugetlbfs and ramfs
+/// (`simple_getattr`), kernfs (`kernfs_iop_getattr`: cgroup2, cgroup),
+/// `ext4_getattr` and `ext2_getattr` (one magic for ext2, ext3 and ext4)
+/// and `f2fs_getattr` all end in `generic_fillattr`, which sets
+/// `stat->dev = inode->i_sb->s_dev`; `xfs_vn_getattr` sets it itself. Not
+/// btrfs (`btrfs_getattr` gives the subvolume's `anon_dev`), not overlayfs
+/// (`ovl_getattr` gives a layer's device), and nothing unlisted.
+const ST_DEV_IS_SUPERBLOCK: [(u64, &str); 8] = [
+    (0x0102_1994, "tmpfs"),
+    (0x9584_58f6, "hugetlbfs"),
+    (0x8584_58f6, "ramfs"),
+    (0x6367_7270, "cgroup2"),
+    (0x0027_e0eb, "cgroup"),
+    (0xef53, "ext2/ext3/ext4"),
+    (0x5846_5342, "xfs"),
+    (0xf2f5_2010, "f2fs"),
+];
+
+/// Whether a file on the filesystem of `statfs` magic `magic` is named by
+/// its `st_dev` as the sensor names it ([`ST_DEV_IS_SUPERBLOCK`]).
+#[must_use]
+pub fn st_dev_is_superblock(magic: u64) -> bool {
+    ST_DEV_IS_SUPERBLOCK.iter().any(|&(m, _)| m == magic)
+}
+
+/// The sensor's name of the file open at `fd` ([`SensorName`]).
+///
+/// A file whose mount is not in this process's mountinfo is named by its
+/// `st_dev` when its filesystem is one whose `st_dev` is the superblock's
+/// ([`st_dev_is_superblock`]). Two cases reach this:
+/// - a kernel-internal mount, which no mountinfo lists: a memfd (tmpfs's
+///   `shm_mnt` or hugetlbfs's) or a `SysV` segment (bn-1q17: a memfd handed
+///   in as a standard stream was refused at 62071920);
+/// - a descriptor opened in another mount namespace and passed in: the run
+///   cgroup's directory, or a standard stream, from a launcher in its own
+///   namespace (toolbox, flatpak, `unshare -m`) or to a service with
+///   `ProtectSystem=` or `PrivateTmp=` (independent review F1 of 74c07a6e).
+///
+/// Any other filesystem missing from mountinfo (btrfs, overlayfs, one
+/// unknown) is an error: its `st_dev` may not be the superblock's.
+///
+/// # Errors
+///
+/// As [`filesystem_of`], or when `fd` cannot be read.
+pub fn sensor_name(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<SensorName> {
+    let st = nix::sys::stat::fstat(fd).map_err(io::Error::from)?;
+    let dev = match sensor_device(fd) {
+        Ok(dev) => dev,
+        Err(e) => {
+            let fs = nix::sys::statfs::fstatfs(fd).map_err(io::Error::from)?;
+            let magic = u64::try_from(fs.filesystem_type().0).unwrap_or(0);
+            if st_dev_is_superblock(magic) {
+                st.st_dev
+            } else {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{e}, and its filesystem (statfs magic {magic:#x}) is not one whose st_dev is its superblock's"
+                    ),
+                ));
+            }
+        }
+    };
+    Ok(SensorName {
+        dev,
+        ino: st.st_ino,
+        st_dev: st.st_dev,
+    })
+}
+
 /// The superblock device (`MAJOR:MINOR`, the third field) of mount `id` in
 /// the mountinfo text `mountinfo`, if a well-formed line has it.
 #[must_use]
