@@ -1660,7 +1660,7 @@ fn verdict_line(verdict: &str) -> &str {
 struct Journal {
     events: Vec<SensorRecord>,
     /// The appends each broker end line the kernel let through gives
-    /// (bn-3bdr).
+    /// (bn-3bdr), written or, captured whole, failed (bn-3hvh).
     ends: Vec<u64>,
     rejects: Vec<(Reject, SensorRecord)>,
     respond: Vec<String>,
@@ -1682,8 +1682,11 @@ fn journal_of(s: &Setup, run: RunId) -> Journal {
         .filter(|r| r.kind == Kind::Event)
         .filter_map(|r| {
             let e = SensorRecord::decode(&r.payload).ok()?;
-            let n = usize::try_from(e.ret).ok()?;
             (e.kind == K_HELPER_WRITE && e.flags & collect::R_PERMITTED != 0).then_some(())?;
+            if e.ret < 0 {
+                return collect::failed_end_line(&e, &r.payload);
+            }
+            let n = usize::try_from(e.ret).ok()?;
             match playpen::observer::judge::Ledger::parse(
                 r.payload
                     .get(collect::RECORD_LEN..collect::RECORD_LEN + n)?,
@@ -2641,21 +2644,34 @@ fn broker_enospc() {
         "the failed ledger write is not journaled"
     );
     // The broker's end line (bn-3bdr) failed for want of room too, on its
-    // unnamed file, and with no appends a write of zero bytes stood for it.
+    // unnamed file. The sensor captured the bytes it asked to write, and
+    // the collector reads its count, 0, from them (bn-3hvh): the run reads
+    // clean with no write in the line's place.
     let enospc = events_of(&j, K_HELPER_WRITE, Some(-i64::from(libc::ENOSPC)), None);
-    let empty: Vec<&SensorRecord> = j
+    assert_eq!(enospc, 2, "the spend's and the end line's failed writes");
+    let end: Vec<&SensorRecord> = j
         .events
         .iter()
         .filter(|e| {
             e.kind == K_HELPER_WRITE
-                && e.ret == 0
-                && e.a1 == 0
+                && e.ret == -i64::from(libc::ENOSPC)
+                && e.ino != ledger
                 && e.flags & collect::R_PERMITTED != 0
         })
         .collect();
-    assert_eq!(enospc, 2, "the spend's and the end line's failed writes");
-    assert_eq!(empty.len(), 1, "the zero-byte end: {empty:?}");
-    assert_ne!(empty[0].ino, ledger, "the zero-byte end was on the ledger");
+    assert_eq!(end.len(), 1, "the end line's failed write: {end:?}");
+    let line = playpen::pass::broker_end_line(0);
+    assert_eq!(
+        (end[0].a1, end[0].a2),
+        (line.len() as u64, line.len() as u64),
+        "the end line's bytes captured whole"
+    );
+    assert_eq!(j.ends, [0], "the failed end line's count");
+    assert_eq!(
+        events_of(&j, K_HELPER_WRITE, Some(0), None),
+        0,
+        "a write of zero bytes"
+    );
 }
 
 // ---- replay ----

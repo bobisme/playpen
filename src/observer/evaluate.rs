@@ -1506,6 +1506,7 @@ const fn collector_gap_name(code: u32) -> Option<&'static str> {
         31 => "helper-unmatched",
         32 => "helper-appends-unseen",
         33 => "helper-count-missing",
+        34 => "helper-lines-uncounted",
         _ => return None,
     })
 }

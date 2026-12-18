@@ -496,7 +496,8 @@ static __always_inline u64 mnt_of(struct file *f)
 // task_alloc passes the mark to the threads they make. A write(2) or pwrite(2) of a helper thread to a
 // regular file in the registered directory writes one K_HELPER_WRITE record (struct hev): the struct
 // ev of the write, numbered in the run's sequence, followed by the first HELPER_CAP bytes written. ret
-// is the call's result, a1 the length asked for, a2 the bytes captured (0 when none could be read),
+// is the call's result, a1 the length asked for, a2 the bytes captured (0 when none could be read;
+// of a failed write, those it asked to write, bn-3hvh),
 // a3 the mount; pidfs is the helper leader's pidfs inode, as registered. The observer judges the
 // ledger line only when a2 == ret, so the capture holds the whole write, as one line (14.29).
 // HELPER_CAP is the bound the broker refuses a request beyond (src/broker.rs, LEDGER_LINE_MAX).
@@ -573,7 +574,9 @@ static __always_inline void helper_write(struct origin *o, struct file *f, const
 	e->ret = ret;
 	e->a1 = count;
 	e->a3 = mnt_of(f);
-	u64 n = ret > 0 ? (u64)ret : 0;
+	// A failed write's bytes are those it asked to write (bn-3hvh): the broker's end line, refused
+	// for want of room, still gives its count. No judgement reads them (each wants ret > 0).
+	u64 n = ret > 0 ? (u64)ret : ret < 0 ? count : 0;
 	if (n > HELPER_CAP)
 		n = HELPER_CAP;
 	if (n && n <= HELPER_CAP) {

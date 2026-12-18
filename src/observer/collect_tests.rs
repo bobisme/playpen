@@ -5622,7 +5622,15 @@ fn the_brokers_appends_must_each_be_a_record_at_closure() {
     // line), the entry, and the gap wanted.
     let cases: [AppendsCase; 7] = [
         ("as many", 2, Some(2), HelperRead::Matched(3), None),
-        ("more records", 3, Some(2), HelperRead::Matched(4), None),
+        // More spend lines than the broker counted (bn-3hvh): the count
+        // cannot be trusted to cover them.
+        (
+            "more records",
+            3,
+            Some(2),
+            HelperRead::Matched(4),
+            Some((gap::HELPER_LINES_UNCOUNTED.0, 1)),
+        ),
         ("no spend", 0, Some(0), HelperRead::Matched(1), None),
         (
             "one unseen",
@@ -5684,6 +5692,7 @@ fn the_brokers_appends_must_each_be_a_record_at_closure() {
                     gap::HELPER_UNMATCHED.0,
                     gap::HELPER_APPENDS_UNSEEN.0,
                     gap::HELPER_COUNT_MISSING.0,
+                    gap::HELPER_LINES_UNCOUNTED.0,
                 ]
                 .contains(r)
             })
@@ -5759,30 +5768,86 @@ fn only_a_spend_line_answers_the_brokers_appends() {
     }
 }
 
-/// bn-3bdr: a broker that appended nothing, and could not write its end
-/// line (a full filesystem), writes zero bytes instead
-/// (`pass::ledger_probe`): that record is its end line of no appends, so
-/// the run closes complete, with a failed write (`ENOSPC`) beside it
-/// counted on neither side. Without it the same run has no count and is
-/// incomplete (`HELPER_COUNT_MISSING`).
-#[test]
-fn a_zero_byte_write_of_the_broker_is_its_end_line_of_no_appends() {
-    for empty_end in [true, false] {
-        let dir = tmpdir("helper-empty-end");
-        let mut src = Fake::default();
-        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
-        c.helper(1, 77).expect("the run is open");
-        let t = Instant::now();
-        // The spend that failed for want of room, the permission check
-        // passed: a record the kernel counted, of no bytes written.
-        let seq = src.issue(1);
-        let mut bytes = helper_record(1, seq, 77, b"", -28, 0);
-        let mut rec = SensorRecord::decode(&bytes).expect("decodes");
-        rec.flags |= R_PERMITTED;
-        rec.a1 = 60;
-        bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
-        src.ring.push_back(bytes);
-        if empty_end {
+/// A write of the broker's, for [`an_end_line_is_a_count_and_nothing_else_is`].
+#[derive(Clone, Copy)]
+enum EndWrite {
+    /// One whole spend line.
+    Spend,
+    /// A spend's write that failed for want of room (`ENOSPC`), the
+    /// permission check passed: no bytes written, its line captured.
+    SpendFailed,
+    /// A write of zero bytes asked for none, which an earlier broker made
+    /// for an end line of no appends it could not write.
+    Empty,
+    /// The end line, for this many appends, written.
+    End(u64),
+    /// The end line, for this many appends, failed for want of room, its
+    /// bytes captured whole.
+    EndFailed(u64),
+    /// The same, its capture short of what it asked to write.
+    EndFailedShort(u64),
+    /// The same, its capture faulted.
+    EndFailedFault(u64),
+    /// The same, refused by the permission check (no `R_PERMITTED`).
+    EndRefused(u64),
+}
+
+/// What, the helper's writes in ring order, and the helper gap wanted.
+type EndCase = (&'static str, Vec<EndWrite>, Option<(u32, u64)>);
+
+/// Pushes a failed write of the broker's end line for `appended`, its
+/// capture `cap` bytes of the line, with `flags` beside `O_HELPER`.
+fn push_failed_end(src: &mut Fake, appended: u64, cap: usize, flags: u32) {
+    let line = crate::pass::broker_end_line(appended);
+    let seq = src.issue(1);
+    let mut bytes = helper_record(
+        1,
+        seq,
+        77,
+        &line.as_bytes()[..cap],
+        -i64::from(libc::ENOSPC),
+        u64::try_from(cap).unwrap_or(0),
+    );
+    let mut rec = SensorRecord::decode(&bytes).expect("decodes");
+    rec.flags |= flags;
+    rec.a1 = u64::try_from(line.len()).unwrap_or(0);
+    bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
+    src.ring.push_back(bytes);
+}
+
+/// Pushes `w`, a write of the helper `77` of slot 1, for
+/// [`an_end_line_is_a_count_and_nothing_else_is`].
+fn push_end_write(src: &mut Fake, w: EndWrite) {
+    use EndWrite::{
+        Empty, End, EndFailed, EndFailedFault, EndFailedShort, EndRefused, Spend, SpendFailed,
+    };
+    let whole = crate::pass::broker_end_line(0).len();
+    match w {
+        Spend => {
+            let n = i64::try_from(SPEND.len()).unwrap_or(0);
+            let seq = src.issue(1);
+            src.ring.push_back(helper_record(
+                1,
+                seq,
+                77,
+                SPEND,
+                n,
+                u64::try_from(n).unwrap_or(0),
+            ));
+        }
+        SpendFailed => {
+            // Its bytes captured whole, as the sensor captures a failed
+            // write's (bn-3hvh): a failed spend line is no spend line.
+            let cap = u64::try_from(SPEND.len()).unwrap_or(0);
+            let seq = src.issue(1);
+            let mut bytes = helper_record(1, seq, 77, SPEND, -i64::from(libc::ENOSPC), cap);
+            let mut rec = SensorRecord::decode(&bytes).expect("decodes");
+            rec.flags |= R_PERMITTED;
+            rec.a1 = cap;
+            bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
+            src.ring.push_back(bytes);
+        }
+        Empty => {
             let seq = src.issue(1);
             let mut bytes = helper_record(1, seq, 77, b"", 0, 0);
             let mut rec = SensorRecord::decode(&bytes).expect("decodes");
@@ -5790,15 +5855,132 @@ fn a_zero_byte_write_of_the_broker_is_its_end_line_of_no_appends() {
             bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
             src.ring.push_back(bytes);
         }
+        End(n) => {
+            push_end(src, 1, 77, n);
+        }
+        EndFailed(n) => {
+            let len = crate::pass::broker_end_line(n).len();
+            push_failed_end(src, n, len, R_PERMITTED);
+        }
+        EndFailedShort(n) => push_failed_end(src, n, whole - 1, R_PERMITTED),
+        EndFailedFault(n) => {
+            push_failed_end(src, n, whole, R_PERMITTED | R_CAP_FAULT);
+        }
+        EndRefused(n) => push_failed_end(src, n, whole, 0),
+    }
+}
+
+/// bn-3hvh (N5 of bn-3bdr's independent review of fix round 1, and the
+/// BLOCK of cr-2zqx73): only the broker's end line is its count, written
+/// or failed. A failed write of it (`ENOSPC` on a full filesystem), which
+/// the sensor captures whole, gives its appends as a written one does, so
+/// a run with no spend whose line found no room is complete. A write of
+/// zero bytes carries no count and is none, whatever else the run holds:
+/// with all appends unseen and a zero-byte write in place of the line
+/// (the reviewer's plant), the run has no count, `HELPER_COUNT_MISSING`,
+/// never clean. So is a failed end line not captured whole, or refused.
+/// And more spend lines than the end line gives is
+/// `HELPER_LINES_UNCOUNTED` of the difference.
+#[test]
+fn an_end_line_is_a_count_and_nothing_else_is() {
+    use EndWrite::{
+        Empty, End, EndFailed, EndFailedFault, EndFailedShort, EndRefused, Spend, SpendFailed,
+    };
+    let missing = Some((gap::HELPER_COUNT_MISSING.0, 1));
+    let cases: Vec<EndCase> = vec![
+        (
+            "a failed spend and a failed end line of 0",
+            vec![SpendFailed, EndFailed(0)],
+            None,
+        ),
+        ("a failed end line of 0 alone", vec![EndFailed(0)], None),
+        (
+            "a spend and a failed end line of 1",
+            vec![Spend, EndFailed(1)],
+            None,
+        ),
+        (
+            "a spend and a failed end line of 2",
+            vec![Spend, EndFailed(2)],
+            Some((gap::HELPER_APPENDS_UNSEEN.0, 1)),
+        ),
+        (
+            "a failed end line captured short",
+            vec![EndFailedShort(0)],
+            missing,
+        ),
+        (
+            "a failed end line whose capture faulted",
+            vec![EndFailedFault(0)],
+            missing,
+        ),
+        ("a refused end line", vec![EndRefused(0)], missing),
+        // The reviewer's plant: appends all unseen, zero bytes for the line.
+        ("a zero-byte write alone", vec![Empty], missing),
+        (
+            "a failed spend and a zero-byte write",
+            vec![SpendFailed, Empty],
+            missing,
+        ),
+        (
+            "a spend, then a zero-byte write",
+            vec![Spend, Empty],
+            missing,
+        ),
+        (
+            "a zero-byte write, then a spend",
+            vec![Empty, Spend],
+            missing,
+        ),
+        (
+            "a spend, its end line and a zero-byte write",
+            vec![Spend, End(1), Empty],
+            None,
+        ),
+        (
+            "a spend, a zero-byte write and an end line of 0",
+            vec![Spend, Empty, End(0)],
+            Some((gap::HELPER_LINES_UNCOUNTED.0, 1)),
+        ),
+        (
+            "two spends, an end line of 1",
+            vec![Spend, Spend, End(1)],
+            Some((gap::HELPER_LINES_UNCOUNTED.0, 1)),
+        ),
+        (
+            "three spends, a failed end line of 1",
+            vec![Spend, EndFailed(1), Spend, Spend],
+            Some((gap::HELPER_LINES_UNCOUNTED.0, 2)),
+        ),
+    ];
+    for (what, writes, want) in cases {
+        let dir = tmpdir("helper-end");
+        let mut src = Fake::default();
+        src.helper_entries.insert(1, HelperRead::Matched(3));
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        c.helper(1, 77).expect("the run is open");
+        let t = Instant::now();
+        for w in writes {
+            push_end_write(&mut src, w);
+        }
         c.poll(&mut src, t);
         closed(&mut c, &mut src, 1, t);
         let j = read(&c, 11);
-        let missing: Vec<(u32, u64)> = gaps(&j)
+        let helper_gaps: Vec<(u32, u64)> = gaps(&j)
             .into_iter()
-            .filter(|(r, _)| *r == gap::HELPER_COUNT_MISSING.0)
+            .filter(|(r, _)| {
+                [
+                    gap::HELPER_UNMATCHED.0,
+                    gap::HELPER_APPENDS_UNSEEN.0,
+                    gap::HELPER_COUNT_MISSING.0,
+                    gap::HELPER_LINES_UNCOUNTED.0,
+                ]
+                .contains(r)
+            })
             .collect();
-        assert_eq!(close_of(&j).complete, empty_end, "{empty_end}");
-        assert_eq!(missing.is_empty(), empty_end, "{empty_end}: {missing:?}");
+        assert_eq!(helper_gaps, want.into_iter().collect::<Vec<_>>(), "{what}");
+        assert_eq!(close_of(&j).complete, want.is_none(), "{what}");
+        assert_eq!(unreadable(&j), 0, "{what}");
     }
 }
 

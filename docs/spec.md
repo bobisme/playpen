@@ -1591,8 +1591,11 @@ one line to an unnamed file in the ledger's directory, giving the ledger
 lines it appended. A run whose broker's writes the kernel never matched
 to that directory reads `incomplete` (`gap-helper-unmatched`). So does a
 run with fewer records of ledger writes than the broker says it appended
-(`gap-helper-appends-unseen`), or with no such line
-(`gap-helper-count-missing`). Neither reads clean (plan §14.33). playpen holds the broker stopped
+(`gap-helper-appends-unseen`), with more than it says
+(`gap-helper-lines-uncounted`), or with no such line
+(`gap-helper-count-missing`). The line counts even when its write fails
+for want of room: the observer reads it from the bytes the write asked to
+write. Neither reads clean (plan §14.33). playpen holds the broker stopped
 (`SIGSTOP`) while the observer registers its threads, and continues it
 before the command starts.
 

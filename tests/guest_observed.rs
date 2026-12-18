@@ -8779,7 +8779,7 @@ fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i3
                 |d| {
                     playpen::pass::ledger_probe(d.as_fd(), appended).map_or_else(
                         |e| format!("errno {}", e.raw_os_error().unwrap_or(0)),
-                        |_| "ok 0".to_owned(),
+                        |()| "ok 0".to_owned(),
                     )
                 },
             );
@@ -9585,12 +9585,12 @@ fn btrfs_subvolume(at: &Path, name: &str) -> PathBuf {
     at.join(name)
 }
 
-/// bn-3bdr: the broker's ledger probe ([`playpen::pass::ledger_probe`]), a
-/// write of zero bytes to an unnamed (`O_TMPFILE`) file in the ledger's
+/// bn-3bdr: the broker's ledger probe ([`playpen::pass::ledger_probe`]),
+/// its end line written to an unnamed (`O_TMPFILE`) file in the ledger's
 /// directory, is matched by the sensor to the registered directory on
 /// tmpfs (`/run`), ext4 (`/out`) and btrfs (a subvolume): the run's journal
 /// holds the `K_HELPER_WRITE` records of the probe the test asks for and of
-/// the one the helper makes as it ends, of 0 bytes, each with
+/// the one the helper makes as it ends, each an end line of 0 appends, with
 /// `R_PERMITTED`, which only the permission check's match sets, in the
 /// same branch that counts the helper entry's `matched`. The run reads
 /// clean.

@@ -166,7 +166,8 @@ pub const HELPER_RECORD_LEN: usize = RECORD_LEN + HELPER_CAP;
 /// `K_HELPER_WRITE` in the sensor (bn-285i). It is numbered in the run's
 /// sequence. `pidfs` is the helper leader's pidfs inode, `ret` the
 /// write's result, `a1` the length asked for, `a2` the bytes captured (0
-/// when none could be read, with [`R_CAP_FAULT`]), `a3` the mount; the
+/// when none could be read, with [`R_CAP_FAULT`]; of a failed write, those
+/// it asked to write, bn-3hvh), `a3` the mount; the
 /// object is the file written.
 pub const K_HELPER_WRITE: u16 = 95;
 
@@ -178,6 +179,29 @@ pub const R_CAP_FAULT: u32 = 0x800_0000;
 /// permission check let through and counted in the run's `helper_writes`
 /// (`R_PERMITTED` in the sensor; review th-2ei8w4 of cr-2vz21z).
 pub const R_PERMITTED: u32 = 0x1000_0000;
+
+/// The appends of the broker's end line in a failed write of it (bn-3hvh).
+///
+/// The write failed (`ret < 0`, as `ENOSPC` on a full filesystem) and its
+/// record holds every byte it asked to write (`a2` = `a1`, at most
+/// [`HELPER_CAP`], read without a fault), as one end line. `None` for
+/// anything else.
+///
+/// `r` is the `K_HELPER_WRITE` record and `b` its whole bytes.
+#[must_use]
+pub fn failed_end_line(r: &SensorRecord, b: &[u8]) -> Option<u64> {
+    if r.ret >= 0 || r.a1 == 0 || r.a2 != r.a1 || r.flags & R_CAP_FAULT != 0 {
+        return None;
+    }
+    let n = usize::try_from(r.a1).ok().filter(|&n| n <= HELPER_CAP)?;
+    if b.len() != HELPER_RECORD_LEN {
+        return None;
+    }
+    match super::judge::Ledger::parse(&b[RECORD_LEN..RECORD_LEN + n])? {
+        super::judge::Ledger::BrokerEnd(appended) => Some(appended),
+        _ => None,
+    }
+}
 
 /// Whether a helper record holds its write whole.
 ///
@@ -492,6 +516,14 @@ pub mod gap {
     /// compared with the records (a broker killed, or one whose end line
     /// could not be written). Attributable.
     pub const HELPER_COUNT_MISSING: GapReason = GapReason(33);
+    /// At closure, the run has more spend lines of its broker than the
+    /// broker's end line says it appended (bn-3hvh).
+    ///
+    /// The broker counts every spend that may have appended, failing
+    /// closed, so it never counts fewer than it appended: a count below
+    /// the lines seen is wrong, and cannot show that the sensor saw every
+    /// append. Attributable; its count the difference.
+    pub const HELPER_LINES_UNCOUNTED: GapReason = GapReason(34);
 }
 
 /// Why a record was rejected (the [`Kind::Reject`] payload's reason).
@@ -2092,15 +2124,16 @@ impl Collector {
                 })
                 .flatten()
                 .and_then(super::judge::Ledger::parse);
+            // The end line is the broker's count whether or not its write
+            // landed: a line refused for want of room (`ENOSPC`) is still
+            // what the broker said, and the sensor captures the bytes a
+            // failed write asked to write (bn-3hvh). A failed write is no
+            // spend line. No write that carries no count stands for one:
+            // a write of zero bytes says nothing of the appends.
             let end = match line {
                 Some(super::judge::Ledger::BrokerEnd(n)) => Some(n),
-                _ => None,
+                _ => failed_end_line(&rec, bytes),
             };
-            // A write of zero bytes asked for none is the broker's end
-            // line of no appends (`pass::ledger_probe`, when the line
-            // could not be written); neither hallpass nor the broker
-            // writes one otherwise.
-            let end = end.or_else(|| (rec.ret == 0 && rec.a1 == 0).then_some(0));
             if let Some(n) = end {
                 r.broker_end = Some(r.broker_end.map_or(n, |m| m.max(n)));
             } else if matches!(line, Some(super::judge::Ledger::Debits(_))) {
@@ -2899,6 +2932,9 @@ impl Collector {
         // another directory, whose writes no match sees while the probe's
         // file is matched). A run whose broker was revoked is violated
         // already, and its end line is refused: no line is asked of it.
+        //
+        // More spend lines seen than the end line gives is a count that
+        // cannot be trusted to cover them: a gap too (bn-3hvh).
         let helped = self
             .open
             .get(&slot)
@@ -2908,6 +2944,9 @@ impl Collector {
                 Ok(Some(h)) if h.matched > 0 => match end {
                     Some(n) if n > lines => {
                         self.gap(slot, gap::HELPER_APPENDS_UNSEEN, n - lines);
+                    }
+                    Some(n) if lines > n => {
+                        self.gap(slot, gap::HELPER_LINES_UNCOUNTED, lines - n);
                     }
                     None if !h.revoked => self.gap(slot, gap::HELPER_COUNT_MISSING, 1),
                     _ => {}

@@ -722,24 +722,14 @@ fn control_loop(shared: &Arc<Shared>, control: &OwnedFd, stats: &OwnedFd) {
     // No spend reaches hallpass from here on, and every one that may have
     // is in `appended` (bn-3bdr; `Counts::end`).
     let mut counts = shared.counts.end();
-    if shared.broker.observed {
-        match shared.dir.probe(counts.appended) {
-            Ok(crate::pass::EndLine::Line) => {}
-            Ok(crate::pass::EndLine::Empty(e)) => {
-                let why = format!(
-                    "the end line in the pass's directory: {e}; with no appends, a write of zero bytes stood for it"
-                );
-                sayln!("playpen: pass broker: could not write {why}");
-                counts.end_line_error = Some(why);
-            }
-            Err(e) => {
-                let why = format!("the end line in the pass's directory: {e}");
-                sayln!(
-                    "playpen: pass broker: could not write {why}; the observer reads the run incomplete unless its broker was revoked"
-                );
-                counts.end_line_error = Some(why);
-            }
-        }
+    if shared.broker.observed
+        && let Err(e) = shared.dir.probe(counts.appended)
+    {
+        let why = format!("the end line in the pass's directory: {e}");
+        sayln!(
+            "playpen: pass broker: could not write {why}; the observer reads its count from the failed write when the sensor captured it whole, and otherwise reads the run incomplete unless its broker was revoked"
+        );
+        counts.end_line_error = Some(why);
     }
     let line = serde_json::to_string(&counts).unwrap_or_default();
     crate::sandbox::write_line(stats, &line);

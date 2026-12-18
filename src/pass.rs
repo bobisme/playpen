@@ -371,7 +371,7 @@ impl PassDir {
     ///
     /// # Errors
     /// As [`ledger_probe`].
-    pub fn probe(&self, appended: u64) -> std::io::Result<EndLine> {
+    pub fn probe(&self, appended: u64) -> std::io::Result<()> {
         ledger_probe(self.fd.as_fd(), appended)
     }
 
@@ -424,19 +424,17 @@ impl PassDir {
 /// the pass is not opened for writing. The judge reads the line as no
 /// spend.
 ///
-/// When the broker appended nothing and the line cannot be written (a
-/// filesystem with no room for it), it writes zero bytes to the file
-/// instead, which needs none: the collector reads a zero-byte write of the
-/// broker as an end line of no appends. It never stands for appends: with
-/// any, the line is the only end, and a run without it reads incomplete.
+/// When the line cannot be written for want of room (`ENOSPC`), the
+/// sensor still captures the bytes the failed write asked to write, and
+/// the collector reads the count from them (bn-3hvh). The broker writes
+/// nothing in its place: an earlier version wrote zero bytes, which carry
+/// no count, and the collector no longer reads them as one.
 ///
 /// # Errors
 /// When the file cannot be made (a filesystem without `O_TMPFILE`, or a
 /// directory the broker cannot write) or the write fails or is short
-/// (`EPERM` once the run's broker authority is revoked). With no appends,
-/// [`EndLine::Empty`] carries the line's error when the zero-byte write
-/// stood in for it.
-pub fn ledger_probe(dir: BorrowedFd<'_>, appended: u64) -> std::io::Result<EndLine> {
+/// (`ENOSPC`; `EPERM` once the run's broker authority is revoked).
+pub fn ledger_probe(dir: BorrowedFd<'_>, appended: u64) -> std::io::Result<()> {
     let file = nix::fcntl::openat(
         dir,
         ".",
@@ -457,25 +455,7 @@ pub fn ledger_probe(dir: BorrowedFd<'_>, appended: u64) -> std::io::Result<EndLi
         }
         Ok(())
     };
-    let line = broker_end_line(appended);
-    match write(line.as_bytes()) {
-        Ok(()) => Ok(EndLine::Line),
-        Err(e) if appended == 0 => {
-            write(&[])?;
-            Ok(EndLine::Empty(e))
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// What [`ledger_probe`] wrote.
-#[derive(Debug)]
-pub enum EndLine {
-    /// The end line.
-    Line,
-    /// With no appends, a write of zero bytes, the line having failed with
-    /// this error.
-    Empty(std::io::Error),
+    write(broker_end_line(appended).as_bytes())
 }
 
 /// The broker's end line for `appended` ([`ledger_probe`]).

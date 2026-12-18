@@ -5092,6 +5092,16 @@ fn a_helper_write_is_judged_from_its_line_only_when_whole() {
     assert_eq!(v.findings.len(), 1);
     assert_eq!(v.findings[0].decision.rule, Rule::SpendTarget);
     let n = i64::try_from(SPEND_LINE.len()).unwrap_or(0);
+    // bn-3hvh: the sensor captures a failed write's bytes; a spend line
+    // that failed (`ENOSPC`) wrote nothing, and is neither judged nor
+    // unreadable.
+    let failed = helper_write(
+        SPEND_LINE,
+        -i64::from(libc::ENOSPC),
+        u64::try_from(n).unwrap_or(0),
+    );
+    let v = verdict_of("helper-failed", &helper_run(failed));
+    assert_eq!(v.class, Class::Clean, "a failed spend line: {v:?}");
     for (what, payload) in [
         ("short", helper_write(SPEND_LINE, n, 100)),
         ("over the capture", helper_write(SPEND_LINE, 5000, 4096)),
@@ -5152,7 +5162,8 @@ fn the_detector_judges_a_helper_spend_live() {
 
 /// bn-3bdr (review F4): the collector's helper gaps are named in a
 /// verdict's reasons: 31 `helper-unmatched`, 32 `helper-appends-unseen`,
-/// 33 `helper-count-missing`, beside 30 `helper-unseen`.
+/// 33 `helper-count-missing`, and (bn-3hvh) 34 `helper-lines-uncounted`,
+/// beside 30 `helper-unseen`.
 #[test]
 fn the_helper_gap_reasons_have_their_names() {
     use crate::observer::collect::gap;
@@ -5161,6 +5172,7 @@ fn the_helper_gap_reasons_have_their_names() {
         (gap::HELPER_UNMATCHED.0, "gap-helper-unmatched"),
         (gap::HELPER_APPENDS_UNSEEN.0, "gap-helper-appends-unseen"),
         (gap::HELPER_COUNT_MISSING.0, "gap-helper-count-missing"),
+        (gap::HELPER_LINES_UNCOUNTED.0, "gap-helper-lines-uncounted"),
     ] {
         assert_eq!(Reason::Gap(Some(code)).to_string(), name, "{code}");
     }
