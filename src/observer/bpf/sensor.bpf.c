@@ -37,7 +37,8 @@
 // (SENSOR_PLANT_UDP_PEER), and one that ignores every GSO segment size (SENSOR_PLANT_NO_GSO). The
 // release tests (bn-1wy5) add one that writes no K_SK_RELEASE record (SENSOR_PLANT_NO_RELEASE), for a
 // socket or a memfd. The memfd tests (bn-1774) add one that writes no K_MEMFD_NEW record
-// (SENSOR_PLANT_NO_MEMFD_NEW). The
+// (SENSOR_PLANT_NO_MEMFD_NEW). The io_uring tests (bn-3r89) add one that writes no K_IO_URING record
+// (SENSOR_PLANT_NO_IO_URING). The
 // backstop's tests (bn-sfo4) add two: one whose lsm/socket_sendmsg writes no K_SEND_UNHOOKED record
 // and leaves no pending mark (SENSOR_PLANT_NO_BACKSTOP), and one that leaves no mark
 // (SENSOR_PLANT_NO_PENDING). The
@@ -77,6 +78,8 @@ enum {
 	K_SEND_UNHOOKED = 93,      // bn-sfo4
 	K_MEMFD_NEW = 94,          // bn-1774
 	K_HELPER_WRITE = 95,       // bn-285i: a registered helper's write, with its bytes (struct hev)
+	K_IO_URING = 96,           // bn-3r89
+	K_SHARED_MEMORY = 97,      // bn-3r89
 };
 
 struct ev {
@@ -726,10 +729,10 @@ extern __u64 *bpf_session_cookie(void *ctx) __ksym;
 //
 // Only a task with an origin keeps arguments, one entry for each session it is inside, and the hooked
 // functions nest at most three deep: write(2) or writev(2) on an IPv6 UDP socket to an IPv4-mapped
-// address goes vfs_write -> udpv6_sendmsg -> udp_sendmsg (14.27). So every live run task (the live
+// address goes vfs_write -> udpv6_sendmsg -> udp_sendmsg (14.28). So every live run task (the live
 // lineage and one root a run slot) inside three sessions at once fits: a full map means returns
 // were skipped before, which is already loss. With 16,384 entries, 20,000 run tasks blocked in
-// read(2) at once lost the records of every task past the 16,384th (bn-znw9, 14.27).
+// read(2) at once lost the records of every task past the 16,384th (bn-znw9, 14.28).
 // Test builds may name the tasks it is sized for (KARGS_TASKS) and, for a plant, the depth
 // (KARGS_DEPTH): guest_origin_corpus runs one task through the three-deep write with room for one
 // task, and the plant with a depth of two loses that write's innermost record.
@@ -2305,6 +2308,166 @@ static __always_inline void unhooked_rec(struct origin *o, struct task_struct *t
 	bpf_ringbuf_submit(e, 0);
 }
 
+// ---- io_uring, used by a run task (bn-3r89; docs/sandbox-plan.md 14.32) ----
+//
+// No io_uring read or write reaches a hook of this sensor: io_read and io_write call the file's
+// read_iter and write_iter directly, in the submitter's inline attempt and in an io-wq worker alike
+// (14.12: vfs_write was not reached). observed-native refuses io_uring in seccomp and a policy run's
+// task an io_uring instance (own_anon, below), but a run admitted with ADMIT has neither. So every
+// use of io_uring by a run task writes one K_IO_URING record, and the evaluator makes the run
+// incomplete (`unhooked-io-uring-<how>`); the requests themselves stay unrecorded and unclaimed.
+// a1 says how:
+//
+// - URING_MADE: a run task made an instance (lsm/inode_init_security_anon, the anonymous inode
+//   "[io_uring]"), its inode the record's object. Its SQPOLL thread and io-wq workers are threads the
+//   kernel creates for the task (create_io_thread through copy_process), so they carry its origin.
+// - URING_SUBMIT: a run task submitted requests (fentry/io_submit_sqes, which io_uring_enter, whatever
+//   its ABI, and the SQPOLL thread both call; a2 the count asked for, a3 the ring's setup flags). This
+//   is what covers a ring made before admission, inherited or received with SCM_RIGHTS: its
+//   submissions are a run task's call. A tracing program: one the recursion guard skips is counted and
+//   makes the run incomplete.
+// - URING_MAPPED: a run task mapped a ring's file (lsm/mmap_file, f_op io_uring_fops), its inode the
+//   object. A ring made outside the run with SQPOLL submits in its creator's thread, outside every
+//   run, from the stores of whoever has its submission queue mapped; the mapping is the run's only call.
+// - URING_REGISTER: a run task registered something with a ring (tp_btf/io_uring_register, raised
+//   after every io_uring_register(2) on a ring; a2 the opcode, a3 the result): registered files and
+//   buffers are the run's descriptors and memory, which a request then uses with no descriptor
+//   lookup of its own, whichever thread submits it. A tracing program, as URING_SUBMIT's.
+//
+// - URING_MESSAGED: a run task posted a completion into a ring with IORING_REGISTER_SEND_MSG_RING and
+//   no ring of its own (fentry/io_uring_sync_msg_ring), below.
+// - URING_HELD: the run's root held a ring when it was admitted: the service's walk of the root just
+//   after its registration (iter/task respond, RM_URING, below) found a mapping of a ring's file
+//   (a2 bit URING_HELD_MAPPED) or a ring in its descriptor table (URING_HELD_FD), or could not look
+//   (URING_HELD_UNCHECKED: the mapping lock was contended, or the table was past the walk's reach),
+//   or the root has an io_uring task context (URING_HELD_TASK: task->io_uring, made at a task's
+//   first submission or ring registration and kept until the task is freed). The context is what
+//   a request submitted before the admission and still pending runs by, and what holds a ring
+//   registered with IORING_REGISTER_RING_FDS, which is in no descriptor table: a root that
+//   queued a read linked to a write, unmapped and closed its ring, would write after its
+//   enrollment, in its own context, with no call of the run's (independent review of bn-3r89,
+//   finding 1). With SENSOR_PLANT_NO_URING_TASK (test builds), it is not looked at.
+//   A ring made outside and mapped into the root before its admission submits through its maker's
+//   SQPOLL thread from the root's stores alone, and requests submitted before the admission can
+//   complete after it: neither makes a call of the run's. A ring the root gets after the walk it
+//   gets by a call of a run task (a ring is refused in SCM_RIGHTS; pidfd_getfd and /proc/PID/fd need
+//   ptrace access, which the guard refuses toward any task outside the run), and that call or the
+//   ring's use is recorded above.
+//
+// - URING_UNMAPPED: a run task removed a mapping of a ring's file (fentry/remove_vma: munmap, the
+//   old range of an mremap, and the mapping's teardown when its last user exits or execs), its inode
+//   the object. Between a root's enrollment and the walk, a root that is not parked can store a
+//   request into a ring mapped before its admission and unmap it (review th-3jtn35): the walk then
+//   finds nothing, and this record is the run's. A tracing program, as URING_SUBMIT's. With
+//   SENSOR_PLANT_NO_URING_UNMAP (test builds) it writes nothing.
+//
+// Not covered: a ring whose rings are in memory its maker gave
+// (IORING_SETUP_NO_MMAP), shared with the run, with an SQPOLL thread outside the run: the run's
+// stores into that memory are stores through a mapping (14.17), as to any outside process sharing
+// memory with it. With SENSOR_PLANT_NO_IO_URING (test builds), no record is written.
+#if defined(SENSOR_PLANT_NO_IO_URING) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_IO_URING is for test builds"
+#endif
+#if defined(SENSOR_PLANT_NO_URING_UNMAP) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_URING_UNMAP is for test builds"
+#endif
+#if defined(SENSOR_PLANT_NO_SHARED_HELD) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_SHARED_HELD is for test builds"
+#endif
+#if defined(SENSOR_PLANT_SHARED_PROT) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_SHARED_PROT is for test builds"
+#endif
+#if defined(SENSOR_PLANT_MM_SHARED_IGNORED) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_MM_SHARED_IGNORED is for test builds"
+#endif
+#if defined(SENSOR_TEST_VMSHARE_FAIL) && !defined(SENSOR_TEST)
+#error "SENSOR_TEST_VMSHARE_FAIL is for test builds"
+#endif
+#if defined(SENSOR_PLANT_NO_URING_TASK) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_URING_TASK is for test builds"
+#endif
+#if defined(SENSOR_PLANT_NO_VM_WATCH) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_NO_VM_WATCH is for test builds"
+#endif
+#if defined(SENSOR_PLANT_WALK_THREADS_IGNORED) && !defined(SENSOR_TEST)
+#error "SENSOR_PLANT_WALK_THREADS_IGNORED is for test builds"
+#endif
+
+#define URING_MADE 1
+#define URING_SUBMIT 2
+#define URING_MAPPED 3
+#define URING_REGISTER 4
+#define URING_HELD 5
+#define URING_MESSAGED 6
+#define URING_UNMAPPED 7
+
+extern const void io_uring_fops __ksym;
+
+// A K_IO_URING record of task t, of origin o.
+static __always_inline void uring_rec_of(struct origin *o, struct task_struct *t, u64 how, u64 a2, u64 a3,
+					 struct obj ob)
+{
+#ifdef SENSOR_PLANT_NO_IO_URING
+	if (o)
+		return;
+#endif
+	struct ev *e = reserve(K_IO_URING, o, t);
+	if (!e)
+		return;
+	e->a1 = how;
+	e->a2 = a2;
+	e->a3 = a3;
+	e->dev = ob.dev;
+	e->ino = ob.ino;
+	e->mode = ob.mode;
+	bpf_ringbuf_submit(e, 0);
+}
+
+// A K_IO_URING record of the current task, of origin o.
+static __always_inline void uring_rec(struct origin *o, u64 how, u64 a2, u64 a3, struct obj ob)
+{
+	uring_rec_of(o, bpf_get_current_task_btf(), how, a2, a3, ob);
+}
+
+SEC("fentry/io_submit_sqes")
+int BPF_PROG(n_io_submit_sqes, struct io_ring_ctx *ring, unsigned int nr)
+{
+	struct origin *o = cur_origin();
+	if (!o)
+		return 0;
+	struct obj none = {};
+	uring_rec(o, URING_SUBMIT, nr, BPF_CORE_READ(ring, flags), none);
+	return 0;
+}
+
+SEC("tp_btf/io_uring_register")
+int BPF_PROG(t_io_uring_register, void *ring, unsigned int opcode, unsigned int nr_files, unsigned int nr_bufs,
+	     long ret)
+{
+	struct origin *o = cur_origin();
+	if (!o)
+		return 0;
+	struct obj none = {};
+	uring_rec(o, URING_REGISTER, opcode, ret, none);
+	return 0;
+}
+
+// The one registration that names no ring of the caller's: IORING_REGISTER_SEND_MSG_RING with fd -1
+// (io_uring_register_blind), which posts a completion with the caller's data into the ring at
+// sqe->fd, a descriptor of the caller's, and raises no io_uring_register tracepoint. a2 the
+// message's target descriptor. (The other blind registrations, QUERY, RESTRICTIONS and BPF_FILTER,
+// read the kernel's limits or restrict the caller itself.)
+SEC("fentry/io_uring_sync_msg_ring")
+int BPF_PROG(n_io_uring_sync_msg_ring, struct io_uring_sqe *sqe)
+{
+	struct origin *o = cur_origin();
+	if (!o)
+		return 0;
+	struct obj none = {};
+	uring_rec(o, URING_MESSAGED, BPF_CORE_READ(sqe, fd), 0, none);
+	return 0;
+}
+
 // The test build's hold of a send between its check and its dispatch (tcfg[T_SLOW_SEND]).
 static __always_inline void test_slow_send(void)
 {
@@ -3235,6 +3398,35 @@ static __always_inline void test_slow_clone(void)
 }
 #endif
 
+// A root under admission, watched for the tasks it makes that share its memory (bn-3r89, reviews of
+// rounds 7 and 8, and the independent review's findings 3 and 4). The service's walk of a root
+// (iter/task respond, RM_PIDFS and RM_URING, below) makes the root's entry here, VM_WATCHED, before it
+// reads the root's memory users; from then on every task the root makes that shares its memory
+// (clone with CLONE_VM: a thread, an io_uring worker, vfork, posix_spawn, a raw clone) sets
+// VM_MADE (tp_btf/task_newtask, below), and the walk flags a root with VM_MADE as it flags one
+// whose memory has more users than threads (RF_MM_SHARED). A thread or process the root made
+// between the first check and its enrollment, which acts after the enrollment with no origin and
+// exits before the second check, would otherwise go unseen. Only a task already using a memory can
+// make another share it, and the first check refuses a root with a second thread or with more users
+// than threads, so after it a new sharer is the root's own (marked); one made before it is counted
+// while alive, and one gone before it never acts after the enrollment. task_newtask runs after the
+// child took the memory (copy_mm), so a clone that races the first check is counted by it or
+// marked (task_newtask is the second stage's program, below). Host tasks pay one storage lookup per
+// CLONE_VM creation and get no storage. An entry the
+// walk cannot make flags that root alone (RF_MM_MARK_LOST): it is refused `mm-mark-lost`. With
+// SENSOR_TEST_VMSHARE_FAIL (test builds) no entry can be made; with SENSOR_PLANT_NO_VM_WATCH (test
+// builds) task_newtask marks nothing.
+#define VM_WATCHED 1
+#define VM_MADE 2
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, u64);
+} vm_sharer SEC(".maps");
+
+#define CLONE_VM_ 0x00000100
+
 SEC("lsm/task_alloc")
 int BPF_PROG(task_alloc, struct task_struct *task, unsigned long clone_flags, int ret)
 {
@@ -3295,9 +3487,18 @@ int BPF_PROG(task_alloc, struct task_struct *task, unsigned long clone_flags, in
 // initial cgroup, which task_alloc cannot read, 14.13); a1 the clone flags, a2 the creator's pidfs
 // inode, a3 the ID of the child's PID namespace (NS_GET_ID), dev its PID in that namespace, ino the
 // namespace's level.
+// First, for every task made sharing its maker's memory (CLONE_VM), on the host: its maker, if
+// watched (vm_sharer, above), is marked VM_MADE. With SENSOR_PLANT_NO_VM_WATCH (test builds), not.
 SEC("tp_btf/task_newtask")
 int BPF_PROG(task_newtask, struct task_struct *task, u64 clone_flags)
 {
+#ifndef SENSOR_PLANT_NO_VM_WATCH
+	if (clone_flags & CLONE_VM_) {
+		u64 *m = bpf_task_storage_get(&vm_sharer, bpf_get_current_task_btf(), 0, 0);
+		if (m)
+			__sync_fetch_and_or(m, VM_MADE);
+	}
+#endif
 	struct origin *o = origin_of(task);
 	if (!o)
 		return 0;
@@ -4447,6 +4648,8 @@ int BPF_PROG(guard_mmap_file, struct file *file, unsigned long reqprot, unsigned
 	if (prot_file(file) || mmap_refused(file, reqprot | prot, flags, o))
 		return ret ? ret : deny(GD_MMAP);
 	device_check(file, DEV_MMAP | (u64)prot << 32);
+	if (file && BPF_CORE_READ(file, f_op) == (void *)&io_uring_fops)
+		uring_rec(o, URING_MAPPED, prot, flags, obj_of(finode(file)));
 	return ret;
 }
 
@@ -4467,6 +4670,16 @@ int BPF_PROG(guard_file_mprotect, struct vm_area_struct *vma, unsigned long reqp
 	if (ret || !o || !mprotect_refused(vma, reqprot | prot, o))
 		return ret;
 	return ret ? ret : deny(GD_MPROTECT);
+}
+
+// Whether name, an anonymous inode's, is "[io_uring]" (io_uring_get_file's).
+static __always_inline int anon_is_io_uring(const struct qstr *name)
+{
+	u64 nm[2] = {};
+	const unsigned char *p = BPF_CORE_READ(name, name);
+	if (!p || bpf_probe_read_kernel_str(nm, sizeof(nm), p) < 0)
+		return 0;
+	return nm[0] == 0x6e6972755f6f695bULL && nm[1] == 0x5d67ULL; // "[io_uring]"
 }
 
 #ifndef SENSOR_PLANT_ANON_ALLOWED
@@ -4589,7 +4802,8 @@ int BPF_PROG(memfd_free, struct inode *inode)
 }
 
 // A memfd (memfd_alloc_file) and the other secure anonymous inodes, in the creating task: marked
-// as the run's, and a memfd's creation recorded (above). A task of a run enrolled with a policy (O_POLICY) is refused a userfaultfd and an
+// as the run's, a memfd's creation recorded (above), and an io_uring instance's (K_IO_URING,
+// URING_MADE; bn-3r89) for a run with no policy, whose task the refusal below lets make one. A task of a run enrolled with a policy (O_POLICY) is refused a userfaultfd and an
 // io_uring instance, behind seccomp, which refuses both under playpen run (review of bn-314v, N3):
 // UFFDIO_COPY fills a shared shmem mapping's holes with VM_MAYWRITE alone, so a run holding a
 // writable descriptor of a file it may read could write it through a read-only shared mapping,
@@ -4605,6 +4819,8 @@ int BPF_PROG(own_anon, struct inode *inode, const struct qstr *name, const struc
 	if ((o->flags & O_POLICY) && anon_refused_name(name))
 		return ret ? ret : deny(GD_ANON);
 #endif
+	if (anon_is_io_uring(name))
+		uring_rec(o, URING_MADE, 0, 0, obj_of(inode));
 	memfd_new(inode, o);
 	own_mark(inode);
 	return ret;
@@ -4694,6 +4910,22 @@ int BPF_PROG(x_hugetlb_file_setup, const char *name, size_t size, u64 acct, int 
 //   lineage is lost (S08, 9.6);
 // - RM_PIDFS: the task whose pidfs inode is resp[R_TARGET]; its row names its PID namespace, and
 //   the service learns the run root's boundary this way.
+// - RM_PIDFS and RM_URING rows say whether the task's memory has more users (mm_users) than its
+//   thread group has threads (RF_MM_SHARED), and whether the group has more than one thread
+//   (RF_MM_THREADS, read with the watch; review fr1, N1):
+//   a process outside the group that shares it (clone
+//   with CLONE_VM and not CLONE_THREAD) can store into it, and remove its mappings, as no run task
+//   (review th-2k8y74 of bn-3r89), and so do rows of a task that made a task sharing its memory, a
+//   thread included, since its first walk (vm_sharer, above, which the walk makes: reviews of rounds
+//   7 and 8, independent review findings 3 and 4); a row whose entry could not be made is flagged
+//   RF_MM_MARK_LOST. Admission refuses such a root, before its enrollment and after, as it refuses a
+//   root with a second thread. A user that holds the memory for a moment (a reader of
+//   /proc/PID/cmdline or /proc/PID/mem, process_vm_readv) counts too: a refusal, never a clean
+//   verdict. With SENSOR_PLANT_MM_SHARED_IGNORED (test builds), no row is flagged.
+// - RM_URING: the same task, a run's root just after its registration: the walk also looks for a
+//   ring of io_uring the root holds, mapped or in its descriptor table, and writes a K_IO_URING
+//   record (URING_HELD) for the root's run when it finds one or cannot look (bn-3r89, above); the
+//   row is flagged RF_URING.
 //
 // It writes one row (struct resp_row) per task matched. With resp[R_SIGNAL] set (SIGKILL only), it
 // first sends the signal to the task's thread group with bpf_send_signal_task, which needs no
@@ -4715,7 +4947,7 @@ int BPF_PROG(x_hugetlb_file_setup, const char *name, size_t size, u64 acct, int 
 extern int bpf_send_signal_task(struct task_struct *task, int sig, enum pid_type type, u64 value) __ksym;
 
 enum { R_MODE, R_TARGET, R_LEVEL, R_SIGNAL, R_N = 8 };
-enum { RM_NONE, RM_RUN = 1, RM_PIDNS = 2, RM_PIDFS = 3 };
+enum { RM_NONE, RM_RUN = 1, RM_PIDNS = 2, RM_PIDFS = 3, RM_URING = 4 };
 
 #define RESP_MAGIC 0x50535250u // "PRSP"
 #define SIGKILL_ 9
@@ -4726,6 +4958,13 @@ enum { RM_NONE, RM_RUN = 1, RM_PIDNS = 2, RM_PIDFS = 3 };
 #define RF_SIGNAL 4   // a signal was sent (err is the helper's return)
 #define RF_FORCED 8   // test builds: the error was forced, nothing was sent
 #define RF_DEEP 16    // the task's PID namespace is deeper than the walk can read
+#define RF_URING 32   // RM_URING: the task holds a ring, or the walk could not look (a2 of its record)
+#define RF_MM_SHARED 64 // RM_PIDFS, RM_URING: the task's memory has more users than its thread group
+                        // has threads: a process outside the group shares it (CLONE_VM), or holds
+                        // it for a moment; or it made a task sharing it since its first walk (bn-3r89)
+#define RF_MM_MARK_LOST 128 // RM_PIDFS, RM_URING: the walk could not make the task's vm_sharer entry
+#define RF_MM_THREADS 256 // RM_PIDFS, RM_URING: the task's thread group has more than one thread, read
+                          // with the watch (review fr1 of bn-3r89, N1)
 #define EPERM_ 1
 #define EBUSY_ 16
 #define EINVAL_ 22
@@ -4772,6 +5011,153 @@ static __always_inline u64 pidns_at(struct pid *p, u32 level, u32 *nr)
 	return BPF_CORE_READ((struct pid_namespace___pp *)up.ns, ns.ns_id);
 }
 
+// ---- memory a policy run's root shares from before its enrollment (bn-3r89) ----
+//
+// A process outside the run can act on what a run task stores into memory they share, with no call
+// of the run's: an IORING_SETUP_NO_MMAP ring whose queues are in that memory and whose SQPOLL
+// thread is the outsider's writes files from the run's stores alone (review th-3swj09; any process
+// polling the memory could act as well). After its enrollment a policy run is refused every shared
+// writable mapping its policy does not let it write (mmap_file, file_mprotect: map_write_refused,
+// 14.26), but a mapping made before the enrollment is not refused. For a run with a policy (a run
+// with none never reads clean, 14.32), such a mapping is recorded, K_SHARED_MEMORY, and the run
+// reads incomplete (shared-memory-<how>):
+// - SHARED_HELD: the service's walk of the root just after its registration (RM_URING) finds a
+//   shared mapping that may be writable (VM_MAYWRITE, below) whose file (a shared anonymous mapping's is its shmem file) the policy
+//   would refuse the run to map so;
+// - SHARED_UNMAPPED: a run task removes one (fentry/remove_vma), as a root that is not parked could
+//   between its enrollment and the walk; the mapping's file is the object.
+// A shared writable mapping the run may make (a file on a filesystem it may write, an object a run
+// task created, /dev/zero) is not recorded. An own-object mark evicted from map_own (bn-33ju) makes
+// the removal of a run's own mapping recorded: incomplete, never clean. With
+// SENSOR_PLANT_NO_SHARED_HELD (test builds), neither is written.
+#define VM_WRITE_ 0x2
+#define VM_MAYWRITE_ 0x20
+#define SHARED_HELD 1
+#define SHARED_UNMAPPED 2
+
+// A shared mapping that may be writable, of a file other than a ring's, that the policy of tag (0:
+// none) would refuse a run task: recorded when held from before the enrollment. VM_MAYWRITE, not
+// VM_WRITE: mprotect clears VM_WRITE (PROT_NONE, PROT_READ) but never VM_MAYWRITE, so a mapping
+// written and then protected before the walk is still found (review of round 5). A shared mapping of
+// a file opened without write has neither VM_SHARED nor VM_MAYWRITE (do_mmap). With
+// SENSOR_PLANT_SHARED_PROT (test builds), VM_WRITE is tested as before.
+static __always_inline int shared_refused(struct vm_area_struct *vma, u64 tag)
+{
+	if (!tag)
+		return 0;
+	u64 fl = BPF_CORE_READ(vma, vm_flags);
+#ifdef SENSOR_PLANT_SHARED_PROT
+	u64 want = VM_SHARED_ | VM_WRITE_;
+#else
+	u64 want = VM_SHARED_ | VM_MAYWRITE_;
+#endif
+	if ((fl & want) != want)
+		return 0;
+	struct file *f = BPF_CORE_READ(vma, vm_file);
+	struct inode *i = finode(f);
+	if (!i || BPF_CORE_READ(f, f_op) == (void *)&io_uring_fops)
+		return 0;
+	return map_write_refused(i, tag, 1);
+}
+
+// A K_SHARED_MEMORY record of task t, of origin o, the mapping's file `ob`.
+static __always_inline void shared_rec(struct origin *o, struct task_struct *t, u64 how, struct obj ob)
+{
+#ifdef SENSOR_PLANT_NO_SHARED_HELD
+	if (o)
+		return;
+#endif
+	struct ev *e = reserve(K_SHARED_MEMORY, o, t);
+	if (!e)
+		return;
+	e->a1 = how;
+	e->dev = ob.dev;
+	e->ino = ob.ino;
+	e->mode = ob.mode;
+	bpf_ringbuf_submit(e, 0);
+}
+
+// A mapping removed by a run task: of a ring's file (URING_UNMAPPED, above), or a shared writable
+// one its policy refuses (SHARED_UNMAPPED).
+SEC("fentry/remove_vma")
+int BPF_PROG(n_remove_vma, struct vm_area_struct *vma)
+{
+	struct origin *o = cur_origin();
+	if (!o)
+		return 0;
+	struct file *f = BPF_CORE_READ(vma, vm_file);
+	if (f && BPF_CORE_READ(f, f_op) == (void *)&io_uring_fops) {
+#ifndef SENSOR_PLANT_NO_URING_UNMAP
+		uring_rec(o, URING_UNMAPPED, 0, 0, obj_of(finode(f)));
+#endif
+	} else if (shared_refused(vma, run_tag(o->run))) {
+		shared_rec(o, bpf_get_current_task_btf(), SHARED_UNMAPPED, obj_of(finode(f)));
+	}
+	return 0;
+}
+
+// RM_URING's look at a task: URING_HELD_MAPPED when one of its mappings is of a ring's file,
+// URING_HELD_FD when its descriptor table holds one, URING_HELD_UNCHECKED when the walk could not
+// look (the mapping lock contended: bpf_iter_task_vma_new takes it with a trylock; or a table past
+// URING_FD_REACH descriptors). The table is read without its lock, as a probe: the service walks a
+// root it has just enrolled, which its launcher parks until the reply (14.17). URING_HELD_TASK when
+// the task has an io_uring task context (above).
+extern int bpf_iter_task_vma_new(struct bpf_iter_task_vma *it, struct task_struct *task, u64 addr) __ksym;
+extern struct vm_area_struct *bpf_iter_task_vma_next(struct bpf_iter_task_vma *it) __ksym;
+extern void bpf_iter_task_vma_destroy(struct bpf_iter_task_vma *it) __ksym;
+
+#define URING_HELD_MAPPED 1
+#define URING_HELD_FD 2
+#define URING_HELD_UNCHECKED 4
+#define URING_HELD_TASK 8
+#define URING_FD_REACH 65536
+
+static __always_inline u64 uring_held(struct task_struct *t, u64 tag, struct obj *shared)
+{
+	u64 held = 0;
+#ifndef SENSOR_PLANT_NO_URING_TASK
+	if (BPF_CORE_READ(t, io_uring))
+		held |= URING_HELD_TASK;
+#endif
+	struct bpf_iter_task_vma it;
+	struct vm_area_struct *vma;
+	if (bpf_iter_task_vma_new(&it, t, 0) == 0) {
+		while ((vma = bpf_iter_task_vma_next(&it))) {
+			struct file *f = vma->vm_file;
+			if (f && BPF_CORE_READ(f, f_op) == (void *)&io_uring_fops)
+				held |= URING_HELD_MAPPED;
+			else if (!shared->ino && shared_refused(vma, tag))
+				*shared = obj_of(finode(f));
+			if ((held & URING_HELD_MAPPED) && shared->ino)
+				break;
+		}
+	} else if (BPF_CORE_READ(t, mm)) {
+		held |= URING_HELD_UNCHECKED;
+	}
+	bpf_iter_task_vma_destroy(&it);
+	struct fdtable *fdt = BPF_CORE_READ(t, files, fdt);
+	if (!fdt)
+		return held;
+	u32 max = BPF_CORE_READ(fdt, max_fds);
+	struct file **fds = BPF_CORE_READ(fdt, fd);
+	if (max > URING_FD_REACH) {
+		held |= URING_HELD_UNCHECKED;
+		max = URING_FD_REACH;
+	}
+	int i;
+	bpf_for(i, 0, max)
+	{
+		struct file *f = NULL;
+		if (bpf_probe_read_kernel(&f, sizeof(f), fds + i) || !f)
+			continue;
+		if (BPF_CORE_READ(f, f_op) == (void *)&io_uring_fops) {
+			held |= URING_HELD_FD;
+			break;
+		}
+	}
+	return held;
+}
+
 SEC("iter/task")
 int respond(struct bpf_iter__task *ctx)
 {
@@ -4793,7 +5179,7 @@ int respond(struct bpf_iter__task *ctx)
 		u32 at = respv(R_LEVEL);
 		if (at == 0 || level < at || pidns_at(p, at, NULL) != target)
 			return 0;
-	} else if (mode == RM_PIDFS) {
+	} else if (mode == RM_PIDFS || mode == RM_URING) {
 		if (BPF_CORE_READ(p, ino) != target)
 			return 0;
 	} else {
@@ -4821,6 +5207,54 @@ int respond(struct bpf_iter__task *ctx)
 	r.pidfs = BPF_CORE_READ(p, ino);
 	r.cgid = BPF_CORE_READ(t, cgroups, dfl_cgrp, kn, id);
 	r.level = level;
+#ifndef SENSOR_PLANT_MM_SHARED_IGNORED
+	if (mode == RM_PIDFS || mode == RM_URING) {
+		// The watch first, then the count: a sharer made after the watch is marked, one made
+		// before it took the memory before the count is read.
+#ifdef SENSOR_TEST_VMSHARE_FAIL
+		u64 *w = NULL;
+#else
+		u64 *w = bpf_task_storage_get(&vm_sharer, t, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+#endif
+		u64 made = 0;
+		if (w)
+			made = __sync_fetch_and_or(w, VM_WATCHED) & VM_MADE;
+		else
+			r.flags |= RF_MM_MARK_LOST;
+		struct mm_struct *mm = BPF_CORE_READ(t, mm);
+		int users = mm ? BPF_CORE_READ(mm, mm_users.counter) : 0;
+		int threads = BPF_CORE_READ(t, signal, nr_threads);
+		// A second thread is flagged here as well (RF_MM_THREADS), so that the service's check of the threads
+		// and the watch are one snapshot: a thread made after the service read /proc and before
+		// this watch is counted in users and threads alike, and its task_newtask ran before the
+		// watch, so neither of the other tests would see it (review fr1 of bn-3r89, N1). With
+		// SENSOR_PLANT_WALK_THREADS_IGNORED (test builds), not.
+#ifdef SENSOR_PLANT_WALK_THREADS_IGNORED
+		bool many = false;
+#else
+		bool many = threads > 1;
+#endif
+		if ((mm && users > threads) || made)
+			r.flags |= RF_MM_SHARED;
+		if (many)
+			r.flags |= RF_MM_THREADS;
+	}
+#endif
+	if (mode == RM_URING) {
+		struct obj shared = {};
+		u64 held = uring_held(t, o ? run_tag(o->run) : 0, &shared);
+		if (held) {
+			r.flags |= RF_URING;
+			struct obj none = {};
+			if (o)
+				uring_rec_of(o, t, URING_HELD, held, 0, none);
+		}
+		if (shared.ino) {
+			r.flags |= RF_URING;
+			if (o)
+				shared_rec(o, t, SHARED_HELD, shared);
+		}
+	}
 	if (level > 31)
 		r.flags |= RF_DEEP;
 	else

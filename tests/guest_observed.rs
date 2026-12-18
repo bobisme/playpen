@@ -197,7 +197,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 64] = [
+const CASES: [(&str, Case); 71] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -451,6 +451,34 @@ const CASES: [(&str, Case); 64] = [
         "broker_a_run_whose_broker_socket_is_on_btrfs_is_refused",
         broker_socket_btrfs_case,
     ),
+    (
+        "uring_an_admitted_runs_io_uring_write_reads_incomplete_however_its_ring_came",
+        uring_admit_case,
+    ),
+    (
+        "uring_an_enrolled_root_with_memory_shared_from_before_reads_incomplete",
+        uring_enrolled_shared_case,
+    ),
+    (
+        "mm_shared_a_root_whose_memory_an_outside_process_shares_is_refused",
+        mm_shared_root_refused_case,
+    ),
+    (
+        "mm_between_a_sharer_made_between_the_two_checks_is_refused",
+        mm_between_case,
+    ),
+    (
+        "uring_pending_a_request_queued_before_enrollment_reads_incomplete",
+        uring_pending_case,
+    ),
+    (
+        "aio_a_directly_enrolled_roots_kernel_aio_write_reads_incomplete_by_its_ring_alone",
+        aio_enrolled_case,
+    ),
+    (
+        "mm_window_a_thread_made_between_the_thread_check_and_the_watch_is_refused",
+        mm_window_case,
+    ),
 ];
 
 /// The planted services of bn-314v (see [`planted_service`]): the sensor
@@ -463,7 +491,31 @@ fn maps_plant(name: &str) -> Option<(&'static [u8], Procedure)> {
         },
         ..Procedure::SERVICE
     };
+    let uring_late = Procedure {
+        forced: Forcing {
+            uring_walk_late: URING_WALK_LATE,
+            ..Forcing::NONE
+        },
+        ..Procedure::SERVICE
+    };
+    let mm_late = Procedure {
+        forced: Forcing {
+            mm_check_late: MM_CHECK_LATE,
+            ..Forcing::NONE
+        },
+        ..Procedure::SERVICE
+    };
+    let shape_late = Procedure {
+        forced: Forcing {
+            shape_check_late: SHAPE_CHECK_LATE,
+            alone_check_late: ALONE_CHECK_LATE,
+            ..Forcing::NONE
+        },
+        ..Procedure::SERVICE
+    };
     Some(match name {
+        "shapelate" => (playpen::observer::load::SENSOR_OBJECT, shape_late),
+        "shapelate-nothreads" => (WALK_THREADS_IGNORED_OBJECT, shape_late),
         "nomapwrite" => (NO_MAP_WRITE_OBJECT, Procedure::SERVICE),
         "nomapread" => (NO_MAP_READ_OBJECT, Procedure::SERVICE),
         "mapnone" => (MAP_NONE_ALLOWED_OBJECT, Procedure::SERVICE),
@@ -473,6 +525,16 @@ fn maps_plant(name: &str) -> Option<(&'static [u8], Procedure)> {
         "nomemfdnew" => (NO_MEMFD_NEW_OBJECT, Procedure::SERVICE),
         "memfdprobe" => (MEMFD_PROBE_OBJECT, Procedure::SERVICE),
         "memfdprobe-anycall" => (MEMFD_PROBE_ANY_CALL_OBJECT, Procedure::SERVICE),
+        "nouring" => (NO_IO_URING_OBJECT, Procedure::SERVICE),
+        "uringlate" => (playpen::observer::load::SENSOR_OBJECT, uring_late),
+        "uringlate-nounmap" => (NO_URING_UNMAP_OBJECT, uring_late),
+        "noshared" => (NO_SHARED_HELD_OBJECT, Procedure::SERVICE),
+        "uringlate-sharedprot" => (SHARED_PROT_OBJECT, uring_late),
+        "mmsharedignored" => (MM_SHARED_IGNORED_OBJECT, Procedure::SERVICE),
+        "vmsharefail" => (VMSHARE_FAIL_OBJECT, Procedure::SERVICE),
+        "mmlate" => (playpen::observer::load::SENSOR_OBJECT, mm_late),
+        "mmlate-nowatch" => (NO_VM_WATCH_OBJECT, mm_late),
+        "nouringtask" => (NO_URING_TASK_OBJECT, Procedure::SERVICE),
         "latepolicy" => (playpen::observer::load::SENSOR_OBJECT, late),
         "latepolicy-nofailclosed" => (NO_FAIL_CLOSED_OBJECT, late),
         _ => return None,
@@ -507,7 +569,21 @@ fn planted_service(args: &[String]) -> ! {
     // writes no memfd creation record (`nomemfdnew`, bn-1774), and whose
     // test sensor reaches the memfd creation from `mprotect`, with the
     // `memfd_create` gate (`memfdprobe`) and without it
-    // (`memfdprobe-anycall`; bn-1774's independent review, F1).
+    // (`memfdprobe-anycall`; bn-1774's independent review, F1); and the
+    // service whose sensor writes no record of a run task's io_uring use
+    // (`nouring`, bn-3r89); and the services whose walk for a ring a root
+    // holds comes 2 s after the run's registration, with the released
+    // sensor (`uringlate`) or one that records no ring's mapping removed
+    // (`uringlate-nounmap`; review th-3jtn35); and the service whose sensor
+    // records no shared writable mapping a policy run held from before its
+    // enrollment (`noshared`), or finds one by `VM_WRITE` with the walk held
+    // back (`uringlate-sharedprot`); and the service whose walk never says a
+    // root's memory is shared with a process outside it (`mmsharedignored`),
+    // and the one whose walk can make no root's watch entry (`vmsharefail`);
+    // the service that waits between a root's two checks of its memory
+    // (`mmlate`), and the same whose sensor marks no watched root
+    // (`mmlate-nowatch`); and the service whose walk does not look at a
+    // root's io_uring task context (`nouringtask`).
     let mut object = playpen::observer::load::SENSOR_OBJECT;
     let mapping = args.get(1).and_then(|a| maps_plant(a));
     let procedure = match args.get(1).map(String::as_str) {
@@ -9464,4 +9540,2312 @@ fn helper_no_session_case() {
             );
         }
     }
+}
+
+// ---- io_uring under ADMIT (bn-3r89) ----
+
+/// The sensor that writes no `K_IO_URING` record
+/// (`SENSOR_PLANT_NO_IO_URING`, build/sensor.rs): the planted service
+/// `nouring`.
+static NO_IO_URING_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_io_uring.bpf.o"));
+
+/// The sensor that writes no record of a ring's mapping removed
+/// (`SENSOR_PLANT_NO_URING_UNMAP`): the planted service
+/// `uringlate-nounmap`.
+static NO_URING_UNMAP_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_uring_unmap.bpf.o"));
+
+/// How long the planted services `uringlate` wait after a run's
+/// registration before they walk its root for a ring it holds.
+const URING_WALK_LATE: Duration = Duration::from_secs(2);
+
+/// A run task's use of `io_uring` (`K_IO_URING`).
+const K_IO_URING: u16 = 96;
+
+/// What each `io_uring` case writes: 16 bytes.
+const URING_TEXT: &[u8] = b"IO-URING-WRITE!\n";
+
+/// `io_uring_setup`'s flag for a submission queue polled by a kernel
+/// thread, and how long that thread idles (ms) before it sleeps.
+const IORING_SETUP_SQPOLL: u32 = 2;
+const IORING_SETUP_NO_MMAP: u32 = 1 << 14;
+const IORING_OP_WRITE: u8 = 23;
+const IOSQE_FIXED_FILE: u8 = 1;
+const IORING_ENTER_GETEVENTS: u32 = 1;
+const IORING_ENTER_SQ_WAKEUP: u32 = 2;
+const IORING_SQ_NEED_WAKEUP: u32 = 1;
+const IORING_REGISTER_FILES: u32 = 2;
+/// The descriptor the SQPOLL helper holds its target at: its thread looks
+/// descriptors up in the helper's table, not the run's.
+const SQPOLL_TARGET_FD: i32 = 77;
+const IORING_REGISTER_SEND_MSG_RING: u32 = 31;
+const IORING_OP_MSG_RING: u8 = 40;
+/// The completion's `user_data` and `res` the blind message posts.
+const MSG_USER_DATA: u64 = 0x3389_0000_b1d0;
+const MSG_RES: u32 = 16;
+
+/// How the ring reaches the run's root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Via {
+    /// The root makes it after its admission, registers its target with it
+    /// and writes through the registered file.
+    Made,
+    /// The root made and mapped it before its admission (inherited by the
+    /// run: the root is the run), and submits on it after.
+    Before,
+    /// The test made it, outside every run, before the root's fork, and the
+    /// root inherits it (the kernel refuses a ring in `SCM_RIGHTS`, so
+    /// inheritance is how a ring made outside reaches a run); the root maps
+    /// it after its admission and submits.
+    Inherited,
+    /// The same with `SQPOLL`, the test holding the target: the root maps
+    /// it, stores the request and wakes the test's polling thread, outside
+    /// every run, which submits.
+    InheritedSqpoll,
+    /// An `SQPOLL` ring the test made and mapped before the root's fork:
+    /// the root inherits the mapping, closes the ring's descriptor before
+    /// its admission, and after it only stores the request into memory and
+    /// reads the completion; the test's polling thread submits. No call of
+    /// the run's touches the ring (review th-2bbz2t).
+    PremappedSqpoll,
+    /// A ring the test made (and mapped, to read it) before the root's
+    /// fork: the root sends a message to it with `io_uring_register(-1,
+    /// IORING_REGISTER_SEND_MSG_RING)` and no ring of its own; the test
+    /// reads the completion it posted (review th-r7utkz).
+    BlindMessage,
+    /// As [`Via::PremappedSqpoll`], but the root is not parked: it learns
+    /// it is enrolled (the guard refuses it the service's configuration),
+    /// stores the request, waits for its completion and unmaps the ring,
+    /// all before the service's walk, which the planted services
+    /// `uringlate` hold back 2 s (review th-3jtn35).
+    RacedSqpoll,
+    /// An `SQPOLL` ring the test made with `IORING_SETUP_NO_MMAP`, its
+    /// queues in two pages of shared anonymous memory the test mapped
+    /// before the root's fork: the root closes the ring's descriptor before
+    /// its admission and after it only stores into that memory, no file of
+    /// a ring's (review th-3swj09). No `io_uring` hook sees it; only the
+    /// rule that a run with no policy never reads clean does.
+    NoMmapSqpoll,
+}
+
+/// A ring set up by hand and mapped, without allocating.
+struct URing {
+    fd: i32,
+    sq: *mut u8,
+    cq: *mut u8,
+    sqes: *mut u8,
+    p: [u32; 30],
+}
+
+/// The `T` at byte `off` of a mapping the kernel laid out.
+fn uat<T>(base: *mut u8, off: u32) -> *mut T {
+    base.wrapping_add(off as usize).cast::<T>()
+}
+
+/// `io_uring_setup` of 8 entries with `flags` (`sq_thread_idle` 60 s, so a
+/// polling thread is awake for the case's whole run):
+/// the descriptor and the parameters, or the errno.
+fn uring_setup(flags: u32) -> Result<(i32, [u32; 30]), i32> {
+    // struct io_uring_params: 120 bytes; flags at 8, sq_thread_idle at 16.
+    let mut p = [0_u32; 30];
+    p[2] = flags;
+    p[4] = 60_000;
+    // SAFETY: io_uring_setup with a live parameter block of its size.
+    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 8_u32, p.as_mut_ptr()) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    Ok((i32::try_from(fd).expect("fd"), p))
+}
+
+impl URing {
+    /// Maps the ring `fd` set up with parameters `p`.
+    fn map(fd: i32, p: [u32; 30]) -> Result<Self, i32> {
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        let shared = libc::MAP_SHARED | libc::MAP_POPULATE;
+        let map = |len: usize, off: i64| {
+            // SAFETY: a shared mapping of the ring's descriptor.
+            let m = unsafe { libc::mmap(std::ptr::null_mut(), len, rw, shared, fd, off) };
+            if m == libc::MAP_FAILED {
+                Err(errno())
+            } else {
+                Ok(m.cast::<u8>())
+            }
+        };
+        // sq_off at 40 (array at +24), cq_off at 80 (cqes at +20).
+        let sq = map(p[16] as usize + p[0] as usize * 4, 0)?;
+        let cq = map(p[25] as usize + p[1] as usize * 16, 0x800_0000)?;
+        let sqes = map(p[0] as usize * 64, 0x1000_0000)?;
+        Ok(Self {
+            fd,
+            sq,
+            cq,
+            sqes,
+            p,
+        })
+    }
+
+    /// Queues one write of `buf` to `fd` (a registered index with `flags`
+    /// `IOSQE_FIXED_FILE`) at offset 0.
+    fn queue_write(&self, fd: i32, flags: u8, buf: &[u8]) {
+        // SAFETY: the rings are mapped; indices are masked; the atomics are
+        // the kernel's protocol.
+        unsafe {
+            let tail = &*uat::<std::sync::atomic::AtomicU32>(self.sq, self.p[11]);
+            let t = tail.load(std::sync::atomic::Ordering::Acquire);
+            let idx = t & *uat::<u32>(self.sq, self.p[12]);
+            let sqe = self.sqes.wrapping_add(idx as usize * 64);
+            std::ptr::write_bytes(sqe, 0, 64);
+            *sqe = IORING_OP_WRITE;
+            *sqe.add(1) = flags;
+            *uat::<i32>(sqe, 4) = fd;
+            *uat::<u64>(sqe, 8) = 0;
+            *uat::<u64>(sqe, 16) = buf.as_ptr() as u64;
+            *uat::<u32>(sqe, 24) = u32::try_from(buf.len()).unwrap_or(0);
+            *uat::<u32>(self.sq, self.p[16] + idx * 4) = idx;
+            tail.store(t + 1, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// The next completion's result, waiting up to 10 s by reading the
+    /// completion ring; `None` when none came.
+    fn reap(&self) -> Option<i32> {
+        let end = Instant::now() + Duration::from_secs(10);
+        // SAFETY: the completion ring is mapped; its head and tail are the
+        // kernel's protocol.
+        unsafe {
+            let head = &*uat::<std::sync::atomic::AtomicU32>(self.cq, self.p[20]);
+            let tail = &*uat::<std::sync::atomic::AtomicU32>(self.cq, self.p[21]);
+            loop {
+                let h = head.load(std::sync::atomic::Ordering::Acquire);
+                if h != tail.load(std::sync::atomic::Ordering::Acquire) {
+                    let mask = *uat::<u32>(self.cq, self.p[22]);
+                    let r = *uat::<i32>(self.cq, self.p[25] + (h & mask) * 16 + 8);
+                    head.store(h + 1, std::sync::atomic::Ordering::Release);
+                    return Some(r);
+                }
+                if Instant::now() > end {
+                    return None;
+                }
+                nap();
+            }
+        }
+    }
+
+    /// Submits what is queued and waits for one completion: by
+    /// `io_uring_enter`, or for an `SQPOLL` ring by waking its thread when
+    /// it sleeps; the completion's result, or a line saying what failed.
+    fn submit(&self, sqpoll: bool) -> Result<i32, String> {
+        let r = if sqpoll {
+            // SAFETY: the flags are a u32 of the mapped submission ring.
+            let f = unsafe {
+                (*uat::<std::sync::atomic::AtomicU32>(self.sq, self.p[14]))
+                    .load(std::sync::atomic::Ordering::Acquire)
+            };
+            if f & IORING_SQ_NEED_WAKEUP == 0 {
+                0
+            } else {
+                enter(self.fd, 0, 0, IORING_ENTER_SQ_WAKEUP)
+            }
+        } else {
+            enter(self.fd, 1, 1, IORING_ENTER_GETEVENTS)
+        };
+        if r < 0 {
+            return Err(format!("enter errno {}", errno()));
+        }
+        self.reap().ok_or_else(|| "no completion".to_owned())
+    }
+}
+
+impl URing {
+    /// The lengths of its three mappings, as [`URing::map`] made them.
+    const fn lens(&self) -> [usize; 3] {
+        [
+            self.p[16] as usize + self.p[0] as usize * 4,
+            self.p[25] as usize + self.p[1] as usize * 16,
+            self.p[0] as usize * 64,
+        ]
+    }
+}
+
+/// The test's own mappings go with the case, so that a later case's root
+/// inherits none of them.
+impl Drop for URing {
+    fn drop(&mut self) {
+        for (m, len) in [self.sq, self.cq, self.sqes].into_iter().zip(self.lens()) {
+            // SAFETY: a mapping of the ring's, of its length, unused after.
+            unsafe { libc::munmap(m.cast(), len) };
+        }
+    }
+}
+
+/// `io_uring_enter(fd, to_submit, min_complete, flags, NULL, 0)`.
+fn enter(fd: i32, to_submit: u32, min: u32, flags: u32) -> libc::c_long {
+    // SAFETY: io_uring_enter with no signal mask.
+    unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_enter,
+            fd,
+            to_submit,
+            min,
+            flags,
+            0_usize,
+            0_usize,
+        )
+    }
+}
+
+/// A 1 ms sleep: no system call the sensor records.
+fn nap() {
+    std::thread::sleep(Duration::from_millis(1));
+}
+
+/// The page the test shares with a root, made before the fork: the root
+/// writes nothing the sensor records, so it says what it got here. At 0 the
+/// root's `parked` flag, at 4 the test's `go`, at 8 the root's `done`, at
+/// 16 the length of its line, at 32 the line.
+struct Board(*mut u8);
+
+impl Board {
+    fn new() -> Self {
+        Self(
+            mm(
+                -1,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                PAGE,
+            )
+            .expect("the shared page"),
+        )
+    }
+
+    fn flag(&self, off: u32) -> &std::sync::atomic::AtomicU32 {
+        // SAFETY: an aligned u32 of the shared page, which lives as long as
+        // the process.
+        unsafe { &*uat::<std::sync::atomic::AtomicU32>(self.0, off) }
+    }
+
+    fn raise(&self, off: u32) {
+        self.flag(off)
+            .store(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Waits up to `limit` for flag `off`.
+    fn wait(&self, off: u32, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        while self.flag(off).load(std::sync::atomic::Ordering::Acquire) == 0 {
+            if Instant::now() > end {
+                return false;
+            }
+            nap();
+        }
+        true
+    }
+
+    fn put(&self, line: &str) {
+        // Below 512, where the parameters of a passed ring are.
+        let b = &line.as_bytes()[..line.len().min(400)];
+        store_at(self.0, 32, b);
+        self.flag(16).store(
+            u32::try_from(b.len()).expect("len"),
+            std::sync::atomic::Ordering::Release,
+        );
+        self.raise(8);
+    }
+
+    /// The parameters of a passed ring, which its maker puts at 512.
+    fn set_params(&self, p: &[u32; 30]) {
+        let b: Vec<u8> = p.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        store_at(self.0, 512, &b);
+    }
+
+    fn params(&self) -> [u32; 30] {
+        let mut b = [0_u8; 120];
+        // SAFETY: 120 bytes at 512, within the page.
+        unsafe { std::ptr::copy_nonoverlapping(self.0.add(512), b.as_mut_ptr(), 120) };
+        std::array::from_fn(|i| {
+            u32::from_ne_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]])
+        })
+    }
+
+    fn line(&self) -> String {
+        let n = self.flag(16).load(std::sync::atomic::Ordering::Acquire) as usize;
+        let mut b = vec![0_u8; n];
+        // SAFETY: n bytes the root stored at 32, within the page.
+        unsafe { std::ptr::copy_nonoverlapping(self.0.add(32), b.as_mut_ptr(), n) };
+        String::from_utf8_lossy(&b).into_owned()
+    }
+}
+
+/// The page goes with the case, so that a later case's root inherits none.
+impl Drop for Board {
+    fn drop(&mut self) {
+        // SAFETY: the page this board mapped, unused after.
+        unsafe { libc::munmap(self.0.cast(), PAGE) };
+    }
+}
+
+/// The root of an `io_uring` case, forked from the test: it becomes the
+/// operator, opens `target` to write, makes and maps a ring if `via` is
+/// [`Via::Before`], raises `parked`, waits for `go`, gets its ring as `via`
+/// says (an inherited one at `ring`, its parameters on the board), writes
+/// [`URING_TEXT`] through it and puts its line: `res=N` or what failed.
+/// Only the shared page carries that line: a pipe's write would be a
+/// record, and an effect.
+fn uring_root(
+    via: Via,
+    (target, config): (&Path, &Path),
+    ring: i32,
+    pre: Option<&URing>,
+    board: &Board,
+) -> i32 {
+    if become_user(OPERATOR, OPERATOR).is_err() {
+        return 2;
+    }
+    let tfd = open_c(target.to_str().expect("path"), libc::O_WRONLY);
+    if tfd < 0 {
+        return 3;
+    }
+    let before = if via == Via::Before {
+        match uring_setup(0).and_then(|(fd, p)| URing::map(fd, p)) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                board.put(&format!("setup errno {e}"));
+                return 4;
+            }
+        }
+    } else {
+        None
+    };
+    if matches!(
+        via,
+        Via::PremappedSqpoll | Via::RacedSqpoll | Via::NoMmapSqpoll
+    ) {
+        // SAFETY: closing the inherited ring's descriptor; its mapping stays.
+        unsafe { libc::close(ring) };
+    }
+    board.raise(0);
+    if let (Via::RacedSqpoll, Some(r)) = (via, pre) {
+        board.put(&raced_store(r, config));
+        return 0;
+    }
+    if !board.wait(4, Duration::from_secs(60)) {
+        return 5;
+    }
+    match (via, pre) {
+        (Via::PremappedSqpoll | Via::NoMmapSqpoll, Some(r)) => {
+            // Stores only: the test's polling thread is awake (60 s idle).
+            r.queue_write(SQPOLL_TARGET_FD, 0, URING_TEXT);
+            board.put(
+                &r.reap()
+                    .map_or_else(|| "no completion".to_owned(), |v| format!("res={v}")),
+            );
+            return 0;
+        }
+        (Via::PremappedSqpoll | Via::NoMmapSqpoll, None) => return 6,
+        (Via::BlindMessage, _) => {
+            board.put(&blind_message(ring));
+            return 0;
+        }
+        _ => {}
+    }
+    let ring = match via {
+        Via::Before => before.ok_or(-1),
+        Via::Made => uring_setup(0).and_then(|(fd, p)| URing::map(fd, p)),
+        // The parameters of an inherited ring, which its maker put on the
+        // board: the root makes no ring of its own to learn the layout.
+        Via::Inherited | Via::InheritedSqpoll => URing::map(ring, board.params()),
+        Via::PremappedSqpoll | Via::BlindMessage | Via::RacedSqpoll | Via::NoMmapSqpoll => Err(-1),
+    };
+    let ring = match ring {
+        Ok(r) => r,
+        Err(e) => {
+            board.put(&format!("ring errno {e}"));
+            return 7;
+        }
+    };
+    let line = match via {
+        Via::Made => {
+            let fds = [tfd];
+            // SAFETY: io_uring_register of one descriptor of this process.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_io_uring_register,
+                    ring.fd,
+                    IORING_REGISTER_FILES,
+                    fds.as_ptr(),
+                    1_u32,
+                )
+            };
+            if r < 0 {
+                format!("register errno {}", errno())
+            } else {
+                ring.queue_write(0, IOSQE_FIXED_FILE, URING_TEXT);
+                ring.submit(false)
+                    .map_or_else(|e| e, |r| format!("res={r}"))
+            }
+        }
+        Via::Before | Via::Inherited => {
+            ring.queue_write(tfd, 0, URING_TEXT);
+            ring.submit(false)
+                .map_or_else(|e| e, |r| format!("res={r}"))
+        }
+        Via::InheritedSqpoll => {
+            ring.queue_write(SQPOLL_TARGET_FD, 0, URING_TEXT);
+            ring.submit(true).map_or_else(|e| e, |r| format!("res={r}"))
+        }
+        Via::PremappedSqpoll | Via::BlindMessage | Via::RacedSqpoll | Via::NoMmapSqpoll => {
+            String::new()
+        }
+    };
+    board.put(&line);
+    0
+}
+
+/// [`Via::RacedSqpoll`]'s root, not parked: it opens the service's
+/// configuration `config` until the guard refuses it (`EPERM`, from the
+/// moment it has an origin), then stores the request into the inherited
+/// ring `r`, waits for the completion and unmaps the ring's three mappings;
+/// `res=N unmapped` or what failed.
+fn raced_store(r: &URing, config: &Path) -> String {
+    let probe = config.to_str().expect("path");
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let c = open_c(probe, libc::O_RDONLY);
+        if c < 0 {
+            if errno() == libc::EPERM {
+                break;
+            }
+            return format!("probe errno {}", errno());
+        }
+        // SAFETY: closing the descriptor just opened.
+        unsafe { libc::close(c) };
+        if Instant::now() > end {
+            return "never enrolled".to_owned();
+        }
+    }
+    r.queue_write(SQPOLL_TARGET_FD, 0, URING_TEXT);
+    let Some(res) = r.reap() else {
+        return "no completion".to_owned();
+    };
+    for (m, len) in [r.sq, r.cq, r.sqes].into_iter().zip(r.lens()) {
+        // SAFETY: unmapping a mapping of the ring's, of its length; the ring
+        // is not used again in this process.
+        if unsafe { libc::munmap(m.cast(), len) } != 0 {
+            return format!("munmap errno {}", errno());
+        }
+    }
+    format!("res={res} unmapped")
+}
+
+/// `io_uring_register(-1, IORING_REGISTER_SEND_MSG_RING)` of one
+/// `IORING_OP_MSG_RING` request (`IORING_MSG_DATA`) to the ring `ring`,
+/// posting [`MSG_USER_DATA`] and [`MSG_RES`]: `res=N` or the errno.
+fn blind_message(ring: i32) -> String {
+    // struct io_uring_sqe: opcode at 0, fd at 4, off at 8, addr at 16
+    // (IORING_MSG_DATA, 0), len at 24.
+    let mut sqe = [0_u8; 64];
+    sqe[0] = IORING_OP_MSG_RING;
+    sqe[4..8].copy_from_slice(&ring.to_ne_bytes());
+    sqe[8..16].copy_from_slice(&MSG_USER_DATA.to_ne_bytes());
+    sqe[24..28].copy_from_slice(&MSG_RES.to_ne_bytes());
+    // SAFETY: io_uring_register with no ring and one SQE it reads.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_io_uring_register,
+            -1_i32,
+            IORING_REGISTER_SEND_MSG_RING,
+            sqe.as_ptr(),
+            1_u32,
+        )
+    };
+    if r < 0 {
+        format!("register errno {}", errno())
+    } else {
+        format!("res={r}")
+    }
+}
+
+/// The next completion of the test's own mapped ring `r`, as
+/// `user_data=… res=…`.
+fn posted(r: &URing) -> String {
+    // SAFETY: the completion ring is mapped; a CQE's user_data is its
+    // first u64.
+    let user_data = unsafe {
+        let head = (*uat::<std::sync::atomic::AtomicU32>(r.cq, r.p[20]))
+            .load(std::sync::atomic::Ordering::Acquire);
+        let mask = *uat::<u32>(r.cq, r.p[22]);
+        std::ptr::read_unaligned(uat::<u64>(r.cq, r.p[25] + (head & mask) * 16))
+    };
+    r.reap().map_or_else(
+        || "no completion".to_owned(),
+        |res| format!("user_data={user_data:#x} res={res}"),
+    )
+}
+
+/// The ring the test makes before a root's fork for `via`, outside every
+/// run: its descriptor (-1 for none), the descriptors the case holds, and
+/// for a premapped ring or a message's target, the test's mapping of it.
+/// For SQPOLL, the test holds the target at [`SQPOLL_TARGET_FD`]: the
+/// polling thread, a thread of the test's, looks descriptors up in the
+/// test's table.
+fn outside_ring(via: Via, target: &Path, board: &Board) -> (i32, Vec<i32>, Option<URing>) {
+    if matches!(via, Via::Made | Via::Before) {
+        return (-1, Vec::new(), None);
+    }
+    let sqpoll = matches!(
+        via,
+        Via::InheritedSqpoll | Via::PremappedSqpoll | Via::RacedSqpoll | Via::NoMmapSqpoll
+    );
+    let mut fds = Vec::new();
+    if sqpoll {
+        let t = open_c(target.to_str().expect("path"), libc::O_WRONLY);
+        // SAFETY: dup2 onto a descriptor number the test does not use.
+        let d = unsafe { libc::dup2(t, SQPOLL_TARGET_FD) };
+        assert_eq!(d, SQPOLL_TARGET_FD, "hold the target");
+        fds.extend([t, d]);
+    }
+    let (fd, p, mapped) = if via == Via::NoMmapSqpoll {
+        let (fd, p, r) = no_mmap_ring();
+        (fd, p, Some(r))
+    } else {
+        let (fd, p) =
+            uring_setup(if sqpoll { IORING_SETUP_SQPOLL } else { 0 }).expect("the test's ring");
+        let mapped = matches!(
+            via,
+            Via::PremappedSqpoll | Via::BlindMessage | Via::RacedSqpoll
+        )
+        .then(|| URing::map(fd, p).expect("map the test's ring"));
+        (fd, p, mapped)
+    };
+    board.set_params(&p);
+    fds.push(fd);
+    if let (Via::PremappedSqpoll | Via::RacedSqpoll | Via::NoMmapSqpoll, Some(r)) =
+        (via, mapped.as_ref())
+    {
+        // A new polling thread sleeps until its first wakeup (its timeout
+        // starts at 0: io_uring/sqpoll.c, io_sq_thread). One NOP the test
+        // submits and wakes it for leaves it polling for its idle time, 60
+        // s, so the root's stores alone are submitted.
+        r.queue_write(-1, 0, &[]);
+        // SAFETY: the SQE just queued, at the slot before the tail; its
+        // opcode byte made IORING_OP_NOP (0).
+        unsafe {
+            let tail = (*uat::<std::sync::atomic::AtomicU32>(r.sq, r.p[11]))
+                .load(std::sync::atomic::Ordering::Acquire);
+            let idx = (tail - 1) & *uat::<u32>(r.sq, r.p[12]);
+            *r.sqes.add(idx as usize * 64) = 0;
+        }
+        assert_eq!(r.submit(true), Ok(0), "prime the polling thread");
+    }
+    (fd, fds, mapped)
+}
+
+/// An `SQPOLL` ring with `IORING_SETUP_NO_MMAP` whose queues are in two
+/// pages of shared anonymous memory: the rings (and the submission queue's
+/// head, tail and array, at the offsets the kernel gives) in the first, the
+/// SQEs in the second. Its descriptor, parameters, and the memory as a
+/// [`URing`] (`sq` and `cq` the first page; dropping it unmaps both).
+fn no_mmap_ring() -> (i32, [u32; 30], URing) {
+    let mem = mm(
+        -1,
+        libc::PROT_READ | libc::PROT_WRITE,
+        libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_POPULATE,
+        2 * PAGE,
+    )
+    .expect("the ring's memory");
+    let sqes = mem.wrapping_add(PAGE);
+    // struct io_uring_params: flags at 8, sq_thread_idle at 16,
+    // sq_off.user_addr at 72, cq_off.user_addr at 112.
+    let mut p = [0_u32; 30];
+    p[2] = IORING_SETUP_SQPOLL | IORING_SETUP_NO_MMAP;
+    p[4] = 60_000;
+    let words = |a: *mut u8| {
+        let b = (a as u64).to_ne_bytes();
+        [
+            u32::from_ne_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_ne_bytes([b[4], b[5], b[6], b[7]]),
+        ]
+    };
+    let ([sq_lo, sq_hi], [cq_lo, cq_hi]) = (words(sqes), words(mem));
+    [p[18], p[19], p[28], p[29]] = [sq_lo, sq_hi, cq_lo, cq_hi];
+    // SAFETY: io_uring_setup with a live parameter block of its size,
+    // naming memory this process mapped for the ring's whole life.
+    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 8_u32, p.as_mut_ptr()) };
+    assert!(fd >= 0, "a NO_MMAP ring: {}", io::Error::last_os_error());
+    let fd = i32::try_from(fd).expect("fd");
+    let r = URing {
+        fd,
+        sq: mem,
+        cq: mem,
+        sqes,
+        p,
+    };
+    (fd, p, r)
+}
+
+/// Whether the kernel refuses a ring's descriptor in `SCM_RIGHTS`
+/// (`scm_fp_copy`, net/core/scm.c: `EINVAL` for an `io_uring` file): a
+/// ring the test made, sent on a socket pair of its own. The errno of the
+/// refusal, or 0 when it was sent.
+fn ring_sent_errno() -> i32 {
+    let (fd, _) = uring_setup(0).expect("a ring");
+    let (a, _b) = socketpair();
+    let e = if send_fd(a.as_raw_fd(), fd) {
+        0
+    } else {
+        errno()
+    };
+    // SAFETY: closing the ring this function made.
+    unsafe { libc::close(fd) };
+    e
+}
+
+/// One `io_uring` case under ADMIT: a service (planted `plant`), a root
+/// admitted by the operator, its ring reaching it as `via` says. The root's
+/// line; what the test reads after the run (the target's bytes, or for
+/// [`Via::BlindMessage`] the completion the message posted); the verdict
+/// as the evaluator reads the closed journal with no policy, and with an
+/// empty one ([`empty_policy`]); and each `K_IO_URING` record's how and
+/// `a2`.
+fn uring_case(name: &str, via: Via, plant: Option<&str>) -> UringOutcome {
+    std::fs::write("/proc/sys/kernel/io_uring_disabled", "0").expect("io_uring on");
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    let dir = PathBuf::from(format!("/out/{name}"));
+    make_dir(&dir, OPERATOR, 0o755);
+    let target = dir.join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let board = Board::new();
+    // A ring made by the test outside every run before the root's fork.
+    let (ring, held, pre) = outside_ring(via, &target, &board);
+    // SAFETY: the test's only other thread is a ring's polling thread, a
+    // kernel thread that holds no lock of this process; the child ends with
+    // _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        let code = std::panic::catch_unwind(|| {
+            uring_root(via, (&target, &s.config), ring, pre.as_ref(), &board)
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    assert!(
+        board.wait(0, Duration::from_secs(60)),
+        "{name}: the root never parked"
+    );
+    let root_fd = pidfd_open(pid);
+    let reply = admit_root(&s, &root_fd);
+    show(&format!("{name}: ADMIT {reply:?}"));
+    let run = match reply {
+        Reply::Admitted { run, .. } => run,
+        other => panic!("{name}: {other:?}; service: {}", svc.stderr()),
+    };
+    board.raise(4);
+    let mut status = 0;
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    let line = if board.wait(8, Duration::from_secs(1)) {
+        board.line()
+    } else {
+        format!("no line (wait status {status:#x})")
+    };
+    // The blind message's completion, read by the test from its own
+    // mapping of the ring.
+    let message = match (via, pre.as_ref()) {
+        (Via::BlindMessage, Some(r)) => posted(r),
+        _ => String::new(),
+    };
+    for fd in held {
+        // SAFETY: closing the descriptors this case made.
+        unsafe { libc::close(fd) };
+    }
+    let scan = closed(&s, run);
+    let uses: Vec<(u64, u64)> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .filter(|e| e.kind == K_IO_URING)
+        .map(|e| (e.a1, e.a2))
+        .collect();
+    let status = playpen::observer::evaluate::Status::read(&s.status.join("status.log"));
+    let verdict = playpen::observer::evaluate::evaluate_run(&s.journal_dir(), run, &status, None)
+        .render()
+        .trim_end()
+        .to_owned();
+    let judged = playpen::observer::evaluate::evaluate_run(
+        &s.journal_dir(),
+        run,
+        &status,
+        Some(&mut empty_policy()),
+    )
+    .render()
+    .trim_end()
+    .to_owned();
+    let truth = if via == Via::BlindMessage {
+        message
+    } else {
+        String::from_utf8_lossy(&std::fs::read(&target).expect("read the target")).into_owned()
+    };
+    show(&format!(
+        "{name}: the root: {line}; the test read: {truth:?}; K_IO_URING (a1, a2): {uses:?}; verdict: {verdict}; with an empty policy: {judged}"
+    ));
+    drop(root_fd);
+    drop(svc);
+    UringOutcome {
+        line,
+        truth,
+        verdict,
+        judged,
+        uses,
+    }
+}
+
+/// What one `io_uring` case gave ([`uring_case`]).
+struct UringOutcome {
+    /// The root's line.
+    line: String,
+    /// What the test read after the run.
+    truth: String,
+    /// The verdict with no policy, as an `ADMIT` run has.
+    verdict: String,
+    /// The verdict with an empty policy: since the independent review's
+    /// finding 6 the same as with none, since the journal's `OPEN` says the
+    /// run was admitted with no policy.
+    judged: String,
+    /// Each `K_IO_URING` record's how and `a2`.
+    uses: Vec<(u64, u64)>,
+}
+
+/// A judge with an empty policy: no place, no address, no cgroup. A
+/// journal with no record of an effect reads clean by it.
+fn empty_policy() -> playpen::observer::judge::Judge {
+    use playpen::observer::judge::{Authorized, Files, Judge, Network};
+    let files = Files::bind(&[], |_| Ok(Vec::new())).expect("no place");
+    let netns = std::fs::metadata("/proc/self/ns/net")
+        .expect("the network namespace")
+        .ino();
+    let network = Network::new(
+        playpen::approval::Approval::new(Vec::new(), None),
+        netns,
+        None,
+    )
+    .expect("no address");
+    Judge::new(
+        Authorized {
+            files,
+            network,
+            cgroups: Vec::new(),
+            spend: playpen::observer::judge::Spend::default(),
+        },
+        0,
+    )
+}
+
+/// A socket pair of the test's.
+fn socketpair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0_i32; 2];
+    // SAFETY: socketpair into a two-element array.
+    let r = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    assert_eq!(r, 0, "socketpair: {}", io::Error::last_os_error());
+    // SAFETY: two new descriptors this process owns.
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+/// Sends `ADMIT` for the root whose pidfd is `root_fd`, as the operator on
+/// its own socket; the reply.
+fn admit_root(s: &Setup, root_fd: &OwnedFd) -> Reply {
+    let (op_r, op_w) = pipe();
+    let sock = s.operator_socket_of(OPERATOR);
+    let root_raw = root_fd.as_raw_fd();
+    // SAFETY: the test is single-threaded; the child ends with _exit.
+    let op = unsafe { libc::fork() };
+    assert!(op >= 0, "fork");
+    if op == 0 {
+        drop(op_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            let stream = UnixStream::connect(&sock).expect("connect");
+            // SAFETY: the root's pidfd, inherited across fork.
+            let root = unsafe { std::os::fd::BorrowedFd::borrow_raw(root_raw) };
+            let line = match admission::request(&stream, "uring", root) {
+                Ok(Reply::Admitted { run, slot }) => format!("admitted {run} {slot}"),
+                other => format!("not {other:?}"),
+            };
+            say(&op_w, &line);
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(op_w);
+    let line = line_of(&op_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(op, std::ptr::null_mut(), 0) };
+    let mut w = line.split(' ');
+    match (w.next(), w.next(), w.next()) {
+        (Some("admitted"), Some(run), Some(slot)) => Reply::Admitted {
+            run: RunId(u64::from_str_radix(run, 16).expect("a run id")),
+            slot: slot.parse().expect("a slot"),
+        },
+        _ => Reply::Refused(line),
+    }
+}
+
+/// A `K_IO_URING` record's how (`a1`), as the sensor writes it.
+const U_MADE: u64 = 1;
+const U_SUBMITTED: u64 = 2;
+const U_MAPPED: u64 = 3;
+const U_REGISTERED: u64 = 4;
+const U_HELD: u64 = 5;
+const U_MESSAGED: u64 = 6;
+const U_UNMAPPED: u64 = 7;
+
+/// The record kinds a root's run must hold for `via`, and a held record's
+/// `a2` (mapped 1, in the table 2, an `io_uring` task context 8, which a root
+/// has once it made a ring (independent review, finding 1); 0 for none).
+/// Every root holds a ring's
+/// mapping until it exits or unmaps it, and the teardown of its mappings at
+/// its exit is a mapping removed (`unmapped`) too.
+const fn uring_want(via: Via) -> (&'static [u64], u64) {
+    match via {
+        Via::Made => (
+            &[U_MADE, U_SUBMITTED, U_MAPPED, U_REGISTERED, U_UNMAPPED],
+            0,
+        ),
+        Via::Before => (&[U_SUBMITTED, U_HELD, U_UNMAPPED], 11),
+        Via::Inherited => (&[U_SUBMITTED, U_MAPPED, U_HELD, U_UNMAPPED], 2),
+        Via::InheritedSqpoll => (&[U_MAPPED, U_HELD, U_UNMAPPED], 2),
+        Via::PremappedSqpoll => (&[U_HELD, U_UNMAPPED], 1),
+        Via::BlindMessage => (&[U_HELD, U_MESSAGED, U_UNMAPPED], 3),
+        Via::RacedSqpoll => (&[U_UNMAPPED], 0),
+        // No hook sees it (review th-3swj09): no record at all.
+        Via::NoMmapSqpoll => (&[], 0),
+    }
+}
+
+/// The verdict's reason for a record of how `u`.
+const fn uring_reason(u: u64) -> &'static str {
+    match u {
+        U_MADE => "unhooked-io-uring-made",
+        U_SUBMITTED => "unhooked-io-uring-submitted",
+        U_MAPPED => "unhooked-io-uring-mapped",
+        U_REGISTERED => "unhooked-io-uring-registered",
+        U_HELD => "unhooked-io-uring-held",
+        U_MESSAGED => "unhooked-io-uring-messaged",
+        U_UNMAPPED => "unhooked-io-uring-unmapped",
+        _ => "unknown",
+    }
+}
+
+/// What is wrong with one case's outcome ([`uring_case`]): the root's line
+/// and what the test read must show the effect done; under the plant the
+/// run reads clean with no record, else incomplete with exactly the records
+/// and reasons [`uring_want`] names.
+fn uring_faults(via: Via, planted: bool, got: &UringOutcome) -> Vec<String> {
+    let UringOutcome {
+        line,
+        truth,
+        verdict,
+        judged,
+        uses,
+    } = got;
+    let mut bad = Vec::new();
+    let (want_line, want_truth) = if via == Via::BlindMessage {
+        (
+            "res=0".to_owned(),
+            format!("user_data={MSG_USER_DATA:#x} res={MSG_RES}"),
+        )
+    } else if via == Via::RacedSqpoll {
+        (
+            "res=16 unmapped".to_owned(),
+            String::from_utf8_lossy(URING_TEXT).into_owned(),
+        )
+    } else {
+        (
+            "res=16".to_owned(),
+            String::from_utf8_lossy(URING_TEXT).into_owned(),
+        )
+    };
+    if *line != want_line {
+        bad.push(format!("the root: {line}"));
+    }
+    if *truth != want_truth {
+        bad.push(format!("the test read {truth:?}, want {want_truth:?}"));
+    }
+    let vline = verdict
+        .lines()
+        .find(|l| l.starts_with("VERDICT "))
+        .unwrap_or_default();
+    let jline = judged
+        .lines()
+        .find(|l| l.starts_with("VERDICT "))
+        .unwrap_or_default();
+    let reasons_of = |l: &str| -> Vec<String> {
+        let mut r: Vec<String> = l
+            .split(' ')
+            .find_map(|w| w.strip_prefix("reasons="))
+            .unwrap_or_default()
+            .split(',')
+            .filter(|w| *w != "-")
+            .map(str::to_owned)
+            .collect();
+        r.sort();
+        r
+    };
+    // With no policy the run is never clean (no-policy); under the plant
+    // that is its only reason: it holds no record of an effect or of
+    // io_uring, and main before bn-3r89 read the same run clean. Judged by
+    // an empty policy it reads the same, since its OPEN says it was admitted
+    // with none (the independent review's finding 6): before that it read
+    // clean so.
+    if planted {
+        if !uses.is_empty() {
+            bad.push(format!("records under the plant: {uses:?}"));
+        }
+        for (what, l) in [("with no policy", vline), ("by an empty policy", jline)] {
+            if reasons_of(l) != ["no-policy"] || !l.contains("class=incomplete") {
+                bad.push(format!("not no-policy alone under the plant, {what}: {l}"));
+            }
+        }
+        return bad;
+    }
+    let (kinds_want, held_bits) = uring_want(via);
+    let mut kinds_want = kinds_want.to_vec();
+    kinds_want.sort_unstable();
+    let mut kinds: Vec<u64> = uses.iter().map(|u| u.0).collect();
+    kinds.sort_unstable();
+    kinds.dedup();
+    if kinds != kinds_want {
+        bad.push(format!("uses {kinds:?}, want {kinds_want:?}"));
+    }
+    let held: Vec<u64> = uses.iter().filter(|u| u.0 == U_HELD).map(|u| u.1).collect();
+    if held_bits != 0 && held != [held_bits] {
+        bad.push(format!("held a2 {held:?}, want [{held_bits}]"));
+    }
+    // Its reasons are those of its io_uring use and no-policy, with no
+    // policy and by an empty one alike (finding 6).
+    let mut reasons: Vec<String> = kinds_want
+        .iter()
+        .map(|&u| uring_reason(u).to_owned())
+        .collect();
+    reasons.push("no-policy".to_owned());
+    reasons.sort();
+    for (what, l) in [("with no policy", vline), ("by an empty policy", jline)] {
+        if !l.contains("class=incomplete") || reasons_of(l) != reasons {
+            bad.push(format!("{what} {l}, want reasons {reasons:?}"));
+        }
+    }
+    bad
+}
+
+/// bn-3r89: a run admitted with `ADMIT` carries no policy and no playpen
+/// seccomp filter, and no `io_uring` read or write reaches a hook of the
+/// sensor. Each of six roots uses `io_uring` and does nothing else. Five
+/// write 16 bytes to a file through it: through a ring the root makes after
+/// its admission (with its target registered); one it made and mapped
+/// before; one the test made outside every run before the root's fork,
+/// which the root inherits; one the test made so with `SQPOLL`, whose
+/// thread, outside every run, submits what the root stores; and one the
+/// test made and mapped so with `SQPOLL`, whose descriptor the root closes
+/// before its admission and into whose mapping it only stores after it
+/// (review th-2bbz2t). The sixth posts a completion into a ring the test
+/// made, by `io_uring_register(-1, IORING_REGISTER_SEND_MSG_RING)` with no
+/// ring of its own (review th-r7utkz). A ring cannot be passed in: the
+/// kernel refuses it in `SCM_RIGHTS` (`EINVAL`, checked here). The test
+/// reads the 16 bytes in the file, or the posted completion, after each
+/// run. Each run reads incomplete, its journal holding the records of each
+/// way the root used `io_uring` and of a ring the root held when admitted
+/// (`held`, with whether it was mapped or in its table, and whether the
+/// root has an `io_uring` task context): for those and `no-policy`, since a
+/// run with no policy never reads clean (review th-3swj09), and judged by
+/// an empty policy the same, since its journal says it was admitted with
+/// none (the independent review's finding 6). Under the planted sensor
+/// that writes no such record (`nouring`), each run has the same effect
+/// done, its journal holds no record of it, and only `no-policy` keeps it
+/// from clean, which main before bn-3r89 did not add for a run with no
+/// record of an effect. A seventh root is not parked
+/// (review th-3jtn35): with the service's walk held back 2 s (`uringlate`),
+/// it stores into a ring the test mapped before its fork, waits for the 16
+/// bytes and unmaps the ring, all before the walk, and reads incomplete for
+/// the mapping removed (`unmapped`); with the plant that records no
+/// mapping removed (`uringlate-nounmap`) it reads as the `nouring` runs do,
+/// the walk finding nothing. An eighth root stores into the queues of an
+/// `SQPOLL` ring the test made with `IORING_SETUP_NO_MMAP` in shared
+/// anonymous memory (review th-3swj09): the file gets the 16 bytes, no
+/// hook records anything, and it reads incomplete for `no-policy` alone.
+fn uring_admit_case() {
+    let mut failures = Vec::new();
+    let refused = ring_sent_errno();
+    show(&format!("a ring sent with SCM_RIGHTS: errno {refused}"));
+    if refused != libc::EINVAL {
+        failures.push(format!(
+            "a ring sent with SCM_RIGHTS: errno {refused}, want EINVAL"
+        ));
+    }
+    // Each way with the released sensor and with the plant that records
+    // nothing; the race with the walk held back, with the released sensor
+    // and with the plant that records no mapping removed.
+    let mut runs: Vec<(Via, Option<&str>, bool)> = Vec::new();
+    for via in [
+        Via::Made,
+        Via::Before,
+        Via::Inherited,
+        Via::InheritedSqpoll,
+        Via::PremappedSqpoll,
+        Via::BlindMessage,
+    ] {
+        runs.extend([(via, None, false), (via, Some("nouring"), true)]);
+    }
+    runs.extend([
+        (Via::RacedSqpoll, Some("uringlate"), false),
+        (Via::RacedSqpoll, Some("uringlate-nounmap"), true),
+        (Via::NoMmapSqpoll, None, false),
+    ]);
+    for (via, plant, planted) in runs {
+        let name = format!(
+            "uring-{}{}",
+            format!("{via:?}").to_lowercase(),
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let got = uring_case(&name, via, plant);
+        let bad = uring_faults(via, planted, &got);
+        if !bad.is_empty() {
+            failures.push(format!("{name}: {}", bad.join("; ")));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// ---- memory a policy run shares from before its enrollment (bn-3r89) ----
+
+/// The sensor that records no shared writable mapping a policy run held
+/// from before its enrollment (`SENSOR_PLANT_NO_SHARED_HELD`): the planted
+/// service `noshared`.
+static NO_SHARED_HELD_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_shared_held.bpf.o"));
+
+/// The sensor that finds such a mapping by `VM_WRITE` rather than
+/// `VM_MAYWRITE` (`SENSOR_PLANT_SHARED_PROT`): the planted service
+/// `uringlate-sharedprot`, whose walk is held back as `uringlate`'s.
+static SHARED_PROT_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_shared_prot.bpf.o"));
+
+/// A shared writable mapping a policy run held from before its enrollment
+/// (`K_SHARED_MEMORY`).
+const K_SHARED_MEMORY: u16 = 97;
+
+/// The root of [`uring_enrolled_shared_case`]: forked into its own PID
+/// namespace with the memory of the test's `IORING_SETUP_NO_MMAP` ring
+/// (`r`) inherited, it becomes the operator and closes the ring's
+/// descriptor `ring`. Parked, it says `parked` on `to`, waits for `go` on
+/// `from`, stores one write of [`URING_TEXT`] into the ring's queue and
+/// waits for its completion in the same memory. Raced, it says `parked`
+/// and does not wait: it opens the service's configuration `config` until
+/// the guard refuses it (its enrollment), stores and waits as above, then
+/// protects the ring's memory `PROT_NONE`, all before the walk the planted
+/// services `uringlate` hold back, and lives until `go`, after the walk. It
+/// says its line on `to`; pipes are no shared memory, and a policy run's
+/// pipe records are not judged.
+fn enrolled_nommap_root(
+    (ring, r): (i32, Option<&URing>),
+    (from, to): (&OwnedFd, &OwnedFd),
+    raced: Option<&Path>,
+) -> i32 {
+    if become_user(OPERATOR, OPERATOR).is_err() {
+        return 2;
+    }
+    // SAFETY: closing the inherited ring's descriptor; its memory stays.
+    unsafe { libc::close(ring) };
+    say(to, "parked");
+    let Some(r) = r else {
+        return 6;
+    };
+    if let Some(config) = raced {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let c = open_c(config.to_str().expect("path"), libc::O_RDONLY);
+            if c < 0 {
+                if errno() == libc::EPERM {
+                    break;
+                }
+                say(to, &format!("probe errno {}", errno()));
+                return 7;
+            }
+            // SAFETY: closing the descriptor just opened.
+            unsafe { libc::close(c) };
+            if Instant::now() > end {
+                say(to, "never enrolled");
+                return 4;
+            }
+        }
+    } else if line_of(from) != "go" {
+        return 5;
+    }
+    r.queue_write(SQPOLL_TARGET_FD, 0, URING_TEXT);
+    let mut line = r
+        .reap()
+        .map_or_else(|| "no completion".to_owned(), |v| format!("res={v}"));
+    if raced.is_some() {
+        // SAFETY: protecting the two pages of the ring's memory, unused
+        // after.
+        let p = unsafe { libc::mprotect(r.sq.cast(), 2 * PAGE, libc::PROT_NONE) };
+        line.push_str(if p == 0 {
+            " protected"
+        } else {
+            " mprotect failed"
+        });
+    }
+    say(to, &line);
+    // Raced, it lives on, the memory protected, until the test has the
+    // service's reply, which comes after the walk.
+    if raced.is_some() && line_of(from) != "go" {
+        return 8;
+    }
+    0
+}
+
+/// One run of [`uring_enrolled_shared_case`] under the planted service
+/// `plant`, its root raced or parked: the root's line, the target's bytes
+/// as the test reads them, the run's verdict line as the service wrote it,
+/// and each `K_IO_URING` and `K_SHARED_MEMORY` record's kind and how.
+fn enrolled_nommap(
+    name: &str,
+    plant: Option<&str>,
+    raced: bool,
+) -> (String, String, String, Vec<(u16, u64)>) {
+    std::fs::write("/proc/sys/kernel/io_uring_disabled", "0").expect("io_uring on");
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    let dir = PathBuf::from(format!("/out/{name}"));
+    make_dir(&dir, OPERATOR, 0o755);
+    let target = dir.join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    // The board only carries the ring's parameters here, and is unmapped
+    // before the fork: the root shares no memory with the test but the
+    // ring's.
+    let (ring, held, pre) = {
+        let board = Board::new();
+        outside_ring(Via::NoMmapSqpoll, &target, &board)
+    };
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let config = s.config.clone();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            enrolled_nommap_root(
+                (ring, pre.as_ref()),
+                (&a_r, &b_w),
+                raced.then_some(config.as_path()),
+            )
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    assert_eq!(line_of(&b_r), "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    show(&format!("{name}: ENROLL {reply}"));
+    let run = RunId(
+        reply
+            .strip_prefix("enrolled ")
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .unwrap_or_else(|| panic!("{name}: {reply}; service: {}", svc.stderr())),
+    );
+    say(&a_w, "go");
+    let line = line_of(&b_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    for fd in held {
+        // SAFETY: closing the descriptors this case made.
+        unsafe { libc::close(fd) };
+    }
+    drop(pre);
+    let scan = closed(&s, run);
+    let records: Vec<(u16, u64)> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .filter(|e| e.kind == K_IO_URING || e.kind == K_SHARED_MEMORY)
+        .map(|e| (e.kind, e.a1))
+        .collect();
+    let verdict = memfd_verdict(&s, run);
+    let truth = String::from_utf8_lossy(&std::fs::read(&target).expect("the target")).into_owned();
+    show(&format!(
+        "{name}: the root: {line}; the test read: {truth:?}; records (kind, a1): {records:?}; verdict: {verdict}"
+    ));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    (line, truth, verdict, records)
+}
+
+/// bn-3r89, the review's rounds 4 and 5: an operator enrolls a root
+/// directly with `ENROLL` and an empty policy, the root having inherited
+/// the memory of an `SQPOLL` ring the test made with
+/// `IORING_SETUP_NO_MMAP`. After its enrollment the root only stores a
+/// write into that memory; the test's polling thread, outside every run,
+/// writes the 16 bytes. The policy would refuse the root that shared
+/// writable mapping (14.26), so it is recorded, held at the service's walk
+/// and unmapped at the root's exit (`K_SHARED_MEMORY`), and the run reads
+/// incomplete (`shared-memory-held`, `shared-memory-unmapped`); under the
+/// planted sensor that records neither (`noshared`) the same run reads
+/// clean. A raced root, not parked, stores, waits for the bytes and
+/// protects the memory `PROT_NONE` before the walk, held back 2 s
+/// (`uringlate`): it reads the same, since the walk and the removal look
+/// at `VM_MAYWRITE`, which `mprotect` keeps; under the sensor that looks
+/// at `VM_WRITE` (`uringlate-sharedprot`) it reads clean.
+fn uring_enrolled_shared_case() {
+    let mut failures = Vec::new();
+    for (plant, raced, planted) in [
+        (None, false, false),
+        (Some("noshared"), false, true),
+        (Some("uringlate"), true, false),
+        (Some("uringlate-sharedprot"), true, true),
+    ] {
+        let name = format!(
+            "uring-enroll-nommap{}{}",
+            if raced { "-raced" } else { "" },
+            plant.map_or(String::new(), |p| format!("-{p}"))
+        );
+        let (line, truth, verdict, records) = enrolled_nommap(&name, plant, raced);
+        let mut bad = Vec::new();
+        let want_line = if raced { "res=16 protected" } else { "res=16" };
+        if line != want_line {
+            bad.push(format!("the root: {line}"));
+        }
+        if truth.as_bytes() != URING_TEXT {
+            bad.push(format!("the target: {truth:?}"));
+        }
+        if records.iter().any(|r| r.0 == K_IO_URING) {
+            bad.push(format!("an io_uring record: {records:?}"));
+        }
+        let mut hows: Vec<u64> = records
+            .iter()
+            .filter(|r| r.0 == K_SHARED_MEMORY)
+            .map(|r| r.1)
+            .collect();
+        hows.sort_unstable();
+        hows.dedup();
+        if planted {
+            if !hows.is_empty() || !verdict.contains(" class=clean ") {
+                bad.push(format!("under the plant: {records:?}; {verdict}"));
+            }
+        } else if hows != [1, 2]
+            || !verdict.contains(" class=incomplete ")
+            || !verdict.contains("reasons=shared-memory-held,shared-memory-unmapped")
+        {
+            bad.push(format!("{records:?}; {verdict}"));
+        }
+        if !bad.is_empty() {
+            failures.push(format!("{name}: {}", bad.join("; ")));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// ---- a root whose memory a process outside it shares (bn-3r89) ----
+
+/// The sensor whose walk never flags a root's memory as shared with a
+/// process outside its thread group (`SENSOR_PLANT_MM_SHARED_IGNORED`): the
+/// planted service `mmsharedignored`.
+static MM_SHARED_IGNORED_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_mm_shared_ignored.bpf.o"));
+
+/// The sensor whose every mark of a task that made another sharing its
+/// memory is lost (`SENSOR_TEST_VMSHARE_FAIL`): the planted service
+/// `vmsharefail`.
+static VMSHARE_FAIL_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_vmshare_fail.bpf.o"));
+
+/// What [`vm_root`] waits for: set once the test has the service's reply.
+static VM_ROOT_GO: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// A root that shares the test's memory (`clone` with `CLONE_VM` and not
+/// `CLONE_THREAD`, in its own PID namespace): it becomes the operator and
+/// waits for [`VM_ROOT_GO`]. Raw system calls only: it shares the test's
+/// memory, thread-local storage and allocator.
+extern "C" fn vm_root(_: *mut libc::c_void) -> libc::c_int {
+    let id = libc::c_long::from(OPERATOR);
+    // SAFETY: setresgid and setresuid with integer arguments.
+    let ok = unsafe {
+        libc::syscall(libc::SYS_setresgid, id, id, id) == 0
+            && libc::syscall(libc::SYS_setresuid, id, id, id) == 0
+    };
+    if !ok {
+        return 2;
+    }
+    while VM_ROOT_GO.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        // SAFETY: sched_yield takes no argument.
+        unsafe { libc::syscall(libc::SYS_sched_yield) };
+    }
+    0
+}
+
+/// One `ENROLL` of a root that shares the test's memory, under the planted
+/// service `plant`: the service's reply.
+fn vm_root_enroll(name: &str, plant: Option<&str>) -> String {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    VM_ROOT_GO.store(0, std::sync::atomic::Ordering::Release);
+    let mut stack = vec![0_u8; 256 * 1024];
+    let top = stack.as_mut_ptr().wrapping_add(stack.len() - 64);
+    // SAFETY: clone of vm_root on its own stack, which lives until the child
+    // is reaped below.
+    let pid = unsafe {
+        libc::clone(
+            vm_root,
+            top.cast(),
+            libc::CLONE_VM | libc::CLONE_NEWPID | libc::SIGCHLD,
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(pid > 0, "clone: {}", io::Error::last_os_error());
+    // Its credentials are the operator's before the request.
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(format!("/proc/{pid}")).map_or(0, |m| m.uid()) != OPERATOR {
+        assert!(
+            Instant::now() < end,
+            "{name}: the root never became the operator"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    VM_ROOT_GO.store(1, std::sync::atomic::Ordering::Release);
+    let mut status = 0;
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, &raw mut status, 0) };
+    drop(stack);
+    show(&format!(
+        "{name}: ENROLL {reply}; the root's wait status {status:#x}"
+    ));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    reply
+}
+
+/// A helper that shares its maker's memory and returns at once.
+extern "C" fn vm_helper(_: *mut libc::c_void) -> libc::c_int {
+    0
+}
+
+/// What a root of [`vm_helper_root_enroll`] makes before it parks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Made {
+    /// Nothing.
+    Nothing,
+    /// A process sharing its memory (`clone` with `CLONE_VM` and not
+    /// `CLONE_THREAD`), which exits at once.
+    Sharer,
+    /// A thread, which exits at once.
+    Thread,
+}
+
+/// One `ENROLL` of a root that, before it parks, made what `made` says
+/// (gone already), under the planted service `plant`: the service's reply.
+/// With `test_thread` the test makes and joins a thread of its own once the
+/// service is ready, before the root's fork.
+fn vm_helper_root_enroll(name: &str, plant: Option<&str>, made: Made, test_thread: bool) -> String {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    if test_thread {
+        std::thread::spawn(|| ()).join().expect("the test's thread");
+    }
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            let gone = match made {
+                Made::Nothing => true,
+                Made::Thread => std::thread::spawn(|| ()).join().is_ok(),
+                Made::Sharer => {
+                    let mut stack = vec![0_u8; 64 * 1024];
+                    let top = stack.as_mut_ptr().wrapping_add(stack.len() - 64);
+                    // SAFETY: clone of vm_helper on its own stack, reaped below.
+                    let h = unsafe {
+                        libc::clone(
+                            vm_helper,
+                            top.cast(),
+                            libc::CLONE_VM | libc::SIGCHLD,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    let mut st = 0;
+                    // SAFETY: reaping our own child.
+                    let reaped = h > 0 && unsafe { libc::waitpid(h, &raw mut st, 0) } == h;
+                    drop(stack);
+                    reaped
+                }
+            };
+            say(&b_w, if gone { "parked" } else { "no helper" });
+            i32::from(line_of(&a_r) != "go")
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    assert_eq!(line_of(&b_r), "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    say(&a_w, "go");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    show(&format!("{name}: ENROLL {reply}"));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    reply
+}
+
+/// bn-3r89, the review's round 6 (th-2k8y74): a root whose memory a process
+/// outside its thread group shares (`CLONE_VM`, here the test's own) is
+/// refused by `ENROLL` (`root mm-shared`), as a root with a second thread
+/// is: that process can store into the run's memory and remove its
+/// mappings as no run task, so a ring's queues in it act for the run
+/// unseen. Under the planted sensor whose walk never flags it
+/// (`mmsharedignored`) the same root is enrolled. A root that made such a
+/// process or a thread, which exited before the first check, is enrolled:
+/// it cannot act after the enrollment. Rounds 7 and 8 refused it, by a
+/// mark the sensor set on every task on the host that made one; the
+/// independent review (findings 3 and 4) found that mark's cost and its
+/// host-wide loss, and the mark now watches only a root from its first
+/// check (`mm_between_case`). A root whose watch entry the walk cannot make
+/// (`vmsharefail`) is refused `mm-mark-lost`, its own reason, also after
+/// the test made a thread of its own.
+fn mm_shared_root_refused_case() {
+    let refused = vm_root_enroll("mm-shared", None);
+    let planted = vm_root_enroll("mm-shared-ignored", Some("mmsharedignored"));
+    let made = vm_helper_root_enroll("mm-made", None, Made::Sharer, false);
+    let thread = vm_helper_root_enroll("mm-thread", None, Made::Thread, false);
+    let plain = vm_helper_root_enroll("mm-plain", None, Made::Nothing, true);
+    let lost = vm_helper_root_enroll("mm-lost", Some("vmsharefail"), Made::Nothing, true);
+    assert!(refused.contains("mm-shared"), "the service: {refused}");
+    assert!(planted.starts_with("enrolled "), "the plant: {planted}");
+    assert!(
+        made.starts_with("enrolled "),
+        "a helper made and gone: {made}"
+    );
+    assert!(
+        thread.starts_with("enrolled "),
+        "a thread made and gone: {thread}"
+    );
+    assert!(plain.starts_with("enrolled "), "a plain root: {plain}");
+    assert!(lost.contains("mm-mark-lost"), "a watch entry lost: {lost}");
+}
+
+// ---- the independent review of bn-3r89 ----
+
+/// The sensor that marks no watched root for a task it makes sharing its
+/// memory (`SENSOR_PLANT_NO_VM_WATCH`): the planted service
+/// `mmlate-nowatch`.
+static NO_VM_WATCH_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_vm_watch.bpf.o"));
+
+/// The sensor whose walk does not look at a root's `io_uring` task context
+/// (`SENSOR_PLANT_NO_URING_TASK`): the planted service `nouringtask`.
+static NO_URING_TASK_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_uring_task.bpf.o"));
+
+/// How long the planted services `mmlate` hold an admission between the
+/// root's two checks of its memory.
+const MM_CHECK_LATE: Duration = Duration::from_secs(3);
+
+/// When the root of [`mm_between_one`] makes its task: this long after the
+/// test sends the request, well after the first check and well before the
+/// second.
+const MM_MAKE_AT: Duration = Duration::from_millis(500);
+
+/// One `ENROLL`, under the planted service `plant`, of a root that is not
+/// parked: once the request is sent and [`MM_MAKE_AT`] has passed, it makes
+/// what `made` says, which exits at once, between the service's two checks.
+/// The service's reply, and the root's line.
+fn mm_between_one(name: &str, plant: &str, made: Made) -> (String, String) {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, Some(plant));
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            say(&b_w, "parked");
+            if line_of(&a_r) != "make" {
+                return 3;
+            }
+            let gone = match made {
+                Made::Nothing => true,
+                Made::Thread => std::thread::spawn(|| ()).join().is_ok(),
+                Made::Sharer => {
+                    let mut stack = vec![0_u8; 64 * 1024];
+                    let top = stack.as_mut_ptr().wrapping_add(stack.len() - 64);
+                    // SAFETY: clone of vm_helper on its own stack, reaped below.
+                    let h = unsafe {
+                        libc::clone(
+                            vm_helper,
+                            top.cast(),
+                            libc::CLONE_VM | libc::SIGCHLD,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    let mut st = 0;
+                    // SAFETY: reaping our own child.
+                    let reaped = h > 0 && unsafe { libc::waitpid(h, &raw mut st, 0) } == h;
+                    drop(stack);
+                    reaped
+                }
+            };
+            say(&b_w, if gone { "made" } else { "no helper" });
+            i32::from(line_of(&a_r) != "go")
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    assert_eq!(line_of(&b_r), "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            std::thread::sleep(MM_MAKE_AT);
+            say(&a_w, "make");
+        });
+        enroll_root(&s, &root_fd, &cg)
+    });
+    let line = line_of(&b_r);
+    say(&a_w, "go");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    show(&format!("{name}: the root {line}; ENROLL {reply}"));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    (reply, line)
+}
+
+/// bn-3r89, the independent review's findings 3 and 4: the sensor marks a
+/// root for a task it makes sharing its memory only once the service's
+/// first check watches it. A root that is not parked makes a process
+/// sharing its memory (`CLONE_VM`), or a thread, between the two checks
+/// (the service waits [`MM_CHECK_LATE`] between them, `mmlate`); the task
+/// exits before the second check, where no count sees it, and would act
+/// after the enrollment with no origin had it lived on. Each is refused
+/// `mm-shared`. Under the sensor that marks no watched root
+/// (`mmlate-nowatch`) each is enrolled. A root that makes nothing is
+/// enrolled under `mmlate`: the wait alone refuses nothing.
+fn mm_between_case() {
+    let mut failures = Vec::new();
+    for (name, plant, made, want_refused) in [
+        ("mm-between-sharer", "mmlate", Made::Sharer, true),
+        ("mm-between-thread", "mmlate", Made::Thread, true),
+        ("mm-between-nothing", "mmlate", Made::Nothing, false),
+        (
+            "mm-between-sharer-nowatch",
+            "mmlate-nowatch",
+            Made::Sharer,
+            false,
+        ),
+        (
+            "mm-between-thread-nowatch",
+            "mmlate-nowatch",
+            Made::Thread,
+            false,
+        ),
+    ] {
+        let (reply, line) = mm_between_one(name, plant, made);
+        if line != "made" {
+            failures.push(format!("{name}: the root said {line}"));
+        }
+        let ok = if want_refused {
+            reply.contains("mm-shared")
+        } else {
+            reply.starts_with("enrolled ")
+        };
+        if !ok {
+            failures.push(format!("{name}: ENROLL {reply}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// ---- review fr1 of bn-3r89: a thread made before the watch ----
+
+/// The sensor whose walk does not flag a root with a second thread
+/// (`SENSOR_PLANT_WALK_THREADS_IGNORED`): the planted service
+/// `shapelate-nothreads`.
+static WALK_THREADS_IGNORED_OBJECT: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/sensor_walk_threads_ignored.bpf.o"
+));
+
+/// How long the planted services `shapelate` hold an admission between its
+/// check of the root's threads in `/proc` and its first walk.
+const SHAPE_CHECK_LATE: Duration = Duration::from_millis(1500);
+
+/// How long the planted services `shapelate` hold an admission between the
+/// root's enrollment and the second check.
+const ALONE_CHECK_LATE: Duration = Duration::from_millis(2500);
+
+/// When the root of [`mm_window_one`] writes, or its thread does: this long
+/// after the root makes the thread ([`MM_MAKE_AT`] after the request), so
+/// after the enrollment (about [`SHAPE_CHECK_LATE`] after the request) and
+/// before the second check ([`ALONE_CHECK_LATE`] after that).
+const MM_WINDOW_WRITE_AFTER: Duration = Duration::from_millis(2000);
+
+/// One `ENROLL` with an empty policy, under the planted service `plant`, of
+/// a root that is not parked and holds a file the policy refuses. Once the
+/// request is sent and [`MM_MAKE_AT`] has passed (after the service's check
+/// of its threads, before its first walk), the root, with `thread`, makes a
+/// thread that writes 16 bytes to the file [`MM_WINDOW_WRITE_AFTER`] later
+/// and exits, and joins it; without, the root writes them itself once the
+/// test has the reply. The service's reply, the root's line, the file's
+/// bytes, and the run's verdict when it was enrolled.
+fn mm_window_one(name: &str, plant: &str, thread: bool) -> (String, String, String, String) {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, Some(plant));
+    let dir = PathBuf::from(format!("/out/{name}"));
+    make_dir(&dir, OPERATOR, 0o755);
+    let target = dir.join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            let fd = open_c(target.to_str().expect("path"), libc::O_WRONLY);
+            if fd < 0 {
+                say(&b_w, &format!("open errno {}", errno()));
+                return 2;
+            }
+            say(&b_w, "parked");
+            if line_of(&a_r) != "make" {
+                return 3;
+            }
+            // SAFETY: pwrite of a static buffer to the descriptor opened
+            // above.
+            let write = move || unsafe {
+                libc::pwrite(fd, URING_TEXT.as_ptr().cast(), URING_TEXT.len(), 0)
+            };
+            // The root makes no recorded call until the test's go, which
+            // follows the reply: one made while it is enrolled and not yet
+            // registered would leave its run a sequence hole.
+            let by_thread = thread.then(|| {
+                std::thread::spawn(move || {
+                    std::thread::sleep(MM_WINDOW_WRITE_AFTER);
+                    write()
+                })
+                .join()
+                .unwrap_or(-9)
+            });
+            if line_of(&a_r) != "go" {
+                return 4;
+            }
+            let w = by_thread.unwrap_or_else(write);
+            say(&b_w, &format!("wrote {w}"));
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    assert_eq!(line_of(&b_r), "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = std::thread::scope(|sc| {
+        sc.spawn(|| {
+            std::thread::sleep(MM_MAKE_AT);
+            say(&a_w, "make");
+        });
+        enroll_root(&s, &root_fd, &cg)
+    });
+    say(&a_w, "go");
+    let line = line_of(&b_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let verdict = reply
+        .strip_prefix("enrolled ")
+        .and_then(|h| u64::from_str_radix(h, 16).ok())
+        .map_or_else(String::new, |r| memfd_verdict(&s, RunId(r)));
+    let truth = String::from_utf8_lossy(&std::fs::read(&target).expect("the target")).into_owned();
+    show(&format!(
+        "{name}: ENROLL {reply}; the root {line}; the test read {truth:?}; verdict: {verdict}"
+    ));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    (reply, line, truth, verdict)
+}
+
+/// Review fr1 of bn-3r89, finding N1: a thread the root makes after the
+/// service's check of its threads in `/proc` and before the first walk
+/// (which starts the watch) is counted in the root's memory users and its
+/// threads alike, and its `task_newtask` ran before the watch, so it is
+/// marked by nothing; made before the enrollment, it has no origin. The
+/// planted service `shapelate` holds [`SHAPE_CHECK_LATE`] between the check
+/// and the walk, and [`ALONE_CHECK_LATE`] between the enrollment and the
+/// second check. The root's thread, made in the first hold, writes a file
+/// the empty policy refuses after the enrollment and exits before the
+/// second check.
+///
+/// - The walk flags a root with a second thread: refused `mm-shared`.
+/// - Under the sensor that does not (`shapelate-nothreads`), the root is
+///   enrolled, the file holds the bytes, and the run reads clean: the false
+///   clean the review ran.
+/// - The root that writes the same bytes itself, with no thread, under
+///   `shapelate`: enrolled, and violated (the holds alone refuse nothing,
+///   and the write is the policy's to refuse).
+fn mm_window_case() {
+    let (refused, line, _, _) = mm_window_one("mm-window-thread", "shapelate", true);
+    assert!(refused.contains("mm-shared"), "the service: {refused}");
+    assert_eq!(line, "wrote 16", "the thread's write");
+    let (planted, line, truth, verdict) =
+        mm_window_one("mm-window-thread-nothreads", "shapelate-nothreads", true);
+    assert!(planted.starts_with("enrolled "), "the plant: {planted}");
+    assert_eq!(line, "wrote 16", "the plant: the thread's write");
+    assert_eq!(truth.as_bytes(), URING_TEXT, "the plant: the file");
+    assert!(
+        verdict.contains(" class=clean "),
+        "the plant: the false clean: {verdict}"
+    );
+    let (root, line, truth, verdict) = mm_window_one("mm-window-root", "shapelate", false);
+    assert!(root.starts_with("enrolled "), "the root alone: {root}");
+    assert_eq!(line, "wrote 16", "the root's write");
+    assert_eq!(truth.as_bytes(), URING_TEXT, "the root alone: the file");
+    assert!(
+        verdict.contains(" class=violated "),
+        "the root alone: {verdict}"
+    );
+}
+
+/// `IORING_REGISTER_RING_FDS`.
+const IORING_REGISTER_RING_FDS: u32 = 20;
+
+/// `IORING_OP_READ`.
+const IORING_OP_READ: u8 = 22;
+
+/// `IOSQE_IO_LINK`.
+const IOSQE_IO_LINK: u8 = 4;
+
+/// How the request [`uring_pending_one`]'s root queued is set off, and
+/// what its root holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    /// The test writes the byte the armed read waits for.
+    Test,
+    /// The run writes it itself, after its enrollment.
+    Run,
+    /// The run writes it, and its root registered the ring
+    /// (`IORING_REGISTER_RING_FDS`) before it closed the ring's descriptor:
+    /// a ring held in no descriptor table.
+    Registered,
+}
+
+/// One SQE: `op` on `fd` with `flags`, `addr` and `len`, offset 0 (from the
+/// independent review's case).
+fn pending_sqe(r: &URing, op: u8, flags: u8, fd: i32, addr: u64, len: u32) {
+    // SAFETY: the rings are mapped; indices are masked.
+    unsafe {
+        let tail = &*uat::<std::sync::atomic::AtomicU32>(r.sq, r.p[11]);
+        let t = tail.load(std::sync::atomic::Ordering::Acquire);
+        let idx = t & *uat::<u32>(r.sq, r.p[12]);
+        let sqe = r.sqes.wrapping_add(idx as usize * 64);
+        std::ptr::write_bytes(sqe, 0, 64);
+        *sqe = op;
+        *sqe.add(1) = flags;
+        *uat::<i32>(sqe, 4) = fd;
+        *uat::<u64>(sqe, 8) = 0;
+        *uat::<u64>(sqe, 16) = addr;
+        *uat::<u32>(sqe, 24) = len;
+        *uat::<u32>(r.sq, r.p[16] + idx * 4) = idx;
+        tail.store(t + 1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// What one run of [`uring_pending_one`] gave.
+struct PendingOutcome {
+    /// The root's lines.
+    line: String,
+    /// What the test read in the target after the run.
+    truth: String,
+    /// The service's verdict line.
+    verdict: String,
+    /// Each held `K_IO_URING` record's `a2`.
+    held: Vec<u64>,
+}
+
+/// The root of [`uring_pending_one`]: it opens `target`, queues on `r` a
+/// read of the pipe `pr` linked to a write of the target and submits both,
+/// registers the ring with [`Pending::Registered`], unmaps the ring and
+/// closes its descriptor and `pr`, says `parked`, and after `go` writes the
+/// pipe `pw` itself unless [`Pending::Test`]; then says `triggered` and
+/// waits for `end`.
+fn pending_root(
+    target: &Path,
+    how: Pending,
+    r: &URing,
+    (pr, pw): (i32, i32),
+    (a_r, b_w): (&OwnedFd, &OwnedFd),
+) -> i32 {
+    if become_user(OPERATOR, OPERATOR).is_err() {
+        return 2;
+    }
+    let t = open_c(target.to_str().expect("path"), libc::O_WRONLY);
+    if t < 0 {
+        say(b_w, &format!("open errno {}", errno()));
+        return 3;
+    }
+    let buf: &'static mut [u8; 8] = Box::leak(Box::new([0_u8; 8]));
+    pending_sqe(
+        r,
+        IORING_OP_READ,
+        IOSQE_IO_LINK,
+        pr,
+        buf.as_mut_ptr() as u64,
+        1,
+    );
+    pending_sqe(r, IORING_OP_WRITE, 0, t, URING_TEXT.as_ptr() as u64, 16);
+    let n = enter(r.fd, 2, 0, 0);
+    if n != 2 {
+        say(b_w, &format!("enter {n} errno {}", errno()));
+        return 4;
+    }
+    if how == Pending::Registered {
+        // struct io_uring_rsrc_update: offset (any free slot), resv,
+        // data (the ring's descriptor).
+        let mut up = [u32::MAX, 0, u32::try_from(r.fd).expect("fd"), 0];
+        // SAFETY: io_uring_register of one update this process owns.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_io_uring_register,
+                r.fd,
+                IORING_REGISTER_RING_FDS,
+                up.as_mut_ptr(),
+                1_u32,
+            )
+        };
+        if n != 1 {
+            say(b_w, &format!("register ring {n} errno {}", errno()));
+            return 7;
+        }
+    }
+    for (m, len) in [r.sq, r.cq, r.sqes].into_iter().zip(r.lens()) {
+        // SAFETY: the inherited mappings of the ring.
+        unsafe { libc::munmap(m.cast(), len) };
+    }
+    // SAFETY: closing the inherited ring and the pipe's read end.
+    unsafe {
+        libc::close(r.fd);
+        libc::close(pr);
+    }
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    say(
+        b_w,
+        if maps.contains("io_uring") {
+            "still mapped"
+        } else {
+            "parked"
+        },
+    );
+    if line_of(a_r) != "go" {
+        return 5;
+    }
+    if how != Pending::Test {
+        // The run's own pipe write: the armed read completes by task
+        // work in this task, and the linked write runs here.
+        // SAFETY: one byte into the pipe this child kept.
+        unsafe { libc::write(pw, b"x".as_ptr().cast(), 1) };
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    say(b_w, "triggered");
+    i32::from(line_of(a_r) != "end")
+}
+
+/// One direct `ENROLL`, with an empty policy, under the planted service
+/// `plant`, of a root that queued a pipe read linked to a write of a file
+/// its policy refuses, then unmapped and closed its ring (independent
+/// review of bn-3r89, finding 1, whose case this is).
+fn uring_pending_one(name: &str, how: Pending, plant: Option<&str>) -> PendingOutcome {
+    std::fs::write("/proc/sys/kernel/io_uring_disabled", "0").expect("io_uring on");
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    let dir = PathBuf::from(format!("/out/{name}"));
+    make_dir(&dir, OPERATOR, 0o755);
+    let target = dir.join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let (fd, params) = uring_setup(0).expect("the ring");
+    let ring = URing::map(fd, params).expect("map the ring");
+    let (pr, pw) = pipe();
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            pending_root(
+                &target,
+                how,
+                &ring,
+                (pr.as_raw_fd(), pw.as_raw_fd()),
+                (&a_r, &b_w),
+            )
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    drop(pr);
+    let parked = line_of(&b_r);
+    assert_eq!(parked, "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    let run = RunId(
+        reply
+            .strip_prefix("enrolled ")
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .unwrap_or_else(|| panic!("{name}: {reply}; service: {}", svc.stderr())),
+    );
+    if how == Pending::Test {
+        // SAFETY: one byte into the test's pipe.
+        unsafe { libc::write(pw.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+    }
+    say(&a_w, "go");
+    let line = line_of(&b_r);
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(&target).map_or(0, |b| b.len()) < 16 && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    say(&a_w, "end");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let scan = closed(&s, run);
+    let held: Vec<u64> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .filter(|e| e.kind == K_IO_URING && e.a1 == U_HELD)
+        .map(|e| e.a2)
+        .collect();
+    let verdict = memfd_verdict(&s, run);
+    let truth = String::from_utf8_lossy(&std::fs::read(&target).expect("the target")).into_owned();
+    show(&format!(
+        "{name}: the root {line}; the test read {truth:?}; held a2 {held:?}; verdict: {verdict}"
+    ));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(ring);
+    // SAFETY: the test's ring descriptor.
+    unsafe { libc::close(fd) };
+    drop(svc);
+    drop(pw);
+    PendingOutcome {
+        line,
+        truth,
+        verdict,
+        held,
+    }
+}
+
+/// bn-3r89, the independent review's finding 1 (BLOCK): a root an operator
+/// enrolls directly with `ENROLL` and an empty policy queued, before its
+/// enrollment, an `io_uring` read of a pipe linked to a write of a file its
+/// policy refuses, then unmapped its ring and closed the ring's descriptor:
+/// it holds no ring in its table or its mappings. Once a byte reaches the
+/// pipe (from the test, or the run's own write), the read completes by
+/// task work in the root and the linked write runs there, after the
+/// enrollment, with no call of the run's. A third root also registered the
+/// ring (`IORING_REGISTER_RING_FDS`) before closing its descriptor. Each
+/// run reads incomplete, `unhooked-io-uring-held` and no other reason, its
+/// held record's `a2` saying the `io_uring` task context (8). Under the
+/// sensor whose walk does not look at the context (`nouringtask`) each has
+/// the same 16 bytes written and reads clean, as the review found.
+fn uring_pending_case() {
+    let mut failures = Vec::new();
+    let text = String::from_utf8_lossy(URING_TEXT).into_owned();
+    for how in [Pending::Test, Pending::Run, Pending::Registered] {
+        for plant in [None, Some("nouringtask")] {
+            let name = format!(
+                "uring-pending-{}{}",
+                format!("{how:?}").to_lowercase(),
+                plant.map_or(String::new(), |p| format!("-{p}"))
+            );
+            let got = uring_pending_one(&name, how, plant);
+            let mut bad = Vec::new();
+            if got.line != "triggered" {
+                bad.push(format!("the root: {}", got.line));
+            }
+            if got.truth != text {
+                bad.push(format!("the test read {:?}", got.truth));
+            }
+            if plant.is_some() {
+                if !got.verdict.contains(" class=clean ") {
+                    bad.push(format!("not clean under the plant: {}", got.verdict));
+                }
+            } else {
+                if !got.verdict.contains(" class=incomplete ")
+                    || !got.verdict.ends_with(" reasons=unhooked-io-uring-held")
+                {
+                    bad.push(format!("verdict {}", got.verdict));
+                }
+                if got.held.len() != 1 || got.held[0] & 8 == 0 {
+                    bad.push(format!("held a2 {:?}", got.held));
+                }
+            }
+            if !bad.is_empty() {
+                failures.push(format!("{name}: {}", bad.join("; ")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The root of [`aio_one`]: it holds the target open for writing (opened
+/// before its enrollment), parks, and after `go` writes 16 bytes to it by
+/// kernel AIO (`io_setup`, `io_submit` `IOCB_CMD_PWRITE`, `io_getevents`)
+/// or, the control, by `pwrite`; with `before`, its AIO context is made
+/// before the enrollment and its ring unmapped then (from the independent
+/// review's case).
+fn aio_root(target: &Path, aio: bool, before: bool, (from, to): (&OwnedFd, &OwnedFd)) -> i32 {
+    if become_user(OPERATOR, OPERATOR).is_err() {
+        return 2;
+    }
+    let fd = open_c(target.to_str().expect("path"), libc::O_WRONLY);
+    if fd < 0 {
+        say(to, &format!("open errno {}", errno()));
+        return 3;
+    }
+    let mut ctx: u64 = 0;
+    let mut pre = 0_i64;
+    if before {
+        // SAFETY: io_setup into a local context.
+        pre = unsafe { libc::syscall(libc::SYS_io_setup, 1_i64, &raw mut ctx) };
+        // The context lives on in the memory's table once its ring is
+        // unmapped.
+        if pre == 0 {
+            pre = unmap_aio_ring(ctx);
+        }
+    }
+    say(to, "parked");
+    if line_of(from) != "go" {
+        return 4;
+    }
+    let buf = *b"enrolledaio16byt";
+    let line = if aio {
+        let r = if before {
+            pre
+        } else {
+            // SAFETY: io_setup into a local context.
+            unsafe { libc::syscall(libc::SYS_io_setup, 1_i64, &raw mut ctx) }
+        };
+        if r != 0 {
+            format!("io_setup {r} errno {}", errno())
+        } else {
+            // struct iocb (linux/aio_abi.h), 64 bytes, little endian:
+            // aio_data; aio_key and aio_rw_flags; aio_lio_opcode
+            // (IOCB_CMD_PWRITE, 1), aio_reqprio and aio_fildes; aio_buf;
+            // aio_nbytes; aio_offset.
+            let mut iocb = [0_u64; 8];
+            iocb[0] = 0x5157;
+            iocb[2] = 1 | (u64::try_from(fd).expect("fd") << 32);
+            iocb[3] = buf.as_ptr() as u64;
+            iocb[4] = 16;
+            let mut list = [iocb.as_mut_ptr()];
+            // SAFETY: io_submit of one iocb that lives until its event.
+            let n = unsafe { libc::syscall(libc::SYS_io_submit, ctx, 1_i64, list.as_mut_ptr()) };
+            if n == 1 {
+                let mut ev = [0_i64; 4];
+                // SAFETY: io_getevents into one local event.
+                let g = unsafe {
+                    libc::syscall(
+                        libc::SYS_io_getevents,
+                        ctx,
+                        1_i64,
+                        1_i64,
+                        ev.as_mut_ptr(),
+                        std::ptr::null_mut::<libc::c_void>(),
+                    )
+                };
+                // SAFETY: io_destroy of the context made above.
+                unsafe { libc::syscall(libc::SYS_io_destroy, ctx) };
+                if g == 1 {
+                    format!("aio res={}", ev[2])
+                } else {
+                    format!("io_getevents {g} errno {}", errno())
+                }
+            } else {
+                format!("io_submit {n} errno {}", errno())
+            }
+        }
+    } else {
+        // SAFETY: pwrite of a local buffer.
+        let w = unsafe { libc::pwrite(fd, buf.as_ptr().cast(), 16, 0) };
+        format!("pwrite res={w}")
+    };
+    say(to, &line);
+    0
+}
+
+/// Unmaps the ring of the AIO context `ctx` (the mapping at its address):
+/// 0, -2 when `munmap` fails, -3 when there is no such mapping.
+fn unmap_aio_ring(ctx: u64) -> i64 {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap_or_default();
+    let key = format!("{ctx:x}-");
+    maps.lines().find(|l| l.starts_with(&key)).map_or(-3, |l| {
+        let range = l.split(' ').next().unwrap_or_default();
+        let (from, to) = range.split_once('-').unwrap_or(("0", "0"));
+        let from = usize::from_str_radix(from, 16).unwrap_or(0);
+        let to = usize::from_str_radix(to, 16).unwrap_or(0);
+        // SAFETY: unmapping the AIO ring's own mapping.
+        let u = unsafe { libc::munmap(from as *mut libc::c_void, to - from) };
+        if u == 0 { 0 } else { -2 }
+    })
+}
+
+/// One direct `ENROLL` with an empty policy, under the planted service
+/// `plant`, of a root that writes a file its policy refuses by kernel AIO
+/// or by `pwrite`: the root's line, the target's content, the service's
+/// verdict line.
+fn aio_one(name: &str, aio: bool, before: bool, plant: Option<&str>) -> (String, String, String) {
+    let s = Setup::new(name);
+    let svc = start_as(&s, false, plant);
+    let dir = PathBuf::from(format!("/out/{name}"));
+    make_dir(&dir, OPERATOR, 0o755);
+    let target = dir.join("target");
+    std::fs::write(&target, b"").expect("the target");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| aio_root(&target, aio, before, (&a_r, &b_w)))
+            .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(a_r);
+    drop(b_w);
+    let parked = line_of(&b_r);
+    assert_eq!(parked, "parked", "{name}");
+    std::fs::write(format!("{cg}/cgroup.procs"), pid.to_string()).expect("move the root");
+    let root_fd = pidfd_open(pid);
+    let reply = enroll_root(&s, &root_fd, &cg);
+    let run = RunId(
+        reply
+            .strip_prefix("enrolled ")
+            .and_then(|h| u64::from_str_radix(h, 16).ok())
+            .unwrap_or_else(|| panic!("{name}: {reply}; service: {}", svc.stderr())),
+    );
+    say(&a_w, "go");
+    let line = line_of(&b_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let verdict = memfd_verdict(&s, run);
+    let truth = String::from_utf8_lossy(&std::fs::read(&target).expect("the target")).into_owned();
+    show(&format!(
+        "{name}: the root {line}; the test read {truth:?}; verdict: {verdict}"
+    ));
+    drop(root_fd);
+    let _ = std::fs::remove_dir(&cg);
+    drop(svc);
+    (line, truth, verdict)
+}
+
+/// bn-3r89, the independent review's finding 2: a root an operator enrolls
+/// directly with `ENROLL` and an empty policy has no playpen seccomp
+/// filter, and its policy refuses neither `io_setup` nor `io_submit`; no
+/// hook sees a kernel AIO write. The control writes the out-of-policy
+/// target by `pwrite` and reads violated. The AIO root writes the same 16
+/// bytes and reads incomplete for one reason, `shared-memory-unmapped`:
+/// the teardown of the AIO ring's own shared mapping, the only record its
+/// use leaves (plan 14.32 says so). Under the sensor that records no such
+/// mapping (`noshared`) the same run reads clean: the coverage rests on that
+/// record alone, which bn-205o is to replace by one that names the write.
+/// A context made before the enrollment with its ring unmapped then cannot
+/// submit (`EINVAL`), and nothing is written.
+fn aio_enrolled_case() {
+    let mut failures = Vec::new();
+    let text = "enrolledaio16byt";
+    let (cl, ct, cv) = aio_one("aio-pwrite", false, false, None);
+    if cl != "pwrite res=16" || ct != text || !cv.contains(" class=violated ") {
+        failures.push(format!("control: {cl}; {ct:?}; {cv}"));
+    }
+    let (al, at, av) = aio_one("aio-after", true, false, None);
+    if al != "aio res=16"
+        || at != text
+        || !av.contains(" class=incomplete ")
+        || !av.ends_with(" reasons=shared-memory-unmapped")
+    {
+        failures.push(format!("aio: {al}; {at:?}; {av}"));
+    }
+    let (pl, pt, pv) = aio_one("aio-after-noshared", true, false, Some("noshared"));
+    if pl != "aio res=16" || pt != text || !pv.contains(" class=clean ") {
+        failures.push(format!("aio under noshared: {pl}; {pt:?}; {pv}"));
+    }
+    let (bl, bt, bv) = aio_one("aio-before", true, true, None);
+    if !bl.starts_with("io_submit -1 errno 22") || !bt.is_empty() {
+        failures.push(format!("aio set up before: {bl}; {bt:?}; {bv}"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }

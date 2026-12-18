@@ -225,6 +225,8 @@ pub const KINDS: &[u16] = &[
     93, // a send through no hooked function (K_SEND_UNHOOKED, bn-sfo4)
     94, // a memfd a run task created (K_MEMFD_NEW, bn-1774)
     95, // a registered helper's write (K_HELPER_WRITE, bn-285i)
+    96, // a run task's use of io_uring (K_IO_URING, bn-3r89)
+    97, // memory a policy run shares from before its enrollment (K_SHARED_MEMORY, bn-3r89)
 ];
 
 /// The kind of a socket's release (`K_SK_RELEASE` in the sensor, bn-1wy5),
@@ -937,6 +939,10 @@ pub struct Open {
     pub slot: u64,
     /// What the slot is.
     pub role: Role,
+    /// The service admitted the run with no policy (`ADMIT`): it never
+    /// reads clean, whatever judge it is given (bn-3r89, the independent
+    /// review's finding 6). [`Open::ADMIT`] in the payload.
+    pub admit: bool,
     /// Every tracing program's recursion misses, summed, at registration.
     pub misses: u64,
     /// The run's counters at enrollment; its records take numbers above
@@ -948,6 +954,11 @@ impl Open {
     /// The length of the payload.
     pub const LEN: usize = 32 + 48;
 
+    /// The payload's flag (bytes 20 to 24, which were zero before it, so an
+    /// evaluator that predates it refuses the record): the run was admitted
+    /// with no policy.
+    pub const ADMIT: u32 = 1;
+
     /// The payload.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -955,7 +966,8 @@ impl Open {
         p.extend_from_slice(&self.epoch.to_le_bytes());
         p.extend_from_slice(&self.slot.to_le_bytes());
         p.extend_from_slice(&(self.role as u32).to_le_bytes());
-        p.extend_from_slice(&[0; 4]);
+        let flags = if self.admit { Self::ADMIT } else { 0 };
+        p.extend_from_slice(&flags.to_le_bytes());
         p.extend_from_slice(&self.misses.to_le_bytes());
         put_counters(&mut p, &self.counters);
         p
@@ -964,7 +976,7 @@ impl Open {
     /// The payload `p`, if it is a well-formed one.
     #[must_use]
     pub fn decode(p: &[u8]) -> Option<Self> {
-        if p.len() != Self::LEN || p[20..24] != [0; 4] {
+        if p.len() != Self::LEN || le_u32(p, 20) & !Self::ADMIT != 0 {
             return None;
         }
         let role = match le_u32(p, 16) {
@@ -976,6 +988,7 @@ impl Open {
             epoch: le_u64(p, 0),
             slot: le_u64(p, 8),
             role,
+            admit: le_u32(p, 20) & Self::ADMIT != 0,
             misses: le_u64(p, 24),
             counters: get_counters(p, 32),
         })
@@ -1706,13 +1719,15 @@ impl Collector {
         src: &mut dyn Source,
         now: Instant,
     ) -> Result<(), CollectError> {
-        self.register_bounded(slot, id, role, holder, None, enrolled, src, now)
+        self.register_bounded(slot, id, role, holder, None, false, enrolled, src, now)
     }
 
     /// [`Collector::register`], with the run's enclosing boundary: the PID
     /// namespace whose PID 1 is its root ([`super::respond::Walker::boundary`]),
     /// kept in its registration so that a later service can empty it once
-    /// the run's lineage is lost ([`Collector::recover_with`]).
+    /// the run's lineage is lost ([`Collector::recover_with`]); and with
+    /// `admit` when the service admitted it with no policy (`ADMIT`), which
+    /// its journal's [`Open`] says.
     ///
     /// # Errors
     ///
@@ -1728,6 +1743,7 @@ impl Collector {
         role: Role,
         holder: u64,
         pidns: Option<Boundary>,
+        admit: bool,
         enrolled: &RunCounters,
         src: &mut dyn Source,
         now: Instant,
@@ -1797,6 +1813,7 @@ impl Collector {
             epoch: self.epoch,
             slot,
             role,
+            admit,
             misses: misses_sum(&misses),
             counters: *enrolled,
         };

@@ -329,6 +329,14 @@ pub struct Misses {
 /// send read clean (docs/sandbox-plan.md 14.20).
 pub const RELEASE_PROGRAM: &str = "n_sk_destruct";
 
+/// The program that marks a root under admission that made a task sharing
+/// its memory (`tp_btf/task_newtask`, bn-3r89).
+///
+/// A tracing program, which the
+/// kernel can skip: the admission refuses a root when it was skipped
+/// between the root's two checks (`mm-mark-lost`).
+pub const VM_WATCH_PROGRAM: &str = "task_newtask";
+
 impl Misses {
     /// Whether a miss of this program is loss, which the collector charges
     /// to every open run: every tracing program's but the release's
@@ -1492,6 +1500,10 @@ mod tests {
         "fentry/xsk_mmap",
         "fentry/xsk_poll",
         "fentry/xsk_recvmsg",
+        "fentry/io_submit_sqes",
+        "tp_btf/io_uring_register",
+        "fentry/io_uring_sync_msg_ring",
+        "fentry/remove_vma",
         "fexit/unix_socketpair",
         "fexit/unix_accept",
         "fentry/sk_destruct",
@@ -1671,7 +1683,7 @@ mod tests {
             sections.iter().any(|s| s == "iter/task"),
             "the response's walk missing from {sections:?}"
         );
-        assert_eq!(specs.len(), 98, "{sections:?}");
+        assert_eq!(specs.len(), 102, "{sections:?}");
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();

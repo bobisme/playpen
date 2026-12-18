@@ -18,7 +18,9 @@
 //! - unrelated to any run (the cost every process on the host pays): a
 //!   `getppid` loop; 64-byte `pwrite` and `pread` on one tmpfs file; 64-byte
 //!   writes and reads through one pipe (the path of `lsm/file_permission`
-//!   and the `vfs_read`/`vfs_write` exits); S07's `sysloop` (open, `pwrite`,
+//!   and the `vfs_read`/`vfs_write` exits); one `io_uring` NOP submitted and
+//!   waited for per iteration (the path of `fentry/io_submit_sqes`,
+//!   bn-3r89); S07's `sysloop` (open, `pwrite`,
 //!   `pread`, `fstat`, close and `getppid` per iteration, on tmpfs); and a
 //!   build (`make -j4` of 48 generated C files and a link, as S07 built);
 //! - enrolled (admitted by the service on the operator's socket, its
@@ -145,7 +147,7 @@ struct Spec {
     limit: f64,
 }
 
-const SPECS: [Spec; 7] = [
+const SPECS: [Spec; 8] = [
     Spec {
         name: "getppid x1M",
         work: Work::Loop("getppid", 1_000_000),
@@ -161,6 +163,12 @@ const SPECS: [Spec; 7] = [
     Spec {
         name: "pipe rw x200k",
         work: Work::Loop("pipe", 200_000),
+        enrolled: false,
+        limit: SYSCALL_LIMIT,
+    },
+    Spec {
+        name: "io_uring nop x200k",
+        work: Work::Loop("uring", 200_000),
         enrolled: false,
         limit: SYSCALL_LIMIT,
     },
@@ -220,6 +228,10 @@ fn main() {
         );
         println!("\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out");
         return;
+    }
+    // The io_uring loop runs as the operator (bn-3r89).
+    if let Err(e) = std::fs::write("/proc/sys/kernel/io_uring_disabled", "0") {
+        println!("io_uring_disabled: {e}");
     }
     match bench() {
         Ok(()) => {
@@ -282,7 +294,7 @@ fn run_loop(args: &[String]) -> i32 {
     let mut rb = [0_u8; 64];
     let mut fds = [-1_i32; 2];
     let fd = match kind.as_str() {
-        "getppid" | "sysloop" | "meta" | "sockets" | "sends" => -1,
+        "getppid" | "sysloop" | "meta" | "sockets" | "sends" | "uring" | "threads" | "spawn" => -1,
         // SAFETY: open with a valid C string.
         "rw" => unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o644) },
         "pipe" => {
@@ -319,27 +331,17 @@ fn run_loop(args: &[String]) -> i32 {
                 libc::write(fds[1], buf.as_ptr().cast(), 64) == 64
                     && libc::read(fds[0], rb.as_mut_ptr().cast(), 64) == 64
             }),
-            "sockets" => match sockets_loop(n) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("loop sockets: {e}");
-                    false
-                }
-            },
-            "sends" => match sends_loop(n) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("loop sends: {e}");
-                    false
-                }
-            },
-            "meta" => match meta_loop(n, &path) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("loop meta: {e}");
-                    false
-                }
-            },
+            "sockets" | "sends" | "uring" | "meta" | "threads" | "spawn" => {
+                let r = match kind.as_str() {
+                    "sockets" => sockets_loop(n),
+                    "sends" => sends_loop(n),
+                    "uring" => uring_loop(n),
+                    "threads" => threads_loop(n),
+                    "spawn" => spawn_loop(n),
+                    _ => meta_loop(n, &path),
+                };
+                r.map_err(|e| eprintln!("loop {kind}: {e}")).is_ok()
+            }
             _ => (0..n).all(|_| {
                 let f = libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o644);
                 let mut st: libc::stat = std::mem::zeroed();
@@ -385,6 +387,153 @@ fn sockets_loop(iterations: u64) -> Result<(), String> {
             .map_err(|e| format!("iteration {i}: a loopback TCP accept: {e}"))?;
         drop(a);
         drop(c);
+    }
+    Ok(())
+}
+
+/// `--loop threads`, for the attribution only (bn-3r89, the independent
+/// review's finding 4): per iteration, one thread made with
+/// `pthread_create` and joined; each is a task made sharing its maker's
+/// memory (`CLONE_VM`), whose maker the sensor looks up for a watch at
+/// `tp_btf/task_newtask`. Every call must succeed.
+fn threads_loop(iterations: u64) -> Result<(), String> {
+    extern "C" fn nothing(_: *mut libc::c_void) -> *mut libc::c_void {
+        std::ptr::null_mut()
+    }
+    for i in 0..iterations {
+        let mut t: libc::pthread_t = 0;
+        // SAFETY: pthread_create of a function that returns at once, joined
+        // below.
+        let r = unsafe {
+            libc::pthread_create(&raw mut t, std::ptr::null(), nothing, std::ptr::null_mut())
+        };
+        if r != 0 {
+            return Err(format!("iteration {i}: pthread_create {r}"));
+        }
+        // SAFETY: joining the thread just made.
+        let r = unsafe { libc::pthread_join(t, std::ptr::null_mut()) };
+        if r != 0 {
+            return Err(format!("iteration {i}: pthread_join {r}"));
+        }
+    }
+    Ok(())
+}
+
+/// The program [`spawn_loop`] runs: the guest has no `true`, and `env` with
+/// the empty environment the loop passes prints nothing and exits 0.
+const SPAWNED: &str = "/usr/bin/env";
+
+/// `--loop spawn`, for the attribution only (bn-3r89, the independent
+/// review's finding 4): per iteration, `posix_spawn` of [`SPAWNED`] (which
+/// the C library makes with `CLONE_VM` and `CLONE_VFORK`) and its wait.
+/// Every spawn must succeed and exit 0.
+fn spawn_loop(iterations: u64) -> Result<(), String> {
+    let path = std::ffi::CString::new(SPAWNED).map_err(|e| e.to_string())?;
+    let argv = [path.as_ptr().cast_mut(), std::ptr::null_mut()];
+    let envp = [std::ptr::null_mut::<libc::c_char>()];
+    for i in 0..iterations {
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: posix_spawn of a path and argument list that live across
+        // the call, with no file actions or attributes.
+        let r = unsafe {
+            libc::posix_spawn(
+                &raw mut pid,
+                path.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        };
+        if r != 0 {
+            return Err(format!("iteration {i}: posix_spawn {SPAWNED}: {r}"));
+        }
+        let mut st = 0;
+        // SAFETY: waiting for the child just spawned.
+        if unsafe { libc::waitpid(pid, &raw mut st, 0) } != pid || st != 0 {
+            return Err(format!("iteration {i}: {SPAWNED} wait status {st:#x}"));
+        }
+    }
+    Ok(())
+}
+
+/// The `io_uring` loop (bn-3r89): one ring of 8 entries, set up and mapped
+/// once, then `iterations` times one `IORING_OP_NOP` submitted and waited
+/// for by `io_uring_enter`: each call reaches `io_submit_sqes`, whose
+/// entry the sensor now has (`fentry/io_submit_sqes`), and which a task
+/// outside every run passes at the cost of finding no origin. Every
+/// completion must be 0.
+fn uring_loop(iterations: u64) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let os = |what: &str| format!("{what}: {}", std::io::Error::last_os_error());
+    // struct io_uring_params: 120 bytes; sq_off at 40, cq_off at 80.
+    let mut p = [0_u32; 30];
+    // SAFETY: io_uring_setup with a live parameter block of its size.
+    let fd = unsafe { libc::syscall(libc::SYS_io_uring_setup, 8_u32, p.as_mut_ptr()) };
+    if fd < 0 {
+        return Err(os("io_uring_setup"));
+    }
+    let fd = i32::try_from(fd).map_err(|e| e.to_string())?;
+    let map = |len: usize, off: i64| -> Result<*mut libc::c_void, String> {
+        // SAFETY: a shared mapping of the ring's descriptor.
+        let m = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_POPULATE,
+                fd,
+                off,
+            )
+        };
+        if m == libc::MAP_FAILED {
+            Err(os("mmap the ring"))
+        } else {
+            Ok(m)
+        }
+    };
+    let sq = map(p[16] as usize + p[0] as usize * 4, 0)?;
+    let cq = map(p[25] as usize + p[1] as usize * 16, 0x800_0000)?;
+    let sqes = map(p[0] as usize * 64, 0x1000_0000)?;
+    // The kernel lays each field out aligned.
+    let at = |b: *mut libc::c_void, off: u32| b.wrapping_byte_add(off as usize);
+    // SAFETY: the rings are mapped; indices are masked; the atomics are the
+    // kernel's protocol.
+    unsafe {
+        let sq_tail = &*at(sq, p[11]).cast::<AtomicU32>();
+        let sq_mask = *at(sq, p[12]).cast::<u32>();
+        let cq_head = &*at(cq, p[20]).cast::<AtomicU32>();
+        let cq_tail = &*at(cq, p[21]).cast::<AtomicU32>();
+        let cq_mask = *at(cq, p[22]).cast::<u32>();
+        for _ in 0..iterations {
+            let t = sq_tail.load(Ordering::Acquire);
+            let idx = t & sq_mask;
+            std::ptr::write_bytes(sqes.wrapping_byte_add(idx as usize * 64), 0, 64); // IORING_OP_NOP
+            *at(sq, p[16] + idx * 4).cast::<u32>() = idx;
+            sq_tail.store(t + 1, Ordering::Release);
+            if libc::syscall(
+                libc::SYS_io_uring_enter,
+                fd,
+                1_u32,
+                1_u32,
+                1_u32,
+                0_usize,
+                0_usize,
+            ) != 1
+            {
+                return Err(os("io_uring_enter"));
+            }
+            let h = cq_head.load(Ordering::Acquire);
+            if h == cq_tail.load(Ordering::Acquire) {
+                return Err("no completion".to_owned());
+            }
+            let res = *at(cq, p[25] + (h & cq_mask) * 16 + 8).cast::<i32>();
+            cq_head.store(h + 1, Ordering::Release);
+            if res != 0 {
+                return Err(format!("a NOP completed with {res}"));
+            }
+        }
+        libc::close(fd);
     }
     Ok(())
 }
@@ -1511,6 +1660,24 @@ const SOCKETS_ENROLLED: Spec = Spec {
 /// Runs of each socket loop in the attribution.
 const SOCKET_RUNS: usize = 3;
 
+/// The thread loop of the attribution (bn-3r89), outside every run, not
+/// timed for the verdict.
+const THREADS: Spec = Spec {
+    name: "threads x20k",
+    work: Work::Loop("threads", 20_000),
+    enrolled: false,
+    limit: SYSCALL_LIMIT,
+};
+
+/// The `posix_spawn` loop of the attribution (bn-3r89), outside every run,
+/// not timed for the verdict.
+const SPAWNS: Spec = Spec {
+    name: "posix_spawn x5k",
+    work: Work::Loop("spawn", 5_000),
+    enrolled: false,
+    limit: SYSCALL_LIMIT,
+};
+
 /// The send loop of the attribution (bn-sfo4), outside every run, not timed
 /// for the verdict: each send's check finds no origin. 10k iterations: at
 /// 20k each enrolled run's journal took about 42 MiB of the 256 MiB `/out`,
@@ -1548,11 +1715,18 @@ fn attribute(names: &[String]) -> Result<(), String> {
         .map(|s| (s, String::new()))
         .chain((1..=META_RUNS).map(|r| (&META, format!(" (run {r} of {META_RUNS})"))))
         .chain(
-            [&SOCKETS, &SOCKETS_ENROLLED, &SENDS, &SENDS_ENROLLED]
-                .into_iter()
-                .flat_map(|spec| {
-                    (1..=SOCKET_RUNS).map(move |r| (spec, format!(" (run {r} of {SOCKET_RUNS})")))
-                }),
+            [
+                &SOCKETS,
+                &SOCKETS_ENROLLED,
+                &SENDS,
+                &SENDS_ENROLLED,
+                &THREADS,
+                &SPAWNS,
+            ]
+            .into_iter()
+            .flat_map(|spec| {
+                (1..=SOCKET_RUNS).map(move |r| (spec, format!(" (run {r} of {SOCKET_RUNS})")))
+            }),
         );
     for (spec, run) in loops {
         let Work::Loop(_, n) = spec.work else {

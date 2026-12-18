@@ -225,6 +225,59 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         ],
         "sensor_memfd_probe_any_call.bpf.o",
     ),
+    // bn-3r89: no record of a run task's io_uring use; and none of a ring's
+    // mapping removed (review th-3jtn35).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_IO_URING"],
+        "sensor_no_io_uring.bpf.o",
+    ),
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_URING_UNMAP"],
+        "sensor_no_uring_unmap.bpf.o",
+    ),
+    // bn-3r89: no record of a shared writable mapping a policy run held
+    // from before its enrollment.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_SHARED_HELD"],
+        "sensor_no_shared_held.bpf.o",
+    ),
+    // ... and one that tests VM_WRITE instead of VM_MAYWRITE (review of
+    // round 5: a mapping protected PROT_NONE before the walk).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_SHARED_PROT"],
+        "sensor_shared_prot.bpf.o",
+    ),
+    // ... and one whose walk never says a root's memory is shared with a
+    // process outside its thread group (review th-2k8y74).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_MM_SHARED_IGNORED"],
+        "sensor_mm_shared_ignored.bpf.o",
+    ),
+    // ... and one whose walk can make no root's watch entry, as when the
+    // kernel has no memory for it (review of round 8; independent review,
+    // finding 3).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_TEST_VMSHARE_FAIL"],
+        "sensor_vmshare_fail.bpf.o",
+    ),
+    // ... and one that marks no watched root for a task it makes sharing
+    // its memory (independent review, finding 4).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_VM_WATCH"],
+        "sensor_no_vm_watch.bpf.o",
+    ),
+    // ... and one whose walk does not flag a root with a second thread
+    // (review fr1 of bn-3r89, N1).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_WALK_THREADS_IGNORED"],
+        "sensor_walk_threads_ignored.bpf.o",
+    ),
+    // ... and one whose walk does not look at a root's io_uring task
+    // context (independent review, finding 1).
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_URING_TASK"],
+        "sensor_no_uring_task.bpf.o",
+    ),
     // The hot programs as fentry and fexit programs, as before 14.22
     // (bn-1jih), for guest_recursion's comparison of the records.
     (
@@ -302,7 +355,27 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   creation from `mprotect` (`SENSOR_TEST_MEMFD_PROBE`) into
 ///   `out/sensor_memfd_probe.bpf.o`, the same without the `memfd_create`
 ///   gate (`SENSOR_PLANT_MEMFD_ANY_CALL`) into
-///   `out/sensor_memfd_probe_any_call.bpf.o`;
+///   `out/sensor_memfd_probe_any_call.bpf.o`; and for its `io_uring` cases
+///   (bn-3r89), a sensor that writes no `K_IO_URING` record
+///   (`SENSOR_PLANT_NO_IO_URING`) into `out/sensor_no_io_uring.bpf.o`, and
+///   one that writes none of a ring's mapping removed
+///   (`SENSOR_PLANT_NO_URING_UNMAP`) into `out/sensor_no_uring_unmap.bpf.o`,
+///   and one that writes no record of a shared writable mapping a policy
+///   run held from before its enrollment (`SENSOR_PLANT_NO_SHARED_HELD`)
+///   into `out/sensor_no_shared_held.bpf.o`, and one that finds such a
+///   mapping by `VM_WRITE` rather than `VM_MAYWRITE`
+///   (`SENSOR_PLANT_SHARED_PROT`) into `out/sensor_shared_prot.bpf.o`,
+///   and one whose walk never flags a root's memory shared with a process
+///   outside its thread group (`SENSOR_PLANT_MM_SHARED_IGNORED`) into
+///   `out/sensor_mm_shared_ignored.bpf.o`, one whose walk can make no
+///   root's watch entry (`SENSOR_TEST_VMSHARE_FAIL`) into
+///   `out/sensor_vmshare_fail.bpf.o`, one that marks no watched root
+///   (`SENSOR_PLANT_NO_VM_WATCH`) into `out/sensor_no_vm_watch.bpf.o`, one
+///   whose walk does not flag a root with a second thread
+///   (`SENSOR_PLANT_WALK_THREADS_IGNORED`) into
+///   `out/sensor_walk_threads_ignored.bpf.o`, and
+///   one whose walk does not look at a root's `io_uring` task context
+///   (`SENSOR_PLANT_NO_URING_TASK`) into `out/sensor_no_uring_task.bpf.o`;
 /// - for `tests/guest_observed.rs`'s stop cases (bn-g5qr): a sensor that
 ///   writes no cgroup move record (`SENSOR_PLANT_NO_CGROUP_ATTACH`) into
 ///   `out/sensor_no_cgroup_attach.bpf.o`; and for `tests/guest_cgroup.rs`,
@@ -315,7 +388,7 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   tracepoint names (`SENSOR_PLANT_MOVE_NAMED_ONLY`) into
 ///   `out/sensor_move_named_only.bpf.o`.
 ///
-/// The sensor refuses each of those twenty-one defines without `SENSOR_TEST`
+/// The sensor refuses each of those twenty-seven defines without `SENSOR_TEST`
 /// (`#error`), so none can reach the released object.
 ///
 /// # Errors

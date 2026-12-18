@@ -170,6 +170,7 @@ const RM_NONE: u64 = 0;
 const RM_RUN: u64 = 1;
 const RM_PIDNS: u64 = 2;
 const RM_PIDFS: u64 = 3;
+const RM_URING: u64 = 4;
 
 /// `RESP_MAGIC`, "PRSP".
 const ROW_MAGIC: u32 = 0x5053_5250;
@@ -189,6 +190,27 @@ pub mod flag {
     pub const FORCED: u32 = 8;
     /// The task's PID namespace is deeper than the walk reads.
     pub const DEEP: u32 = 16;
+    /// A walk for a ring of `io_uring` ([`Walker::uring_held`]) found one.
+    ///
+    /// The task holds one, mapped or in its descriptor table, or has an
+    /// `io_uring` task context, or the walk could not look; the sensor
+    /// wrote a `K_IO_URING` record for its run (bn-3r89).
+    pub const URING: u32 = 32;
+    /// A walk of one task by its pidfs inode found its memory shared.
+    ///
+    /// The task's memory has more users than its thread group has threads,
+    /// so a process outside the group shares it (`CLONE_VM`) or holds it
+    /// for a moment, or the task made a task sharing it since its first
+    /// such walk (bn-3r89).
+    pub const MM_SHARED: u32 = 64;
+    /// A walk of one task by its pidfs inode: the sensor could not make
+    /// the entry that watches it for the tasks it makes sharing its memory
+    /// (bn-3r89, the independent review's finding 3).
+    pub const MM_MARK_LOST: u32 = 128;
+    /// A walk of one task by its pidfs inode: its thread group has more
+    /// than one thread, read in the same walk that starts the watch of
+    /// its memory (review fr1 of bn-3r89, N1).
+    pub const MM_THREADS: u32 = 256;
 }
 
 /// A PID namespace, by its ID (`NS_GET_ID`, never reused in a boot) and
@@ -565,6 +587,29 @@ impl Walker {
         Ok(boundary_of(&self.walk(Scope::Pidfs(pidfs), false)?))
     }
 
+    /// The rows of a walk of the task whose pidfs inode is `pidfs`, a run's
+    /// root just registered, that also looks for a ring of `io_uring` the
+    /// root holds, mapped or in its descriptor table: when it finds one, or
+    /// cannot look, the sensor writes a `K_IO_URING` record (`held`) for
+    /// the root's run and flags the row [`flag::URING`] (bn-3r89; plan
+    /// 14.32). A ring held from before the admission can submit through a
+    /// polling thread outside the run from the root's stores alone.
+    ///
+    /// # Errors
+    ///
+    /// When the walk fails.
+    pub fn uring_held(&mut self, pidfs: u64) -> io::Result<Vec<Row>> {
+        if pidfs == 0 {
+            return Ok(Vec::new());
+        }
+        self.set(RM_URING, pidfs, 0, 0)?;
+        let rows = self.read_walk();
+        let reset = self.set(RM_NONE, 0, 0, 0);
+        let rows = rows?;
+        reset?;
+        Ok(rows)
+    }
+
     /// The row of the task whose pidfs inode is `pidfs`, when one walk
     /// finds it alone: its cgroup and PID namespace as the kernel holds
     /// them now.
@@ -770,6 +815,27 @@ pub struct Forcing {
     /// its root's enrollment and this long after it, as before the review of
     /// bn-314v, not before it (the planted service `latepolicy`).
     pub late_policy: Duration,
+    /// When not zero, the walk of a root just admitted for a ring it holds
+    /// ([`Walker::uring_held`]) comes this long after the run's
+    /// registration (the planted services `uringlate`, bn-3r89), so that a
+    /// root that is not parked can use and drop a ring before it.
+    pub uring_walk_late: Duration,
+    /// When not zero, an admission waits this long after its first check
+    /// that the root shares its memory with no other process, before it
+    /// enrolls the root (the planted services `mmlate`, bn-3r89), so that
+    /// a root that is not parked can make a task sharing its memory, which
+    /// exits, between the two checks.
+    pub mm_check_late: Duration,
+    /// When not zero, an admission waits this long after its check of the
+    /// root's threads in `/proc` and before the first walk of the root's
+    /// memory (the planted services `shapelate`, review fr1 of bn-3r89), so
+    /// that a root that is not parked can make a thread between the two.
+    pub shape_check_late: Duration,
+    /// When not zero, an admission waits this long after it enrolls the
+    /// root and before its second check of the root (the planted services
+    /// `shapelate`, review fr1 of bn-3r89), so that a thread the root made
+    /// can act after the enrollment and exit before that check.
+    pub alone_check_late: Duration,
 }
 
 impl Forcing {
@@ -779,6 +845,10 @@ impl Forcing {
         fail_walks: Duration::ZERO,
         no_drain: false,
         late_policy: Duration::ZERO,
+        uring_walk_late: Duration::ZERO,
+        mm_check_late: Duration::ZERO,
+        shape_check_late: Duration::ZERO,
+        alone_check_late: Duration::ZERO,
     };
 
     /// Whether it forces no walk and no signal to fail.

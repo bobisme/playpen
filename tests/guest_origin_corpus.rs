@@ -1,5 +1,5 @@
 //! Origin held through the S06 corpus and its open cases, against truth the
-//! workload writes itself (bn-znw9; docs/sandbox-plan.md 8.2, 14.13, 14.27;
+//! workload writes itself (bn-znw9; docs/sandbox-plan.md 8.2, 14.13, 14.28;
 //! 19.2 OBS-01, OBS-03, OBS-12). Run as root in a disposable KVM guest
 //! booted with `bpf` in its LSM list: `tests/guest/run.sh
 //! guest_origin_corpus`.
@@ -37,7 +37,7 @@
 //! incident, zeroed refusal counters) each fail the analysis, and the sensor
 //! built to give threads no origin fails it on a real run.
 //!
-//! What green does not prove is in the plan (14.27): one kernel (the host's,
+//! What green does not prove is in the plan (14.28): one kernel (the host's,
 //! with full preemption) in one 4-vCPU guest; no hour-long lineage; the
 //! released service's journal and verdict are not in these cases (the
 //! collector's reading of `recursion_misses` as loss is `guest_collect`'s and
@@ -3380,7 +3380,7 @@ fn iou_failures(d: &Data, mid: &RunCounters) -> Vec<String> {
     }
     // The workers' writes: the sensor has no hook on io_uring's write path
     // (io_write calls the file's write_iter, not vfs_write), so they leave
-    // no write record, and their attribution is not claimed (14.27;
+    // no write record, and their attribution is not claimed (14.28;
     // observed-native refuses io_uring). Any record that names the file
     // must still be the run's.
     let (ino, dev) = (w1.u("ino"), w1.u("dev"));

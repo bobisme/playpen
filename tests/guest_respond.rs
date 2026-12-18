@@ -1656,6 +1656,7 @@ fn lineage_first(
         Role::Run,
         enrolled.origin().pidfs,
         ns,
+        false,
         enrolled.counters(),
         &mut src,
         Instant::now(),

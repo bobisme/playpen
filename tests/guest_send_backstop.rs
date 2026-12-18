@@ -62,7 +62,10 @@
 //! and Unix sockets by every path the spike of 14.21 measured (write,
 //! writev, send, sendmsg, sendfile, splice, `io_uring`'s send inline and in a
 //! worker, and its write, and `sendmmsg` with a repeated address), and asks
-//! route netlink, reads clean with no `K_SEND_UNHOOKED` record.
+//! route netlink, takes no `K_SEND_UNHOOKED` record, and reads incomplete
+//! only for its use of `io_uring`, whose reads and writes reach no hook
+//! (`unhooked-io-uring-made`, `-mapped`, `-submitted`, and `-unmapped`
+//! for the ring's mapping torn down at its exit; bn-3r89).
 //!
 //! No run here installs a seccomp filter: the backstop must hold whatever
 //! seccomp allows. The kernel TLS case needs the running kernel's `gcm` and
@@ -1737,11 +1740,15 @@ fn hooked_work(
 
 /// A run that sends on its own TCP, UDP and Unix sockets by every path the
 /// spike measured, and by `sendmmsg` with a repeated address, and asks route
-/// netlink, reads clean: the backstop writes no record for a send a hooked
-/// function records, and none for route netlink.
+/// netlink: the backstop writes no record for a send a hooked function
+/// records, and none for route netlink. Until bn-3r89 the run read clean;
+/// its `io_uring` sends and write now make it incomplete for that use
+/// alone (the ring made, mapped, submitted on, and its mapping removed at
+/// the run's exit), since no `io_uring` read or write reaches a hook, and
+/// for nothing else.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_send_backstop"]
-fn hooked_sends_by_every_path_read_clean() {
+fn hooked_sends_by_every_path_take_no_backstop_record() {
     in_guest();
     let _turn = turn();
     let (l, at) = tcp_listener();
@@ -1783,7 +1790,21 @@ fn hooked_sends_by_every_path_read_clean() {
     assert_eq!(got, 1200, "twelve TCP sends of 100 bytes");
     assert!(o.of(K_SEND_UNHOOKED).is_empty(), "no backstop record");
     assert_eq!(o.of(K_TCP).iter().filter(|e| e.ret == 100).count(), 12);
-    assert_eq!(o.verdict.class, Class::Clean, "{}", o.verdict.render());
+    assert_eq!(o.verdict.class, Class::Incomplete, "{}", o.verdict.render());
+    let mut why: Vec<String> = o.verdict.reasons.iter().map(ToString::to_string).collect();
+    why.sort();
+    assert_eq!(
+        why,
+        [
+            "unhooked-io-uring-made",
+            "unhooked-io-uring-mapped",
+            "unhooked-io-uring-submitted",
+            "unhooked-io-uring-unmapped"
+        ],
+        "{}",
+        o.verdict.render()
+    );
+    assert!(o.verdict.findings.is_empty(), "{}", o.verdict.render());
 }
 
 // ---- the Mythos review of bn-sfo4: F1, F2, F3, F5 ----

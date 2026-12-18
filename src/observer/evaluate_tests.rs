@@ -95,7 +95,7 @@ impl Payload for OpenRecord {
         p.extend_from_slice(&self.epoch.to_le_bytes());
         p.extend_from_slice(&self.slot.to_le_bytes());
         p.extend_from_slice(&self.role.to_le_bytes());
-        p.extend_from_slice(&[0; 4]);
+        p.extend_from_slice(&u32::from(self.admit).to_le_bytes());
         p.extend_from_slice(&self.misses.to_le_bytes());
         put_counters(&mut p, &self.counters);
         p
@@ -253,6 +253,7 @@ const fn open_rec() -> OpenRecord {
         epoch: EPOCH,
         slot: SLOT,
         role: 1,
+        admit: false,
         misses: RM0,
         counters: Counters {
             seq: SEQ0,
@@ -434,6 +435,40 @@ fn a_complete_journal_is_clean() {
     assert_eq!(
         v.render(),
         "VERDICT run=0000000000000051 class=clean findings=0 reasons=-\n"
+    );
+}
+
+/// bn-3r89, the independent review's finding 6: a run the service admitted
+/// with no policy (`ADMIT`, its `OPEN` says so) reads `no-policy` whatever
+/// judge it is given, an empty policy's included; the same journal without
+/// the flag reads clean under the same judge. An `OPEN` with a flag this
+/// version does not know is refused (`bad-payload`), never read as either.
+#[test]
+fn a_run_admitted_with_no_policy_never_reads_clean_under_any_judge() {
+    let mut steps = clean(EVENTS, None);
+    steps[0] = Step::Rec(
+        Kind::Open,
+        OpenRecord {
+            admit: true,
+            ..open_rec()
+        }
+        .bytes(),
+    );
+    let v = verdict_of("admit-judged", &steps);
+    assert_eq!(v.class, Class::Incomplete, "{}", v.render());
+    assert_eq!(v.reasons, [Reason::NoPolicy], "{}", v.render());
+    let plain = verdict_of("admit-not", &clean(EVENTS, None));
+    assert_eq!(plain.class, Class::Clean, "{}", plain.render());
+    let Step::Rec(_, mut p) = steps[0].clone() else {
+        unreachable!("the OPEN step");
+    };
+    p[20] = 2;
+    steps[0] = Step::Rec(Kind::Open, p);
+    let bad = verdict_of("admit-unknown-flag", &steps);
+    assert!(
+        has(&bad, &Reason::BadPayload(Kind::Open)),
+        "{}",
+        bad.render()
     );
 }
 
@@ -4183,6 +4218,202 @@ fn a_send_through_no_hooked_function_is_incomplete_naming_its_protocol() {
         ],
     );
     assert_eq!(v.reasons.len(), 2, "{}", v.render());
+}
+
+// ---- io_uring, used by a run task (bn-3r89) ----
+
+const K_SHARED_MEMORY: u16 = 97;
+
+/// A policy run's root held a shared writable mapping its policy refuses
+/// from before its enrollment (bn-3r89, review of round 4): the run reads
+/// incomplete for it, naming how, and it is no effect to judge.
+#[test]
+fn a_shared_mapping_held_from_before_enrollment_is_incomplete() {
+    for (how, name) in [
+        (SHARED_HELD, "held"),
+        (SHARED_UNMAPPED, "unmapped"),
+        (7, "use-7"),
+    ] {
+        let r = SensorRecord {
+            a1: how,
+            dev: 1,
+            ino: 4242,
+            mode: 0o100_600,
+            ..event(0, K_SHARED_MEMORY)
+        };
+        assert_eq!(shared_memory_use(&r), name);
+        assert_eq!(effect_of(&r), Meaning::Note, "{name}");
+        let v = verdict_of("shared-memory", &run_of(&[r]));
+        assert_incomplete(name, &v, &[Reason::SharedMemory(name.to_owned())]);
+        assert_eq!(v.reasons.len(), 1, "{name}: {}", v.render());
+        assert!(v.findings.is_empty(), "{name}: {}", v.render());
+        assert!(
+            v.render().contains(&format!("shared-memory-{name}")),
+            "{}",
+            v.render()
+        );
+    }
+}
+
+const K_IO_URING: u16 = 96;
+
+/// A `K_IO_URING` record as the sensor writes it: how in `a1`, the ring's
+/// inode as the object when the sensor has one.
+fn io_uring_rec(how: u64, a2: u64, a3: u64, ino: u64) -> SensorRecord {
+    SensorRecord {
+        a1: how,
+        a2,
+        a3,
+        dev: if ino == 0 { 0 } else { 15 },
+        ino,
+        mode: if ino == 0 { 0 } else { 0o600 },
+        ..event(0, K_IO_URING)
+    }
+}
+
+/// A run task's use of `io_uring` makes the run incomplete, naming how,
+/// whatever else the run did, and is no effect to judge: no `io_uring`
+/// read or write reaches a hook of the sensor (bn-3r89). Each way is
+/// named once, however often it was used; a value the sensor does not
+/// write is named by its number.
+#[test]
+fn a_run_tasks_io_uring_use_is_incomplete_naming_how() {
+    for (case, r, how) in [
+        ("made", io_uring_rec(IO_URING_MADE, 0, 0, 7001), "made"),
+        (
+            "submitted, SQPOLL",
+            io_uring_rec(IO_URING_SUBMIT, 4, 2, 0),
+            "submitted",
+        ),
+        (
+            "mapped",
+            io_uring_rec(IO_URING_MAPPED, 3, 1, 7002),
+            "mapped",
+        ),
+        (
+            "registered files",
+            io_uring_rec(IO_URING_REGISTER, 2, 0, 0),
+            "registered",
+        ),
+        (
+            "held at admission, mapped and in the table",
+            io_uring_rec(IO_URING_HELD, IO_URING_HELD_MAPPED | IO_URING_HELD_FD, 0, 0),
+            "held",
+        ),
+        (
+            "held: the walk could not look",
+            io_uring_rec(IO_URING_HELD, IO_URING_HELD_UNCHECKED, 0, 0),
+            "held",
+        ),
+        (
+            "a blind message",
+            io_uring_rec(IO_URING_MESSAGED, 5, 0, 0),
+            "messaged",
+        ),
+        (
+            "a ring's mapping removed",
+            io_uring_rec(IO_URING_UNMAPPED, 0, 0, 7002),
+            "unmapped",
+        ),
+        ("unknown", io_uring_rec(9, 0, 0, 0), "use-9"),
+    ] {
+        assert_eq!(io_uring_use(&r), how, "{case}");
+        assert_eq!(effect_of(&r), Meaning::Note, "{case}");
+        let v = verdict_of("io-uring", &run_of(&[r]));
+        assert_incomplete(case, &v, &[Reason::UnhookedIoUring(how.to_owned())]);
+        assert_eq!(v.reasons.len(), 1, "{case}: {}", v.render());
+        assert!(v.findings.is_empty(), "{case}: {}", v.render());
+        assert!(
+            v.render().contains(&format!("unhooked-io-uring-{how}")),
+            "{case}: {}",
+            v.render()
+        );
+    }
+    let v = verdict_of(
+        "io-uring-many",
+        &run_of(&[
+            io_uring_rec(IO_URING_MAPPED, 3, 1, 7002),
+            io_uring_rec(IO_URING_SUBMIT, 1, 0, 0),
+            permitted(0),
+            io_uring_rec(IO_URING_SUBMIT, 1, 0, 0),
+        ]),
+    );
+    assert_incomplete(
+        "many",
+        &v,
+        &[
+            Reason::UnhookedIoUring("mapped".to_owned()),
+            Reason::UnhookedIoUring("submitted".to_owned()),
+        ],
+    );
+    assert_eq!(v.reasons.len(), 2, "{}", v.render());
+}
+
+/// A run with no policy (`ADMIT`) never reads clean, whatever its records
+/// (bn-3r89, review th-3swj09): memory it shares with a process outside it
+/// lets that process act for it with no record of the run's. The same
+/// journal of task records alone reads clean with a policy; with no policy
+/// it reads incomplete for that alone, and a record of `io_uring` use adds
+/// its own reason.
+#[test]
+fn a_run_without_a_policy_never_reads_clean() {
+    let task = event(0, K_TASK_NEW);
+    for (case, events, policy, want) in [
+        ("tasks only, a policy", vec![task], true, vec![]),
+        ("tasks only", vec![task], false, vec![Reason::NoPolicy]),
+        (
+            "io_uring submitted",
+            vec![task, io_uring_rec(IO_URING_SUBMIT, 1, 0, 0)],
+            false,
+            vec![
+                Reason::UnhookedIoUring("submitted".to_owned()),
+                Reason::NoPolicy,
+            ],
+        ),
+    ] {
+        let d = disk("io-uring-nopolicy");
+        let run = RunId(0x53);
+        let mut j = start(&d.cfg);
+        write_run(&mut j, run, &run_of_events(&events));
+        let _ = j.finish();
+        let v = evaluate(&d.cfg.dir, &d.cfg.status_log, &[run], |_| {
+            policy.then(judge)
+        })
+        .into_iter()
+        .find(|v| v.run == run)
+        .expect("a verdict");
+        if want.is_empty() {
+            assert_eq!(v.class, Class::Clean, "{case}: {}", v.render());
+        } else {
+            assert_incomplete(case, &v, &want);
+            assert_eq!(v.reasons.len(), want.len(), "{case}: {}", v.render());
+        }
+    }
+}
+
+/// A walk for a ring the root held at admission that failed is said in a
+/// status line naming the run (`URING-WALK-FAIL`, the service's
+/// `uring_held`): the run reads incomplete for it, never clean (bn-3r89).
+#[test]
+fn a_failed_walk_for_a_held_ring_leaves_the_run_incomplete() {
+    let d = disk("io-uring-walk-fail");
+    let run = RunId(0x54);
+    let mut j = start(&d.cfg);
+    write_run(&mut j, run, &run_of_events(&[event(0, K_TASK_NEW)]));
+    let _ = j.finish();
+    let quiet = Status::parse(b"START x\nADMIT admitted=0000000000000054 slot=2\n");
+    let v = evaluate_run(&d.cfg.dir, run, &quiet, Some(&mut judge()));
+    assert_eq!(v.class, Class::Clean, "{}", v.render());
+    let failed = Status::parse(
+        b"START x\nADMIT admitted=0000000000000054 slot=2\nURING-WALK-FAIL run=0000000000000054 error=EIO\n",
+    );
+    let v = evaluate_run(&d.cfg.dir, run, &failed, Some(&mut judge()));
+    assert_incomplete(
+        "walk failed",
+        &v,
+        &[Reason::Status(b"URING-WALK-FAIL".to_vec())],
+    );
+    assert_eq!(v.reasons.len(), 1, "{}", v.render());
 }
 
 /// A stop the service made does not hide a finding (bn-3aka, the lead's

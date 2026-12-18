@@ -414,10 +414,18 @@ fn payloads_round_trip() {
         epoch: 1,
         slot: 2,
         role: Role::Helper,
+        admit: false,
         misses: 4,
         counters: counters(5, 6),
     };
     assert_eq!(Open::decode(&o.encode()), Some(o));
+    // An ADMIT run's (bn-3r89): the flag round-trips, and a payload with a
+    // flag this version does not know is refused.
+    let admitted = Open { admit: true, ..o };
+    let mut bytes = admitted.encode();
+    assert_eq!(Open::decode(&bytes), Some(admitted));
+    bytes[20] |= 2;
+    assert_eq!(Open::decode(&bytes), None);
     let s = Snapshot {
         epoch: 1,
         misses: 2,
@@ -2016,6 +2024,7 @@ fn lost_with_boundaries(dir: &TestDir, runs: &[(u64, u64)]) -> (Fake, Instant) {
             Role::Run,
             holder(slot),
             Some(a_boundary()),
+            false,
             &enrolled,
             &mut src,
             Instant::now(),
@@ -5001,6 +5010,18 @@ fn damage_before_a_marked_close_is_not_a_resume_and_reads_incomplete() {
 /// /var/tmp and stay in the page cache, so the whole reads here are the
 /// fastest they can be. Prints one line per case; asserts only what the
 /// unit tests assert.
+/// The bench's `OPEN` of its run `i`.
+fn bench_open(i: u64) -> Open {
+    Open {
+        epoch: EPOCH,
+        slot: 1,
+        role: Role::Run,
+        admit: false,
+        misses: 0,
+        counters: counters(i, 1),
+    }
+}
+
 #[test]
 #[ignore = "a bench: up to 1 GiB of journals under /var/tmp; run by hand"]
 fn bench_the_gate_and_recovery_over_thousands_of_closed_journals() {
@@ -5030,14 +5051,8 @@ fn bench_the_gate_and_recovery_over_thousands_of_closed_journals() {
             };
             j.put_registration(run, &reg.encode()).expect("register");
             j.create(run).expect("create");
-            let open = Open {
-                epoch: EPOCH,
-                slot: 1,
-                role: Role::Run,
-                misses: 0,
-                counters: counters(i, 1),
-            };
-            j.append(run, Kind::Open, &open.encode()).expect("open");
+            j.append(run, Kind::Open, &bench_open(i).encode())
+                .expect("open");
             for _ in 0..events {
                 j.append(run, Kind::Event, &payload).expect("event");
             }

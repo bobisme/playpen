@@ -65,6 +65,8 @@ const MAPS: &[&str] = &[
     "ino_own",
     // bn-285i: each run's registered helper.
     "helpers",
+    // bn-3r89: a task that made a process sharing its memory.
+    "vm_sharer",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not
@@ -100,7 +102,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         show(&format!("attached {} {}", spec.section(), spec.name));
     }
     assert_eq!(sensor.programs(), specs.as_slice());
-    assert_eq!(specs.len(), 98);
+    assert_eq!(specs.len(), 102);
     assert_ne!(sensor.epoch(), 0);
 
     let active = std::fs::read_to_string(load::LSM_LIST).expect("read the LSM list");
@@ -179,7 +181,7 @@ fn every_program_attaches_and_is_pinned_in_a_root_only_directory() {
         .collect();
     let read: Vec<&str> = misses.iter().map(|m| m.name.as_str()).collect();
     assert_eq!(read, tracing);
-    assert_eq!(tracing.len(), 63);
+    assert_eq!(tracing.len(), 67);
 
     // A second load into the same directory is refused; another load draws
     // another epoch.

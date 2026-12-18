@@ -71,8 +71,8 @@
 //!   file `run-<id>.reg` in the journal directory), or a run a status line
 //!   or marker names, with no journal, or a journal that cannot be read;
 //! - an effect record the evaluator cannot turn into a judged effect, an
-//!   effect the judge could not decide (unknown), or effects and no policy
-//!   to judge them by.
+//!   effect the judge could not decide (unknown), or no policy to judge by
+//!   (a run admitted with `ADMIT`, whatever its records: bn-3r89).
 //!
 //! A `RESPOND` record (the response's steps, bn-1yt3; [`super::respond`])
 //! makes no run incomplete and changes no class: the response is its own
@@ -220,6 +220,17 @@
 //!   (`unhooked-send-<protocol>`, [`unhooked_protocol`]) whatever the send
 //!   returned, and is not otherwise judged: no record holds where its
 //!   bytes went.
+//! - a run task's use of `io_uring` (`K_IO_URING`, bn-3r89;
+//!   docs/sandbox-plan.md 14.32): the sensor writes one when a run task
+//!   makes an instance, submits requests (on any ring, one made before
+//!   admission or inherited included), maps a ring's file, registers
+//!   files or buffers with a ring, messages a ring with no ring of its own
+//!   or removes a ring's mapping; and when the service's walk of a root
+//!   just admitted finds a ring it holds. No `io_uring` read or write
+//!   reaches a hook of the sensor, so it makes the run incomplete
+//!   (`unhooked-io-uring-made`, `-submitted`, `-mapped`, `-registered`,
+//!   `-held`, `-messaged`, `-unmapped`) and is
+//!   not otherwise judged: no record holds what the requests did.
 //! - a run task's move to another cgroup (`K_CGROUP_ATTACH`, bn-g5qr),
 //!   which the sensor writes only after the kernel moved it, becomes
 //!   [`Effect::CgroupMove`] to the destination cgroup (`ino`), judged by
@@ -332,6 +343,9 @@ pub struct OpenRecord {
     pub slot: u64,
     /// What the slot is: 1 a run, 2 a trusted helper.
     pub role: u32,
+    /// The service admitted the run with no policy (`ADMIT`; flag 1 in
+    /// bytes 20 to 24): it never reads clean (bn-3r89).
+    pub admit: bool,
     /// Every tracing program's recursion misses, summed, at enrollment.
     pub misses: u64,
     /// The run's counters at enrollment; its events are numbered from
@@ -347,13 +361,14 @@ impl OpenRecord {
     #[must_use]
     pub fn decode(p: &[u8]) -> Option<Self> {
         let role = le_u32(p.get(..Self::LEN)?, 16);
-        if p.len() != Self::LEN || p[20..24] != [0; 4] || !matches!(role, 1 | 2) {
+        if p.len() != Self::LEN || le_u32(p, 20) & !1 != 0 || !matches!(role, 1 | 2) {
             return None;
         }
         Some(Self {
             epoch: le_u64(p, 0),
             slot: le_u64(p, 8),
             role,
+            admit: le_u32(p, 20) & 1 != 0,
             misses: le_u64(p, 24),
             counters: Counters::read(p, 32),
         })
@@ -531,6 +546,8 @@ pub const SENSOR_KINDS: &[u16] = &[
     93, // a send through no hooked function (bn-sfo4)
     94, // a memfd a run task created (bn-1774)
     95, // a registered helper's write, with its bytes (bn-285i)
+    96, // a run task's use of io_uring (bn-3r89)
+    97, // memory a policy run shares from before its enrollment (bn-3r89)
 ];
 
 /// The bytes a helper's record (`K_HELPER_WRITE`, bn-285i) carries after
@@ -625,6 +642,17 @@ mod k {
     /// socket's family, type and protocol, `a2` and `a3` a TCP socket's
     /// upper-layer protocol name.
     pub const SEND_UNHOOKED: u16 = 93;
+    /// A run task's use of `io_uring` (bn-3r89): `a1` how
+    /// ([`IO_URING_MADE`](super::IO_URING_MADE), `IO_URING_SUBMIT`,
+    /// `IO_URING_MAPPED`, `IO_URING_REGISTER`, `IO_URING_HELD`,
+    /// `IO_URING_MESSAGED`, `IO_URING_UNMAPPED`), the ring's inode as the
+    /// object when it has one.
+    pub const IO_URING: u16 = 96;
+    /// A shared writable mapping a policy run's root held from before its
+    /// enrollment and its policy refuses (bn-3r89): `a1` how
+    /// ([`SHARED_HELD`](super::SHARED_HELD), `SHARED_UNMAPPED`), the
+    /// mapping's file as the object.
+    pub const SHARED_MEMORY: u16 = 97;
     /// A run task's move to another cgroup (bn-g5qr): `dev` the source
     /// cgroup's ID (0 unknown), `ino` the destination's, `a1` the
     /// [`CG_THREADGROUP`](super::CG_THREADGROUP),
@@ -635,6 +663,79 @@ mod k {
     pub const TASK_NEW: u16 = 80;
     pub const TASK_REFUSED: u16 = 81;
     pub const TASK_UNSTAGED: u16 = 82;
+}
+
+/// A `K_IO_URING` record's `a1`: a run task made an `io_uring` instance.
+pub const IO_URING_MADE: u64 = 1;
+/// A `K_IO_URING` record's `a1`: a run task submitted `io_uring` requests
+/// (`a2` how many it asked for, `a3` the ring's setup flags).
+pub const IO_URING_SUBMIT: u64 = 2;
+/// A `K_IO_URING` record's `a1`: a run task mapped an `io_uring` ring's
+/// file (`a2` the protection, `a3` the mmap flags).
+pub const IO_URING_MAPPED: u64 = 3;
+/// A `K_IO_URING` record's `a1`: a run task registered something with a
+/// ring (`a2` the `io_uring_register` opcode, `a3` its result).
+pub const IO_URING_REGISTER: u64 = 4;
+/// A `K_IO_URING` record's `a1`: the run's root held a ring when it was
+/// admitted, or the service's walk could not look.
+///
+/// `a2` holds the
+/// [`IO_URING_HELD_MAPPED`], `IO_URING_HELD_FD`, `IO_URING_HELD_UNCHECKED`
+/// and `IO_URING_HELD_TASK` bits).
+pub const IO_URING_HELD: u64 = 5;
+/// A `K_IO_URING` record's `a1`: a run task posted a completion into a
+/// ring with `IORING_REGISTER_SEND_MSG_RING` and no ring of its own (`a2`
+/// the target descriptor).
+pub const IO_URING_MESSAGED: u64 = 6;
+/// A `K_IO_URING` record's `a1`: a run task removed a mapping of a ring's
+/// file (`munmap`, `mremap`, its last user's exit or exec).
+pub const IO_URING_UNMAPPED: u64 = 7;
+/// A `K_SHARED_MEMORY` record's `a1`: the service's walk of the root at
+/// its admission found the mapping.
+pub const SHARED_HELD: u64 = 1;
+/// A `K_SHARED_MEMORY` record's `a1`: a run task removed the mapping.
+pub const SHARED_UNMAPPED: u64 = 2;
+
+/// How a `K_SHARED_MEMORY` record (bn-3r89) says the run held the memory,
+/// for its reason: `held`, `unmapped`, or `use-N`.
+#[must_use]
+pub fn shared_memory_use(r: &SensorRecord) -> String {
+    match r.a1 {
+        SHARED_HELD => "held".to_owned(),
+        SHARED_UNMAPPED => "unmapped".to_owned(),
+        n => format!("use-{n}"),
+    }
+}
+
+/// A held record's `a2` bit: a mapping of a ring's file.
+pub const IO_URING_HELD_MAPPED: u64 = 1;
+/// A held record's `a2` bit: a ring in the descriptor table.
+pub const IO_URING_HELD_FD: u64 = 2;
+/// A held record's `a2` bit: the walk could not look.
+pub const IO_URING_HELD_UNCHECKED: u64 = 4;
+/// A held record's `a2` bit: the root has an `io_uring` task context.
+///
+/// It made, submitted on or registered a ring before its admission, so a request still
+/// pending, or a ring held only as a registered descriptor, can act after
+/// it (the independent review's finding 1).
+pub const IO_URING_HELD_TASK: u64 = 8;
+
+/// How a `K_IO_URING` record (bn-3r89) says the run used `io_uring`, for
+/// its reason: `made`, `submitted`, `mapped`, `registered`, `held`,
+/// `messaged`, `unmapped`, or `use-N` for a value the
+/// sensor does not write.
+#[must_use]
+pub fn io_uring_use(r: &SensorRecord) -> String {
+    match r.a1 {
+        IO_URING_MADE => "made".to_owned(),
+        IO_URING_SUBMIT => "submitted".to_owned(),
+        IO_URING_MAPPED => "mapped".to_owned(),
+        IO_URING_REGISTER => "registered".to_owned(),
+        IO_URING_HELD => "held".to_owned(),
+        IO_URING_MESSAGED => "messaged".to_owned(),
+        IO_URING_UNMAPPED => "unmapped".to_owned(),
+        n => format!("use-{n}"),
+    }
 }
 
 /// A cgroup move record's flag (`a1`): the whole thread group moved.
@@ -832,6 +933,28 @@ fn written(r: &SensorRecord) -> Option<FileRef> {
     })
 }
 
+/// The kinds of records that are no effect of their own ([`effect_of`]):
+/// `OVL_UPPER` pairs a layer's records with the task's call
+/// (`check_event`); the others name a call's entry, a connection or peer,
+/// a release, a task, or a use that makes the run incomplete.
+const NOTES: &[u16] = &[
+    k::OVL_UPPER,
+    k::FSYNC_ENTRY,
+    k::FSYNC,
+    k::FDATASYNC_ENTRY,
+    k::FDATASYNC,
+    k::UDP_ENTRY,
+    k::UDP6_ENTRY,
+    k::UNIX_MAY_SEND,
+    k::INET_CONNECT,
+    k::UNIX_PEER,
+    k::SK_RELEASE,
+    k::SEND_UNHOOKED,
+    k::IO_URING,
+    k::SHARED_MEMORY,
+    k::TASK_NEW,
+];
+
 /// What `r` means: see the module documentation, "Judging".
 #[must_use]
 pub fn effect_of(r: &SensorRecord) -> Meaning {
@@ -931,21 +1054,7 @@ pub fn effect_of(r: &SensorRecord) -> Meaning {
         k::CGROUP_ATTACH => Meaning::Effect(Effect::CgroupMove {
             to: (r.ino != 0).then_some(r.ino),
         }),
-        // OVL_UPPER pairs a layer's records with the task's call
-        // (check_event).
-        k::OVL_UPPER
-        | k::FSYNC_ENTRY
-        | k::FSYNC
-        | k::FDATASYNC_ENTRY
-        | k::FDATASYNC
-        | k::UDP_ENTRY
-        | k::UDP6_ENTRY
-        | k::UNIX_MAY_SEND
-        | k::INET_CONNECT
-        | k::UNIX_PEER
-        | k::SK_RELEASE
-        | k::SEND_UNHOOKED
-        | k::TASK_NEW => Meaning::Note,
+        kind if NOTES.contains(&kind) => Meaning::Note,
         k::TASK_REFUSED | k::TASK_UNSTAGED | k::DIO_UNTRACKED => Meaning::Incident,
         _ => Meaning::Untranslated,
     }
@@ -1629,7 +1738,16 @@ pub enum Reason {
     /// A send through no function the sensor hooks (`K_SEND_UNHOOKED`,
     /// bn-sfo4), with its protocol ([`unhooked_protocol`]).
     UnhookedSend(String),
-    /// Effects, and no policy to judge them by.
+    /// A run task used `io_uring` (`K_IO_URING`, bn-3r89), whose reads and
+    /// writes reach no hook of the sensor; how ([`io_uring_use`]).
+    UnhookedIoUring(String),
+    /// A policy run's root held, from before its enrollment, a shared
+    /// writable mapping its policy refuses (`K_SHARED_MEMORY`, bn-3r89): a
+    /// process outside the run can act on its stores unseen; how
+    /// ([`shared_memory_use`]).
+    SharedMemory(String),
+    /// No policy to judge by (a run admitted with `ADMIT`): never clean,
+    /// whatever the run's records (bn-3r89).
     NoPolicy,
 }
 
@@ -1702,6 +1820,8 @@ impl std::fmt::Display for Reason {
             Self::NamedFifo => f.write_str("unjudged-named-fifo"),
             Self::UdpMode(m) => write!(f, "unqualified-udp-{m}"),
             Self::UnhookedSend(p) => write!(f, "unhooked-send-{p}"),
+            Self::UnhookedIoUring(h) => write!(f, "unhooked-io-uring-{h}"),
+            Self::SharedMemory(h) => write!(f, "shared-memory-{h}"),
             Self::NoPolicy => f.write_str("no-policy"),
         }
     }
@@ -2337,7 +2457,6 @@ fn check_event(
     open: Option<&OpenRecord>,
     judge: &mut Option<&mut Judge>,
     seqs: &mut Vec<u64>,
-    effects: &mut bool,
     why: &mut Reasons,
     stacked: &mut Stacked,
     channels: &mut Channels,
@@ -2357,7 +2476,7 @@ fn check_event(
     }
     seqs.push(e.seq);
     if e.kind == k::HELPER_WRITE {
-        helper_write(r, &e, judge, effects, why, findings);
+        helper_write(r, &e, judge, why, findings);
         return;
     }
     if let Some(j) = judge.as_deref() {
@@ -2394,8 +2513,8 @@ fn check_event(
     if let Some(mode) = udp_unqualified(&e) {
         why.why(Reason::UdpMode(mode));
     }
-    if e.kind == k::SEND_UNHOOKED {
-        why.why(Reason::UnhookedSend(unhooked_protocol(&e)));
+    if let Some(note) = note_reason(&e) {
+        why.why(note);
     }
     // The upper inodes named for this record, which is the next own
     // record of its task.
@@ -2411,7 +2530,6 @@ fn check_event(
     let mut outcome = None;
     match meaning {
         Meaning::Effect(effect) => {
-            *effects = true;
             if let Some(j) = judge.as_deref_mut() {
                 let mut found = Vec::new();
                 outcome = judge_event(r.jseq, &e, effect, j, why, &mut found)
@@ -2446,6 +2564,19 @@ fn check_event(
     }
 }
 
+/// The reason a record that only notes what no hook saw makes its run
+/// incomplete: a send through no hooked function (bn-sfo4), a use of
+/// `io_uring`, or memory a policy run shared from before its enrollment
+/// (bn-3r89).
+fn note_reason(e: &SensorRecord) -> Option<Reason> {
+    match e.kind {
+        k::SEND_UNHOOKED => Some(Reason::UnhookedSend(unhooked_protocol(e))),
+        k::IO_URING => Some(Reason::UnhookedIoUring(io_uring_use(e))),
+        k::SHARED_MEMORY => Some(Reason::SharedMemory(shared_memory_use(e))),
+        _ => None,
+    }
+}
+
 /// A registered helper's write (`K_HELPER_WRITE`, bn-285i): the ledger
 /// line it wrote, judged under `spend.target` when the record holds it
 /// whole; otherwise `HELPER-UNREADABLE`, and the judge cannot decide it.
@@ -2453,7 +2584,6 @@ fn helper_write(
     r: &journal::Record,
     e: &SensorRecord,
     judge: &mut Option<&mut Judge>,
-    effects: &mut bool,
     why: &mut Reasons,
     findings: &mut Vec<Finding>,
 ) {
@@ -2461,7 +2591,6 @@ fn helper_write(
     if line.is_none() {
         why.why(Reason::HelperUnreadable);
     }
-    *effects = true;
     let effect = Effect::Ledger {
         line: line.and_then(Ledger::parse),
         whole: line.is_some(),
@@ -2866,14 +2995,12 @@ impl Detector {
         self.events += 1;
         let pending = |s: &Stacked| s.pending.get(&e.birth).map_or(0, Vec::len);
         let before = pending(&self.stacked);
-        let (mut why, mut seqs, mut effects, mut found) =
-            (Reasons::default(), Vec::new(), false, Vec::new());
+        let (mut why, mut seqs, mut found) = (Reasons::default(), Vec::new(), Vec::new());
         check_event(
             &r,
             None,
             &mut Some(&mut self.judge),
             &mut seqs,
-            &mut effects,
             &mut why,
             &mut self.stacked,
             &mut self.channels,
@@ -2922,7 +3049,6 @@ fn check_journal(
     let mut last: Option<Snapshot> = None;
     let mut fence = None;
     let mut closed = false;
-    let mut effects = false;
     let mut stacked = Stacked::default();
     let events: Vec<SensorRecord> = scan
         .records
@@ -2946,7 +3072,6 @@ fn check_journal(
                 open.as_ref(),
                 judge,
                 &mut seqs,
-                &mut effects,
                 why,
                 &mut stacked,
                 &mut channels,
@@ -2990,7 +3115,16 @@ fn check_journal(
     if !closed {
         why.why(Reason::NoClose);
     }
-    if effects && judge.is_none() {
+    // A run with no policy (one admitted with ADMIT) claims no boundary,
+    // and the sensor sees no store through a mapping: memory it shares with
+    // a process outside it, from before its admission, lets that process
+    // act for it with no record of the run's, as an io_uring ring of the
+    // outside process's polled from that memory does (bn-3r89, review
+    // th-3swj09). So it never reads clean, whatever its records. Its
+    // journal says so (the service's OPEN), so a caller that judges it under
+    // a policy, an empty one included, gets the same (the independent
+    // review's finding 6).
+    if judge.is_none() || open.as_ref().is_some_and(|o| o.admit) {
         why.why(Reason::NoPolicy);
     }
     if let Some(o) = &open {

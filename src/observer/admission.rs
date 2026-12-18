@@ -73,7 +73,9 @@
 //! 4. the root is a pidfd of a live task whose real, effective, saved and
 //!    filesystem UIDs are all the sender's (an operator enrolls only a
 //!    process that it already controls), and that leads its thread group
-//!    and has no other thread, so that every task of it carries the run;
+//!    and has no other thread, so that every task of it carries the run,
+//!    and whose memory no process outside its thread group shares (the
+//!    sensor's walk, [`respond::flag::MM_SHARED`]; bn-3r89);
 //! 5. the root is enrolled on a free slot ([`Origins::enroll`], which also
 //!    refuses a root that has an origin already), is checked to be alone
 //!    once more, and the run is registered durably
@@ -2841,6 +2843,134 @@ impl Admission {
         Ok(Some(checked))
     }
 
+    /// Looks, once the run `id` is registered, for a ring of `io_uring` its
+    /// root (pidfs inode `holder`) holds from before its admission
+    /// ([`Walker::uring_held`], bn-3r89; plan 14.32): the sensor writes the
+    /// run's `K_IO_URING` record when it finds one, and the run reads
+    /// incomplete. A walk that fails cannot tell, so it is said in a status
+    /// line that names the run, which the evaluator reads as the run's
+    /// defect: the run reads incomplete, never clean.
+    fn uring_held(&mut self, t: &mut Turn<'_, '_>, id: RunId, holder: u64) {
+        let Some(o) = self.observing.as_mut() else {
+            return;
+        };
+        let late = o.procedure.forced.uring_walk_late;
+        if !late.is_zero() {
+            std::thread::sleep(late);
+        }
+        if let Err(e) = o.walker.uring_held(holder) {
+            t.c.status_line(&format!(
+                "URING-WALK-FAIL run={id} error={}",
+                words(&e.to_string()).replace(' ', "-")
+            ));
+        }
+    }
+
+    /// The root (pidfs inode `holder`) shares its memory with no process
+    /// outside its thread group, by the sensor's walk ([`respond::flag::MM_SHARED`]):
+    /// such a process (`clone` with `CLONE_VM` and not `CLONE_THREAD`) can
+    /// store into the run's memory and remove its mappings, as no run task,
+    /// so a ring's queues or other memory it shares with the run act for the
+    /// run unseen (review th-2k8y74 of bn-3r89). Refused `NO root mm-shared`,
+    /// as a root with a second thread is. A service without the walk (unit
+    /// tests' admissions) does not check; a walk that fails refuses. The
+    /// walk makes the root's watch entry, by which the sensor marks it for
+    /// every task it makes sharing its memory from then on; one it cannot
+    /// make refuses this root alone, `mm-mark-lost` (the independent
+    /// review's findings 3 and 4).
+    fn mm_alone(&mut self, holder: u64) -> Result<(), Refusal> {
+        let leader = self.rules.leader;
+        let Some(o) = self.observing.as_mut() else {
+            return Ok(());
+        };
+        match o.walker.task(holder) {
+            Ok(Some(r)) if r.flags & respond::flag::MM_MARK_LOST != 0 => {
+                Err(Refusal::Root("mm-mark-lost".to_owned()))
+            }
+            Ok(Some(r)) if r.flags & respond::flag::MM_SHARED != 0 => {
+                Err(Refusal::Root("mm-shared".to_owned()))
+            }
+            // A second thread, read with the watch, under the rule of
+            // `root_shape` (review fr1 of bn-3r89, N1).
+            Ok(Some(r)) if leader && r.flags & respond::flag::MM_THREADS != 0 => {
+                Err(Refusal::Root("mm-shared".to_owned()))
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(Refusal::Root(format!(
+                "walk-{}",
+                e.raw_os_error().unwrap_or(libc::EIO)
+            ))),
+        }
+    }
+
+    /// In a test service, waits the time `late` picks from its forcing
+    /// ([`respond::Forcing`]); in the service, nothing.
+    fn hold(&self, late: impl Fn(&respond::Forcing) -> Duration) {
+        if let Some(o) = self.observing.as_ref() {
+            let late = late(&o.procedure.forced);
+            if !late.is_zero() {
+                std::thread::sleep(late);
+            }
+        }
+    }
+
+    /// The first check of the memory of the root `root`
+    /// ([`Admission::mm_alone`]), which starts the sensor's watch of it: the
+    /// root's pidfs inode, and the recursion misses of the program that
+    /// marks it ([`watch_misses`]) from before the check, for
+    /// [`Admission::still_alone`]. In test services it waits
+    /// [`respond::Forcing::shape_check_late`] before and
+    /// [`respond::Forcing::mm_check_late`] after.
+    ///
+    /// It follows the check of the root's threads in `/proc`
+    /// ([`root_shape`]). A thread the root makes in between is in no count
+    /// there and was made before the watch, so its `task_newtask` did not
+    /// mark the root: the walk flags a root with a second thread, which
+    /// makes this check and the watch one snapshot (review fr1 of bn-3r89,
+    /// N1).
+    fn mm_first(
+        &mut self,
+        src: &dyn Source,
+        root: BorrowedFd<'_>,
+    ) -> Result<(u64, Option<u64>), Refusal> {
+        self.hold(|f| f.shape_check_late);
+        let holder = nix::sys::stat::fstat(root)
+            .map_err(|e| Refusal::Root(format!("fstat {e}")))?
+            .st_ino;
+        let skips = watch_misses(src);
+        self.mm_alone(holder)?;
+        self.hold(|f| f.mm_check_late);
+        Ok((holder, skips))
+    }
+
+    /// The second check of the root `root` (pidfs inode `holder`), after its
+    /// enrollment: it still has one thread ([`root_shape`]) and shares its
+    /// memory with no other task. The mark of a task the root made sharing
+    /// its memory is written by a
+    /// tracing program, which the kernel skips when it is already running
+    /// on the CPU: a skip between the two checks, `skips` before and now,
+    /// may have been the root's mark (the independent review's finding 4),
+    /// and refuses it `mm-mark-lost`, as misses that cannot be read do. A
+    /// service without the observer does not check. In test services it
+    /// waits [`respond::Forcing::alone_check_late`] first.
+    fn still_alone(
+        &mut self,
+        src: &dyn Source,
+        root: BorrowedFd<'_>,
+        holder: u64,
+        skips: Option<u64>,
+    ) -> Result<(), Refusal> {
+        self.hold(|f| f.alone_check_late);
+        root_task(root)
+            .and_then(|r| root_shape(&self.rules, &r))
+            .map_err(Refusal::Root)?;
+        self.mm_alone(holder)?;
+        if self.observing.is_some() && (skips.is_none() || skips != watch_misses(src)) {
+            return Err(Refusal::Root("mm-mark-lost".to_owned()));
+        }
+        Ok(())
+    }
+
     /// Registers an enrolled run's cgroup directory with the guard.
     fn guard_cgroup(&mut self, observed: Option<&mut Checked>) -> Result<(), Refusal> {
         if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed) {
@@ -2880,14 +3010,12 @@ impl Admission {
             return Err(Refusal::Root(format!("uid={}", task.uid)));
         }
         root_shape(&self.rules, &task).map_err(Refusal::Root)?;
+        let (holder, watch_skips) = self.mm_first(&*t.src, root.as_fd())?;
         // An ENROLL request's policy and cgroup, checked before anything is
         // enrolled.
         let mut observed = self.enrollment(root.as_fd(), enroll, &|h| {
             check_helper(h, sender, uid, &origin_of)
         })?;
-        let holder = nix::sys::stat::fstat(root.as_fd())
-            .map_err(|e| Refusal::Root(format!("fstat {e}")))?
-            .st_ino;
         // An observed run's enclosing boundary, for a response once its
         // lineage is lost: the PID namespace its root is PID 1 of
         // (bn-1yt3). Without one the run is refused before the root is
@@ -2908,11 +3036,11 @@ impl Admission {
         t.c.stray(slot, enrolled.counters().seq);
         // A thread the root made between the check above and its
         // enrollment carries no origin; one made after carries the run's.
-        // So the root must still be alone now.
-        if let Err(why) = root_task(root.as_fd()).and_then(|t| root_shape(&self.rules, &t)) {
+        // So the root and its memory must still be alone now (bn-3r89).
+        if let Err(why) = self.still_alone(&*t.src, root.as_fd(), holder, watch_skips) {
             self.orphans.push(enrolled);
             self.unmap(mapped.as_ref());
-            return Err(Refusal::Root(why));
+            return Err(why);
         }
         // The run's cgroup is the guard's before the reply, and so before
         // the launcher releases the root: an enrolled task may not open,
@@ -2947,6 +3075,7 @@ impl Admission {
                 Role::Run,
                 holder,
                 pidns,
+                observed.is_none(),
                 enrolled.counters(),
                 &mut *t.src,
                 Instant::now(),
@@ -2961,6 +3090,7 @@ impl Admission {
                     if observed.is_some() {
                         t.c.watch(slot, true);
                     }
+                    self.uring_held(t, id, holder);
                     self.runs.insert(
                         slot,
                         Admitted {
@@ -4083,3 +4213,13 @@ pub fn operator_socket(cfg: &Config, uid: u32) -> PathBuf {
 #[cfg(test)]
 #[path = "admission_tests.rs"]
 mod tests;
+
+/// The recursion misses of the program that marks a watched root
+/// ([`super::load::VM_WATCH_PROGRAM`]), or `None` when they cannot be read.
+fn watch_misses(src: &dyn Source) -> Option<u64> {
+    src.misses()
+        .ok()?
+        .iter()
+        .find(|m| m.name == super::load::VM_WATCH_PROGRAM)
+        .map(|m| m.misses)
+}
