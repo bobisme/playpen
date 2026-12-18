@@ -2807,13 +2807,31 @@ fn native_never_exits_0_when_the_copy_cannot_be_removed() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
-    // Once the run's directory exists, P can no longer remove it.
+    // Once the run's directory exists, P can no longer remove it. Its
+    // directory under its final name: it is made as `forming-...` and then
+    // renamed, which a runs directory made read-only first refuses
+    // (bn-1bkv).
     let runs = cache.join("playpen/runs");
+    let formed = || {
+        runs_left(&cache)
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with(playpen::workspace::FORMING_PREFIX))
+            })
+            .count()
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while runs_left(&cache).is_empty() && std::time::Instant::now() < deadline {
+    while formed() == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(runs_left(&cache).len(), 1, "no run directory appeared");
+    assert_eq!(
+        formed(),
+        1,
+        "the run directory was not renamed from its forming name"
+    );
     std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o555))
         .unwrap_or_else(|e| panic!("{e}"));
     let out = child
@@ -5827,6 +5845,98 @@ fn two_native_runs_at_once_have_ids_of_their_own() {
     }
 }
 
+/// A user and a group subordinate range: (first ID, count) each.
+type Ranges = ((u32, u32), (u32, u32));
+
+/// The subordinate ranges a test that takes slots from a slots directory
+/// of its own passes to [`playpen::slots::take`]: the caller's, less their
+/// top [`playpen::slots::SLOTS`] + 2 IDs, which runs are given: the native
+/// runs' slots, the top `SLOTS` (fewer in a smaller range, all within
+/// these), and below them the VMM's IDs, `SLOTS` and `SLOTS + 1` below the
+/// top (`src/kvm_access.rs`, `tests/vmm_jail.rs`, `tests/guest_net.rs`).
+/// User and group IDs are host-wide while a slot's lock is only in the
+/// directory it was taken from: with the caller's own ranges, a native run
+/// of a concurrent test, taking from the real slots directory, was given
+/// the slot such a test held and ran as its IDs, and the test's release
+/// failed (bn-1bkv). [`playpen::slots::take`] reads the ranges as given,
+/// so it is judged here as with the caller's.
+///
+/// `None`, with the reason said as a skip, when what is left has fewer
+/// than [`PRIVATE_SLOTS`] slots.
+fn private_ranges() -> Option<Ranges> {
+    below_what_runs_are_given(ranges()?)
+        .map_err(|why| eprintln!("SKIPPED: {why}"))
+        .ok()
+}
+
+/// [`private_ranges`] of the caller's ranges `(u, g)`.
+fn below_what_runs_are_given(((us, uc), (gs, gc)): Ranges) -> Result<Ranges, String> {
+    let given = playpen::slots::SLOTS + 2;
+    let private = (
+        (us, uc.saturating_sub(given)),
+        (gs, gc.saturating_sub(given)),
+    );
+    if playpen::slots::count(private.0, private.1) < PRIVATE_SLOTS {
+        return Err(format!(
+            "the subordinate ranges ({uc} user and {gc} group IDs) leave fewer than {PRIVATE_SLOTS} IDs below the {given} that runs are given (bn-1bkv)"
+        ));
+    }
+    Ok(private)
+}
+
+/// The ranges of [`private_ranges`] share no ID with the top `SLOTS + 2`,
+/// which runs are given, and give [`PRIVATE_SLOTS`] slots or more; a range
+/// too small for that is refused, not panicked on (review th-185j30).
+#[test]
+fn private_ranges_leave_out_the_ids_runs_are_given() {
+    let n = playpen::slots::SLOTS;
+    for count in [n, n + 2, n + 2 + PRIVATE_SLOTS - 1] {
+        let r = below_what_runs_are_given(((100_000, count), (200_000, count)));
+        assert!(r.is_err(), "{count}: {r:?}");
+    }
+    for count in [n + 2 + PRIVATE_SLOTS, 2 * n, 3 * n - 1, 65_536] {
+        let (u, g) = below_what_runs_are_given(((100_000, count), (200_000, count)))
+            .unwrap_or_else(|e| panic!("{count}: {e}"));
+        let k = playpen::slots::count(u, g);
+        assert!(k >= PRIVATE_SLOTS, "{count}: {k}");
+        // The lowest ID runs are given, and the highest private slot's.
+        let given_low = 100_000 + count - (n + 2);
+        let (top, _) = playpen::slots::ids(u, g, 0);
+        assert!(top < given_low, "{count}: {top} >= {given_low}");
+        assert_eq!(top, given_low - 1, "{count}");
+        let (bottom, _) = playpen::slots::ids(u, g, k - 1);
+        assert!(bottom >= 100_000, "{count}: {bottom}");
+    }
+}
+
+/// Whether `why`, a refusal of [`playpen::slots::take`] over `n` slots,
+/// is for this reason alone: `held` of them held by the test, `kept` kept
+/// out of use, and every other one in use by a process not of playpen.
+/// The IDs of [`private_ranges`] are the lowest of a small range, which a
+/// rootless container engine hands out first, so such a process may run as
+/// all that a test leaves free; take is right to refuse then, and the test
+/// skips the rest, saying so (review th-1kl7rw, th-38nc32).
+fn refused_for_foreign_processes_only(why: &str, n: u32, held: u32, kept: u32) -> bool {
+    let only = why.contains("has no free ID for this run")
+        && why.contains(&format!("of its {n} slot(s)"))
+        && why.contains(&format!(", {held} are held by runs alive now"))
+        && why.contains(&format!(", {kept} are kept out of use"))
+        && why.contains(&format!(
+            "and {} have a process not of playpen running as their IDs",
+            n - held - kept
+        ));
+    if only {
+        eprintln!(
+            "SKIPPED the rest: every slot left free has a process not of playpen running as its IDs: {why}"
+        );
+    }
+    only
+}
+
+/// How many slots the tests that use [`private_ranges`] need: they use
+/// slots 0 to 8.
+const PRIVATE_SLOTS: u32 = 9;
+
 /// A run whose launcher was killed leaves its IDs out of use while its copy
 /// is left (bn-3g9): another run is given other IDs; once `playpen cleanup`
 /// removed the copy, the slot is free again.
@@ -5928,7 +6038,9 @@ fn with_every_slot_taken_a_native_run_is_refused() {
         .mode(0o700)
         .create(&slots)
         .unwrap_or_else(|e| panic!("{e}"));
-    let (u, g) = ranges().unwrap_or_default();
+    let Some((u, g)) = private_ranges() else {
+        return;
+    };
     let n = playpen::slots::count(u, g);
     let mut held: Vec<std::fs::File> = (0..n)
         .map(|k| {
@@ -5953,11 +6065,37 @@ fn with_every_slot_taken_a_native_run_is_refused() {
         why.contains(&format!("{n} are held by runs alive now")),
         "{why}"
     );
-    // Twin: one slot released, it is the one given.
-    drop(held.pop());
-    let (slot, _) =
-        playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(())).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!((slot.uid, slot.gid), playpen::slots::ids(u, g, n - 1));
+    // Twin: one slot released, it is the one given. The lowest whose IDs no
+    // process runs as: a process not of playpen, as a rootless container
+    // engine's, may run as any of them, and take rightly skips such a slot
+    // (review th-38nc32). Unlocked, not only closed: a child that another
+    // test thread forks while the file is open shares the descriptor until
+    // its exec closes it, and the lock would stay with that copy (bn-1bkv).
+    let procs = playpen::slots::Processes::read().unwrap_or_else(|e| panic!("{e}"));
+    let Some(k) = (0..n).rev().find(|&k| {
+        let (uid, gid) = playpen::slots::ids(u, g, k);
+        !procs.runs_as(uid, gid)
+    }) else {
+        eprintln!("SKIPPED the twin: a process runs as the IDs of every slot of {u:?} {g:?}");
+        let _ = std::fs::remove_dir_all(&rt);
+        return;
+    };
+    let freed = held.remove(usize::try_from(k).unwrap_or(usize::MAX));
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(freed.as_raw_fd(), libc::LOCK_UN) }, 0);
+    drop(freed);
+    // A process that starts as its IDs after the reading above makes take
+    // refuse it too; the refusal then says exactly that, and nothing else
+    // (review th-38nc32).
+    let slot = match playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(())) {
+        Ok((slot, _)) => slot,
+        Err(why) if refused_for_foreign_processes_only(&why, n, n - 1, 0) => {
+            let _ = std::fs::remove_dir_all(&rt);
+            return;
+        }
+        Err(why) => panic!("{why}"),
+    };
+    assert_eq!((slot.uid, slot.gid), playpen::slots::ids(u, g, k));
     slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
     let _ = std::fs::remove_dir_all(&rt);
 }
@@ -5974,7 +6112,9 @@ fn an_id_a_process_already_runs_as_is_not_given() {
     std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
     std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| panic!("{e}"));
-    let (u, g) = ranges().unwrap_or_default();
+    let Some((u, g)) = private_ranges() else {
+        return;
+    };
     let held: Vec<std::fs::File> = (0..5)
         .map(|k| {
             let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
@@ -6010,13 +6150,22 @@ fn an_id_a_process_already_runs_as_is_not_given() {
     let taken = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
     let _ = other.kill();
     let _ = other.wait();
-    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    let n = playpen::slots::count(u, g);
+    let (slot, seen) = match taken {
+        Ok(t) => t,
+        Err(why) if refused_for_foreign_processes_only(&why, n, 5, 0) => {
+            let _ = std::fs::remove_dir_all(&rt);
+            return;
+        }
+        Err(why) => panic!("{why}"),
+    };
     assert_eq!(real_ids(&pid), (0, 0), "the process did not end");
     assert!(seen.in_use_elsewhere.contains(&uid5), "{seen:?}");
     assert_eq!(seen.busy, 5, "{seen:?}");
     assert_ne!(slot.uid, uid5);
     assert!(
-        slot_of(slot.uid, slot.gid).is_some_and(|k| k > 5),
+        (6..playpen::slots::count(u, g))
+            .any(|k| playpen::slots::ids(u, g, k) == (slot.uid, slot.gid)),
         "{}",
         slot.uid
     );
@@ -6081,7 +6230,9 @@ fn a_gid_held_as_a_supplementary_group_is_not_given() {
     std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
     std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| panic!("{e}"));
-    let (u, g) = ranges().unwrap_or_default();
+    let Some((u, g)) = private_ranges() else {
+        return;
+    };
     let held: Vec<std::fs::File> = (0..5)
         .map(|k| {
             let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
@@ -6137,7 +6288,15 @@ fn a_gid_held_as_a_supplementary_group_is_not_given() {
         ready,
         "the process never held group {gid5} as a supplementary group only"
     );
-    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    let n = playpen::slots::count(u, g);
+    let (slot, seen) = match taken {
+        Ok(t) => t,
+        Err(why) if refused_for_foreign_processes_only(&why, n, 5, 0) => {
+            let _ = std::fs::remove_dir_all(&rt);
+            return;
+        }
+        Err(why) => panic!("{why}"),
+    };
     assert!(seen.in_use_elsewhere.contains(&uid5), "{seen:?}");
     assert_ne!(slot.gid, gid5);
     slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
@@ -6160,7 +6319,9 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
     std::fs::create_dir(&closed).unwrap_or_else(|e| panic!("{e}"));
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000))
         .unwrap_or_else(|e| panic!("{e}"));
-    let (u, g) = ranges().unwrap_or_default();
+    let Some((u, g)) = private_ranges() else {
+        return;
+    };
     // Slot 7, with those above it held: the top IDs may be in use by other
     // processes, which would skip it for another reason.
     let held: Vec<std::fs::File> = (0..7)
@@ -6184,7 +6345,15 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
     let taken = playpen::slots::take(u, g, &runs, &slots, &|_, _| Ok(()));
     std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| panic!("{e}"));
-    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    let n = playpen::slots::count(u, g);
+    let (slot, seen) = match taken {
+        Ok(t) => t,
+        Err(why) if refused_for_foreign_processes_only(&why, n, 7, 1) => {
+            let _ = std::fs::remove_dir_all(&rt);
+            return;
+        }
+        Err(why) => panic!("{why}"),
+    };
     eprintln!("took user ID {}: {seen:?}", slot.uid);
     assert_eq!(seen.busy, 7, "{seen:?}");
     assert_eq!(seen.quarantined, vec![top], "{seen:?}");
@@ -6196,14 +6365,29 @@ fn a_slot_that_cannot_be_judged_is_skipped() {
         text.starts_with(&format!("busy {} ", std::process::id())),
         "{text:?}"
     );
-    let lock = std::fs::File::open(slots.join(top.to_string())).unwrap_or_else(|e| panic!("{e}"));
-    // SAFETY: flock on a descriptor this test owns.
+    // The take gave the skipped slot's lock back: no descriptor of this
+    // process refers to its file any more. Its lock is not asked instead:
+    // a child that another test thread forks while the take holds the file
+    // shares the descriptor, and the lock, until its exec closes it, so a
+    // lock attempt here could fail with the take blameless (bn-1bkv).
+    let skipped = std::fs::metadata(slots.join(top.to_string())).unwrap_or_else(|e| panic!("{e}"));
+    let kept: Vec<PathBuf> = std::fs::read_dir("/proc/self/fd")
+        .unwrap_or_else(|e| panic!("{e}"))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|fd| {
+            std::fs::metadata(fd)
+                .is_ok_and(|m| (m.dev(), m.ino()) == (skipped.dev(), skipped.ino()))
+        })
+        .collect();
     assert_eq!(
-        unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
+        kept,
+        Vec::<PathBuf>::new(),
+        "the take kept the skipped slot's file open"
     );
-    // Other runs on the host, other test suites' among them, may run as the
-    // slots below the quarantined one, which are then skipped (bn-1dhv):
+    // Processes not of playpen, as a rootless container engine's, may run
+    // as the slots below the quarantined one, which are then skipped
+    // (bn-1dhv; no run of playpen is given IDs of these ranges, bn-1bkv):
     // the slots skipped are exactly those after it up to the one taken, in
     // order. Whether a process ran as each is take's own reading of /proc,
     // which no reading here brackets: a short run can be in it alone
@@ -6291,7 +6475,9 @@ fn an_id_held_by_one_thread_only_is_not_given() {
     std::fs::create_dir_all(&slots).unwrap_or_else(|e| panic!("{e}"));
     std::fs::set_permissions(&slots, std::fs::Permissions::from_mode(0o700))
         .unwrap_or_else(|e| panic!("{e}"));
-    let (u, g) = ranges().unwrap_or_default();
+    let Some((u, g)) = private_ranges() else {
+        return;
+    };
     let held: Vec<std::fs::File> = (0..5)
         .map(|k| {
             let f = std::fs::File::create(slots.join(playpen::slots::ids(u, g, k).0.to_string()))
@@ -6352,7 +6538,15 @@ time.sleep(30)
         "the worker did not take slot 5's user ID"
     );
     assert_eq!(leader.0, me, "the leader should keep the caller's user ID");
-    let (slot, seen) = taken.unwrap_or_else(|e| panic!("{e}"));
+    let n = playpen::slots::count(u, g);
+    let (slot, seen) = match taken {
+        Ok(t) => t,
+        Err(why) if refused_for_foreign_processes_only(&why, n, 5, 0) => {
+            let _ = std::fs::remove_dir_all(&rt);
+            return;
+        }
+        Err(why) => panic!("{why}"),
+    };
     assert!(seen.in_use_elsewhere.contains(&uid5), "{seen:?}");
     assert_ne!(slot.uid, uid5);
     slot.release(&runs).unwrap_or_else(|e| panic!("{e}"));
