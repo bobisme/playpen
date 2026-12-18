@@ -126,7 +126,7 @@
 //! |---|---|
 //! | `Open` | epoch u64, slot u64, role u32, 0 u32, recursion misses u64, the enrollment counters ([`RunCounters`], 6 × u64) |
 //! | `Counters` | epoch u64, recursion misses u64, decoder errors u64, queue drops u64, the counters (6 × u64) |
-//! | `Reject` | reason u32 ([`Reject`]), 0 u32, the record's bytes (at most [`RECORD_LEN`]; a helper's record whole, [`HELPER_RECORD_LEN`]) |
+//! | `Reject` | reason u32 ([`Reject`]), 0 u32, the record's bytes (at most [`RECORD_LEN`]; a helper's record whole, [`HELPER_RECORD_LEN`], only for a reason that keeps its capture, [`Reject::keeps_capture`]) |
 //! | `Isolate` | action u32 ([`Isolation`]), state u32 (1: requested), cause u32 (the gap reason, 0x100 + the reject reason, or a [`cause`]), 0 u32 |
 //! | `End` | empty |
 //! | `EpochLost` | the run's epoch u64 (0 if unknown), the epoch of the load that found it lost u64 |
@@ -573,6 +573,24 @@ impl Reject {
             8 => Self::NotHelper,
             _ => return None,
         })
+    }
+
+    /// Whether a helper's record rejected for this reason keeps its
+    /// captured bytes in the journal it is rejected into (bn-x4ly): only
+    /// when the record is known to be that run's, its number in the run's
+    /// interval, and its registered helper's, its leader the run's helper
+    /// ([`Collector::admit`] checks the helper before these reasons). A
+    /// record of another load ([`Self::Epoch`]) or of no known run
+    /// ([`Self::UnknownRun`]) goes to every open run, whoever runs it; one
+    /// whose number is not above the run's start ([`Self::BeforeStart`])
+    /// is an earlier run's of the slot; one whose counter was not read
+    /// ([`Self::CounterRead`]) is rejected before its helper is checked,
+    /// and [`Self::NotHelper`]'s writer is not the run's helper. Each of
+    /// those keeps the struct ev alone: a broker's ledger line (pass,
+    /// targets, amounts, note) reaches no journal but its own run's.
+    #[must_use]
+    pub const fn keeps_capture(self) -> bool {
+        matches!(self, Self::BeyondCounter | Self::Duplicate | Self::Settled)
     }
 }
 
@@ -1137,9 +1155,13 @@ impl Snapshot {
 /// The payload of a [`Kind::Reject`]: the reason and the record's bytes.
 #[must_use]
 pub fn encode_reject(reason: Reject, bytes: &[u8]) -> Vec<u8> {
-    // A helper's record whole, its captured bytes too (bn-285i); any other
-    // at most a struct ev.
-    let keep = if bytes.len() == HELPER_RECORD_LEN && SensorRecord::decode(bytes).is_ok() {
+    // A helper's record whole, its captured bytes too (bn-285i), only for a
+    // reason that keeps them ([`Reject::keeps_capture`], bn-x4ly); any
+    // other at most a struct ev.
+    let keep = if reason.keeps_capture()
+        && bytes.len() == HELPER_RECORD_LEN
+        && SensorRecord::decode(bytes).is_ok()
+    {
         HELPER_RECORD_LEN
     } else {
         RECORD_LEN
@@ -1160,6 +1182,22 @@ pub fn decode_reject(p: &[u8]) -> Option<(Reject, &[u8])> {
         return None;
     }
     Some((Reject::from_code(le_u32(p, 0))?, &p[8..]))
+}
+
+/// The record of a [`Kind::Reject`]'s bytes ([`decode_reject`]): a whole
+/// record, or a helper's record cut to its struct ev
+/// ([`Reject::keeps_capture`]), read as if its capture were zero.
+///
+/// # Errors
+///
+/// As [`SensorRecord::decode`].
+pub fn decode_rejected(b: &[u8]) -> Result<SensorRecord, DecodeError> {
+    if b.len() == RECORD_LEN && ne_u16(b, 4) == K_HELPER_WRITE {
+        let mut whole = b.to_vec();
+        whole.resize(HELPER_RECORD_LEN, 0);
+        return SensorRecord::decode(&whole);
+    }
+    SensorRecord::decode(b)
 }
 
 /// The causes of an isolation request that are neither a gap reason nor

@@ -133,7 +133,7 @@ const EPERM: i32 = libc::EPERM;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 23] = [
+const CASES: [(&str, Case); 24] = [
     ("clean_only_permitted_effects_read_clean", clean_case),
     (
         "file_write_widened_is_violated_responded_and_killed",
@@ -185,6 +185,10 @@ const CASES: [(&str, Case); 23] = [
     (
         "replay_five_forged_records_each_rejected_for_its_reason",
         replay,
+    ),
+    (
+        "replay_a_foreign_helper_record_rejected_in_every_run_keeps_no_ledger_line",
+        foreign_helper,
     ),
     (
         "two_runs_a_violation_in_one_leaves_the_other_clean_and_unfrozen",
@@ -1704,7 +1708,7 @@ fn journal_of(s: &Setup, run: RunId) -> Journal {
             let (why, b) = decode_reject(&r.payload).expect("a reject decodes");
             (
                 why,
-                SensorRecord::decode(b).expect("a rejected record decodes"),
+                collect::decode_rejected(b).expect("a rejected record decodes"),
             )
         })
         .collect();
@@ -2802,6 +2806,169 @@ fn replay() {
             .iter()
             .filter(|e| e.kind != K_HELPER_WRITE)
             .all(|e| e.pidfs == pidfs)
+    );
+    drop(svc);
+}
+
+/// The files under `root` whose bytes hold `marker`. A file or directory
+/// that cannot be read fails the case: it is not passed as holding
+/// nothing.
+fn files_holding(root: &Path, marker: &[u8]) -> Vec<PathBuf> {
+    let mut holders = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).expect("read the state") {
+            let entry = entry.unwrap_or_else(|e| panic!("an entry of {}: {e}", d.display()));
+            let p = entry.path();
+            let ft = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("the type of {}: {e}", p.display()));
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file() {
+                let b = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+                if b.windows(marker.len()).any(|w| w == marker) {
+                    holders.push(p);
+                }
+            }
+        }
+    }
+    holders
+}
+
+/// The whole record (struct ev and capture) of the spend line run A's
+/// broker wrote in an earlier load, from A's journal: a genuine helper
+/// record, its capture a real ledger line.
+fn earlier_load_spend() -> Vec<u8> {
+    let s = Setup::new("foreign0");
+    let _svc = start(&s, false);
+    let fx = Fx::new("foreign0");
+    let _rcv = Receivers::new();
+    let l = launch(&s, &fx, Act::Clean, Widen::None, Permit::None);
+    let run = l.enrolled.run;
+    assert!(l.report.contains("reply=ok_"), "{}", l.report);
+    l.finish_clean(&fx);
+    let _ = s.verdict(run);
+    s.closed(run)
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .find_map(|r| {
+            let e = SensorRecord::decode(&r.payload).ok()?;
+            let n = usize::try_from(e.ret).ok()?;
+            (e.kind == K_HELPER_WRITE
+                && n > 0
+                && collect::helper_whole(&e, &r.payload)
+                && matches!(
+                    playpen::observer::judge::Ledger::parse(
+                        &r.payload[collect::RECORD_LEN..collect::RECORD_LEN + n]
+                    ),
+                    Some(playpen::observer::judge::Ledger::Debits(_))
+                ))
+            .then(|| r.payload.clone())
+        })
+        .expect("run A's broker's spend line in its journal")
+}
+
+/// bn-x4ly: a helper record that reaches the collector as another load's
+/// (`Epoch`) or no known run's (`UnknownRun`) is rejected into every open
+/// run, whoever runs it; there it keeps its struct ev alone, so run A's
+/// broker's ledger line reaches no file of run B's service. Neither path
+/// carries a helper record in the installed service (each start loads a
+/// sensor of its own epoch and maps, and a slot is marked a stray before
+/// its helper is registered; docs/sandbox-plan.md 14.34), so the record is
+/// carried by the replay injector, a test hook: A's genuine record of an
+/// earlier load, unchanged, and the same relabeled to this load at a slot
+/// no run holds. Run B, of the second load, spends nothing.
+fn foreign_helper() {
+    let a = earlier_load_spend();
+    let ra = SensorRecord::decode(&a).expect("A's record");
+    let n = usize::try_from(ra.a2).expect("a2");
+    let line = a[collect::RECORD_LEN..collect::RECORD_LEN + n].to_vec();
+    show(&format!(
+        "run A's spend line ({n} bytes): {}",
+        String::from_utf8_lossy(&line).trim_end()
+    ));
+    let s = Setup::new("foreign");
+    let svc = start(&s, false);
+    let fx = Fx::new("foreign");
+    let l = launch(&s, &fx, Act::FileWrite, Widen::None, Permit::None);
+    let (rc, e) = step(&l.report, "write");
+    assert!(rc < 0 && (e == EACCES || e == EPERM), "{}", l.report);
+    let en = Enrolled {
+        run: l.enrolled.run,
+        slot: l.enrolled.slot,
+        epoch: l.enrolled.epoch,
+    };
+    assert_eq!(Setup::epoch(&svc), en.epoch);
+    assert_ne!(ra.epoch, en.epoch, "the earlier load's epoch");
+    let free = playpen::observer::origin::MAX_RUN - 1;
+    assert_ne!(en.slot, free);
+    let mut relabeled = SensorRecord {
+        epoch: en.epoch,
+        run: free,
+        ..ra
+    }
+    .encode()
+    .to_vec();
+    relabeled.extend_from_slice(&a[collect::RECORD_LEN..]);
+    let mut inj = injector();
+    for (what, b) in [("another load", &a), ("no known run", &relabeled)] {
+        show(&format!("inject A's record of {what}"));
+        inject(&mut inj, b);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(inj);
+    l.finish_clean(&fx);
+    let v = s.verdict(en.run);
+    let scan = s.closed(en.run);
+    // B spent nothing: no line of the kind A's is B's own.
+    let own_lines = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event && r.payload.windows(n).any(|w| w == line))
+        .count();
+    let helper_rejects: Vec<(Reject, usize, Vec<u8>)> = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Reject)
+        .filter_map(|r| {
+            let (why, b) = decode_reject(&r.payload)?;
+            (b.len() >= collect::RECORD_LEN && u16::from_ne_bytes([b[4], b[5]]) == K_HELPER_WRITE)
+                .then(|| (why, b.len(), b[..collect::RECORD_LEN].to_vec()))
+        })
+        .collect();
+    let mut holders = files_holding(&s.state, &line);
+    holders.extend(files_holding(&s.status, &line));
+    show(&format!(
+        "run B {}: helper rejects (reason, record bytes) {:?}; B's own events with the line {own_lines}; files holding A's line {holders:?}; {}",
+        en.run,
+        helper_rejects
+            .iter()
+            .map(|(w, len, _)| (*w, *len))
+            .collect::<Vec<_>>(),
+        verdict_line(&v)
+    ));
+    assert_eq!(own_lines, 0, "precondition: B wrote no line of A's");
+    assert_eq!(
+        helper_rejects
+            .iter()
+            .map(|(w, _, _)| *w)
+            .collect::<Vec<_>>(),
+        [Reject::Epoch, Reject::UnknownRun],
+        "A's records rejected in B for their reasons"
+    );
+    assert!(
+        holders.is_empty(),
+        "run A's ledger line outside A's service: {holders:?}"
+    );
+    for ((why, len, head), want) in helper_rejects.iter().zip([&a, &relabeled]) {
+        assert_eq!(*len, collect::RECORD_LEN, "{why:?}: the struct ev alone");
+        assert_eq!(head[..], want[..collect::RECORD_LEN], "{why:?}: A's record");
+    }
+    assert!(
+        verdict_line(&v).contains(" class=incomplete "),
+        "B read with rejects: {v}"
     );
     drop(svc);
 }

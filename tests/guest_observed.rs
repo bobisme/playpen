@@ -9184,27 +9184,65 @@ fn count_byte(b: &[u8], c: u8) -> usize {
 }
 
 /// The files under `root` whose name does not hold `skip` and whose bytes
-/// hold `marker`.
+/// hold `marker`. A file or directory that cannot be read fails the case:
+/// it is not passed as holding nothing (review NIT 3 of bn-2w2b).
 fn files_holding(root: &Path, skip: &str, marker: &[u8]) -> Vec<PathBuf> {
     let mut holders = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).expect("read the state").flatten() {
+        for entry in std::fs::read_dir(&d).expect("read the state") {
+            let entry = entry.unwrap_or_else(|e| panic!("an entry of {}: {e}", d.display()));
             let p = entry.path();
-            let Ok(ft) = entry.file_type() else { continue };
+            let ft = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("the type of {}: {e}", p.display()));
             if ft.is_dir() {
                 stack.push(p);
             } else if ft.is_file()
                 && !p
                     .file_name()
                     .is_some_and(|f| f.to_string_lossy().contains(skip))
-                && std::fs::read(&p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker))
             {
-                holders.push(p);
+                let b = std::fs::read(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+                if b.windows(marker.len()).any(|w| w == marker) {
+                    holders.push(p);
+                }
             }
         }
     }
     holders
+}
+
+/// Every helper record of `scan`'s records of `kind`, admitted
+/// ([`Kind::Event`]) or rejected ([`Kind::Reject`], review NIT 2 of
+/// bn-2w2b): its captured length, the bytes after them that are not
+/// zero, and of those [`FILL_BYTE`]. A rejected one is the record whole
+/// or, for a reason that does not keep a capture, its struct ev alone,
+/// with no bytes after it (bn-x4ly).
+fn helper_tails(scan: &journal::Scan, kind: Kind) -> Vec<(u64, usize, usize)> {
+    scan.records
+        .iter()
+        .filter(|r| r.kind == kind)
+        .filter_map(|r| {
+            let b = if kind == Kind::Reject {
+                collect::decode_reject(&r.payload)
+                    .expect("a reject decodes")
+                    .1
+            } else {
+                &r.payload[..]
+            };
+            let e = collect::decode_rejected(b).ok()?;
+            (e.kind == collect::K_HELPER_WRITE).then(|| {
+                let n = usize::try_from(e.a2).unwrap_or(0).min(collect::HELPER_CAP);
+                let tail = b.get(collect::RECORD_LEN + n..).unwrap_or_default();
+                (
+                    e.a2,
+                    tail.iter().filter(|&&c| c != 0).count(),
+                    count_byte(tail, FILL_BYTE),
+                )
+            })
+        })
+        .collect()
 }
 
 /// The ring's size in the installed sensor (`RB_BYTES`).
@@ -9289,32 +9327,18 @@ fn helper_stale_tail_case() {
     unsafe { libc::waitpid(root_b.pid, std::ptr::null_mut(), 0) };
     let verdict_b = verdict_of_run(&s, run_b);
     let scan_b = closed(&s, run_b);
-    // Every helper record of B's journal: its captured length, and the
-    // bytes after them that are not zero, and of those A's fill byte.
-    let tails: Vec<(u64, usize, usize)> = scan_b
-        .records
-        .iter()
-        .filter(|r| r.kind == Kind::Event)
-        .filter_map(|r| {
-            let e = SensorRecord::decode(&r.payload).ok()?;
-            (e.kind == collect::K_HELPER_WRITE).then(|| {
-                let n = usize::try_from(e.a2).unwrap_or(0).min(collect::HELPER_CAP);
-                let tail = &r.payload[collect::RECORD_LEN + n..];
-                (
-                    e.a2,
-                    tail.iter().filter(|&&c| c != 0).count(),
-                    count_byte(tail, FILL_BYTE),
-                )
-            })
-        })
-        .collect();
+    let (tails, rejected) = (
+        helper_tails(&scan_b, Kind::Event),
+        helper_tails(&scan_b, Kind::Reject),
+    );
     // Every file of the service's state holding a run of 32 fill bytes,
     // but A's own (named with A's run).
     let holders = files_holding(&s.state, &run_a.to_string(), &[FILL_BYTE; 32]);
-    let dirty = tails.iter().filter(|t| t.1 > 0).count();
+    let dirty = tails.iter().chain(&rejected).filter(|t| t.1 > 0).count();
     show(&format!(
-        "ringtail: run B {run_b}: {} helper records, {dirty} with bytes after a2 (non-zero, fill) {:?}; files holding A's fill but A's: {holders:?}; {verdict_b}",
+        "ringtail: run B {run_b}: {} helper records and {} rejected, {dirty} with bytes after a2 (non-zero, fill) {:?} rejected {rejected:?}; files holding A's fill but A's: {holders:?}; {verdict_b}",
         tails.len(),
+        rejected.len(),
         tails.iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>()
     ));
     assert!(

@@ -5492,6 +5492,129 @@ fn a_helper_write_is_admitted_only_from_the_registered_helper() {
     assert_clean(&c, 22, &[]);
 }
 
+/// The record bytes of each `Reject` of `s`, with its reason.
+fn reject_bytes(s: &Scan) -> Vec<(Reject, Vec<u8>)> {
+    s.records
+        .iter()
+        .filter(|r| r.kind == Kind::Reject)
+        .map(|r| {
+            let (why, b) = decode_reject(&r.payload).expect("a reject decodes");
+            (why, b.to_vec())
+        })
+        .collect()
+}
+
+/// bn-x4ly: a helper's record keeps its captured bytes, a broker's ledger
+/// line, only in its own run's journal. Rejected into a journal it is not
+/// known to be of (another load's, every open run; no known run's, every
+/// open run; at or below the open run's start; not the run's helper), it
+/// keeps its struct ev alone, which reads back as the record with no
+/// capture. Rejected as a replay of the run's own helper's record, it
+/// keeps them. The journal of the run that is not the record's holds none
+/// of the line's bytes.
+#[test]
+fn a_rejected_helper_record_keeps_its_capture_only_in_its_own_run() {
+    let dir = tmpdir("helper-foreign");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    register(&mut c, &mut src, 2, 22, 100);
+    c.helper(1, 77).expect("run 11 is open");
+    c.helper(2, 88).expect("run 22 is open");
+    let t = Instant::now();
+    let line = b"{\"seq\":2,\"event\":\"debit\",\"pass_id\":\"secret-pass-of-11\",\"receipt\":{\"targets\":[{\"target\":\"10.9.9.9:443/tcp\"}]},\"note\":\"theirs\"}\n";
+    let len = i64::try_from(line.len()).unwrap_or(0);
+    let cap = u64::try_from(line.len()).unwrap_or(0);
+    // Run 11's broker's spend, admitted to run 11.
+    let good = src.issue(1);
+    let own = helper_record(1, good, 77, line, len, cap);
+    src.ring.push_back(own.clone());
+    c.poll(&mut src, t);
+    // The same record again: a replay of run 11's own (kept whole).
+    src.ring.push_back(own.clone());
+    // It, of another load: every open run.
+    let mut rec = SensorRecord::decode(&own).expect("decodes");
+    rec.epoch ^= 1;
+    let mut other_load = rec.encode().to_vec();
+    other_load.extend_from_slice(&own[RECORD_LEN..]);
+    src.ring.push_back(other_load.clone());
+    // It, of slot 9, which no run of this collector holds: every open run.
+    let mut rec = SensorRecord::decode(&own).expect("decodes");
+    rec.run = 9;
+    let mut unknown = rec.encode().to_vec();
+    unknown.extend_from_slice(&own[RECORD_LEN..]);
+    src.ring.push_back(unknown.clone());
+    // On slot 2 at a number not above run 22's start: an earlier run's.
+    src.ring.push_back(helper_record(2, 50, 88, line, len, cap));
+    // On slot 2 by a leader that is not run 22's helper.
+    let nh = src.issue(2);
+    src.ring.push_back(helper_record(2, nh, 99, line, len, cap));
+    c.poll(&mut src, t);
+    closed(&mut c, &mut src, 1, t);
+    closed(&mut c, &mut src, 2, t);
+    let (j11, j22) = (read(&c, 11), read(&c, 22));
+    assert_eq!(events(&j11), [good]);
+    let r11 = reject_bytes(&j11);
+    let r22 = reject_bytes(&j22);
+    let reasons = |v: &[(Reject, Vec<u8>)]| v.iter().map(|(w, _)| *w).collect::<Vec<_>>();
+    assert!(
+        matches!(
+            reasons(&r11)[..],
+            [
+                Reject::Duplicate | Reject::Settled,
+                Reject::Epoch,
+                Reject::UnknownRun
+            ]
+        ),
+        "{:?}",
+        reasons(&r11)
+    );
+    assert_eq!(
+        reasons(&r22),
+        [
+            Reject::Epoch,
+            Reject::UnknownRun,
+            Reject::BeforeStart,
+            Reject::NotHelper
+        ]
+    );
+    // Run 22's journal holds no byte run of the line; run 11's does.
+    let holds = |id: u64| {
+        let raw = std::fs::read(c.journals().path(RunId(id))).expect("the journal");
+        let needle = b"secret-pass-of-11";
+        raw.windows(needle.len()).any(|w| w == needle)
+    };
+    assert!(!holds(22), "run 11's ledger line in run 22's journal");
+    assert!(holds(11), "the line is run 11's evidence");
+    // Run 11's own helper's replay keeps its capture.
+    assert_eq!(r11[0].1, own, "the replay of run 11's own record");
+    // Every other: the struct ev alone, which reads back as the record.
+    for (why, b) in r11[1..].iter().chain(&r22) {
+        assert_eq!(b.len(), RECORD_LEN, "{why:?}");
+        let back = decode_rejected(b).expect("a cut helper record reads back");
+        assert_eq!((back.kind, back.a2), (K_HELPER_WRITE, cap), "{why:?}");
+    }
+    assert_eq!(r22[0].1, other_load[..RECORD_LEN]);
+    assert_eq!(r22[1].1, unknown[..RECORD_LEN]);
+    // Each reason's rule, at the payload.
+    for (why, keeps) in [
+        (Reject::Epoch, false),
+        (Reject::UnknownRun, false),
+        (Reject::CounterRead, false),
+        (Reject::BeforeStart, false),
+        (Reject::BeyondCounter, true),
+        (Reject::Duplicate, true),
+        (Reject::Settled, true),
+        (Reject::NotHelper, false),
+    ] {
+        assert_eq!(why.keeps_capture(), keeps, "{why:?}");
+        let b = helper_record(1, 1, 7, b"x\n", 2, 2);
+        let p = encode_reject(why, &b);
+        let want = if keeps { HELPER_RECORD_LEN } else { RECORD_LEN };
+        assert_eq!(p.len(), 8 + want, "{why:?}");
+        assert_eq!(decode_reject(&p), Some((why, &b[..want])), "{why:?}");
+    }
+}
+
 /// A helper's write the record does not hold whole is `HELPER-UNREADABLE`
 /// in every open run, which then closes incomplete: more bytes written
 /// than captured, a capture that faulted, two lines, no final newline. A
