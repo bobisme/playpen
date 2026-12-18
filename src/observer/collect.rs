@@ -588,6 +588,16 @@ impl Reject {
     /// and [`Self::NotHelper`]'s writer is not the run's helper. Each of
     /// those keeps the struct ev alone: a broker's ledger line (pass,
     /// targets, amounts, note) reaches no journal but its own run's.
+    ///
+    /// The three that keep it rest on two facts (review NIT 3 of bn-x4ly).
+    /// A registered helper's leader's pidfs inode is unique within a boot,
+    /// so `r.helper == rec.pidfs` names this run's broker alone. And a run
+    /// with a helper closes, and its slot is given back, only once that
+    /// leader has exited and every task the helper made since its
+    /// registration has been freed (bn-2nnh), so no leader is the helper
+    /// of two runs and nothing of an earlier run's broker writes in a
+    /// later run's interval. A broker shared across runs or slots would
+    /// break the rule's premise.
     #[must_use]
     pub const fn keeps_capture(self) -> bool {
         matches!(self, Self::BeyondCounter | Self::Duplicate | Self::Settled)
@@ -1029,14 +1039,15 @@ fn put_counters(p: &mut Vec<u8>, c: &RunCounters) {
 }
 
 fn get_counters(p: &[u8], at: usize) -> RunCounters {
-    let mut c = RunCounters::default();
-    c.seq = le_u64(p, at);
-    c.live = le_u64(p, at + 8);
-    c.loss_reserve = le_u64(p, at + 16);
-    c.loss_insert = le_u64(p, at + 24);
-    c.stage2_missed = le_u64(p, at + 32);
-    c.refuse_storage = le_u64(p, at + 40);
-    c
+    RunCounters {
+        seq: le_u64(p, at),
+        live: le_u64(p, at + 8),
+        loss_reserve: le_u64(p, at + 16),
+        loss_insert: le_u64(p, at + 24),
+        stage2_missed: le_u64(p, at + 32),
+        refuse_storage: le_u64(p, at + 40),
+        ..RunCounters::default()
+    }
 }
 
 /// The payload of the collector's [`Kind::Open`].
@@ -1184,20 +1195,26 @@ pub fn decode_reject(p: &[u8]) -> Option<(Reject, &[u8])> {
     Some((Reject::from_code(le_u32(p, 0))?, &p[8..]))
 }
 
-/// The record of a [`Kind::Reject`]'s bytes ([`decode_reject`]): a whole
-/// record, or a helper's record cut to its struct ev
-/// ([`Reject::keeps_capture`]), read as if its capture were zero.
+/// The record of a [`Kind::Reject`]'s bytes ([`decode_reject`]), and
+/// whether it was cut.
+///
+/// A whole record is `false`; a helper's record cut to its struct ev
+/// ([`Reject::keeps_capture`]) is `true`. A cut record's
+/// `a2` is still the count the sensor captured, but its capture was not
+/// kept: the record decodes as if the capture were zero, and those zeros
+/// are not bytes the helper wrote. No caller may read them as a ledger
+/// line (review NIT 1 of bn-x4ly).
 ///
 /// # Errors
 ///
 /// As [`SensorRecord::decode`].
-pub fn decode_rejected(b: &[u8]) -> Result<SensorRecord, DecodeError> {
+pub fn decode_rejected(b: &[u8]) -> Result<(SensorRecord, bool), DecodeError> {
     if b.len() == RECORD_LEN && ne_u16(b, 4) == K_HELPER_WRITE {
         let mut whole = b.to_vec();
         whole.resize(HELPER_RECORD_LEN, 0);
-        return SensorRecord::decode(&whole);
+        return SensorRecord::decode(&whole).map(|r| (r, true));
     }
-    SensorRecord::decode(b)
+    SensorRecord::decode(b).map(|r| (r, false))
 }
 
 /// The causes of an isolation request that are neither a gap reason nor
@@ -3543,10 +3560,9 @@ impl Collector {
     /// snapshot's (or its enrollment's), and its markers are counted.
     fn adopt(&mut self, r: &Registration, open: Option<&Open>, scan: &Scan, now: Instant) {
         let mut last = open.map_or_else(
-            || {
-                let mut c = RunCounters::default();
-                c.seq = r.start;
-                c
+            || RunCounters {
+                seq: r.start,
+                ..RunCounters::default()
             },
             |o| o.counters,
         );

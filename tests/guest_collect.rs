@@ -660,7 +660,9 @@ fn read(c: &Collector, run: &Run) -> Journal {
             let (why, b) = decode_reject(&r.payload).expect("a reject decodes");
             (
                 why,
-                collect::decode_rejected(b).expect("a rejected record decodes"),
+                collect::decode_rejected(b)
+                    .expect("a rejected record decodes")
+                    .0,
             )
         })
         .collect();

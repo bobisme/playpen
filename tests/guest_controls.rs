@@ -80,6 +80,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsFd as _, AsRawFd, FromRawFd as _, OwnedFd};
@@ -133,7 +134,7 @@ const EPERM: i32 = libc::EPERM;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 24] = [
+const CASES: [(&str, Case); 26] = [
     ("clean_only_permitted_effects_read_clean", clean_case),
     (
         "file_write_widened_is_violated_responded_and_killed",
@@ -193,6 +194,14 @@ const CASES: [(&str, Case); 24] = [
     (
         "two_runs_a_violation_in_one_leaves_the_other_clean_and_unfrozen",
         two_runs,
+    ),
+    (
+        "broker_child_outliving_its_broker_holds_its_run_open_and_reaches_no_next_run",
+        broker_child,
+    ),
+    (
+        "broker_left_marked_by_a_refused_enrollment_holds_no_later_run_open",
+        stale_broker,
     ),
 ];
 
@@ -851,6 +860,9 @@ enum Act {
     Quiet,
     /// Asks the broker to spend on a target.
     Spend(&'static str),
+    /// Forks [`FLOODERS`] tasks that write `/work` as fast as the test's
+    /// governor lets them ([`flood`]), and returns.
+    Flood,
 }
 
 impl Act {
@@ -1185,6 +1197,62 @@ fn act(fx: &Fx, a: Act) -> String {
             std::fs::write(fx.work.join("ok"), "ok\n").map_or(-1, |()| 0),
         ),
         Act::Spend(target) => spend(fx, target),
+        Act::Flood => {
+            let mut r = String::new();
+            for i in 0..FLOODERS {
+                // SAFETY: fork of this single-threaded root; the child ends
+                // with _exit.
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    flood(&fx.work, i);
+                    // SAFETY: ends the child.
+                    unsafe { libc::_exit(0) };
+                }
+                let _ = writeln!(r, "flooder={pid}");
+            }
+            r
+        }
+    }
+}
+
+/// The tasks of an [`Act::Flood`] run.
+const FLOODERS: usize = 3;
+
+/// One flooder of an [`Act::Flood`] run: 256 one-byte `pwrite`s of its own
+/// file in `/work` while `/work/flood-flag` reads `0`, a 1 ms pause while
+/// it reads `1` (the governor's, [`governor`]), and its end at `2` or the
+/// root's `end`. Each write is a record of the run in the ring.
+fn flood(work: &Path, i: usize) {
+    let Ok(flag) = std::fs::File::open(work.join("flood-flag")) else {
+        return;
+    };
+    let Ok(out) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(work.join(format!("flood-{i}")))
+    else {
+        return;
+    };
+    let mut b = [0_u8; 1];
+    loop {
+        // SAFETY: a one-byte read into a live buffer.
+        let n = unsafe { libc::pread(flag.as_raw_fd(), b.as_mut_ptr().cast(), 1, 0) };
+        match (n, b[0]) {
+            (1, b'0') => {
+                for _ in 0..256 {
+                    // SAFETY: a one-byte write from a live buffer.
+                    unsafe { libc::pwrite(out.as_raw_fd(), b"x".as_ptr().cast(), 1, 0) };
+                }
+            }
+            (1, b'2') => return,
+            _ => {
+                if work.join("end").exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
 
@@ -1252,6 +1320,18 @@ fn broker_loop(cmds: &OwnedFd, replies: &OwnedFd, work: &Path, ledger: &Path) ->
     let wrote = |said: &str| u64::from(said.starts_with("ok ") && said != "ok 0");
     loop {
         let cmd = line_of(cmds);
+        if cmd == "child" {
+            // SAFETY: the broker is single-threaded; the child ends with
+            // _exit.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                let code = std::panic::catch_unwind(|| child_writer(ledger)).unwrap_or(101);
+                // SAFETY: ends the child.
+                unsafe { libc::_exit(code) };
+            }
+            say(replies, &format!("child {pid}"));
+            continue;
+        }
         if cmd == "again" {
             let said = ledger_write(ledger, &debit_line(SPEND_OK));
             appended += wrote(&said);
@@ -1283,6 +1363,37 @@ fn broker_loop(cmds: &OwnedFd, replies: &OwnedFd, work: &Path, ledger: &Path) ->
         let _ = std::fs::rename(work.join("reply.tmp"), work.join("reply"));
         say(replies, &said);
     }
+}
+
+/// The ledger line of the broker's child ([`child_writer`]): a debit
+/// line no other writer of these tests writes.
+fn child_line() -> String {
+    debit_line(SPEND_OK).replace("\"label\":\"ctl\"", "\"label\":\"after-its-broker\"")
+}
+
+/// The broker's child (`child`): a task the broker made after its
+/// registration, so the sensor marks it a helper of the run too
+/// (`task_alloc`). It `pwrite`s [`child_line`] at offset 0 of
+/// `child.ledger` in the ledger's directory every 200 us until the test
+/// makes `child.stop` there, however long its broker has been gone.
+fn child_writer(ledger: &Path) -> i32 {
+    let Ok(f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(ledger.join("child.ledger"))
+    else {
+        return 2;
+    };
+    let line = child_line();
+    let stop = ledger.join("child.stop");
+    let until = Instant::now() + Duration::from_secs(300);
+    while !stop.exists() && Instant::now() < until {
+        // SAFETY: one write from a live buffer.
+        unsafe { libc::pwrite(f.as_raw_fd(), line.as_ptr().cast(), line.len(), 0) };
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    0
 }
 
 struct Broker {
@@ -1400,6 +1511,7 @@ fn enroll(
     root_raw: i32,
     doc: &PolicyDoc,
     broker: bool,
+    stop: bool,
 ) -> (String, Option<Broker>) {
     let (reply_r, reply_w) = pipe();
     let (cmd_r, cmd_w) = pipe();
@@ -1449,8 +1561,11 @@ fn enroll(
             let stream = UnixStream::connect(&sock).expect("connect to the service");
             // SAFETY: the root's pidfd, inherited across fork.
             let root = unsafe { std::os::fd::BorrowedFd::borrow_raw(root_raw) };
+            // Unstopped (`stop` false), the service marks the broker's
+            // threads and then refuses it `not-stopped` (bn-2nnh).
             let _stopped = helper
                 .as_ref()
+                .filter(|_| stop)
                 .map(|h| playpen::observed::HelperStop::new(h.as_fd()).expect("stop the broker"));
             let r = admission::enroll(
                 &stream,
@@ -1521,16 +1636,11 @@ fn launch(s: &Setup, fx: &Fx, a: Act, widen: Widen, permit: Permit) -> Launch {
     launch_with(s, fx, a, widen, permit, &mut |_| {})
 }
 
-/// As [`launch`], running `before` once the run is enrolled and before
-/// its root is released.
-fn launch_with(
-    s: &Setup,
-    fx: &Fx,
-    a: Act,
-    widen: Widen,
-    permit: Permit,
-    before: &mut dyn FnMut(&Enrolled),
-) -> Launch {
+/// The run's root, forked as the launcher makes it: PID 1 of a new PID
+/// namespace, the operator, its Landlock domain `P_compiled` with
+/// `widen` widened, put in `w`, and parked until the test writes `go` to
+/// the returned pipe; then it does `a` and holds until `/work/end`.
+fn fork_root(fx: &Fx, a: Act, widen: Widen) -> (libc::pid_t, OwnedFd) {
     let (go_r, go_w) = pipe();
     let (said_r, said_w) = pipe();
     // The root is PID 1 of a new PID namespace, as the launcher makes it
@@ -1570,10 +1680,24 @@ fn launch_with(
     let parked = line_of(&said_r);
     assert_eq!(parked, "parked", "the root");
     std::fs::write(fx.w.join("cgroup.procs"), pid.to_string()).expect("put the root in w");
+    (pid, go_w)
+}
+
+/// As [`launch`], running `before` once the run is enrolled and before
+/// its root is released.
+fn launch_with(
+    s: &Setup,
+    fx: &Fx,
+    a: Act,
+    widen: Widen,
+    permit: Permit,
+    before: &mut dyn FnMut(&Enrolled),
+) -> Launch {
+    let (pid, go_w) = fork_root(fx, a, widen);
     let root_fd = pidfd_open(pid);
     let root_pidfs = pidfs_of(&root_fd);
     let doc = authorized(fx, permit, a.brokered());
-    let (reply, broker) = enroll(s, fx, root_fd.as_raw_fd(), &doc, a.brokered());
+    let (reply, broker) = enroll(s, fx, root_fd.as_raw_fd(), &doc, a.brokered(), true);
     show(&format!("ENROLL: {reply}"));
     let enrolled = enrolled(&reply);
     if let Some(b) = &broker {
@@ -1708,7 +1832,9 @@ fn journal_of(s: &Setup, run: RunId) -> Journal {
             let (why, b) = decode_reject(&r.payload).expect("a reject decodes");
             (
                 why,
-                collect::decode_rejected(b).expect("a rejected record decodes"),
+                collect::decode_rejected(b)
+                    .expect("a rejected record decodes")
+                    .0,
             )
         })
         .collect();
@@ -2919,6 +3045,7 @@ fn foreign_helper() {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(inj);
+    let report = l.report.clone();
     l.finish_clean(&fx);
     let v = s.verdict(en.run);
     let scan = s.closed(en.run);
@@ -2961,6 +3088,11 @@ fn foreign_helper() {
     assert!(
         holders.is_empty(),
         "run A's ledger line outside A's service: {holders:?}"
+    );
+    // Nor in what B's launcher read (review NIT 2 of bn-x4ly).
+    assert!(
+        !report.as_bytes().windows(n).any(|w| w == line),
+        "run A's ledger line in B's report: {report}"
     );
     for ((why, len, head), want) in helper_rejects.iter().zip([&a, &relabeled]) {
         assert_eq!(*len, collect::RECORD_LEN, "{why:?}: the struct ev alone");
@@ -3160,4 +3292,444 @@ fn two_runs() {
     let (ok, _) = rcv.drain();
     assert_eq!(ok.len(), 1, "B's datagram");
     reads_clean(&s, run_b);
+}
+
+// ---- a broker's child that outlives its broker (bn-2nnh) ----
+
+/// The service's ring, its two position pages mapped read-only from the
+/// pin: how many bytes are reserved and not yet read.
+struct RingFill {
+    _map: MapData,
+    pages: [(*mut libc::c_void, usize); 2],
+}
+
+/// The sensor's ring (`rb`, 16 MiB).
+const RING_BYTES: u64 = 1 << 24;
+
+impl RingFill {
+    fn open() -> Self {
+        let map = MapData::from_pin(Path::new(PIN_DIR).join("map-rb")).expect("the ring's pin");
+        // SAFETY: sysconf has no preconditions.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).expect("page");
+        let fd = map.fd().as_fd().as_raw_fd();
+        let one = |off: usize| {
+            // SAFETY: a new shared read-only mapping of one page of the
+            // ring's map (the consumer page at 0, the producer's after).
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    page,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    fd,
+                    libc::off_t::try_from(off).expect("offset"),
+                )
+            };
+            assert!(
+                p != libc::MAP_FAILED,
+                "mmap the ring: {}",
+                io::Error::last_os_error()
+            );
+            (p, page)
+        };
+        let pages = [one(0), one(page)];
+        Self { _map: map, pages }
+    }
+
+    fn fill(&self) -> u64 {
+        let load = |p: *mut libc::c_void| {
+            // SAFETY: a mapped, page-aligned word the kernel and the
+            // consumer store atomically.
+            unsafe { &*p.cast::<std::sync::atomic::AtomicU64>() }
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        let consumer = load(self.pages[0].0);
+        let producer = load(self.pages[1].0);
+        producer.wrapping_sub(consumer)
+    }
+}
+
+impl Drop for RingFill {
+    fn drop(&mut self) {
+        for (p, len) in self.pages {
+            // SAFETY: unmaps the mappings made in open.
+            unsafe { libc::munmap(p, len) };
+        }
+    }
+}
+
+/// The governor's bounds on the ring's fill: the flood runs below `LOW`
+/// and pauses above `HIGH`, so the ring stays deep but never full (a full
+/// ring would lose records, and a loss freezes the flooding run).
+const GOV_LOW: u64 = RING_BYTES / 2;
+const GOV_HIGH: u64 = RING_BYTES * 3 / 4;
+
+/// A forked process of the test (no origin): reads the ring's fill every
+/// 50 us and writes the flood's flag (`0` run, `1` pause) until `stop`
+/// exists; then writes a summary to `log`.
+fn governor(flag: &Path, stop: &Path, log: &Path) -> libc::pid_t {
+    // SAFETY: the test is single-threaded; the child ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid > 0 {
+        return pid;
+    }
+    let code = std::panic::catch_unwind(|| {
+        let ring = RingFill::open();
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(flag)
+            .expect("the flood's flag");
+        let set = |c: u8| {
+            // SAFETY: a one-byte write from a live buffer.
+            unsafe { libc::pwrite(f.as_raw_fd(), [c].as_ptr().cast(), 1, 0) };
+        };
+        let (mut max, mut samples, mut above, mut pauses, mut held) =
+            (0, 0_u64, 0_u64, 0_u64, true);
+        set(b'1');
+        let mut i = 0_u64;
+        loop {
+            if i.is_multiple_of(256) && stop.exists() {
+                break;
+            }
+            i += 1;
+            let fill = ring.fill();
+            max = max.max(fill);
+            samples += 1;
+            above += u64::from(fill >= GOV_LOW);
+            if fill > GOV_HIGH && !held {
+                set(b'1');
+                held = true;
+                pauses += 1;
+            } else if fill < GOV_LOW && held {
+                set(b'0');
+                held = false;
+            }
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        set(b'2');
+        let _ = std::fs::write(
+            log,
+            format!("governor max_fill={max} samples={samples} at_or_above_low={above} pauses={pauses}\n"),
+        );
+        0
+    })
+    .unwrap_or(101);
+    // SAFETY: ends the child.
+    unsafe { libc::_exit(code) };
+}
+
+/// bn-2nnh: a task the broker makes after its registration (its child)
+/// is the run's helper too (`task_alloc` marks it), and can outlive the
+/// broker. A run with a helper closed once the broker's leader had
+/// exited, so such a child could write the ledger after the run's fence
+/// and before its slot was given back; a record of that write read after
+/// the next run on the slot registered was rejected `BeforeStart` into
+/// that run's journal, another run's and maybe another operator's.
+///
+/// Through real paths, no injector: run A's broker spends, forks a child
+/// that writes a ledger line every 200 us, and exits; run C floods the
+/// ring, held by the test's governor between half and three quarters full,
+/// so a record waits behind about 8 MiB of C's before the collector reads
+/// it (the next registration's drain gives up after 20 ms); run B, with
+/// no broker, is launched as soon as A's verdict is written, and takes
+/// A's slot. The run must not close while its broker's child lives
+/// (docs/sandbox-plan.md 14.35), so no record of it reaches B.
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn broker_child() {
+    let s = Setup::new("bchild");
+    let _svc = start(&s, false);
+    let ring = RingFill::open();
+    let _rcv = Receivers::new();
+    let fa = Fx::new("bcha");
+    let fc = Fx::new("bchc");
+    let fb = Fx::new("bchb");
+    let la = launch(&s, &fa, Act::Clean, Widen::None, Permit::None);
+    assert!(la.report.contains("reply=ok_"), "{}", la.report);
+    let run_a = la.enrolled.run;
+    let flag = fc.work.join("flood-flag");
+    std::fs::write(&flag, "1").expect("the flood's flag");
+    std::fs::set_permissions(&flag, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let lc = launch(&s, &fc, Act::Flood, Widen::None, Permit::None);
+    assert_ne!(lc.enrolled.slot, la.enrolled.slot);
+    let gov_stop = fc.dir.join("governor.stop");
+    let gov_log = fc.dir.join("governor.log");
+    let gov = governor(&flag, &gov_stop, &gov_log);
+    let Launch {
+        root: root_a,
+        root_fd: root_fd_a,
+        broker,
+        ..
+    } = la;
+    let broker = broker.expect("A's broker");
+    let broker_pidfs = broker.pidfs;
+    let said = broker.tell("child");
+    let child: libc::pid_t = said
+        .strip_prefix("child ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("the broker's child: {said:?}"));
+    let end = Instant::now() + Duration::from_secs(20);
+    while ring.fill() < GOV_LOW {
+        assert!(
+            Instant::now() < end,
+            "the flood did not fill the ring to {GOV_LOW} in 20 s (at {})",
+            ring.fill()
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::fs::write(fa.work.join("end"), "").expect("end A's root");
+    assert_eq!(reap(root_a, Duration::from_secs(10)), "exit 0", "A's root");
+    drop(root_fd_a);
+    let fill_before = ring.fill();
+    assert_eq!(broker.end(), "exit 0", "A's broker's leader");
+    let gone = Instant::now();
+    // A's verdict while the child lives: the run closed under it.
+    let verdict_a = admission::verdict_path(&s.state.join("reports"), run_a);
+    // Past the 10 s after which the service says a helper's task holds
+    // the run (HELPER-TASKS-LIVE).
+    let hold = Duration::from_secs(11);
+    while !verdict_a.exists() && gone.elapsed() < hold {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let closed_under_child = verdict_a.exists();
+    let fill_at_close = ring.fill();
+    show(&format!(
+        "A {run_a}: broker leader gone; A's verdict {} {} ms after, the child {child} still writing; ring fill {fill_before} before, {fill_at_close} at the verdict",
+        if closed_under_child {
+            "written"
+        } else {
+            "not written"
+        },
+        gone.elapsed().as_millis()
+    ));
+    let stop_child = || {
+        std::fs::write(fa.ledger.join("child.stop"), "").expect("stop the child");
+        reap(child, Duration::from_secs(10))
+    };
+    let child_end = if closed_under_child {
+        None
+    } else {
+        let how = stop_child();
+        let stopped = Instant::now();
+        while !verdict_a.exists() {
+            assert!(
+                stopped.elapsed() < Duration::from_secs(60),
+                "A did not close in 60 s after its broker's child ended; status log:\n{}",
+                s.status_log()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        show(&format!(
+            "the child {how}; A's verdict {} ms after",
+            stopped.elapsed().as_millis()
+        ));
+        Some(how)
+    };
+    let lb = launch(&s, &fb, Act::Quiet, Widen::None, Permit::None);
+    let fill_at_b = ring.fill();
+    show(&format!(
+        "B {} on slot {} (A's {}); ring fill {fill_at_b} once B was enrolled",
+        lb.enrolled.run, lb.enrolled.slot, la.enrolled.slot
+    ));
+    // The case is of the next run on A's slot (review th-i6bnjk of
+    // cr-1b5t3r).
+    assert_eq!(lb.enrolled.slot, la.enrolled.slot, "B on A's slot");
+    std::thread::sleep(Duration::from_secs(1));
+    let child_end = child_end.unwrap_or_else(stop_child);
+    std::fs::write(&gov_stop, "").expect("stop the governor");
+    show(&format!(
+        "governor {}: {}",
+        reap(gov, Duration::from_secs(10)),
+        std::fs::read_to_string(&gov_log).unwrap_or_default().trim()
+    ));
+    for (fx, root) in [(&fc, lc.root), (&fb, lb.root)] {
+        std::fs::write(fx.work.join("end"), "").expect("end");
+        let _ = std::fs::write(fx.w.join("cgroup.freeze"), "0");
+        let how = reap(root, Duration::from_secs(10));
+        if how == "alive" {
+            let _ = std::fs::write(fx.w.join("cgroup.kill"), "1");
+            let _ = reap(root, Duration::from_secs(10));
+        }
+    }
+    let line = child_line().into_bytes();
+    let n = line.len();
+    let scan_a = s.closed(run_a);
+    let a_child_events = scan_a
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .filter(|e| e.kind == K_HELPER_WRITE && e.tgid == u32::try_from(child).unwrap_or(0))
+        .count();
+    let v_b = s.verdict(lb.enrolled.run);
+    let scan_b = s.closed(lb.enrolled.run);
+    let of_a: Vec<(Kind, Option<Reject>, usize, u64)> = scan_b
+        .records
+        .iter()
+        .filter_map(|r| {
+            let (why, b) = match r.kind {
+                Kind::Reject => {
+                    let (why, b) = decode_reject(&r.payload)?;
+                    (Some(why), b)
+                }
+                Kind::Event => (None, &r.payload[..]),
+                _ => return None,
+            };
+            let (rec, _) = collect::decode_rejected(b).ok()?;
+            (rec.pidfs == broker_pidfs && rec.kind == K_HELPER_WRITE).then_some((
+                r.kind,
+                why,
+                b.len(),
+                rec.seq,
+            ))
+        })
+        .collect();
+    let a_hex = run_a.to_string();
+    let mut holders = files_holding(&s.state, &line);
+    holders.extend(files_holding(&s.status, &line));
+    holders.retain(|p| !p.to_string_lossy().contains(&a_hex));
+    let late_a = s
+        .status_log()
+        .lines()
+        .filter(|l| l.starts_with(&format!("LATE-EVENT run={a_hex} ")))
+        .count();
+    // Each distinct (kind, reason, bytes) with its count and numbers.
+    let mut kinds: BTreeMap<String, (usize, u64, u64)> = BTreeMap::new();
+    for (k, why, len, seq) in &of_a {
+        let e = kinds
+            .entry(format!("{k:?}/{why:?}/{len}"))
+            .or_insert((0, u64::MAX, 0));
+        *e = (e.0 + 1, e.1.min(*seq), e.2.max(*seq));
+    }
+    show(&format!(
+        "the child {child_end}; A's events of the child {a_child_events}; LATE-EVENT lines for A {late_a}; records of A's broker in B, kind/reason/bytes: (count, first seq, last seq) {kinds:?}; files but A's holding the child's {n}-byte line {holders:?}; B {}",
+        verdict_line(&v_b)
+    ));
+    assert!(
+        !closed_under_child,
+        "A closed while its broker's child lived"
+    );
+    let told = s
+        .status_log()
+        .lines()
+        .filter(|l| l.starts_with(&format!("HELPER-TASKS-LIVE admitted={a_hex} ")))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    show(&format!("status log: {told:?}"));
+    assert_eq!(told.len(), 1, "one HELPER-TASKS-LIVE line for A");
+    assert!(a_child_events > 0, "the child's writes are A's records");
+    assert!(
+        of_a.is_empty(),
+        "records of A's broker in B's journal: {kinds:?}"
+    );
+    assert!(
+        holders.is_empty(),
+        "the child's ledger line outside A's files: {holders:?}"
+    );
+    assert!(
+        !lb.report.as_bytes().windows(n).any(|w| w == line),
+        "the child's ledger line in B's report: {}",
+        lb.report
+    );
+}
+
+/// bn-2nnh, review th-2wyy5c of cr-1b5t3r: an `ENROLL` whose broker is not
+/// in a group stop is refused `not-stopped`, after the service has marked
+/// the broker's threads for the slot. That broker lives on, marked. Its
+/// run's root is killed, and the slot is given back. Run B then takes the
+/// slot with a broker of its own. The refused broker's child, made after
+/// B's helper is registered, must count against no run of the slot: B
+/// closes once its own broker has ended, while that child still writes,
+/// and reads clean.
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn stale_broker() {
+    let s = Setup::new("stale");
+    let _svc = start(&s, false);
+    let _rcv = Receivers::new();
+    let fr = Fx::new("stale");
+    let fb = Fx::new("staleb");
+    let (root_r, _go_r) = fork_root(&fr, Act::Quiet, Widen::None);
+    let root_fd_r = pidfd_open(root_r);
+    let doc = authorized(&fr, Permit::None, true);
+    let (reply, broker) = enroll(&s, &fr, root_fd_r.as_raw_fd(), &doc, true, false);
+    show(&format!("ENROLL with an unstopped broker: {reply}"));
+    assert!(
+        reply.starts_with("not ") && reply.contains("not-stopped"),
+        "the unstopped broker refused: {reply}"
+    );
+    let stale = broker.expect("the refused broker");
+    // SAFETY: kill of the test's own child.
+    unsafe { libc::kill(root_r, libc::SIGKILL) };
+    assert_eq!(
+        reap(root_r, Duration::from_secs(10)),
+        "signal 9",
+        "R's root"
+    );
+    drop(root_fd_r);
+    // The refused enrollment's slot is given back once its root is gone
+    // (the service's orphans, each turn).
+    std::thread::sleep(Duration::from_millis(500));
+    let lb = launch(&s, &fb, Act::Clean, Widen::None, Permit::None);
+    assert!(lb.report.contains("reply=ok_"), "{}", lb.report);
+    let run_b = lb.enrolled.run;
+    // Nothing else is open, so R took the first slot, and B must too.
+    assert_eq!(
+        lb.enrolled.slot,
+        admission::FIRST_SLOT,
+        "B on the refused enrollment's slot"
+    );
+    let said = stale.tell("child");
+    let child: libc::pid_t = said
+        .strip_prefix("child ")
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("the refused broker's child: {said:?}"));
+    show(&format!(
+        "B {run_b} on slot {}; the refused broker {} made child {child} after B's helper was registered",
+        lb.enrolled.slot, stale.pid
+    ));
+    lb.finish_clean(&fb);
+    let verdict_b = admission::verdict_path(&s.state.join("reports"), run_b);
+    let ended = Instant::now();
+    while !verdict_b.exists() && ended.elapsed() < Duration::from_secs(11) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let closed = verdict_b.exists();
+    let held = s
+        .status_log()
+        .lines()
+        .filter(|l| l.starts_with(&format!("HELPER-TASKS-LIVE admitted={run_b} ")))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    show(&format!(
+        "B's verdict {} {} ms after its broker and root ended, the refused broker's child still writing; status log {held:?}",
+        if closed { "written" } else { "not written" },
+        ended.elapsed().as_millis()
+    ));
+    std::fs::write(fr.ledger.join("child.stop"), "").expect("stop the child");
+    // The broker first: its child is the test's to reap once the broker is
+    // gone (a subreaper).
+    let stale_end = stale.end();
+    let child_end = reap(child, Duration::from_secs(10));
+    show(&format!(
+        "the child {child_end}; the refused broker {stale_end}"
+    ));
+    assert!(
+        closed,
+        "B held open by a task of a broker refused before it"
+    );
+    assert!(held.is_empty(), "HELPER-TASKS-LIVE for B: {held:?}");
+    let (v, j) = reads_clean(&s, run_b);
+    let child_records = j
+        .events
+        .iter()
+        .filter(|e| e.tgid == u32::try_from(child).unwrap_or(0))
+        .count();
+    show(&format!(
+        "B: {}; records of the refused broker's child {child_records}",
+        verdict_line(&v)
+    ));
+    assert_eq!(
+        child_records, 0,
+        "the refused broker's child in B's journal"
+    );
 }

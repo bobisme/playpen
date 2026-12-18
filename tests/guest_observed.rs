@@ -9231,7 +9231,7 @@ fn helper_tails(scan: &journal::Scan, kind: Kind) -> Vec<(u64, usize, usize)> {
             } else {
                 &r.payload[..]
             };
-            let e = collect::decode_rejected(b).ok()?;
+            let (e, _) = collect::decode_rejected(b).ok()?;
             (e.kind == collect::K_HELPER_WRITE).then(|| {
                 let n = usize::try_from(e.a2).unwrap_or(0).min(collect::HELPER_CAP);
                 let tail = b.get(collect::RECORD_LEN + n..).unwrap_or_default();

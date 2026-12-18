@@ -116,7 +116,7 @@ struct rcnt {
 	u64 stage2_missed;
 	u64 refuse_storage;
 	u64 helper_writes; // the run's helper's writes in its directory lsm/file_permission let through (bn-285i)
-	u64 pad;
+	u64 helper_live; // live tasks its registered helper made since its registration (bn-2nnh): O_HELPER_LIVE
 };
 
 // Origin in task storage (S06), set by enrollment for a run's root and by task_alloc for every task
@@ -142,6 +142,12 @@ struct origin {
 // carries it onto the record (R_PERMITTED), so a record counts against the count only for the write
 // the count is of (review th-2ei8w4 of cr-2vz21z).
 #define O_HELPER_PERMIT 0x40
+// On a task a helper thread made while the slot's claim was the one its helper was registered under
+// (bn-2nnh): counted in the slot's helper_live until it is freed. A run with a helper closes, and its
+// slot is given back, only once that count is 0 and the helper's leader has exited, so no task that
+// carries the slot's helper mark lives to write a record numbered after the run's fence, which the
+// next run of the slot would be handed (docs/sandbox-plan.md 14.35).
+#define O_HELPER_LIVE 0x80
 
 #define ENOMEM 12
 #define TASK_NEW 0x00000800 // include/linux/sched.h: created, never woken
@@ -205,9 +211,12 @@ struct {
 // The registered helper of a run slot (bn-285i): the run's root, the ledger's directory (its
 // superblock's device as sb_dev gives it, and inode), whether the run's broker authority is revoked,
 // and how many times the helper's file_permission has matched a file in the directory, so a revocation
-// is confirmed only for a directory the kernel has seen (review F1 of bn-285i).
+// is confirmed only for a directory the kernel has seen (review F1 of bn-285i). leader: the registered
+// broker's leader's pidfs inode (bn-2nnh, review th-2wyy5c of cr-1b5t3r): a task whose mark names
+// another leader (a broker whose registration was refused after its threads were marked, still
+// alive when a later run of the slot registers its own) is not this entry's helper.
 struct helper {
-	u64 root, dev, ino, revoked, matched;
+	u64 root, dev, ino, revoked, matched, leader;
 };
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -509,7 +518,8 @@ struct hev {
 	u8 cap[HELPER_CAP];
 };
 
-// The helper entry of a helper thread's storage, while its run's claim is the one registered.
+// The helper entry of a helper thread's storage, while its run's claim is the one registered and the
+// thread's mark names the leader registered (bn-2nnh).
 static __always_inline struct helper *helper_of(struct origin *o)
 {
 	if (!o || o->run || !(o->flags & O_HELPER) || !o->birth || o->birth >= MAXRUN)
@@ -517,7 +527,7 @@ static __always_inline struct helper *helper_of(struct origin *o)
 	u32 k = o->birth;
 	struct helper *h = bpf_map_lookup_elem(&helpers, &k);
 	u64 *root = bpf_map_lookup_elem(&runs, &k);
-	if (!h || !root || !h->root || *root != h->root)
+	if (!h || !root || !h->root || *root != h->root || !h->leader || h->leader != o->pidfs)
 		return NULL;
 	return h;
 }
@@ -3396,6 +3406,15 @@ static __always_inline int helper_alloc(struct origin *ho, struct task_struct *t
 	co->pidfs = ho->pidfs;
 	co->flags = O_HELPER;
 	co->pend = 0;
+	// Counted only while the slot is still the registered helper's run and the maker's mark names its
+	// registered leader (helper_of's test): a mark that outlived its claim (a broker whose run was
+	// refused after its threads were marked) counts against no later run of the slot, whatever
+	// helper that run registers.
+	struct rcnt *c = runc(ho->birth);
+	if (c && helper_of(ho)) {
+		co->flags |= O_HELPER_LIVE;
+		__sync_fetch_and_add(&c->helper_live, 1);
+	}
 	return 0;
 }
 
@@ -3584,9 +3603,20 @@ int BPF_PROG(sched_process_exit, struct task_struct *task)
 SEC("lsm/task_free")
 int BPF_PROG(task_free, struct task_struct *task)
 {
-	struct origin *o = origin_of(task);
+	struct origin *o = bpf_task_storage_get(&origin, task, 0, 0);
 	if (!o)
 		return 0;
+	if (!o->run) {
+		// A helper's task (bn-2nnh): written after every record it made, so a closure that reads
+		// helper_live 0 has them all in the ring.
+		if (o->flags & O_HELPER_LIVE) {
+			struct rcnt *hc = runc(o->birth);
+			o->flags &= ~O_HELPER_LIVE;
+			if (hc)
+				__sync_fetch_and_add(&hc->helper_live, -1);
+		}
+		return 0;
+	}
 	struct rcnt *c = runc(o->run);
 	u32 counted = o->flags & O_COUNTED;
 	if (counted) {

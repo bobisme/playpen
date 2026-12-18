@@ -217,10 +217,11 @@ fn misses(n: u64) -> Vec<Misses> {
 }
 
 fn counters(seq: u64, live: u64) -> RunCounters {
-    let mut c = RunCounters::default();
-    c.seq = seq;
-    c.live = live;
-    c
+    RunCounters {
+        seq,
+        live,
+        ..RunCounters::default()
+    }
 }
 
 impl Fake {
@@ -5587,11 +5588,18 @@ fn a_rejected_helper_record_keeps_its_capture_only_in_its_own_run() {
     assert!(holds(11), "the line is run 11's evidence");
     // Run 11's own helper's replay keeps its capture.
     assert_eq!(r11[0].1, own, "the replay of run 11's own record");
-    // Every other: the struct ev alone, which reads back as the record.
+    let (whole, cut) = decode_rejected(&r11[0].1).expect("a whole helper record reads back");
+    assert_eq!((whole.kind, cut), (K_HELPER_WRITE, false), "kept whole");
+    // Every other: the struct ev alone, which reads back as the record,
+    // said to be cut (review NIT 1 of bn-x4ly).
     for (why, b) in r11[1..].iter().chain(&r22) {
         assert_eq!(b.len(), RECORD_LEN, "{why:?}");
-        let back = decode_rejected(b).expect("a cut helper record reads back");
-        assert_eq!((back.kind, back.a2), (K_HELPER_WRITE, cap), "{why:?}");
+        let (back, cut) = decode_rejected(b).expect("a cut helper record reads back");
+        assert_eq!(
+            (back.kind, back.a2, cut),
+            (K_HELPER_WRITE, cap, true),
+            "{why:?}"
+        );
     }
     assert_eq!(r22[0].1, other_load[..RECORD_LEN]);
     assert_eq!(r22[1].1, unknown[..RECORD_LEN]);

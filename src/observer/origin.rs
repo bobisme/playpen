@@ -78,9 +78,14 @@ pub struct HelperEntry {
     /// The helper's writes the sensor has matched to the directory, refused
     /// or not: nonzero once the kernel has seen the directory named.
     pub matched: u64,
+    /// The registered broker's leader's pidfs inode (bn-2nnh): a task
+    /// whose helper mark names another leader is not this entry's helper,
+    /// so a broker left marked by a refused registration neither writes
+    /// records nor counts tasks against a later run of the slot.
+    pub leader: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<HelperEntry>() == 40);
+const _: () = assert!(std::mem::size_of::<HelperEntry>() == 48);
 
 /// `struct origin` of the sensor: one task's origin.
 #[repr(C)]
@@ -126,7 +131,13 @@ pub struct RunCounters {
     /// `lsm/file_permission` let through (bn-285i): each should be a
     /// `K_HELPER_WRITE` record of the run.
     pub helper_writes: u64,
-    pad: u64,
+    /// Live tasks the run's registered helper made after its registration
+    /// (its threads and children, `O_HELPER_LIVE`, bn-2nnh), until each is
+    /// freed. The helper's own threads, marked at registration, are its
+    /// leader's, whose pidfd the service waits on. Like [`Self::live`], it
+    /// must be 0 for the run to close, its slot to be given back, and a
+    /// root to be enrolled in the slot (docs/sandbox-plan.md 14.35).
+    pub helper_live: u64,
 }
 
 // SAFETY: plain integers, repr(C), no padding bytes.
@@ -350,6 +361,14 @@ pub enum EnrollError {
         /// Its live count.
         live: u64,
     },
+    /// Tasks its registered helper made still live (bn-2nnh): its slot is
+    /// in use.
+    HelperLive {
+        /// The run.
+        run: u64,
+        /// Its helper's live count ([`RunCounters::helper_live`]).
+        tasks: u64,
+    },
     /// The run's claim or counters could not be read or written.
     Counters(io::Error),
     /// The root's origin could not be written: it has one already
@@ -368,6 +387,10 @@ impl fmt::Display for EnrollError {
             Self::RunLive { run, live } => {
                 write!(f, "run {run} has {live} live tasks; its slot is in use")
             }
+            Self::HelperLive { run, tasks } => write!(
+                f,
+                "run {run}'s helper has {tasks} live tasks; its slot is in use"
+            ),
             Self::Counters(e) => write!(f, "the run's counters: {e}"),
             Self::Origin(e) => write!(f, "the root's origin was not written: {e}"),
             Self::Handle(e) => write!(f, "{e}"),
@@ -549,6 +572,14 @@ impl Origins {
                 live: before.live,
             }));
         }
+        // A task an earlier run's helper made still carries the slot's
+        // helper mark (bn-2nnh): the slot is not free until it is gone.
+        if before.helper_live != 0 {
+            return Err(unclaim(EnrollError::HelperLive {
+                run,
+                tasks: before.helper_live,
+            }));
+        }
         let counters = RunCounters { live: 1, ..before };
         self.write_counters(run, &counters)
             .map_err(|e| unclaim(EnrollError::Counters(e)))?;
@@ -618,6 +649,12 @@ impl Origins {
         if c.live != 0 {
             return Err(EnrollError::RunLive { run, live: c.live });
         }
+        if c.helper_live != 0 {
+            return Err(EnrollError::HelperLive {
+                run,
+                tasks: c.helper_live,
+            });
+        }
         map_delete(self.runs.as_fd(), &key).map_err(EnrollError::Counters)
     }
 
@@ -641,8 +678,9 @@ impl Origins {
 
     /// Registers the helper of the run `enrolled` (bn-285i): its slot's
     /// entry in the sensor's `helpers` map, naming the run's claim and the
-    /// ledger's directory `dir` (device as `stat` gives it, inode), not
-    /// revoked. The helper's threads are marked with
+    /// ledger's directory `dir` (device as `stat` gives it, inode) and the
+    /// broker's leader's pidfs inode `leader` (bn-2nnh), not revoked. The
+    /// helper's threads are marked with
     /// [`Origins::mark_helper_thread`] after it.
     ///
     /// # Errors
@@ -650,7 +688,12 @@ impl Origins {
     /// [`OriginsError::Forked`] in a fork of the process that made the
     /// handle, [`OriginsError::Map`] when the slot is not claimed by the
     /// run's root or the map cannot be written.
-    pub fn set_helper(&self, enrolled: &Enrolled, dir: (u64, u64)) -> Result<(), OriginsError> {
+    pub fn set_helper(
+        &self,
+        enrolled: &Enrolled,
+        dir: (u64, u64),
+        leader: u64,
+    ) -> Result<(), OriginsError> {
         self.in_own_process()?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
         let key = run_key(enrolled.origin.run).map_err(OriginsError::Map)?;
@@ -668,6 +711,7 @@ impl Origins {
             ino: dir.1,
             revoked: 0,
             matched: 0,
+            leader,
         };
         map_update(self.helpers.as_fd(), &key, &entry, BPF_ANY).map_err(OriginsError::Map)
     }
@@ -803,12 +847,15 @@ impl Origins {
     ) -> Result<Option<RunCounters>, OriginsError> {
         self.in_own_process()?;
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.counters(run).map_err(OriginsError::Map)?.live != 0 {
+        // A task of the run, or one its helper made (bn-2nnh), may still
+        // write a record numbered in the run's sequence.
+        let busy = |c: &RunCounters| c.live != 0 || c.helper_live != 0;
+        if busy(&self.counters(run).map_err(OriginsError::Map)?) {
             return Ok(None);
         }
         between();
         let second = self.counters(run).map_err(OriginsError::Map)?;
-        if second.live != 0 {
+        if busy(&second) {
             return Ok(None);
         }
         let key = run_key(run).map_err(OriginsError::Map)?;

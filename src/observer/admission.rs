@@ -1213,7 +1213,7 @@ fn register_helper(
         .map_err(|e| format!("fstat {e}"))?
         .st_ino;
     origins
-        .set_helper(enrolled, dir)
+        .set_helper(enrolled, dir, leader)
         .map_err(|e| format!("entry {e}"))?;
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", helper.as_raw_fd()))
         .map_err(|e| format!("fdinfo: {e}"))?;
@@ -2058,6 +2058,10 @@ struct RunObserved {
     /// Since when the run's tasks have ended while its helper lives, and
     /// whether `HELPER-LIVE` is on the status log (review F6 of bn-285i).
     helper_live: Option<(Instant, bool)>,
+    /// Since when the helper's leader has exited while a task it made
+    /// lives, and whether `HELPER-TASKS-LIVE` is on the status log
+    /// (bn-2nnh).
+    helper_tasks_live: Option<(Instant, bool)>,
     /// The run's events judged as they are admitted, until the first
     /// violation.
     detector: super::evaluate::Detector,
@@ -2793,7 +2797,11 @@ impl Admission {
                     };
                     return Ok((slot, e, installed));
                 }
-                Err(EnrollError::RunClaimed(_) | EnrollError::RunLive { .. }) => undo(),
+                Err(
+                    EnrollError::RunClaimed(_)
+                    | EnrollError::RunLive { .. }
+                    | EnrollError::HelperLive { .. },
+                ) => undo(),
                 Err(EnrollError::Origin(e)) => {
                     undo();
                     return Err(Refusal::Enroll(format!(
@@ -3264,6 +3272,32 @@ impl Admission {
                     ));
                 }
                 continue;
+            }
+            // Nor while a task the helper made lives (bn-2nnh): a child or
+            // thread of the broker that outlives it carries the slot's
+            // helper mark, and a write of it after the run's fence would be
+            // numbered in the slot's sequence and read as a record of the
+            // next run of the slot (docs/sandbox-plan.md 14.35). The fence
+            // refuses while the count is above 0 (Origins::closure); this
+            // says so once on the status log, as HELPER-LIVE does.
+            if let Some(obs) = r.observed.as_mut()
+                && obs.helper_fd.is_some()
+            {
+                let tasks = t.origins.counters(slot).map_or(1, |c| c.helper_live);
+                if tasks != 0 {
+                    let (since, told) = obs
+                        .helper_tasks_live
+                        .get_or_insert_with(|| (Instant::now(), false));
+                    if !*told && since.elapsed() >= HELPER_LIVE_TOLD {
+                        *told = true;
+                        let id = r.id;
+                        t.c.status_line(&format!(
+                            "HELPER-TASKS-LIVE admitted={id} slot={slot} tasks={tasks} waited_s={}",
+                            since.elapsed().as_secs()
+                        ));
+                    }
+                    continue;
+                }
             }
             match t.c.close(slot, &mut *t.src, Instant::now()) {
                 Ok(_) => {
@@ -3995,6 +4029,7 @@ impl Checked {
             helper,
             helper_fd: self.helper.map(|(fd, _)| fd),
             helper_live: None,
+            helper_tasks_live: None,
             responded: false,
             overflow_told: false,
             link: None,
