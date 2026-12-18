@@ -91,6 +91,12 @@ harness = false
 name = "guest_observed"
 harness = false
 
+# The service starts single-threaded and the runs' roots are forked from
+# main (tests/guest_controls.rs).
+[[test]]
+name = "guest_controls"
+harness = false
+
 # The service starts single-threaded and the attempts are forked from
 # main, so this target has no libtest harness (tests/guest_tamper.rs).
 [[test]]

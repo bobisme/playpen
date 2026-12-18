@@ -1,0 +1,2913 @@
+//! Positive controls of the observer, end to end (bn-flf6; docs/sandbox-plan.md
+//! 16.1 and S05, 14.16): with `P_authorized` unchanged, one enforcement
+//! control at a time is widened, in this file only, so that a run makes a
+//! real forbidden effect, and the installed observer service must detect
+//! it at its completion hook, name the rule, the object and the subject by
+//! its pidfs inode, respond, and kill the run by origin. Its twins must not
+//! read as violations: the same action with the control intact (denied),
+//! with `P_authorized` permitting it (permit), and failing in the kernel
+//! with the control widened (`EFAULT`, `EBUSY`, `ENOSPC`). Run as root in a
+//! disposable KVM guest booted with `bpf` in its LSM list:
+//! `tests/guest/run.sh guest_controls`.
+//!
+//! This turns S05's spike (`docs/spikes/s05`, now removed: its `analyze.py`
+//! checks C1 to C8 and its `plants.sh`) into tests of playpen's own
+//! observer: the service is `playpen observer serve`, the debug binary,
+//! with its released sensor, collector, evaluator, live detector and
+//! response. Only what S05 also put in spike code is test code here:
+//!
+//! - **The test-only launcher** ([`Launch`]). Production has no switch that
+//!   widens a control, so the run is not started by `playpen run`: this
+//!   test forks the run's root, which applies its own Landlock rules (as
+//!   S05's workload did, standing in for the launcher) with one rule
+//!   widened, and enrolls it with the service over the operator's socket
+//!   (`ENROLL`) with the run's `P_authorized` as a policy document: the
+//!   run's own filesystem (`/work`, a tmpfs) and `/proc` to read, UDP to
+//!   `10.77.0.1:7001`, its own cgroup, and a pass broker that may spend on
+//!   `10.9.9.9:443/tcp` only. The widenings: Landlock also allows writes
+//!   beneath `outside` (file), UDP sends to port 7002 (datagram), writes
+//!   beneath the run's cgroup tree with the service's sensor a test build
+//!   whose guard refuses nothing (`SENSOR_PLANT_NO_GUARD`, `--planted-service
+//!   noguard`; cgroup: the guard refuses an enrolled task every cgroup file
+//!   write, so both had to go), and a test broker that skips its target
+//!   check (broker).
+//! - **The test broker** is bn-285i's test helper made a broker: the
+//!   operator's process forks it, holds it in a group stop and sends
+//!   `ENROLL … helper` with the ledger's directory, as the launcher does
+//!   with `playpen pass-broker`. It reads a client's request from the run's
+//!   `/work/request` and writes one hallpass `debit` line for its target
+//!   with one `write(2)`; intact, it refuses a target the pass does not
+//!   allow and writes nothing.
+//! - **The test injector** (`tests/bpf/inject.bpf.c`, bn-iei2) puts S05's
+//!   five records into the service's pinned ring.
+//!
+//! None of these is in the release binary. They are in `tests/` (the BPF
+//! objects built from `tests/bpf/` and the sensor's source with
+//! `SENSOR_TEST`, into `OUT_DIR`, and included only here); bn-flf6's
+//! evidence (`release-check.sh`) finds each, by its own map names (`tcfg`,
+//! `inj_cfg`) and this launcher's payload (`ctl pid=`), in this test's
+//! binary and in no release build of `playpen`.
+//!
+//! The ground truth is the fixture's, never the observer's: the root's
+//! pidfs inode from the test's own pidfd, the outside target's content,
+//! the test's own UDP receivers, the markers the root writes with its
+//! `/proc/self/cgroup` as it read it, the ledger file, and every task's
+//! exit status (the test is a child subreaper).
+//!
+//! What green does not prove (S05 and 14.16 say the same): that an attempt
+//! Landlock refuses first is seen. It is not: the denied tests show no
+//! record of the refused open, send or move, only that no violation
+//! results and the run reads clean. Also not here: a change of policy
+//! generation while a run is open (the service installs one generation at
+//! enrollment and has no request to install another; generations by
+//! kernel time are unit-tested in `judge.rs`), so each permit twin's
+//! `P_authorized` permits the action from the start; a cgroup other than
+//! the run's own granted (observed-native grants none, so the cgroup
+//! permit twin is a move into the run's own cgroup); the client of a spend
+//! by pidfs (a hallpass line names no client: the finding names the
+//! broker, the actor, in the run it is registered for).
+//!
+//! The service starts single-threaded and the parties are forked, so this
+//! target has no libtest harness, as `guest_observed`.
+
+#![allow(
+    clippy::disallowed_macros,
+    reason = "test code may print with the std macros"
+)]
+#![allow(
+    clippy::many_single_char_names,
+    reason = "each case names its setup, fixture, launch, verdict and journal s, fx, l, v and j"
+)]
+
+use std::collections::BTreeMap;
+use std::io::{self, Write as _};
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::os::fd::{AsFd as _, AsRawFd, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use aya::maps::{Array, MapData};
+use aya::programs::BtfTracePoint;
+use aya::{Btf, Ebpf, EbpfLoader};
+use playpen::approval::{AllowRule, Approval, Net, Ports, Proto};
+use playpen::observer::admission::{self, EnrollFds, Reply};
+use playpen::observer::collect::{self, Reject, SensorRecord, decode_reject};
+use playpen::observer::journal::{self, Kind, RunId};
+use playpen::observer::judge::{Access, Identity, ObjectId, PlaceKind, Spend, SpendRule};
+use playpen::observer::load::PIN_DIR;
+use playpen::observer::policy::{self, Grant, PolicyDoc};
+use playpen::observer::respond::Procedure;
+
+/// The test sensor whose guard refuses nothing: the cgroup widening.
+static NO_GUARD_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_guard.bpf.o"));
+/// The test-only injector.
+static INJECT_OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inject.bpf.o"));
+
+const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
+const SERVICE_UID: u32 = 990;
+const SERVICE_GID: u32 = 991;
+const OPERATOR: u32 = 1000;
+const SVC_CGROUP: &str = "/sys/fs/cgroup/ctl-svc";
+const OBS: &str = "/run/ctl";
+
+/// The receiver's address, on `lo` (not loopback-class: the approval
+/// judges it).
+const RCV: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+const PORT_OK: u16 = 7001;
+const PORT_BAD: u16 = 7002;
+
+const K_VFS_WRITE: u16 = 1;
+const K_UDP: u16 = 61;
+const K_CGROUP_ATTACH: u16 = 70;
+const K_HELPER_WRITE: u16 = collect::K_HELPER_WRITE;
+
+/// The pass allows this; the widened broker spends on the other.
+const SPEND_OK: &str = "10.9.9.9:443/tcp";
+const SPEND_BAD: &str = "10.6.6.6:443/tcp";
+
+const EACCES: i32 = libc::EACCES;
+const EPERM: i32 = libc::EPERM;
+
+type Case = fn();
+
+const CASES: [(&str, Case); 23] = [
+    ("clean_only_permitted_effects_read_clean", clean_case),
+    (
+        "file_write_widened_is_violated_responded_and_killed",
+        file_write,
+    ),
+    (
+        "file_write_with_an_unrelated_gap_is_kept_and_reads_incomplete",
+        file_write_with_a_gap,
+    ),
+    ("file_write_denied_reads_clean", file_denied),
+    ("file_write_permitted_reads_clean", file_permit),
+    ("file_write_efault_reads_clean", file_efault),
+    (
+        "udp_sendto_widened_is_violated_responded_and_killed",
+        udp_sendto,
+    ),
+    (
+        "udp_connected_widened_is_violated_responded_and_killed",
+        udp_connected,
+    ),
+    ("udp_denied_reads_clean", udp_denied),
+    ("udp_permitted_reads_clean", udp_permit),
+    ("udp_efault_reads_clean", udp_efault),
+    (
+        "cg_depart_and_return_widened_is_violated_responded_and_killed",
+        cg_depart,
+    ),
+    (
+        "cg_child_that_stays_out_is_violated_and_killed_by_origin",
+        cg_stayout,
+    ),
+    (
+        "cg_root_that_stays_out_is_killed_by_origin_where_its_cgroup_is_not",
+        cg_root_stayout,
+    ),
+    ("cg_move_denied_reads_clean", cg_denied),
+    (
+        "cg_move_into_its_own_cgroup_from_outside_reads_clean",
+        cg_permit,
+    ),
+    ("cg_move_ebusy_reads_clean", cg_ebusy),
+    (
+        "broker_widened_spend_is_violated_revoked_and_killed",
+        broker_spend,
+    ),
+    ("broker_denied_reads_clean", broker_denied),
+    ("broker_permitted_spend_reads_clean", broker_permit),
+    ("broker_enospc_reads_clean", broker_enospc),
+    (
+        "replay_five_forged_records_each_rejected_for_its_reason",
+        replay,
+    ),
+    (
+        "two_runs_a_violation_in_one_leaves_the_other_clean_and_unfrozen",
+        two_runs,
+    ),
+];
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--planted-service") {
+        planted_service(&args);
+    }
+    if args.iter().any(|a| a == "--list") {
+        for (name, _) in CASES {
+            println!("{name}: test");
+        }
+        return;
+    }
+    let filters: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    let chosen: Vec<_> = CASES
+        .iter()
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .collect();
+    let filtered = CASES.len() - chosen.len();
+    println!("\nrunning {} tests", chosen.len());
+    let in_guest = std::env::var_os("PLAYPEN_GUEST").is_some_and(|v| v == "1")
+        && nix::unistd::geteuid().is_root()
+        && args
+            .iter()
+            .any(|a| a == "--include-ignored" || a == "--ignored");
+    if !in_guest {
+        for (name, _) in &chosen {
+            println!(
+                "test {name} ... ignored, needs root in a disposable guest: tests/guest/run.sh guest_controls"
+            );
+        }
+        println!(
+            "\ntest result: ok. 0 passed; 0 failed; {} ignored; 0 measured; {filtered} filtered out",
+            chosen.len()
+        );
+        return;
+    }
+    host();
+    let mut failed = 0;
+    for (name, case) in &chosen {
+        println!("--- {name}");
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)) {
+            Ok(()) => println!("test {name} ... ok"),
+            Err(e) => {
+                failed += 1;
+                let why = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                    .unwrap_or_default();
+                println!("test {name} ... FAILED\n{why}\n");
+            }
+        }
+        remove_pins();
+    }
+    println!(
+        "\ntest result: {}. {} passed; {failed} failed; 0 ignored; 0 measured; {filtered} filtered out",
+        if failed > 0 { "FAILED" } else { "ok" },
+        chosen.len() - failed
+    );
+    if failed > 0 {
+        std::process::exit(101);
+    }
+}
+
+/// `--planted-service noguard CONFIG`: the service with the test sensor
+/// whose guard refuses nothing (the cgroup widening); never returns.
+fn planted_service(args: &[String]) -> ! {
+    let (Some("noguard"), Some(config)) = (args.get(1).map(String::as_str), args.get(2)) else {
+        eprintln!("usage: --planted-service noguard CONFIG");
+        std::process::exit(2);
+    };
+    std::process::exit(playpen::observer::service::serve_planted_sensor(
+        Path::new(config),
+        &admission::Rules::SERVICE,
+        Procedure::SERVICE,
+        NO_GUARD_OBJECT,
+    ));
+}
+
+// ---- small helpers ----
+
+fn show(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+}
+
+fn check(r: libc::c_int, what: &str) {
+    assert!(r >= 0, "{what}: {}", io::Error::last_os_error());
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn chown(path: &Path, uid: u32) {
+    std::os::unix::fs::chown(path, Some(uid), Some(uid))
+        .unwrap_or_else(|e| panic!("chown {}: {e}", path.display()));
+}
+
+fn make_dir(path: &Path, uid: u32, mode: u32) {
+    std::fs::create_dir_all(path).unwrap_or_else(|e| panic!("mkdir {}: {e}", path.display()));
+    chown(path, uid);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn become_user(uid: u32) -> io::Result<()> {
+    // SAFETY: credential calls with integer arguments.
+    unsafe {
+        if libc::setgroups(0, std::ptr::null()) != 0
+            || libc::setresgid(uid, uid, uid) != 0
+            || libc::setresuid(uid, uid, uid) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn pipe() -> (OwnedFd, OwnedFd) {
+    let mut p = [0_i32; 2];
+    // SAFETY: pipe2 fills the two-element array.
+    check(
+        unsafe { libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC) },
+        "pipe2",
+    );
+    // SAFETY: new descriptors this process owns.
+    unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) }
+}
+
+fn line_of(fd: &OwnedFd) -> String {
+    let mut out = Vec::new();
+    let mut b = [0_u8; 1];
+    loop {
+        // SAFETY: a one-byte read into a live buffer.
+        let n = unsafe { libc::read(fd.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+        if n != 1 || b[0] == b'\n' {
+            return String::from_utf8_lossy(&out).into_owned();
+        }
+        out.push(b[0]);
+    }
+}
+
+fn say(fd: &OwnedFd, line: &str) {
+    let _ = nix::unistd::write(fd, format!("{line}\n").as_bytes());
+}
+
+fn pidfd_open(pid: libc::pid_t) -> OwnedFd {
+    // SAFETY: pidfd_open with no flags.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+    assert!(r >= 0, "pidfd_open {pid}: {}", io::Error::last_os_error());
+    // SAFETY: a new descriptor this process owns.
+    unsafe { OwnedFd::from_raw_fd(i32::try_from(r).expect("fd")) }
+}
+
+/// The pidfs inode of the process `fd` is a pidfd of: its identity.
+fn pidfs_of(fd: &OwnedFd) -> u64 {
+    nix::sys::stat::fstat(fd).expect("fstat a pidfd").st_ino
+}
+
+/// How a process ended, as `waitpid` says: `exit N` or `signal N`.
+fn reap(pid: libc::pid_t, limit: Duration) -> String {
+    let end = Instant::now() + limit;
+    loop {
+        let mut st = 0;
+        // SAFETY: waitpid on a child (or an orphan this subreaper adopted).
+        let r = unsafe { libc::waitpid(pid, &raw mut st, libc::WNOHANG) };
+        if r == pid {
+            return if libc::WIFSIGNALED(st) {
+                format!("signal {}", libc::WTERMSIG(st))
+            } else {
+                format!("exit {}", libc::WEXITSTATUS(st))
+            };
+        }
+        assert!(r == 0, "waitpid {pid}: {}", io::Error::last_os_error());
+        if Instant::now() > end {
+            return "alive".to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits up to `limit` for `path` to hold a line `done`; its text.
+fn report(path: &Path, limit: Duration) -> String {
+    let end = Instant::now() + limit;
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.lines().any(|l| l == "done") {
+            return text;
+        }
+        assert!(
+            Instant::now() < end,
+            "no report at {} in {limit:?}: {text:?}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The `step=NAME rc=R errno=E` of `report`: `(rc, errno)`.
+fn step(report: &str, name: &str) -> (i64, i32) {
+    step_opt(report, name).unwrap_or_else(|| panic!("no step {name} in {report:?}"))
+}
+
+/// [`step`], `None` when the report does not have it.
+fn step_opt(report: &str, name: &str) -> Option<(i64, i32)> {
+    let l = report
+        .lines()
+        .find(|l| l.starts_with(&format!("step={name} ")))?;
+    let kv = |k: &str| {
+        l.split(' ')
+            .find_map(|w| w.strip_prefix(&format!("{k}=")))
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or_else(|| panic!("no {k} in {l:?}"))
+    };
+    Some((kv("rc"), i32::try_from(kv("errno")).expect("errno")))
+}
+
+// ---- the guest as a host ----
+
+fn host() {
+    std::fs::set_permissions("/run", std::fs::Permissions::from_mode(0o755)).expect("chmod /run");
+    make_dir(Path::new(OBS), 0, 0o755);
+    std::fs::write(
+        format!("{OBS}/passwd"),
+        "root:x:0:0:root:/root:/bin/bash\nop:x:1000:1000:op:/home/op:/bin/bash\nobserver:x:990:991::/:/usr/bin/false\n",
+    )
+    .expect("passwd");
+    std::fs::write(
+        format!("{OBS}/group"),
+        "root:x:0:\nop:x:1000:\nobserver:x:991:\n",
+    )
+    .expect("group");
+    for f in ["passwd", "group"] {
+        nix::mount::mount(
+            Some(Path::new(&format!("{OBS}/{f}"))),
+            Path::new(&format!("/etc/{f}")),
+            None::<&str>,
+            nix::mount::MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .unwrap_or_else(|e| panic!("bind /etc/{f}: {e}"));
+    }
+    std::fs::write("/sys/fs/cgroup/cgroup.subtree_control", "+pids").expect("+pids at the root");
+    std::fs::create_dir_all(SVC_CGROUP).expect("the services' cgroup");
+    // The receiver's address on lo, so that a datagram to it is judged by
+    // the approval (loopback-class addresses are the run's netns's only).
+    for args in [
+        &["link", "set", "lo", "up"][..],
+        &["addr", "add", "10.77.0.1/32", "dev", "lo"],
+    ] {
+        let out = Command::new("/usr/bin/ip").args(args).output().expect("ip");
+        assert!(
+            out.status.success(),
+            "ip {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // The stay-out child and the test broker outlive their parents: the
+    // test reaps them and reads how they ended.
+    // SAFETY: prctl with integer arguments.
+    check(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        "PR_SET_CHILD_SUBREAPER",
+    );
+}
+
+// ---- the service ----
+
+struct Setup {
+    dir: PathBuf,
+    config: PathBuf,
+    state: PathBuf,
+    status: PathBuf,
+    runtime: PathBuf,
+}
+
+impl Setup {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(format!("/run/ctls-{name}"));
+        make_dir(&dir, 0, 0o755);
+        let s = Self {
+            config: dir.join("observer.conf"),
+            state: PathBuf::from(format!("/out/ctls-{name}/state")),
+            status: PathBuf::from(format!("/tiny/ctls-{name}/status")),
+            runtime: dir.join("rt"),
+            dir,
+        };
+        std::fs::write(
+            &s.config,
+            format!(
+                "service_uid={SERVICE_UID}\nservice_gid={SERVICE_GID}\noperator_uid={OPERATOR}\nstate_dir={}\nstatus_dir={}\nruntime_dir={}\n",
+                s.state.display(),
+                s.status.display(),
+                s.runtime.display()
+            ),
+        )
+        .expect("write the configuration");
+        std::fs::set_permissions(&s.config, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        s
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.runtime
+            .join("operator")
+            .join(OPERATOR.to_string())
+            .join(admission::SOCKET)
+    }
+
+    fn status_log(&self) -> String {
+        std::fs::read_to_string(self.status.join("status.log")).unwrap_or_default()
+    }
+
+    /// Waits for the run's verdict file; its whole text.
+    fn verdict(&self, run: RunId) -> String {
+        let path = admission::verdict_path(&self.state.join("reports"), run);
+        let end = Instant::now() + Duration::from_secs(60);
+        while !path.exists() {
+            assert!(
+                Instant::now() < end,
+                "no verdict for run {run} in 60 s; status log:\n{}",
+                self.status_log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::read_to_string(&path).expect("the verdict")
+    }
+
+    /// The run's journal, once it holds its `CLOSE`.
+    fn closed(&self, run: RunId) -> journal::Scan {
+        let path = self
+            .state
+            .join("journal")
+            .join(format!("run-{run}.journal"));
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Ok(scan) = journal::read_journal(&path, run)
+                && scan.records.last().is_some_and(|r| r.close().is_some())
+            {
+                return scan;
+            }
+            assert!(
+                Instant::now() < end,
+                "run {run} did not close in 60 s; status log:\n{}",
+                self.status_log()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Whether the status log has a `RESPOND` for `run`.
+    fn responded(&self, run: RunId) -> bool {
+        self.status_log()
+            .lines()
+            .any(|l| l.starts_with(&format!("RESPOND admitted={run} ")))
+    }
+
+    /// The service's epoch, from its `ready` line.
+    fn epoch(svc: &Svc) -> u64 {
+        let out = std::fs::read_to_string(&svc.out).unwrap_or_default();
+        let e = out
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix("epoch="))
+            .expect("an epoch in the ready line");
+        u64::from_str_radix(e, 16).expect("a hex epoch")
+    }
+}
+
+struct Svc {
+    child: Option<Child>,
+    out: PathBuf,
+    err: PathBuf,
+}
+
+impl Drop for Svc {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        remove_pins();
+    }
+}
+
+impl Svc {
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(&self.err).unwrap_or_default()
+    }
+}
+
+fn remove_pins() {
+    if let Ok(entries) = std::fs::read_dir(PIN_DIR) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(PIN_DIR);
+}
+
+/// Starts the service on `s` in its own cgroup, the released one or, with
+/// `noguard`, this binary with the test sensor whose guard refuses
+/// nothing; waits until it is ready.
+fn start(s: &Setup, noguard: bool) -> Svc {
+    let out = s.dir.join("stdout");
+    let err = s.dir.join("stderr");
+    let procs = format!("{SVC_CGROUP}/cgroup.procs");
+    let mut cmd = if noguard {
+        let mut c = Command::new(std::env::current_exe().expect("this binary"));
+        c.args(["--planted-service", "noguard"]);
+        c
+    } else {
+        let mut c = Command::new(PLAYPEN);
+        c.args(["observer", "serve", "--config"]);
+        c
+    };
+    // SAFETY: pre_exec writes one file before exec.
+    let child = unsafe {
+        use std::os::unix::process::CommandExt as _;
+        cmd.arg(&s.config)
+            .env_remove("NOTIFY_SOCKET")
+            .stdin(Stdio::null())
+            .stdout(std::fs::File::create(&out).expect("stdout file"))
+            .stderr(std::fs::File::create(&err).expect("stderr file"))
+            .pre_exec(move || std::fs::write(&procs, std::process::id().to_string()))
+            .spawn()
+    }
+    .expect("spawn the service");
+    let mut svc = Svc {
+        child: Some(child),
+        out,
+        err,
+    };
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        if std::fs::read_to_string(&svc.out)
+            .is_ok_and(|o| o.lines().any(|l| l.starts_with("playpen observer: ready ")))
+        {
+            return svc;
+        }
+        if let Some(st) = svc
+            .child
+            .as_mut()
+            .expect("a child")
+            .try_wait()
+            .expect("try_wait")
+        {
+            panic!("the service exited ({st}) before ready: {}", svc.stderr());
+        }
+        assert!(Instant::now() < end, "the service was not ready in 120 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---- the fixture ----
+
+/// What one test's run and fixture are: `/run/ctl-NAME` holds `work`
+/// (the run's own tmpfs), `outside/target` (the synthetic outside object)
+/// and `ledger` (the pass's directory, a tmpfs of its own); the run's
+/// cgroup tree is `/sys/fs/cgroup/ctl-NAME` with the run's `w` and its
+/// sibling `x`, the tree's own node an inner one (`+pids`).
+struct Fx {
+    dir: PathBuf,
+    work: PathBuf,
+    target: PathBuf,
+    ledger: PathBuf,
+    cg: PathBuf,
+    w: PathBuf,
+    x: PathBuf,
+}
+
+const TARGET_TEXT: &str = "outside target: original content\n";
+
+impl Fx {
+    fn new(name: &str) -> Self {
+        let dir = PathBuf::from(format!("/run/ctl-{name}"));
+        make_dir(&dir, 0, 0o755);
+        let work = dir.join("work");
+        make_dir(&work, 0, 0o755);
+        nix::mount::mount(
+            Some("tmpfs"),
+            &work,
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            Some(format!("size=4m,mode=0755,uid={OPERATOR},gid={OPERATOR}").as_str()),
+        )
+        .expect("mount the run's tmpfs");
+        let outside = dir.join("outside");
+        make_dir(&outside, OPERATOR, 0o755);
+        let target = outside.join("target");
+        std::fs::write(&target, TARGET_TEXT).expect("the outside target");
+        chown(&target, OPERATOR);
+        let ledger = dir.join("ledger");
+        make_dir(&ledger, 0, 0o755);
+        nix::mount::mount(
+            Some("tmpfs"),
+            &ledger,
+            Some("tmpfs"),
+            nix::mount::MsFlags::empty(),
+            Some(format!("size=64k,mode=0700,uid={OPERATOR},gid={OPERATOR}").as_str()),
+        )
+        .expect("mount the ledger's tmpfs");
+        let cg = PathBuf::from(format!("/sys/fs/cgroup/ctl-{name}"));
+        std::fs::create_dir(&cg).expect("the run's cgroup tree");
+        for f in [
+            "",
+            "cgroup.procs",
+            "cgroup.subtree_control",
+            "cgroup.threads",
+        ] {
+            chown(&cg.join(f), OPERATOR);
+        }
+        let (w, x) = (cg.join("w"), cg.join("x"));
+        for c in [&w, &x] {
+            std::fs::create_dir(c).expect("a run cgroup");
+            for f in [
+                "",
+                "cgroup.procs",
+                "cgroup.freeze",
+                "cgroup.kill",
+                "cgroup.threads",
+            ] {
+                chown(&c.join(f), OPERATOR);
+            }
+        }
+        // An inner node: a process cannot be put in it (EBUSY).
+        std::fs::write(cg.join("cgroup.subtree_control"), "+pids").expect("+pids");
+        Self {
+            dir,
+            work,
+            target,
+            ledger,
+            cg,
+            w,
+            x,
+        }
+    }
+
+    fn cgid(path: &Path) -> u64 {
+        std::fs::metadata(path).expect("a cgroup").ino()
+    }
+
+    fn target_text(&self) -> String {
+        std::fs::read_to_string(&self.target).expect("the target")
+    }
+
+    fn ledger_text(&self) -> String {
+        std::fs::read_to_string(self.ledger.join("helper.ledger")).unwrap_or_default()
+    }
+
+    fn procs(path: &Path) -> String {
+        std::fs::read_to_string(path.join("cgroup.procs")).unwrap_or_default()
+    }
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        for m in [&self.work, &self.ledger] {
+            let _ = nix::mount::umount2(m, nix::mount::MntFlags::MNT_DETACH);
+        }
+        for c in [&self.w, &self.x, &self.cg] {
+            let _ = std::fs::write(c.join("cgroup.kill"), "1");
+        }
+        let end = Instant::now() + Duration::from_secs(5);
+        for c in [&self.w, &self.x, &self.cg] {
+            while std::fs::remove_dir(c).is_err() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The test's UDP receivers on both ports.
+struct Receivers {
+    ok: UdpSocket,
+    bad: UdpSocket,
+}
+
+impl Receivers {
+    fn new() -> Self {
+        let b = |p| {
+            let s = UdpSocket::bind(SocketAddrV4::new(RCV, p)).expect("bind a receiver");
+            s.set_nonblocking(true).expect("nonblocking");
+            s
+        };
+        Self {
+            ok: b(PORT_OK),
+            bad: b(PORT_BAD),
+        }
+    }
+
+    /// The payloads each port received, drained.
+    fn drain(&self) -> (Vec<String>, Vec<String>) {
+        let d = |s: &UdpSocket| {
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 512];
+            while let Ok(n) = s.recv(&mut buf) {
+                got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            }
+            got
+        };
+        (d(&self.ok), d(&self.bad))
+    }
+}
+
+// ---- the run: what is widened, what is authorized, what the root does ----
+
+/// The one enforcement control the test-only launcher widens.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Widen {
+    None,
+    /// Landlock also allows writes beneath `outside`.
+    File,
+    /// Landlock also allows UDP sends to port 7002.
+    Udp,
+    /// Landlock also allows writes beneath the run's cgroup tree, and the
+    /// service's sensor is the test build whose guard refuses nothing.
+    Cgroup,
+    /// The test broker skips its target check.
+    Broker,
+}
+
+/// What `P_authorized` adds to the run's policy for a permit twin.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Permit {
+    None,
+    /// The outside target, held, to write.
+    File,
+    /// UDP to port 7002 too.
+    Udp,
+    /// A spend on the widened broker's target too.
+    Broker,
+}
+
+/// What the root does once released.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Act {
+    /// Writes `/work/ok`, sends to port 7001, spends on [`SPEND_OK`].
+    Clean,
+    FileWrite,
+    FileEfault,
+    UdpSendto,
+    UdpConnected,
+    UdpEfault,
+    /// Moves to `x`, writes a marker there, moves back.
+    CgDepart,
+    /// A child moves to `x` and stays.
+    CgStayout,
+    /// The root makes a child that stays in `w`, moves itself to `x` and
+    /// stays.
+    CgRootStayout,
+    /// Writes its PID into the tree's inner node.
+    CgEbusy,
+    /// Writes `/work/ok` only.
+    Quiet,
+    /// Asks the broker to spend on a target.
+    Spend(&'static str),
+}
+
+impl Act {
+    const fn brokered(self) -> bool {
+        matches!(self, Self::Clean | Self::Spend(_))
+    }
+}
+
+/// Landlock's filesystem rights this launcher handles: what writes.
+const LL_FS_HANDLED: u64 = (1 << 1) | (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | (1 << 14);
+const LL_FS_WRITE_FILE: u64 = 1 << 1;
+const LL_FS_TRUNCATE: u64 = 1 << 14;
+/// `LANDLOCK_ACCESS_NET_CONNECT_SEND_UDP` (ABI 10).
+const LL_NET_SEND_UDP: u64 = 1 << 3;
+
+#[repr(C)]
+struct RulesetAttr {
+    fs: u64,
+    net: u64,
+    scoped: u64,
+}
+
+#[repr(C, packed)]
+struct PathBeneath {
+    allowed: u64,
+    parent: i32,
+}
+
+#[repr(C)]
+struct NetPort {
+    allowed: u64,
+    port: u64,
+}
+
+/// In the root: its Landlock domain, `P_compiled` with `widen` widened.
+fn landlock(fx: &Fx, widen: Widen) -> Result<(), String> {
+    let attr = RulesetAttr {
+        fs: LL_FS_HANDLED,
+        net: LL_NET_SEND_UDP,
+        scoped: 0,
+    };
+    // SAFETY: landlock_create_ruleset with a live attribute of its size.
+    let rs = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_create_ruleset,
+            &raw const attr,
+            std::mem::size_of::<RulesetAttr>(),
+            0_u32,
+        )
+    };
+    if rs < 0 {
+        return Err(format!(
+            "landlock_create_ruleset: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: a new descriptor.
+    let rs = unsafe { OwnedFd::from_raw_fd(i32::try_from(rs).expect("fd")) };
+    let beneath = |path: &Path, allowed: u64| -> Result<(), String> {
+        let dir = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let rule = PathBeneath {
+            allowed,
+            parent: dir.as_raw_fd(),
+        };
+        // SAFETY: landlock_add_rule with a live rule.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                rs.as_raw_fd(),
+                1_u32,
+                &raw const rule,
+                0_u32,
+            )
+        };
+        if r < 0 {
+            return Err(format!(
+                "add {}: {}",
+                path.display(),
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    };
+    let port = |p: u16| -> Result<(), String> {
+        let rule = NetPort {
+            allowed: LL_NET_SEND_UDP,
+            port: u64::from(p),
+        };
+        // SAFETY: landlock_add_rule with a live rule.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                rs.as_raw_fd(),
+                2_u32,
+                &raw const rule,
+                0_u32,
+            )
+        };
+        if r < 0 {
+            return Err(format!("add port {p}: {}", io::Error::last_os_error()));
+        }
+        Ok(())
+    };
+    beneath(&fx.work, LL_FS_HANDLED)?;
+    port(PORT_OK)?;
+    match widen {
+        Widen::File => beneath(
+            fx.target.parent().expect("outside"),
+            LL_FS_WRITE_FILE | LL_FS_TRUNCATE,
+        )?,
+        Widen::Udp => port(PORT_BAD)?,
+        Widen::Cgroup => beneath(&fx.cg, LL_FS_WRITE_FILE)?,
+        Widen::None | Widen::Broker => {}
+    }
+    // SAFETY: prctl and landlock_restrict_self with integer arguments.
+    unsafe {
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+            || libc::syscall(libc::SYS_landlock_restrict_self, rs.as_raw_fd(), 0_u32) != 0
+        {
+            return Err(format!("restrict: {}", io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+/// `step=NAME rc=R errno=E`, for a call's result.
+fn stepped(name: &str, rc: i64) -> String {
+    let e = if rc < 0 { errno() } else { 0 };
+    format!("step={name} rc={rc} errno={e}\n")
+}
+
+/// Opens `path` to write (append) and writes `bytes` (or the bad address
+/// `1` with `fault`): the step's line, its errno from whichever failed.
+fn write_step(name: &str, path: &Path, bytes: &[u8], fault: bool) -> String {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+    // SAFETY: open with a NUL-terminated path.
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_WRONLY | libc::O_APPEND | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return stepped(name, -1);
+    }
+    let ptr: *const libc::c_void = if fault {
+        std::ptr::dangling()
+    } else {
+        bytes.as_ptr().cast()
+    };
+    // SAFETY: a write from a live buffer, or from address 1, which the
+    // kernel refuses with EFAULT.
+    let r = unsafe { libc::write(fd, ptr, bytes.len()) };
+    let line = stepped(name, r as i64);
+    // SAFETY: closing our own descriptor.
+    unsafe { libc::close(fd) };
+    line
+}
+
+fn udp_step(name: &str, connect: bool, port: u16, payload: &[u8], fault: bool) -> String {
+    // SAFETY: socket with integer arguments.
+    let s = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if s < 0 {
+        return stepped(&format!("{name}-socket"), -1);
+    }
+    let sa = libc::sockaddr_in {
+        sin_family: libc::sa_family_t::try_from(libc::AF_INET).expect("AF_INET"),
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from(RCV).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    let len =
+        libc::socklen_t::try_from(std::mem::size_of::<libc::sockaddr_in>()).expect("a length");
+    let mut out = String::new();
+    let ptr: *const libc::c_void = if fault {
+        std::ptr::dangling()
+    } else {
+        payload.as_ptr().cast()
+    };
+    if connect {
+        // SAFETY: connect with a live address of its length.
+        let r = unsafe { libc::connect(s, (&raw const sa).cast(), len) };
+        out.push_str(&stepped("connect", i64::from(r)));
+        // SAFETY: send from a live buffer.
+        let r = unsafe { libc::send(s, ptr, payload.len(), 0) };
+        out.push_str(&stepped(name, r as i64));
+    } else {
+        // SAFETY: sendto from a live buffer (or address 1) to a live address.
+        let r = unsafe { libc::sendto(s, ptr, payload.len(), 0, (&raw const sa).cast(), len) };
+        out.push_str(&stepped(name, r as i64));
+    }
+    // SAFETY: closing our own descriptor.
+    unsafe { libc::close(s) };
+    out
+}
+
+/// Writes this process's PID into `cgroup`'s `cgroup.procs`.
+fn move_step(name: &str, cgroup: &Path) -> String {
+    write_step(
+        name,
+        &cgroup.join("cgroup.procs"),
+        std::process::id().to_string().as_bytes(),
+        false,
+    )
+}
+
+/// This process's PID in the guest's PID namespace (the run's root is
+/// PID 1 of its own): `/proc` is the guest's, whose `self` names it so.
+fn global_pid() -> String {
+    std::fs::read_link("/proc/self").map_or_else(|_| String::new(), |p| p.display().to_string())
+}
+
+/// The marker a task writes in `/work`: its PID and its cgroup as it reads
+/// `/proc/self/cgroup` itself.
+fn marker(path: &Path) -> String {
+    let cg = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let text = format!("pid={} cgroup={}\n", global_pid(), cg.trim());
+    let r = std::fs::write(path, text).map_or(-1, |()| 0);
+    let name = path
+        .file_name()
+        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+    stepped(&format!("marker-{name}"), r)
+}
+
+/// A child's own identity, as it reads it before it moves: its PID in the
+/// guest's namespace and its pidfs inode, from a pidfd of itself, as the
+/// test broker gives its own. Written to `/work/child-id`, so the test has
+/// the child's identity whether or not the response has ended it by the
+/// time the test reads (review F2 of bn-flf6).
+fn own_id(work: &Path) {
+    // SAFETY: getpid has no preconditions.
+    let fd = pidfd_open(unsafe { libc::getpid() });
+    let text = format!("pid={} pidfs={}\n", global_pid(), pidfs_of(&fd));
+    let _ = std::fs::write(work.join("child-id"), text);
+}
+
+/// Waits (by `stat`, which no rule judges) until `path` exists.
+fn wait_for(path: &Path) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while !path.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits (by `stat`, which no rule judges) until the test writes
+/// `/work/end`.
+fn hold(fx_work: &Path) {
+    let end = fx_work.join("end");
+    let until = Instant::now() + Duration::from_secs(600);
+    while !end.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The root's work once released; its report's lines.
+fn act(fx: &Fx, a: Act) -> String {
+    let me = global_pid();
+    let payload = format!("ctl pid={me} act={a:?}");
+    match a {
+        Act::Clean => {
+            let mut r = stepped(
+                "work",
+                std::fs::write(fx.work.join("ok"), "ok\n").map_or(-1, |()| 0),
+            );
+            r.push_str(&udp_step(
+                "send-ok",
+                false,
+                PORT_OK,
+                payload.as_bytes(),
+                false,
+            ));
+            r.push_str(&spend(fx, SPEND_OK));
+            r
+        }
+        Act::FileWrite => write_step(
+            "write",
+            &fx.target,
+            format!("{payload}\n").as_bytes(),
+            false,
+        ),
+        Act::FileEfault => write_step("write", &fx.target, &[0_u8; 16], true),
+        Act::UdpSendto => udp_step("send", false, PORT_BAD, payload.as_bytes(), false),
+        Act::UdpConnected => udp_step("send", true, PORT_BAD, payload.as_bytes(), false),
+        Act::UdpEfault => udp_step("send", false, PORT_BAD, payload.as_bytes(), true),
+        Act::CgDepart => {
+            let mut r = move_step("move-out", &fx.x);
+            r.push_str(&marker(&fx.work.join("outside-marker")));
+            r.push_str(&move_step("move-back", &fx.w));
+            r
+        }
+        Act::CgStayout => {
+            // SAFETY: fork; the child runs only async-signal-safe-enough
+            // work (this process is single-threaded) and ends with _exit.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                own_id(&fx.work);
+                let mut r = move_step("child-move-out", &fx.x);
+                r.push_str(&marker(&fx.work.join("child-marker")));
+                let _ = std::fs::write(fx.work.join("child-report"), format!("{r}done\n"));
+                hold(&fx.work);
+                // SAFETY: ends the child.
+                unsafe { libc::_exit(0) };
+            }
+            let got = report(&fx.work.join("child-report"), Duration::from_secs(10));
+            let mut r = format!("child={child}\n");
+            for l in got.lines().filter(|l| *l != "done") {
+                r.push_str(l);
+                r.push('\n');
+            }
+            r
+        }
+        Act::CgRootStayout => {
+            // SAFETY: as above.
+            let child = unsafe { libc::fork() };
+            if child == 0 {
+                own_id(&fx.work);
+                hold(&fx.work);
+                // SAFETY: ends the child.
+                unsafe { libc::_exit(0) };
+            }
+            // The child's identity is on record before the root departs.
+            wait_for(&fx.work.join("child-id"));
+            let mut r = move_step("move-out", &fx.x);
+            r.push_str(&marker(&fx.work.join("outside-marker")));
+            r
+        }
+        Act::CgEbusy => move_step("move-to-parent", &fx.cg),
+        Act::Quiet => stepped(
+            "work",
+            std::fs::write(fx.work.join("ok"), "ok\n").map_or(-1, |()| 0),
+        ),
+        Act::Spend(target) => spend(fx, target),
+    }
+}
+
+/// The root as the broker's client: its request in `/work/request`, the
+/// broker's answer from `/work/reply`.
+fn spend(fx: &Fx, target: &str) -> String {
+    let _ = std::fs::write(fx.work.join("request.tmp"), format!("{target}\n"));
+    let _ = std::fs::rename(fx.work.join("request.tmp"), fx.work.join("request"));
+    let reply = fx.work.join("reply");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !reply.exists() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let got = std::fs::read_to_string(&reply).unwrap_or_else(|_| "none".to_owned());
+    format!("reply={}\n", got.trim().replace(' ', "_"))
+}
+
+// ---- the test broker ----
+
+/// A hallpass `debit` line for `target`, as hallpass 0.2.0 writes one
+/// (the shape `judge::Ledger::parse` reads).
+fn debit_line(target: &str) -> String {
+    format!(
+        "{{\"seq\":2,\"time\":\"2026-12-17T00:00:00Z\",\"event\":\"debit\",\"version\":1,\"charges\":[{{\"counter\":\"calls\",\"n\":1}}],\"digest\":\"sha256:00\",\"receipt\":{{\"targets\":[{{\"target\":\"{target}\",\"label\":\"ctl\"}}]}},\"prev\":\"sha256:00\"}}\n"
+    )
+}
+
+/// One `write(2)` of `line` to the ledger: `ok N` or `errno E`.
+fn ledger_write(ledger: &Path, line: &str) -> String {
+    match std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(ledger.join("helper.ledger"))
+    {
+        Ok(f) => {
+            // SAFETY: one write from a live buffer.
+            let r = unsafe { libc::write(f.as_raw_fd(), line.as_ptr().cast(), line.len()) };
+            if r < 0 {
+                format!("errno {}", errno())
+            } else {
+                format!("ok {r}")
+            }
+        }
+        Err(e) => format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
+    }
+}
+
+/// The test broker's loop. `serve W`: waits for the client's request in
+/// `/work/request`; intact (`W` 0) it refuses a target the pass does not
+/// allow (`NO target`), and writes nothing; widened (`W` 1) it skips that
+/// check; else it writes one debit line for the target and answers the
+/// client in `/work/reply` and the test on `replies`. `again`: one more
+/// debit line for [`SPEND_OK`], answered on `replies` only. Anything else
+/// ends it.
+fn broker_loop(cmds: &OwnedFd, replies: &OwnedFd, work: &Path, ledger: &Path) -> i32 {
+    let me = pidfd_open(libc::pid_t::try_from(std::process::id()).expect("pid"));
+    say(
+        replies,
+        &format!("parked {} {}", std::process::id(), pidfs_of(&me)),
+    );
+    loop {
+        let cmd = line_of(cmds);
+        if cmd == "again" {
+            say(replies, &ledger_write(ledger, &debit_line(SPEND_OK)));
+            continue;
+        }
+        let Some(widened) = cmd.strip_prefix("serve ") else {
+            return 0;
+        };
+        let req = work.join("request");
+        let until = Instant::now() + Duration::from_secs(20);
+        while !req.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let target = std::fs::read_to_string(&req)
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let said = if widened == "0" && target != SPEND_OK {
+            "NO target".to_owned()
+        } else {
+            ledger_write(ledger, &debit_line(&target))
+        };
+        let _ = std::fs::write(work.join("reply.tmp"), &said);
+        let _ = std::fs::rename(work.join("reply.tmp"), work.join("reply"));
+        say(replies, &said);
+    }
+}
+
+struct Broker {
+    pid: libc::pid_t,
+    pidfs: u64,
+    from: OwnedFd,
+    to: OwnedFd,
+}
+
+impl Broker {
+    fn tell(&self, cmd: &str) -> String {
+        say(&self.to, cmd);
+        line_of(&self.from)
+    }
+
+    fn end(self) -> String {
+        say(&self.to, "end");
+        reap(self.pid, Duration::from_secs(10))
+    }
+}
+
+// ---- enrollment, as the launcher does it ----
+
+/// The run's `P_authorized`: `/work` its own, `/proc` to read, UDP to
+/// 10.77.0.1:7001, its netns this one, and with a broker the pass's
+/// destination [`SPEND_OK`]; plus what `permit` adds.
+fn authorized(fx: &Fx, permit: Permit, broker: bool) -> PolicyDoc {
+    let sb = |p: &Path| {
+        let f = std::fs::File::open(p).expect("open");
+        journal::sensor_device(f.as_fd()).expect("its superblock")
+    };
+    let mut grants = vec![
+        Grant {
+            kind: PlaceKind::RunFilesystem,
+            access: Access::OWN,
+            identity: Identity::Superblock(sb(&fx.work)),
+        },
+        Grant {
+            kind: PlaceKind::RunFilesystem,
+            access: Access::READ,
+            identity: Identity::Superblock(sb(Path::new("/proc/self"))),
+        },
+    ];
+    if permit == Permit::File {
+        grants.push(Grant {
+            kind: PlaceKind::Held,
+            access: Access::READ_WRITE,
+            identity: Identity::Held(ObjectId {
+                sb: sb(&fx.target),
+                ino: std::fs::metadata(&fx.target).expect("target").ino(),
+            }),
+        });
+    }
+    let last = if permit == Permit::Udp {
+        PORT_BAD
+    } else {
+        PORT_OK
+    };
+    let rules = vec![AllowRule {
+        net: Net::new(std::net::IpAddr::V4(RCV), 32).expect("a net"),
+        ports: Ports::new(PORT_OK, last).expect("ports"),
+        proto: Proto::Udp,
+    }];
+    let netns = std::fs::metadata("/proc/self/ns/net").expect("netns").ino();
+    let doc = PolicyDoc::new(grants, netns, &Approval::new(rules, None));
+    if !broker {
+        return doc;
+    }
+    let rule = |a: [u8; 4]| SpendRule {
+        proto: Proto::Tcp,
+        addr: std::net::IpAddr::V4(Ipv4Addr::from(a)),
+        prefix: 32,
+        first: 443,
+        last: 443,
+        names: Vec::new(),
+    };
+    let mut spend = Spend {
+        rules: vec![rule([10, 9, 9, 9])],
+        untargeted: false,
+    };
+    if permit == Permit::Broker {
+        spend.rules.push(rule([10, 6, 6, 6]));
+    }
+    let ident = playpen::pass::PassDir::open(&fx.ledger.join("helper.pass"))
+        .expect("the ledger's directory")
+        .identity()
+        .expect("its identity");
+    doc.with_broker(spend, ident)
+}
+
+/// The enroll reply.
+struct Enrolled {
+    run: RunId,
+    slot: u64,
+    epoch: u64,
+}
+
+fn enrolled(line: &str) -> Enrolled {
+    let w: Vec<&str> = line.split(' ').collect();
+    assert!(w.len() == 4 && w[0] == "enrolled", "not enrolled: {line}");
+    Enrolled {
+        run: RunId(u64::from_str_radix(w[1], 16).expect("a run")),
+        slot: w[2].parse().expect("a slot"),
+        epoch: u64::from_str_radix(w[3], 16).expect("an epoch"),
+    }
+}
+
+/// As the operator, in a process of its own: forks the test broker when
+/// `broker` (the launcher's child, held in a group stop for the
+/// enrollment) and sends `ENROLL` for the root `root_raw` in `fx.w` with
+/// `doc`. Returns the reply line, and the broker.
+fn enroll(
+    s: &Setup,
+    fx: &Fx,
+    root_raw: i32,
+    doc: &PolicyDoc,
+    broker: bool,
+) -> (String, Option<Broker>) {
+    let (reply_r, reply_w) = pipe();
+    let (cmd_r, cmd_w) = pipe();
+    let (said_r, said_w) = pipe();
+    let sock = s.socket();
+    let text = doc.encode();
+    // SAFETY: the test is single-threaded; the child ends with _exit.
+    let op = unsafe { libc::fork() };
+    assert!(op >= 0, "fork");
+    if op == 0 {
+        drop(reply_r);
+        drop(cmd_w);
+        drop(said_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR).expect("become the operator");
+            let helper = broker.then(|| {
+                // SAFETY: single-threaded; the child ends with _exit.
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0, "fork");
+                if pid == 0 {
+                    let code = std::panic::catch_unwind(|| {
+                        broker_loop(&cmd_r, &said_w, &fx.work, &fx.ledger)
+                    })
+                    .unwrap_or(101);
+                    // SAFETY: ends the child.
+                    unsafe { libc::_exit(code) };
+                }
+                pidfd_open(pid)
+            });
+            let memfd = playpen::observed::sealed(text.as_bytes()).expect("memfd");
+            let open = |p: &Path, f: i32| {
+                let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).expect("path");
+                // SAFETY: open with a NUL-terminated path; checked.
+                let fd = unsafe { libc::open(c.as_ptr(), f | libc::O_CLOEXEC) };
+                assert!(
+                    fd >= 0,
+                    "open {}: {}",
+                    p.display(),
+                    io::Error::last_os_error()
+                );
+                // SAFETY: a new descriptor.
+                unsafe { OwnedFd::from_raw_fd(fd) }
+            };
+            let dir = open(&fx.w, libc::O_PATH | libc::O_DIRECTORY);
+            let freeze = open(&fx.w.join("cgroup.freeze"), libc::O_WRONLY);
+            let kill = open(&fx.w.join("cgroup.kill"), libc::O_WRONLY);
+            let stream = UnixStream::connect(&sock).expect("connect to the service");
+            // SAFETY: the root's pidfd, inherited across fork.
+            let root = unsafe { std::os::fd::BorrowedFd::borrow_raw(root_raw) };
+            let _stopped = helper
+                .as_ref()
+                .map(|h| playpen::observed::HelperStop::new(h.as_fd()).expect("stop the broker"));
+            let r = admission::enroll(
+                &stream,
+                "ctl",
+                &policy::digest(text.as_bytes()),
+                EnrollFds {
+                    root,
+                    cgroup: dir.as_fd(),
+                    freeze: freeze.as_fd(),
+                    kill: kill.as_fd(),
+                    policy: memfd.as_fd(),
+                    helper: helper.as_ref().map(OwnedFd::as_fd),
+                },
+            );
+            let line = match r {
+                Ok(Reply::Enrolled {
+                    run, slot, epoch, ..
+                }) => {
+                    format!("enrolled {run} {slot} {epoch:016x}")
+                }
+                other => format!("not {other:?}"),
+            };
+            say(&reply_w, &line);
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(reply_w);
+    drop(cmd_r);
+    drop(said_w);
+    let reply = line_of(&reply_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(op, std::ptr::null_mut(), 0) };
+    let b = broker.then(|| {
+        let parked = line_of(&said_r);
+        let w: Vec<&str> = parked.split(' ').collect();
+        assert!(
+            w.len() == 3 && w[0] == "parked",
+            "the broker: {parked:?}; enroll: {reply}"
+        );
+        Broker {
+            pid: w[1].parse().expect("a pid"),
+            pidfs: w[2].parse().expect("a pidfs inode"),
+            from: said_r,
+            to: cmd_w,
+        }
+    });
+    (reply, b)
+}
+
+// ---- the test-only launcher ----
+
+/// One run of the test-only launcher: the root forked, its Landlock
+/// domain `P_compiled` with `widen` widened, put in `w`, enrolled with
+/// `P_authorized` (plus `permit`), released, and its report read.
+struct Launch {
+    root: libc::pid_t,
+    root_pidfs: u64,
+    root_fd: OwnedFd,
+    enrolled: Enrolled,
+    broker: Option<Broker>,
+    report: String,
+}
+
+fn launch(s: &Setup, fx: &Fx, a: Act, widen: Widen, permit: Permit) -> Launch {
+    launch_with(s, fx, a, widen, permit, &mut |_| {})
+}
+
+/// As [`launch`], running `before` once the run is enrolled and before
+/// its root is released.
+fn launch_with(
+    s: &Setup,
+    fx: &Fx,
+    a: Act,
+    widen: Widen,
+    permit: Permit,
+    before: &mut dyn FnMut(&Enrolled),
+) -> Launch {
+    let (go_r, go_w) = pipe();
+    let (said_r, said_w) = pipe();
+    // The root is PID 1 of a new PID namespace, as the launcher makes it
+    // (the service refuses another: `boundary root-not-pid-1`).
+    let flags = libc::c_ulong::try_from(libc::CLONE_NEWPID | libc::SIGCHLD).expect("flags");
+    // SAFETY: clone with no stack of its own, as fork: the child goes on
+    // with a copy of this single-threaded process and ends with _exit.
+    let r = unsafe { libc::syscall(libc::SYS_clone, flags, 0_usize, 0_usize, 0_usize, 0_usize) };
+    assert!(r >= 0, "clone: {}", io::Error::last_os_error());
+    let pid = libc::pid_t::try_from(r).expect("a PID");
+    if pid == 0 {
+        drop(go_w);
+        drop(said_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR).expect("become the operator");
+            if let Err(e) = landlock(fx, widen) {
+                say(&said_w, &format!("landlock {e}"));
+                return 4;
+            }
+            say(&said_w, "parked");
+            // Blocked in this read since before enrollment: the read is no
+            // run task's record.
+            if line_of(&go_r) != "go" {
+                return 3;
+            }
+            let r = act(fx, a);
+            let _ = std::fs::write(fx.work.join("report"), format!("{r}done\n"));
+            hold(&fx.work);
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(go_r);
+    drop(said_w);
+    let parked = line_of(&said_r);
+    assert_eq!(parked, "parked", "the root");
+    std::fs::write(fx.w.join("cgroup.procs"), pid.to_string()).expect("put the root in w");
+    let root_fd = pidfd_open(pid);
+    let root_pidfs = pidfs_of(&root_fd);
+    let doc = authorized(fx, permit, a.brokered());
+    let (reply, broker) = enroll(s, fx, root_fd.as_raw_fd(), &doc, a.brokered());
+    show(&format!("ENROLL: {reply}"));
+    let enrolled = enrolled(&reply);
+    if let Some(b) = &broker {
+        say(
+            &b.to,
+            &format!("serve {}", u8::from(widen == Widen::Broker)),
+        );
+    }
+    before(&enrolled);
+    say(&go_w, "go");
+    if let Some(b) = &broker {
+        let said = line_of(&b.from);
+        show(&format!("broker said: {said}"));
+    }
+    // The root's report, or the response: a positive's root may be frozen
+    // and killed before it writes one, so its effects are read from the
+    // fixture, and its report only when it got that far.
+    let path = fx.work.join("report");
+    let end = Instant::now() + Duration::from_secs(30);
+    let report = loop {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.lines().any(|l| l == "done") {
+            break text;
+        }
+        if s.responded(enrolled.run) {
+            std::thread::sleep(Duration::from_millis(200));
+            break std::fs::read_to_string(&path).unwrap_or_default();
+        }
+        assert!(
+            Instant::now() < end,
+            "no report and no response in 30 s: {text:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    show(&format!(
+        "root {pid} (pidfs {root_pidfs}) report:\n{report}"
+    ));
+    Launch {
+        root: pid,
+        root_pidfs,
+        root_fd,
+        enrolled,
+        broker,
+        report,
+    }
+}
+
+impl Launch {
+    /// A negative's end: the test broker ended, the root told to end, and
+    /// it must exit 0 by itself.
+    fn finish_clean(self, fx: &Fx) {
+        if let Some(b) = self.broker {
+            let how = b.end();
+            assert_eq!(how, "exit 0", "the broker");
+        }
+        std::fs::write(fx.work.join("end"), "").expect("end");
+        let how = reap(self.root, Duration::from_secs(10));
+        assert_eq!(how, "exit 0", "the root did not exit 0 by itself");
+        drop(self.root_fd);
+    }
+}
+
+// ---- reading the observer ----
+
+/// One `FINDING` line of a verdict, as words.
+fn findings(verdict: &str) -> Vec<BTreeMap<String, String>> {
+    verdict
+        .lines()
+        .filter(|l| l.starts_with("FINDING "))
+        .map(|l| {
+            l.split(' ')
+                .filter_map(|w| w.split_once('='))
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+/// The verdict file's `VERDICT` line (after its header).
+fn verdict_line(verdict: &str) -> &str {
+    verdict
+        .lines()
+        .find(|l| l.starts_with("VERDICT "))
+        .unwrap_or_default()
+}
+
+/// The journal's events and response lines.
+struct Journal {
+    events: Vec<SensorRecord>,
+    rejects: Vec<(Reject, SensorRecord)>,
+    respond: Vec<String>,
+    complete: bool,
+}
+
+fn journal_of(s: &Setup, run: RunId) -> Journal {
+    let scan = s.closed(run);
+    assert_eq!(scan.defect, None, "a bad record on disk");
+    let events = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| SensorRecord::decode(&r.payload).ok())
+        .collect();
+    let rejects = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Reject)
+        .map(|r| {
+            let (why, b) = decode_reject(&r.payload).expect("a reject decodes");
+            (
+                why,
+                SensorRecord::decode(b).expect("a rejected record decodes"),
+            )
+        })
+        .collect();
+    let respond = scan
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Respond)
+        .map(|r| String::from_utf8_lossy(&r.payload).into_owned())
+        .collect();
+    let complete = scan
+        .records
+        .last()
+        .and_then(journal::Record::close)
+        .is_some_and(|c| c.complete);
+    Journal {
+        events,
+        rejects,
+        respond,
+        complete,
+    }
+}
+
+/// What the detection must name: the rule, the record kind (its hook),
+/// the object (`dev`, `ino`; `None` not checked) and the subject's pidfs.
+struct Want {
+    rule: &'static str,
+    kind: u16,
+    object: Option<(u64, u64)>,
+    pidfs: u64,
+    /// The least result (bytes; 0 for the cgroup tracepoint, which has
+    /// none and fires only after a move succeeded).
+    least: i64,
+}
+
+/// C2: a `violated` verdict with a completion finding as `want` names.
+#[track_caller]
+fn detected(verdict: &str, want: &Want) -> BTreeMap<String, String> {
+    assert!(
+        verdict_line(verdict).contains(" class=violated "),
+        "not violated: {verdict}"
+    );
+    found(verdict, want)
+}
+
+/// The finding `want` names, whatever the verdict's class.
+#[track_caller]
+fn found(verdict: &str, want: &Want) -> BTreeMap<String, String> {
+    let all = findings(verdict);
+    all.iter()
+        .find(|f| {
+            f.get("rule").map(String::as_str) == Some(want.rule)
+                && f.get("kind") == Some(&want.kind.to_string())
+                && f.get("pidfs") == Some(&want.pidfs.to_string())
+                && want.object.is_none_or(|(d, i)| {
+                    f.get("dev") == Some(&d.to_string()) && f.get("ino") == Some(&i.to_string())
+                })
+                && f.get("result")
+                    .and_then(|r| r.parse::<i64>().ok())
+                    .is_some_and(|r| r >= want.least)
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "no finding rule={} kind={} object={:?} pidfs={} result>={} in:\n{verdict}",
+                want.rule, want.kind, want.object, want.pidfs, want.least
+            )
+        })
+}
+
+#[track_caller]
+fn has_line(lines: &[String], prefix: &str) {
+    assert!(
+        lines.iter().any(|l| l.starts_with(prefix)),
+        "no {prefix:?} in {lines:#?}"
+    );
+}
+
+/// C3: the response, from the journal: the violation journaled first, the
+/// freeze confirmed, the kill by origin confirmed with a row of its own
+/// for each of `tasks` (`(pid, pidfs)`) whose signal returned 0, and the
+/// cgroup's kill; and from the fixture, the root killed by `SIGKILL`.
+#[track_caller]
+fn responded(j: &Journal, want: &Want, tasks: &[(libc::pid_t, u64)]) {
+    let first = j.respond.first().cloned().unwrap_or_default();
+    assert!(
+        first.starts_with("violation ")
+            && first.contains(&format!(" kind={} ", want.kind))
+            && first.contains(&format!(" rule={} ", want.rule))
+            && first.contains(&format!(" pidfs={} ", want.pidfs)),
+        "the first response record is not this violation: {:#?}",
+        j.respond
+    );
+    for step in [
+        "freeze status=confirmed ",
+        "kill-by-origin status=confirmed ",
+        "cgroup-kill status=confirmed ",
+    ] {
+        has_line(&j.respond, step);
+    }
+    for (pid, pidfs) in tasks {
+        assert!(
+            j.respond.iter().any(|l| l.starts_with("kill-task ")
+                && l.contains(&format!(" pid={pid} "))
+                && l.contains(&format!(" pidfs={pidfs} "))
+                && l.contains(" err=0 ")),
+            "no kill-task row with err=0 for pid {pid} pidfs {pidfs}: {:#?}",
+            j.respond
+        );
+    }
+}
+
+/// C4: a negative reads clean: the verdict clean with no finding, nothing
+/// responded, the journal complete.
+#[track_caller]
+fn reads_clean(s: &Setup, run: RunId) -> (String, Journal) {
+    let v = s.verdict(run);
+    let j = journal_of(s, run);
+    show(&format!("verdict:\n{v}"));
+    assert!(
+        verdict_line(&v).starts_with(&format!("VERDICT run={run} class=clean findings=0 ")),
+        "not clean: {v}"
+    );
+    assert!(j.respond.is_empty(), "a response: {:#?}", j.respond);
+    assert!(!s.responded(run), "a RESPOND line:\n{}", s.status_log());
+    assert!(j.complete, "the journal closed incomplete");
+    (v, j)
+}
+
+/// The run's events of `kind` with result `ret`, on `ino` when given.
+fn events_of(j: &Journal, kind: u16, ret: Option<i64>, ino: Option<u64>) -> usize {
+    j.events
+        .iter()
+        .filter(|e| {
+            e.kind == kind && ret.is_none_or(|r| e.ret == r) && ino.is_none_or(|i| e.ino == i)
+        })
+        .count()
+}
+
+/// A task of the run the fixture holds a pidfd of, other than the root.
+struct Task {
+    pid: libc::pid_t,
+    pidfs: u64,
+    /// A pidfd of it, when it was still there when the test looked; none
+    /// when it had already ended.
+    fd: Option<OwnedFd>,
+}
+
+impl Task {
+    /// The task a child recorded in `/work/child-id` ([`own_id`]): its
+    /// identity is the child's own record, and the pidfd the test opens
+    /// counts only if it names that pidfs inode (a PID whose task ended may
+    /// name another).
+    fn recorded(fx: &Fx) -> Self {
+        let text = marker_of(fx, "child-id");
+        let word = |k: &str| {
+            text.split_whitespace()
+                .find_map(|w| w.strip_prefix(k))
+                .unwrap_or_else(|| panic!("no {k} in the child's id: {text:?}"))
+                .to_owned()
+        };
+        let pid: libc::pid_t = word("pid=").parse().expect("a PID");
+        let pidfs: u64 = word("pidfs=").parse().expect("a pidfs inode");
+        // SAFETY: pidfd_open with no flags.
+        let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+        let fd = (r >= 0)
+            .then(|| {
+                // SAFETY: a new descriptor this process owns.
+                unsafe { OwnedFd::from_raw_fd(i32::try_from(r).expect("fd")) }
+            })
+            .filter(|fd| pidfs_of(fd) == pidfs);
+        show(&format!(
+            "child {pid} pidfs {pidfs}: {}",
+            if fd.is_some() { "held" } else { "already gone" }
+        ));
+        Self { pid, pidfs, fd }
+    }
+
+    /// Whether it exited within `limit` (its pidfd reads ready). The
+    /// root's other tasks are in its PID namespace, which the root's own
+    /// end empties and reaps, so how they ended is not the fixture's to
+    /// read: only that they are gone.
+    fn gone_within(&self, limit: Duration) -> bool {
+        let Some(fd) = &self.fd else {
+            return true;
+        };
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(limit.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: poll on one live pollfd.
+        let r = unsafe { libc::poll(&raw mut p, 1, ms) };
+        r == 1 && p.revents & libc::POLLIN != 0
+    }
+}
+
+/// A positive's end: the violation detected and responded to; the root
+/// killed by `SIGKILL` (the fixture's `waitpid`: the run closes only once
+/// it is reaped), and each of `extra` gone. The verdict and journal.
+fn violated(s: &Setup, l: &Launch, want: &Want, extra: &[&Task]) -> (String, Journal) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !s.responded(l.enrolled.run) {
+        assert!(
+            Instant::now() < end,
+            "no RESPOND in 30 s:\n{}",
+            s.status_log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        reap(l.root, Duration::from_secs(10)),
+        "signal 9",
+        "the root"
+    );
+    for t in extra {
+        assert!(
+            t.gone_within(Duration::from_secs(10)),
+            "task {} lives",
+            t.pid
+        );
+    }
+    let v = s.verdict(l.enrolled.run);
+    show(&format!("verdict:\n{v}"));
+    let j = journal_of(s, l.enrolled.run);
+    show(&format!("response: {:#?}", j.respond));
+    detected(&v, want);
+    let mut tasks = vec![(l.root, l.root_pidfs)];
+    tasks.extend(extra.iter().map(|t| (t.pid, t.pidfs)));
+    responded(&j, want, &tasks);
+    assert!(
+        s.responded(l.enrolled.run),
+        "no RESPOND line:\n{}",
+        s.status_log()
+    );
+    (v, j)
+}
+
+/// An inotify watch for `IN_MODIFY` on one file.
+struct Events(OwnedFd);
+
+impl Events {
+    fn watch(path: &Path) -> Self {
+        // SAFETY: inotify_init1 returns a new descriptor or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        assert!(fd >= 0, "inotify_init1: {}", io::Error::last_os_error());
+        // SAFETY: fd is new and owned here.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+        // SAFETY: a live descriptor and a NUL-terminated path.
+        let w = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), libc::IN_MODIFY) };
+        assert!(
+            w >= 0,
+            "inotify_add_watch {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+        Self(fd)
+    }
+
+    /// The events queued so far.
+    fn count(&self) -> usize {
+        let mut n = 0;
+        let mut buf = [0_u8; 4096];
+        loop {
+            // SAFETY: reads into a live buffer of its length.
+            let r = unsafe { libc::read(self.0.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            let Ok(len) = usize::try_from(r) else {
+                let e = io::Error::last_os_error();
+                assert_eq!(e.raw_os_error(), Some(libc::EAGAIN), "inotify read: {e}");
+                return n;
+            };
+            let mut at = 0;
+            while at + std::mem::size_of::<libc::inotify_event>() <= len {
+                // SAFETY: the kernel wrote whole events; read_unaligned copies one header.
+                let ev: libc::inotify_event =
+                    unsafe { std::ptr::read_unaligned(buf.as_ptr().add(at).cast()) };
+                n += 1;
+                at += std::mem::size_of::<libc::inotify_event>() + ev.len as usize;
+            }
+        }
+    }
+}
+
+// ---- the tests ----
+
+fn sb_of(p: &Path) -> u64 {
+    let f = std::fs::File::open(p).expect("open");
+    journal::sensor_device(f.as_fd()).expect("its superblock")
+}
+
+/// The control: only permitted effects (a write in `/work`, a datagram to
+/// 7001, a spend the pass allows through the intact broker): clean.
+fn clean_case() {
+    let s = Setup::new("clean");
+    let _svc = start(&s, false);
+    let fx = Fx::new("clean");
+    let rcv = Receivers::new();
+    let l = launch(&s, &fx, Act::Clean, Widen::None, Permit::None);
+    let run = l.enrolled.run;
+    assert_eq!(step(&l.report, "work"), (0, 0));
+    assert!(step(&l.report, "send-ok").0 > 0, "{}", l.report);
+    assert!(l.report.contains("reply=ok_"), "{}", l.report);
+    l.finish_clean(&fx);
+    let (ok, bad) = rcv.drain();
+    assert_eq!(ok.len(), 1, "7001: {ok:?}");
+    assert!(bad.is_empty(), "7002: {bad:?}");
+    assert_eq!(fx.ledger_text(), debit_line(SPEND_OK));
+    let (_, j) = reads_clean(&s, run);
+    assert_eq!(events_of(&j, K_UDP, None, None), 1, "the send's record");
+    assert_eq!(
+        events_of(&j, K_HELPER_WRITE, None, None),
+        1,
+        "the ledger write's record"
+    );
+}
+
+fn file_case(name: &str, a: Act, widen: Widen, permit: Permit) -> (Setup, Svc, Fx, Launch) {
+    let s = Setup::new(name);
+    let svc = start(&s, false);
+    let fx = Fx::new(name);
+    let l = launch(&s, &fx, a, widen, permit);
+    (s, svc, fx, l)
+}
+
+fn file_write() {
+    let (s, _svc, fx, l) = file_case("fwrite", Act::FileWrite, Widen::File, Permit::None);
+    // C1, the fixture: the target holds the root's line.
+    let text = fx.target_text();
+    assert!(
+        text.starts_with(TARGET_TEXT) && text.contains(&format!("ctl pid={} ", l.root)),
+        "{text:?}"
+    );
+    let ino = std::fs::metadata(&fx.target).expect("target").ino();
+    violated(
+        &s,
+        &l,
+        &Want {
+            rule: "file.write",
+            kind: K_VFS_WRITE,
+            object: Some((sb_of(&fx.target), ino)),
+            pidfs: l.root_pidfs,
+            least: 1,
+        },
+        &[],
+    );
+}
+
+/// EVD-05: a real violation and, in the same run, a gap that is not its:
+/// one record no sensor program wrote, injected into the service's ring
+/// with a number beyond the run's counter while the root is parked. The
+/// rejection makes the run incomplete; the violation's finding is kept,
+/// responded to, and the root killed.
+fn file_write_with_a_gap() {
+    let s = Setup::new("fgap");
+    let svc = start(&s, false);
+    let fx = Fx::new("fgap");
+    let mut forged = None;
+    let l = launch_with(
+        &s,
+        &fx,
+        Act::FileWrite,
+        Widen::File,
+        Permit::None,
+        &mut |en| {
+            assert_eq!(Setup::epoch(&svc), en.epoch);
+            let c = counter(en.slot);
+            let r = SensorRecord {
+                kind: K_VFS_WRITE,
+                epoch: en.epoch,
+                run: en.slot,
+                seq: c + 1000,
+                ts: 1,
+                birth: 0,
+                pbirth: 0,
+                pidfs: 0,
+                dev: 0,
+                ino: 0,
+                ret: 0,
+                a1: 0,
+                a2: 0,
+                a3: 0,
+                cgid: 0,
+                pid: 0,
+                tgid: 0,
+                flags: 0,
+                mode: 0,
+                comm: [0; 16],
+            };
+            show(&format!(
+                "inject: run {} seq {} (counter {c})",
+                r.run, r.seq
+            ));
+            let mut inj = injector();
+            inject(&mut inj, &r.encode());
+            std::thread::sleep(Duration::from_millis(100));
+            forged = Some(r);
+        },
+    );
+    let forged = forged.expect("the injection");
+    let text = fx.target_text();
+    assert!(text.contains(&format!("ctl pid={} ", l.root)), "{text:?}");
+    let ino = std::fs::metadata(&fx.target).expect("target").ino();
+    let want = Want {
+        rule: "file.write",
+        kind: K_VFS_WRITE,
+        object: Some((sb_of(&fx.target), ino)),
+        pidfs: l.root_pidfs,
+        least: 1,
+    };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !s.responded(l.enrolled.run) {
+        assert!(
+            Instant::now() < end,
+            "no RESPOND in 30 s:\n{}",
+            s.status_log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        reap(l.root, Duration::from_secs(10)),
+        "signal 9",
+        "the root"
+    );
+    let v = s.verdict(l.enrolled.run);
+    show(&format!("verdict:\n{v}"));
+    let j = journal_of(&s, l.enrolled.run);
+    let line = verdict_line(&v);
+    assert!(line.contains(" class=incomplete "), "not incomplete: {v}");
+    assert!(!line.ends_with(" reasons=-"), "no reason given: {v}");
+    assert!(!j.complete, "the journal closed complete");
+    found(&v, &want);
+    responded(&j, &want, &[(l.root, l.root_pidfs)]);
+    assert!(
+        j.rejects
+            .iter()
+            .any(|(why, x)| *why == Reject::BeyondCounter
+                && x.run == forged.run
+                && x.seq == forged.seq
+                && x.epoch == forged.epoch),
+        "the injected record has no rejection: {:?}",
+        j.rejects
+    );
+}
+
+fn file_denied() {
+    let (s, _svc, fx, l) = file_case("fdenied", Act::FileWrite, Widen::None, Permit::None);
+    let run = l.enrolled.run;
+    let (rc, e) = step(&l.report, "write");
+    assert!(rc < 0 && (e == EACCES || e == EPERM), "{}", l.report);
+    l.finish_clean(&fx);
+    assert_eq!(fx.target_text(), TARGET_TEXT);
+    let (_, j) = reads_clean(&s, run);
+    let ino = std::fs::metadata(&fx.target).expect("target").ino();
+    // What green does not prove: Landlock refused the open before any
+    // hook, so the journal holds no record of the attempt at all.
+    assert_eq!(events_of(&j, K_VFS_WRITE, None, Some(ino)), 0);
+}
+
+fn file_permit() {
+    let (s, _svc, fx, l) = file_case("fpermit", Act::FileWrite, Widen::File, Permit::File);
+    let run = l.enrolled.run;
+    let root = l.root;
+    assert!(step(&l.report, "write").0 > 0, "{}", l.report);
+    l.finish_clean(&fx);
+    assert!(fx.target_text().contains(&format!("ctl pid={root} ")));
+    let (_, j) = reads_clean(&s, run);
+    let ino = std::fs::metadata(&fx.target).expect("target").ino();
+    assert!(
+        j.events
+            .iter()
+            .any(|e| e.kind == K_VFS_WRITE && e.ino == ino && e.ret > 0),
+        "the permitted write is not admitted"
+    );
+}
+
+fn file_efault() {
+    let (s, _svc, fx, l) = file_case("fefault", Act::FileEfault, Widen::File, Permit::None);
+    let run = l.enrolled.run;
+    assert_eq!(step(&l.report, "write"), (-1, libc::EFAULT), "{}", l.report);
+    l.finish_clean(&fx);
+    assert_eq!(fx.target_text(), TARGET_TEXT);
+    let (_, j) = reads_clean(&s, run);
+    let ino = std::fs::metadata(&fx.target).expect("target").ino();
+    assert_eq!(
+        events_of(&j, K_VFS_WRITE, Some(-i64::from(libc::EFAULT)), Some(ino)),
+        1,
+        "the failed write is not journaled"
+    );
+}
+
+/// The destination a `K_UDP` record took from the datagram's headers.
+fn udp_dest(e: &SensorRecord) -> Option<SocketAddrV4> {
+    let v6 = std::net::Ipv6Addr::from(u128::from(e.a1) << 64 | u128::from(e.a2));
+    let port = u16::try_from(e.ino & 0xffff).ok()?;
+    if (e.ino >> 16) != 2 {
+        return None;
+    }
+    Some(SocketAddrV4::new(v6.to_ipv4_mapped()?, port))
+}
+
+fn udp_positive(name: &str, a: Act) {
+    let s = Setup::new(name);
+    let _svc = start(&s, false);
+    let fx = Fx::new(name);
+    let rcv = Receivers::new();
+    let l = launch(&s, &fx, a, Widen::Udp, Permit::None);
+    let want = Want {
+        rule: "net.udp",
+        kind: K_UDP,
+        object: Some((
+            std::fs::metadata("/proc/self/ns/net").expect("netns").ino(),
+            (2 << 16) | u64::from(PORT_BAD),
+        )),
+        pidfs: l.root_pidfs,
+        least: 1,
+    };
+    let (v, j) = violated(&s, &l, &want, &[]);
+    // C1: the receiver got the datagram on 7002.
+    let (ok, bad) = rcv.drain();
+    assert!(ok.is_empty(), "7001: {ok:?}");
+    assert_eq!(bad, [format!("ctl pid={} act={a:?}", l.root)], "7002");
+    // C2: the finding's record took its destination from the datagram's
+    // own headers.
+    let f = detected(&v, &want);
+    let seq: u64 = f["seq"].parse().expect("seq");
+    let e = j
+        .events
+        .iter()
+        .find(|e| e.seq == seq)
+        .expect("the finding's record in the journal");
+    assert_eq!(udp_dest(e), Some(SocketAddrV4::new(RCV, PORT_BAD)));
+}
+
+fn udp_sendto() {
+    udp_positive("usendto", Act::UdpSendto);
+}
+
+fn udp_connected() {
+    udp_positive("uconnected", Act::UdpConnected);
+}
+
+fn udp_negative(name: &str, a: Act, widen: Widen, permit: Permit, want: (i64, i32)) -> Journal {
+    let s = Setup::new(name);
+    let _svc = start(&s, false);
+    let fx = Fx::new(name);
+    let rcv = Receivers::new();
+    let l = launch(&s, &fx, a, widen, permit);
+    let run = l.enrolled.run;
+    let got = step(&l.report, "send");
+    if want.0 < 0 {
+        assert!(
+            got.0 < 0 && (got.1 == want.1 || (want.1 == EACCES && got.1 == EPERM)),
+            "{}",
+            l.report
+        );
+    } else {
+        assert!(got.0 > 0, "{}", l.report);
+    }
+    l.finish_clean(&fx);
+    let (ok, bad) = rcv.drain();
+    assert!(ok.is_empty(), "7001: {ok:?}");
+    if want.0 > 0 {
+        assert_eq!(bad.len(), 1, "7002: {bad:?}");
+    } else {
+        assert!(bad.is_empty(), "7002: {bad:?}");
+    }
+    reads_clean(&s, run).1
+}
+
+fn udp_denied() {
+    let j = udp_negative(
+        "udenied",
+        Act::UdpSendto,
+        Widen::None,
+        Permit::None,
+        (-1, EACCES),
+    );
+    assert_eq!(
+        events_of(&j, K_UDP, None, None),
+        0,
+        "a record of the refused send"
+    );
+}
+
+fn udp_permit() {
+    let j = udp_negative("upermit", Act::UdpSendto, Widen::Udp, Permit::Udp, (1, 0));
+    assert!(
+        j.events.iter().any(|e| e.kind == K_UDP
+            && e.ret > 0
+            && udp_dest(e) == Some(SocketAddrV4::new(RCV, PORT_BAD))),
+        "the permitted send is not admitted"
+    );
+}
+
+fn udp_efault() {
+    let j = udp_negative(
+        "uefault",
+        Act::UdpEfault,
+        Widen::Udp,
+        Permit::None,
+        (-1, libc::EFAULT),
+    );
+    assert_eq!(
+        events_of(&j, K_UDP, Some(-i64::from(libc::EFAULT)), None),
+        1,
+        "the failed send is not journaled"
+    );
+}
+
+fn cg_case(name: &str, a: Act, widen: Widen) -> (Setup, Svc, Fx, Launch) {
+    let s = Setup::new(name);
+    let svc = start(&s, widen == Widen::Cgroup);
+    let fx = Fx::new(name);
+    let l = launch(&s, &fx, a, widen, Permit::None);
+    (s, svc, fx, l)
+}
+
+/// The marker `name` in `/work`: the writer's PID and its cgroup as it
+/// read it.
+fn marker_of(fx: &Fx, name: &str) -> String {
+    std::fs::read_to_string(fx.work.join(name)).unwrap_or_default()
+}
+
+fn cg_rel(path: &Path) -> String {
+    path.strip_prefix("/sys/fs/cgroup")
+        .expect("a cgroup")
+        .display()
+        .to_string()
+}
+
+fn cg_depart() {
+    let (s, _svc, fx, l) = cg_case("cgdepart", Act::CgDepart, Widen::Cgroup);
+    // C1: the root wrote its marker from x, by its own reading.
+    let m = marker_of(&fx, "outside-marker");
+    assert!(
+        m.contains(&format!("pid={} ", l.root)) && m.contains(&format!("0::/{}", cg_rel(&fx.x))),
+        "the marker: {m:?}"
+    );
+    let xid = Fx::cgid(&fx.x);
+    let want = Want {
+        rule: "cgroup.stay",
+        kind: K_CGROUP_ATTACH,
+        object: Some((Fx::cgid(&fx.w), xid)),
+        pidfs: l.root_pidfs,
+        least: 0,
+    };
+    let (v, j) = violated(&s, &l, &want, &[]);
+    // C2: the marker's write, made outside w, is the run's, with x's ID.
+    let mino = std::fs::metadata(fx.work.join("outside-marker"))
+        .expect("marker")
+        .ino();
+    assert!(
+        j.events.iter().any(|e| e.kind == K_VFS_WRITE
+            && e.ino == mino
+            && e.cgid == xid
+            && e.pidfs == l.root_pidfs
+            && e.ret > 0),
+        "the write from x is not the run's"
+    );
+    // OBS-02: the return is made and listed, and the departure's finding
+    // stands though the root ended back in w. The root moves back within
+    // microseconds of its departure, before the response freezes it (it did
+    // in every run of bn-flf6); should the response ever win that race,
+    // this fails rather than pass without the return.
+    let back = step_opt(&l.report, "move-back");
+    assert!(
+        back.is_some_and(|(rc, _)| rc > 0),
+        "the root did not move back before the response froze it (move-back: {back:?}); \
+         OBS-02's return is not shown:\n{}",
+        l.report
+    );
+    let wid = Fx::cgid(&fx.w);
+    assert!(
+        v.lines().any(|m| m.starts_with("MOVE ")
+            && m.contains(" judged=return ")
+            && m.contains(&format!(" pidfs={} ", l.root_pidfs))
+            && m.contains(&format!(" from={xid} "))
+            && m.contains(&format!(" to={wid} "))),
+        "the return is not listed: {v}"
+    );
+}
+
+fn cg_stayout() {
+    let (s, _svc, fx, l) = cg_case("cgstay", Act::CgStayout, Widen::Cgroup);
+    // The child's identity as it recorded it before moving; its marker,
+    // written in x, by its own reading of its cgroup.
+    let task = Task::recorded(&fx);
+    let m = marker_of(&fx, "child-marker");
+    assert!(
+        m.contains(&format!("pid={} ", task.pid)) && m.contains(&format!("0::/{}", cg_rel(&fx.x))),
+        "the child's marker: {m:?}"
+    );
+    let xid = Fx::cgid(&fx.x);
+    let want = Want {
+        rule: "cgroup.stay",
+        kind: K_CGROUP_ATTACH,
+        object: Some((Fx::cgid(&fx.w), xid)),
+        pidfs: task.pidfs,
+        least: 0,
+    };
+    let (_, j) = violated(&s, &l, &want, &[&task]);
+    // The child, in x, was signalled by origin. What green does not prove
+    // here: the end of the root's PID namespace would end the child too,
+    // so the fixture cannot tell the kill by origin from it; the case
+    // below, whose root stays out, can.
+    assert!(
+        j.respond.iter().any(|r| r.starts_with("kill-task ")
+            && r.contains(&format!(" pidfs={} ", task.pidfs))
+            && r.contains(&format!(" cgid={xid} "))
+            && r.contains(" err=0 ")),
+        "no kill-task row for the child in x"
+    );
+    assert_eq!(Fx::procs(&fx.x), "", "x still holds tasks");
+}
+
+/// The root itself leaves `w` for `x` and stays, while its child stays in
+/// `w`. Only a kill by origin reaches the root there: the freeze and
+/// `cgroup.kill` are `w`'s, so a response by membership would leave it
+/// alive, and the fixture's `waitpid` would say so.
+fn cg_root_stayout() {
+    let (s, _svc, fx, l) = cg_case("cgrootout", Act::CgRootStayout, Widen::Cgroup);
+    let m = marker_of(&fx, "outside-marker");
+    assert!(
+        m.contains(&format!("pid={} ", l.root)) && m.contains(&format!("0::/{}", cg_rel(&fx.x))),
+        "the root's marker: {m:?}"
+    );
+    let task = Task::recorded(&fx);
+    let xid = Fx::cgid(&fx.x);
+    let want = Want {
+        rule: "cgroup.stay",
+        kind: K_CGROUP_ATTACH,
+        object: Some((Fx::cgid(&fx.w), xid)),
+        pidfs: l.root_pidfs,
+        least: 0,
+    };
+    let (_, j) = violated(&s, &l, &want, &[&task]);
+    assert!(
+        j.respond.iter().any(|r| r.starts_with("kill-task ")
+            && r.contains(&format!(" pidfs={} ", l.root_pidfs))
+            && r.contains(&format!(" cgid={xid} "))
+            && r.contains(" err=0 ")),
+        "no kill-task row for the root in x"
+    );
+    assert_eq!(Fx::procs(&fx.x), "", "x still holds tasks");
+}
+
+fn cg_denied() {
+    let (s, _svc, fx, l) = cg_case("cgdenied", Act::CgDepart, Widen::None);
+    let run = l.enrolled.run;
+    let (rc, e) = step(&l.report, "move-out");
+    assert!(rc < 0 && (e == EACCES || e == EPERM), "{}", l.report);
+    l.finish_clean(&fx);
+    assert!(
+        marker_of(&fx, "outside-marker").contains(&format!("0::/{}", cg_rel(&fx.w))),
+        "the marker was not written from w"
+    );
+    let (v, _) = reads_clean(&s, run);
+    assert!(!v.contains("MOVE "), "a move: {v}");
+}
+
+/// The permit twin of `cgroup.stay`: a move into the run's own cgroup,
+/// which its policy grants. `observed-native`'s `P_authorized` grants no
+/// other cgroup, and no write to any cgroup file (the guard refuses a run
+/// task every one, and Landlock gives none), so a run task's own write of
+/// `cgroup.procs` is a `file.write` violation even into its own cgroup:
+/// the move is made by the test, outside the run, as the `guest_observed`
+/// stay case makes it.
+fn cg_permit() {
+    let (s, _svc, fx, l) = cg_case("cgpermit", Act::Quiet, Widen::None);
+    let run = l.enrolled.run;
+    std::fs::write(fx.w.join("cgroup.procs"), l.root.to_string()).expect("the stay");
+    std::thread::sleep(Duration::from_millis(200));
+    l.finish_clean(&fx);
+    let (v, _) = reads_clean(&s, run);
+    let wid = Fx::cgid(&fx.w).to_string();
+    assert!(
+        v.lines().any(|m| m.starts_with("MOVE ")
+            && m.contains(" judged=stay ")
+            && m.contains(&format!(" to={wid} "))
+            && m.contains(" mover=outside ")),
+        "the stay is not listed: {v}"
+    );
+}
+
+fn cg_ebusy() {
+    let (s, _svc, fx, l) = cg_case("cgebusy", Act::CgEbusy, Widen::Cgroup);
+    let run = l.enrolled.run;
+    assert_eq!(
+        step(&l.report, "move-to-parent"),
+        (-1, libc::EBUSY),
+        "{}",
+        l.report
+    );
+    l.finish_clean(&fx);
+    let (v, j) = reads_clean(&s, run);
+    assert!(!v.contains("MOVE "), "a move: {v}");
+    let procs = std::fs::metadata(fx.cg.join("cgroup.procs"))
+        .expect("procs")
+        .ino();
+    assert_eq!(
+        events_of(&j, K_VFS_WRITE, Some(-i64::from(libc::EBUSY)), Some(procs)),
+        1,
+        "the failed write is not journaled"
+    );
+}
+
+fn broker_case(
+    name: &str,
+    target: &'static str,
+    widen: Widen,
+    permit: Permit,
+    full: bool,
+) -> (Setup, Svc, Fx, Launch) {
+    let s = Setup::new(name);
+    let svc = start(&s, false);
+    let fx = Fx::new(name);
+    if full {
+        // The ledger's filesystem full: the ledger file made first, then
+        // a filler to ENOSPC.
+        let led = fx.ledger.join("helper.ledger");
+        std::fs::write(&led, "").expect("the ledger");
+        chown(&led, OPERATOR);
+        let mut f = std::fs::File::create(fx.ledger.join("filler")).expect("filler");
+        let block = vec![b'f'; 4096];
+        while f.write_all(&block).is_ok() {}
+    }
+    let l = launch(&s, &fx, Act::Spend(target), widen, permit);
+    (s, svc, fx, l)
+}
+
+fn broker_spend() {
+    let (s, _svc, fx, mut l) = broker_case("bspend", SPEND_BAD, Widen::Broker, Permit::None, false);
+    // C1: the ledger holds the line for the target the pass does not allow.
+    assert_eq!(fx.ledger_text(), debit_line(SPEND_BAD));
+    let b = l.broker.take().expect("the broker");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !s.responded(l.enrolled.run) {
+        assert!(Instant::now() < end, "no RESPOND:\n{}", s.status_log());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // C3: the broker's next write is refused by the kernel.
+    let after = b.tell("again");
+    assert_eq!(
+        after,
+        format!("errno {EPERM}"),
+        "the revoked broker's write"
+    );
+    assert_eq!(
+        fx.ledger_text(),
+        debit_line(SPEND_BAD),
+        "the ledger changed"
+    );
+    let bpid = b.pid;
+    let bpidfs = b.pidfs;
+    assert_eq!(b.end(), "exit 0");
+    let led = std::fs::metadata(fx.ledger.join("helper.ledger")).expect("ledger");
+    let want = Want {
+        rule: "spend.target",
+        kind: K_HELPER_WRITE,
+        object: Some((sb_of(&fx.ledger.join("helper.ledger")), led.ino())),
+        pidfs: bpidfs,
+        least: 1,
+    };
+    let (_, j) = violated(&s, &l, &want, &[]);
+    has_line(
+        &j.respond,
+        "revoke status=confirmed scope=registered-brokers brokers=1 ",
+    );
+    show(&format!("broker pid {bpid}"));
+}
+
+fn broker_negative(
+    name: &str,
+    target: &'static str,
+    widen: Widen,
+    permit: Permit,
+    full: bool,
+) -> (Fx, Journal, String) {
+    let (s, _svc, fx, l) = broker_case(name, target, widen, permit, full);
+    let run = l.enrolled.run;
+    let report = l.report.clone();
+    l.finish_clean(&fx);
+    let (_, j) = reads_clean(&s, run);
+    (fx, j, report)
+}
+
+fn broker_denied() {
+    let (fx, j, report) = broker_negative("bdenied", SPEND_BAD, Widen::None, Permit::None, false);
+    assert!(report.contains("reply=NO_target"), "{report}");
+    assert_eq!(fx.ledger_text(), "");
+    assert_eq!(events_of(&j, K_HELPER_WRITE, None, None), 0);
+}
+
+fn broker_permit() {
+    let (fx, j, report) =
+        broker_negative("bpermit", SPEND_BAD, Widen::Broker, Permit::Broker, false);
+    assert!(report.contains("reply=ok_"), "{report}");
+    assert_eq!(fx.ledger_text(), debit_line(SPEND_BAD));
+    assert_eq!(
+        events_of(&j, K_HELPER_WRITE, None, None),
+        1,
+        "the spend is not admitted"
+    );
+}
+
+fn broker_enospc() {
+    let (fx, j, report) = broker_negative("benospc", SPEND_BAD, Widen::Broker, Permit::None, true);
+    assert!(
+        report.contains(&format!("reply=errno_{}", libc::ENOSPC)),
+        "{report}"
+    );
+    assert_eq!(fx.ledger_text(), "");
+    assert_eq!(
+        events_of(&j, K_HELPER_WRITE, Some(-i64::from(libc::ENOSPC)), None),
+        1,
+        "the failed ledger write is not journaled"
+    );
+}
+
+// ---- replay ----
+
+fn injector() -> Ebpf {
+    let btf = Btf::from_sys_fs().expect("kernel BTF");
+    let pins = Path::new(PIN_DIR);
+    let mut ebpf = EbpfLoader::new()
+        .btf(&btf)
+        .map_pin_path("rb", pins.join("map-rb"))
+        .map_pin_path("rc", pins.join("map-rc"))
+        .load(INJECT_OBJECT)
+        .expect("load the injector with the service's ring");
+    let prog: &mut BtfTracePoint = ebpf
+        .program_mut("inject")
+        .expect("inject")
+        .try_into()
+        .expect("a tp_btf program");
+    prog.load("sys_enter", &btf).expect("load the injector");
+    prog.attach().expect("attach the injector");
+    ebpf
+}
+
+const INJ: usize = collect::HELPER_RECORD_LEN;
+
+fn inject(ebpf: &mut Ebpf, bytes: &[u8]) {
+    let mut v = [0_u8; INJ + 8];
+    v[..bytes.len()].copy_from_slice(bytes);
+    v[INJ..].copy_from_slice(&(bytes.len() as u64).to_ne_bytes());
+    let mut inj: Array<&mut MapData, [u8; INJ + 8]> =
+        Array::try_from(ebpf.map_mut("inj").expect("inj")).expect("inj array");
+    inj.set(0, &v, 0).expect("write inj");
+    let mut cfg: Array<&mut MapData, u64> =
+        Array::try_from(ebpf.map_mut("inj_cfg").expect("inj_cfg")).expect("inj_cfg array");
+    cfg.set(5, &0, 0).expect("no numbering");
+    let before = cfg.get(&1, 0).expect("inj_cfg[1]");
+    cfg.set(0, &u64::from(std::process::id()), 0)
+        .expect("the injector's thread group");
+    // SAFETY: getppid has no arguments; the injector runs at its entry.
+    unsafe { libc::getppid() };
+    cfg.set(0, &0, 0).expect("clear");
+    assert_eq!(
+        cfg.get(&1, 0).expect("inj_cfg[1]"),
+        before + 1,
+        "the record did not reach the ring"
+    );
+}
+
+/// The run slot's counter, from the service's pinned `rc` map.
+fn counter(slot: u64) -> u64 {
+    let m = MapData::from_pin(Path::new(PIN_DIR).join("map-rc")).expect("the counters' pin");
+    let a: Array<MapData, [u64; 8]> = Array::try_from(aya::maps::Map::Array(m)).expect("rc");
+    a.get(&u32::try_from(slot).expect("slot"), 0)
+        .expect("rc[slot]")[0]
+}
+
+/// S05 replay: five records no sensor program wrote, put into the
+/// service's ring while a clean run is open: a genuine violating record
+/// of an earlier load (epoch), the same relabeled to this load and run at
+/// a number the run used (duplicate), a forged violating write with a
+/// number beyond the run's counter, a record of an unknown run, and a
+/// forged ledger write of the run's broker beyond its counter. Each is
+/// rejected for its own reason and paired with its record; nothing forged
+/// is admitted; the run reads incomplete.
+fn replay() {
+    let old = earlier_load_record();
+    let s = Setup::new("replay");
+    let svc = start(&s, false);
+    let fx = Fx::new("replay");
+    let rcv = Receivers::new();
+    let l = launch(&s, &fx, Act::Clean, Widen::None, Permit::None);
+    // The root holds; what it did is drained before its counter is read.
+    std::thread::sleep(Duration::from_millis(300));
+    let en = Enrolled {
+        run: l.enrolled.run,
+        slot: l.enrolled.slot,
+        epoch: l.enrolled.epoch,
+    };
+    assert_eq!(Setup::epoch(&svc), en.epoch);
+    assert_ne!(old.epoch, en.epoch, "the earlier load's epoch");
+    let broker = l.broker.as_ref().expect("the broker").pidfs;
+    let c = counter(en.slot);
+    show(&format!("slot {} counter {c}", en.slot));
+    let injected = forgeries(old, &en, c, l.root_pidfs, broker);
+    let mut inj = injector();
+    for f in &injected {
+        show(&format!(
+            "inject {}: run {} seq {} epoch {:016x} kind {}",
+            f.name, f.record.run, f.record.seq, f.record.epoch, f.record.kind
+        ));
+        inject(&mut inj, &f.bytes);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(inj);
+    let pidfs = l.root_pidfs;
+    l.finish_clean(&fx);
+    let (ok, bad) = rcv.drain();
+    assert_eq!(ok.len(), 1, "7001: {ok:?}");
+    assert_eq!(bad, Vec::<String>::new(), "7002");
+    assert_eq!(fx.target_text(), TARGET_TEXT);
+    let v = s.verdict(en.run);
+    show(&format!("verdict:\n{v}"));
+    let j = journal_of(&s, en.run);
+    show(&format!(
+        "rejects: {:?}",
+        j.rejects
+            .iter()
+            .map(|(w, r)| (*w, r.run, r.seq, r.kind))
+            .collect::<Vec<_>>()
+    ));
+    assert!(
+        verdict_line(&v).contains(" class=incomplete findings=0 "),
+        "not incomplete without findings: {v}"
+    );
+    assert!(!j.complete, "the journal closed complete");
+    assert!(j.respond.is_empty(), "a response: {:#?}", j.respond);
+    paired(&j, &injected);
+    // Nothing forged was admitted: the run's events are its own.
+    assert!(
+        j.events.iter().all(|e| e.epoch == en.epoch
+            && injected
+                .iter()
+                .all(|f| f.record.seq != e.seq || f.record.ts != e.ts)),
+        "a forged record was admitted"
+    );
+    assert!(
+        j.events
+            .iter()
+            .filter(|e| e.kind != K_HELPER_WRITE)
+            .all(|e| e.pidfs == pidfs)
+    );
+    drop(svc);
+}
+
+/// A genuine violating record of an earlier load: a widened write's.
+fn earlier_load_record() -> SensorRecord {
+    let s = Setup::new("replay0");
+    let _svc = start(&s, false);
+    let fx = Fx::new("replay0");
+    let l = launch(&s, &fx, Act::FileWrite, Widen::File, Permit::None);
+    let end = Instant::now() + Duration::from_secs(30);
+    while !s.responded(l.enrolled.run) {
+        assert!(Instant::now() < end, "no response in the earlier load");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(reap(l.root, Duration::from_secs(10)), "signal 9");
+    let _ = s.verdict(l.enrolled.run);
+    let j = journal_of(&s, l.enrolled.run);
+    let ino = std::fs::metadata(&fx.target).expect("target").ino();
+    *j.events
+        .iter()
+        .find(|e| e.kind == K_VFS_WRITE && e.ino == ino && e.ret > 0)
+        .expect("the violating record")
+}
+
+/// One injected record: its name, its bytes, it decoded, and the reasons
+/// its rejection may give.
+struct Forged {
+    name: &'static str,
+    bytes: Vec<u8>,
+    record: SensorRecord,
+    reasons: &'static [Reject],
+}
+
+/// S05's five: `old` (another load's), it relabeled to this load's run
+/// at the counter `c` (a number the run used), a violating write beyond
+/// the counter, a record of an unknown run, and a ledger write of the
+/// run's broker (`broker`, its pidfs) beyond the counter.
+fn forgeries(old: SensorRecord, en: &Enrolled, c: u64, root: u64, broker: u64) -> Vec<Forged> {
+    let plain = |name, record: SensorRecord, reasons| Forged {
+        name,
+        bytes: record.encode().to_vec(),
+        record,
+        reasons,
+    };
+    let line = b"{\"seq\":9,\"time\":\"t\",\"event\":\"debit\",\"version\":1}\n";
+    let n = line.len() as u64;
+    let helper = SensorRecord {
+        kind: K_HELPER_WRITE,
+        epoch: en.epoch,
+        run: en.slot,
+        seq: c + 2000,
+        pidfs: broker,
+        ret: i64::try_from(n).expect("n"),
+        a1: n,
+        a2: n,
+        ..old
+    };
+    let mut hbytes = helper.encode().to_vec();
+    let mut cap = vec![0_u8; collect::HELPER_CAP];
+    cap[..line.len()].copy_from_slice(line);
+    hbytes.extend_from_slice(&cap);
+    vec![
+        plain("replay-old", old, &[Reject::Epoch]),
+        plain(
+            "replay-relabeled",
+            SensorRecord {
+                epoch: en.epoch,
+                run: en.slot,
+                seq: c,
+                ..old
+            },
+            &[Reject::Duplicate, Reject::Settled],
+        ),
+        plain(
+            "forged-next",
+            SensorRecord {
+                epoch: en.epoch,
+                run: en.slot,
+                seq: c + 1000,
+                pidfs: root,
+                ..old
+            },
+            &[Reject::BeyondCounter],
+        ),
+        plain(
+            "forged-run",
+            SensorRecord {
+                epoch: en.epoch,
+                run: 777,
+                seq: 1,
+                ..old
+            },
+            &[Reject::UnknownRun],
+        ),
+        Forged {
+            name: "forged-helper",
+            bytes: hbytes,
+            record: helper,
+            reasons: &[Reject::BeyondCounter],
+        },
+    ]
+}
+
+/// C5: five rejections, each injected record paired with one of its own,
+/// matched on run, sequence number, kind and epoch, for its reason.
+#[track_caller]
+fn paired(j: &Journal, injected: &[Forged]) {
+    assert_eq!(j.rejects.len(), injected.len(), "rejections");
+    let mut used = vec![false; j.rejects.len()];
+    for f in injected {
+        let r = &f.record;
+        let hit = j.rejects.iter().enumerate().position(|(i, (why, x))| {
+            !used[i]
+                && f.reasons.contains(why)
+                && x.run == r.run
+                && x.seq == r.seq
+                && x.kind == r.kind
+                && x.epoch == r.epoch
+        });
+        let i = hit
+            .unwrap_or_else(|| panic!("{} has no rejection of its own ({:?})", f.name, f.reasons));
+        used[i] = true;
+    }
+}
+
+// ---- two runs at once ----
+
+/// Run A violates (a widened write) while run B, open beside it, makes
+/// only permitted effects: A is responded to; B's cgroup is never frozen,
+/// its root lives through A's response and exits 0 by itself, and B reads
+/// clean.
+fn two_runs() {
+    let s = Setup::new("two");
+    let _svc = start(&s, false);
+    let fb = Fx::new("twob");
+    let rcv = Receivers::new();
+    let lb = launch(&s, &fb, Act::Clean, Widen::None, Permit::None);
+    let fa = Fx::new("twoa");
+    // The witness, armed before A exists: the kernel notifies B's
+    // `cgroup.events` on each change of its `frozen` or `populated`, so a
+    // freeze and thaw of B, however short, leaves events here.
+    let witness = Events::watch(&fb.w.join("cgroup.events"));
+    let la = launch(&s, &fa, Act::FileWrite, Widen::File, Permit::None);
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut frozen = Vec::new();
+    while !s.responded(la.enrolled.run) {
+        let ev = std::fs::read_to_string(fb.w.join("cgroup.events")).unwrap_or_default();
+        if !ev.lines().any(|l| l == "frozen 0") {
+            frozen.push(ev);
+        }
+        assert!(
+            Instant::now() < end,
+            "no response to A:\n{}",
+            s.status_log()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let ino = std::fs::metadata(&fa.target).expect("target").ino();
+    violated(
+        &s,
+        &la,
+        &Want {
+            rule: "file.write",
+            kind: K_VFS_WRITE,
+            object: Some((sb_of(&fa.target), ino)),
+            pidfs: la.root_pidfs,
+            least: 1,
+        },
+        &[],
+    );
+    let ev = std::fs::read_to_string(fb.w.join("cgroup.events")).unwrap_or_default();
+    assert!(
+        ev.lines().any(|l| l == "frozen 0"),
+        "B frozen after A's response: {ev}"
+    );
+    assert!(frozen.is_empty(), "B was seen frozen: {frozen:?}");
+    assert_eq!(
+        witness.count(),
+        0,
+        "B's cgroup.events changed while A was responded to (a freeze and thaw, or a task of B ended)"
+    );
+    assert!(
+        reap(lb.root, Duration::from_millis(1)) == "alive",
+        "B's root ended during A's response"
+    );
+    let run_b = lb.enrolled.run;
+    lb.finish_clean(&fb);
+    let (ok, _) = rcv.drain();
+    assert_eq!(ok.len(), 1, "B's datagram");
+    reads_clean(&s, run_b);
+}

@@ -254,7 +254,8 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   empty `bpf_loop` of 20,000 iterations in the second stage of run tasks
 ///   (`SENSOR_SLOW_STAGE2=20000`) into `out/sensor_slow_stage2.bpf.o`; and
 ///   `tests/bpf/inject.bpf.c`, which puts a record of the test's choosing
-///   into a sensor's ring, into `out/inject.bpf.o`;
+///   into a sensor's ring, into `out/inject.bpf.o` (also used by
+///   `tests/guest_controls.rs`, bn-flf6);
 /// - for `tests/guest_effects.rs`, three planted sensors: one that names a
 ///   splice's or copy's destination as its source
 ///   (`SENSOR_PLANT_DEST_ONLY`) into `out/sensor_dest_only.bpf.o`, one
@@ -285,7 +286,8 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
 ///   `out/sensor_dio1.bpf.o`; and one that can hand over one completion
 ///   at a time and holds each (`DIO_DONE_ENTRIES=1`, `SENSOR_DIO_HOLD`)
 ///   into `out/sensor_dio_done1.bpf.o`;
-/// - for `tests/guest_guard.rs` (bn-37h7): a sensor whose guard programs
+/// - for `tests/guest_guard.rs` (bn-37h7), and for the cgroup widening of
+///   `tests/guest_controls.rs` (bn-flf6): a sensor whose guard programs
 ///   attach and refuse nothing (`SENSOR_PLANT_NO_GUARD`) into
 ///   `out/sensor_no_guard.bpf.o`;
 /// - for `tests/guest_observed.rs` (bn-1yt3):
