@@ -31,8 +31,10 @@ include <tunables/global>
 # configuration's directory, state_dir, status_dir and runtime_dir; these
 # are the packaged defaults). A run under --profile observed-native
 # (playpen//observed below) may not touch them. Change them here when
-# observer.conf names others.
-@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen
+# observer.conf names others. The runtime directory is the service's own,
+# /run/playpen/observer, not all of /run/playpen: inside a run's root,
+# /run/playpen holds the run's pass broker socket (bn-285i).
+@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen/observer
 
 profile playpen @{playpen} flags=(attach_disconnected) {
   all,

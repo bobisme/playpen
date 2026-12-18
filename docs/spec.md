@@ -1565,7 +1565,30 @@ A refusal that the broker makes itself (not hallpass) has `"source":
 | `pass-unreadable` | a re-read could not read or validate the pass; for the rest of the run |
 | `pass-moved` | the pass's path no longer leads to the directory playpen opened |
 | `state-moved` | the state directory's path no longer leads to the directory playpen opened |
-| `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop`, a failed private terminal) |
+| `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop`, a failed private terminal); under `--profile observed-native` also when the observer service ends the run |
+| `ledger-line-too-long` | under `--profile observed-native` only: the ledger line hallpass would write for the request could be longer than `limits.max_ledger_line_bytes` (4096), the most of a write the observer reads whole; nothing was recorded |
+| `outside-start-pass` | under `--profile observed-native` only: the pass as playpen verified it at the start does not allow a target of the request (or requires a target the request lacks), although the pass as it is now may; nothing was recorded |
+
+Under `--profile observed-native` the broker is the run's registered helper
+(bn-285i; plan §14.29). The observer judges each of its ledger writes from
+the line written, against the pass as it was at the start, and only from a
+line it captured whole; so the broker refuses what it could not judge, as
+the last two codes say. Once the observer revokes the run's broker
+authority (its response to a violation), the kernel refuses the broker's
+writes in the ledger's directory: a spend then fails with hallpass's error
+for a ledger it could not write (`recording: not-recorded`), and the
+broker, told by playpen, refuses later spends with `stopping`. The kernel
+refuses writes, not truncation: a revoked broker can still cut the ledger
+back (hallpass rolls a refused write back to the length it had), and
+neither a store through a shared mapping of the ledger, a write through a
+hard link of it in another directory, nor a file renamed into the
+directory is captured or refused. The observer relies on the broker, which
+uses none of these but the rollback, being trusted (plan §14.29). The
+response's journal says `revoke status=confirmed` only once the kernel has
+matched one of the broker's writes to the ledger's directory; before that,
+`status=unknown reason=ledger-unmatched`. playpen holds the broker stopped
+(`SIGSTOP`) while the observer registers its threads, and continues it
+before the command starts.
 
 Between two re-reads, hallpass still reads the pass again under its lock on
 every spend. So a revoked or expired pass is refused at once, with the code
@@ -1578,7 +1601,8 @@ of hallpass.
   operations), `file` (the pass as playpen verified it), `state_directory`,
   `recheck_ms`, and `limits`: `max_line_bytes`, `max_connections`,
   `default_lock_timeout_ms`, `max_lock_timeout_ms`, `max_batch_units`
-  (1024) and `max_targets`.
+  (1024), `max_targets` and `max_ledger_line_bytes` (4096 under
+  `--profile observed-native`, null otherwise).
 - `pass` (no fields). The broker reads the pass now, through the directory
   playpen opened. Reply: `file`, `text` (the exact bytes, as a string; parse
   it with `hallpass::Pass::parse`), `digest` (`sha256:` of those bytes),

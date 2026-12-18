@@ -141,8 +141,9 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use playpen::observer::admission::{self, EnrollFds, Reply};
-use playpen::observer::collect::{K_SK_RELEASE, SensorRecord};
+use playpen::observer::collect::{self, K_SK_RELEASE, R_PERMITTED, SensorRecord};
 use playpen::observer::journal::{self, Kind, RunId};
+use playpen::observer::judge;
 use playpen::observer::load::PIN_DIR;
 use playpen::observer::policy::{self, PolicyDoc};
 use playpen::observer::respond::{self, Forcing, OnStop, Procedure};
@@ -171,6 +172,13 @@ static NO_BACKSTOP_OBJECT: &[u8] =
 static NO_MOVE_OBJECT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/sensor_no_cgroup_attach.bpf.o"));
 
+/// The sensor whose helper threads' calls get no `vfs_write` session, as
+/// when the tracer skips a task with no return stack
+/// (`SENSOR_TEST_HELPER_NO_SESSION`, build/sensor.rs; review th-3jwom3 of
+/// bn-285i): the planted service `helpernosession` loads it.
+static HELPER_NO_SESSION_OBJECT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sensor_helper_no_session.bpf.o"));
+
 const PLAYPEN: &str = env!("CARGO_BIN_EXE_playpen");
 const SERVICE_UID: u32 = 990;
 const SERVICE_GID: u32 = 991;
@@ -189,7 +197,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 56] = [
+const CASES: [(&str, Case); 63] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -411,6 +419,34 @@ const CASES: [(&str, Case); 56] = [
         "memfd_a_creation_outside_memfd_create_gets_no_record",
         memfd_gate_case,
     ),
+    (
+        "broker_a_spend_on_the_longest_target_is_judged_whole_and_reads_clean",
+        broker_spend_case,
+    ),
+    (
+        "broker_a_helper_write_longer_than_the_capture_leaves_every_open_run_incomplete",
+        helper_unreadable_case,
+    ),
+    (
+        "broker_a_revoked_helper_is_refused_its_next_write",
+        helper_revoked_case,
+    ),
+    (
+        "broker_a_helper_write_after_the_runs_last_task_is_the_runs",
+        helper_after_root_case,
+    ),
+    (
+        "broker_a_helper_write_no_session_records_leaves_its_run_incomplete",
+        helper_no_session_case,
+    ),
+    (
+        "broker_a_thread_made_during_registration_is_marked",
+        helper_clone_race_case,
+    ),
+    (
+        "broker_a_spend_on_btrfs_is_seen_and_revoked",
+        helper_btrfs_case,
+    ),
 ];
 
 /// The planted services of bn-314v (see [`planted_service`]): the sensor
@@ -488,6 +524,11 @@ fn planted_service(args: &[String]) -> ! {
             object = NO_MOVE_OBJECT;
             Procedure::SERVICE
         }
+        // The same test sensor: its `slowclone` hook (review F2 of bn-285i).
+        Some("helpernosession" | "helperslow") => {
+            object = HELPER_NO_SESSION_OBJECT;
+            Procedure::SERVICE
+        }
         Some("nostop-nomove") => {
             object = NO_MOVE_OBJECT;
             Procedure {
@@ -533,14 +574,14 @@ fn planted_service(args: &[String]) -> ! {
         },
         _ => {
             eprintln!(
-                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove|nomapwrite|nomapread|mapnone|privateowned|nofailclosed|anonallowed|latepolicy|latepolicy-nofailclosed CONFIG"
+                "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove|helpernosession|helperslow|nomapwrite|nomapread|mapnone|privateowned|nofailclosed|anonallowed|latepolicy|latepolicy-nofailclosed CONFIG"
             );
             std::process::exit(2);
         }
     };
     let Some(config) = args.get(2) else {
         eprintln!(
-            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove|nomapwrite|nomapread|mapnone|privateowned|nofailclosed|anonallowed|latepolicy|latepolicy-nofailclosed CONFIG"
+            "usage: --planted-service nostop|again|nobudget|nodrain|unmarked|vsurvive|norelease|nobackstop|nomove|nostop-nomove|helpernosession|helperslow|nomapwrite|nomapread|mapnone|privateowned|nofailclosed|anonallowed|latepolicy|latepolicy-nofailclosed CONFIG"
         );
         std::process::exit(2);
     };
@@ -573,6 +614,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("--memfd") {
         memfd_mode(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("--spend") {
+        spend_mode(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("--net") {
         net(&args[1..]);
@@ -886,8 +930,7 @@ fn apparmor() -> bool {
 fn load_profile() {
     let text = std::fs::read_to_string("/etc/guest/apparmor/playpen").expect("the profile");
     let from_bin = "@{playpen} = /usr/local/bin/playpen\n";
-    let from_dirs =
-        "@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen\n";
+    let from_dirs = "@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen/observer\n";
     assert!(
         text.contains(from_bin) && text.contains(from_dirs),
         "{text}"
@@ -1217,6 +1260,9 @@ struct Io {
     fd3: Option<OwnedFd>,
     /// More environment.
     env: Vec<(&'static str, &'static str)>,
+    /// The run has a network (its approval from `--pass` in `ARGS`): no
+    /// `--no-network`.
+    network: bool,
 }
 
 /// Spawns `playpen run --profile observed-native --observer-config CONFIG
@@ -1234,7 +1280,7 @@ fn launch(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Path) ->
     let mut cmd = Command::new(PLAYPEN);
     cmd.args(["run", "--profile", "observed-native", "--observer-config"])
         .arg(config)
-        .arg("--no-network")
+        .args((!io.network).then_some("--no-network"))
         .args(args)
         .arg("--")
         .args(command)
@@ -2018,6 +2064,7 @@ fn enroll_root_as(s: &Setup, uid: u32, root_fd: &OwnedFd, cg: &str) -> String {
                     freeze: freeze.as_fd(),
                     kill: kill.as_fd(),
                     policy: memfd.as_fd(),
+                    helper: None,
                 },
             );
             let line = match r {
@@ -8122,6 +8169,1233 @@ fn memfd_gate_case() {
             assert!(
                 on_anon >= 1,
                 "{name}: the plant wrote no record of the page"
+            );
+        }
+    }
+}
+
+// ---- the pass broker as the run's helper (bn-285i) ----
+
+/// `guest-observed-helper --spend REQUEST...`, the command of a broker run:
+/// sends each request line on a connection of its own to the broker
+/// (`PLAYPEN_PASS_BROKER`) and prints the reply line.
+fn spend_mode(requests: &[String]) -> ! {
+    use std::io::BufRead as _;
+    let path = std::env::var_os("PLAYPEN_PASS_BROKER").unwrap_or_default();
+    for r in requests {
+        let Ok(stream) = UnixStream::connect(&path) else {
+            println!("{{\"result\":\"no-connection\"}}");
+            continue;
+        };
+        let mut w = &stream;
+        if writeln!(w, "{r}").is_err() {
+            println!("{{\"result\":\"no-send\"}}");
+            continue;
+        }
+        let mut line = String::new();
+        let _ = std::io::BufReader::new(&stream).read_line(&mut line);
+        print!("{line}");
+    }
+    let _ = io::stdout().flush();
+    std::process::exit(0);
+}
+
+/// The longest host name hallpass takes: 253 characters.
+fn longest_name() -> String {
+    format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(61)
+    )
+}
+
+/// The longest target hallpass writes in a ledger line: an IPv6 address
+/// of eight four-digit groups, port 65535.
+const LONGEST: &str = "[2a0f:ffff:ffff:ffff:ffff:ffff:ffff:fffe]:65535/tcp";
+
+/// A broker run's files: the pass in a directory of the operator's own
+/// (mode 0700), and the hallpass state home.
+struct BrokerFiles {
+    pass: PathBuf,
+    state_home: PathBuf,
+}
+
+impl BrokerFiles {
+    fn ledger(&self) -> PathBuf {
+        PathBuf::from(format!("{}.ledger", self.pass.display()))
+    }
+
+    fn ledger_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(self.ledger())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Brings up the guest's network once, as `tests/guest_tamper.rs` does:
+/// the dummy and tun modules, an uplink with 192.0.2.10/24 and a default
+/// route via 192.0.2.1, so that pasta has a host network to copy.
+fn net_up() {
+    static UP: std::sync::Once = std::sync::Once::new();
+    UP.call_once(|| {
+        let order = std::fs::read_to_string("/etc/guest/netmod/order").expect("the module order");
+        for m in order.lines() {
+            let f = std::fs::File::open(format!("/etc/guest/netmod/{m}.ko")).expect("a module");
+            // SAFETY: finit_module on a live descriptor with an empty
+            // parameter string.
+            let r =
+                unsafe { libc::syscall(libc::SYS_finit_module, f.as_raw_fd(), c"".as_ptr(), 0) };
+            let e = io::Error::last_os_error();
+            assert!(
+                r == 0 || e.raw_os_error() == Some(libc::EEXIST),
+                "load {m}: {e}"
+            );
+        }
+        // The mode udev gives the node on a host; the guest has no udev.
+        std::fs::set_permissions("/dev/net/tun", std::fs::Permissions::from_mode(0o666))
+            .expect("chmod /dev/net/tun");
+        for args in [
+            &["link", "set", "lo", "up"][..],
+            &["link", "add", "uplink0", "type", "dummy"],
+            &["addr", "add", "192.0.2.10/24", "dev", "uplink0"],
+            &["link", "set", "uplink0", "up"],
+            &["route", "add", "default", "via", "192.0.2.1"],
+        ] {
+            let out = Command::new("/usr/bin/ip").args(args).output().expect("ip");
+            assert!(
+                out.status.success(),
+                "ip {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    });
+}
+
+/// The pass of a broker run: the longest target (with the longest name)
+/// and `web`, 192.0.2.1:443/tcp, which the run's network uses.
+fn broker_files(s: &Setup, name: &str) -> BrokerFiles {
+    let dir = s.dir.join("pass");
+    make_dir(&dir, OPERATOR, 0o700);
+    let state_home = s.dir.join("state-home");
+    make_dir(&state_home, OPERATOR, 0o700);
+    let now = time::OffsetDateTime::now_utc();
+    let stamp = |h: i64| {
+        (now + time::Duration::hours(h))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("a time")
+    };
+    let text = format!(
+        "format = 1\nid = \"bn285i-{name}\"\nname = \"Broker\"\n\n[approval]\nowner = \"Pat Owner\"\nreference = \"r\"\noperator = \"Sam\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n[[destination]]\nlabel = \"{}\"\naddress = \"2a0f:ffff:ffff:ffff:ffff:ffff:ffff:fffe\"\nprotocol = \"tcp\"\nports = 65535\nnames = [\"{}\"]\n\n[[destination]]\nlabel = \"web\"\naddress = \"192.0.2.1\"\nprotocol = \"tcp\"\nports = 443\n\n[ceilings]\ncalls = 100000\n",
+        stamp(-1),
+        stamp(2),
+        "l".repeat(64),
+        longest_name(),
+    );
+    let pass = dir.join("test.pass.toml");
+    write(pass.to_str().expect("path"), &text);
+    chown(pass.to_str().expect("path"), OPERATOR, OPERATOR);
+    std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    BrokerFiles { pass, state_home }
+}
+
+/// Runs `guest-observed-helper --spend REQUESTS` with the pass broker
+/// under `s`'s service: playpen's exit, the report and the replies.
+fn broker_run(
+    s: &Setup,
+    name: &str,
+    files: &BrokerFiles,
+    requests: &[String],
+) -> (i32, serde_json::Value, Vec<serde_json::Value>) {
+    let rep = s.op().join(format!("{name}.json"));
+    let out = s.dir.join(format!("{name}.stdout"));
+    let err = s.dir.join(format!("{name}.stderr"));
+    let state: &'static str = Box::leak(
+        files
+            .state_home
+            .to_str()
+            .expect("path")
+            .to_owned()
+            .into_boxed_str(),
+    );
+    let mut command = vec![HELPER, "--spend"];
+    command.extend(requests.iter().map(String::as_str));
+    let mut c = launch(
+        &s.config,
+        &[
+            "--report",
+            rep.to_str().expect("path"),
+            "--pass",
+            files.pass.to_str().expect("path"),
+            "--only",
+            "web",
+            "--pass-broker",
+        ],
+        &command,
+        Io {
+            stdout_file: Some(out.clone()),
+            env: vec![("XDG_STATE_HOME", state)],
+            network: true,
+            ..Io::default()
+        },
+        &err,
+    );
+    let code = wait(&mut c, Duration::from_secs(120));
+    show(&format!(
+        "{name}: playpen exit {code}; stderr:\n{}",
+        std::fs::read_to_string(&err).unwrap_or_default()
+    ));
+    let replies = std::fs::read_to_string(&out)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("a reply {l:?}: {e}")))
+        .collect();
+    (code, report(&rep), replies)
+}
+
+/// The helper writes of a run's journal: the record and the bytes it
+/// captured.
+fn helper_writes(scan: &journal::Scan) -> Vec<(SensorRecord, Vec<u8>)> {
+    scan.records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| {
+            let e = SensorRecord::decode(&r.payload).ok()?;
+            (e.kind == collect::K_HELPER_WRITE).then(|| {
+                let n = usize::try_from(e.a2).unwrap_or(0).min(collect::HELPER_CAP);
+                (
+                    e,
+                    r.payload[collect::RECORD_LEN..collect::RECORD_LEN + n].to_vec(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// bn-285i, the positive: under observed-native the pass broker is the
+/// run's registered helper. A debit on the longest target hallpass writes,
+/// with the longest name, reference and note, and a plain one on `web`,
+/// are allowed and recorded; each ledger write is in the run's journal,
+/// captured whole, and the longest line's target and name are read from
+/// it as the ledger holds them; the run reads clean. The broker refuses a
+/// batch whose line could not be read whole (64 units), and a target the
+/// pass does not list, and records nothing for either.
+fn broker_spend_case() {
+    net_up();
+    let s = Setup::new("broker");
+    let svc = start(&s);
+    let files = broker_files(&s, "spend");
+    let reference = "\\".repeat(128);
+    let note: String = std::iter::repeat_n('\u{10348}', 500).collect();
+    let target = format!("{LONGEST}@{}", longest_name());
+    let units: Vec<serde_json::Value> = (0..64)
+        .map(|i| serde_json::json!({"caller_ref": format!("u{i:03}{}", "x".repeat(100)), "to": target}))
+        .collect();
+    let requests = vec![
+        serde_json::json!({"op": "referenced-spend", "charges": [{"counter": "calls", "n": 1}], "to": target, "caller_ref": reference, "note": note}).to_string(),
+        serde_json::json!({"op": "block-spend", "counter": "calls", "to": "192.0.2.1:443/tcp"}).to_string(),
+        serde_json::json!({"op": "spend-batch", "counter": "calls", "units": units}).to_string(),
+        serde_json::json!({"op": "block-spend", "counter": "calls", "to": "192.0.2.2:443/tcp"}).to_string(),
+        serde_json::json!({"op": "hello"}).to_string(),
+    ];
+    let (code, r, replies) = broker_run(&s, "spend", &files, &requests);
+    show(&format!("replies: {replies:#?}"));
+    assert_eq!(code, 0, "playpen's exit; service stderr: {}", svc.stderr());
+    let n = &r["native"];
+    if n["observer"]["verdict"] != "clean" {
+        explain(n);
+    }
+    assert_eq!(n["observer"]["verdict"], "clean", "{n}");
+    assert_eq!(replies.len(), 5, "{replies:#?}");
+    assert_eq!(replies[0]["result"], "allowed", "{}", replies[0]);
+    assert_eq!(replies[1]["result"], "allowed", "{}", replies[1]);
+    assert_eq!(replies[2]["result"], "refused", "{}", replies[2]);
+    assert_eq!(replies[2]["refusal"]["code"], "ledger-line-too-long");
+    assert_eq!(replies[3]["result"], "refused", "{}", replies[3]);
+    assert_eq!(
+        replies[4]["limits"]["max_ledger_line_bytes"],
+        collect::HELPER_CAP,
+        "{}",
+        replies[4]
+    );
+    // The ledger: its header and the two spends.
+    let lines = files.ledger_lines();
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    let longest = format!("{}\n", lines[1]);
+    show(&format!(
+        "bn-285i: the longest accepted line is {} bytes",
+        longest.len()
+    ));
+    assert!(longest.contains(LONGEST) && longest.contains(&longest_name()));
+    // Each write is the run's evidence, whole; the longest line is read
+    // as the ledger holds it, target and name.
+    let run = run_of(&r);
+    let scan = closed(&s, run);
+    let hw = helper_writes(&scan);
+    show(&format!(
+        "run {run}: helper writes (ret, captured): {:?}",
+        hw.iter().map(|(e, b)| (e.ret, b.len())).collect::<Vec<_>>()
+    ));
+    assert!(
+        !scan
+            .records
+            .iter()
+            .any(|r| r.kind == Kind::HelperUnreadable),
+        "a helper write was not read whole"
+    );
+    let whole = hw
+        .iter()
+        .find(|(_, b)| b.as_slice() == longest.as_bytes())
+        .unwrap_or_else(|| panic!("the longest line is not in the journal whole: {hw:?}"));
+    assert_eq!(whole.0.ret, i64::try_from(longest.len()).expect("len"));
+    let read = judge::Ledger::parse(&whole.1).expect("the line reads");
+    let judge::Ledger::Debits(debits) = read else {
+        panic!("not a debit: {read:?}")
+    };
+    assert_eq!(debits.len(), 1);
+    assert_eq!(debits[0].len(), 1);
+    assert_eq!(
+        debits[0][0].dest,
+        LONGEST
+            .trim_end_matches("/tcp")
+            .parse::<std::net::SocketAddr>()
+            .expect("addr")
+    );
+    assert_eq!(debits[0][0].name.as_deref(), Some(longest_name().as_str()));
+    assert!(
+        hw.iter()
+            .any(|(_, b)| b.as_slice() == format!("{}\n", lines[2]).as_bytes()),
+        "the second spend is not in the journal whole"
+    );
+    let v = s.verdict(run);
+    assert_eq!(
+        verdict_line(&v),
+        format!("VERDICT run={run} class=clean findings=0 reasons=-")
+    );
+}
+
+/// Forks a run root as [`cgroup_root`] does that, on `go`, ends at once,
+/// having written nothing a run is judged by.
+fn quiet_root() -> Party {
+    let (a_r, a_w) = pipe();
+    let (b_r, b_w) = pipe();
+    let pid = fork_into(true);
+    if pid == 0 {
+        drop(a_w);
+        drop(b_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR, OPERATOR).expect("become");
+            say(&b_w, "parked");
+            i32::from(line_of(&a_r) != "go")
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let p = Party {
+        pid,
+        from: b_r,
+        to: a_w,
+    };
+    assert_eq!(line_of(&p.from), "parked");
+    p
+}
+
+/// The test helper's `name NAME`: its thread's name (`PR_SET_NAME`), which
+/// the test sensor `helpernosession` reads; `ok` or the errno.
+fn helper_rename(name: &str) -> String {
+    let c = std::ffi::CString::new(name).expect("a name");
+    // SAFETY: PR_SET_NAME with a NUL-terminated name of at most 16 bytes.
+    let r = unsafe { libc::prctl(libc::PR_SET_NAME, c.as_ptr()) };
+    if r == 0 {
+        "ok".to_owned()
+    } else {
+        format!(
+            "errno {}",
+            io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        )
+    }
+}
+
+/// The test helper's `fail`: a write(2) to `helper.ledger` in `dir` through
+/// a descriptor opened only to read, which the kernel fails (`EBADF`)
+/// before its permission check; `errno E` or `ok N`.
+fn helper_failed_write(dir: &Path) -> String {
+    let path = dir.join("helper.ledger");
+    let made = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path);
+    drop(made);
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => return format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
+    };
+    let line = b"x\n";
+    // SAFETY: one write from a live buffer.
+    let r = unsafe { libc::write(file.as_raw_fd(), line.as_ptr().cast(), line.len()) };
+    if r < 0 {
+        format!(
+            "errno {}",
+            io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        )
+    } else {
+        format!("ok {r}")
+    }
+}
+
+/// Set by the test helper's `go`: its storm stops making threads, and each
+/// thread it made writes its line.
+static STORM_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The test helper's storm (review F2 of bn-285i): a thread named
+/// `slowclone`, whose every clone the test sensor `helperslow` holds about
+/// 40 ms in `task_alloc` after deciding its mark, makes threads one after
+/// another until `go` (at most 64); each waits for `go`, then writes one
+/// ledger header of 60 bytes to `helper.ledger` in `dir` in one write(2).
+/// Joined, it gives the number of those writes that succeeded.
+fn helper_storm(dir: &Path) -> std::thread::JoinHandle<usize> {
+    let dir = dir.to_owned();
+    std::thread::Builder::new()
+        .name("slowclone".to_owned())
+        .spawn(move || {
+            let mut kids = Vec::new();
+            while !STORM_GO.load(std::sync::atomic::Ordering::SeqCst) && kids.len() < 64 {
+                let dir = dir.clone();
+                kids.push(std::thread::spawn(move || {
+                    while !STORM_GO.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let line = format!(
+                        "{{\"hallpass_ledger\":1,\"pass_id\":\"{}\"}}\n",
+                        "y".repeat(60 - HEADER_BYTES)
+                    );
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .create(true)
+                        .open(dir.join("helper.ledger"))
+                        .is_ok_and(|f| {
+                            // SAFETY: one write from a live buffer.
+                            let r = unsafe {
+                                libc::write(f.as_raw_fd(), line.as_ptr().cast(), line.len())
+                            };
+                            r == 60
+                        })
+                }));
+            }
+            kids.into_iter()
+                .map(|k| usize::from(k.join().unwrap_or(false)))
+                .sum()
+        })
+        .expect("the storm thread")
+}
+
+/// The bytes of a ledger header with an empty pass ID, newline included.
+const HEADER_BYTES: usize = 35;
+
+/// The test helper's loop: on each `write N` from `cmds` it writes one
+/// ledger line of N bytes (a header, its pass ID padded) to `helper.ledger` in `dir`
+/// in one write(2), and says `ok N`, `errno E` or `open-errno E` on
+/// `replies`; anything else ends it.
+fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i32 {
+    let mut storm = storm.then(|| helper_storm(dir));
+    say(replies, "parked");
+    loop {
+        let cmd = line_of(cmds);
+        if cmd == "go" {
+            STORM_GO.store(true, std::sync::atomic::Ordering::SeqCst);
+            let n = storm
+                .take()
+                .map_or(0, |h| h.join().expect("the storm thread"));
+            say(replies, &format!("ok {n}"));
+            continue;
+        }
+        if let Some(name) = cmd.strip_prefix("name ") {
+            say(replies, &helper_rename(name));
+            continue;
+        }
+        if cmd == "fail" {
+            say(replies, &helper_failed_write(dir));
+            continue;
+        }
+        if cmd == "spend" {
+            // A plain spend: one charge, no target (34 bytes).
+            let line = b"{\"seq\":1,\"counter\":\"calls\",\"n\":1}\n";
+            let said = match std::fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(dir.join("helper.ledger"))
+            {
+                Ok(file) => {
+                    // SAFETY: one write from a live buffer.
+                    let r =
+                        unsafe { libc::write(file.as_raw_fd(), line.as_ptr().cast(), line.len()) };
+                    format!("ok {r}")
+                }
+                Err(e) => format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
+            };
+            say(replies, &said);
+            continue;
+        }
+        let Some(bytes) = cmd
+            .strip_prefix("write ")
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
+            return 0;
+        };
+        // A ledger's header line of `bytes` bytes, its pass ID padded.
+        let pad = bytes.saturating_sub(HEADER_BYTES);
+        let line = format!(
+            "{{\"hallpass_ledger\":1,\"pass_id\":\"{}\"}}\n",
+            "x".repeat(pad)
+        )
+        .into_bytes();
+        assert_eq!(line.len(), bytes, "a header of {bytes} bytes");
+        let said = match std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(dir.join("helper.ledger"))
+        {
+            Ok(file) => {
+                // SAFETY: one write from a live buffer.
+                let r = unsafe { libc::write(file.as_raw_fd(), line.as_ptr().cast(), bytes) };
+                if r < 0 {
+                    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    format!("errno {errno}")
+                } else {
+                    format!("ok {r}")
+                }
+            }
+            Err(e) => format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
+        };
+        say(replies, &said);
+    }
+}
+
+/// In the operator's process: forks the test helper, its child as the
+/// broker is the launcher's, and sends `ENROLL … helper` for the root
+/// `root_raw` in `cg` with the ledger's directory `dir`; the reply line.
+fn enroll_helper_frame(
+    sock: &Path,
+    root_raw: i32,
+    cg: &str,
+    dir: &Path,
+    (cmds, replies): (&OwnedFd, &OwnedFd),
+    how: HelperHow,
+) -> String {
+    become_user(OPERATOR, OPERATOR).expect("become");
+    // SAFETY: single-threaded; the child ends with _exit.
+    let helper_pid = unsafe { libc::fork() };
+    assert!(helper_pid >= 0, "fork");
+    if helper_pid == 0 {
+        let code =
+            std::panic::catch_unwind(|| helper_loop(cmds, replies, dir, how.storm)).unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    let helper = pidfd_open(helper_pid);
+    if how.storm {
+        // The storm is making threads before the enrollment.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let netns = std::fs::metadata("/proc/self/ns/net").expect("netns").ino();
+    // The directory named as the launcher names it (review F1 of bn-285i).
+    let ident = playpen::pass::PassDir::open(&dir.join("helper.pass"))
+        .expect("the ledger's directory")
+        .identity()
+        .expect("its identity");
+    let doc = PolicyDoc::new(
+        Vec::new(),
+        netns,
+        &playpen::approval::Approval::new(Vec::new(), None),
+    )
+    .with_broker(judge::Spend::default(), ident);
+    let text = doc.encode();
+    let memfd = playpen::observed::sealed(text.as_bytes()).expect("memfd");
+    let open = |path: &str, flags: i32| {
+        let c = std::ffi::CString::new(path).expect("path");
+        // SAFETY: open with a NUL-terminated path; checked.
+        let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) };
+        assert!(fd >= 0, "open {path}: {}", io::Error::last_os_error());
+        // SAFETY: a new descriptor.
+        unsafe { OwnedFd::from_raw_fd(fd) }
+    };
+    let cgdir = open(cg, libc::O_PATH | libc::O_DIRECTORY);
+    let freeze = open(&format!("{cg}/cgroup.freeze"), libc::O_WRONLY);
+    let kill = open(&format!("{cg}/cgroup.kill"), libc::O_WRONLY);
+    let stream = UnixStream::connect(sock).expect("connect");
+    // SAFETY: the root's pidfd, inherited across fork.
+    let root = unsafe { std::os::fd::BorrowedFd::borrow_raw(root_raw) };
+    // As the launcher does: the helper in a group stop while it is
+    // registered (review F2 of bn-285i).
+    let _stopped = how
+        .stop
+        .then(|| playpen::observed::HelperStop::new(helper.as_fd()).expect("stop the helper"));
+    let reply = admission::enroll(
+        &stream,
+        "helper",
+        &policy::digest(text.as_bytes()),
+        EnrollFds {
+            root,
+            cgroup: cgdir.as_fd(),
+            freeze: freeze.as_fd(),
+            kill: kill.as_fd(),
+            policy: memfd.as_fd(),
+            helper: Some(helper.as_fd()),
+        },
+    );
+    match reply {
+        Ok(Reply::Enrolled { run, .. }) => format!("enrolled {run}"),
+        other => format!("not {other:?}"),
+    }
+}
+
+/// How [`enroll_helper_frame`] enrolls its test helper.
+#[derive(Clone, Copy)]
+struct HelperHow {
+    /// Held in a group stop for the enrollment, as the launcher holds the
+    /// broker.
+    stop: bool,
+    /// Making threads ([`helper_storm`]) from before the enrollment.
+    storm: bool,
+}
+
+/// [`enroll_root`], with a test helper registered as the run's helper:
+/// the operator's process forks it (as the launcher forks the broker),
+/// with the ledger's directory `dir`, then enrolls. The reply and the
+/// helper, which stays once the operator's process has ended.
+fn enroll_with_helper(setup: &Setup, root_fd: &OwnedFd, cg: &str, dir: &Path) -> (String, Party) {
+    enroll_with_helper_how(
+        setup,
+        root_fd,
+        cg,
+        dir,
+        HelperHow {
+            stop: true,
+            storm: false,
+        },
+    )
+}
+
+/// [`enroll_with_helper`], enrolled `how`.
+fn enroll_with_helper_how(
+    setup: &Setup,
+    root_fd: &OwnedFd,
+    cg: &str,
+    dir: &Path,
+    how: HelperHow,
+) -> (String, Party) {
+    let (reply_r, reply_w) = pipe();
+    // The helper's lines go through the test's own pipes.
+    let (cmd_r, cmd_w) = pipe();
+    let (said_r, said_w) = pipe();
+    let sock = setup.operator_socket_of(OPERATOR);
+    let root_raw = root_fd.as_raw_fd();
+    // SAFETY: the test is single-threaded; the child ends with _exit.
+    let op = unsafe { libc::fork() };
+    assert!(op >= 0, "fork");
+    if op == 0 {
+        drop(reply_r);
+        drop(cmd_w);
+        drop(said_r);
+        let code = std::panic::catch_unwind(|| {
+            let line = enroll_helper_frame(&sock, root_raw, cg, dir, (&cmd_r, &said_w), how);
+            say(&reply_w, &line);
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child without the parent's destructors.
+        unsafe { libc::_exit(code) };
+    }
+    drop(reply_w);
+    drop(cmd_r);
+    drop(said_w);
+    let reply = line_of(&reply_r);
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(op, std::ptr::null_mut(), 0) };
+    let helper = Party {
+        pid: 0,
+        from: said_r,
+        to: cmd_w,
+    };
+    assert_eq!(
+        line_of(&helper.from),
+        "parked",
+        "the helper; enroll: {reply}"
+    );
+    (reply, helper)
+}
+
+/// The run id of an `enrolled <run>` reply.
+fn enrolled_run(reply: &str) -> RunId {
+    let id = reply
+        .strip_prefix("enrolled ")
+        .unwrap_or_else(|| panic!("not enrolled: {reply}"));
+    RunId(u64::from_str_radix(id, 16).expect("a run id"))
+}
+
+/// A directory of the operator's for a test helper's ledger.
+fn helper_dir(s: &Setup) -> PathBuf {
+    let dir = s.dir.join("ledger");
+    make_dir(&dir, OPERATOR, 0o700);
+    dir
+}
+
+/// Waits until `run`'s verdict file is there; its `VERDICT` line.
+fn verdict_of_run(s: &Setup, run: RunId) -> String {
+    let path = admission::verdict_path(&s.state.join("reports"), run);
+    let end = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(
+            Instant::now() < end,
+            "no verdict for run {run}; status log:\n{}",
+            s.status_log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    verdict_line(&s.verdict(run)).to_owned()
+}
+
+/// bn-285i: a registered helper's write longer than the capture (4096
+/// bytes) cannot be read whole, so it is `HELPER-UNREADABLE` and every
+/// open run reads incomplete: the helper's run and a second run that has
+/// none. The control: the same with a whole line of 100 bytes, both runs
+/// clean.
+fn helper_unreadable_case() {
+    helper_write_runs("hshort", 100, false);
+    helper_write_runs("hlong", collect::HELPER_CAP + 904, true);
+}
+
+/// The two runs of [`helper_unreadable_case`]: A's helper writes one line
+/// of `bytes` while A and B are open, which is `unreadable` or not.
+fn helper_write_runs(name: &str, bytes: usize, unreadable: bool) {
+    let setup = Setup::new(name);
+    let svc = start(&setup);
+    let (cga, cgb) = (
+        format!("/sys/fs/cgroup/obs-{name}-a"),
+        format!("/sys/fs/cgroup/obs-{name}-b"),
+    );
+    operator_cgroup(&cga);
+    operator_cgroup(&cgb);
+    let (root_a, root_b) = (quiet_root(), quiet_root());
+    for (p, cg) in [(&root_a, &cga), (&root_b, &cgb)] {
+        std::fs::write(format!("{cg}/cgroup.procs"), p.pid.to_string())
+            .expect("move the root into its cgroup");
+    }
+    let (fd_a, fd_b) = (pidfd_open(root_a.pid), pidfd_open(root_b.pid));
+    let dir = helper_dir(&setup);
+    let (reply, helper) = enroll_with_helper(&setup, &fd_a, &cga, &dir);
+    let run_a = enrolled_run(&reply);
+    let run_b = enrolled_run(&enroll_root(&setup, &fd_b, &cgb));
+    say(&helper.to, &format!("write {bytes}"));
+    assert_eq!(
+        line_of(&helper.from),
+        format!("ok {bytes}"),
+        "the helper's write"
+    );
+    // The write reaches the journal before the runs end.
+    std::thread::sleep(Duration::from_millis(300));
+    say(&helper.to, "end");
+    for p in [&root_a, &root_b] {
+        say(&p.to, "go");
+        // SAFETY: reaping our own child.
+        unsafe { libc::waitpid(p.pid, std::ptr::null_mut(), 0) };
+    }
+    let verdicts = [verdict_of_run(&setup, run_a), verdict_of_run(&setup, run_b)];
+    let (scan_a, scan_b) = (closed(&setup, run_a), closed(&setup, run_b));
+    let count = |sc: &journal::Scan| {
+        sc.records
+            .iter()
+            .filter(|r| r.kind == Kind::HelperUnreadable)
+            .count()
+    };
+    let written = helper_writes(&scan_a);
+    show(&format!(
+        "{name}: write {bytes}; verdicts {verdicts:?}; unreadable A {} B {}; helper writes in A {:?}",
+        count(&scan_a),
+        count(&scan_b),
+        written
+            .iter()
+            .map(|(e, c)| (e.ret, c.len()))
+            .collect::<Vec<_>>()
+    ));
+    assert_eq!(written.len(), 1, "the helper's write is the run's evidence");
+    assert_eq!(written[0].0.ret, i64::try_from(bytes).expect("bytes"));
+    let want = usize::from(unreadable);
+    assert_eq!(
+        (count(&scan_a), count(&scan_b)),
+        (want, want),
+        "every open run"
+    );
+    for (run, v) in [run_a, run_b].into_iter().zip(&verdicts) {
+        if unreadable {
+            assert!(
+                v.starts_with(&format!("VERDICT run={run} class=incomplete "))
+                    && v.contains("helper-unreadable"),
+                "{v}; service: {}",
+                svc.stderr()
+            );
+        } else {
+            assert_eq!(
+                v,
+                &format!("VERDICT run={run} class=clean findings=0 reasons=-"),
+                "service: {}",
+                svc.stderr()
+            );
+        }
+    }
+    if !unreadable {
+        assert_eq!(written[0].1.len(), bytes, "captured whole");
+    }
+}
+
+/// bn-285i: revocation reaches the helper before its next write. A run
+/// with a registered helper, whose write before is captured (the
+/// control), violates; the response's first step revokes the helper in
+/// the sensor (`revoke status=confirmed … brokers=1`), and the helper's
+/// next write in its ledger's directory is refused (`EPERM`), the file
+/// unchanged.
+fn helper_revoked_case() {
+    let s = Setup::new("revoke");
+    let svc = start(&s);
+    let cg = "/sys/fs/cgroup/obs-revoke";
+    operator_cgroup(cg);
+    let target = s.dir.join("forbidden");
+    write(target.to_str().expect("path"), "");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let root = violating_root(&target);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let fd = pidfd_open(root.pid);
+    let dir = helper_dir(&s);
+    let (reply, helper) = enroll_with_helper(&s, &fd, cg, &dir);
+    let run = enrolled_run(&reply);
+    say(&helper.to, "write 50");
+    assert_eq!(
+        line_of(&helper.from),
+        "ok 50",
+        "the control: before the revocation"
+    );
+    say(&root.to, "go");
+    assert_eq!(line_of(&root.from), "wrote");
+    // The response ends the root; wait for it.
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+    let end = Instant::now() + Duration::from_secs(30);
+    while !s
+        .status_log()
+        .lines()
+        .any(|l| l.starts_with(&format!("RESPOND admitted={run} ")))
+    {
+        assert!(
+            Instant::now() < end,
+            "no RESPOND for run {run}:\n{}",
+            s.status_log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let before = std::fs::metadata(dir.join("helper.ledger"))
+        .expect("ledger")
+        .len();
+    say(&helper.to, "write 50");
+    let after_revoke = line_of(&helper.from);
+    say(&helper.to, "end");
+    let after = std::fs::metadata(dir.join("helper.ledger"))
+        .expect("ledger")
+        .len();
+    let steps = journaled_response(&s, run);
+    show(&format!(
+        "revoke: the helper's write after the response: {after_revoke}; ledger {before} -> {after} bytes; steps {steps:#?}"
+    ));
+    has_step(
+        &steps,
+        "revoke status=confirmed scope=registered-brokers brokers=1 actuator=sensor ",
+    );
+    assert_eq!(
+        after_revoke,
+        format!("errno {}", libc::EPERM),
+        "service: {}",
+        svc.stderr()
+    );
+    assert_eq!(before, after, "the refused write changed the ledger");
+    let v = verdict_of_run(&s, run);
+    assert!(v.contains("class=violated"), "{v}");
+}
+
+/// One run with a registered test helper under `svc`: the helper writes a
+/// ledger line of `bytes` (`write_after` the root has ended, or while it
+/// lives), then ends. The run's verdict line and its journal's scan.
+fn helper_run_once(
+    setup: &Setup,
+    name: &str,
+    bytes: usize,
+    write_after: bool,
+) -> (String, journal::Scan) {
+    helper_run_script(setup, name, &[], bytes, write_after)
+}
+
+/// [`helper_run_once`], the helper first told each of `before` (a command
+/// and the reply it must give).
+fn helper_run_script(
+    setup: &Setup,
+    name: &str,
+    before: &[(&str, &str)],
+    bytes: usize,
+    write_after: bool,
+) -> (String, journal::Scan) {
+    let cg = format!("/sys/fs/cgroup/obs-{name}");
+    operator_cgroup(&cg);
+    let root = quiet_root();
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let fd = pidfd_open(root.pid);
+    let dir = helper_dir(setup);
+    let (reply, helper) = enroll_with_helper(setup, &fd, &cg, &dir);
+    let run = enrolled_run(&reply);
+    for (cmd, want) in before {
+        say(&helper.to, cmd);
+        assert_eq!(&line_of(&helper.from), want, "the helper's {cmd}");
+    }
+    let write = |what: &str| {
+        say(&helper.to, &format!("write {bytes}"));
+        assert_eq!(line_of(&helper.from), format!("ok {bytes}"), "{what}");
+    };
+    if !write_after {
+        write("the helper's write while the run lives");
+    }
+    say(&root.to, "go");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+    if write_after {
+        // The run's last task has ended; the service has had a second to
+        // close it, and must not have while its helper lives.
+        std::thread::sleep(Duration::from_secs(1));
+        let path = admission::verdict_path(&setup.state.join("reports"), run);
+        assert!(
+            !path.exists(),
+            "run {run} has a verdict while its helper lives"
+        );
+        // Ten seconds on, the service says the helper holds the run open
+        // (review F6 of bn-285i), once.
+        let told = format!("HELPER-LIVE admitted={run} ");
+        let end = Instant::now() + Duration::from_secs(30);
+        while !setup.status_log().lines().any(|l| l.starts_with(&told)) {
+            assert!(
+                Instant::now() < end,
+                "no HELPER-LIVE for run {run}:\n{}",
+                setup.status_log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        let lines = setup.status_log();
+        let live: Vec<&str> = lines.lines().filter(|l| l.starts_with(&told)).collect();
+        show(&format!("{name}: {live:?}"));
+        assert_eq!(live.len(), 1, "{lines}");
+        assert!(
+            !path.exists(),
+            "run {run} has a verdict while its helper lives"
+        );
+        write("the helper's write after the run's last task");
+    }
+    say(&helper.to, "end");
+    let verdict = verdict_of_run(setup, run);
+    (verdict, closed(setup, run))
+}
+
+/// Review F2 of bn-285i: a helper making threads while it is registered.
+/// With the test sensor `helperslow`, each thread the helper's `slowclone`
+/// thread makes joins the thread list about 40 ms after the sensor decided
+/// its mark, so a registration that marks `slowclone` and lists again in
+/// that time leaves the thread unmarked, and its write unseen. An unstopped
+/// helper is refused (`not-stopped`); a helper held in a group stop, as the
+/// launcher holds the broker, has every thread marked: each of the storm's
+/// writes, made after the enrollment, is a record of the run.
+fn helper_clone_race_case() {
+    for stop in [false, true] {
+        let name = if stop { "hrace2" } else { "hrace1" };
+        let setup = Setup::new(name);
+        let svc = start_as(&setup, false, Some("helperslow"));
+        let cg = format!("/sys/fs/cgroup/obs-{name}");
+        operator_cgroup(&cg);
+        let root = quiet_root();
+        std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+            .expect("move the root into its cgroup");
+        let fd = pidfd_open(root.pid);
+        let dir = helper_dir(&setup);
+        let (reply, helper) =
+            enroll_with_helper_how(&setup, &fd, &cg, &dir, HelperHow { stop, storm: true });
+        // The storm goes on after the enrollment, its new threads made by
+        // marked threads.
+        std::thread::sleep(Duration::from_millis(300));
+        say(&helper.to, "go");
+        let went = line_of(&helper.from);
+        say(&helper.to, "end");
+        say(&root.to, "go");
+        // SAFETY: reaping our own child.
+        unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+        let writes: usize = went
+            .strip_prefix("ok ")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("the storm: {went}"));
+        if !reply.starts_with("enrolled ") {
+            show(&format!("{name}: {reply}; storm writes {writes}"));
+            assert!(!stop, "the stopped helper was refused: {reply}");
+            assert!(reply.contains("not-stopped"), "{reply}");
+            continue;
+        }
+        let run = enrolled_run(&reply);
+        let verdict = verdict_of_run(&setup, run);
+        let scan = closed(&setup, run);
+        let records = helper_writes(&scan)
+            .iter()
+            .filter(|(e, _)| e.ret == 60 && e.flags & R_PERMITTED != 0)
+            .count();
+        show(&format!(
+            "{name}: {verdict}; storm writes {writes}, records {records}"
+        ));
+        assert_eq!(
+            records,
+            writes,
+            "a thread made during the registration went unmarked: {writes} writes, {records} records; service: {}",
+            svc.stderr()
+        );
+        assert!(
+            stop,
+            "an unstopped helper was enrolled; service: {}",
+            svc.stderr()
+        );
+        assert!(writes >= 2, "the storm made {writes} threads");
+        assert!(verdict.contains("class=clean"), "{verdict}");
+    }
+}
+
+/// Review F1 of bn-285i: the ledger's directory on btrfs, where `st_dev`
+/// is the subvolume's own device and never the superblock's, which the
+/// sensor names. Named as the launcher names it (`PassDir::identity`), the
+/// helper's spend with no target, which the pass does not permit, is
+/// captured and reads violated; the response's revocation is confirmed,
+/// matched by the kernel, and the helper's next write is refused. A run
+/// whose root violates before its helper has written anything gets a
+/// revocation set but not confirmed (`unknown`, `ledger-unmatched`).
+fn helper_btrfs_case() {
+    let at = guest_btrfs("hbtrfs");
+    let sub = btrfs_subvolume(&at, "home");
+    let dir = sub.join("ledger");
+    make_dir(&dir, OPERATOR, 0o700);
+    let st = std::fs::metadata(&dir).expect("the ledger's directory");
+    let f = std::fs::File::open(&dir).expect("open");
+    let named = playpen::observer::journal::sensor_device(f.as_fd()).expect("its superblock");
+    show(&format!(
+        "hbtrfs: st_dev {:#x}, superblock {named:#x}",
+        st.dev()
+    ));
+    assert_ne!(st.dev(), named, "btrfs gave the superblock's device");
+    let s = Setup::new("hbtrfs");
+    let svc = start(&s);
+    let cg = "/sys/fs/cgroup/obs-hbtrfs";
+    operator_cgroup(cg);
+    let root = quiet_root();
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let fd = pidfd_open(root.pid);
+    let (reply, helper) = enroll_with_helper(&s, &fd, cg, &dir);
+    let run = enrolled_run(&reply);
+    say(&helper.to, "spend");
+    assert_eq!(line_of(&helper.from), "ok 34", "the helper's spend");
+    let end = Instant::now() + Duration::from_secs(30);
+    while !s
+        .status_log()
+        .lines()
+        .any(|l| l.starts_with(&format!("RESPOND admitted={run} ")))
+    {
+        assert!(
+            Instant::now() < end,
+            "no RESPOND for run {run}: the spend was not seen; service: {}\n{}",
+            svc.stderr(),
+            s.status_log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    say(&helper.to, "write 50");
+    let after = line_of(&helper.from);
+    say(&helper.to, "end");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+    let steps = journaled_response(&s, run);
+    let v = verdict_of_run(&s, run);
+    show(&format!(
+        "hbtrfs: {v}; after the response: {after}; steps {steps:#?}"
+    ));
+    has_step(
+        &steps,
+        "revoke status=confirmed scope=registered-brokers brokers=1 actuator=sensor ",
+    );
+    assert_eq!(after, format!("errno {}", libc::EPERM));
+    assert!(v.contains("class=violated"), "{v}");
+    // A run whose root violates while its helper has written nothing: the
+    // kernel never matched the directory, so the revocation is set but
+    // not confirmed.
+    let cg = "/sys/fs/cgroup/obs-hbtrfs2";
+    operator_cgroup(cg);
+    let target = s.dir.join("forbidden");
+    write(target.to_str().expect("path"), "");
+    chown(target.to_str().expect("path"), OPERATOR, OPERATOR);
+    let root = violating_root(&target);
+    std::fs::write(format!("{cg}/cgroup.procs"), root.pid.to_string())
+        .expect("move the root into its cgroup");
+    let fd = pidfd_open(root.pid);
+    let (reply, helper) = enroll_with_helper(&s, &fd, cg, &dir);
+    let run = enrolled_run(&reply);
+    say(&root.to, "go");
+    assert_eq!(line_of(&root.from), "wrote");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root.pid, std::ptr::null_mut(), 0) };
+    say(&helper.to, "end");
+    let v = verdict_of_run(&s, run);
+    let steps = journaled_response(&s, run);
+    show(&format!("hbtrfs2: {v}; steps {steps:#?}"));
+    has_step(
+        &steps,
+        "revoke status=unknown scope=registered-brokers brokers=1 actuator=sensor ",
+    );
+    assert!(
+        steps
+            .iter()
+            .any(|l| l.starts_with("revoke ") && l.ends_with(" reason=ledger-unmatched")),
+        "{steps:#?}"
+    );
+}
+
+/// A new btrfs of 160 MiB in a sparse image on the guest's `/tmp`, mounted
+/// through a loop device at `/run/btrfs-NAME` (the staging puts mkfs.btrfs
+/// and the loop module, as for `guest_btrfs`).
+fn guest_btrfs(name: &str) -> PathBuf {
+    let ko = std::fs::File::open("/etc/guest/loop.ko").expect("/etc/guest/loop.ko");
+    // SAFETY: finit_module reads the module from a live descriptor.
+    let r = unsafe { libc::syscall(libc::SYS_finit_module, ko.as_raw_fd(), c"".as_ptr(), 0) };
+    let e = io::Error::last_os_error();
+    assert!(
+        r == 0 || e.raw_os_error() == Some(libc::EEXIST),
+        "load the loop module: {e}"
+    );
+    let img = format!("/tmp/btrfs-{name}.img");
+    std::fs::File::create(&img)
+        .and_then(|f| f.set_len(160 * 1024 * 1024))
+        .unwrap_or_else(|e| panic!("{img}: {e}"));
+    let run = |cmd: &str, args: &[&str]| {
+        let out = std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        assert!(
+            out.status.success(),
+            "{cmd} {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run("/usr/bin/mkfs.btrfs", &["-q", &img]);
+    let at = PathBuf::from(format!("/run/btrfs-{name}"));
+    std::fs::create_dir_all(&at).expect("mkdir");
+    run(
+        "/usr/bin/mount",
+        &["-t", "btrfs", "-o", "loop", &img, &at.display().to_string()],
+    );
+    at
+}
+
+/// Makes the subvolume `name` in the btrfs directory `at`
+/// (`BTRFS_IOC_SUBVOL_CREATE`).
+fn btrfs_subvolume(at: &Path, name: &str) -> PathBuf {
+    #[repr(C)]
+    struct VolArgs {
+        fd: i64,
+        name: [u8; 4088],
+    }
+    const SUBVOL_CREATE: libc::c_ulong = (1 << 30) | (0x1000 << 16) | (0x94 << 8) | 0x0e;
+    let dir = std::fs::File::open(at).expect("open");
+    let mut args = VolArgs {
+        fd: 0,
+        name: [0; 4088],
+    };
+    args.name[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: a live descriptor and a live struct of the size the request
+    // names.
+    let r = unsafe { libc::ioctl(dir.as_raw_fd(), SUBVOL_CREATE, &raw mut args) };
+    assert_eq!(r, 0, "subvolume {name}: {}", io::Error::last_os_error());
+    at.join(name)
+}
+
+/// bn-285i (review th-x97u54 of cr-2vz21z): a spend the broker makes after
+/// the run's last task has ended is still the run's. The run is not closed
+/// while its registered helper lives; the helper's write then is in the
+/// run's journal, captured whole, and only then does the run close, clean.
+fn helper_after_root_case() {
+    let setup = Setup::new("hafter");
+    let svc = start(&setup);
+    let (verdict, scan) = helper_run_once(&setup, "hafter", 100, true);
+    let written = helper_writes(&scan);
+    show(&format!(
+        "hafter: {verdict}; helper writes {:?}",
+        written
+            .iter()
+            .map(|(e, c)| (e.ret, c.len()))
+            .collect::<Vec<_>>()
+    ));
+    assert_eq!(written.len(), 1, "the late write is the run's record");
+    assert_eq!(written[0].0.ret, 100);
+    assert!(
+        verdict.contains("class=clean"),
+        "{verdict}; service: {}",
+        svc.stderr()
+    );
+}
+
+/// bn-285i (review th-3jwom3 of cr-2vz21z): a helper thread whose calls get
+/// no `vfs_write` session (as the tracer skips a task with no return
+/// stack) writes with no record and no loss counted there. The kernel's
+/// permission check counted the write, so the closure finds a write no
+/// record holds: the run is incomplete (`gap-helper-unseen`). Before it,
+/// the helper's write through a read-only descriptor fails (`EBADF`)
+/// before that check, with a record and no count, which must not answer
+/// the later write (review th-2ei8w4). The control: the released sensor
+/// records both and the run is clean.
+fn helper_no_session_case() {
+    let script = [("fail", "errno 9"), ("name nosess", "ok")];
+    for (plant, unseen) in [(None, false), (Some("helpernosession"), true)] {
+        let name = if unseen { "hnosess" } else { "hsess" };
+        let setup = Setup::new(name);
+        let svc = start_as(&setup, false, plant);
+        let (verdict, scan) = helper_run_script(&setup, name, &script, 100, false);
+        let written: Vec<_> = helper_writes(&scan)
+            .into_iter()
+            .filter(|(e, _)| e.ret > 0)
+            .collect();
+        let failed = helper_writes(&scan)
+            .iter()
+            .filter(|(e, _)| e.ret == -i64::from(libc::EBADF))
+            .count();
+        assert_eq!(failed, 1, "the failed write's record");
+        show(&format!(
+            "{name}: {verdict}; helper records {}",
+            written.len()
+        ));
+        if unseen {
+            assert!(written.is_empty(), "the test sensor recorded the write");
+            assert!(
+                verdict.contains("class=incomplete") && verdict.contains("gap-helper-unseen"),
+                "{verdict}; service: {}",
+                svc.stderr()
+            );
+        } else {
+            assert_eq!(written.len(), 1);
+            assert!(
+                verdict.contains("class=clean"),
+                "{verdict}; service: {}",
+                svc.stderr()
             );
         }
     }

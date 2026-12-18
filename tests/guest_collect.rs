@@ -147,7 +147,7 @@ fn judge() -> Judge {
             files,
             network,
             cgroups: Vec::new(),
-            spend: std::collections::BTreeSet::new(),
+            spend: playpen::observer::judge::Spend::default(),
         },
         0,
     )
@@ -982,6 +982,7 @@ fn injector(sensor: &Sensor) -> Ebpf {
     let mut ebpf = EbpfLoader::new()
         .btf(&btf)
         .map_pin_path("rb", pin)
+        .map_pin_path("rc", sensor.pin_dir().join("map-rc"))
         .load(INJECT_OBJECT)
         .expect("load the injector with the sensor's ring");
     let prog: &mut BtfTracePoint = ebpf
@@ -994,16 +995,28 @@ fn injector(sensor: &Sensor) -> Ebpf {
     ebpf
 }
 
-/// Puts `bytes` (48 or 152 of them) into the sensor's ring.
+/// The injector's record room: a helper's record (`struct hev`), then its
+/// length.
+const INJ: usize = collect::HELPER_RECORD_LEN;
+
+/// Puts `bytes` (48, 152 or a helper's 4248 of them) into the sensor's
+/// ring.
 fn inject(ebpf: &mut Ebpf, bytes: &[u8]) {
-    let mut v = [0_u8; 160];
+    inject_numbered(ebpf, bytes, 0);
+}
+
+/// [`inject`]; with `slot` nonzero, the record first takes that run
+/// slot's next sequence number from the sensor's own counter (bn-285i).
+fn inject_numbered(ebpf: &mut Ebpf, bytes: &[u8], slot: u64) {
+    let mut v = [0_u8; INJ + 8];
     v[..bytes.len()].copy_from_slice(bytes);
-    v[152..].copy_from_slice(&(bytes.len() as u64).to_ne_bytes());
-    let mut inj: Array<&mut MapData, [u8; 160]> =
+    v[INJ..].copy_from_slice(&(bytes.len() as u64).to_ne_bytes());
+    let mut inj: Array<&mut MapData, [u8; INJ + 8]> =
         Array::try_from(ebpf.map_mut("inj").expect("inj")).expect("inj array");
     inj.set(0, &v, 0).expect("write inj");
     let mut cfg: Array<&mut MapData, u64> =
         Array::try_from(ebpf.map_mut("inj_cfg").expect("inj_cfg")).expect("inj_cfg array");
+    cfg.set(5, &slot, 0).expect("set the slot to number in");
     let before = cfg.get(&1, 0).expect("inj_cfg[1]");
     cfg.set(0, &u64::from(std::process::id()), 0)
         .expect("set the injector's thread group");
@@ -1209,6 +1222,114 @@ fn replayed_and_forged_records_are_rejected() {
             .all(|e| e.pidfs == pidfs && e.epoch == sensor.epoch())
     );
     assert_eq!(j1.writes_to(a1.root.ino).len(), 5);
+    let mut a3 = start("A3", 3, &sensor, &origins, &mut c, &mut src, |x| {
+        write_n(x, 10, Duration::ZERO);
+        exit(0)
+    });
+    finish(&mut c, &mut src, &origins, &mut a3);
+    assert_clean(&c, &a3, 10);
+    finish_and_judge(c, &status);
+}
+
+/// bn-285i: the sensor writes a helper's record only for the run's
+/// registered helper's threads, naming its leader. A test injector puts
+/// three into the ring, each numbered in its run's sequence from the
+/// sensor's own counter, so that only the helper check can reject them: in
+/// A1, whose helper the collector knows, one naming another leader; in A2,
+/// which has no helper, one naming A1's. Each is rejected (`NotHelper`) in
+/// its own run, which is incomplete. The control: one naming A1's helper
+/// is admitted, as the collector cannot tell a forgery inside the sequence
+/// space from the sensor's record (14.16; the guard keeps the injector
+/// out); A3, after, is clean.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_collect"]
+fn a_forged_helper_record_is_rejected() {
+    const LEADER: u64 = 0x4242_4242;
+    in_guest();
+    let _turn = turn();
+    let (sensor, _pins) = load(SENSOR_OBJECT, "helper");
+    let origins = Origins::of(&sensor).expect("origin maps");
+    let (mut c, status) = collector("helper", &sensor, Config::default());
+    let mut src = Live::open(&sensor, &origins).expect("the ring");
+    let mut a1 = start("A1", 1, &sensor, &origins, &mut c, &mut src, holder(5));
+    let mut a2 = start("A2", 2, &sensor, &origins, &mut c, &mut src, holder(5));
+    pump_until(
+        &mut c,
+        &mut src,
+        "the holders' writes",
+        Duration::from_secs(20),
+        |_| a1.root.report().is_some() && a2.root.report().is_some(),
+    );
+    pump_for(&mut c, &mut src, Duration::from_millis(100));
+    c.helper(1, LEADER).expect("A1 is open");
+    let line = b"{\"hallpass_ledger\":1,\"pass_id\":\"forged\"}\n";
+    let forged = |run: u64, pidfs: u64| {
+        let n = line.len() as u64;
+        let r = SensorRecord {
+            kind: collect::K_HELPER_WRITE,
+            epoch: sensor.epoch(),
+            run,
+            seq: 0,
+            ts: 1,
+            birth: 0,
+            pbirth: 0,
+            pidfs,
+            dev: 1,
+            ino: 2,
+            ret: i64::try_from(n).expect("n"),
+            a1: n,
+            a2: n,
+            a3: 0,
+            cgid: 1,
+            pid: 1,
+            tgid: 1,
+            flags: playpen::observer::origin::O_HELPER,
+            mode: 0o100_600,
+            comm: *b"forged\0\0\0\0\0\0\0\0\0\0",
+        };
+        let mut b = r.encode().to_vec();
+        let mut cap = vec![0_u8; collect::HELPER_CAP];
+        cap[..line.len()].copy_from_slice(line);
+        b.extend_from_slice(&cap);
+        b
+    };
+    let mut inj = injector(&sensor);
+    for (run, pidfs, what) in [
+        (1, LEADER + 1, "another leader, in A1"),
+        (2, LEADER, "A1's leader, in A2, which has no helper"),
+        (1, LEADER, "A1's leader, in A1 (the control)"),
+    ] {
+        show(&format!("inject a helper's record: {what}"));
+        inject_numbered(&mut inj, &forged(run, pidfs), run);
+        pump_for(&mut c, &mut src, Duration::from_millis(20));
+    }
+    finish(&mut c, &mut src, &origins, &mut a1);
+    finish(&mut c, &mut src, &origins, &mut a2);
+    let j1 = assert_incomplete(&c, &a1, None);
+    let j2 = assert_incomplete(&c, &a2, None);
+    show(&format!(
+        "A1 rejects {:?}; A2 rejects {:?}",
+        j1.rejects, j2.rejects
+    ));
+    let why = |j: &Journal| {
+        j.rejects
+            .iter()
+            .map(|(w, r)| (*w, r.pidfs))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(why(&j1), [(Reject::NotHelper, LEADER + 1)]);
+    assert_eq!(why(&j2), [(Reject::NotHelper, LEADER)]);
+    let admitted: Vec<&SensorRecord> = j1
+        .events
+        .iter()
+        .filter(|e| e.kind == collect::K_HELPER_WRITE)
+        .collect();
+    assert_eq!(admitted.len(), 1, "the control is admitted");
+    assert_eq!(admitted[0].pidfs, LEADER);
+    assert!(
+        !j2.events.iter().any(|e| e.kind == collect::K_HELPER_WRITE),
+        "A2 admitted a helper's record"
+    );
     let mut a3 = start("A3", 3, &sensor, &origins, &mut c, &mut src, |x| {
         write_n(x, 10, Duration::ZERO);
         exit(0)
@@ -2379,10 +2500,10 @@ fn a_record_held_back_past_close_is_a_late_event() {
     // The held record: A1's own first write again.
     let held = genuine(&c, &a1).encode();
     {
-        let mut v = [0_u8; 160];
+        let mut v = [0_u8; INJ + 8];
         v[..152].copy_from_slice(&held);
-        v[152..].copy_from_slice(&152_u64.to_ne_bytes());
-        let mut m: Array<&mut MapData, [u8; 160]> =
+        v[INJ..].copy_from_slice(&152_u64.to_ne_bytes());
+        let mut m: Array<&mut MapData, [u8; INJ + 8]> =
             Array::try_from(inj.map_mut("inj").expect("inj")).expect("inj array");
         m.set(0, &v, 0).expect("write inj");
         let mut cfg: Array<&mut MapData, u64> =

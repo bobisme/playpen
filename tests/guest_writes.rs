@@ -323,7 +323,7 @@ fn policy_with(extra: &[(&str, Access)]) -> Judge {
             files,
             network,
             cgroups: Vec::new(),
-            spend: std::collections::BTreeSet::new(),
+            spend: playpen::observer::judge::Spend::default(),
         },
         0,
     )

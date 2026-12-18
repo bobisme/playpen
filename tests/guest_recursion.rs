@@ -325,7 +325,7 @@ fn policy() -> Judge {
             files,
             network,
             cgroups: Vec::new(),
-            spend: std::collections::BTreeSet::new(),
+            spend: playpen::observer::judge::Spend::default(),
         },
         0,
     )

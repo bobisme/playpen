@@ -43,6 +43,11 @@
 // (SENSOR_PLANT_NO_PENDING). The
 // released object is built without any of these: it has the 16 MiB ring, the full lineage map and
 // no `tcfg` (unit tests in load.rs check).
+//
+// A run's registered helper (bn-285i, docs/sandbox-plan.md 14.29): the pass broker's threads carry
+// O_HELPER in the same task storage, with run 0, so every program that judges run tasks passes them
+// by; vfs_write captures their writes in the ledger's directory (K_HELPER_WRITE), task_alloc marks the
+// threads they make, and guard_file_permission refuses those writes once the run's authority is revoked.
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -71,6 +76,7 @@ enum {
 	K_SK_RELEASE = 92,         // bn-1wy5
 	K_SEND_UNHOOKED = 93,      // bn-sfo4
 	K_MEMFD_NEW = 94,          // bn-1774
+	K_HELPER_WRITE = 95,       // bn-285i: a registered helper's write, with its bytes (struct hev)
 };
 
 struct ev {
@@ -106,7 +112,8 @@ struct rcnt {
 	u64 loss_insert;
 	u64 stage2_missed;
 	u64 refuse_storage;
-	u64 pad[2];
+	u64 helper_writes; // the run's helper's writes in its directory lsm/file_permission let through (bn-285i)
+	u64 pad;
 };
 
 // Origin in task storage (S06), set by enrollment for a run's root and by task_alloc for every task
@@ -124,6 +131,14 @@ struct origin {
 #define O_STAGE2 4  // the second stage ran for this task
 #define O_COUNTED 8 // counted in its run's live count (and, unless a root, in the lineage map)
 #define O_POLICY 0x10 // of a run enrolled with a policy (ENROLL): its mappings need the run's tag (bn-314v)
+// A thread of a run's registered helper (bn-285i): run is 0, so origin_of() and every program that
+// judges run tasks pass it by; birth is the slot of the run it serves, pidfs its leader's pidfs inode.
+#define O_HELPER 0x20
+// On a helper thread: lsm/file_permission let this call's write in the registered directory through
+// and counted it in the run's helper_writes (bn-285i). vfs_write's entry clears it and its return
+// carries it onto the record (R_PERMITTED), so a record counts against the count only for the write
+// the count is of (review th-2ei8w4 of cr-2vz21z).
+#define O_HELPER_PERMIT 0x40
 
 #define ENOMEM 12
 #define TASK_NEW 0x00000800 // include/linux/sched.h: created, never woken
@@ -155,7 +170,8 @@ enum { C_EPOCH, C_N = 8 };
 // entries task_free failed to remove (the map's capacity shrinks by each).
 // G_FOWN_LOST: file owners set by a run task that guard_fown could not record (the guard).
 // G_RELEASE_LOST: socket releases the ring had no room for (K_SK_RELEASE, bn-1wy5).
-enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_FOWN_LOST, G_RELEASE_LOST, G_N = 8 };
+// G_HELPER_REFUSED: writes of a revoked helper refused in its ledger's directory (bn-285i).
+enum { G_RESERVE_NORUN, G_BIRTHS, G_LINEAGE_KEPT, G_FOWN_LOST, G_RELEASE_LOST, G_HELPER_REFUSED, G_N = 8 };
 
 struct {
 	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
@@ -165,14 +181,37 @@ struct {
 } origin SEC(".maps");
 
 // Run slots claimed by enrollment (src/observer/origin.rs): run -> the root's pidfs inode. Only
-// userspace uses it: an insert with BPF_NOEXIST is the atomic claim of a slot, shared by every
+// userspace writes it: an insert with BPF_NOEXIST is the atomic claim of a slot, shared by every
 // holder of the map, and only the claim's holder sets the run's live count or gives the claim back.
+// The sensor reads it for a helper's write (helper_write): the claim must still be the run's the
+// helper was registered for.
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, MAXRUN);
 	__type(key, u32);
 	__type(value, u64);
 } runs SEC(".maps");
+
+// A run's registered helper (bn-285i; docs/sandbox-plan.md 14.16, 14.29): the pass broker, whose
+// ledger writes are evidence for the run. Index: the run's slot. root: the run's claim in `runs`
+// when the helper was registered (the root's pidfs inode), so a helper of an earlier run of the slot
+// writes nothing into a later one; dev and ino: the directory of the ledger (the pass's), whose
+// regular files' writes are captured; revoked: nonzero once the service revoked the run's broker
+// authority, after which every write of the helper in that directory is refused (guard_file_permission).
+// Only the service writes it.
+// The registered helper of a run slot (bn-285i): the run's root, the ledger's directory (its
+// superblock's device as sb_dev gives it, and inode), whether the run's broker authority is revoked,
+// and how many times the helper's file_permission has matched a file in the directory, so a revocation
+// is confirmed only for a directory the kernel has seen (review F1 of bn-285i).
+struct helper {
+	u64 root, dev, ino, revoked, matched;
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, MAXRUN);
+	__type(key, u32);
+	__type(value, struct helper);
+} helpers SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -328,6 +367,20 @@ static __always_inline struct origin *cur_origin(void)
 	return origin_of(bpf_get_current_task_btf());
 }
 
+// The current task's storage when it is a run task or a thread of a registered helper (bn-285i): one
+// lookup, as cur_origin's.
+static __always_inline struct origin *cur_tracked(void)
+{
+	struct origin *o = bpf_task_storage_get(&origin, bpf_get_current_task_btf(), 0, 0);
+	return o && (o->run || (o->flags & O_HELPER)) ? o : NULL;
+}
+
+// The slot a tracked task's records and losses count in: its run, or the run its helper serves.
+static __always_inline __attribute__((unused)) u64 slot_of(struct origin *o)
+{
+	return o->run ? o->run : ((o->flags & O_HELPER) ? o->birth : 0);
+}
+
 // The run's next sequence number is taken before the reservation, so a failed reservation leaves
 // a hole and is counted (S08).
 static __always_inline struct ev *reserve(u32 kind, struct origin *o, struct task_struct *t)
@@ -430,6 +483,129 @@ static __always_inline u64 mnt_of(struct file *f)
 		return 0;
 	struct mount *m = (void *)v - bpf_core_field_offset(struct mount, mnt);
 	return BPF_CORE_READ(m, mnt_id_unique);
+}
+
+// ---- the run's registered helper (bn-285i; docs/sandbox-plan.md 14.29) ----
+//
+// The pass broker writes the ledger as the operator, outside every sandbox layer, so only an observer
+// of its completed write sees a forbidden spend (S05). The service registers the broker's threads as
+// the run's helper at enrollment (O_HELPER in their task storage, `helpers` at the run's slot), and
+// task_alloc passes the mark to the threads they make. A write(2) or pwrite(2) of a helper thread to a
+// regular file in the registered directory writes one K_HELPER_WRITE record (struct hev): the struct
+// ev of the write, numbered in the run's sequence, followed by the first HELPER_CAP bytes written. ret
+// is the call's result, a1 the length asked for, a2 the bytes captured (0 when none could be read),
+// a3 the mount; pidfs is the helper leader's pidfs inode, as registered. The observer judges the
+// ledger line only when a2 == ret, so the capture holds the whole write, as one line (14.29).
+// HELPER_CAP is the bound the broker refuses a request beyond (src/broker.rs, LEDGER_LINE_MAX).
+#define HELPER_CAP 4096
+#define R_CAP_FAULT 0x8000000 // the helper's bytes could not be read
+#define R_PERMITTED 0x10000000 // lsm/file_permission counted this write in the run's helper_writes
+struct hev {
+	struct ev e;
+	u8 cap[HELPER_CAP];
+};
+
+// The helper entry of a helper thread's storage, while its run's claim is the one registered.
+static __always_inline struct helper *helper_of(struct origin *o)
+{
+	if (!o || o->run || !(o->flags & O_HELPER) || !o->birth || o->birth >= MAXRUN)
+		return NULL;
+	u32 k = o->birth;
+	struct helper *h = bpf_map_lookup_elem(&helpers, &k);
+	u64 *root = bpf_map_lookup_elem(&runs, &k);
+	if (!h || !root || !h->root || *root != h->root)
+		return NULL;
+	return h;
+}
+
+// Whether `f` is a regular file in the helper's registered directory.
+static __always_inline int helper_file(struct helper *h, struct file *f)
+{
+	struct inode *i = f ? BPF_CORE_READ(f, f_inode) : NULL;
+	if (!i || (BPF_CORE_READ(i, i_mode) & 0170000) != 0100000)
+		return 0;
+	struct inode *dir = BPF_CORE_READ(f, f_path.dentry, d_parent, d_inode);
+	return dir && sb_dev(BPF_CORE_READ(dir, i_sb)) == h->dev && BPF_CORE_READ(dir, i_ino) == h->ino;
+}
+
+static __always_inline void helper_write(struct origin *o, struct file *f, const char *buf, u64 count,
+					 s64 ret)
+{
+	struct helper *h = helper_of(o);
+	if (!h || !helper_file(h, f))
+		return;
+	struct rcnt *c = runc(o->birth);
+	if (!c)
+		return;
+	u64 seq = __sync_fetch_and_add(&c->seq, 1) + 1;
+	struct hev *r = bpf_ringbuf_reserve(&rb, sizeof(*r), 0);
+	if (!r) {
+		__sync_fetch_and_add(&c->loss_reserve, 1);
+		return;
+	}
+	struct task_struct *t = bpf_get_current_task_btf();
+	struct inode *i = BPF_CORE_READ(f, f_inode);
+	struct ev *e = &r->e;
+	__builtin_memset(e, 0, sizeof(*e));
+	e->magic = EV_MAGIC;
+	e->kind = K_HELPER_WRITE;
+	e->size = sizeof(*e);
+	e->epoch = cfgv(C_EPOCH);
+	e->run = o->birth;
+	e->seq = seq;
+	e->ts = bpf_ktime_get_ns();
+	e->pidfs = o->pidfs;
+	e->flags = O_HELPER;
+	if (o->flags & O_HELPER_PERMIT) {
+		e->flags |= R_PERMITTED;
+		o->flags &= ~O_HELPER_PERMIT;
+	}
+	e->pid = BPF_CORE_READ(t, pid);
+	e->tgid = BPF_CORE_READ(t, tgid);
+	e->cgid = BPF_CORE_READ(t, cgroups, dfl_cgrp, kn, id);
+	bpf_probe_read_kernel_str(e->comm, sizeof(e->comm), t->comm);
+	e->dev = sb_dev(BPF_CORE_READ(i, i_sb));
+	e->ino = BPF_CORE_READ(i, i_ino);
+	e->mode = BPF_CORE_READ(i, i_mode);
+	e->ret = ret;
+	e->a1 = count;
+	e->a3 = mnt_of(f);
+	u64 n = ret > 0 ? (u64)ret : 0;
+	if (n > HELPER_CAP)
+		n = HELPER_CAP;
+	if (n && n <= HELPER_CAP) {
+		if (bpf_probe_read_user(r->cap, n, buf) == 0)
+			e->a2 = n;
+		else
+			e->flags |= R_CAP_FAULT;
+	}
+	bpf_ringbuf_submit(r, 0);
+}
+
+// A helper's write in its registered directory, at lsm/file_permission (guard_file_permission),
+// which every write path reaches before it writes: refused (1) once the run's broker authority was
+// revoked, counted in G_HELPER_REFUSED; otherwise let through (0) and counted in the run's
+// helper_writes. Each such write that vfs_write's session records is a K_HELPER_WRITE record of the
+// run, so the collector's closure finds a write that no record holds as more writes than records: one
+// by another path than write(2) and pwrite(2), or by a helper thread the function-graph tracer skips
+// (no return stack, review th-3jwom3 of bn-285i). An LSM program has no recursion guard, so the count
+// misses none.
+static __always_inline int helper_refused(struct origin *o, struct file *f)
+{
+	struct helper *h = helper_of(o);
+	if (!h || !helper_file(h, f))
+		return 0;
+	__sync_fetch_and_add(&h->matched, 1);
+	if (h->revoked) {
+		bump(&gc, G_HELPER_REFUSED);
+		return 1;
+	}
+	struct rcnt *c = runc(o->birth);
+	if (c) {
+		__sync_fetch_and_add(&c->helper_writes, 1);
+		o->flags |= O_HELPER_PERMIT;
+	}
+	return 0;
 }
 
 static __always_inline u64 inode_id(struct inode *i)
@@ -588,10 +764,44 @@ struct {
 // otherwise returns 1 (no return for this call). A call that begins before its task's enrollment is
 // therefore not recorded at its return: only the launcher's own code runs in a task before then.
 // When the arguments cannot be kept, the cookie stays 0 and the return counts its record as lost.
+static __always_inline int ks_keep(void *ctx, u64 a0, u64 a1, u64 a2, u64 a3);
+
 static __always_inline int ks_enter(void *ctx, u64 a0, u64 a1, u64 a2, u64 a3)
 {
 	if (!cur_origin())
 		return 1;
+	return ks_keep(ctx, a0, a1, a2, a3);
+}
+
+// As ks_enter, for a function a registered helper's call is also recorded at (vfs_write, bn-285i).
+//
+// With SENSOR_TEST_HELPER_NO_SESSION (test builds), the calls of a helper thread whose name begins
+// with `nosess` get no session, as when the tracer skips a task with no return stack: neither the
+// entry nor the return runs, and nothing is counted lost here (review th-3jwom3 of bn-285i). Only the
+// helper_writes count shows the write.
+#if defined(SENSOR_TEST_HELPER_NO_SESSION) && !defined(SENSOR_TEST)
+#error "SENSOR_TEST_HELPER_NO_SESSION is for test builds"
+#endif
+static __always_inline int ks_enter_tracked(void *ctx, u64 a0, u64 a1, u64 a2, u64 a3)
+{
+	struct origin *o = cur_tracked();
+	if (!o)
+		return 1;
+#ifdef SENSOR_TEST_HELPER_NO_SESSION
+	char comm[8] = {};
+	bpf_get_current_comm(comm, sizeof(comm));
+	if (!o->run && comm[0] == 'n' && comm[1] == 'o' && comm[2] == 's' && comm[3] == 'e' &&
+	    comm[4] == 's' && comm[5] == 's')
+		return 1;
+#endif
+	// A helper thread's mark is of this call's permission check only.
+	if (!o->run)
+		o->flags &= ~O_HELPER_PERMIT;
+	return ks_keep(ctx, a0, a1, a2, a3);
+}
+
+static __always_inline int ks_keep(void *ctx, u64 a0, u64 a1, u64 a2, u64 a3)
+{
 	u64 *ck = bpf_session_cookie(ctx);
 	u32 z = 0;
 	u64 *seq = bpf_map_lookup_elem(&kseq, &z);
@@ -616,8 +826,8 @@ static __always_inline int ks_args(void *ctx, struct kargs *out)
 	u64 id = ck ? *ck : 0;
 	struct kargs *a = id ? bpf_map_lookup_elem(&kargs, &id) : NULL;
 	if (!a) {
-		struct origin *o = cur_origin();
-		struct rcnt *c = o ? runc(o->run) : NULL;
+		struct origin *o = cur_tracked();
+		struct rcnt *c = o ? runc(slot_of(o)) : NULL;
 		if (c)
 			__sync_fetch_and_add(&c->loss_reserve, 1);
 		else if (o)
@@ -735,16 +945,19 @@ SEC("kretprobe/vfs_write")
 int x_vfs_write(struct pt_regs *ctx)
 {
 	if (!bpf_session_is_return(ctx))
-		return ks_enter(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), 0, 0);
+		return ks_enter_tracked(ctx, PT_REGS_PARM1(ctx), PT_REGS_PARM3(ctx), PT_REGS_PARM2(ctx), 0);
 	struct kargs k;
 	if (!ks_args(ctx, &k))
 		return 0;
 	struct file *file = (struct file *)k.a[0];
 	size_t count = k.a[1];
+	const char *buf = (const char *)k.a[2];
 	ssize_t ret = PT_REGS_RC(ctx);
 #endif
-	if (!cur_origin()) // the reads below only for a run task
+	if (!cur_origin()) { // the reads below only for a run task, or a helper's write (bn-285i)
+		helper_write(cur_tracked(), file, buf, count, ret);
 		return 0;
+	}
 	fifo_end(file, ret, FIFO_IN);
 	emit(K_VFS_WRITE, ret, count, wflags(file), mnt_of(file), finode(file));
 	return 0;
@@ -2975,15 +3188,70 @@ static __always_inline void refused(struct origin *po, struct task_struct *cur, 
 // verdict of the BPF programs before this one is kept: a task they refuse gets no origin, and every
 // return keeps a nonzero `ret`. This program refuses with -ENOMEM only when the child's storage or
 // its lineage entry cannot be had (S06).
+// A registered helper's thread makes a task (bn-285i): a thread or a child of the helper is the
+// helper too, its mark copied with the slot and leader it serves. A task that cannot have the mark
+// is refused with -ENOMEM, as a run task's child that cannot have an origin: a helper thread
+// without it would write the ledger unobserved.
+static __always_inline int helper_alloc(struct origin *ho, struct task_struct *task)
+{
+	if (ho->run || !(ho->flags & O_HELPER))
+		return 0;
+	struct origin *co = bpf_task_storage_get(&origin, task, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!co) {
+		struct rcnt *c = runc(ho->birth);
+		if (c)
+			__sync_fetch_and_add(&c->refuse_storage, 1);
+		return 1;
+	}
+	co->run = 0;
+	co->birth = ho->birth;
+	co->parent_birth = 0;
+	co->pidfs = ho->pidfs;
+	co->flags = O_HELPER;
+	co->pend = 0;
+	return 0;
+}
+
+#ifdef SENSOR_TEST_HELPER_NO_SESSION
+static long slow_clone_spin(u64 i, void *ctx)
+{
+	return bpf_ktime_get_ns() >= *(u64 *)ctx;
+}
+
+// With SENSOR_TEST_HELPER_NO_SESSION (test builds): a thread named `slowclone` spins about 40 ms in
+// task_alloc after the new task's mark is decided from its maker's, so the new task joins the
+// thread list `/proc` shows that much later, as a slow copy_process would. A registration that
+// marks the maker in that time and lists the threads again before the new task joins leaves it
+// unmarked (review F2 of bn-285i).
+static __always_inline void test_slow_clone(void)
+{
+	char comm[10] = {};
+	bpf_get_current_comm(comm, sizeof(comm));
+	if (comm[0] != 's' || comm[1] != 'l' || comm[2] != 'o' || comm[3] != 'w' || comm[4] != 'c' ||
+	    comm[5] != 'l' || comm[6] != 'o' || comm[7] != 'n' || comm[8] != 'e')
+		return;
+	u64 end = bpf_ktime_get_ns() + 40000000ULL;
+	bpf_loop(1 << 23, slow_clone_spin, &end, 0);
+}
+#endif
+
 SEC("lsm/task_alloc")
 int BPF_PROG(task_alloc, struct task_struct *task, unsigned long clone_flags, int ret)
 {
 	if (ret)
 		return ret;
 	struct task_struct *cur = bpf_get_current_task_btf();
-	struct origin *po = origin_of(cur);
+	struct origin *po = bpf_task_storage_get(&origin, cur, 0, 0);
+#ifdef SENSOR_TEST_HELPER_NO_SESSION
+	test_slow_clone();
+#endif
 	if (!po)
 		return ret;
+	if (!po->run) {
+		if (helper_alloc(po, task))
+			return ret ? ret : -ENOMEM;
+		return ret;
+	}
 #ifdef SENSOR_PLANT_SKIP_THREADS
 	if (clone_flags & 0x00010000 /* CLONE_THREAD */)
 		return ret;
@@ -3882,9 +4150,17 @@ int BPF_PROG(guard_file_truncate, struct file *file, int ret)
 SEC("lsm/file_permission")
 int BPF_PROG(guard_file_permission, struct file *file, int mask, int ret)
 {
-	u64 run = guarded();
-	if (ret || !run)
+	if (ret)
 		return ret;
+	struct origin *o = cur_tracked();
+	if (!o)
+		return ret;
+	if (!o->run) { // a registered helper's thread (bn-285i): once revoked, no write in its directory
+		if ((mask & MAY_WRITE_) && helper_refused(o, file))
+			return ret ? ret : deny(GD_FILE_PERMISSION);
+		return ret;
+	}
+	u64 run = o->run;
 	if (prot_file(file) || ((mask & MAY_WRITE_) && write_refused(file, run)))
 		return ret ? ret : deny(GD_FILE_PERMISSION);
 	if (mask & MAY_WRITE_)

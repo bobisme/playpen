@@ -272,7 +272,7 @@ use std::path::Path;
 
 use super::journal::{self, Defect, Kind, RunId};
 use super::judge::{
-    CopyDest, CopyOp, Decision, Effect, FileRef, Judge, MetaOp, ObjectId, Outcome, Record,
+    CopyDest, CopyOp, Decision, Effect, FileRef, Judge, Ledger, MetaOp, ObjectId, Outcome, Record,
     StreamPeer, UnixPeer, Unknown, WriteOp,
 };
 
@@ -530,7 +530,32 @@ pub const SENSOR_KINDS: &[u16] = &[
     92, // a socket's release (bn-1wy5)
     93, // a send through no hooked function (bn-sfo4)
     94, // a memfd a run task created (bn-1774)
+    95, // a registered helper's write, with its bytes (bn-285i)
 ];
+
+/// The bytes a helper's record (`K_HELPER_WRITE`, bn-285i) carries after
+/// its `struct ev`: the first ones its write wrote (`HELPER_CAP`).
+pub const HELPER_CAP: usize = 4096;
+
+/// A helper's write the record holds whole (bn-285i; 14.29): nothing
+/// written, or every byte written in the capture (`a2` = `ret`, at most
+/// [`HELPER_CAP`], read without a fault), one line ending in its newline.
+/// Returns the line then (empty for nothing written).
+fn helper_line<'a>(e: &SensorRecord, payload: &'a [u8]) -> Option<&'a [u8]> {
+    if e.ret <= 0 {
+        return Some(&[]);
+    }
+    let n = usize::try_from(e.ret).ok()?;
+    if e.flags & SensorRecord::CAP_FAULT != 0
+        || n > HELPER_CAP
+        || u64::try_from(n).ok()? != e.a2
+        || payload.len() != RECORD_LEN + HELPER_CAP
+    {
+        return None;
+    }
+    let line = &payload[RECORD_LEN..RECORD_LEN + n];
+    (line.last() == Some(&b'\n') && !line[..n - 1].contains(&b'\n')).then_some(line)
+}
 
 /// Sensor record kinds the evaluator gives meaning to (`K_*`).
 mod k {
@@ -589,6 +614,7 @@ mod k {
     /// A memfd a run task created (bn-1774): its identity in `dev` and
     /// `ino`, `a1` its instance.
     pub const MEMFD_NEW: u16 = 94;
+    pub const HELPER_WRITE: u16 = 95;
     /// One named-FIFO end of a read, write, splice or copy.
     pub const FIFO: u16 = 69;
     /// A socket's release (bn-1wy5): `a1` the connection serial it held,
@@ -702,6 +728,9 @@ impl SensorRecord {
     /// write, ioctl or mapping of a packet device's file (`R_SEND_DEVICE`,
     /// bn-1bh9): `a2` and `a3` name the driver, `a1` the call.
     pub const SEND_DEVICE: u32 = 0x400_0000;
+    /// The `flags` bit of a `K_HELPER_WRITE` record whose bytes the sensor
+    /// could not read (`R_CAP_FAULT`, bn-285i).
+    pub const CAP_FAULT: u32 = 0x800_0000;
 
     /// Whether the call was a stacked filesystem's own.
     #[must_use]
@@ -713,9 +742,20 @@ impl SensorRecord {
     /// magic and size and a kind it writes.
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Self> {
-        if b.len() != RECORD_LEN || le_u32(b, 0) != EV_MAGIC {
+        // A helper's record carries the bytes of its write after the
+        // struct ev, and is only ever that long (bn-285i).
+        let helper = b.len() >= 6 && u16::from_le_bytes([b[4], b[5]]) == k::HELPER_WRITE;
+        if b.len()
+            != if helper {
+                RECORD_LEN + HELPER_CAP
+            } else {
+                RECORD_LEN
+            }
+            || le_u32(b, 0) != EV_MAGIC
+        {
             return None;
         }
+        let b = &b[..RECORD_LEN];
         let kind = u16::from_le_bytes([b[4], b[5]]);
         let size = u16::from_le_bytes([b[6], b[7]]);
         if usize::from(size) != RECORD_LEN || !SENSOR_KINDS.contains(&kind) {
@@ -1337,7 +1377,7 @@ fn channel_meaning(r: &SensorRecord) -> Meaning {
     }
 }
 
-/// The collector's gap reasons (16 to 27), by name.
+/// The collector's gap reasons (16 to 28, and 30), by name.
 const fn collector_gap_name(code: u32) -> Option<&'static str> {
     Some(match code {
         16 => "seq-hole",
@@ -1353,6 +1393,7 @@ const fn collector_gap_name(code: u32) -> Option<&'static str> {
         26 => "counter-read",
         27 => "misses-read",
         28 => "close-undrained",
+        30 => "helper-unseen",
         _ => return None,
     })
 }
@@ -2315,6 +2356,10 @@ fn check_event(
         return;
     }
     seqs.push(e.seq);
+    if e.kind == k::HELPER_WRITE {
+        helper_write(r, &e, judge, effects, why, findings);
+        return;
+    }
     if let Some(j) = judge.as_deref() {
         channels.peers.decide(&e, j);
     }
@@ -2398,6 +2443,32 @@ fn check_event(
             event: e,
             judged: move_judged(&e, outcome),
         });
+    }
+}
+
+/// A registered helper's write (`K_HELPER_WRITE`, bn-285i): the ledger
+/// line it wrote, judged under `spend.target` when the record holds it
+/// whole; otherwise `HELPER-UNREADABLE`, and the judge cannot decide it.
+fn helper_write(
+    r: &journal::Record,
+    e: &SensorRecord,
+    judge: &mut Option<&mut Judge>,
+    effects: &mut bool,
+    why: &mut Reasons,
+    findings: &mut Vec<Finding>,
+) {
+    let line = helper_line(e, &r.payload);
+    if line.is_none() {
+        why.why(Reason::HelperUnreadable);
+    }
+    *effects = true;
+    let effect = Effect::Ledger {
+        line: line.and_then(Ledger::parse),
+        whole: line.is_some(),
+        result: e.ret,
+    };
+    if let Some(j) = judge.as_deref_mut() {
+        judge_event(r.jseq, e, effect, j, why, findings);
     }
 }
 

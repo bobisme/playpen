@@ -1040,9 +1040,37 @@ fn an_enroll_frame_carries_a_label_and_a_policy_digest() {
         parse_request(frame.as_bytes()),
         Ok(Frame::Enroll {
             label: "run-1",
-            policy: &d
+            policy: &d,
+            helper: false,
         })
     );
+    // With the run's pass broker as its helper (bn-285i): one more
+    // descriptor, named by the frame.
+    let with = format!("ENROLL run-1 {d} helper\n");
+    assert_eq!(
+        parse_request(with.as_bytes()),
+        Ok(Frame::Enroll {
+            label: "run-1",
+            policy: &d,
+            helper: true,
+        })
+    );
+    assert_eq!(
+        Frame::Enroll {
+            label: "a",
+            policy: &d,
+            helper: true,
+        }
+        .rights(),
+        ENROLL_RIGHTS + 1
+    );
+    for bad in [
+        format!("ENROLL run-1 {d} helpers\n"),
+        format!("ENROLL run-1 {d}  helper\n"),
+        format!("ENROLL run-1 helper {d}\n"),
+    ] {
+        assert!(parse_request(bad.as_bytes()).is_err(), "{bad}");
+    }
     assert_eq!(
         parse_request(b"ADMIT run-1\n"),
         Ok(Frame::Admit { label: "run-1" })
@@ -1050,7 +1078,8 @@ fn an_enroll_frame_carries_a_label_and_a_policy_digest() {
     assert_eq!(
         Frame::Enroll {
             label: "a",
-            policy: &d
+            policy: &d,
+            helper: false,
         }
         .rights(),
         ENROLL_RIGHTS
@@ -1357,6 +1386,7 @@ fn a_request_evicted_before_its_frame_reads_the_refusal() {
         freeze: dir.as_fd(),
         kill: dir.as_fd(),
         policy: memfd_.as_fd(),
+        helper: None,
     };
     assert_eq!(
         enroll(&shut(Some(&other)), "late", "digest", fds).expect("the refusal"),

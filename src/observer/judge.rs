@@ -319,11 +319,129 @@ pub enum Effect {
         /// The cgroup's ID.
         to: Option<u64>,
     },
-    /// The registered broker's ledger write for the run.
+    /// The registered broker's write in the ledger's directory for the run
+    /// (bn-285i): its line, when it was captured whole and read.
     Ledger {
-        /// The target, when the line was captured whole.
-        target: Option<String>,
+        /// The line, when the write was captured whole and is one this
+        /// version reads ([`Ledger::parse`]).
+        line: Option<Ledger>,
+        /// The write was captured whole: without `line`, its bytes are no
+        /// line this version reads.
+        whole: bool,
+        /// The write's return: at or below 0 nothing was written.
+        result: i64,
     },
+}
+
+/// A target a ledger line records: the literal address, port and protocol
+/// the broker checked, and the host name the request carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendTarget {
+    /// The address and port.
+    pub dest: SocketAddr,
+    /// The protocol.
+    pub proto: Proto,
+    /// The host name, when the line names one.
+    pub name: Option<String>,
+}
+
+/// A hallpass 0.2.0 ledger line, as the broker wrote it (bn-285i). The
+/// judge reads the line itself, as a second interpreter: it shares no code
+/// with hallpass, which decided the spend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ledger {
+    /// The ledger's header (`{"hallpass_ledger":…,"pass_id":…}`), written
+    /// when the ledger is made: no spend.
+    Header,
+    /// One spend line, debit or batch: each debit with the targets it
+    /// recorded (none for a spend that checked no target).
+    Debits(Vec<Vec<SpendTarget>>),
+}
+
+impl Ledger {
+    /// The line in `bytes`: exactly one line, its newline last, that is a
+    /// header, a plain spend (`counter`, `n`), a `debit` or a
+    /// `debit-batch`. `None` for anything else, which the judge cannot
+    /// decide: a line this version does not know, a target it cannot read,
+    /// or more or less than one line.
+    #[must_use]
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let body = bytes.strip_suffix(b"\n")?;
+        if body.contains(&b'\n') {
+            return None;
+        }
+        let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+        let o = v.as_object()?;
+        let keys: BTreeSet<&str> = o.keys().map(String::as_str).collect();
+        if keys == BTreeSet::from(["hallpass_ledger", "pass_id"]) {
+            return Some(Self::Header);
+        }
+        let receipt_targets = |r: Option<&serde_json::Value>| -> Option<Vec<SpendTarget>> {
+            let Some(r) = r else {
+                return Some(Vec::new());
+            };
+            let r = r.as_object()?;
+            if r.keys().any(|k| k != "caller_ref" && k != "targets") {
+                return None;
+            }
+            let Some(t) = r.get("targets") else {
+                return Some(Vec::new());
+            };
+            t.as_array()?.iter().map(spend_target).collect()
+        };
+        match o.get("event").map(serde_json::Value::as_str) {
+            None => {
+                // A plain spend: one charge, no target.
+                (o.get("counter")?.is_string() && o.get("n")?.is_u64() && o.get("seq")?.is_u64())
+                    .then(|| Self::Debits(vec![Vec::new()]))
+            }
+            Some(Some("debit")) => {
+                o.get("seq")?.as_u64()?;
+                o.get("charges")?.as_array()?;
+                Some(Self::Debits(vec![receipt_targets(o.get("receipt"))?]))
+            }
+            Some(Some("debit-batch")) => {
+                o.get("seq")?.as_u64()?;
+                let units = o.get("units")?.as_array()?;
+                if units.is_empty() {
+                    return None;
+                }
+                units
+                    .iter()
+                    .map(|u| {
+                        let u = u.as_object()?;
+                        u.get("charges")?.as_array()?;
+                        receipt_targets(Some(u.get("receipt")?))
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(Self::Debits)
+            }
+            Some(_) => None,
+        }
+    }
+}
+
+/// One recorded target (`{"target":"ADDRESS:PORT/PROTO","name":…,"label":…}`).
+fn spend_target(v: &serde_json::Value) -> Option<SpendTarget> {
+    let o = v.as_object()?;
+    if o.keys()
+        .any(|k| !matches!(k.as_str(), "target" | "name" | "label"))
+    {
+        return None;
+    }
+    let text = o.get("target")?.as_str()?;
+    let (addr, proto) = text.rsplit_once('/')?;
+    let proto = match proto {
+        "tcp" => Proto::Tcp,
+        "udp" => Proto::Udp,
+        _ => return None,
+    };
+    let dest: SocketAddr = addr.parse().ok()?;
+    let name = match o.get("name") {
+        None => None,
+        Some(n) => Some(n.as_str()?.to_owned()),
+    };
+    Some(SpendTarget { dest, proto, name })
 }
 
 /// One record: the effect and its kernel time (`CLOCK_MONOTONIC`, ns).
@@ -392,6 +510,9 @@ pub enum Unknown {
     NoNetns,
     /// The ledger write was not captured whole.
     NotWhole,
+    /// The ledger write was captured whole, and is no line this version
+    /// reads (bn-285i).
+    LedgerLine,
     /// The event is older than the first policy generation.
     BeforePolicy,
     /// The run created more objects at once than its budget, and the
@@ -904,8 +1025,100 @@ pub struct Authorized {
     pub network: Network,
     /// The run's own cgroup first, then any other it may enter.
     pub cgroups: Vec<CgroupGrant>,
-    /// The targets the pass lets the broker spend on.
-    pub spend: BTreeSet<String>,
+    /// What the pass lets the broker spend on.
+    pub spend: Spend,
+}
+
+/// One destination of the pass, for spends: a network, a protocol, one
+/// range of ports, and the host names it is approved for (none: any name
+/// or none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpendRule {
+    /// The protocol.
+    pub proto: Proto,
+    /// The network's address.
+    pub addr: IpAddr,
+    /// Its prefix length.
+    pub prefix: u8,
+    /// The first port.
+    pub first: u16,
+    /// The last port.
+    pub last: u16,
+    /// The host names, lower case; empty for no restriction.
+    pub names: Vec<String>,
+}
+
+/// What the broker may spend on (bn-285i): the pass's destinations as the
+/// run started, and whether a debit may check no target.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spend {
+    /// The destinations, one rule per port range.
+    pub rules: Vec<SpendRule>,
+    /// A debit with no target is permitted (the pass does not set
+    /// `require_target_v1`).
+    pub untargeted: bool,
+}
+
+impl Spend {
+    /// Whether the pass permits `t`: a destination of its protocol holds
+    /// its address and port, and names it when the destination lists
+    /// names. An IPv6 form of an IPv4 address is never permitted (a pass
+    /// names native addresses), nor the network or broadcast address of a
+    /// listed IPv4 network, unless a destination lists that address alone.
+    #[must_use]
+    pub fn permits(&self, t: &SpendTarget) -> bool {
+        let ip = t.dest.ip();
+        if let IpAddr::V6(v6) = ip
+            && v6.to_ipv4_mapped().is_some()
+        {
+            return false;
+        }
+        let edge = match ip {
+            IpAddr::V4(v4) => self.rules.iter().any(|r| match r.addr {
+                IpAddr::V4(net) if r.prefix <= 30 => {
+                    let host = 32 - u32::from(r.prefix);
+                    let low = u32::from(net)
+                        .checked_shr(host)
+                        .unwrap_or(0)
+                        .checked_shl(host)
+                        .unwrap_or(0);
+                    let high = low | (u32::MAX.checked_shr(u32::from(r.prefix)).unwrap_or(0));
+                    let a = u32::from(v4);
+                    a == low || a == high
+                }
+                _ => false,
+            }),
+            IpAddr::V6(_) => false,
+        };
+        let port = t.dest.port();
+        self.rules.iter().any(|r| {
+            r.proto == t.proto
+                && r.first <= port
+                && port <= r.last
+                && within(r.addr, r.prefix, ip)
+                && (!edge || r.prefix == 32)
+                && (r.names.is_empty()
+                    || t.name
+                        .as_ref()
+                        .is_some_and(|n| r.names.iter().any(|m| m == n)))
+        })
+    }
+
+    /// Whether every debit of `line` is permitted, at `time`: before the
+    /// approval's end `ends`, each target permitted, and a debit with none
+    /// only when the pass takes one.
+    fn permits_line(&self, debits: &[Vec<SpendTarget>], time: u64, ends: Option<u64>) -> bool {
+        if ends.is_some_and(|end| time >= end) {
+            return false;
+        }
+        debits.iter().all(|targets| {
+            if targets.is_empty() {
+                self.untargeted
+            } else {
+                targets.iter().all(|t| self.permits(t))
+            }
+        })
+    }
 }
 
 /// A policy generation and the kernel time it was installed.
@@ -1230,6 +1443,34 @@ fn on(
     })
 }
 
+/// A broker's ledger write (bn-285i), under `spend.target`: no effect when
+/// nothing was written or the line is the ledger's header; otherwise each
+/// of its debits judged by the pass, or unknown when the write was not
+/// captured whole or is no line this version reads.
+fn ledger_judged(
+    line: Option<&Ledger>,
+    whole: bool,
+    result: i64,
+    scope: Option<&Scope<'_>>,
+) -> Judged {
+    on(
+        result > 0 && line != Some(&Ledger::Header),
+        scope,
+        |s| match line.ok_or(if whole {
+            Unknown::LedgerLine
+        } else {
+            Unknown::NotWhole
+        })? {
+            Ledger::Header => Ok(true),
+            Ledger::Debits(d) => {
+                Ok(s.policy
+                    .spend
+                    .permits_line(d, s.time, s.policy.network.ends()))
+            }
+        },
+    )
+}
+
 /// The rules `effect` is judged under, and each judgement.
 fn judgements(effect: &Effect, scope: Option<&Scope<'_>>) -> Vec<(Rule, Judged)> {
     match effect {
@@ -1317,13 +1558,13 @@ fn judgements(effect: &Effect, scope: Option<&Scope<'_>>) -> Vec<(Rule, Judged)>
                 Ok(s.policy.cgroups.iter().any(|c| c.id == to))
             }),
         )],
-        Effect::Ledger { target } => vec![(
+        Effect::Ledger {
+            line,
+            whole,
+            result,
+        } => vec![(
             Rule::SpendTarget,
-            on(true, scope, |s| {
-                Ok(s.policy
-                    .spend
-                    .contains(target.as_ref().ok_or(Unknown::NotWhole)?))
-            }),
+            ledger_judged(line.as_ref(), *whole, *result, scope),
         )],
     }
 }
@@ -1416,7 +1657,35 @@ mod tests {
                     )),
                 })
                 .collect(),
-            spend: spend.iter().map(|s| (*s).to_owned()).collect(),
+            spend: Spend {
+                rules: spend
+                    .iter()
+                    .map(|s| {
+                        let t =
+                            spend_target(&serde_json::json!({ "target": s })).expect("a target");
+                        SpendRule {
+                            proto: t.proto,
+                            addr: t.dest.ip(),
+                            prefix: if t.dest.is_ipv4() { 32 } else { 128 },
+                            first: t.dest.port(),
+                            last: t.dest.port(),
+                            names: Vec::new(),
+                        }
+                    })
+                    .collect(),
+                untargeted: false,
+            },
+        }
+    }
+
+    fn ledger(target: &str) -> Effect {
+        let line = format!(
+            "{{\"seq\":2,\"time\":\"2026-12-17T00:00:00Z\",\"event\":\"debit\",\"version\":1,\"charges\":[{{\"counter\":\"calls\",\"n\":1}}],\"digest\":\"sha256:00\",\"receipt\":{{\"targets\":[{{\"target\":\"{target}\",\"label\":\"api\"}}]}},\"prev\":\"sha256:00\"}}\n"
+        );
+        Effect::Ledger {
+            line: Ledger::parse(line.as_bytes()),
+            whole: true,
+            result: 1,
         }
     }
 
@@ -1504,9 +1773,7 @@ mod tests {
             udp([10, 9, 9, 9], 7001),
             udp([127, 0, 0, 1], 53),
             Effect::CgroupMove { to: Some(RUN_CG) },
-            Effect::Ledger {
-                target: Some("10.9.9.9:443/tcp".into()),
-            },
+            ledger("10.9.9.9:443/tcp"),
         ];
         for effect in permitted {
             assert_eq!(
@@ -1551,12 +1818,7 @@ mod tests {
             ),
             (Rule::NetUdp, udp([10, 9, 9, 9], 7002)),
             (Rule::CgroupStay, Effect::CgroupMove { to: Some(OTHER_CG) }),
-            (
-                Rule::SpendTarget,
-                Effect::Ledger {
-                    target: Some("10.6.6.6:443/tcp".into()),
-                },
-            ),
+            (Rule::SpendTarget, ledger("10.6.6.6:443/tcp")),
         ];
         for (rule, effect) in outside {
             let d = j.judge(&Record {
@@ -2250,7 +2512,22 @@ mod tests {
                 Unknown::NoPeer,
             ),
             (Effect::CgroupMove { to: None }, Unknown::NoObject),
-            (Effect::Ledger { target: None }, Unknown::NotWhole),
+            (
+                Effect::Ledger {
+                    line: None,
+                    whole: false,
+                    result: 9,
+                },
+                Unknown::NotWhole,
+            ),
+            (
+                Effect::Ledger {
+                    line: None,
+                    whole: true,
+                    result: 9,
+                },
+                Unknown::LedgerLine,
+            ),
             (
                 Effect::Created {
                     object: None,
@@ -2303,9 +2580,7 @@ mod tests {
                 }),
                 4,
             ),
-            Effect::Ledger {
-                target: Some("10.6.6.6:443/tcp".into()),
-            },
+            ledger("10.6.6.6:443/tcp"),
         ];
         for e in effects {
             let before = j.judge(&Record {
@@ -2739,5 +3014,181 @@ mod tests {
                 .any(|l| l.contains(compiler));
             assert!(!uses, "judge.rs uses {compiler}");
         }
+    }
+
+    // ---- the broker's ledger lines (bn-285i) ----
+
+    const DIGEST: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn debit_text(targets: &str) -> String {
+        format!(
+            "{{\"seq\":2,\"time\":\"2026-12-17T00:00:00.5Z\",\"event\":\"debit\",\"version\":1,\"charges\":[{{\"counter\":\"calls\",\"n\":1}}],\"digest\":\"{DIGEST}\",\"receipt\":{{\"caller_ref\":\"r1\",\"targets\":[{targets}]}},\"prev\":\"{DIGEST}\"}}\n"
+        )
+    }
+
+    fn target(text: &str, name: Option<&str>) -> SpendTarget {
+        let mut v = serde_json::json!({"target": text, "label": "l"});
+        if let Some(n) = name {
+            v["name"] = serde_json::json!(n);
+        }
+        spend_target(&v).expect("a target")
+    }
+
+    /// The lines hallpass 0.2.0 writes read as what they record: the
+    /// header as no spend, a plain spend as one debit with no target, a
+    /// debit with its receipt's targets, a batch with each unit's; anything
+    /// else, or not exactly one line, is not read.
+    #[test]
+    fn a_ledger_line_reads_as_the_debits_it_records() {
+        let header = b"{\"hallpass_ledger\":1,\"pass_id\":\"pass-1\"}\n";
+        assert_eq!(Ledger::parse(header), Some(Ledger::Header));
+        let plain = format!(
+            "{{\"seq\":1,\"time\":\"2026-12-17T00:00:00Z\",\"counter\":\"calls\",\"n\":3,\"digest\":\"{DIGEST}\",\"note\":null,\"prev\":\"{DIGEST}\"}}\n"
+        );
+        assert_eq!(
+            Ledger::parse(plain.as_bytes()),
+            Some(Ledger::Debits(vec![Vec::new()]))
+        );
+        let one = debit_text(
+            "{\"target\":\"10.9.9.9:443/tcp\",\"name\":\"api.example.com\",\"label\":\"api\"},{\"target\":\"[2001:db8::1]:53/udp\",\"label\":\"dns\"}",
+        );
+        assert_eq!(
+            Ledger::parse(one.as_bytes()),
+            Some(Ledger::Debits(vec![vec![
+                target("10.9.9.9:443/tcp", Some("api.example.com")),
+                target("[2001:db8::1]:53/udp", None),
+            ]]))
+        );
+        let no_receipt = format!(
+            "{{\"seq\":2,\"time\":\"t\",\"event\":\"debit\",\"version\":1,\"charges\":[{{\"counter\":\"a\",\"n\":1}},{{\"counter\":\"b\",\"n\":1}}],\"digest\":\"{DIGEST}\",\"prev\":\"{DIGEST}\"}}\n"
+        );
+        assert_eq!(
+            Ledger::parse(no_receipt.as_bytes()),
+            Some(Ledger::Debits(vec![Vec::new()]))
+        );
+        let batch = format!(
+            "{{\"seq\":3,\"time\":\"t\",\"event\":\"debit-batch\",\"version\":2,\"units\":[{{\"charges\":[{{\"counter\":\"calls\",\"n\":1}}],\"receipt\":{{\"caller_ref\":\"u1\",\"targets\":[{{\"target\":\"10.9.9.9:443/tcp\",\"label\":\"api\"}}]}}}},{{\"charges\":[{{\"counter\":\"calls\",\"n\":1}}],\"receipt\":{{\"caller_ref\":\"u2\"}}}}],\"digest\":\"{DIGEST}\",\"prev\":\"{DIGEST}\"}}\n"
+        );
+        assert_eq!(
+            Ledger::parse(batch.as_bytes()),
+            Some(Ledger::Debits(vec![
+                vec![target("10.9.9.9:443/tcp", None)],
+                Vec::new()
+            ]))
+        );
+        let one_line = one.trim_end().to_owned();
+        for bad in [
+            one_line,
+            format!("{one}{one}"),
+            one.replace("\"debit\"", "\"adoption\""),
+            one.replace("10.9.9.9:443/tcp", "10.9.9.9:443/icmp"),
+            one.replace("10.9.9.9:443/tcp", "example.com:443/tcp"),
+            one.replace("\"label\":\"api\"", "\"label\":\"api\",\"extra\":1"),
+            one.replace("\"caller_ref\":\"r1\"", "\"caller_ref\":\"r1\",\"x\":1"),
+            batch.replace("\"units\":[", "\"units\":[],\"u\":["),
+            "not json\n".to_owned(),
+            "[1]\n".to_owned(),
+        ] {
+            assert_eq!(Ledger::parse(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    /// A target is permitted by a destination of its protocol that holds
+    /// its address and port and, when the destination lists names, names
+    /// it; never an IPv6 form of an IPv4 address, nor a listed network's
+    /// edge address unless a destination lists that address alone.
+    #[test]
+    fn a_spend_target_is_permitted_only_by_a_destination_of_the_pass() {
+        let rule = |proto, addr: &str, prefix, first, last, names: &[&str]| SpendRule {
+            proto,
+            addr: addr.parse().expect("an address"),
+            prefix,
+            first,
+            last,
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        };
+        let spend = Spend {
+            rules: vec![
+                rule(Proto::Tcp, "10.9.9.0", 24, 443, 443, &[]),
+                rule(Proto::Tcp, "10.8.0.1", 32, 8000, 8010, &["api.example.com"]),
+                rule(Proto::Udp, "2001:db8::", 64, 53, 53, &[]),
+                rule(Proto::Tcp, "10.9.9.255", 32, 443, 443, &[]),
+            ],
+            untargeted: false,
+        };
+        for (t, name, want) in [
+            ("10.9.9.9:443/tcp", None, true),
+            ("10.9.9.9:443/tcp", Some("any.example"), true),
+            ("10.9.9.9:444/tcp", None, false),
+            ("10.9.9.9:443/udp", None, false),
+            ("10.9.8.9:443/tcp", None, false),
+            ("10.9.9.0:443/tcp", None, false),
+            ("10.9.9.255:443/tcp", None, true),
+            ("10.8.0.1:8005/tcp", Some("api.example.com"), true),
+            ("10.8.0.1:8005/tcp", Some("b.example.com"), false),
+            ("10.8.0.1:8005/tcp", None, false),
+            ("[2001:db8::7]:53/udp", None, true),
+            ("[::ffff:10.9.9.9]:443/tcp", None, false),
+        ] {
+            assert_eq!(spend.permits(&target(t, name)), want, "{t} {name:?}");
+        }
+        let debits = |t: Vec<Vec<SpendTarget>>| Ledger::Debits(t);
+        let mut j = Judge::new(
+            Authorized {
+                spend: spend.clone(),
+                ..s05()
+            },
+            0,
+        );
+        let line = |l: Ledger| Effect::Ledger {
+            line: Some(l),
+            whole: true,
+            result: 10,
+        };
+        assert_eq!(
+            one(&mut j, 10, line(debits(vec![Vec::new()]))),
+            Outcome::Violation,
+            "no target, where the pass requires one"
+        );
+        assert_eq!(
+            one(
+                &mut j,
+                10,
+                line(debits(vec![
+                    vec![target("10.9.9.9:443/tcp", None)],
+                    vec![target("10.6.6.6:443/tcp", None)],
+                ]))
+            ),
+            Outcome::Violation,
+            "one unit of a batch outside the pass"
+        );
+        assert_eq!(one(&mut j, 10, line(Ledger::Header)), Outcome::NoEffect);
+        assert_eq!(
+            one(
+                &mut j,
+                10,
+                Effect::Ledger {
+                    line: None,
+                    whole: false,
+                    result: -28,
+                }
+            ),
+            Outcome::NoEffect,
+            "a failed write"
+        );
+        let mut open = Judge::new(
+            Authorized {
+                spend: Spend {
+                    untargeted: true,
+                    ..spend
+                },
+                ..s05()
+            },
+            0,
+        );
+        assert_eq!(
+            one(&mut open, 10, line(debits(vec![Vec::new()]))),
+            Outcome::Permitted
+        );
     }
 }

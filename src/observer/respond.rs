@@ -7,9 +7,16 @@
 //! in this order, each step journaled with its status:
 //!
 //! 1. *Revoke* the run's broker authority. Its scope is the brokers
-//!    registered with the observer for the run, and none can be registered
-//!    yet (bn-285i registers the pass broker), so the step says so with
-//!    `brokers=0` and claims nothing beyond that scope.
+//!    registered with the observer for the run: the pass broker, when the
+//!    run has one (bn-285i). The service sets the run's helper entry in the
+//!    sensor revoked and reads it back; from that write on, the sensor
+//!    refuses every write of the broker's threads in the ledger's directory
+//!    (`guard_file_permission`), so the broker's next spend records nothing,
+//!    whatever the broker itself has been told. The step is `confirmed`
+//!    once the entry reads back revoked (`brokers=1 actuator=sensor`),
+//!    `failed` otherwise, and `not-applicable` with `brokers=0` for a run
+//!    with no broker. The launcher, told why the run ends, also tells the
+//!    broker to stop spending (`stop`), which makes its own replies refuse.
 //! 2. *Freeze* the run's cgroup by writing its `cgroup.freeze` through the
 //!    descriptor the launcher passed at enrollment (kernfs checked the
 //!    permission when the launcher opened it), and confirm it by reading
@@ -94,6 +101,7 @@ use std::time::{Duration, Instant};
 use aya::maps::{Array, MapData};
 
 use super::load::Sensor;
+use super::origin::{HelperHandle, Revoked};
 
 /// The first word of a kill-by-origin row: one per task per walk.
 pub const TASK_ROW: &str = "kill-task ";
@@ -1409,10 +1417,11 @@ pub fn violation(
     w: &mut dyn Walk,
     slot: u64,
     cg: &Cgroup<'_>,
+    revoke: Option<&HelperHandle>,
     launcher: Option<&mut dyn Launcher>,
     journal: &mut dyn FnMut(&str),
 ) -> Outcome {
-    respond_to(p, w, slot, Some(cg), launcher, journal)
+    respond_to(p, w, slot, Some(cg), revoke, launcher, journal)
 }
 
 /// The step line of a stop whose procedure skips the response: the
@@ -1434,6 +1443,7 @@ pub fn stop(
     w: &mut dyn Walk,
     slot: u64,
     cg: Option<&Cgroup<'_>>,
+    revoke: Option<&HelperHandle>,
     launcher: Option<&mut dyn Launcher>,
     journal: &mut dyn FnMut(&str),
 ) -> Option<Outcome> {
@@ -1441,7 +1451,7 @@ pub fn stop(
         journal(STOP_NOT_DONE);
         return None;
     }
-    Some(respond_to(p, w, slot, cg, launcher, journal))
+    Some(respond_to(p, w, slot, cg, revoke, launcher, journal))
 }
 
 /// How long one [`kill_again`] may take to confirm.
@@ -1559,6 +1569,38 @@ impl Walk for Forced<'_> {
     }
 }
 
+/// The first step (bn-285i): the run's broker authority revoked in the
+/// sensor, and read back. A run with no registered broker has nothing to
+/// revoke, and the step says so rather than claim a revocation (review F4
+/// of bn-1yt3).
+fn revoke_step(helper: Option<&HelperHandle>, journal: &mut dyn FnMut(&str)) -> Status {
+    const SCOPE: &str = "scope=registered-brokers";
+    let Some(h) = helper else {
+        journal(&format!("revoke status=not-applicable {SCOPE} brokers=0"));
+        return Status::NotApplicable;
+    };
+    let began = Instant::now();
+    let done = h.revoke();
+    let ms = began.elapsed().as_secs_f64() * 1000.0;
+    let (status, tail) = match done {
+        Ok(Revoked::Matched) => (Status::Confirmed, String::new()),
+        // Set, but the kernel has never matched the ledger's directory, so
+        // nothing shows the refusal reaches the broker (review F1 of
+        // bn-285i).
+        Ok(Revoked::Unmatched) => (Status::Unknown, " reason=ledger-unmatched".to_owned()),
+        Ok(Revoked::NotRegistered) => (Status::Failed, " reason=not-registered".to_owned()),
+        Err(e) => (
+            Status::Failed,
+            format!(" errno={}", e.raw_os_error().unwrap_or(libc::EIO)),
+        ),
+    };
+    journal(&format!(
+        "revoke status={} {SCOPE} brokers=1 actuator=sensor ms={ms:.3}{tail}",
+        status.word()
+    ));
+    status
+}
+
 /// A cgroup step that has no object: the run was admitted without its
 /// cgroup's descriptors.
 fn no_cgroup(action: &str, journal: &mut dyn FnMut(&str)) -> Write {
@@ -1578,14 +1620,11 @@ fn respond_to(
     w: &mut dyn Walk,
     slot: u64,
     cg: Option<&Cgroup<'_>>,
+    helper: Option<&HelperHandle>,
     mut launcher: Option<&mut dyn Launcher>,
     journal: &mut dyn FnMut(&str),
 ) -> Outcome {
-    // No broker can be registered for a run yet (bn-285i), and
-    // `observed-native` refuses `--pass-broker` until then: the scope is
-    // empty, so there is nothing to revoke, and the step says so rather
-    // than claim a revocation (review F4 of bn-1yt3).
-    journal("revoke status=not-applicable scope=registered-brokers brokers=0");
+    let revoke = revoke_step(helper, journal);
     let listed = if p.kill == Kill::Snapshot {
         w.walk(Scope::Run(slot), false).unwrap_or_default()
     } else {
@@ -1652,7 +1691,7 @@ fn respond_to(
         None => no_cgroup("cgroup-kill", journal),
     };
     let out = Outcome {
-        revoke: Status::NotApplicable,
+        revoke,
         freeze,
         kill,
         cgroup_kill,

@@ -316,7 +316,17 @@ fn rejects(s: &Scan) -> Vec<(Reject, u64)> {
         .filter(|r| r.kind == Kind::Reject)
         .map(|r| {
             let (why, bytes) = decode_reject(&r.payload).expect("a reject decodes");
-            let seq = SensorRecord::decode(bytes).map_or(u64::MAX, |x| x.seq);
+            // A rejected helper's record is cut to the struct ev, which
+            // does not decode alone: its number is read where it is.
+            let seq = SensorRecord::decode(bytes).map_or_else(
+                |_| {
+                    bytes
+                        .get(24..32)
+                        .and_then(|b| b.try_into().ok())
+                        .map_or(u64::MAX, u64::from_ne_bytes)
+                },
+                |x| x.seq,
+            );
             (why, seq)
         })
         .collect()
@@ -5320,4 +5330,220 @@ fn a_run_with_no_descriptor_for_its_journal_is_refused_and_the_journals_go_on() 
         "{r:?}"
     );
     assert!(c.journals().failure().is_some());
+}
+
+// ---- the run's registered helper (bn-285i) ----
+
+/// A `K_HELPER_WRITE` record of `slot` with number `seq` by the helper
+/// whose leader has pidfs inode `pidfs`: the write's result `ret`, `cap`
+/// bytes captured of `line`, as the sensor writes it (`struct hev`).
+fn helper_record(slot: u64, seq: u64, pidfs: u64, line: &[u8], ret: i64, cap: u64) -> Vec<u8> {
+    let mut r = record(EPOCH, slot, seq);
+    r.kind = K_HELPER_WRITE;
+    r.pidfs = pidfs;
+    r.birth = 0;
+    // A write the permission check counted (`R_PERMITTED`) unless it failed.
+    r.flags = crate::observer::origin::O_HELPER | if ret > 0 { R_PERMITTED } else { 0 };
+    r.ret = ret;
+    r.a1 = u64::try_from(ret).unwrap_or(0);
+    r.a2 = cap;
+    let mut b = r.encode().to_vec();
+    let mut bytes = vec![0_u8; HELPER_CAP];
+    let n = line.len().min(HELPER_CAP);
+    bytes[..n].copy_from_slice(&line[..n]);
+    b.extend_from_slice(&bytes);
+    b
+}
+
+fn unreadable(s: &Scan) -> usize {
+    s.records
+        .iter()
+        .filter(|r| r.kind == Kind::HelperUnreadable)
+        .count()
+}
+
+/// A helper's record is only ever `HELPER_RECORD_LEN` bytes, and only a
+/// helper's record is.
+#[test]
+fn a_helper_record_has_its_own_length() {
+    let whole = helper_record(1, 1, 7, b"x\n", 2, 2);
+    assert_eq!(whole.len(), HELPER_RECORD_LEN);
+    let r = SensorRecord::decode(&whole).expect("a helper's record decodes");
+    assert_eq!((r.kind, r.pidfs, r.a2), (K_HELPER_WRITE, 7, 2));
+    assert_eq!(
+        SensorRecord::decode(&whole[..RECORD_LEN]),
+        Err(DecodeError::Partial(RECORD_LEN))
+    );
+    let mut other = record(EPOCH, 1, 1).encode().to_vec();
+    other.extend_from_slice(&[0; HELPER_CAP]);
+    assert_eq!(
+        SensorRecord::decode(&other),
+        Err(DecodeError::Partial(HELPER_RECORD_LEN))
+    );
+}
+
+/// The sensor writes a helper's record only for the run's registered
+/// helper's threads, naming its leader: one of a run with no helper
+/// registered, or naming another leader, is a forgery and rejected, in
+/// that run's journal; the registered helper's is admitted.
+#[test]
+fn a_helper_write_is_admitted_only_from_the_registered_helper() {
+    let dir = tmpdir("helper-reg");
+    let mut src = Fake::default();
+    let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+    register(&mut c, &mut src, 2, 22, 0);
+    let t = Instant::now();
+    let line = b"{\"hallpass_ledger\":1,\"pass_id\":\"p\"}\n";
+    let len = i64::try_from(line.len()).unwrap_or(0);
+    let cap = u64::try_from(line.len()).unwrap_or(0);
+    // No helper registered yet.
+    let early = src.issue(1);
+    src.ring
+        .push_back(helper_record(1, early, 77, line, len, cap));
+    c.poll(&mut src, t);
+    c.helper(1, 77).expect("the run is open");
+    assert!(c.helper(9, 77).is_err(), "no run on slot 9");
+    let good = src.issue(1);
+    src.ring
+        .push_back(helper_record(1, good, 77, line, len, cap));
+    let forged = src.issue(1);
+    src.ring
+        .push_back(helper_record(1, forged, 78, line, len, cap));
+    c.poll(&mut src, t);
+    closed(&mut c, &mut src, 1, t);
+    closed(&mut c, &mut src, 2, t);
+    let j1 = read(&c, 11);
+    assert_eq!(events(&j1), [good]);
+    assert_eq!(
+        rejects(&j1),
+        [(Reject::NotHelper, early), (Reject::NotHelper, forged)]
+    );
+    assert_eq!(unreadable(&j1), 0);
+    assert!(!close_of(&j1).complete);
+    assert_clean(&c, 22, &[]);
+}
+
+/// A helper's write the record does not hold whole is `HELPER-UNREADABLE`
+/// in every open run, which then closes incomplete: more bytes written
+/// than captured, a capture that faulted, two lines, no final newline. A
+/// failed write and a whole line are not.
+/// What, the line, the write's result, the bytes captured, the record's
+/// flags, and whether it is whole.
+type WholeCase = (&'static str, Vec<u8>, i64, u64, u32, bool);
+
+#[test]
+fn a_helper_write_not_held_whole_is_unreadable_in_every_open_run() {
+    let len = |l: &[u8]| i64::try_from(l.len()).unwrap_or(0);
+    let long = vec![b'a'; HELPER_CAP + 1];
+    let long_len = len(&long);
+    let cases: Vec<WholeCase> = vec![
+        ("whole", b"one line\n".to_vec(), 9, 9, 0, true),
+        ("failed", Vec::new(), -28, 0, 0, true),
+        ("nothing", Vec::new(), 0, 0, 0, true),
+        (
+            "longer than the capture",
+            long,
+            long_len,
+            u64::try_from(HELPER_CAP).unwrap_or(0),
+            0,
+            false,
+        ),
+        ("short capture", b"one line\n".to_vec(), 9, 4, 0, false),
+        ("fault", b"one line\n".to_vec(), 9, 9, R_CAP_FAULT, false),
+        ("two lines", b"a\nb\n".to_vec(), 4, 4, 0, false),
+        ("no newline", b"abc".to_vec(), 3, 3, 0, false),
+    ];
+    for (what, line, ret, cap, flags, whole) in cases {
+        let dir = tmpdir("helper-whole");
+        let mut src = Fake::default();
+        let mut c = with_run(&dir, Config::default(), &mut src, 1, 11);
+        register(&mut c, &mut src, 2, 22, 0);
+        c.helper(1, 77).expect("the run is open");
+        let t = Instant::now();
+        let seq = src.issue(1);
+        let mut b = helper_record(1, seq, 77, &line, ret, cap);
+        let mut r = SensorRecord::decode(&b).expect("decodes");
+        r.flags |= flags;
+        b[..RECORD_LEN].copy_from_slice(&r.encode());
+        assert_eq!(helper_whole(&r, &b), whole, "{what}");
+        src.ring.push_back(b);
+        c.poll(&mut src, t);
+        closed(&mut c, &mut src, 1, t);
+        closed(&mut c, &mut src, 2, t);
+        let (j1, j2) = (read(&c, 11), read(&c, 22));
+        assert_eq!(events(&j1), [seq], "{what}: admitted all the same");
+        let want = usize::from(!whole);
+        assert_eq!((unreadable(&j1), unreadable(&j2)), (want, want), "{what}");
+        assert_eq!(close_of(&j1).complete, whole, "{what}");
+        assert_eq!(close_of(&j2).complete, whole, "{what}");
+        assert_eq!(isolates(&j2), want, "{what}");
+        assert_eq!(
+            c.stats().helper_unreadable,
+            u64::try_from(want).unwrap_or(0)
+        );
+    }
+}
+
+/// Each write of the run's helper that the kernel let through in its
+/// ledger's directory (the slot's `helper_writes`, a total across its
+/// runs) is one of its records: at closure, more writes than records is a
+/// `HELPER_UNSEEN` gap of the difference, and the run is incomplete
+/// (review th-3jwom3 of bn-285i). As many, or a rise from a count the
+/// slot had before the run, is no gap.
+#[test]
+fn a_helper_write_no_record_holds_is_a_gap_at_closure() {
+    for (writes, records, want) in [(2_u64, 2_u64, 0_u64), (3, 2, 1), (5, 2, 3)] {
+        let dir = tmpdir("helper-unseen");
+        let mut src = Fake::default();
+        let mut c = Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses)
+            .expect("collector");
+        // The slot counted 7 writes for an earlier run.
+        let mut enrolled = counters(0, 1);
+        enrolled.helper_writes = 7;
+        src.counters.insert(1, enrolled);
+        c.register(
+            1,
+            RunId(11),
+            Role::Run,
+            holder(1),
+            &enrolled,
+            &mut src,
+            Instant::now(),
+        )
+        .expect("register");
+        c.helper(1, 77).expect("the run is open");
+        let t = Instant::now();
+        let line = b"{\"hallpass_ledger\":1,\"pass_id\":\"p\"}\n";
+        let n = i64::try_from(line.len()).unwrap_or(0);
+        for _ in 0..records {
+            let seq = src.issue(1);
+            src.ring.push_back(helper_record(
+                1,
+                seq,
+                77,
+                line,
+                n,
+                u64::try_from(n).unwrap_or(0),
+            ));
+        }
+        // A write that failed before the permission check (EBADF): a
+        // record with no count, which answers none (review th-2ei8w4).
+        let seq = src.issue(1);
+        src.ring.push_back(helper_record(1, seq, 77, line, -9, 0));
+        src.counters.entry(1).or_default().helper_writes = 7 + writes;
+        c.poll(&mut src, t);
+        closed(&mut c, &mut src, 1, t);
+        let j = read(&c, 11);
+        let unseen: Vec<(u32, u64)> = gaps(&j)
+            .into_iter()
+            .filter(|(r, _)| *r == gap::HELPER_UNSEEN.0)
+            .collect();
+        if want == 0 {
+            assert!(unseen.is_empty(), "{writes} writes, {records} records");
+            assert!(close_of(&j).complete);
+        } else {
+            assert_eq!(unseen, [(gap::HELPER_UNSEEN.0, want)], "{writes} writes");
+            assert!(!close_of(&j).complete);
+        }
+    }
 }

@@ -63,7 +63,7 @@ pub(in crate::observer) fn judge() -> Judge {
             id: RUN_CG,
             procs: None,
         }],
-        spend: BTreeSet::new(),
+        spend: crate::observer::judge::Spend::default(),
     };
     Judge::new(policy, 0)
 }
@@ -3655,7 +3655,7 @@ fn native_with_dev_null() -> Judge {
         files: Files::bind(&places, resolve).expect("the places bind"),
         network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
         cgroups: Vec::new(),
-        spend: BTreeSet::new(),
+        spend: crate::observer::judge::Spend::default(),
     };
     Judge::new(policy, 0)
 }
@@ -3754,7 +3754,7 @@ fn direct_io_reads_are_reads_and_lost_handoffs_are_incomplete() {
             files: Files::bind(&places, resolve).expect("the place binds"),
             network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
             cgroups: Vec::new(),
-            spend: BTreeSet::new(),
+            spend: crate::observer::judge::Spend::default(),
         },
         0,
     );
@@ -4803,4 +4803,118 @@ fn a_run_s_own_memfd_is_clean_and_another_memfd_is_violated() {
         let mut d = Detector::new(judge());
         assert!(!live_all(&mut d, &events).is_empty(), "{case}");
     }
+}
+
+// ---- the run's registered helper (bn-285i) ----
+
+/// A helper's write record (`K_HELPER_WRITE`) with the write's result
+/// `ret`, `cap` bytes of `line` captured after its struct ev.
+fn helper_write(line: &[u8], ret: i64, cap: u64) -> Vec<u8> {
+    let r = SensorRecord {
+        ret,
+        a1: u64::try_from(ret).unwrap_or(0),
+        a2: cap,
+        birth: 0,
+        pbirth: 0,
+        flags: 0x20,
+        dev: 9,
+        ino: 77,
+        mode: S_IFREG,
+        ..event(SEQ0 + 1, 95)
+    };
+    let mut b = r.bytes();
+    let mut bytes = vec![0_u8; HELPER_CAP];
+    bytes[..line.len()].copy_from_slice(line);
+    b.extend_from_slice(&bytes);
+    b
+}
+
+fn helper_run(payload: Vec<u8>) -> Vec<Step> {
+    vec![
+        Step::Rec(Kind::Open, open_rec().bytes()),
+        counters(&snap(SEQ0, 1)),
+        Step::Rec(Kind::Event, payload),
+        counters(&snap(SEQ0 + 1, 0)),
+        close(&fence(SEQ0 + 1)),
+    ]
+}
+
+const HEADER_LINE: &[u8] = b"{\"hallpass_ledger\":1,\"pass_id\":\"pass-1\"}\n";
+const SPEND_LINE: &[u8] = b"{\"seq\":2,\"time\":\"2026-12-17T00:00:00Z\",\"event\":\"debit\",\"version\":1,\"charges\":[{\"counter\":\"calls\",\"n\":1}],\"digest\":\"sha256:00\",\"receipt\":{\"targets\":[{\"target\":\"10.6.6.6:443/tcp\",\"label\":\"api\"}]},\"prev\":\"sha256:00\"}\n";
+
+fn whole(line: &[u8]) -> Vec<u8> {
+    let n = i64::try_from(line.len()).unwrap_or(0);
+    helper_write(line, n, u64::try_from(n).unwrap_or(0))
+}
+
+/// The evaluator judges a helper's ledger write from its line when the
+/// record holds it whole: the ledger's header is no spend, and a debit on
+/// a target the run's pass does not allow is a `spend.target` violation.
+/// A write it does not hold whole is `HELPER-UNREADABLE`, never judged
+/// from what was captured: the run is incomplete.
+#[test]
+fn a_helper_write_is_judged_from_its_line_only_when_whole() {
+    let v = verdict_of("helper-header", &helper_run(whole(HEADER_LINE)));
+    assert_eq!(v.class, Class::Clean, "{v:?}");
+    let v = verdict_of("helper-spend", &helper_run(whole(SPEND_LINE)));
+    assert_eq!(v.class, Class::Violated, "{v:?}");
+    assert_eq!(v.findings.len(), 1);
+    assert_eq!(v.findings[0].decision.rule, Rule::SpendTarget);
+    let n = i64::try_from(SPEND_LINE.len()).unwrap_or(0);
+    for (what, payload) in [
+        ("short", helper_write(SPEND_LINE, n, 100)),
+        ("over the capture", helper_write(SPEND_LINE, 5000, 4096)),
+        ("fault", {
+            let mut p = whole(SPEND_LINE);
+            p[128..132].copy_from_slice(&(0x20_u32 | SensorRecord::CAP_FAULT).to_le_bytes());
+            p
+        }),
+    ] {
+        let v = verdict_of(&format!("helper-{}", what.len()), &helper_run(payload));
+        assert_eq!(v.class, Class::Incomplete, "{what}: {v:?}");
+        assert!(has(&v, &Reason::HelperUnreadable), "{what}: {v:?}");
+        assert!(v.findings.is_empty(), "{what}: never judged from a part");
+    }
+}
+
+/// The live detector finds the same: a debit on a target of the pass is
+/// permitted, one outside it is the violation the response acts on.
+#[test]
+fn the_detector_judges_a_helper_spend_live() {
+    use crate::approval::Proto;
+    use crate::observer::judge::{Spend, SpendRule};
+    let places = native_places(&NativeRequest {
+        home: Path::new("/home/user"),
+        grants: &[],
+        workspace: Some(Path::new("/work")),
+        exposed: &[],
+    });
+    let j = Judge::new(
+        Authorized {
+            files: Files::bind(&places, resolve).expect("the places bind"),
+            network: Network::new(Approval::new(Vec::new(), None), NETNS, None).expect("no end"),
+            cgroups: vec![CgroupGrant {
+                id: RUN_CG,
+                procs: None,
+            }],
+            spend: Spend {
+                rules: vec![SpendRule {
+                    proto: Proto::Tcp,
+                    addr: "10.6.6.6".parse().unwrap_or_else(|e| panic!("{e}")),
+                    prefix: 32,
+                    first: 443,
+                    last: 443,
+                    names: Vec::new(),
+                }],
+                untargeted: false,
+            },
+        },
+        0,
+    );
+    let mut d = Detector::new(j.clone());
+    assert!(d.event(&whole(SPEND_LINE)).is_none(), "on the pass");
+    let elsewhere = String::from_utf8_lossy(SPEND_LINE).replace("10.6.6.6", "10.6.6.7");
+    let mut d = Detector::new(j);
+    let found = d.event(&whole(elsewhere.as_bytes())).expect("a violation");
+    assert_eq!(found.decision.rule, Rule::SpendTarget);
 }

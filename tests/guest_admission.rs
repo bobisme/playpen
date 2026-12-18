@@ -2645,9 +2645,9 @@ fn lowest_start(held: u64, limit: u64, open: u64) -> (u64, Vec<String>) {
 
 /// The map descriptors the service opens besides the sensor's own, one a
 /// pinned map: the collector's ring (`rb`, from its pin), the mapping
-/// policy's `map_run` and `map_pol`, and enrollment's `origin`, `rc` and
-/// `runs`.
-const SERVICE_MAP_COPIES: u64 = 6;
+/// policy's `map_run` and `map_pol`, and enrollment's `origin`, `rc`,
+/// `runs` and `helpers` (bn-285i).
+const SERVICE_MAP_COPIES: u64 = 7;
 
 /// What the service holds once ready, and what its start needs (bn-3c03):
 /// its ready line's `nofile-open` is what `/proc/PID/fd` lists; the

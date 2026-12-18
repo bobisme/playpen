@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr};
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -351,6 +351,21 @@ impl PassDir {
         through
     }
 
+    /// The held directory's identity as the sensor names it (bn-285i: the
+    /// sensor captures the broker's writes there): its filesystem's
+    /// superblock device ([`crate::observer::journal::sensor_device`], not
+    /// `st_dev`, which on btrfs is the subvolume's own and never the
+    /// superblock's; review F1 of bn-285i), and its inode.
+    ///
+    /// # Errors
+    /// When the directory cannot be inspected, or its filesystem not named.
+    pub fn identity(&self) -> Result<(u64, u64), String> {
+        let st = fstat(&*self.fd).map_err(|e| e.to_string())?;
+        let dev =
+            crate::observer::journal::sensor_device(self.fd.as_fd()).map_err(|e| e.to_string())?;
+        Ok((dev, st.st_ino))
+    }
+
     /// Why the pass's path no longer leads into the held directory, or
     /// `None` when it still does (same device and inode).
     #[must_use]
@@ -572,6 +587,7 @@ fn from_pass(
         pass_hosts: false,
         interval: RECHECK_INTERVAL,
         held: Vec::new(),
+        start: Arc::new(pass.clone()),
     };
     Ok(FromPass {
         approval: Approval::with_edge_scope(
@@ -766,6 +782,9 @@ pub struct PassWatch {
     pub interval: Duration,
     /// Other directories whose paths must keep leading to them.
     pub held: Vec<HeldDir>,
+    /// The pass as it was verified at start: the run's rules, whatever an
+    /// edit later allows (bn-285i).
+    start: Arc<Pass>,
 }
 
 impl PassWatch {
@@ -773,6 +792,14 @@ impl PassWatch {
     #[must_use]
     pub const fn dir(&self) -> &PassDir {
         &self.dir
+    }
+
+    /// The pass as it was verified at start (bn-285i): under
+    /// `observed-native` the broker spends only on what it allows, and the
+    /// observer judges the broker's ledger lines by it.
+    #[must_use]
+    pub fn start_pass(&self) -> &Pass {
+        &self.start
     }
 
     /// Why the pass's directory, or another held directory, is no longer
@@ -983,6 +1010,7 @@ calls = 6
         PassWatch {
             path: PathBuf::from("unused"),
             dir: dir_of(Path::new("unused")),
+            start: Arc::new(pass.clone()),
             id: pass.id,
             owner: pass.approval.owner,
             digest: Digest::of(text.as_bytes()),

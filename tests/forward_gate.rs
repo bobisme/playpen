@@ -508,7 +508,7 @@ fn approved_traffic_passes_and_refused_traffic_is_counted() {
             files: Files::default(),
             network: Network::new(approval.clone(), 1, None).expect("no end"),
             cgroups: Vec::new(),
-            spend: std::collections::BTreeSet::new(),
+            spend: playpen::observer::judge::Spend::default(),
         },
         0,
     );

@@ -952,6 +952,7 @@ fn positive() {
                     kill: fds[2].as_fd(),
                 },
                 None,
+                None,
                 &mut |s| lines.push(s.to_owned()),
             );
             for s in lines.iter().chain(&watch.lines) {
@@ -1070,6 +1071,7 @@ fn fork_storm() {
                     kill: fds[2].as_fd(),
                 },
                 None,
+                None,
                 &mut |s| lines.push(s.to_owned()),
             );
             let forks_during = shared.at(FORKS).load(Ordering::SeqCst) - forks_before;
@@ -1160,6 +1162,7 @@ fn signal_error() {
                     freeze: fds[1].as_fd(),
                     kill: fds[2].as_fd(),
                 },
+                None,
                 None,
                 &mut |s| lines.push(s.to_owned()),
             );
@@ -1275,6 +1278,7 @@ fn refused_exiting() {
             kill: fds[2].as_fd(),
         },
         None,
+        None,
         &mut |s| lines.push(s.to_owned()),
     );
     for s in &lines {
@@ -1331,7 +1335,7 @@ fn refused_exiting_holds(lines: &[String], o: &respond::Outcome, s: i32, z: i32)
 /// task rows, and its outcome.
 fn stop_response(p: &Procedure, walker: &mut dyn Walk) -> (Option<respond::Outcome>, Vec<String>) {
     let mut lines = Vec::new();
-    let o = respond::stop(p, walker, SLOT, None, None, &mut |s| {
+    let o = respond::stop(p, walker, SLOT, None, None, None, &mut |s| {
         lines.push(s.to_owned());
     });
     for s in lines.iter().filter(|s| !s.starts_with(TASK_ROW)) {

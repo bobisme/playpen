@@ -1943,6 +1943,7 @@ fn parent(
             up_r,
             held_init.as_ref(),
             cgroup.as_deref(),
+            broker,
         ) {
             Ok((e, l)) => {
                 send_byte(&down_w, RELEASE);
@@ -2082,6 +2083,16 @@ fn parent(
         // Done before anything else: the service waits for the answer.
         if link_ready && let Some(l) = service_link.as_mut() {
             let open = l.serve();
+            // The broker stops spending as soon as the service says it ends
+            // the run, beside the sensor's refusal of its writes (bn-285i).
+            if stopped_by_observer.is_none()
+                && let Some(why) = l.responding
+            {
+                tell_broker(
+                    broker,
+                    &format!("the observer service is ending the run ({})", why.word()),
+                );
+            }
             stopped_by_observer = stopped_by_observer.or(l.responding);
             if !open {
                 service_link = None;
@@ -2321,6 +2332,7 @@ fn enroll_parked(
     up_r: &OwnedFd,
     root: Option<&OwnedFd>,
     cgroup: Option<&Path>,
+    broker: Option<&crate::broker::Link>,
 ) -> Result<(crate::observed::Enrolled, crate::observed::Link), String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !st.parked.done && st.failure.is_none() && !st.eof {
@@ -2351,11 +2363,42 @@ fn enroll_parked(
     let mut grants = std::mem::take(&mut st.parked.grants);
     grants.extend(obs.held.iter().copied());
     grants.push(crate::observed::anonymous_grant()?);
-    let doc = crate::observer::policy::PolicyDoc::new(grants, netns, &plan.approval);
+    // The run's pass broker socket (bn-285i): the command may connect to
+    // it, granted by the socket's own identity, which is what the sensor
+    // names a stream's peer by (the root reaches it through a bind mount
+    // the peer is not named by).
+    if let Some(sock) = plan.broker.as_ref().and_then(|b| b.run_socket()) {
+        grants.push(crate::observed::socket_grant(sock)?);
+    }
+    let mut doc = crate::observer::policy::PolicyDoc::new(grants, netns, &plan.approval);
+    // With --pass-broker the broker is the run's helper (bn-285i): its
+    // ledger writes are judged against the pass as it was at the start.
+    let helper = match (broker, &plan.watch) {
+        (Some(b), Some(w)) => {
+            let dir = w
+                .dir()
+                .identity()
+                .map_err(|e| format!("cannot name the pass's directory to the observer: {e}"))?;
+            doc = doc.with_broker(crate::observed::spend_of(w.start_pass()), dir);
+            Some(
+                b.pidfd()
+                    .map_err(|e| format!("cannot name the pass broker to the observer: {e}"))?,
+            )
+        }
+        (Some(_), None) => return Err("--pass-broker needs --pass".into()),
+        (None, _) => None,
+    };
     if obs.stop_before_enroll {
         let _ = nix::sys::signal::raise(Signal::SIGSTOP);
     }
-    crate::observed::enroll(&obs.service, &obs.label, root.as_fd(), cgroup, &doc)
+    crate::observed::enroll(
+        &obs.service,
+        &obs.label,
+        root.as_fd(),
+        cgroup,
+        &doc,
+        helper.as_ref().map(AsFd::as_fd),
+    )
 }
 
 /// Tells the broker, if there is one, that P is stopping the command.

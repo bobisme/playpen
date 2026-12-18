@@ -126,7 +126,7 @@
 //! |---|---|
 //! | `Open` | epoch u64, slot u64, role u32, 0 u32, recursion misses u64, the enrollment counters ([`RunCounters`], 6 × u64) |
 //! | `Counters` | epoch u64, recursion misses u64, decoder errors u64, queue drops u64, the counters (6 × u64) |
-//! | `Reject` | reason u32 ([`Reject`]), 0 u32, the record's bytes (at most [`RECORD_LEN`]) |
+//! | `Reject` | reason u32 ([`Reject`]), 0 u32, the record's bytes (at most [`RECORD_LEN`]; a helper's record whole, [`HELPER_RECORD_LEN`]) |
 //! | `Isolate` | action u32 ([`Isolation`]), state u32 (1: requested), cause u32 (the gap reason, 0x100 + the reject reason, or a [`cause`]), 0 u32 |
 //! | `End` | empty |
 //! | `EpochLost` | the run's epoch u64 (0 if unknown), the epoch of the load that found it lost u64 |
@@ -151,6 +151,59 @@ use super::respond::Boundary;
 /// The length of a sensor record (`struct ev`).
 pub const RECORD_LEN: usize = 152;
 
+/// The most bytes of a helper's write a `K_HELPER_WRITE` record carries.
+///
+/// `HELPER_CAP` in the sensor (bn-285i). The pass broker refuses a request
+/// whose ledger line could be longer ([`crate::broker::LEDGER_LINE_MAX`]).
+pub const HELPER_CAP: usize = 4096;
+
+/// The length of a `K_HELPER_WRITE` record (`struct hev`): the `struct ev`
+/// of the write, then [`HELPER_CAP`] bytes, of which `a2` are the write's.
+pub const HELPER_RECORD_LEN: usize = RECORD_LEN + HELPER_CAP;
+
+/// The kind of a registered helper's write in its ledger's directory.
+///
+/// `K_HELPER_WRITE` in the sensor (bn-285i). It is numbered in the run's
+/// sequence. `pidfs` is the helper leader's pidfs inode, `ret` the
+/// write's result, `a1` the length asked for, `a2` the bytes captured (0
+/// when none could be read, with [`R_CAP_FAULT`]), `a3` the mount; the
+/// object is the file written.
+pub const K_HELPER_WRITE: u16 = 95;
+
+/// The `flags` bit of a `K_HELPER_WRITE` record whose bytes could not be
+/// read (`R_CAP_FAULT` in the sensor).
+pub const R_CAP_FAULT: u32 = 0x800_0000;
+
+/// The `flags` bit of a `K_HELPER_WRITE` record of a write the kernel's
+/// permission check let through and counted in the run's `helper_writes`
+/// (`R_PERMITTED` in the sensor; review th-2ei8w4 of cr-2vz21z).
+pub const R_PERMITTED: u32 = 0x1000_0000;
+
+/// Whether a helper record holds its write whole.
+///
+/// `r` is the `K_HELPER_WRITE` record and `b` its whole bytes. Whole is
+/// nothing written (a failed write), or every byte
+/// written captured, as one line ending in its newline. Anything else is
+/// `HELPER-UNREADABLE` (docs/sandbox-plan.md 14.29).
+#[must_use]
+pub fn helper_whole(r: &SensorRecord, b: &[u8]) -> bool {
+    if r.ret <= 0 {
+        return true;
+    }
+    let Ok(n) = usize::try_from(r.ret) else {
+        return false;
+    };
+    if r.flags & R_CAP_FAULT != 0
+        || n > HELPER_CAP
+        || u64::try_from(n).ok() != Some(r.a2)
+        || b.len() != HELPER_RECORD_LEN
+    {
+        return false;
+    }
+    let line = &b[RECORD_LEN..RECORD_LEN + n];
+    line.last() == Some(&b'\n') && !line[..n - 1].contains(&b'\n')
+}
+
 /// The magic of a sensor record (`EV_MAGIC`, "ESPP").
 pub const EV_MAGIC: u32 = 0x5050_5345;
 
@@ -171,6 +224,7 @@ pub const KINDS: &[u16] = &[
     92, // a socket's release (K_SK_RELEASE, bn-1wy5)
     93, // a send through no hooked function (K_SEND_UNHOOKED, bn-sfo4)
     94, // a memfd a run task created (K_MEMFD_NEW, bn-1774)
+    95, // a registered helper's write (K_HELPER_WRITE, bn-285i)
 ];
 
 /// The kind of a socket's release (`K_SK_RELEASE` in the sensor, bn-1wy5),
@@ -279,9 +333,19 @@ impl SensorRecord {
     /// The first [`DecodeError`] found, in the order: length, magic, size
     /// field, kind.
     pub fn decode(b: &[u8]) -> Result<Self, DecodeError> {
-        if b.len() != RECORD_LEN {
+        // A helper's record carries its bytes after the struct ev, and is
+        // only ever that long (bn-285i).
+        let helper = b.len() >= 6 && ne_u16(b, 4) == K_HELPER_WRITE;
+        if b.len()
+            != if helper {
+                HELPER_RECORD_LEN
+            } else {
+                RECORD_LEN
+            }
+        {
             return Err(DecodeError::Partial(b.len()));
         }
+        let b = &b[..RECORD_LEN];
         let magic = ne_u32(b, 0);
         if magic != EV_MAGIC {
             return Err(DecodeError::Magic(magic));
@@ -397,6 +461,10 @@ pub mod gap {
     /// The guard's lost file-owner records are above 0 (or rose, or cannot
     /// be read). Every open run, and each run registered while above 0.
     pub const FOWN_LOST: GapReason = GapReason(29);
+    /// At closure, the run's helper made more writes in its ledger's
+    /// directory than the run has helper records (bn-285i): a write no
+    /// record holds. Attributable.
+    pub const HELPER_UNSEEN: GapReason = GapReason(30);
 }
 
 /// Why a record was rejected (the [`Kind::Reject`] payload's reason).
@@ -420,6 +488,11 @@ pub enum Reject {
     /// duplicate), or called a hole after the reorder window and arriving
     /// late.
     Settled = 7,
+    /// A helper's write (`K_HELPER_WRITE`) of a run with no helper
+    /// registered, or not of the helper registered (its leader's pidfs
+    /// inode): the sensor writes one only for the registered helper's
+    /// threads (bn-285i).
+    NotHelper = 8,
 }
 
 impl Reject {
@@ -434,6 +507,7 @@ impl Reject {
             5 => Self::BeyondCounter,
             6 => Self::Duplicate,
             7 => Self::Settled,
+            8 => Self::NotHelper,
             _ => return None,
         })
     }
@@ -959,7 +1033,14 @@ impl Snapshot {
 /// The payload of a [`Kind::Reject`]: the reason and the record's bytes.
 #[must_use]
 pub fn encode_reject(reason: Reject, bytes: &[u8]) -> Vec<u8> {
-    let bytes = &bytes[..bytes.len().min(RECORD_LEN)];
+    // A helper's record whole, its captured bytes too (bn-285i); any other
+    // at most a struct ev.
+    let keep = if bytes.len() == HELPER_RECORD_LEN && SensorRecord::decode(bytes).is_ok() {
+        HELPER_RECORD_LEN
+    } else {
+        RECORD_LEN
+    };
+    let bytes = &bytes[..bytes.len().min(keep)];
     let mut p = Vec::with_capacity(8 + bytes.len());
     p.extend_from_slice(&(reason as u32).to_le_bytes());
     p.extend_from_slice(&[0; 4]);
@@ -971,7 +1052,7 @@ pub fn encode_reject(reason: Reject, bytes: &[u8]) -> Vec<u8> {
 /// well-formed one.
 #[must_use]
 pub fn decode_reject(p: &[u8]) -> Option<(Reject, &[u8])> {
-    if p.len() < 8 || p.len() > 8 + RECORD_LEN || p[4..8] != [0; 4] {
+    if p.len() < 8 || p.len() > 8 + HELPER_RECORD_LEN || p[4..8] != [0; 4] {
         return None;
     }
     Some((Reject::from_code(le_u32(p, 0))?, &p[8..]))
@@ -985,6 +1066,9 @@ pub mod cause {
     pub const RESUMED: u32 = 0x200;
     /// The run's epoch is lost ([`super::Collector::recover`]).
     pub const EPOCH_LOST: u32 = 0x201;
+    /// A helper's write the collector could not read whole
+    /// (`HELPER-UNREADABLE`, bn-285i).
+    pub const HELPER_UNREADABLE: u32 = 0x202;
 }
 
 /// The payload of a [`Kind::EpochLost`]: the run's epoch (0 when neither
@@ -1168,6 +1252,16 @@ struct Slot {
     /// A response to the run was latched ([`Collector::latch_evidence`],
     /// [`Collector::latch_stop`]): its steps may be journaled.
     latched: bool,
+    /// The registered helper's leader, by its pidfs inode
+    /// ([`Collector::helper`]; bn-285i).
+    helper: Option<u64>,
+    /// `HELPER-UNREADABLE` records journaled for the run.
+    unreadable: u64,
+    /// The run's helper's records admitted (`K_HELPER_WRITE`).
+    helper_records: u64,
+    /// The slot's `helper_writes` counter at enrollment: the slot's
+    /// counters are totals across its runs.
+    helper_start: u64,
 }
 
 /// A run whose response recovery tries again ([`Collector::recover_bounded`]).
@@ -1284,6 +1378,9 @@ impl Marked {
 pub struct Stats {
     /// Records taken from the ring.
     pub read: u64,
+    /// Helper writes admitted that their record did not hold whole
+    /// (`HELPER-UNREADABLE`, bn-285i).
+    pub helper_unreadable: u64,
     /// Records journaled as events.
     pub admitted: u64,
     /// Records rejected.
@@ -1724,6 +1821,10 @@ impl Collector {
                 pidns,
                 watched: None,
                 latched: false,
+                helper: None,
+                unreadable: 0,
+                helper_records: 0,
+                helper_start: enrolled.helper_writes,
             },
         );
         // The enrollment is a run's now, not a stray.
@@ -1873,7 +1974,9 @@ impl Collector {
         let Some(r) = self.open.get_mut(&rec.run) else {
             return;
         };
-        let reason = if rec.seq <= r.start {
+        let reason = if rec.kind == K_HELPER_WRITE && r.helper != Some(rec.pidfs) {
+            Some(Reject::NotHelper)
+        } else if rec.seq <= r.start {
             Some(Reject::BeforeStart)
         } else if rec.seq > counter {
             Some(Reject::BeyondCounter)
@@ -1889,12 +1992,60 @@ impl Collector {
             return;
         }
         r.admitted += 1;
+        // Only a record of a write the kernel's permission check counted
+        // answers that count (review th-2ei8w4 of cr-2vz21z): a write that
+        // failed before the check has a record and no count.
+        if rec.kind == K_HELPER_WRITE && rec.flags & R_PERMITTED != 0 {
+            r.helper_records += 1;
+        }
         if let Some(w) = r.watched.as_mut() {
             w.push(bytes.to_vec());
         }
         let id = r.id;
         self.stats.admitted += 1;
         let _ = self.journals.append(id, Kind::Event, bytes);
+        if rec.kind == K_HELPER_WRITE && !helper_whole(&rec, bytes) {
+            self.helper_unreadable(&rec);
+        }
+    }
+
+    /// Registers the helper of the run open on `slot` (bn-285i): its
+    /// leader's pidfs inode, as the sensor's records of its writes name
+    /// it. Until then, and for any other, a helper's write is rejected
+    /// ([`Reject::NotHelper`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CollectError::Slot`] when no run is open on `slot`.
+    pub fn helper(&mut self, slot: u64, pidfs: u64) -> Result<(), CollectError> {
+        let r = self.open.get_mut(&slot).ok_or(CollectError::Slot(slot))?;
+        r.helper = Some(pidfs);
+        Ok(())
+    }
+
+    /// A helper's write the record does not hold whole: journaled as
+    /// `HELPER-UNREADABLE` in every open run, which no run survives
+    /// complete (14.16: the ledger line cannot be judged, and the line,
+    /// not the record, names the run it spends for). Its payload: the
+    /// record's slot, sequence number, result and bytes captured, each
+    /// u64, and its flags u32 and 0 u32.
+    fn helper_unreadable(&mut self, rec: &SensorRecord) {
+        self.stats.helper_unreadable += 1;
+        let mut p = Vec::with_capacity(40);
+        for v in [rec.run, rec.seq, rec.ret.cast_unsigned(), rec.a2] {
+            p.extend_from_slice(&v.to_le_bytes());
+        }
+        p.extend_from_slice(&rec.flags.to_le_bytes());
+        p.extend_from_slice(&[0; 4]);
+        let slots: Vec<u64> = self.open.keys().copied().collect();
+        for slot in slots {
+            if let Some(r) = self.open.get_mut(&slot) {
+                r.unreadable += 1;
+                let id = r.id;
+                let _ = self.journals.append(id, Kind::HelperUnreadable, &p);
+            }
+            self.isolate(slot, cause::HELPER_UNREADABLE);
+        }
     }
 
     /// A socket's release (`K_SK_RELEASE`) of this epoch, for `slot`: it has
@@ -2615,11 +2766,22 @@ impl Collector {
         if holes > 0 {
             self.gap(slot, gap::SEQ_HOLE, holes);
         }
+        // Every write of the run's helper the kernel let through in its
+        // ledger's directory is one of its records (bn-285i).
+        let unseen = self.open.get(&slot).map_or(0, |r| {
+            fence
+                .helper_writes
+                .saturating_sub(r.helper_start)
+                .saturating_sub(r.helper_records)
+        });
+        if unseen > 0 {
+            self.gap(slot, gap::HELPER_UNSEEN, unseen);
+        }
         let Some(r) = self.open.remove(&slot) else {
             return Err(CollectError::Slot(slot));
         };
         let id = r.id;
-        let complete = r.gaps == 0 && r.rejected == 0;
+        let complete = r.gaps == 0 && r.rejected == 0 && r.unreadable == 0;
         let detail = close_detail(
             self.epoch, fence.seq, r.admitted, r.rejected, r.gaps, drained,
         );
@@ -3214,6 +3376,10 @@ impl Collector {
                 pidns: r.pidns,
                 watched: None,
                 latched: false,
+                helper: None,
+                unreadable: 0,
+                helper_records: 0,
+                helper_start: 0,
             },
         );
     }

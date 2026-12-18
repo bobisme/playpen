@@ -204,6 +204,13 @@ const TEST_SENSORS: &[(&[&str], &str)] = &[
         &["-DSENSOR_TEST", "-DSENSOR_PLANT_NO_MEMFD_NEW"],
         "sensor_no_memfd_new.bpf.o",
     ),
+    // bn-285i (review th-3jwom3): a sensor whose helper threads' calls get no
+    // vfs_write session, as when the tracer skips a task with no return
+    // stack.
+    (
+        &["-DSENSOR_TEST", "-DSENSOR_TEST_HELPER_NO_SESSION"],
+        "sensor_helper_no_session.bpf.o",
+    ),
     // bn-1774's fix round (independent review F1): the probe that reaches
     // memfd_new from mprotect, with the memfd_create gate and without it.
     (

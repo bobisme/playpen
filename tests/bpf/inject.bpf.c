@@ -17,6 +17,12 @@
 // A held-back record (bn-2g38): with `inj_cfg[4]` nonzero, the spin is 64 times as long, and the
 // busy record is not discarded: the 152 bytes in `inj` are copied into it and it is committed after
 // the spin, so a record reserved before a run's closure reaches the reader after it.
+//
+// A helper's record (bn-285i): a record of 4248 bytes (struct hev: the struct ev and the 4096 bytes of
+// a helper's write) is put in too. With `inj_cfg[5]` a run slot, the record takes that slot's next
+// sequence number first, from the sensor's own counter (`rc`, pinned and reused as the ring is), as
+// the sensor's reserve does: a forgery inside the run's sequence space, which only the collector's
+// other checks can tell from a record of the sensor's.
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -24,11 +30,23 @@
 char LICENSE[] SEC("license") = "GPL";
 
 #define REC 152
+#define REC_HELPER (152 + 4096)
 
 struct inj_rec {
-	u8 bytes[REC];
+	u8 bytes[REC_HELPER];
 	u64 len;
 };
+
+// The sensor's per-run counters (struct rcnt), reused from its pin.
+struct rcnt {
+	u64 seq, live, loss_reserve, loss_insert, stage2_missed, refuse_storage, pad[2];
+};
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1024);
+	__type(key, u32);
+	__type(value, struct rcnt);
+} rc SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
@@ -44,7 +62,7 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
-	__uint(max_entries, 5);
+	__uint(max_entries, 6);
 	__type(key, u32);
 	__type(value, u64);
 } inj_cfg SEC(".maps");
@@ -99,11 +117,23 @@ int BPF_PROG(inject, struct pt_regs *regs, long id)
 	struct inj_rec *e = bpf_map_lookup_elem(&inj, &k);
 	if (!e)
 		return 0;
+	u32 k5 = 5;
+	u64 *slot = bpf_map_lookup_elem(&inj_cfg, &k5);
+	if (slot && *slot && *slot < 1024) {
+		u32 s = *slot;
+		struct rcnt *c = bpf_map_lookup_elem(&rc, &s);
+		if (!c)
+			return 0;
+		u64 seq = __sync_fetch_and_add(&c->seq, 1) + 1;
+		__builtin_memcpy(e->bytes + 24, &seq, sizeof(seq));
+	}
 	long r;
 	if (e->len == 48)
 		r = bpf_ringbuf_output(&rb, e->bytes, 48, 0);
 	else if (e->len == REC)
 		r = bpf_ringbuf_output(&rb, e->bytes, REC, 0);
+	else if (e->len == REC_HELPER)
+		r = bpf_ringbuf_output(&rb, e->bytes, REC_HELPER, 0);
 	else
 		return 0;
 	if (!r) {

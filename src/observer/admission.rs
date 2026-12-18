@@ -120,9 +120,13 @@ pub const SOCKET: &str = "admit.sock";
 /// label and a policy digest.
 pub const MAX_FRAME: usize = 128;
 
-/// The descriptors an `ENROLL` frame carries, in order: the root's pidfd,
-/// the run's cgroup directory, its `cgroup.freeze`, its `cgroup.kill`, and
-/// the sealed policy document ([`super::policy`]).
+/// The descriptors an `ENROLL` frame carries.
+///
+/// In order: the root's pidfd, the run's cgroup directory, its
+/// `cgroup.freeze`, its `cgroup.kill`, and the sealed policy document
+/// ([`super::policy`]). An `ENROLL … helper` frame carries one more, last:
+/// a pidfd of the run's pass broker, which the service registers as the
+/// run's helper (bn-285i).
 pub const ENROLL_RIGHTS: usize = 5;
 
 /// The longest label.
@@ -379,14 +383,17 @@ pub enum Frame<'a> {
         /// The label.
         label: &'a str,
     },
-    /// `ENROLL <label> <policy digest>\n` (bn-1szh): the root's pidfd,
-    /// the run's cgroup directory, its `cgroup.freeze` and `cgroup.kill`,
-    /// and the policy document, sealed ([`ENROLL_RIGHTS`]).
+    /// `ENROLL <label> <policy digest>[ helper]\n` (bn-1szh): the root's
+    /// pidfd, the run's cgroup directory, its `cgroup.freeze` and
+    /// `cgroup.kill`, and the policy document, sealed ([`ENROLL_RIGHTS`]);
+    /// with `helper`, a pidfd of the run's pass broker as well (bn-285i).
     Enroll {
         /// The label.
         label: &'a str,
         /// The policy document's SHA-256 ([`super::policy::digest`]).
         policy: &'a str,
+        /// The frame names a helper, whose pidfd is passed last.
+        helper: bool,
     },
 }
 
@@ -404,7 +411,8 @@ impl Frame<'_> {
     pub const fn rights(&self) -> usize {
         match self {
             Self::Admit { .. } => 1,
-            Self::Enroll { .. } => ENROLL_RIGHTS,
+            Self::Enroll { helper: true, .. } => ENROLL_RIGHTS + 1,
+            Self::Enroll { helper: false, .. } => ENROLL_RIGHTS,
         }
     }
 }
@@ -432,6 +440,9 @@ pub fn parse_request(b: &[u8]) -> Result<Frame<'_>, Malformed> {
         return Err(Malformed::Newline);
     }
     let text = std::str::from_utf8(rest).map_err(|_| Malformed::Label)?;
+    let (text, helper) = text
+        .strip_suffix(" helper")
+        .map_or((text, false), |t| (t, true));
     let (label, policy) = text.rsplit_once(' ').ok_or(Malformed::Policy)?;
     if !super::policy::is_digest(policy) {
         return Err(Malformed::Policy);
@@ -444,7 +455,11 @@ pub fn parse_request(b: &[u8]) -> Result<Frame<'_>, Malformed> {
     {
         return Err(Malformed::Label);
     }
-    Ok(Frame::Enroll { label, policy })
+    Ok(Frame::Enroll {
+        label,
+        policy,
+        helper,
+    })
 }
 
 /// A reply.
@@ -597,6 +612,9 @@ pub struct EnrollFds<'a> {
     pub kill: BorrowedFd<'a>,
     /// The policy document, a sealed memfd.
     pub policy: BorrowedFd<'a>,
+    /// A pidfd of the run's pass broker, to register as its helper
+    /// (bn-285i); the policy then names the ledger's directory.
+    pub helper: Option<BorrowedFd<'a>>,
 }
 
 /// Sends one `ENROLL <label> <policy>` request on `stream` with `fds`
@@ -613,14 +631,19 @@ pub fn enroll(
     fds: EnrollFds<'_>,
 ) -> io::Result<Reply> {
     use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
-    let frame = format!("ENROLL {label} {policy}\n");
-    let raw = [
+    let frame = if fds.helper.is_some() {
+        format!("ENROLL {label} {policy} helper\n")
+    } else {
+        format!("ENROLL {label} {policy}\n")
+    };
+    let mut raw = vec![
         fds.root.as_raw_fd(),
         fds.cgroup.as_raw_fd(),
         fds.freeze.as_raw_fd(),
         fds.kill.as_raw_fd(),
         fds.policy.as_raw_fd(),
     ];
+    raw.extend(fds.helper.map(|h| h.as_raw_fd()));
     let iov = [io::IoSlice::new(frame.as_bytes())];
     let n = match sendmsg::<()>(
         stream.as_raw_fd(),
@@ -705,6 +728,10 @@ pub enum Refusal {
     /// An observed run has no boundary to record for its response once
     /// its lineage is lost ([`run_boundary`], review th-q0gtf2).
     Boundary(String),
+    /// The run's helper (its pass broker, bn-285i) cannot be registered:
+    /// it is not a live child of the sender's process of the sender's UID
+    /// with no origin, or its threads cannot be marked.
+    Helper(String),
     /// One more run would leave the service fewer descriptors than its
     /// reserve ([`Rules::spare_descriptors`], bn-389u): `open` of `limit`
     /// (`RLIMIT_NOFILE`), and `need` the room one more run needs; `open`
@@ -765,6 +792,7 @@ impl std::fmt::Display for Refusal {
             Self::Cgroup(why) => write!(f, "cgroup {}", words(why)),
             Self::Guard(why) => write!(f, "guard {}", words(why)),
             Self::Boundary(why) => write!(f, "boundary {}", words(why)),
+            Self::Helper(why) => write!(f, "helper {}", words(why)),
             Self::Descriptors { open, limit, need } => match open {
                 Some(n) => write!(f, "descriptors open={n} limit={limit} need={need}"),
                 None => write!(f, "descriptors open=unknown limit={limit} need={need}"),
@@ -801,6 +829,7 @@ impl Refusal {
             Self::Cgroup(_) => "cgroup",
             Self::Guard(_) => "guard",
             Self::Boundary(_) => "boundary",
+            Self::Helper(_) => "helper",
             Self::Descriptors { .. } | Self::NoDescriptor(_) => "descriptors",
             Self::Mappings(_) => "mappings",
             Self::Evicted { .. } => "evicted",
@@ -1061,6 +1090,204 @@ fn thread_list(src: &dyn TaskSource, pid: i32) -> io::Result<Vec<i32>> {
     }
     // EAGAIN, so the refusal names it (review R6 of bn-9e1y).
     Err(io::Error::from_raw_os_error(libc::EAGAIN))
+}
+
+/// Whether `helper` may be the run's helper (bn-285i): a live process whose
+/// real, effective, saved and filesystem UIDs are all `uid` (the
+/// sender's), whose parent is the sender's process (the launcher forks the
+/// pass broker before the sandbox), and none of whose threads has an
+/// origin (it is no task of any run). Why not, otherwise.
+///
+/// # Errors
+///
+/// A word for the refusal.
+fn check_helper(
+    helper: BorrowedFd<'_>,
+    sender: &Sender,
+    uid: u32,
+    origin: &dyn Fn(BorrowedFd<'_>) -> io::Result<Option<Origin>>,
+) -> Result<(), String> {
+    let task = root_task(helper)?;
+    if task.uid != uid {
+        return Err(format!("uid={}", task.uid));
+    }
+    if !task.leader {
+        return Err("not-a-leader".to_owned());
+    }
+    let pid_of = |fd: BorrowedFd<'_>| -> Result<i64, String> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+            .map_err(|e| format!("fdinfo: {e}"))?;
+        proc_field(&info, "Pid")
+            .and_then(|v| v.parse().ok())
+            .filter(|&p: &i64| p > 0)
+            .ok_or_else(|| "exited".to_owned())
+    };
+    let pid = pid_of(helper)?;
+    let sender_pid = pid_of(
+        sender
+            .pidfd
+            .as_ref()
+            .ok_or_else(|| "no-sender-pidfd".to_owned())?
+            .as_fd(),
+    )?;
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| format!("status: {e}"))?;
+    let parent: Option<i64> = proc_field(&status, "PPid").and_then(|v| v.parse().ok());
+    // The PID is the helper's only while its pidfd shows it live.
+    if !alive(helper).map_err(|e| format!("poll: {e}"))? {
+        return Err("exited".to_owned());
+    }
+    if parent != Some(sender_pid) {
+        return Err(format!(
+            "not-the-sender's-child ppid={}",
+            parent.unwrap_or(0)
+        ));
+    }
+    match origin(helper) {
+        Ok(None) => Ok(()),
+        Ok(Some(o)) => Err(format!("enrolled run={}", o.run)),
+        Err(e) => Err(format!(
+            "origin errno={}",
+            e.raw_os_error().unwrap_or(libc::EIO)
+        )),
+    }
+}
+
+/// [`register_helper`], and the handle the response revokes it by: the
+/// leader's pidfs inode and the handle.
+fn run_helper(
+    origins: &Origins,
+    enrolled: &super::origin::Enrolled,
+    helper: BorrowedFd<'_>,
+    dir: (u64, u64),
+) -> Result<(u64, super::origin::HelperHandle), String> {
+    let leader = register_helper(origins, enrolled, helper, dir)?;
+    let handle = origins
+        .helper_handle(enrolled)
+        .map_err(|e| format!("handle {e}"))?;
+    Ok((leader, handle))
+}
+
+/// How long a run's helper may outlive the run's last task before the
+/// service says so (`HELPER-LIVE`): the launcher ends the broker within
+/// about 6 s of the command's end.
+const HELPER_LIVE_TOLD: Duration = Duration::from_secs(10);
+
+/// Registers `helper` as the helper of the run `enrolled` (bn-285i): the
+/// sensor's `helpers` entry at the run's slot, with the ledger's directory
+/// `dir`, then the helper's mark in every thread's task storage. The
+/// threads are those of [`thread_list`], listed again after each round
+/// that marked one, until a round finds none to mark.
+///
+/// The helper must be in a group stop (the launcher stops it with
+/// `SIGSTOP` and waits for the stop before it enrolls), and every thread of
+/// the last round must show it (`State: T`). A thread is made in
+/// `copy_process`, where the sensor's `task_alloc` decides its mark from
+/// its maker's well before the thread joins the list `/proc` shows; a
+/// thread made by a maker not yet marked, joining after the last listing,
+/// would stay unmarked (review F2 of bn-285i). A thread in a group stop is
+/// in no `copy_process`: a clone that had not joined the group when the
+/// stop came is restarted after it, by then by a marked maker. So when
+/// every thread of the last listing is marked and stopped, and a listing
+/// after the states agrees with it, no thread of the helper is unmarked: a
+/// clone in flight at the state reads would have shown its maker running,
+/// one ended since is in the second listing, and one begun since has a
+/// marked maker. Returns the leader's pidfs inode, which the helper's
+/// records name.
+///
+/// # Errors
+///
+/// A word for the refusal: the helper exited, a map write failed, a thread
+/// already has an origin, a thread is not stopped (`not-stopped`), or the
+/// threads did not settle in 16 rounds.
+fn register_helper(
+    origins: &Origins,
+    enrolled: &super::origin::Enrolled,
+    helper: BorrowedFd<'_>,
+    dir: (u64, u64),
+) -> Result<u64, String> {
+    let run = enrolled.origin().run;
+    let leader = nix::sys::stat::fstat(helper)
+        .map_err(|e| format!("fstat {e}"))?
+        .st_ino;
+    origins
+        .set_helper(enrolled, dir)
+        .map_err(|e| format!("entry {e}"))?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", helper.as_raw_fd()))
+        .map_err(|e| format!("fdinfo: {e}"))?;
+    let pid: i32 = proc_field(&info, "Pid")
+        .and_then(|v| v.parse().ok())
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "exited".to_owned())?;
+    let mut marked = BTreeSet::new();
+    for _ in 0..16 {
+        let tasks = thread_list(&ProcTasks, pid).map_err(|e| format!("threads {e}"))?;
+        if !alive(helper).map_err(|e| format!("poll {e}"))? {
+            return Err("exited".to_owned());
+        }
+        let mut new = false;
+        let mut running = None;
+        for &tid in &tasks {
+            if marked.contains(&tid) {
+                continue;
+            }
+            let owned;
+            let fd = if tid == pid {
+                helper
+            } else {
+                // SAFETY: pidfd_open with PIDFD_THREAD (O_EXCL).
+                let r = unsafe { libc::syscall(libc::SYS_pidfd_open, tid, libc::O_EXCL) };
+                if r < 0 {
+                    let e = io::Error::last_os_error();
+                    if e.raw_os_error() == Some(libc::ESRCH) {
+                        continue;
+                    }
+                    return Err(format!("pidfd errno={}", e.raw_os_error().unwrap_or(0)));
+                }
+                // SAFETY: a new descriptor this process owns.
+                owned = unsafe { OwnedFd::from_raw_fd(i32::try_from(r).unwrap_or(-1)) };
+                let status = match ProcTasks.status(tid) {
+                    Ok(s) => s,
+                    Err(_) if !alive(owned.as_fd()).unwrap_or(false) => continue,
+                    Err(e) => return Err(format!("status {e}")),
+                };
+                if status_number(&status, "Tgid").map_err(|e| format!("status {e}"))?
+                    != i64::from(pid)
+                {
+                    continue;
+                }
+                owned.as_fd()
+            };
+            origins
+                .mark_helper_thread(run, leader, fd)
+                .map_err(|e| format!("mark {e}"))?;
+            marked.insert(tid);
+            new = true;
+        }
+        if new {
+            continue;
+        }
+        // Every thread is marked: each must be in the group stop.
+        for &tid in &tasks {
+            let status = match ProcTasks.status(tid) {
+                Ok(s) => s,
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(e) => return Err(format!("status {e}")),
+            };
+            let state = proc_field(&status, "State").unwrap_or_default();
+            if !state.starts_with('T') {
+                running.get_or_insert_with(|| (tid, state.chars().next().unwrap_or('?')));
+            }
+        }
+        if let Some((tid, state)) = running {
+            return Err(format!("not-stopped tid={tid} state={state}"));
+        }
+        let again = thread_list(&ProcTasks, pid).map_err(|e| format!("threads {e}"))?;
+        if again == tasks {
+            return Ok(leader);
+        }
+    }
+    Err("threads-unsettled".to_owned())
 }
 
 /// The origin of any thread of the process whose pidfd is `pidfd`.
@@ -1820,6 +2047,15 @@ struct RunObserved {
     /// Its mapping policy in the sensor (bn-314v), taken out when it
     /// closes.
     mapped: Option<super::mappings::Installed>,
+    /// With a registered helper (bn-285i): the handle by which the
+    /// response revokes its broker authority, first.
+    helper: Option<super::origin::HelperHandle>,
+    /// The helper's pidfd: the run closes only once it shows the helper
+    /// exited.
+    helper_fd: Option<OwnedFd>,
+    /// Since when the run's tasks have ended while its helper lives, and
+    /// whether `HELPER-LIVE` is on the status log (review F6 of bn-285i).
+    helper_live: Option<(Instant, bool)>,
     /// The run's events judged as they are admitted, until the first
     /// violation.
     detector: super::evaluate::Detector,
@@ -2338,7 +2574,7 @@ impl Admission {
                 if msg.rights.len() == frame.rights() {
                     Ok(match frame {
                         Frame::Admit { label } => (label.to_owned(), None),
-                        Frame::Enroll { label, policy } => {
+                        Frame::Enroll { label, policy, .. } => {
                             (label.to_owned(), Some(policy.to_owned()))
                         }
                     })
@@ -2583,11 +2819,13 @@ impl Admission {
     /// An `ENROLL` request's policy and cgroup, checked; `None` for
     /// `ADMIT`. The response freezes and kills the cgroup the launcher
     /// passed, and reports those steps, so it must be the root's (review F3
-    /// of bn-1yt3).
+    /// of bn-1yt3). The run's helper, if any, is checked by `helper_ok`
+    /// (bn-285i), all before anything is enrolled.
     fn enrollment(
         &mut self,
         root: BorrowedFd<'_>,
         enroll: Option<(String, Vec<OwnedFd>)>,
+        helper_ok: &dyn Fn(BorrowedFd<'_>) -> Result<(), String>,
     ) -> Result<Option<Checked>, Refusal> {
         let Some((digest, fds)) = enroll else {
             return Ok(None);
@@ -2597,6 +2835,9 @@ impl Admission {
         };
         let checked = observed_of(&digest, fds)?;
         root_in_cgroup(&mut o.walker, root, checked.fds[0].as_fd())?;
+        if let Some((h, _)) = &checked.helper {
+            helper_ok(h.as_fd()).map_err(Refusal::Helper)?;
+        }
         Ok(Some(checked))
     }
 
@@ -2622,12 +2863,13 @@ impl Admission {
             return Err(Refusal::Stopping);
         }
         let origins = t.origins;
+        let origin_of = |fd: BorrowedFd<'_>| group_origin(fd, &|f| origins.lookup(f));
         let uid = check_sender(
             &self.rules,
             &self.operators,
             t.c.journals().failure(),
             sender,
-            &|fd| group_origin(fd, &|f| origins.lookup(f)),
+            &origin_of,
             &alive,
         )?;
         if let Some(spare) = self.rules.spare_descriptors {
@@ -2640,7 +2882,9 @@ impl Admission {
         root_shape(&self.rules, &task).map_err(Refusal::Root)?;
         // An ENROLL request's policy and cgroup, checked before anything is
         // enrolled.
-        let mut observed = self.enrollment(root.as_fd(), enroll)?;
+        let mut observed = self.enrollment(root.as_fd(), enroll, &|h| {
+            check_helper(h, sender, uid, &origin_of)
+        })?;
         let holder = nix::sys::stat::fstat(root.as_fd())
             .map_err(|e| Refusal::Root(format!("fstat {e}")))?
             .st_ino;
@@ -2678,6 +2922,20 @@ impl Admission {
             self.unmap(mapped.as_ref());
             return Err(why);
         }
+        // The helper's threads are marked before the reply, and so before
+        // the root is released: every spend the run asks for is a write the
+        // sensor captures (bn-285i).
+        let helper = observed.as_ref().and_then(|o| o.helper.as_ref());
+        let (leader, mut handle) = match helper
+            .map(|(h, dir)| run_helper(origins, &enrolled, h.as_fd(), *dir))
+            .transpose()
+        {
+            Ok(h) => h.unzip(),
+            Err(why) => {
+                self.not_helped(enrolled, observed.as_ref(), mapped.as_ref());
+                return Err(Refusal::Helper(why));
+            }
+        };
         let mut last = None;
         let registering = Instant::now();
         for _ in 0..4 {
@@ -2695,17 +2953,11 @@ impl Admission {
             ) {
                 Ok(()) => {
                     self.waits.registered = registering.elapsed();
-                    let observed = observed.take().map(|o| RunObserved {
-                        detector: super::evaluate::Detector::new(o.judge.clone()),
-                        judge: o.judge,
-                        policy: o.policy,
-                        cgroup: o.cgroup,
-                        fds: o.fds,
-                        mapped: mapped.take(),
-                        responded: false,
-                        overflow_told: false,
-                        link: None,
-                    });
+                    // The slot is open: this cannot fail.
+                    let _ = leader.map(|l| t.c.helper(slot, l));
+                    let observed = observed
+                        .take()
+                        .map(|o| o.into_run(mapped.take(), handle.take()));
                     if observed.is_some() {
                         t.c.watch(slot, true);
                     }
@@ -2730,6 +2982,21 @@ impl Admission {
             }
         }
         Err(self.not_registered(enrolled, observed.as_ref(), mapped.as_ref(), last))
+    }
+
+    /// A run enrolled whose helper could not be registered (bn-285i): as
+    /// [`Admission::not_registered`], before anything was registered.
+    fn not_helped(
+        &mut self,
+        enrolled: super::origin::Enrolled,
+        observed: Option<&Checked>,
+        mapped: Option<&super::mappings::Installed>,
+    ) {
+        if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed) {
+            let _ = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1);
+        }
+        self.orphans.push(enrolled);
+        self.unmap(mapped);
     }
 
     /// A run enrolled and not registered, for `last` (the registration's
@@ -2834,6 +3101,38 @@ impl Admission {
                 }
             }
             if !r.ended {
+                continue;
+            }
+            // A run with a registered helper closes only once the helper
+            // has exited (bn-285i, review th-x97u54 of cr-2vz21z): a spend
+            // it serves may still write the ledger after the run's last
+            // task, and until the slot is given back that write is the
+            // run's record and the revocation reaches it. The launcher ends
+            // the broker once the command has ended, before it reads the
+            // verdict.
+            // A helper that outlives its run by HELPER_LIVE_TOLD holds it
+            // open, and the service's stop with it: said once on the status
+            // log (review F6 of bn-285i).
+            if let Some(obs) = r.observed.as_mut()
+                && let Some(fd) = obs.helper_fd.as_ref()
+                && alive(fd.as_fd()).unwrap_or(true)
+            {
+                let (since, told) = obs
+                    .helper_live
+                    .get_or_insert_with(|| (Instant::now(), false));
+                if !*told && since.elapsed() >= HELPER_LIVE_TOLD {
+                    *told = true;
+                    let pid =
+                        std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+                            .ok()
+                            .and_then(|i| proc_field(&i, "Pid").map(str::to_owned))
+                            .unwrap_or_default();
+                    let id = r.id;
+                    t.c.status_line(&format!(
+                        "HELPER-LIVE admitted={id} slot={slot} pid={pid} waited_s={}",
+                        since.elapsed().as_secs()
+                    ));
+                }
                 continue;
             }
             match t.c.close(slot, &mut *t.src, Instant::now()) {
@@ -2941,6 +3240,7 @@ impl Admission {
             walk,
             slot,
             &cg,
+            obs.helper.as_ref(),
             launcher.as_mut().map(|l| l as &mut dyn respond::Launcher),
             &mut |step| {
                 if !c.respond(slot, step) {
@@ -3240,6 +3540,7 @@ impl Admission {
                     w,
                     slot,
                     cg.as_ref(),
+                    obs.and_then(|o| o.helper.as_ref()),
                     launcher.as_mut().map(|l| l as &mut dyn respond::Launcher),
                     &mut journal,
                 )
@@ -3535,6 +3836,9 @@ impl respond::Launcher for LauncherLink<'_> {
 
 /// The policy and cgroup of an `ENROLL` request, checked.
 struct Checked {
+    /// The run's pass broker to register as its helper, and the ledger's
+    /// directory (bn-285i).
+    helper: Option<(OwnedFd, (u64, u64))>,
     judge: Judge,
     /// The run's `P_authorized` as the sensor's mapping checks read it.
     maps: super::mappings::Entries,
@@ -3543,11 +3847,37 @@ struct Checked {
     fds: [OwnedFd; 3],
 }
 
+impl Checked {
+    /// The run's observation once it is registered, with its mapping
+    /// policy as installed and its helper's handle (bn-285i).
+    fn into_run(
+        self,
+        mapped: Option<super::mappings::Installed>,
+        helper: Option<super::origin::HelperHandle>,
+    ) -> RunObserved {
+        RunObserved {
+            detector: super::evaluate::Detector::new(self.judge.clone()),
+            judge: self.judge,
+            policy: self.policy,
+            cgroup: self.cgroup,
+            fds: self.fds,
+            mapped,
+            helper,
+            helper_fd: self.helper.map(|(fd, _)| fd),
+            helper_live: None,
+            responded: false,
+            overflow_told: false,
+            link: None,
+        }
+    }
+}
+
 /// Checks an `ENROLL` request's descriptors after the root (the cgroup
 /// directory, `cgroup.freeze`, `cgroup.kill`, the policy) against the
 /// frame's policy digest, and builds the run's judge, its approval's end
 /// placed by the service's own clock reading now (comment 1 of bn-1szh).
-fn observed_of(digest: &str, fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
+fn observed_of(digest: &str, mut fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
+    let helper = (fds.len() == 5).then(|| fds.pop()).flatten();
     let Ok([dir, freeze, kill, policy]) = <[OwnedFd; 4]>::try_from(fds) else {
         return Err(Refusal::Cgroup("descriptors".to_owned()));
     };
@@ -3556,6 +3886,14 @@ fn observed_of(digest: &str, fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
         return Err(Refusal::Policy("digest-differs".to_owned()));
     }
     let doc = super::policy::PolicyDoc::decode(&bytes).map_err(Refusal::Policy)?;
+    // A helper comes with the ledger's directory its writes are captured
+    // in, and the directory only with a helper (bn-285i).
+    let helper = match (helper, doc.ledger_dir) {
+        (Some(h), Some(dir)) => Some((h, dir)),
+        (None, None) => None,
+        (Some(_), None) => return Err(Refusal::Policy("helper-without-ledger-dir".to_owned())),
+        (None, Some(_)) => return Err(Refusal::Policy("ledger-dir-without-helper".to_owned())),
+    };
     let clocks = Clocks {
         wall: time::OffsetDateTime::now_utc(),
         mono: monotonic_ns(),
@@ -3567,6 +3905,7 @@ fn observed_of(digest: &str, fds: Vec<OwnedFd>) -> Result<Checked, Refusal> {
     // it itself: no `cgroup.procs` is granted.
     authorized.cgroups.push(CgroupGrant { id, procs: None });
     Ok(Checked {
+        helper,
         maps: super::mappings::entries(&authorized.files),
         judge: Judge::new(authorized, 0),
         policy: digest.to_owned(),

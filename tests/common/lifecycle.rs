@@ -776,6 +776,7 @@ pub fn enroll_idle_run(cfg: &Config, name: &str) -> (RunId, PathBuf) {
                         freeze: freeze.as_fd(),
                         kill: kill.as_fd(),
                         policy: memfd.as_fd(),
+                        helper: None,
                     },
                 ) {
                     Ok(Reply::Enrolled { run, .. }) => format!("enrolled {run}"),

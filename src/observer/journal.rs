@@ -1190,6 +1190,23 @@ pub(crate) fn filesystem_of(f: &File) -> io::Result<(u32, u32)> {
     })
 }
 
+/// The superblock device of the filesystem the file open at `fd` is on.
+///
+/// It is encoded as `stat(2)` encodes a device (`makedev`): what the sensor
+/// names a file's device by (`sb_dev` in the sensor, the superblock's
+/// `s_dev`). For most filesystems this is the file's `st_dev`; on btrfs it
+/// is not, since `st_dev` is the subvolume's anonymous device (see
+/// [`filesystem_of`]; review F1 of bn-285i).
+///
+/// # Errors
+///
+/// As [`filesystem_of`].
+pub fn sensor_device(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
+    let f = File::from(fd.try_clone_to_owned()?);
+    let (major, minor) = filesystem_of(&f)?;
+    Ok(libc::makedev(major, minor))
+}
+
 /// The superblock device (`MAJOR:MINOR`, the third field) of mount `id` in
 /// the mountinfo text `mountinfo`, if a well-formed line has it.
 #[must_use]

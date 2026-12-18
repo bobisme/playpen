@@ -54,6 +54,33 @@ pub const O_COUNTED: u32 = 8;
 /// it to every task the run makes and refuses such a task every file
 /// mapping while its run's slot has no policy (bn-314v).
 pub const O_POLICY: u32 = 0x10;
+/// [`Origin::flags`]: a thread of a run's registered helper (bn-285i), with
+/// `run` 0, `birth` the run's slot and `pidfs` the helper leader's pidfs
+/// inode. No program that judges run tasks takes it for one.
+pub const O_HELPER: u32 = 0x20;
+
+/// `struct helper` of the sensor: a run's registered helper, at the run's
+/// slot of the `helpers` map (bn-285i).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HelperEntry {
+    /// The run's claim when the helper was registered: its root's pidfs
+    /// inode. A helper of an earlier run of the slot writes nothing.
+    pub root: u64,
+    /// The ledger's directory: its superblock's device
+    /// ([`super::journal::sensor_device`]).
+    pub dev: u64,
+    /// The ledger's directory: its inode.
+    pub ino: u64,
+    /// Nonzero once the run's broker authority is revoked: the sensor
+    /// refuses the helper's every write in the directory.
+    pub revoked: u64,
+    /// The helper's writes the sensor has matched to the directory, refused
+    /// or not: nonzero once the kernel has seen the directory named.
+    pub matched: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<HelperEntry>() == 40);
 
 /// `struct origin` of the sensor: one task's origin.
 #[repr(C)]
@@ -95,7 +122,11 @@ pub struct RunCounters {
     pub stage2_missed: u64,
     /// Tasks refused because their task storage could not be had.
     pub refuse_storage: u64,
-    pad: [u64; 2],
+    /// Writes of the run's registered helper in its ledger's directory that
+    /// `lsm/file_permission` let through (bn-285i): each should be a
+    /// `K_HELPER_WRITE` record of the run.
+    pub helper_writes: u64,
+    pad: u64,
 }
 
 // SAFETY: plain integers, repr(C), no padding bytes.
@@ -377,6 +408,8 @@ pub struct Origins {
     origin: OwnedFd,
     counters: OwnedFd,
     runs: OwnedFd,
+    /// The sensor's `helpers` map (bn-285i).
+    helpers: OwnedFd,
     /// The pin directory, locked.
     _lock: OwnedFd,
     /// A pidfd of the process that made the handle, held open for the
@@ -421,10 +454,15 @@ impl Origins {
             Some(Map::HashMap(m)) => dup(m.fd().as_fd())?,
             _ => return Err(missing("no hash map `runs` in the sensor")),
         };
+        let helpers = match sensor.ebpf().map("helpers") {
+            Some(Map::Array(m)) => dup(m.fd().as_fd())?,
+            _ => return Err(missing("no array map `helpers` in the sensor")),
+        };
         Ok(Self {
             origin,
             counters,
             runs,
+            helpers,
             _lock: lock,
             creator_fd,
             creator,
@@ -601,6 +639,110 @@ impl Origins {
         }
     }
 
+    /// Registers the helper of the run `enrolled` (bn-285i): its slot's
+    /// entry in the sensor's `helpers` map, naming the run's claim and the
+    /// ledger's directory `dir` (device as `stat` gives it, inode), not
+    /// revoked. The helper's threads are marked with
+    /// [`Origins::mark_helper_thread`] after it.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginsError::Forked`] in a fork of the process that made the
+    /// handle, [`OriginsError::Map`] when the slot is not claimed by the
+    /// run's root or the map cannot be written.
+    pub fn set_helper(&self, enrolled: &Enrolled, dir: (u64, u64)) -> Result<(), OriginsError> {
+        self.in_own_process()?;
+        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = run_key(enrolled.origin.run).map_err(OriginsError::Map)?;
+        let mut holder = 0_u64;
+        map_lookup(self.runs.as_fd(), &key, &mut holder).map_err(OriginsError::Map)?;
+        if holder != enrolled.origin.pidfs {
+            return Err(OriginsError::Map(io::Error::other(format!(
+                "slot {} is not claimed by the run's root",
+                enrolled.origin.run
+            ))));
+        }
+        let entry = HelperEntry {
+            root: enrolled.origin.pidfs,
+            dev: dir.0,
+            ino: dir.1,
+            revoked: 0,
+            matched: 0,
+        };
+        map_update(self.helpers.as_fd(), &key, &entry, BPF_ANY).map_err(OriginsError::Map)
+    }
+
+    /// Marks the task `thread` (a `PIDFD_THREAD` pidfd, or a process's) as a
+    /// thread of the helper of slot `run`, whose leader has pidfs inode
+    /// `leader`: from here its writes in the ledger's directory are the
+    /// run's evidence, and the threads it makes are marked too. A task
+    /// that already has an origin, or a mark of another helper, is
+    /// refused; one marked for this helper already is `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginsError::Forked`] in a fork of the process that made the
+    /// handle; [`OriginsError::Map`] when the storage cannot be written,
+    /// or the task has an origin or another mark (`EEXIST`).
+    pub fn mark_helper_thread(
+        &self,
+        run: u64,
+        leader: u64,
+        thread: BorrowedFd<'_>,
+    ) -> Result<bool, OriginsError> {
+        self.in_own_process()?;
+        run_key(run).map_err(OriginsError::Map)?;
+        let mark = Origin {
+            run: 0,
+            birth: run,
+            parent_birth: 0,
+            pidfs: leader,
+            flags: O_HELPER,
+            pend: 0,
+        };
+        let fd = thread.as_raw_fd();
+        match map_update(self.origin.as_fd(), &fd, &mark, BPF_NOEXIST) {
+            Ok(()) => Ok(true),
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                let mut now = Origin::default();
+                map_lookup(self.origin.as_fd(), &fd, &mut now).map_err(OriginsError::Map)?;
+                if now == mark {
+                    Ok(false)
+                } else {
+                    Err(OriginsError::Map(e))
+                }
+            }
+            Err(e) => Err(OriginsError::Map(e)),
+        }
+    }
+
+    /// The handle by which the response revokes the broker authority of
+    /// the run `enrolled` (bn-285i): its own descriptor of the sensor's
+    /// `helpers` map, the run's slot and claim.
+    ///
+    /// # Errors
+    ///
+    /// When the map's descriptor cannot be duplicated.
+    pub fn helper_handle(&self, enrolled: &Enrolled) -> io::Result<HelperHandle> {
+        Ok(HelperHandle {
+            helpers: self.helpers.try_clone()?,
+            run: enrolled.origin.run,
+            root: enrolled.origin.pidfs,
+        })
+    }
+
+    /// The helper entry of slot `run`, as the sensor holds it.
+    ///
+    /// # Errors
+    ///
+    /// When `run` is out of range or the map cannot be read.
+    pub fn helper_entry(&self, run: u64) -> io::Result<HelperEntry> {
+        let key = run_key(run)?;
+        let mut entry = HelperEntry::default();
+        map_lookup(self.helpers.as_fd(), &key, &mut entry)?;
+        Ok(entry)
+    }
+
     /// The closure snapshot of the run `enrolled` holds: its counters once
     /// the run has no live task, or `None` while it has one.
     ///
@@ -697,6 +839,69 @@ impl Origins {
         let key = run_key(run)?;
         map_update(self.counters.as_fd(), &key, c, BPF_ANY)
     }
+}
+
+/// A run's registered helper, for the response's revocation (bn-285i;
+/// [`Origins::helper_handle`]).
+#[derive(Debug)]
+pub struct HelperHandle {
+    helpers: OwnedFd,
+    run: u64,
+    root: u64,
+}
+
+impl HelperHandle {
+    /// Revokes the run's broker authority: sets its helper entry revoked
+    /// and reads it back. From the write on, the sensor refuses the
+    /// helper's every write in the ledger's directory, as far as the
+    /// sensor matches the directory it was given: [`Revoked::Matched`]
+    /// when it has matched one of the helper's writes there,
+    /// [`Revoked::Unmatched`] when it never has (a broker that has written
+    /// nothing yet, or a directory named by a device the sensor never sees;
+    /// review F1 of bn-285i). [`Revoked::NotRegistered`] when the slot's
+    /// entry is not this run's (no helper registered for it).
+    ///
+    /// # Errors
+    ///
+    /// When the map cannot be read or written, or the entry read back is
+    /// not revoked.
+    pub fn revoke(&self) -> io::Result<Revoked> {
+        let key = run_key(self.run)?;
+        let mut entry = HelperEntry::default();
+        map_lookup(self.helpers.as_fd(), &key, &mut entry)?;
+        if entry.root == 0 || entry.root != self.root {
+            return Ok(Revoked::NotRegistered);
+        }
+        entry.revoked = 1;
+        map_update(self.helpers.as_fd(), &key, &entry, BPF_ANY)?;
+        let mut back = HelperEntry::default();
+        map_lookup(self.helpers.as_fd(), &key, &mut back)?;
+        if back.root != self.root || back.revoked == 0 {
+            return Err(io::Error::other(
+                "the helper entry read back is not revoked",
+            ));
+        }
+        // The write above may have put back an older count; the sensor's
+        // count only grows, so the larger is the truer.
+        Ok(if back.matched.max(entry.matched) > 0 {
+            Revoked::Matched
+        } else {
+            Revoked::Unmatched
+        })
+    }
+}
+
+/// What [`HelperHandle::revoke`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Revoked {
+    /// Revoked, and the sensor has matched the helper's writes to the
+    /// directory: its next write there is refused.
+    Matched,
+    /// Revoked, but the sensor has never matched a write of the helper to
+    /// the directory, so the refusal is not shown to reach it.
+    Unmatched,
+    /// The slot has no helper of this run.
+    NotRegistered,
 }
 
 /// Opens `dir`, close-on-exec, and takes an exclusive, non-blocking

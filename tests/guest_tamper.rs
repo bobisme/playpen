@@ -603,8 +603,7 @@ fn load_profile(mode: Mode) {
         text
     };
     let from_bin = "@{playpen} = /usr/local/bin/playpen\n";
-    let from_dirs =
-        "@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen\n";
+    let from_dirs = "@{playpen_observer} = /etc/playpen /var/lib/playpen /var/log/playpen /run/playpen/observer\n";
     assert!(
         text.contains(from_bin) && text.contains(from_dirs),
         "{text}"

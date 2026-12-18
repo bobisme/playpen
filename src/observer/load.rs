@@ -2082,14 +2082,42 @@ mod tests {
                 spec.name
             );
             let first = first_statement(body_of(&sec));
+            // vfs_write's entry also keeps the arguments of a registered
+            // helper's thread (bn-285i), whose write the return captures.
+            let enter = if spec.name == "x_vfs_write" {
+                "ks_enter_tracked"
+            } else {
+                "ks_enter"
+            };
             assert!(
-                first.starts_with("if (!bpf_session_is_return(ctx)) return ks_enter(ctx,"),
-                "{}: its entry does not go to ks_enter first: `{first}`",
+                first.starts_with(&format!(
+                    "if (!bpf_session_is_return(ctx)) return {enter}(ctx,"
+                )),
+                "{}: its entry does not go to {enter} first: `{first}`",
                 spec.name
             );
         }
         let enter = first_statement(body_of("static __always_inline int ks_enter("));
         assert_eq!(enter, "if (!cur_origin()) return 1");
+        // A task with neither an origin nor a helper's mark keeps nothing.
+        // Its first two statements: the storage, and the return for a task
+        // that is neither a run task nor a helper's.
+        let body = body_of("static __always_inline int ks_enter_tracked(");
+        let tracked = first_statement(body);
+        assert_eq!(tracked, "struct origin *o = cur_tracked()");
+        let after = &body[body.find(';').expect("a statement") + 1..];
+        assert_eq!(first_statement(after), "if (!o) return 1");
+        let cur = first_statement(body_of(
+            "static __always_inline struct origin *cur_tracked(",
+        ));
+        assert_eq!(
+            cur,
+            "struct origin *o = bpf_task_storage_get(&origin, bpf_get_current_task_btf(), 0, 0)"
+        );
+        assert!(
+            SENSOR_SOURCE.contains("return o && (o->run || (o->flags & O_HELPER)) ? o : NULL;"),
+            "cur_tracked must return only a run task's or a helper's storage"
+        );
         // The kinds the source names are the kinds the loader reads.
         assert_eq!(
             SENSOR_SOURCE.matches("SEC(\"kprobe/").count(),

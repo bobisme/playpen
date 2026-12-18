@@ -162,7 +162,7 @@ fn authorized(places: &[Place], approval: Approval) -> Authorized {
             id: 7000,
             procs: Some((ObjectId { sb: 50, ino: 7001 }, 7002)),
         }],
-        spend: std::collections::BTreeSet::new(),
+        spend: crate::observer::judge::Spend::default(),
     }
 }
 

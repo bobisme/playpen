@@ -1580,11 +1580,6 @@ fn native_refusals(args: &RunArgs) -> Result<(), String> {
                 "a workspace",
                 "the observer cannot yet tell the workspace's filesystem from the host's",
             ),
-            (
-                args.pass_broker,
-                "--pass-broker",
-                "the observer service cannot revoke a broker no run has registered with it (bn-285i), so a response would leave the broker serving",
-            ),
         ] {
             if given {
                 return Err(format!(
@@ -3758,7 +3753,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     // unusable state directory is a refusal.
     let broker = match checked.broker.as_ref().map(|_| {
         crate::broker::StateGuard::open()
-            .and_then(|s| crate::broker::Broker::create(s, checked.native))
+            .and_then(|s| crate::broker::Broker::create(s, checked.native, args.observed()))
     }) {
         Some(Ok(b)) => Some(Arc::new(b)),
         Some(Err(e)) => {
@@ -4413,12 +4408,13 @@ mod tests {
         assert_eq!(limits_reached(Some(&usage(Some(0), None))).0, None);
     }
 
-    /// `--profile observed-native` refuses `--pass-broker` (review F4 of
-    /// bn-1yt3): the response cannot revoke a broker the service does not
-    /// know, so its revoke step would claim what it did not do. `native`
-    /// takes it.
+    /// `--profile observed-native` takes `--pass-broker` (bn-285i): the
+    /// launcher registers the broker with the observer service as the
+    /// run's helper, whose ledger writes the observer judges and whose
+    /// authority the response revokes. (Review F4 of bn-1yt3 refused it
+    /// until then.) `native` takes it too.
     #[test]
-    fn observed_native_refuses_the_pass_broker() {
+    fn observed_native_takes_the_pass_broker() {
         let refusal = |profile: &str, broker: bool| {
             let mut argv = vec!["playpen", "run", "--profile", profile, "--pass", "/p"];
             if broker {
@@ -4431,11 +4427,7 @@ mod tests {
             };
             native_refusals(&run)
         };
-        let e = refusal("observed-native", true).expect_err("refused");
-        assert!(
-            e.starts_with("--profile observed-native does not take --pass-broker yet: "),
-            "{e}"
-        );
+        assert_eq!(refusal("observed-native", true), Ok(()));
         assert_eq!(refusal("observed-native", false), Ok(()));
         assert_eq!(refusal("native", true), Ok(()));
     }

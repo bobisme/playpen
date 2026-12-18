@@ -61,3 +61,24 @@ for m in tun tap macvlan macvtap ipvlan ipvtap vhost_iotlb vhost vhost_net vdpa 
 	esac
 	printf '%s\n' "$m" >> "$R/etc/guest/pkt/order"
 done
+# For a run with a network (guest_tamper's, review of bn-2e1v, F6; this target's broker case,
+# bn-285i): ip and pasta (staged as regular files at /usr/bin/pasta and /usr/bin/pasta.avx2, the paths
+# the profile names, as Ubuntu installs them), and the dummy and tun modules, decompressed in
+# /etc/guest/netmod/ in load order (the test loads them).
+copy /usr/bin/ip
+put "$(readlink -f /usr/bin/pasta)" "$R/usr/bin/pasta"
+[ ! -e /usr/bin/pasta.avx2 ] || put "$(readlink -f /usr/bin/pasta.avx2)" "$R/usr/bin/pasta.avx2"
+mkdir -p "$R/etc/guest/netmod"
+for m in dummy tun; do
+	src=$(modinfo -k "$(uname -r)" -n "$m") || die "guest_observed: no module $m for $(uname -r)"
+	case $src in
+	*.ko.zst) zstd -dq -o "$R/etc/guest/netmod/$m.ko" -- "$src" || die "cannot decompress $src" ;;
+	*.ko) put "$src" "$R/etc/guest/netmod/$m.ko" ;;
+	*) die "guest_observed: module $m is $src, neither .ko nor .ko.zst" ;;
+	esac
+	printf '%s\n' "$m" >> "$R/etc/guest/netmod/order"
+done
+# mkfs.btrfs and the loop module, as for guest_btrfs: broker_a_spend_on_btrfs_is_seen_and_revoked puts
+# the ledger's directory on a btrfs subvolume (review F1 of bn-285i).
+# shellcheck source=tests/guest/stage/guest_btrfs.sh
+. "$HERE/stage/guest_btrfs.sh"

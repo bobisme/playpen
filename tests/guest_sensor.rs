@@ -63,6 +63,8 @@ const MAPS: &[&str] = &[
     "map_shm",
     // bn-1774: a run's memfds, for their release.
     "ino_own",
+    // bn-285i: each run's registered helper.
+    "helpers",
 ];
 
 /// Writes a line to the test binary's stdout, which libtest does not

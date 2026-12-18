@@ -71,6 +71,27 @@ pub const OPS: [&str; 8] = [
 /// The longest request line, newline included.
 pub const MAX_LINE: usize = 1 << 20;
 
+/// Under `observed-native`, the longest ledger line the broker lets
+/// hallpass write, newline included (bn-285i).
+///
+/// It is the bytes of a write the sensor captures whole
+/// ([`crate::observer::collect::HELPER_CAP`]). The observer
+/// judges a spend only from a line it captured whole, so the broker refuses
+/// a spend whose line could be longer ([`line_bound`]), before hallpass is
+/// called. A debit with one target and every field at hallpass 0.2.0's
+/// limit fits (its line is measured in the tests); a debit with many
+/// targets or a large batch may not.
+pub const LEDGER_LINE_MAX: usize = crate::observer::collect::HELPER_CAP;
+
+/// The longest time hallpass 0.2.0 writes in a ledger line (RFC 3339 in
+/// UTC, nanoseconds), for [`line_bound`].
+const TIME_MAX: &str = "9999-12-31T23:59:59.999999999Z";
+
+/// The most bytes a destination's label takes in a ledger line, for
+/// [`line_bound`]: hallpass takes at most 64 characters, and a character
+/// takes at most 6 bytes in JSON (`\uXXXX`).
+const LABEL_MAX_BYTES: usize = 64 * 6;
+
 /// The most connections open at once.
 pub const MAX_CONNECTIONS: usize = 64;
 
@@ -235,6 +256,11 @@ pub struct Broker {
     /// With `--profile native`: the run's own socket, bound into the
     /// private root at [`NATIVE_DIR`].
     run: Option<RunSocket>,
+    /// Under `observed-native` (bn-285i): the broker is the run's
+    /// registered helper. It refuses a spend whose ledger line could be
+    /// longer than [`LEDGER_LINE_MAX`], or that the pass as it was at the
+    /// run's start does not allow.
+    observed: bool,
 }
 
 /// The socket of one native run (bn-y5f). The command's user ID is not the
@@ -257,11 +283,12 @@ struct RunSocket {
 impl Broker {
     /// Makes a new 0700 directory (in the runtime directory, else the
     /// temporary one) and a listening socket in it; with `native`, also
-    /// the run's own socket ([`RunSocket`]).
+    /// the run's own socket ([`RunSocket`]); with `observed`, a broker
+    /// under `observed-native` (bn-285i).
     ///
     /// # Errors
     /// When a directory or a socket cannot be made.
-    pub fn create(state: StateGuard, native: bool) -> Result<Self, String> {
+    pub fn create(state: StateGuard, native: bool, observed: bool) -> Result<Self, String> {
         let dir = crate::sandbox::private_dir().map_err(|e| format!("--pass-broker: {e}"))?;
         let socket = dir.join(SOCKET_NAME);
         let listener = match UnixListener::bind(&socket) {
@@ -281,6 +308,7 @@ impl Broker {
             listener,
             state,
             run: None,
+            observed,
         };
         if native {
             broker.run = Some(RunSocket::create(&broker.dir)?);
@@ -428,6 +456,27 @@ impl Link {
             .map(std::os::fd::AsRawFd::as_raw_fd)
             .chain([self.stats.as_raw_fd()])
             .collect()
+    }
+
+    /// A pidfd of B, for the observer service to register it as the run's
+    /// helper (bn-285i). B is P's child and is waited for only by P, so its
+    /// PID names it until then.
+    ///
+    /// # Errors
+    /// When B was waited for, or `pidfd_open` fails.
+    pub fn pidfd(&self) -> std::io::Result<OwnedFd> {
+        use std::os::fd::FromRawFd as _;
+        let pid = self
+            .pid
+            .ok_or_else(|| std::io::Error::other("the broker has ended"))?;
+        // SAFETY: pidfd_open takes a PID and flags and returns a new
+        // descriptor or -1.
+        let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid.as_raw(), 0_u32) };
+        if r < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a new descriptor this process owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(i32::try_from(r).unwrap_or(-1)) })
     }
 
     /// Kills B and waits for it.
@@ -1347,6 +1396,7 @@ fn hello(shared: &Shared) -> Value {
             "max_lock_timeout_ms": MAX_LOCK_TIMEOUT_MS,
             "max_batch_units": hallpass::MAX_DEBIT_BATCH_UNITS,
             "max_targets": hallpass::MAX_TARGETS,
+            "max_ledger_line_bytes": shared.broker.observed.then_some(LEDGER_LINE_MAX),
         },
     })
 }
@@ -1708,7 +1758,21 @@ fn block_spend(shared: &Shared, r: &BlockSpend) -> Value {
         Ok(i) => i,
         Err(e) => return error_json(OP, &e),
     };
-    let mut request = SpendRequest::new(Charge::new(r.counter.as_str(), r.n.unwrap_or(1)))
+    let n = r.n.unwrap_or(1);
+    let bound = if targets.is_empty() {
+        line_bound(&plain_line(&r.counter, n, r.note.as_deref()))
+    } else {
+        line_bound(&debit_line(
+            &[(r.counter.as_str(), n)],
+            r.note.as_deref(),
+            None,
+            &targets,
+        ))
+    };
+    if let Some(refused) = observed_refusal(shared, OP, bound, &[&targets]) {
+        return refused;
+    }
+    let mut request = SpendRequest::new(Charge::new(r.counter.as_str(), n))
         .duration(time::Duration::seconds(i64::from(r.duration)));
     request.targets.clone_from(&targets);
     request.digest = digest;
@@ -1769,6 +1833,19 @@ fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
     }
     // The charges are set as given, an empty list too: hallpass checks
     // them when the request is used and refuses with its own usage error.
+    let listed: Vec<(&str, u64)> = charges
+        .iter()
+        .map(|c| (c.counter.as_str(), c.amount))
+        .collect();
+    let bound = line_bound(&debit_line(
+        &listed,
+        r.note.as_deref(),
+        r.caller_ref.as_deref(),
+        &targets,
+    ));
+    if let Some(refused) = observed_refusal(shared, OP, bound, &[&targets]) {
+        return refused;
+    }
     let mut request = SpendRequest::new(Charge::new("", 0))
         .duration(time::Duration::seconds(i64::from(r.duration)));
     request.charges = charges;
@@ -1800,6 +1877,7 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
         Err(e) => return error_json(OP, &e),
     };
     let mut units = Vec::new();
+    let mut unit_targets: Vec<Vec<NamedTarget>> = Vec::new();
     for (i, u) in r.units.iter().enumerate() {
         let target = match u.to.as_deref().map(str::parse::<NamedTarget>).transpose() {
             Ok(t) => t,
@@ -1810,6 +1888,7 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
                 );
             }
         };
+        unit_targets.push(target.iter().cloned().collect());
         let mut unit = SpendRequest::new(Charge::new(r.counter.as_str(), 1))
             .caller_ref(u.caller_ref.as_str())
             .require_new_ref()
@@ -1817,6 +1896,18 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
         unit.digest = digest;
         unit.targets.extend(target);
         units.push(unit);
+    }
+    let bound = line_bound(&batch_line(
+        &r.counter,
+        &r.units
+            .iter()
+            .zip(&unit_targets)
+            .map(|(u, t)| (u.caller_ref.as_str(), t.as_slice()))
+            .collect::<Vec<_>>(),
+    ));
+    let lists: Vec<&[NamedTarget]> = unit_targets.iter().map(Vec::as_slice).collect();
+    if let Some(refused) = observed_refusal(shared, OP, bound, &lists) {
+        return refused;
     }
     let outcome = match hallpass_for(shared, timeout).spend_batch(&units) {
         Ok(o) => o,
@@ -1854,6 +1945,146 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
             "receipt": receipt_json(&u.receipt),
         })).collect::<Vec<_>>(),
         "warnings": outcome.warnings,
+    })
+}
+
+/// Under `observed-native` (bn-285i), the refusal of a spend whose ledger
+/// line could be longer than [`LEDGER_LINE_MAX`] (`bound`, from
+/// [`line_bound`]), or one of whose debits (`debits`, each its targets) the
+/// pass as it was at the run's start does not allow: a target it does not
+/// permit, or no target where it requires one. The observer judges the
+/// broker's lines by that pass, and only lines it captured whole. `None`
+/// otherwise, and always for a broker not under `observed-native`.
+fn observed_refusal(
+    shared: &Shared,
+    op: &str,
+    bound: usize,
+    debits: &[&[NamedTarget]],
+) -> Option<Value> {
+    if !shared.broker.observed {
+        return None;
+    }
+    let refuse = |code: &'static str, message: String| {
+        Some(withdrawn_reply(shared, op, &Withdrawn { code, message }))
+    };
+    if bound > LEDGER_LINE_MAX {
+        return refuse(
+            "ledger-line-too-long",
+            format!(
+                "under observed-native the observer reads a ledger line whole only up to {LEDGER_LINE_MAX} bytes, and this spend's line could take {bound}; spend with fewer targets, a shorter note or reference, or fewer units"
+            ),
+        );
+    }
+    let start = lock(&shared.watch).start_pass().clone();
+    let now = OffsetDateTime::now_utc();
+    for targets in debits {
+        if targets.is_empty() && start.require_target {
+            return refuse(
+                "outside-start-pass",
+                "under observed-native the broker spends only as the pass allowed at the run's start, and it required a target for every debit".to_owned(),
+            );
+        }
+        for t in *targets {
+            if let hallpass::Decision::Refused(why) =
+                start.permits_named(&t.target, t.name.as_ref(), now, time::Duration::ZERO)
+            {
+                return refuse(
+                    "outside-start-pass",
+                    format!(
+                        "under observed-native the broker spends only as the pass allowed at the run's start, which refuses {}: {}",
+                        t.target, why.message
+                    ),
+                );
+            }
+        }
+    }
+    None
+}
+
+/// The bytes a ledger line shaped as `line` takes at most, newline
+/// included (bn-285i). `line` is the line hallpass 0.2.0 writes for the
+/// request, with every field the request does not give at its largest: the
+/// sequence number, the time, the digests, the labels, and `test_clock`.
+/// The fields the request gives are as given, and JSON escapes them as
+/// hallpass does (both use `serde_json`). The tests hold it at or above the
+/// line hallpass writes.
+fn line_bound(line: &Value) -> usize {
+    serde_json::to_string(line).map_or(usize::MAX, |s| s.len() + 1)
+}
+
+/// A digest as a ledger line writes it, for [`line_bound`].
+fn digest_text() -> String {
+    Digest::of(b"").to_string()
+}
+
+/// The receipt of a debit, for [`line_bound`].
+fn receipt_line(caller_ref: Option<&str>, targets: &[NamedTarget]) -> Value {
+    json!({
+        "caller_ref": caller_ref,
+        "targets": targets
+            .iter()
+            .map(|t| json!({
+                "target": t.target.to_string(),
+                "name": t.name.as_ref().map(hallpass::HostName::as_str),
+                "label": "x".repeat(LABEL_MAX_BYTES),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// A plain spend line (one charge, no target), for [`line_bound`].
+fn plain_line(counter: &str, n: u64, note: Option<&str>) -> Value {
+    json!({
+        "seq": u64::MAX,
+        "time": TIME_MAX,
+        "counter": counter,
+        "n": n,
+        "digest": digest_text(),
+        "note": note,
+        "test_clock": true,
+        "prev": digest_text(),
+    })
+}
+
+/// A `debit` line, for [`line_bound`].
+fn debit_line(
+    charges: &[(&str, u64)],
+    note: Option<&str>,
+    caller_ref: Option<&str>,
+    targets: &[NamedTarget],
+) -> Value {
+    json!({
+        "seq": u64::MAX,
+        "time": TIME_MAX,
+        "event": "debit",
+        "version": u32::MAX,
+        "charges": charges.iter().map(|(c, n)| json!({"counter": c, "n": n})).collect::<Vec<_>>(),
+        "digest": digest_text(),
+        "note": note,
+        "receipt": receipt_line(caller_ref, targets),
+        "test_clock": true,
+        "prev": digest_text(),
+    })
+}
+
+/// A `debit-batch` line of one-unit charges of `counter`, for
+/// [`line_bound`].
+fn batch_line(counter: &str, units: &[(&str, &[NamedTarget])]) -> Value {
+    json!({
+        "seq": u64::MAX,
+        "time": TIME_MAX,
+        "event": "debit-batch",
+        "version": u32::MAX,
+        "units": units
+            .iter()
+            .map(|(r, t)| json!({
+                "charges": [{"counter": counter, "n": 1}],
+                "receipt": receipt_line(Some(r), t),
+            }))
+            .collect::<Vec<_>>(),
+        "digest": digest_text(),
+        "test_clock": true,
+        "prev": digest_text(),
     })
 }
 
@@ -2145,7 +2376,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let meta = std::fs::metadata(state.path()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(meta.mode() & 0o777, 0o700);
-        let broker = Broker::create(state, false).unwrap_or_else(|e| panic!("{e}"));
+        let broker = Broker::create(state, false, false).unwrap_or_else(|e| panic!("{e}"));
         let dir = broker
             .socket()
             .parent()
@@ -2253,5 +2484,143 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    // ---- the ledger line bound under observed-native (bn-285i) ----
+
+    /// One unit of a batch: its reference and targets.
+    type Unit<'a> = (&'a str, &'a [NamedTarget]);
+
+    /// The longest host name hallpass takes: 253 characters.
+    fn longest_name() -> String {
+        format!(
+            "{}.{}.{}.{}",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61)
+        )
+    }
+
+    /// A pass whose first destination is the longest target hallpass
+    /// writes (an IPv6 address of eight four-digit groups, port 65535),
+    /// with a 64-character label and the longest name, and a counter of 32
+    /// characters with the largest ceiling.
+    fn longest_pass(dir: &Path) -> PathBuf {
+        let now = OffsetDateTime::now_utc();
+        let stamp = |d: time::Duration| crate::hallpass_local::stamp(now + d);
+        let text = format!(
+            "format = 1\nid = \"bound-pass\"\nname = \"Bound\"\n\n[approval]\nowner = \"Pat Owner\"\nreference = \"r\"\noperator = \"Sam\"\nvalid_from = {}\nvalid_until = {}\nrevoked = false\n\n[[destination]]\nlabel = \"{}\"\naddress = \"2a0f:ffff:ffff:ffff:ffff:ffff:ffff:fffe\"\nprotocol = \"tcp\"\nports = 65535\nnames = [\"{}\"]\n\n[[destination]]\nlabel = \"web\"\naddress = \"192.0.2.1\"\nprotocol = \"tcp\"\nports = 443\n\n[ceilings]\n{} = {}\n",
+            stamp(time::Duration::hours(-1)),
+            stamp(time::Duration::hours(1)),
+            "l".repeat(64),
+            longest_name(),
+            "c".repeat(32),
+            hallpass::MAX_CEILING,
+        );
+        let pass = dir.join("bound.pass.toml");
+        std::fs::write(&pass, text).unwrap_or_else(|e| panic!("{e}"));
+        let _ = std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o600));
+        pass
+    }
+
+    /// The last line of the ledger of `pass`, newline included.
+    fn last_line(pass: &Path) -> String {
+        let ledger = format!("{}.ledger", pass.display());
+        let text = std::fs::read_to_string(&ledger).unwrap_or_else(|e| panic!("{ledger}: {e}"));
+        let body = text.strip_suffix('\n').unwrap_or_else(|| panic!("{text}"));
+        format!("{}\n", body.rsplit('\n').next().unwrap_or_default())
+    }
+
+    /// [`line_bound`] holds every line hallpass 0.2.0 writes for the
+    /// broker's spends, measured against hallpass itself: the plain spend,
+    /// the debit, the batch, with every field at its limit (a 500-character
+    /// note of four-byte characters, a 128-character reference that JSON
+    /// escapes whole, the largest amount, a 32-character counter, the
+    /// longest target with the longest name and label). The longest debit
+    /// with one target fits [`LEDGER_LINE_MAX`], so the broker accepts it
+    /// under observed-native; a batch of 64 such units does not.
+    #[test]
+    fn the_line_bound_holds_every_line_hallpass_writes() {
+        let root = tmpdir("bound");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap_or_else(|e| panic!("{e}"));
+        let _ = std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700));
+        let pass = longest_pass(&root);
+        let hp = || {
+            Hallpass::open(&pass)
+                .state_dir(StateDir::new(&state_dir))
+                .lock_timeout(Duration::from_secs(5))
+        };
+        let counter = "c".repeat(32);
+        let n = hallpass::MAX_CEILING / 4;
+        let note: String = std::iter::repeat_n('\u{10348}', hallpass::MAX_NOTE).collect();
+        assert_eq!(note.len(), 4 * hallpass::MAX_NOTE);
+        let reference = "\\".repeat(hallpass::MAX_CALLER_REF);
+        let target: NamedTarget = format!(
+            "[2a0f:ffff:ffff:ffff:ffff:ffff:ffff:fffe]:65535/tcp@{}",
+            longest_name()
+        )
+        .parse()
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut measured = Vec::new();
+        // The plain spend: one charge, no target, the longest note.
+        let mut plain = SpendRequest::new(Charge::new(counter.as_str(), n));
+        plain.note = Some(note.clone());
+        let out = hp().spend(&plain).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(out.refusal.is_none(), "{:?}", out.refusal);
+        let line = last_line(&pass);
+        let bound = line_bound(&plain_line(&counter, n, Some(&note)));
+        measured.push(("plain", line.len(), bound));
+        // The debit with one target and every field at its limit.
+        let mut debit = SpendRequest::new(Charge::new(counter.as_str(), n));
+        debit.note = Some(note.clone());
+        debit.caller_ref = Some(reference.clone());
+        debit.targets = vec![target.clone()];
+        let out = hp().spend(&debit).unwrap_or_else(|e| panic!("{e}"));
+        assert!(out.refusal.is_none(), "{:?}", out.refusal);
+        let line = last_line(&pass);
+        assert!(line.contains("\"event\":\"debit\""), "{line}");
+        let bound = line_bound(&debit_line(
+            &[(counter.as_str(), n)],
+            Some(&note),
+            Some(&reference),
+            std::slice::from_ref(&target),
+        ));
+        measured.push(("debit", line.len(), bound));
+        assert!(
+            bound <= LEDGER_LINE_MAX,
+            "the longest one-target debit is refused: bound {bound} over {LEDGER_LINE_MAX}"
+        );
+        // A batch of three units, each with the longest target.
+        let units: Vec<SpendRequest> = (0..3)
+            .map(|i| {
+                let mut u = SpendRequest::new(Charge::new(counter.as_str(), 1))
+                    .caller_ref(format!("{}{i}", "\\".repeat(hallpass::MAX_CALLER_REF - 1)))
+                    .require_new_ref();
+                u.targets = vec![target.clone()];
+                u
+            })
+            .collect();
+        let out = hp().spend_batch(&units).unwrap_or_else(|e| panic!("{e}"));
+        assert!(out.refusal.is_none(), "{:?}", out.refusal);
+        let line = last_line(&pass);
+        assert!(line.contains("\"event\":\"debit-batch\""), "{line}");
+        let refs: Vec<String> = units
+            .iter()
+            .map(|u| u.caller_ref.clone().unwrap_or_default())
+            .collect();
+        let one = [target];
+        let shaped: Vec<Unit<'_>> = refs.iter().map(|r| (r.as_str(), &one[..])).collect();
+        let bound = line_bound(&batch_line(&counter, &shaped));
+        measured.push(("batch-3", line.len(), bound));
+        for (what, actual, bound) in &measured {
+            eprintln!("bn-285i ledger line {what}: hallpass wrote {actual} bytes, bound {bound}");
+            assert!(actual <= bound, "{what}: {actual} > {bound}");
+        }
+        // 64 such units could not be read whole: the broker refuses them.
+        let many: Vec<Unit<'_>> = (0..64).map(|_| (refs[0].as_str(), &one[..])).collect();
+        assert!(line_bound(&batch_line(&counter, &many)) > LEDGER_LINE_MAX);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

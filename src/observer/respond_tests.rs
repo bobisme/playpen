@@ -906,7 +906,7 @@ fn a_stop_without_a_cgroup_kills_by_origin_and_the_cgroups_steps_do_not_apply() 
     other.run = 4;
     w.tasks.push(other);
     let mut lines = Vec::new();
-    let o = stop(&quick(), &mut w, 3, None, None, &mut |l| {
+    let o = stop(&quick(), &mut w, 3, None, None, None, &mut |l| {
         lines.push(l.to_owned());
     })
     .expect("the service responds at a stop");
@@ -943,7 +943,9 @@ fn the_planted_stop_responds_to_nothing_and_says_so() {
         ..quick()
     };
     let mut lines = Vec::new();
-    let o = stop(&p, &mut w, 3, None, None, &mut |l| lines.push(l.to_owned()));
+    let o = stop(&p, &mut w, 3, None, None, None, &mut |l| {
+        lines.push(l.to_owned());
+    });
     assert!(o.is_none());
     assert_eq!(lines, vec![STOP_NOT_DONE.to_owned()]);
     assert_eq!(w.walks, Vec::new(), "no walk");
@@ -1000,8 +1002,10 @@ fn a_stop_with_no_share_left_still_signals_every_task_of_the_origin() {
     };
     let (p, _) = quick().within(Duration::ZERO, Duration::from_millis(500));
     let mut lines = Vec::new();
-    let o = stop(&p, &mut w, 3, None, None, &mut |l| lines.push(l.to_owned()))
-        .expect("the service responds at a stop");
+    let o = stop(&p, &mut w, 3, None, None, None, &mut |l| {
+        lines.push(l.to_owned());
+    })
+    .expect("the service responds at a stop");
     assert_eq!(o.kill.signalled, 3, "{lines:?}");
     assert!(
         w.tasks.is_empty(),
@@ -1022,7 +1026,7 @@ fn kill_again_ends_a_task_the_stops_response_left_and_skips_an_empty_origin() {
         ..Script::default()
     };
     let mut lines = Vec::new();
-    let o = stop(&quick(), &mut w, 3, None, None, &mut |l| {
+    let o = stop(&quick(), &mut w, 3, None, None, None, &mut |l| {
         lines.push(l.to_owned());
     })
     .expect("the service responds at a stop");

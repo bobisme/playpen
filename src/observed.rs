@@ -1108,6 +1108,82 @@ impl Link {
     }
 }
 
+/// A helper (the pass broker, bn-285i) held in a group stop for its
+/// registration.
+///
+/// `SIGSTOP` goes through its pidfd, then `waitid` until the
+/// kernel reports the whole group stopped, so no thread of it is being
+/// made while the service lists and marks its threads, which it refuses
+/// otherwise (review F2 of bn-285i). Dropping it sends `SIGCONT`.
+pub struct HelperStop<'a> {
+    pidfd: BorrowedFd<'a>,
+}
+
+impl<'a> HelperStop<'a> {
+    /// Stops the helper, this process's child, whose pidfd is `pidfd`, and
+    /// waits for its group stop.
+    ///
+    /// # Errors
+    ///
+    /// When the signal cannot be sent, or the helper ended instead.
+    pub fn new(pidfd: BorrowedFd<'a>) -> Result<Self, String> {
+        signal_pidfd(pidfd, libc::SIGSTOP)
+            .map_err(|e| format!("cannot stop the pass broker to enroll it: {e}"))?;
+        // Continued from here on, whatever happens below.
+        let stop = Self { pidfd };
+        loop {
+            // SAFETY: waitid fills a zeroed siginfo_t; WNOWAIT leaves the
+            // report for the broker's reaper.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: a live pidfd of a child and a live siginfo_t.
+            let r = unsafe {
+                libc::waitid(
+                    libc::P_PIDFD,
+                    libc::id_t::try_from(pidfd.as_raw_fd()).unwrap_or(0),
+                    &raw mut info,
+                    libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if r != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("cannot wait for the pass broker to stop: {e}"));
+            }
+            return match info.si_code {
+                libc::CLD_STOPPED => Ok(stop),
+                _ => Err("the pass broker ended before it could be enrolled".into()),
+            };
+        }
+    }
+}
+
+impl Drop for HelperStop<'_> {
+    fn drop(&mut self) {
+        let _ = signal_pidfd(self.pidfd, libc::SIGCONT);
+    }
+}
+
+/// Sends `sig` to the process whose pidfd is `pidfd`.
+fn signal_pidfd(pidfd: BorrowedFd<'_>, sig: i32) -> std::io::Result<()> {
+    // SAFETY: pidfd_send_signal with a live pidfd, no siginfo and no flags.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Enrolls the run whose root (I, parked) is `root` with `service`.
 ///
 /// The run is in the cgroup directory `cgroup`, under `doc`. Returns what
@@ -1124,6 +1200,7 @@ pub fn enroll(
     root: BorrowedFd<'_>,
     cgroup: &Path,
     doc: &PolicyDoc,
+    helper: Option<BorrowedFd<'_>>,
 ) -> Result<(Enrolled, Link), String> {
     let operator = nix::unistd::getuid().as_raw();
     let text = doc.encode();
@@ -1142,6 +1219,10 @@ pub fn enroll(
     stream
         .set_read_timeout(Some(REPLY_WAIT))
         .map_err(|e| format!("cannot bound the wait for the observer service: {e}"))?;
+    // The broker is held in a group stop while the service marks its
+    // threads, so none is being made (review F2 of bn-285i); it continues
+    // when this drops, whatever the reply.
+    let _stopped = helper.map(HelperStop::new).transpose()?;
     let reply = admission::enroll(
         &stream,
         label,
@@ -1152,6 +1233,7 @@ pub fn enroll(
             freeze: freeze.as_fd(),
             kill: kill.as_fd(),
             policy: memfd.as_fd(),
+            helper,
         },
     )
     .map_err(|e| format!("the observer service did not enroll the run: {e}"))?;
@@ -1192,6 +1274,68 @@ pub fn enroll(
             "the observer service admitted the run without enrolling its policy and cgroup".into(),
         ),
         Reply::Refused(why) => Err(format!("the observer service refused the run: {why}")),
+    }
+}
+
+/// The grant of the pass broker's run socket at `path` (bn-285i): the
+/// command may connect to it, held by the socket file's identity.
+///
+/// # Errors
+///
+/// When the socket cannot be read, or is not a socket.
+pub fn socket_grant(path: &Path) -> Result<Grant, String> {
+    let st = nix::sys::stat::stat(path).map_err(|e| {
+        format!(
+            "cannot read the pass broker's socket {}: {e}",
+            path.display()
+        )
+    })?;
+    if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Err(format!("{} is not a socket", path.display()));
+    }
+    Ok(Grant {
+        kind: PlaceKind::Held,
+        access: Access::CONNECT,
+        identity: Identity::Held(ObjectId {
+            sb: st.st_dev,
+            ino: st.st_ino,
+        }),
+    })
+}
+
+/// What the pass broker may spend on under `observed-native` (bn-285i).
+///
+/// The destinations of `pass`, the pass as the run started, one rule for
+/// each port range, and whether a debit may check no target. The observer
+/// judges the broker's ledger lines by it ([`crate::observer::judge::Spend`]).
+#[must_use]
+pub fn spend_of(pass: &hallpass::Pass) -> crate::observer::judge::Spend {
+    use crate::approval::Proto;
+    let rules = pass
+        .destinations
+        .iter()
+        .flat_map(|d| {
+            let proto = match d.protocol {
+                hallpass::Protocol::Tcp => Proto::Tcp,
+                hallpass::Protocol::Udp => Proto::Udp,
+            };
+            let names: Vec<String> = d.names.iter().map(|n| n.as_str().to_owned()).collect();
+            d.ports
+                .normalized_ranges()
+                .into_iter()
+                .map(move |(first, last)| crate::observer::judge::SpendRule {
+                    proto,
+                    addr: d.network.addr(),
+                    prefix: d.network.prefix(),
+                    first,
+                    last,
+                    names: names.clone(),
+                })
+        })
+        .collect();
+    crate::observer::judge::Spend {
+        rules,
+        untargeted: !pass.require_target,
     }
 }
 
