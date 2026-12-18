@@ -197,7 +197,7 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 75] = [
+const CASES: [(&str, Case); 76] = [
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -494,6 +494,10 @@ const CASES: [(&str, Case); 75] = [
     (
         "broker_a_ledger_file_mounted_from_another_directory_reads_incomplete_never_clean",
         helper_bind_ledger_case,
+    ),
+    (
+        "broker_a_short_capture_after_the_ring_wrapped_holds_no_bytes_of_another_run",
+        helper_stale_tail_case,
     ),
 ];
 
@@ -8685,6 +8689,35 @@ fn helper_failed_write(dir: &Path) -> String {
     }
 }
 
+/// The byte the test helper's `fill` pads its lines with: one no other
+/// line of the tests writes, so finding it in another run's journal finds
+/// the filling run's bytes there (bn-2w2b).
+const FILL_BYTE: u8 = b'Q';
+
+/// The test helper's `fill N K`: K ledger headers of N bytes each, their
+/// pass IDs of [`FILL_BYTE`], each in one write(2) to `helper.ledger` in
+/// `dir`; `ok W` with the writes that wrote N bytes, or `open-errno E`.
+fn helper_fill(dir: &Path, n: usize, k: usize) -> String {
+    let pad = String::from(char::from(FILL_BYTE)).repeat(n.saturating_sub(HEADER_BYTES));
+    let line = format!("{{\"hallpass_ledger\":1,\"pass_id\":\"{pad}\"}}\n").into_bytes();
+    assert_eq!(line.len(), n, "a header of {n} bytes");
+    let file = match std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(dir.join("helper.ledger"))
+    {
+        Ok(f) => f,
+        Err(e) => return format!("open-errno {}", e.raw_os_error().unwrap_or(0)),
+    };
+    let mut whole = 0_usize;
+    for _ in 0..k {
+        // SAFETY: one write from a live buffer.
+        let r = unsafe { libc::write(file.as_raw_fd(), line.as_ptr().cast(), n) };
+        whole += usize::from(usize::try_from(r).ok() == Some(n));
+    }
+    format!("ok {whole}")
+}
+
 /// Set by the test helper's `go`: its storm stops making threads, and each
 /// thread it made writes its line.
 static STORM_GO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -8770,6 +8803,13 @@ fn helper_loop(cmds: &OwnedFd, replies: &OwnedFd, dir: &Path, storm: bool) -> i3
         }
         if cmd == "fail" {
             say(replies, &helper_failed_write(dir));
+            continue;
+        }
+        if let Some((n, k)) = cmd.strip_prefix("fill ").and_then(|v| {
+            let (n, k) = v.split_once(' ')?;
+            Some((n.parse::<usize>().ok()?, k.parse::<usize>().ok()?))
+        }) {
+            say(replies, &helper_fill(dir, n, k));
             continue;
         }
         if cmd == "probe" {
@@ -9136,6 +9176,156 @@ fn helper_write_runs(name: &str, bytes: usize, unreadable: bool) {
     if !unreadable {
         assert_eq!(written[0].1.len(), bytes, "captured whole");
     }
+}
+
+/// The number of `c` in `b`.
+fn count_byte(b: &[u8], c: u8) -> usize {
+    b.iter().map(|&x| usize::from(x == c)).sum()
+}
+
+/// The files under `root` whose name does not hold `skip` and whose bytes
+/// hold `marker`.
+fn files_holding(root: &Path, skip: &str, marker: &[u8]) -> Vec<PathBuf> {
+    let mut holders = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).expect("read the state").flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(p);
+            } else if ft.is_file()
+                && !p
+                    .file_name()
+                    .is_some_and(|f| f.to_string_lossy().contains(skip))
+                && std::fs::read(&p).is_ok_and(|b| b.windows(marker.len()).any(|w| w == marker))
+            {
+                holders.push(p);
+            }
+        }
+    }
+    holders
+}
+
+/// The ring's size in the installed sensor (`RB_BYTES`).
+const RING_BYTES: usize = 1 << 24;
+
+/// The bytes a `K_HELPER_WRITE` record takes in the ring: its 8-byte
+/// header and the record, rounded up to 8.
+const HELPER_RING_SLOT: usize = (8 + collect::HELPER_RECORD_LEN).div_ceil(8) * 8;
+
+/// bn-2w2b: a capture shorter than its record carries none of another
+/// run's bytes. Run A's helper writes 5000 lines of 4096 bytes padded with
+/// [`FILL_BYTE`], in five batches the collector drains, more than the
+/// 16 MiB ring holds, so the ring wraps; it
+/// ends, and run B's helper, of the same service and sensor load, writes 16
+/// lines of 40 bytes, whose records reuse ring memory A's records filled.
+/// Each helper record of B's journal holds zeros after its `a2` captured
+/// bytes, and no file of the service's state but A's own holds a run of
+/// A's fill byte. The precondition, that the ring wrapped, is held from A's
+/// journal: more captured 4096-byte records than the ring holds.
+fn helper_stale_tail_case() {
+    let s = Setup::new("ringtail");
+    let _svc = start(&s);
+    let (cga, cgb) = (
+        "/sys/fs/cgroup/obs-ringtail-a",
+        "/sys/fs/cgroup/obs-ringtail-b",
+    );
+    operator_cgroup(cga);
+    operator_cgroup(cgb);
+    // Run A: fill the ring.
+    let root_a = quiet_root();
+    std::fs::write(format!("{cga}/cgroup.procs"), root_a.pid.to_string()).expect("cgroup A");
+    let fd_a = pidfd_open(root_a.pid);
+    let dir_a = helper_dir(&s);
+    let (reply, helper_a) = enroll_with_helper(&s, &fd_a, cga, &dir_a);
+    let run_a = enrolled_run(&reply);
+    // In batches of a quarter of the ring, each drained before the next, so
+    // that reservations do not fail for want of room and the ring wraps.
+    let (batch, batches) = (1000, 5);
+    let fills = batch * batches;
+    for _ in 0..batches {
+        say(
+            &helper_a.to,
+            &format!("fill {} {batch}", collect::HELPER_CAP),
+        );
+        assert_eq!(line_of(&helper_a.from), format!("ok {batch}"), "A's fill");
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    say(&helper_a.to, "end");
+    say(&root_a.to, "go");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root_a.pid, std::ptr::null_mut(), 0) };
+    let verdict_a = verdict_of_run(&s, run_a);
+    let scan_a = closed(&s, run_a);
+    let full = helper_writes(&scan_a)
+        .iter()
+        .filter(|(e, b)| e.a2 == collect::HELPER_CAP as u64 && count_byte(b, FILL_BYTE) > 4000)
+        .count();
+    show(&format!(
+        "ringtail: run A {run_a}: {full} of {fills} fill writes in its journal ({} ring bytes, ring {RING_BYTES}); {verdict_a}",
+        full * HELPER_RING_SLOT
+    ));
+    assert!(
+        full * HELPER_RING_SLOT > RING_BYTES + HELPER_RING_SLOT,
+        "precondition: A's records wrapped the ring ({full} records)"
+    );
+    // Run B: short captures in ring memory A's records filled.
+    let root_b = quiet_root();
+    std::fs::write(format!("{cgb}/cgroup.procs"), root_b.pid.to_string()).expect("cgroup B");
+    let fd_b = pidfd_open(root_b.pid);
+    let dir_b = s.dir.join("ledger-b");
+    make_dir(&dir_b, OPERATOR, 0o700);
+    let (reply, helper_b) = enroll_with_helper(&s, &fd_b, cgb, &dir_b);
+    let run_b = enrolled_run(&reply);
+    for _ in 0..16 {
+        say(&helper_b.to, "write 40");
+        assert_eq!(line_of(&helper_b.from), "ok 40", "B's write");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    say(&helper_b.to, "end");
+    say(&root_b.to, "go");
+    // SAFETY: reaping our own child.
+    unsafe { libc::waitpid(root_b.pid, std::ptr::null_mut(), 0) };
+    let verdict_b = verdict_of_run(&s, run_b);
+    let scan_b = closed(&s, run_b);
+    // Every helper record of B's journal: its captured length, and the
+    // bytes after them that are not zero, and of those A's fill byte.
+    let tails: Vec<(u64, usize, usize)> = scan_b
+        .records
+        .iter()
+        .filter(|r| r.kind == Kind::Event)
+        .filter_map(|r| {
+            let e = SensorRecord::decode(&r.payload).ok()?;
+            (e.kind == collect::K_HELPER_WRITE).then(|| {
+                let n = usize::try_from(e.a2).unwrap_or(0).min(collect::HELPER_CAP);
+                let tail = &r.payload[collect::RECORD_LEN + n..];
+                (
+                    e.a2,
+                    tail.iter().filter(|&&c| c != 0).count(),
+                    count_byte(tail, FILL_BYTE),
+                )
+            })
+        })
+        .collect();
+    // Every file of the service's state holding a run of 32 fill bytes,
+    // but A's own (named with A's run).
+    let holders = files_holding(&s.state, &run_a.to_string(), &[FILL_BYTE; 32]);
+    let dirty = tails.iter().filter(|t| t.1 > 0).count();
+    show(&format!(
+        "ringtail: run B {run_b}: {} helper records, {dirty} with bytes after a2 (non-zero, fill) {:?}; files holding A's fill but A's: {holders:?}; {verdict_b}",
+        tails.len(),
+        tails.iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>()
+    ));
+    assert!(
+        tails.len() >= 16,
+        "B's writes are in its journal: {tails:?}"
+    );
+    assert_eq!(dirty, 0, "B's records carry bytes after their captures");
+    assert!(
+        holders.is_empty(),
+        "A's bytes outside A's files: {holders:?}"
+    );
 }
 
 /// bn-285i: revocation reaches the helper before its next write. A run

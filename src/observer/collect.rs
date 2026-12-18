@@ -157,8 +157,12 @@ pub const RECORD_LEN: usize = 152;
 /// whose ledger line could be longer ([`crate::broker::LEDGER_LINE_MAX`]).
 pub const HELPER_CAP: usize = 4096;
 
-/// The length of a `K_HELPER_WRITE` record (`struct hev`): the `struct ev`
-/// of the write, then [`HELPER_CAP`] bytes, of which `a2` are the write's.
+/// The length of a `K_HELPER_WRITE` record (`struct hev`).
+///
+/// The `struct ev` of the write, then [`HELPER_CAP`] bytes, of which `a2`
+/// are the write's and the rest zero: the sensor zeroes them before its
+/// capture, as the ring's memory holds earlier records' bytes, another
+/// run's among them (bn-2w2b).
 pub const HELPER_RECORD_LEN: usize = RECORD_LEN + HELPER_CAP;
 
 /// The kind of a registered helper's write in its ledger's directory.

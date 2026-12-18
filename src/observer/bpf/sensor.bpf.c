@@ -532,6 +532,26 @@ static __always_inline int helper_file(struct helper *h, struct file *f)
 	return dir && sb_dev(BPF_CORE_READ(dir, i_sb)) == h->dev && BPF_CORE_READ(dir, i_ino) == h->ino;
 }
 
+// bpf_ringbuf_reserve does not zero what it gives: a slot holds whatever earlier records, of any run,
+// left in that ring memory once the ring has wrapped. The collector journals a helper record whole,
+// so every byte of the capture past the a2 the write gives is zeroed before anything is read into it
+// (bn-2w2b): no record carries another's bytes. In 1 KiB steps with a compiler barrier between
+// them: the BPF backend expands a memset inline only up to 128 stores, and without the barrier
+// clang merges the steps into one memset of 4 KiB, a call to a memset the kernel has none of. Not
+// inlined: its 512 stores, inlined, changed the register allocation of all of x_vfs_write, the hot
+// path of every write on the host; called, x_vfs_write's code differs from before only by the call.
+_Static_assert(HELPER_CAP == 4096, "zero_cap zeroes 4096 bytes");
+static __noinline void zero_cap(struct hev *r)
+{
+	__builtin_memset(r->cap, 0, 1024);
+	asm volatile("" ::: "memory");
+	__builtin_memset(r->cap + 1024, 0, 1024);
+	asm volatile("" ::: "memory");
+	__builtin_memset(r->cap + 2048, 0, 1024);
+	asm volatile("" ::: "memory");
+	__builtin_memset(r->cap + 3072, 0, 1024);
+}
+
 static __always_inline void helper_write(struct origin *o, struct file *f, const char *buf, u64 count,
 					 s64 ret)
 {
@@ -551,6 +571,7 @@ static __always_inline void helper_write(struct origin *o, struct file *f, const
 	struct inode *i = BPF_CORE_READ(f, f_inode);
 	struct ev *e = &r->e;
 	__builtin_memset(e, 0, sizeof(*e));
+	zero_cap(r);
 	e->magic = EV_MAGIC;
 	e->kind = K_HELPER_WRITE;
 	e->size = sizeof(*e);
