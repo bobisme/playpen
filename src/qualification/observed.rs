@@ -568,10 +568,21 @@ pub(super) fn family_rows(
                         .map_or_else(String::new, |why| format!(": {why}"))
                 )
             } else if status == "failed" && !unasserted.is_empty() {
-                format!(
-                    "its cases passed, but none asserted {}",
-                    unasserted.join(", ")
-                )
+                // Only a passed case's assertions count, so a call is
+                // unasserted when the case that asserts it failed too:
+                // the failure is said first (bn-3ap1).
+                if statuses.iter().all(|s| *s == CaseStatus::Passed) {
+                    format!(
+                        "its cases passed, but none asserted {}",
+                        unasserted.join(", ")
+                    )
+                } else {
+                    format!(
+                        "{}; no passed case asserted {}",
+                        case_summary(&results),
+                        unasserted.join(", ")
+                    )
+                }
             } else {
                 case_summary(&results)
             };
@@ -724,7 +735,7 @@ fn mark_lines(stdout: &str) -> Vec<String> {
                 "ASSERTED call=",
                 "playpen that ran: ",
                 "playpen inode that ran: ",
-                "suite build: ",
+                LAUNCH_MARK,
             ]
             .iter()
             .any(|p| l.starts_with(p))
@@ -813,45 +824,65 @@ fn suite_cgroup() -> Result<std::path::PathBuf, String> {
 /// suite's, the coverage table's and the rows' sources (`build.rs`).
 pub(super) const SUITE_ID: &str = env!("PLAYPEN_QUALIFY_SUITE_ID");
 
+/// The start of the mark each launch of a case makes:
+/// `launch ran: n=N build=ID inode=DEV:INO playpen=PATH`, the image it
+/// executed as the suite read it from the descriptor it executed through
+/// (bn-3ap1), and the suite's build.
+const LAUNCH_MARK: &str = "launch ran: ";
+
 /// Why a passed case's launches do not show the executable under test,
-/// run by a suite of this build: each `playpen that ran:` and `playpen
-/// inode that ran:` mark must name `exe` and `dev_ino`, each `suite
-/// build:` mark `suite_id`, and there must be one of each (independent
-/// review F6).
+/// run by a suite of this build: there must be a `launch ran:` mark for
+/// each of its launches, numbered from 1 with none missing, and each must
+/// name `suite_id`, `dev_ino` and `exe` (independent review F6; bn-3ap1:
+/// one launch's marks never stand for another's).
 pub(super) fn launch_mismatch(
     detail: &str,
     exe: &Path,
     dev_ino: &str,
     suite_id: &str,
 ) -> Option<String> {
-    let marks = |prefix: &str| -> Vec<String> {
-        detail
-            .lines()
-            .map(|l| l.trim().trim_start_matches("passed: "))
-            .filter_map(|l| l.strip_prefix(prefix))
-            .map(str::to_owned)
-            .collect()
-    };
+    let launches: Vec<&str> = detail
+        .lines()
+        .map(|l| l.trim().trim_start_matches("passed: "))
+        .filter_map(|l| l.strip_prefix(LAUNCH_MARK))
+        .collect();
+    if launches.is_empty() {
+        return Some(format!(
+            "the case marked no `{}` line",
+            LAUNCH_MARK.trim_end()
+        ));
+    }
     let exe = exe.to_string_lossy();
-    for (prefix, want, what) in [
-        (
-            "suite build: ",
-            suite_id,
-            "a suite built from other sources",
-        ),
-        ("playpen that ran: ", &*exe, "a launch of another playpen"),
-        (
-            "playpen inode that ran: ",
-            dev_ino,
-            "a launch of another file",
-        ),
-    ] {
-        let found = marks(prefix);
-        if found.is_empty() {
-            return Some(format!("the case marked no `{}` line", prefix.trim_end()));
+    for (at, line) in launches.iter().enumerate() {
+        let n = at + 1;
+        // The path is last, so that it may hold spaces.
+        let field = |key: &str| -> Option<&str> {
+            let (head, path) = line.split_once(" playpen=")?;
+            if key == "playpen" {
+                return Some(path);
+            }
+            head.split(' ')
+                .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
+        };
+        if field("n") != Some(&*n.to_string()) {
+            return Some(format!(
+                "its launch marks are not each launch's, numbered from 1: mark {n} is `{LAUNCH_MARK}{line}`"
+            ));
         }
-        if let Some(other) = found.iter().find(|f| *f != want) {
-            return Some(format!("{what}: `{prefix}{other}`, not {want}"));
+        for (key, want, what) in [
+            ("build", suite_id, "a suite built from other sources"),
+            ("inode", dev_ino, "a launch of another file"),
+            ("playpen", &*exe, "a launch of another playpen"),
+        ] {
+            match field(key) {
+                None => {
+                    return Some(format!("launch {n} marked no {key}: `{LAUNCH_MARK}{line}`"));
+                }
+                Some(got) if got != want => {
+                    return Some(format!("{what}: launch {n} `{key}={got}`, not {want}"));
+                }
+                Some(_) => {}
+            }
         }
     }
     None
@@ -1157,6 +1188,8 @@ pub fn run(tests: Option<&Path>, format: Format) -> i32 {
             .map_or_else(String::new, |(_, r)| r.1.join("\n"))
     };
     let (mut sel_status, mut sel_detail) = find(SELECTION);
+    // The selection case's own lines, read from the launcher while it
+    // ran, and its launch's mark, from the descriptor it executed.
     if sel_status == CaseStatus::Passed
         && let Some(why) = selection_mismatch(
             &marks(SELECTION),
@@ -1164,6 +1197,14 @@ pub fn run(tests: Option<&Path>, format: Format) -> i32 {
             &identity.dev_ino(),
             "the observed cases",
         )
+        .or_else(|| {
+            launch_mismatch(
+                &marks(SELECTION),
+                &identity.path,
+                &identity.dev_ino(),
+                SUITE_ID,
+            )
+        })
     {
         sel_status = CaseStatus::Failed;
         sel_detail = why;
@@ -1473,26 +1514,83 @@ mod tests {
         );
     }
 
-    /// Every launch's marks must name the executable under test and this
-    /// build of the suite, and a case must have one of each (independent
-    /// review F6); lines in the case's quoted output are not marks.
+    /// Every launch's mark must name the executable under test and this
+    /// build of the suite, and each launch must have its own, numbered
+    /// from 1 (independent review F6; bn-3ap1); lines in the case's
+    /// quoted output are not marks.
     #[test]
     fn every_launch_of_a_passed_case_must_be_the_executable_under_test_from_this_build() {
         let exe = std::path::Path::new("/usr/local/bin/playpen");
-        let good = "playpen that ran: /usr/local/bin/playpen\nplaypen inode that ran: 1:2\nsuite build: abc";
+        let launch = |n: u32| {
+            format!("launch ran: n={n} build=abc inode=1:2 playpen=/usr/local/bin/playpen")
+        };
         let check = |d: &str| launch_mismatch(d, exe, "1:2", "abc");
-        assert_eq!(check(good), None);
-        assert_eq!(check(&format!("passed: {good}\n{good}")), None);
-        let other = format!("{good}\nplaypen that ran: /tmp/playpen");
+        let good = launch(1);
+        assert_eq!(check(&good), None);
+        let two = format!("passed: {good}\nASSERTED call=x\n{}", launch(2));
+        assert_eq!(check(&two), None);
+        // Another launch's mark stands for no other: a second launch with
+        // a mark missing a field, or a launch with none.
+        let partial = format!("{good}\nlaunch ran: n=2 build=abc playpen=/usr/local/bin/playpen");
+        assert!(
+            check(&partial).is_some_and(|w| w.contains("launch 2 marked no inode")),
+            "{:?}",
+            check(&partial)
+        );
+        let skipped = format!("{good}\n{}", launch(3));
+        assert!(check(&skipped).is_some_and(|w| w.contains("numbered from 1")));
+        let repeated = format!("{good}\n{good}");
+        assert!(check(&repeated).is_some_and(|w| w.contains("numbered from 1")));
+        let other = format!("{good}\nlaunch ran: n=2 build=abc inode=1:2 playpen=/tmp/playpen");
         assert!(check(&other).is_some_and(|w| w.contains("another playpen")));
-        let inode = format!("{good}\nplaypen inode that ran: 1:3");
+        let inode =
+            format!("{good}\nlaunch ran: n=2 build=abc inode=1:3 playpen=/usr/local/bin/playpen");
         assert!(check(&inode).is_some_and(|w| w.contains("another file")));
-        let build = good.replace("suite build: abc", "suite build: abd");
+        let build = good.replace("build=abc", "build=abd");
         assert!(check(&build).is_some_and(|w| w.contains("other sources")));
-        let none = "playpen that ran: /usr/local/bin/playpen\nplaypen inode that ran: 1:2";
-        assert!(check(none).is_some_and(|w| w.contains("no `suite build:`")));
-        let quoted = "  | playpen that ran: /usr/local/bin/playpen\n  | playpen inode that ran: 1:2\n  | suite build: abc";
-        assert!(check(quoted).is_some());
+        // The lines of before bn-3ap1 are no launch's mark.
+        let old = "playpen that ran: /usr/local/bin/playpen\nplaypen inode that ran: 1:2\nsuite build: abc";
+        assert!(check(old).is_some_and(|w| w.contains("no `launch ran:`")));
+        let quoted = format!("  | {good}");
+        assert!(check(&quoted).is_some());
+    }
+
+    /// A family whose case failed says so first; "its cases passed" is
+    /// only for a family whose cases all passed (bn-3ap1).
+    #[test]
+    fn a_family_with_a_failed_case_does_not_say_its_cases_passed() {
+        let t = table(vec![row("a", &["x"]), row("a", &["y"])]);
+        let find = |n: &str| {
+            if n.ends_with('y') {
+                (CaseStatus::Failed, "failed".to_owned())
+            } else {
+                (CaseStatus::Passed, "passed".to_owned())
+            }
+        };
+        let said = |_: &str| vec!["call".to_owned()];
+        let rows = family_rows(&t, &find, &said);
+        assert_eq!(rows[0].status, "failed");
+        assert!(
+            !rows[0].detail.contains("its cases passed"),
+            "{}",
+            rows[0].detail
+        );
+        assert!(
+            rows[0].detail.contains("1 of 2 cases did not pass")
+                && rows[0].detail.contains("no passed case asserted"),
+            "{}",
+            rows[0].detail
+        );
+        let all = |_: &str| (CaseStatus::Passed, "passed".to_owned());
+        let none = |_: &str| Vec::new();
+        let rows = family_rows(&t, &all, &none);
+        assert!(
+            rows[0]
+                .detail
+                .starts_with("its cases passed, but none asserted"),
+            "{}",
+            rows[0].detail
+        );
     }
 
     #[test]
@@ -1601,12 +1699,12 @@ mod tests {
     /// review F6).
     #[test]
     fn marks_come_from_the_whole_output_and_every_selection_line_must_agree() {
-        let out = "test x ... ok\n  | playpen that ran: /fake\nplaypen that ran: /usr/local/bin/playpen\nsuite build: a\nASSERTED call=write\n";
+        let out = "test x ... ok\n  | playpen that ran: /fake\n  | launch ran: n=1 fake\nplaypen that ran: /usr/local/bin/playpen\nlaunch ran: n=1 build=a inode=1:2 playpen=/p\nsuite build: a\nASSERTED call=write\n";
         assert_eq!(
             super::mark_lines(out),
             [
                 "playpen that ran: /usr/local/bin/playpen",
-                "suite build: a",
+                "launch ran: n=1 build=a inode=1:2 playpen=/p",
                 "ASSERTED call=write"
             ]
         );

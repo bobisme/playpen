@@ -672,11 +672,26 @@ pub fn main() -> i32 {
     )
 }
 
+/// `playpen run`. First, before this process starts any thread or
+/// process: an observed-native launcher in a delegated cgroup leaves it
+/// for its `sup` group (bn-33b5), and is put back when the run's group
+/// never took it over.
+fn run_launch(args: &RunArgs, format: Format) -> i32 {
+    if args.profile == Profile::ObservedNative {
+        crate::cgroup::vacate_delegated();
+    }
+    let code = run(args, format);
+    if let Some(e) = crate::cgroup::put_back_vacated() {
+        sayln!("playpen: {e}");
+    }
+    code
+}
+
 fn dispatch(cmd: Cmd, format: Format) -> i32 {
     match cmd {
         Cmd::Help { command } => discovery::help(command.as_deref(), format),
         Cmd::Version => discovery::version(format),
-        Cmd::Run(args) => run(&args, format),
+        Cmd::Run(args) => run_launch(&args, format),
         Cmd::PolicyTest(args) => policy_test::run(&args, format),
         Cmd::Plan(args) => preview::print(&args, format),
         Cmd::Resolve(args) => resolve::run(&args, format),

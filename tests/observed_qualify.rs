@@ -765,18 +765,19 @@ fn show(line: &str) {
 /// The case's marks: a memfd of the case process's own (close-on-exec,
 /// and closed in each child it forks that does not exec, [`drop_marks`]),
 /// which the runner prints after the case's quoted output. Only here can
-/// a line qualify reads as evidence (`ASSERTED call=`, `playpen that
-/// ran:`, `playpen inode that ran:`) come from: the case's output, which
+/// a line qualify reads as evidence (`ASSERTED call=`, `launch ran:`,
+/// `playpen that ran:`, `playpen inode that ran:`) come from: the case's output, which
 /// its children share and a process of the operator's could write through
 /// one of them, is printed with each line quoted (bn-2rlo's input sweep).
 static MARKS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-/// The lines a case may mark, by their start.
+/// The lines a case may mark, by their start: `launch ran:` is each
+/// launch's ([`launch`]), the two `playpen ... ran:` the selection case's.
 const MARK_PREFIXES: [&str; 4] = [
     "ASSERTED call=",
     "playpen that ran: ",
     "playpen inode that ran: ",
-    "suite build: ",
+    "launch ran: ",
 ];
 
 /// Writes `line` to the case's marks.
@@ -1146,11 +1147,19 @@ fn reset_own_cgroup() {
         ));
     }
     let _ = std::fs::write(own.join("cgroup.kill"), "1");
+    // Until the kernel says nothing is left in it, a task that has exited
+    // included; past the bound the case fails, saying what is there,
+    // rather than launching into a cgroup that is not empty (bn-33b5).
     let end = Instant::now() + Duration::from_secs(10);
     while std::fs::read_to_string(own.join("cgroup.events"))
         .is_ok_and(|ev| ev.lines().any(|l| l == "populated 1"))
-        && Instant::now() < end
     {
+        assert!(
+            Instant::now() < end,
+            "the suite's cgroup {} was not empty 10 s after it was killed: {}",
+            own.display(),
+            who_in(own)
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
     for e in std::fs::read_dir(own).into_iter().flatten().flatten() {
@@ -1209,24 +1218,38 @@ fn launch(env: &Env, report: &Path, command: &[&str], io: Io, err: &Path) -> Chi
     reset_own_cgroup();
     let procs = own_cgroup().join("cgroup.procs");
     let (uid, gid) = (env.op, env.op_gid);
+    // The executable under test, opened first: the launch executes this
+    // descriptor's file (execveat), so what ran is read from it here and
+    // never from the launcher, which a refusal can end before it could be
+    // read (bn-3ap1).
+    let image = Image::open(&env.playpen);
+    let mut argv: Vec<std::ffi::OsString> = vec![env.playpen.clone().into()];
+    argv.extend(
+        [
+            "run",
+            "--profile",
+            "observed-native",
+            "--no-network",
+            "--report",
+        ]
+        .map(std::ffi::OsString::from),
+    );
+    argv.push(report.into());
+    argv.extend(io.args.iter().map(std::ffi::OsString::from));
+    argv.push("--".into());
+    argv.extend(command.iter().map(std::ffi::OsString::from));
+    let mut envp: Vec<std::ffi::OsString> = vec!["PATH=/usr/bin:/bin".into(), {
+        let mut home = std::ffi::OsString::from("HOME=");
+        home.push(&env.op_home);
+        home
+    }];
+    envp.extend(io.env.iter().map(|(k, v)| format!("{k}={v}").into()));
+    let exec = image.exec(&argv, &envp);
+    // What the launch's child does: `Command` sets its streams and its
+    // directory, and the pre_exec below executes the image itself.
     let mut cmd = Command::new(&env.playpen);
-    cmd.args([
-        "run",
-        "--profile",
-        "observed-native",
-        "--no-network",
-        "--report",
-    ])
-    .arg(report)
-    .args(&io.args)
-    .arg("--")
-    .args(command)
-    .env_clear()
-    .env("PATH", "/usr/bin:/bin")
-    .env("HOME", &env.op_home)
-    .envs(io.env.iter().map(|(k, v)| (*k, v.as_str())))
-    .current_dir("/")
-    .stderr(private_file(err).expect("stderr file"));
+    cmd.current_dir("/")
+        .stderr(private_file(err).expect("stderr file"));
     match io.stdin {
         Some(f) => cmd.stdin(Stdio::from(f)),
         None => cmd.stdin(Stdio::null()),
@@ -1245,45 +1268,145 @@ fn launch(env: &Env, report: &Path, command: &[&str], io: Io, err: &Path) -> Chi
     // SAFETY: fcntl of standard output, a descriptor this process has.
     let diag = unsafe { libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3) };
     // SAFETY: pre_exec writes one file, with `lsm_list` makes a mount
-    // namespace and two mounts with NUL-terminated paths, and changes
-    // credentials.
+    // namespace and two mounts with NUL-terminated paths, changes
+    // credentials and executes the image (the process is single-threaded).
     unsafe {
         cmd.pre_exec(move || {
             std::fs::write(&procs, std::process::id().to_string())?;
             if let Some((list, target)) = &lsm {
                 bind_lsm_list(list, target, diag)?;
             }
-            become_user(uid, gid)
+            become_user(uid, gid)?;
+            Err(exec.run())
         });
     }
+    // Test-only (`guest_qualify`'s plant of a launch read late): the
+    // launcher gets this long to end before anything is read of it.
+    let late = std::env::var(TEST_READ_LATE)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis);
     let spawned = cmd.spawn();
     // SAFETY: our own duplicate, not used after the spawn.
     unsafe { libc::close(diag) };
     let child = spawned.expect("spawn playpen");
-    // Every launch says what ran and which build of the suite started it
-    // (independent review F6): qualify checks them in every passed case.
-    // The spawn returns once the exec is done, so `exe` is the image.
-    let exe = std::fs::read_link(format!("/proc/{}/exe", child.id()));
-    let meta = std::fs::metadata(format!("/proc/{}/exe", child.id()));
-    if let (Ok(exe), Ok(meta)) = (exe, meta) {
-        mark(&format!("playpen that ran: {}", exe.display()));
-        mark(&format!(
-            "playpen inode that ran: {}:{}",
-            meta.dev(),
-            meta.ino()
-        ));
+    if let Some(late) = late {
+        show(&format!("reading the launch {late:?} late (test-only)"));
+        std::thread::sleep(late);
     }
+    // Every launch says what ran and which build of the suite started it
+    // (independent review F6), in one mark of its own, which qualify
+    // checks for every launch of every passed case. The spawn returns
+    // once the exec of the image's descriptor is done, so the image is
+    // what ran, whether or not the launcher still runs (bn-3ap1).
     // Test-only (guest_qualify's other-build plant): another build's ID,
     // as a suite built from other sources would mark; it can only make a
     // case fail.
     let build = std::env::var(TEST_SUITE_BUILD)
         .unwrap_or_else(|_| env!("PLAYPEN_QUALIFY_SUITE_ID").to_owned());
-    mark(&format!("suite build: {build}"));
+    let n = LAUNCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    // The knob says it acted in the mark itself, which qualify keeps
+    // whole (a field it does not read).
+    let late = late.map_or_else(String::new, |d| format!(" late={}ms", d.as_millis()));
+    mark(&format!(
+        "launch ran: n={n} build={build} inode={}:{}{late} playpen={}",
+        image.dev,
+        image.ino,
+        image.path.display()
+    ));
     LAUNCHERS
         .lock()
         .expect("the launchers")
         .insert(report.to_path_buf(), pidfs_of(child.id()));
     child
+}
+
+/// The case's launches so far, which number their marks.
+static LAUNCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Test-only (`guest_qualify`'s plant of a launch read late): with it set
+/// to milliseconds, each launch waits that long after its spawn before it
+/// marks what ran, so a refused launcher has ended by then. It can only
+/// make a case slower; a suite that read what ran from the launcher would
+/// fail with it (bn-3ap1).
+const TEST_READ_LATE: &str = "OBSERVED_QUALIFY_TEST_READ_LATE_MS";
+
+/// The executable under test, opened by the suite: its descriptor, which
+/// the launch executes, and the file's path, device and inode, read from
+/// that descriptor.
+struct Image {
+    file: std::fs::File,
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Image {
+    fn open(path: &Path) -> Self {
+        // Close-on-exec: the launcher's exec of it is through the
+        // descriptor itself, and it is not left open in the launcher.
+        let file = std::fs::File::open(path)
+            .unwrap_or_else(|e| panic!("open the executable under test {}: {e}", path.display()));
+        let meta = file.metadata().expect("fstat the executable under test");
+        assert!(meta.is_file(), "{} is not a file", path.display());
+        let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .expect("the path of the executable under test's descriptor");
+        Self {
+            file,
+            path,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    /// The exec of this image with `argv` and `envp`, to run in the
+    /// launch's child.
+    fn exec(&self, argv: &[std::ffi::OsString], envp: &[std::ffi::OsString]) -> Exec {
+        let c = |s: &std::ffi::OsString| {
+            std::ffi::CString::new(s.as_encoded_bytes()).expect("no NUL in an argument")
+        };
+        Exec {
+            fd: self.file.as_raw_fd(),
+            argv: argv.iter().map(c).collect(),
+            envp: envp.iter().map(c).collect(),
+        }
+    }
+}
+
+/// An `execveat` of a descriptor, its arguments and environment made
+/// before the fork.
+struct Exec {
+    fd: i32,
+    argv: Vec<std::ffi::CString>,
+    envp: Vec<std::ffi::CString>,
+}
+
+impl Exec {
+    /// Executes the descriptor's file (`AT_EMPTY_PATH`); returns only on
+    /// failure, with its error.
+    fn run(&self) -> std::io::Error {
+        let ptrs = |v: &[std::ffi::CString]| -> Vec<*const libc::c_char> {
+            v.iter()
+                .map(|s| s.as_ptr())
+                .chain(std::iter::once(std::ptr::null()))
+                .collect()
+        };
+        let (argv, envp) = (ptrs(&self.argv), ptrs(&self.envp));
+        // SAFETY: execveat of an open descriptor with an empty path and
+        // NULL-terminated arrays of NUL-terminated strings that outlive
+        // the call; it returns only on failure.
+        unsafe {
+            libc::syscall(
+                libc::SYS_execveat,
+                self.fd,
+                c"".as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+                libc::AT_EMPTY_PATH,
+            );
+        }
+        std::io::Error::last_os_error()
+    }
 }
 
 /// In the launch's child, before it execs: a mount namespace of its own,
@@ -1479,11 +1602,17 @@ fn finish(env: &Env, code: i32, report: &Path, err: &Path) -> Ran {
     let text = read_op_file(report);
     let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let stderr = std::fs::read_to_string(err).unwrap_or_default();
-    if stderr.contains("cgroup.subtree_control: Resource busy") {
-        // The launcher found another process in its cgroup (bn-2rlo run
-        // 45): what is there now.
-        show(&format!("the launch cgroup now: {}", who_in(own_cgroup())));
-    }
+    // The launcher could not enable its run's controllers (bn-33b5): the
+    // case fails here, its launcher's words and what is in the cgroup now
+    // in the panic, which qualify keeps whole at the head of the detail
+    // (shown before the panic, they were cut).
+    assert!(
+        !stderr.contains("cgroup.subtree_control: Resource busy")
+            && !stderr.contains("cgroup.subtree_control: Device or resource busy"),
+        "the launcher could not enable its run's controllers (bn-33b5): {}; the launch cgroup now: {}",
+        stderr.trim(),
+        who_in(own_cgroup())
+    );
     let before = RUNS_BEFORE
         .lock()
         .expect("the runs before")

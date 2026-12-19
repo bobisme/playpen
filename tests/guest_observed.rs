@@ -197,7 +197,15 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 76] = [
+const CASES: [(&str, Case); 78] = [
+    (
+        "a_launcher_s_exited_threads_and_processes_never_block_its_run_s_controllers",
+        vacated_setup,
+    ),
+    (
+        "the_launcher_leaves_its_delegated_cgroup_before_it_starts_anything_and_puts_it_back",
+        early_move,
+    ),
     (
         "observed_native_runs_clean_and_its_journal_holds_the_write",
         positive,
@@ -781,6 +789,154 @@ fn main() {
     if failed > 0 {
         std::process::exit(101);
     }
+}
+
+/// How many setups [`vacated_setup`] makes vacated first.
+const SETUPS: u32 = 15_000;
+
+/// At most how many setups [`vacated_setup`] makes in place, to see its
+/// first EBUSY: about 1 in 3,750 fail in a guest, so a correct host
+/// misses all of them about once in e^26 runs.
+const CONTROL_CAP: u32 = 100_000;
+
+/// bn-33b5: in a delegated cgroup it holds alone, a launcher does what
+/// an observed-native one does before its run's group is set up (eight
+/// `/proc` readers started, joined and waited for, as `slots::take`
+/// does, and a process started and reaped, as its cleanup is), then sets
+/// the group up ([`playpen::cgroup::setup_observed`]), in a child of its
+/// own:
+///
+/// - vacated first ([`playpen::cgroup::vacate_delegated`], what `run`
+///   does before anything else), [`SETUPS`] times: never EBUSY;
+/// - in place, as before bn-33b5 (the cgroup left only at the setup),
+///   until the first EBUSY, at most [`CONTROL_CAP`] times: a thread or
+///   process that has exited is not gone from the cgroup until it was
+///   last switched out, and enabling the run's controllers there fails
+///   with EBUSY now and then. That one does shows the test can see the
+///   race; none in the cap is reported as a control skipped, not a
+///   failure (review S2), since the race is the kernel's to show.
+fn vacated_setup() {
+    let base = Path::new("/sys/fs/cgroup/bn-33b5");
+    let _ = std::fs::create_dir(base);
+    std::fs::write(base.join("cgroup.subtree_control"), "+memory +pids")
+        .expect("enable memory and pids below the test's cgroup");
+    let park = base.join("park");
+    let _ = std::fs::create_dir(&park);
+    let (r, w) = nix::unistd::pipe().expect("pipe");
+    // SAFETY: the child runs the setups and leaves with `_exit`.
+    match unsafe { nix::unistd::fork() }.expect("fork") {
+        nix::unistd::ForkResult::Child => {
+            drop(r);
+            let said = setups(base, &park);
+            let mut w = std::fs::File::from(w);
+            let _ = w.write_all(said.as_bytes());
+            // SAFETY: leaves the forked child at once.
+            unsafe { libc::_exit(0) };
+        }
+        nix::unistd::ForkResult::Parent { child } => {
+            drop(w);
+            let mut said = String::new();
+            let _ = std::fs::File::from(r).read_to_string(&mut said);
+            let _ = nix::sys::wait::waitpid(child, None);
+            let _ = std::fs::remove_dir(&park);
+            let _ = std::fs::remove_dir(base);
+            println!("{said}");
+            let count = |key: &str| -> u32 {
+                said.split_whitespace()
+                    .find_map(|w| w.strip_prefix(key))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| panic!("no {key} in {said:?}"))
+            };
+            assert_eq!(count("other_errors="), 0, "{said}");
+            assert_eq!(count("vacated_busy="), 0, "{said}");
+            if count("in_place_busy=") == 0 {
+                println!(
+                    "control skipped: control saw no EBUSY in {} setups in place, so this run does not show that the test sees the race",
+                    count("in_place_setups=")
+                );
+            }
+        }
+    }
+}
+
+/// The child of [`vacated_setup`]: the counts, as `KEY=N` words.
+fn setups(base: &Path, park: &Path) -> String {
+    let me = std::process::id().to_string();
+    let limits = playpen::cgroup::Limits {
+        memory_max: playpen::cgroup::DEFAULT_MEMORY_MAX,
+        tasks_max: playpen::cgroup::DEFAULT_TASKS_MAX,
+    };
+    let (mut busy, mut made) = ([0_u32; 2], [0_u32; 2]);
+    let mut other = Vec::new();
+    for (k, vacate) in [false, true].into_iter().enumerate() {
+        let cap = if vacate { SETUPS } else { CONTROL_CAP };
+        // In place, only until the first EBUSY.
+        while made[k] < cap && (vacate || busy[k] == 0) {
+            made[k] += 1;
+            let scope = base.join("scope");
+            std::fs::create_dir(&scope).expect("mkdir scope");
+            std::fs::write(scope.join("cgroup.procs"), &me).expect("into the scope");
+            if vacate {
+                playpen::cgroup::vacate_delegated();
+            }
+            let tids: Vec<i32> = (0..8)
+                .map(|_| std::thread::spawn(|| nix::unistd::gettid().as_raw()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().expect("a reader"))
+                .collect();
+            for t in tids {
+                while Path::new(&format!("/proc/self/task/{t}")).exists() {
+                    std::thread::yield_now();
+                }
+            }
+            // SAFETY: the child leaves at once.
+            match unsafe { nix::unistd::fork() }.expect("fork") {
+                nix::unistd::ForkResult::Child => unsafe { libc::_exit(0) },
+                nix::unistd::ForkResult::Parent { child } => {
+                    let _ = nix::sys::wait::waitpid(child, None);
+                }
+            }
+            match playpen::cgroup::setup_observed(limits) {
+                Ok(group) => drop(group.finish()),
+                Err(e) if e.contains("(os error 16)") => busy[k] += 1,
+                Err(e) => other.push(e),
+            }
+            if let Some(e) = playpen::cgroup::put_back_vacated() {
+                other.push(e);
+            }
+            std::fs::write(park.join("cgroup.procs"), &me).expect("into the park");
+            let _ = std::fs::write(scope.join("cgroup.subtree_control"), "-memory -pids");
+            let end = Instant::now() + Duration::from_secs(10);
+            for g in ["run", "sup", ""] {
+                let dir = if g.is_empty() {
+                    scope.clone()
+                } else {
+                    scope.join(g)
+                };
+                if !dir.exists() {
+                    continue;
+                }
+                while std::fs::read_to_string(dir.join("cgroup.events"))
+                    .is_ok_and(|e| e.lines().any(|l| l == "populated 1"))
+                {
+                    assert!(Instant::now() < end, "{} did not empty", dir.display());
+                    std::thread::yield_now();
+                }
+                std::fs::remove_dir(&dir)
+                    .unwrap_or_else(|e| panic!("rmdir {}: {e}", dir.display()));
+            }
+        }
+    }
+    other.truncate(3);
+    format!(
+        "in_place_setups={} in_place_busy={} vacated_setups={} vacated_busy={} other_errors={} {other:?}",
+        made[0],
+        busy[0],
+        made[1],
+        busy[1],
+        other.len()
+    )
 }
 
 /// Prints each process that still holds a file under `top` open or as
@@ -1370,6 +1526,11 @@ struct Io {
 /// cgroup first, with standard error to `err`.
 fn launch(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Path) -> Child {
     reset_op_cgroup();
+    launch_kept(config, args, command, io, err)
+}
+
+/// [`launch`], with the delegated cgroup as the last launcher left it.
+fn launch_kept(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Path) -> Child {
     let procs = format!("{OP_CGROUP}/cgroup.procs");
     let fd3 = io.fd3.map(|f| {
         // Kept open, and not at 3 yet: dup2 in the child.
@@ -1594,6 +1755,325 @@ fn positive() {
         has(&status),
         "no ADMIT-VERDICT line for run {run}:\n{status}"
     );
+}
+
+// ---- case: the launcher's early move (bn-33b5) ----
+
+/// The operator's delegated cgroup's child groups and its
+/// `cgroup.subtree_control`.
+fn op_cgroup_found() -> (Vec<String>, String) {
+    let mut groups: Vec<String> = std::fs::read_dir(OP_CGROUP)
+        .expect("read the operator's cgroup")
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    groups.sort();
+    let control = std::fs::read_to_string(format!("{OP_CGROUP}/cgroup.subtree_control"))
+        .expect("read the operator's cgroup.subtree_control");
+    (groups, control.trim().to_owned())
+}
+
+/// The entries of the operator's delegated cgroup's `file`.
+fn op_listed(file: &str) -> Vec<String> {
+    std::fs::read_to_string(format!("{OP_CGROUP}/{file}"))
+        .unwrap_or_else(|e| panic!("read {OP_CGROUP}/{file}: {e}"))
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits for `c`, launched with `PLAYPEN_TEST_STOP_BEFORE_LAUNCH`, to
+/// stop itself, which it does after its `/proc` readers and its cleanup
+/// process and before its run's cgroup is set up; then asserts that it
+/// is in the delegated cgroup's `sup` and that the cgroup itself lists
+/// no process or thread.
+fn stopped_in_sup(c: &mut Child, err: &Path, what: &str) {
+    let pid = c.id();
+    let stderr = || std::fs::read_to_string(err).unwrap_or_default();
+    let end = Instant::now() + Duration::from_secs(60);
+    while state(pid) != 'T' {
+        assert!(
+            c.try_wait().expect("try_wait").is_none(),
+            "{what}: playpen exited before its launch: {}",
+            stderr()
+        );
+        assert!(
+            Instant::now() < end,
+            "{what}: playpen did not stop before its launch in 60 s: {}",
+            stderr()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let own = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).expect("its cgroup");
+    let sup = format!(
+        "0::{}/sup",
+        OP_CGROUP
+            .strip_prefix("/sys/fs/cgroup")
+            .expect("under the root")
+    );
+    show(&format!(
+        "{what}: stopped before its launch in {}; {OP_CGROUP} procs {:?} threads {:?}",
+        own.trim(),
+        op_listed("cgroup.procs"),
+        op_listed("cgroup.threads")
+    ));
+    assert_eq!(
+        own.trim(),
+        sup,
+        "{what}: the launcher, stopped before its run's setup, is not in sup"
+    );
+    assert_eq!(
+        op_listed("cgroup.procs"),
+        Vec::<String>::new(),
+        "{what}: processes in the delegated cgroup itself"
+    );
+    assert_eq!(
+        op_listed("cgroup.threads"),
+        Vec::<String>::new(),
+        "{what}: threads in the delegated cgroup itself"
+    );
+}
+
+/// The extended attribute `name` of `path`, if it has one.
+fn xattr_of(path: &str, name: &std::ffi::CStr) -> Option<String> {
+    let p = std::ffi::CString::new(path).expect("a path");
+    let mut buf = [0_u8; 128];
+    // SAFETY: NUL-terminated path and name, and a buffer of buf.len() bytes.
+    let n = unsafe {
+        libc::lgetxattr(
+            p.as_ptr(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    String::from_utf8(buf[..n].to_vec()).ok()
+}
+
+/// [`early_move`] (review cr-2t0n0d): an empty `sup` the operator made in
+/// its delegated cgroup, with an attribute of its own and no launcher's
+/// mark, is not playpen's to remove. A launch refused (no service
+/// answers) leaves it as it was. The report and standard error at
+/// `files`.
+fn operator_sup_kept(s: &Setup, files: &(PathBuf, PathBuf)) {
+    let sup = format!("{OP_CGROUP}/sup");
+    reset_op_cgroup();
+    std::fs::create_dir(&sup).expect("the operator's sup");
+    chown(&sup, OPERATOR, OPERATOR);
+    let p = std::ffi::CString::new(sup.as_str()).expect("a path");
+    let keep = b"the operator's";
+    // SAFETY: NUL-terminated path and name, and a buffer of keep.len() bytes.
+    check(
+        unsafe {
+            libc::lsetxattr(
+                p.as_ptr(),
+                c"user.operator.keep".as_ptr(),
+                keep.as_ptr().cast(),
+                keep.len(),
+                0,
+            )
+        },
+        "lsetxattr",
+    );
+    let (rep, err) = files;
+    let mut c = launch_kept(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "echo ran"],
+        Io::default(),
+        err,
+    );
+    let code = wait(&mut c, Duration::from_secs(120));
+    let r = report(rep);
+    show(&format!(
+        "with the operator's sup: exit {code}; message {}",
+        r["message"]
+    ));
+    assert_ne!(code, 0);
+    assert_eq!(
+        op_cgroup_found(),
+        (vec!["sup".to_owned()], String::new()),
+        "the operator's sup was not left as it was"
+    );
+    assert_eq!(
+        xattr_of(&sup, c"user.operator.keep").as_deref(),
+        Some("the operator's"),
+        "the operator's sup lost its attribute"
+    );
+    assert_eq!(xattr_of(&sup, c"user.playpen.launcher"), None);
+    assert_eq!(
+        std::fs::metadata(&sup).expect("sup").uid(),
+        OPERATOR,
+        "the operator's sup changed hands"
+    );
+    std::fs::remove_dir(&sup).expect("rmdir the operator's sup");
+}
+
+/// Sends `sig` to our own child `c`.
+fn signal(c: &Child, sig: libc::c_int) {
+    // SAFETY: a signal to our own child.
+    check(
+        unsafe { libc::kill(i32::try_from(c.id()).expect("pid"), sig) },
+        "kill",
+    );
+}
+
+/// Asserts that the operator's delegated cgroup is as found after a
+/// launch whose standard error is `err`.
+fn put_back_clean(err: &Path, what: &str) {
+    let text = std::fs::read_to_string(err).unwrap_or_default();
+    assert!(
+        !text.contains("could not put"),
+        "{what}: the cgroup was not put back: {text}"
+    );
+    assert_eq!(
+        op_cgroup_found(),
+        (Vec::new(), String::new()),
+        "{what}: the delegated cgroup is not as found"
+    );
+}
+
+/// [`early_move`]'s launch refused at its run's setup: another process
+/// put in the delegated cgroup while the launcher was stopped after its
+/// move. The report and standard error at `files`.
+fn refused_at_setup(s: &Setup, files: &(PathBuf, PathBuf)) {
+    let (rep, err) = files;
+    let mut c = launch_kept(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "echo ran"],
+        Io {
+            env: vec![("PLAYPEN_TEST_STOP_BEFORE_LAUNCH", "1")],
+            ..Io::default()
+        },
+        err,
+    );
+    stopped_in_sup(&mut c, err, "refused at the setup");
+    let mut intruder = Command::new("sleep")
+        .arg("120")
+        .spawn()
+        .expect("spawn the intruder");
+    write(
+        &format!("{OP_CGROUP}/cgroup.procs"),
+        &intruder.id().to_string(),
+    );
+    signal(&c, libc::SIGCONT);
+    let code = wait(&mut c, Duration::from_secs(120));
+    let _ = intruder.kill();
+    let _ = intruder.wait();
+    let r = report(rep);
+    show(&format!(
+        "refused at the setup: exit {code}; outcome {}; message {}",
+        r["outcome"], r["message"]
+    ));
+    assert_ne!(code, 0);
+    let msg = r["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("holds processes other than playpen's"),
+        "{msg:?}"
+    );
+    let end = Instant::now() + Duration::from_secs(10);
+    while !op_listed("cgroup.procs").is_empty() {
+        assert!(Instant::now() < end, "the intruder did not leave");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    put_back_clean(err, "refused at the setup");
+}
+
+/// bn-33b5 (review S1, N1, N2): the real `playpen run --profile
+/// observed-native`, as the operator in the cgroup delegated to it, moves
+/// into that cgroup's `sup` before it starts any thread or process, so
+/// that nothing of its own is ever in the cgroup itself when its run's
+/// controllers are enabled there; and puts the cgroup back as it found
+/// it, after a refusal before the move could matter, after a refusal at
+/// the setup, and after a clean run. A launcher killed after the move
+/// leaves an empty `sup`; the next launch removes it and moves again.
+fn early_move() {
+    let s = Setup::new("early-move");
+    let stop = || Io {
+        env: vec![("PLAYPEN_TEST_STOP_BEFORE_LAUNCH", "1")],
+        ..Io::default()
+    };
+    let files = |n: &str| {
+        (
+            s.op().join(format!("{n}.json")),
+            s.dir.join(format!("{n}.stderr")),
+        )
+    };
+    reset_op_cgroup();
+    assert_eq!(
+        op_cgroup_found(),
+        (Vec::new(), String::new()),
+        "the delegated cgroup before the case"
+    );
+    // Refused before its setup (no service answers): moved and put back.
+    refused(&s, "early-move-none", "none answers on");
+    put_back_clean(&files("early-move-none").1, "refused with no service");
+    operator_sup_kept(&s, &files("early-move-operator-sup"));
+    let svc = start(&s);
+    // Stopped before its setup, then killed: an empty `sup` is left.
+    let (rep, err) = files("early-move-killed");
+    let mut c = launch(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "echo ran"],
+        stop(),
+        &err,
+    );
+    stopped_in_sup(&mut c, &err, "killed");
+    signal(&c, libc::SIGKILL);
+    let _ = c.wait();
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(format!("{OP_CGROUP}/sup/cgroup.events"))
+        .is_ok_and(|e| e.lines().any(|l| l == "populated 1"))
+    {
+        assert!(
+            Instant::now() < end,
+            "the killed launcher's sup did not empty"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        op_cgroup_found(),
+        (vec!["sup".to_owned()], String::new()),
+        "a launcher killed after its move"
+    );
+    let mark = xattr_of(&format!("{OP_CGROUP}/sup"), c"user.playpen.launcher");
+    show(&format!("the killed launcher's sup is marked {mark:?}"));
+    assert_eq!(
+        mark.as_deref()
+            .and_then(|m| m.split_once(' '))
+            .map(|(pid, _)| pid.to_owned()),
+        Some(c.id().to_string()),
+        "the killed launcher's sup does not name it"
+    );
+    // The next launch, with that `sup` left: removed, moved again, and a
+    // clean run.
+    let (rep, err) = files("early-move-clean");
+    let mut c = launch_kept(
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "echo ran"],
+        stop(),
+        &err,
+    );
+    stopped_in_sup(&mut c, &err, "after a killed launcher");
+    signal(&c, libc::SIGCONT);
+    let code = wait(&mut c, Duration::from_secs(120));
+    let r = report(&rep);
+    assert_eq!(
+        code,
+        0,
+        "the clean run's exit: {}; service: {}",
+        std::fs::read_to_string(&err).unwrap_or_default(),
+        svc.stderr()
+    );
+    assert_eq!(r["native"]["observer"]["verdict"], "clean", "{r}");
+    put_back_clean(&err, "a clean run");
+    refused_at_setup(&s, &files("early-move-intruder"));
+    drop(svc);
 }
 
 // ---- case: ADM-02 ----

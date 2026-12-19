@@ -399,11 +399,23 @@ pub fn setup(limits: Limits) -> Result<RunGroup, String> {
 
 /// Makes the `sup` and `run` groups in `scope`, which holds this process
 /// alone, moves this process into `sup`, and sets the ceilings on `run`.
+/// With `vacated`, this process has been in `sup` since its start
+/// ([`vacate_delegated`]), and only `run` is made.
 fn configure(
     scope: PathBuf,
     unit: String,
     limits: Limits,
     delegated: bool,
+) -> Result<RunGroup, String> {
+    configure_from(scope, unit, limits, delegated, false)
+}
+
+fn configure_from(
+    scope: PathBuf,
+    unit: String,
+    limits: Limits,
+    delegated: bool,
+    vacated: bool,
 ) -> Result<RunGroup, String> {
     let pid = std::process::id();
     let controllers: Vec<String> = fs::read_to_string(scope.join("cgroup.controllers"))
@@ -423,12 +435,22 @@ fn configure(
             missing.join(" and ")
         ));
     }
-    for g in ["sup", "run"] {
+    let groups: &[&str] = if vacated { &["run"] } else { &["sup", "run"] };
+    for g in groups {
         fs::create_dir(scope.join(g))
             .map_err(|e| format!("cannot make the {g} group in {}: {e}", scope.display()))?;
     }
-    write(&scope.join("sup/cgroup.procs"), &pid.to_string())?;
-    write(&scope.join("cgroup.subtree_control"), "+memory +pids")?;
+    if !vacated {
+        write(&scope.join("sup/cgroup.procs"), &pid.to_string())?;
+    }
+    // No task may be in the scope itself (the no-internal-process rule).
+    // One that has exited still is until it has last been switched out,
+    // after its parent has reaped it or its thread has been joined
+    // (bn-33b5: EBUSY here at random, after the launcher's own /proc
+    // readers and cleanup process in a delegated cgroup), which is why an
+    // observed-native launcher leaves the scope before it starts any.
+    write(&scope.join("cgroup.subtree_control"), "+memory +pids")
+        .map_err(|e| format!("{e}; {}", in_scope(&scope)))?;
     let run = scope.join("run");
     ceilings(&run, limits)?;
     let procs = fs::OpenOptions::new()
@@ -454,7 +476,8 @@ fn configure(
 ///
 /// The delegated cgroup is this process's own, when its directory,
 /// `cgroup.procs` and `cgroup.subtree_control` are the caller's, it has no
-/// child group, and this process is the only one in it: what a system
+/// child group (an empty `sup` a killed launcher left is removed first),
+/// no controller on, and this process is the only one in it: what a system
 /// manager's delegation to the caller gives (systemd's `Delegate=yes`, or
 /// a test host's root). A login session's scope holds other processes, so
 /// there the user manager is asked, as under `native`.
@@ -462,10 +485,148 @@ fn configure(
 /// # Errors
 /// As [`setup`].
 pub fn setup_observed(limits: Limits) -> Result<RunGroup, String> {
+    let vacated = vacated_scope().clone();
+    if let Some(scope) = vacated {
+        // Its `sup` has held this process since it started, so nothing of
+        // this process's has ever been in the scope itself; another
+        // process there is not playpen's.
+        let others = listed(&scope, "cgroup.procs");
+        if !others.is_empty() {
+            return Err(format!(
+                "{} holds processes other than playpen's ({}): the delegated cgroup must hold playpen alone",
+                scope.display(),
+                others.join(" ")
+            ));
+        }
+        let group = configure_from(scope, String::new(), limits, true, true)?;
+        // The run's group puts this process back when it finishes.
+        vacated_scope().take();
+        return Ok(group);
+    }
     delegated_own()?.map_or_else(
         || setup(limits),
         |scope| configure(scope, String::new(), limits, true),
     )
+}
+
+/// The delegated cgroup an observed-native launcher left for its `sup`
+/// group at its start ([`vacate_delegated`]), until [`setup_observed`]
+/// configures it or [`put_back_vacated`] returns this process to it.
+fn vacated_scope() -> std::sync::MutexGuard<'static, Option<PathBuf>> {
+    static VACATED: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    VACATED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Under `--profile observed-native`: this process moves into a `sup`
+/// group of its delegated cgroup before it starts anything.
+///
+/// First, while this process is single-threaded and has started no
+/// process: when its cgroup is delegated to the caller and holds it alone
+/// ([`setup_observed`]), it makes the `sup` group there and moves into
+/// it, so that every thread and process it starts before the run's group
+/// is set up is in `sup`. A task that has exited counts in its cgroup until it has last been
+/// switched out, which can be after its parent reaped it or its thread
+/// was joined; one left in the delegated cgroup itself made enabling the
+/// run's controllers there fail with EBUSY (bn-33b5). When it cannot,
+/// nothing is changed and the run's setup decides as before.
+pub fn vacate_delegated() {
+    let Ok(Some(scope)) = delegated_own() else {
+        return;
+    };
+    let sup = scope.join("sup");
+    if fs::create_dir(&sup).is_err() {
+        return;
+    }
+    // Who made it, so that a next launch can tell a `sup` this launcher
+    // leaves if it is killed before its run's setup from one it did not
+    // make ([`delegated_own`]). Without the mark, as on a kernel whose
+    // cgroups hold no user xattrs, such a `sup` is kept, and the next
+    // launch asks the user manager.
+    if let Ok(me) = crate::slots::Launcher::me() {
+        let _ = set_mark(&sup, &me.mark());
+    }
+    if write(&sup.join("cgroup.procs"), &std::process::id().to_string()).is_err() {
+        let _ = fs::remove_dir(&sup);
+        return;
+    }
+    *vacated_scope() = Some(scope);
+}
+
+/// Puts back what [`vacate_delegated`] changed, unless the run's group
+/// took it over; what could not be put back, if anything.
+///
+/// After a launch whose run's group was never set up (refused before it,
+/// or its setup failed): this process back in its delegated cgroup and the groups it made there
+/// removed, each waited for until empty, as a run's group's finish does.
+#[must_use]
+pub fn put_back_vacated() -> Option<String> {
+    let scope = vacated_scope().take()?;
+    let mut failed = Vec::new();
+    // A setup that failed after it made the run's group or enabled the
+    // controllers leaves them.
+    if scope.join("run").exists()
+        && let Err(e) = remove(&scope.join("run"))
+    {
+        failed.push(e);
+    }
+    let control = scope.join("cgroup.subtree_control");
+    if fs::read_to_string(&control).is_ok_and(|c| !c.trim().is_empty())
+        && let Err(e) = write(&control, "-memory -pids")
+    {
+        failed.push(e);
+    }
+    if let Err(e) = write(&scope.join("cgroup.procs"), &std::process::id().to_string())
+        .and_then(|()| remove(&scope.join("sup")))
+    {
+        failed.push(e);
+    }
+    (!failed.is_empty()).then(|| {
+        format!(
+            "could not put {} back as it was: {}",
+            scope.display(),
+            failed.join("; ")
+        )
+    })
+}
+
+/// Whether a `cgroup.subtree_control` that reads `control` has no
+/// controller on, read for certain ([`delegated_own`]).
+fn no_controller_on(control: Option<&str>) -> bool {
+    control.is_some_and(|c| c.trim().is_empty())
+}
+
+/// The entries of `cgroup`'s `file` (`cgroup.procs`, `cgroup.threads`).
+fn listed(cgroup: &Path, file: &str) -> Vec<String> {
+    fs::read_to_string(cgroup.join(file))
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What `scope` itself holds, for a refusal to enable its controllers: a
+/// task that has exited and is not yet gone is in neither list, and the
+/// message says so (bn-33b5).
+fn in_scope(scope: &Path) -> String {
+    let (procs, threads) = (
+        listed(scope, "cgroup.procs"),
+        listed(scope, "cgroup.threads"),
+    );
+    if procs.is_empty() && threads.is_empty() {
+        format!(
+            "{} lists no process or thread of its own (one that has exited and is not yet gone is not listed)",
+            scope.display()
+        )
+    } else {
+        format!(
+            "{} holds processes [{}] and threads [{}] of its own",
+            scope.display(),
+            procs.join(" "),
+            threads.join(" ")
+        )
+    }
 }
 
 /// This process's own cgroup, if it is delegated to the caller and holds
@@ -483,11 +644,89 @@ fn delegated_own() -> Result<Option<PathBuf>, String> {
     let alone = procs
         .split_whitespace()
         .eq([std::process::id().to_string()]);
-    let childless = fs::read_dir(&scope)
+    let children: Vec<_> = fs::read_dir(&scope)
         .map_err(|e| format!("cannot read {}: {e}", scope.display()))?
         .flatten()
-        .all(|e| !e.file_type().is_ok_and(|t| t.is_dir()));
-    Ok((alone && childless).then_some(scope))
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name())
+        .collect();
+    // And no controller on for its children: what the setup turns on, the
+    // run's finish (or [`put_back_vacated`]) turns off, so it must be
+    // only what the setup turned on. Only the root cgroup can hold a
+    // process with them on (review cr-2t0n0d); it is then not taken as
+    // playpen's own, and the user manager is asked.
+    let control = fs::read_to_string(scope.join("cgroup.subtree_control"));
+    if !(alone && no_controller_on(control.as_deref().ok())) {
+        return Ok(None);
+    }
+    // A `sup` left by a launcher that was killed between its early move
+    // and its run's setup ([`vacate_delegated`]): marked by that launcher,
+    // which has ended. One with no such mark, or whose launcher still
+    // runs, is kept (review cr-2t0n0d), and the kernel removes the group
+    // only if it holds no task and no group.
+    let childless = match children.as_slice() {
+        [] => true,
+        [only] => {
+            let sup = scope.join("sup");
+            only == "sup" && stale(mark_of(&sup).as_deref()) && fs::remove_dir(&sup).is_ok()
+        }
+        _ => false,
+    };
+    Ok(childless.then_some(scope))
+}
+
+/// The extended attribute in which [`vacate_delegated`] names the
+/// launcher that made a `sup` group.
+const SUP_MARK: &std::ffi::CStr = c"user.playpen.launcher";
+
+/// Whether a `sup` whose mark reads `mark` was made by a launcher that
+/// has ended ([`delegated_own`]).
+fn stale(mark: Option<&str>) -> bool {
+    mark.and_then(crate::slots::Launcher::from_mark)
+        .is_some_and(|l| !l.alive())
+}
+
+/// Marks the group `dir` with `text` ([`SUP_MARK`]).
+fn set_mark(dir: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    // SAFETY: NUL-terminated path and name, and a buffer of text.len() bytes.
+    let r = unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            SUP_MARK.as_ptr(),
+            text.as_ptr().cast(),
+            text.len(),
+            libc::XATTR_CREATE,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "cannot mark {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ))
+    }
+}
+
+/// What the group `dir` is marked with ([`SUP_MARK`]), if anything.
+fn mark_of(dir: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut buf = [0_u8; 64];
+    // SAFETY: NUL-terminated path and name, and a buffer of buf.len() bytes.
+    let n = unsafe {
+        libc::lgetxattr(
+            path.as_ptr(),
+            SUP_MARK.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    std::str::from_utf8(buf.get(..n)?).ok().map(str::to_owned)
 }
 
 /// Moves the calling process (C) into the run's group through `procs`.
@@ -570,6 +809,45 @@ fn remove(group: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cgroup_with_a_controller_on_is_not_taken_as_playpen_s_own() {
+        // Review cr-2t0n0d: what a run's finish or the put back turns off
+        // must be only what its setup turned on; the root cgroup may hold
+        // this process with controllers on.
+        assert!(no_controller_on(Some("")));
+        assert!(no_controller_on(Some("\n")));
+        assert!(!no_controller_on(Some("memory pids\n")));
+        assert!(!no_controller_on(Some("cpu")));
+        assert!(!no_controller_on(None));
+    }
+
+    #[test]
+    fn only_a_sup_marked_by_a_launcher_that_ended_is_stale() {
+        // Review cr-2t0n0d: a `sup` playpen did not make, or one whose
+        // launcher still runs, is not removed.
+        assert!(!stale(None));
+        assert!(!stale(Some("")));
+        assert!(!stale(Some("kept by the operator")));
+        assert!(!stale(Some("1 2 3")));
+        assert!(!stale(Some("-1 2")));
+        let me = crate::slots::Launcher::me().expect("this process");
+        assert!(!stale(Some(&me.mark())), "this process runs");
+        let (pid, start) = me
+            .mark()
+            .split_once(' ')
+            .map(|(p, s)| (p.to_owned(), s.to_owned()))
+            .expect("a mark");
+        let later: u64 = start.parse::<u64>().expect("start") + 1;
+        assert!(
+            stale(Some(&format!("{pid} {later}"))),
+            "same ID, another start: ended"
+        );
+        assert!(
+            stale(Some(&format!("{} {start}", u32::MAX))),
+            "no such process"
+        );
+    }
 
     #[test]
     fn the_ceilings_need_memory_and_pids_from_the_manager() {

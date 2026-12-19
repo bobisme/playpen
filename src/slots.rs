@@ -779,14 +779,14 @@ fn says_busy(path: &Path) -> bool {
 /// clock ticks after boot, which tell it from a later process given the
 /// same ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Launcher {
+pub(crate) struct Launcher {
     pid: u32,
     start: u64,
 }
 
 impl Launcher {
     /// This process.
-    fn me() -> Result<Self, String> {
+    pub(crate) fn me() -> Result<Self, String> {
         let pid = std::process::id();
         let (_, start) = stat_of(pid)
             .ok_or_else(|| "cannot read this process's start time in /proc/self/stat".to_owned())?;
@@ -796,9 +796,25 @@ impl Launcher {
     /// Whether the launcher still runs: a process with its ID and start
     /// time that has not ended. A zombie has closed its files, its lock
     /// with them.
-    fn alive(self) -> bool {
+    pub(crate) fn alive(self) -> bool {
         stat_of(self.pid)
             .is_some_and(|(state, start)| start == self.start && !matches!(state, 'Z' | 'X'))
+    }
+
+    /// The launcher as `PID START`, which [`Self::from_mark`] reads.
+    pub(crate) fn mark(self) -> String {
+        format!("{} {}", self.pid, self.start)
+    }
+
+    /// The launcher a [`Self::mark`] names, if `text` is exactly one.
+    pub(crate) fn from_mark(text: &str) -> Option<Self> {
+        let (pid, start) = text.split_once(' ')?;
+        let digits = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+        (digits(pid) && digits(start)).then_some(())?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            start: start.parse().ok()?,
+        })
     }
 }
 

@@ -98,7 +98,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 23] = [
+const CASES: [(&str, Case); 24] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -164,6 +164,10 @@ const CASES: [(&str, Case); 23] = [
     (
         "plant_a_case_of_a_suite_of_another_build_is_not_counted",
         other_build,
+    ),
+    (
+        "a_launch_read_after_its_launcher_ended_still_shows_what_ran",
+        read_late,
     ),
     (
         "plant_a_suite_killed_mid_case_is_put_back_by_qualify",
@@ -2069,6 +2073,57 @@ fn other_build() {
         "the case was not refused for its build: {detail}"
     );
     assert_eq!(case_status(&v, case), ["unverified"], "{detail}");
+}
+
+/// The suite reads what each launch ran only well after the launch (the
+/// suite's test-only knob, 1.5 s), when a refused launcher has long
+/// ended: the refused cases, one of them with two launches, still pass
+/// and count, since what ran is read from the descriptor the launch
+/// executed, not from the launcher (bn-3ap1: at 376fefc8 a launcher
+/// refused before it was read left its case with no line naming what
+/// ran, and its row unverified, in 1 of 3 runs of the qualify row).
+fn read_late() {
+    let cases = [
+        "adm01_a_service_uid_in_the_operator_s_subordinate_range_is_refused_before_release",
+        "adm01_a_service_uid_that_is_the_command_s_is_refused_before_release",
+        // Refused, then run with the service back: two launches.
+        "adm01_without_the_running_service_a_run_is_refused_before_release",
+    ];
+    let dir = wrapper(
+        "read-late",
+        &cases,
+        "export OBSERVED_QUALIFY_TEST_READ_LATE_MS=1500\nexec \"$SUITE\" \"$@\"",
+    );
+    let (_, v) = qualify(BIN, &dir);
+    assert_eq!(
+        v["selection_check"]["status"], "passed",
+        "{}",
+        v["selection_check"]
+    );
+    for case in cases {
+        let detail = v["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|r| r["results"].as_array().into_iter().flatten())
+            .find(|r| r["test"] == case)
+            .map_or_else(String::new, |r| r["detail"].to_string());
+        assert_eq!(case_status(&v, case), ["passed"], "{case}: {detail}");
+        assert!(
+            detail.contains(" late=1500ms playpen="),
+            "{case}: the knob did not act: {detail}"
+        );
+    }
+    let two = row(&v, "ADM-01-observed")["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["test"] == cases[2])
+        .map_or_else(String::new, |r| r["detail"].to_string());
+    assert!(
+        two.contains("launch ran: n=1 ") && two.contains("launch ran: n=2 "),
+        "the two-launch case did not mark both: {two}"
+    );
 }
 
 /// The held-file write case's launcher stops before it enrolls and is
