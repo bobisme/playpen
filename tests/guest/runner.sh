@@ -22,9 +22,13 @@
 # the previous boot's test output to the results disk as test.bootK.log, which is printed before the
 # last boot's output.
 #
-# Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until no qemu process runs and
-# `free -g` shows more than 40 GiB available, then boot, or refuse with exit 1. Runners sharing a
-# scratch base also take turns on a lock.
+# Before each boot: wait (PLAYPEN_GUEST_WAIT seconds, default 900) until fewer qemu processes run than
+# PLAYPEN_GUEST_MAX (1 to 99, default 1: none) and `free -g` shows more than 40 GiB available plus 8 GiB
+# for each qemu running (each guest is -m 8G), then boot, or refuse with exit 1 (bn-w666). Runners
+# sharing a scratch base also take turns on a lock, for the whole run, so two guests at once need two
+# scratch bases. The count and the boot hold one lock for every runner on the host, of every user,
+# whatever its scratch base or environment: an flock on /dev/kvm, until QEMU has written its pidfile, so
+# two runners never both count the same free place.
 #
 # Without /dev/kvm, the kernel image or a tool, the run fails, naming what is missing. Only with
 # PLAYPEN_GUEST_ALLOW_SKIP=1 does the binary run on the host instead, with the arguments given, so its
@@ -139,6 +143,16 @@ done
 safe "$base"
 [ "$(stat -c %u -- "$base")" = "$me" ] || die "scratch base $base is not a directory of mine" 2
 [ "$(realpath -e -- "$base")" = "$base" ] || die "scratch base $base is not canonical" 2
+# The boot admission lock: an flock on /dev/kvm itself. Every runner of every user on this host opens
+# it (it must be readable and writable to boot at all), whatever the runner's scratch base or
+# environment, and no user can make, replace or remove it: it is root's, in root's /dev. A user who can
+# use KVM can hold it, and so delay boots until they refuse, as they could by running a qemu.
+admit=/dev/kvm
+ast=$(stat -c '%u %a' -- /dev) || die "boot admission: cannot stat /dev" 2
+[ "${ast% *}" = 0 ] && [ $((8#${ast#* } & 8#022)) -eq 0 ] ||
+	die "boot admission: /dev (mode ${ast#* }, UID ${ast% *}) is not root's alone" 2
+[ ! -L "$admit" ] && [ -c "$admit" ] && [ "$(stat -c %u -- "$admit")" = 0 ] ||
+	die "boot admission: $admit is not root's character device" 2
 
 MARK=.playpen-guest-run
 MARK_LINE='tests/guest run directory; images here are deleted at exit'
@@ -446,24 +460,36 @@ if [ -n "${PLAYPEN_GUEST_LSM:-}" ]; then
 fi
 eio='{"driver":"raw","node-name":"eio","file":{"driver":"blkdebug","inject-error":[{"event":"write_aio","iotype":"write","errno":5,"sector":'$sector',"immediately":true},{"event":"write_aio","iotype":"write","errno":5,"sector":'$msector',"immediately":true}],"image":{"driver":"file","filename":"'$D/eio.img'"}}}'
 
-# One guest at a time on this host.
+# At most PLAYPEN_GUEST_MAX guests at a time on this host (default 1).
 wait_s=${PLAYPEN_GUEST_WAIT:-900}
 case $wait_s in "" | *[!0-9]*) die "PLAYPEN_GUEST_WAIT=$wait_s is not a number of seconds" 2 ;; esac
+max=${PLAYPEN_GUEST_MAX:-1}
+[[ $max =~ ^[1-9][0-9]?$ ]] || die "PLAYPEN_GUEST_MAX=$max is not a number of guests from 1 to 99" 2
 exec 9>> "$base/.boot.lock"
 flock -w "$wait_s" 9 || die "refusing to boot: another runner held $base/.boot.lock for $wait_s s"
 deadline=$((SECONDS + wait_s))
-need=40 # GiB available, at least this plus one
-# Waits until no qemu runs and more than $need GiB are available, until the deadline.
+need=40     # GiB available with no qemu running, at least this plus one
+per_guest=8 # GiB more for each qemu running (-m 8G)
+# Waits until fewer than $max qemu run and more than $need GiB plus $per_guest for each are available,
+# until the deadline. Returns holding the admission lock on descriptor 8 (when there is one); the boot
+# hands it to a watcher that drops it once QEMU has written its pidfile.
 wait_for_host() {
-	local others busy
+	local others busy room rem
 	while :; do
+		rem=$((deadline - SECONDS))
+		[ "$rem" -gt 0 ] || rem=1
+		exec 8< "$admit" || die "cannot open the boot admission lock $admit"
+		flock -w "$rem" 8 || die "refusing to boot after waiting $wait_s s: another runner held the boot admission lock $admit"
 		others=$(pgrep -a qemu || true)
+		running=$(grep -c . <<< "$others" || true)
 		avail=$(free -g | awk '/^Mem:/{print $7}')
 		case $avail in "" | *[!0-9]*) die "cannot read available memory from free -g" ;; esac
-		[ -n "$others" ] || [ "$avail" -le "$need" ] || break
+		room=$((need + per_guest * running))
+		[ "$running" -ge "$max" ] || [ "$avail" -le "$room" ] || break
+		exec 8>&-
 		busy=
-		[ -z "$others" ] || busy="another qemu is running: $(tr '\n' ' ' <<< "$others")"
-		[ "$avail" -gt "$need" ] || busy="${busy:+$busy; }available memory $avail GiB, not over $need"
+		[ "$running" -lt "$max" ] || busy="$running qemu running, PLAYPEN_GUEST_MAX=$max: $(tr '\n' ' ' <<< "$others")"
+		[ "$avail" -gt "$room" ] || busy="${busy:+$busy; }available memory $avail GiB, not over $room ($need + $per_guest for each of $running qemu running)"
 		[ "$SECONDS" -lt "$deadline" ] || die "refusing to boot after waiting $wait_s s: $busy"
 		say "waiting: $busy"
 		sleep 15
@@ -488,7 +514,22 @@ boot=1
 [ "$root_mode" = rw ] || : > "$D/root.ro"
 : > "$D/boot.started"
 while :; do
-	say "booting $name in $D (boot $boot of at most $boots, lsm=$lsm, root $root_mode, $avail GiB available, no other qemu)"
+	others="no other qemu"
+	[ "$running" = 0 ] || others="$running other qemu running, PLAYPEN_GUEST_MAX=$max"
+	say "booting $name in $D (boot $boot of at most $boots, lsm=$lsm, root $root_mode, $avail GiB available, $others)"
+	# This boot's pidfile and status only: a stale pidfile names a process that may not be this
+	# boot's QEMU.
+	rm -f -- "$D/qemu.pid" "$D/boot.status"
+	# The watcher holds the admission lock until QEMU, which then counts in pgrep, has written its
+	# pidfile, or the boot ended, for at most 60 s; QEMU itself does not hold it.
+	(
+		exec 9>&- # not the base's boot lock: a runner killed here must not leave it held 60 s
+		for ((i = 0; i < 600; i++)); do
+			[ ! -s "$D/qemu.pid" ] && [ ! -e "$D/boot.status" ] || break
+			sleep 0.1
+		done
+	) < /dev/null > /dev/null 2>&1 &
+	exec 8>&-
 	# QEMU writes the serial console to its stdout. The reader keeps at most smax + 1 bytes; one more
 	# than smax means the bound was hit: it then kills QEMU and discards the rest.
 	{

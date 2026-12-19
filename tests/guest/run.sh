@@ -21,6 +21,11 @@
 #                          boot (no KVM, no kernel image, a missing tool)
 #   PLAYPEN_GUEST_SERIAL_MAX bytes of serial console kept (default 8 MiB); more fails the run
 #   PLAYPEN_GUEST_WAIT     seconds to wait for a free host before refusing (default 900)
+#   PLAYPEN_GUEST_MAX      guests at once on this host, 1 to 99 (default 1); each needs 8 GiB more
+#                          available memory than the 40 GiB the first needs, and a scratch base of its own
+#   PLAYPEN_RACE_ATTEMPTS  read when cargo builds the targets, not by the runner: caps the attempts of
+#                          guest_origin's race loops, which then print "race attempts N (reduced; full
+#                          count before merge)"; leave it unset for the run before review and merge
 #   PLAYPEN_GUEST_TIMEOUT  seconds the guest may run (default 1800)
 #   PLAYPEN_GUEST_KEEP_DAYS days a start keeps the disks of an ended run that kept them (a failed run,
 #                          a failed read-back) before it clears them (default 7; 0 to 99999)

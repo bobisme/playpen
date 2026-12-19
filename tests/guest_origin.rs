@@ -85,6 +85,41 @@ fn show(line: &str) {
     let _ = unsafe { libc::writev(1, parts.as_ptr(), 2) };
 }
 
+/// `PLAYPEN_RACE_ATTEMPTS` when this target was built (bn-w666): unset,
+/// every race loop makes its full count of attempts; set, each makes at
+/// most this many, for routine runs, and its case says so in its output
+/// (see [`race_attempts`]). The run before review and merge leaves it
+/// unset: a reduced count still catches what a loop's plants show
+/// often (bn-2183's count-as-at-main plant failed the held-fork case at
+/// 200), but not surely the rare outcomes, such as a slot's count
+/// wrapping (31 of 2,001 held forks at 357df14a: 200 show none about one
+/// time in twenty), which need the full count. It is read by
+/// `option_env!` on the host, so the runner passes nothing into the
+/// guest, and cargo builds the target again when it changes. A value that
+/// is not a whole number from 1 fails the build.
+const RACE_ATTEMPTS: Option<u64> = match option_env!("PLAYPEN_RACE_ATTEMPTS") {
+    None => None,
+    Some(v) => match u64::from_str_radix(v, 10) {
+        Ok(n) if n > 0 => Some(n),
+        _ => panic!("PLAYPEN_RACE_ATTEMPTS is not a whole number from 1"),
+    },
+};
+
+/// The attempts a race loop whose full count is `full` makes: `full`, or
+/// [`RACE_ATTEMPTS`] when that is lower, which the case's output then
+/// says, so a reduced run is never taken for a full one.
+fn race_attempts(full: u64) -> u64 {
+    match RACE_ATTEMPTS {
+        Some(n) if n < full => {
+            show(&format!(
+                "race attempts {n} (reduced; full count before merge)"
+            ));
+            n
+        }
+        _ => full,
+    }
+}
+
 fn in_guest() {
     assert!(
         nix::unistd::geteuid().is_root() && std::env::var("PLAYPEN_GUEST").as_deref() == Ok("1"),
@@ -2302,7 +2337,7 @@ impl std::fmt::Display for ProcessIdShow {
 
 /// Forks the handle's creator gives the test, when it is reaped, before
 /// the creator's fork looks for its inode in new processes.
-const REUSE_FORKS: u32 = 2000;
+const REUSE_FORKS: u64 = 2000;
 
 /// The creator of a handle exits and is reaped while its fork holds a copy
 /// of the handle; the fork then makes and reaps many processes, which take
@@ -2324,6 +2359,7 @@ fn no_new_process_gets_the_creators_pidfs_inode_while_a_copy_of_the_handle_lives
     // SAFETY: a prctl on this process.
     assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0);
     let sensor = load(playpen::observer::load::SENSOR_OBJECT, "reuse");
+    let forks = race_attempts(REUSE_FORKS);
     let run = 18_u32;
     let (go_r, go_w) = pipe();
     let (pid_r, pid_w) = pipe();
@@ -2346,7 +2382,7 @@ fn no_new_process_gets_the_creators_pidfs_inode_while_a_copy_of_the_handle_lives
         let fork = unsafe { libc::fork() };
         assert!(fork >= 0, "fork: {}", std::io::Error::last_os_error());
         if fork == 0 {
-            let code = reuse_in_fork(go_r, ours, &origins, enrolled, &spare.pidfd);
+            let code = reuse_in_fork(go_r, ours, &origins, enrolled, &spare.pidfd, forks);
             // SAFETY: ends the fork without running destructors.
             unsafe { libc::_exit(code) };
         }
@@ -2386,7 +2422,8 @@ fn no_new_process_gets_the_creators_pidfs_inode_while_a_copy_of_the_handle_lives
 }
 
 /// The creator's fork: waits for the go byte (the creator is reaped by
-/// then), then makes and reaps [`REUSE_FORKS`] processes, reading each
+/// then), then makes and reaps `forks` processes ([`REUSE_FORKS`], or
+/// fewer by [`race_attempts`]), reading each
 /// one's pidfs inode. A process with the creator's inode `creator` tries
 /// the handle. Returns 0 when none had it, 2 when one had it and was
 /// refused, 3 when one used the handle.
@@ -2396,6 +2433,7 @@ fn reuse_in_fork(
     origins: &Origins,
     enrolled: Enrolled,
     spare: &OwnedFd,
+    forks: u64,
 ) -> i32 {
     let mut b = 0_u8;
     // SAFETY: reading into a live byte.
@@ -2406,7 +2444,7 @@ fn reuse_in_fork(
     show(&format!("creator's fork: {me}"));
     let mut seen: BTreeMap<u64, u32> = BTreeMap::new();
     let mut worst = 0;
-    for _ in 0..REUSE_FORKS {
+    for _ in 0..forks {
         // SAFETY: the child reads its identity, may try the handle, and
         // ends with _exit.
         let pid = unsafe { libc::fork() };
@@ -2436,7 +2474,7 @@ fn reuse_in_fork(
     let repeated = seen.values().filter(|&&n| n > 1).count();
     let most = seen.iter().max_by_key(|(_, n)| **n);
     show(&format!(
-        "{REUSE_FORKS} processes after the creator was reaped: {} distinct pidfs inodes, {repeated} given more than once, the most often {most:?}, lowest {:?}, highest {:?}; the creator's {creator} {}",
+        "{forks} processes after the creator was reaped: {} distinct pidfs inodes, {repeated} given more than once, the most often {most:?}, lowest {:?}, highest {:?}; the creator's {creator} {}",
         seen.len(),
         seen.keys().next(),
         seen.keys().next_back(),
@@ -2734,7 +2772,7 @@ fn held_fork(
 /// (the slot's count must not wrap when the child is freed). The test
 /// registers the broker again for each fork (`set_helper`). At 357df14a,
 /// of 2,001 held forks 680 were refused, 1,290 landed on the next run and
-/// 31 wrapped their slot.
+/// 31 wrapped their slot. [`race_attempts`] caps the swept gates (2,000).
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
 fn a_helpers_fork_held_between_its_check_and_its_count_neither_lands_on_the_next_run_nor_is_lost() {
@@ -2756,7 +2794,7 @@ fn a_helpers_fork_held_between_its_check_and_its_count_neither_lands_on_the_next
     let mut wedged = Vec::new();
     // The gate after the enrollment, then swept across it.
     let gates = std::iter::once(None)
-        .chain((0..2000_u64).map(|i| Some(Duration::from_nanos((i * 7919) % 40_000))));
+        .chain((0..race_attempts(2000)).map(|i| Some(Duration::from_nanos((i * 7919) % 40_000))));
     let mut gates = gates.peekable();
     while gates.peek().is_some() {
         let broker = one_fork_broker(sh);

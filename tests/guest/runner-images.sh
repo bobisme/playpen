@@ -41,9 +41,28 @@
 #      readback.failed is new beside an old out.kept, and says so when it cannot remove them (a
 #      directory it cannot write), clearing them at a later start; PLAYPEN_GUEST_KEEP_DAYS=2 clears 3 days and keeps
 #      1 day, and a start with a bad PLAYPEN_GUEST_KEEP_DAYS refuses to run and clears nothing.
+#  11. guests at once (bn-w666), with pgrep counting the qemu processes of this script's session only
+#      (real processes: a copy of sleep named qemu-system-x86_64, and the fake QEMU of a held run) and
+#      free giving the available memory a file says: with one qemu running, a runner waits and refuses
+#      with PLAYPEN_GUEST_MAX unset or 1, naming the count, and boots with 2; with 1 running and
+#      PLAYPEN_GUEST_MAX=2 it refuses at 48 GiB available (40 + 8) and boots at 49; with 2 running it
+#      refuses at PLAYPEN_GUEST_MAX=2, and at 3 refuses at 56 GiB and boots at 57; with none it refuses
+#      at 40 and boots at 41, as before; with PLAYPEN_GUEST_MAX unset it waits while a qemu runs and
+#      boots once it ends; a second runner under another scratch base boots while a held run's QEMU
+#      runs (the admission lock is dropped once QEMU has written its pidfile), and one under the same
+#      base waits for that base's boot lock; the admission lock, an flock on /dev/kvm (the host's real
+#      one, which this step holds for a few seconds: real runners on the host wait for it meanwhile),
+#      held makes a runner refuse, naming it, whatever its XDG_RUNTIME_DIR (two private ones, none),
+#      and held by another UID (root of a user namespace, where one can be made), until it is dropped;
+#      a bad PLAYPEN_GUEST_MAX refuses to run.
 # The last line counts the failed checks; exit 0 only if none failed.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
+# Step 11 counts only the qemu processes of this script's session, so it leads one.
+if [ "$(ps -o sid= -p $$ | tr -d ' ')" != "$$" ]; then
+	command -v setsid > /dev/null || { echo "runner-images: setsid is not installed" >&2; exit 2; }
+	exec setsid --wait bash "$0" "$@"
+fi
 RUNNER=$HERE/runner.sh
 MARK_LINE='tests/guest run directory; images here are deleted at exit'
 for t in mkfs.ext4 debugfs flock timeout pkill pgrep; do
@@ -55,6 +74,8 @@ T=$(mktemp -d /tmp/runner-images.XXXXXX) || exit 2
 base=$T/base
 F=$T/fake
 mkdir "$F" "$T/bin" "$T/outside"
+# A runtime directory for the runners, which the boot admission lock must not depend on (step 11).
+mkdir -m 700 "$T/xdg" "$T/xdg2"
 export REAL_DEBUGFS
 
 # The fakes.
@@ -96,6 +117,8 @@ if [ "${FAKE_DEBUGFS:-}" = short ] && [ "$1 $2" = "-R cat /test.log" ]; then
 fi
 exec "$REAL_DEBUGFS" "$@"
 EOF
+# Bash directly, not through env, so the fake runs as a process named qemu-system-x86_64 (step 11).
+sed -i "1s|.*|#!$(command -v bash)|" "$F/qemu-system-x86_64"
 printf '#!/bin/sh\nexit 1\n' > "$F/pgrep"
 printf '#!/bin/sh\necho "              total        used        free      shared  buff/cache   available"\necho "Mem:             62           1          60           0           1          60"\n' > "$F/free"
 cat > "$F/ldd" << EOF
@@ -151,9 +174,9 @@ status_is() { [ "$1" = "$2" ]; }
 # renv VAR=VALUE... COMMAND...: the command in the runner's environment: the fakes first on PATH, the
 # scratch base, no guest settings from the caller's environment.
 renv() {
-	env -u PLAYPEN_GUEST_KEEP_DAYS -u PLAYPEN_GUEST_LSM -u PLAYPEN_GUEST_APPARMOR -u PLAYPEN_GUEST_ALLOW_SKIP -u PLAYPEN_GUEST_SERIAL_MAX \
+	env -u PLAYPEN_GUEST_MAX -u PLAYPEN_GUEST_KEEP_DAYS -u PLAYPEN_GUEST_LSM -u PLAYPEN_GUEST_APPARMOR -u PLAYPEN_GUEST_ALLOW_SKIP -u PLAYPEN_GUEST_SERIAL_MAX \
 		-u PLAYPEN_GUEST_TIMEOUT -u PLAYPEN_GUEST_WAIT PATH="$F:$PATH" CARGO="$F/cargo" PLAYPEN_GUEST_SCRATCH="$base" \
-		PLAYPEN_GUEST_KERNEL="$T/vmlinuz" "$@"
+		PLAYPEN_GUEST_KERNEL="$T/vmlinuz" XDG_RUNTIME_DIR="$T/xdg" "$@"
 }
 # runner NAME [VAR=VALUE...]: runs runner.sh in the foreground, output in $T/NAME.log; sets st.
 runner() {
@@ -513,6 +536,123 @@ runner keep2 PLAYPEN_GUEST_KEEP_DAYS=2
 check "10. PLAYPEN_GUEST_KEEP_DAYS=2: kept 3 days, disks cleared" kept_cleared "$base/run.Kpt3dB"
 check "10. PLAYPEN_GUEST_KEEP_DAYS=2: kept 1 day, disks kept" disks_kept "$base/run.Kpt1dB"
 check "10. PLAYPEN_GUEST_KEEP_DAYS=2: it says so" grep -q 'run.Kpt3dB: kept over 2 days' "$T/keep2.log"
+
+echo "--- 11. guests at once: PLAYPEN_GUEST_MAX, the memory bound per guest, the admission lock (bn-w666)"
+# pgrep for the runners: the real one, over this session's processes only, so the host's own qemu
+# processes do not count; free: the available memory in $T/avail.
+F11=$T/fake11
+mkdir "$F11"
+printf '#!/bin/sh\nexec %s -s %s "$@"\n' "$(command -v pgrep)" "$$" > "$F11/pgrep"
+printf '#!/bin/sh\necho "              total        used        free      shared  buff/cache   available"\necho "Mem:            125           1          60           0           1          $(cat %s)"\n' "$T/avail" > "$F11/free"
+chmod 755 "$F11"/*
+cp -- "$(command -v sleep)" "$T/qemu-system-x86_64"
+avail() { echo "$1" > "$T/avail"; }
+r11() { # NAME [VAR=VALUE...]: runner, with the step's pgrep and free
+	local n=$1
+	shift
+	runner "$n" PATH="$F11:$F:$PATH" "$@"
+}
+booted() { grep -q '^guest: booting ' "$T/$1.log"; } # NAME: the runner booted
+qemus() { pgrep -c -s $$ qemu || true; }              # this session's qemu processes
+# A runner that must say "waiting:" before it refuses gets PLAYPEN_GUEST_WAIT=5, not 1: bash counts
+# SECONDS in whole seconds, so with 1 its first check can already be at the deadline.
+check "11. no qemu of this session runs before the step" status_is "$(qemus)" 0
+avail 60
+"$T/qemu-system-x86_64" 600 &
+q1=$!
+for _ in $(seq 50); do [ "$(qemus)" = 1 ] && break; sleep 0.1; done
+check "11. the fake qemu runs, and pgrep counts it" status_is "$(qemus)" 1
+r11 max-unset PLAYPEN_GUEST_WAIT=5
+check "11. one qemu running, PLAYPEN_GUEST_MAX unset: the runner waits, naming the count" grep -q '^guest: waiting: 1 qemu running, PLAYPEN_GUEST_MAX=1: ' "$T/max-unset.log"
+check "11. and refuses without booting" eval '[ "$st" = 1 ] && grep -q "refusing to boot after waiting 5 s: 1 qemu running" "$T/max-unset.log" && ! booted max-unset'
+r11 max1 PLAYPEN_GUEST_WAIT=5 PLAYPEN_GUEST_MAX=1
+check "11. one qemu running, PLAYPEN_GUEST_MAX=1: waits and refuses without booting" eval '[ "$st" = 1 ] && grep -q "^guest: waiting: 1 qemu running, PLAYPEN_GUEST_MAX=1" "$T/max1.log" && ! booted max1'
+r11 max2 PLAYPEN_GUEST_MAX=2
+check "11. one qemu running, PLAYPEN_GUEST_MAX=2, 60 GiB: boots, naming the count, and passes" eval '[ "$st" = 0 ] && grep -q "^guest: booting .*, 60 GiB available, 1 other qemu running, PLAYPEN_GUEST_MAX=2)" "$T/max2.log" && ! grep -q "^guest: waiting" "$T/max2.log"'
+avail 48
+r11 mem48 PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=5
+check "11. one qemu running, PLAYPEN_GUEST_MAX=2, 48 GiB: refuses (40 + 8 for it), without booting" eval '[ "$st" = 1 ] && grep -q "^guest: waiting: available memory 48 GiB, not over 48 (40 + 8 for each of 1 qemu running)" "$T/mem48.log" && ! booted mem48'
+avail 49
+r11 mem49 PLAYPEN_GUEST_MAX=2
+check "11. one qemu running, PLAYPEN_GUEST_MAX=2, 49 GiB: boots" eval '[ "$st" = 0 ] && booted mem49'
+avail 60
+"$T/qemu-system-x86_64" 600 &
+q2=$!
+for _ in $(seq 50); do [ "$(qemus)" = 2 ] && break; sleep 0.1; done
+r11 two-max2 PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=5
+check "11. two qemu running, PLAYPEN_GUEST_MAX=2: refuses, naming the count" eval '[ "$st" = 1 ] && grep -q "^guest: waiting: 2 qemu running, PLAYPEN_GUEST_MAX=2" "$T/two-max2.log" && ! booted two-max2'
+avail 56
+r11 two-mem56 PLAYPEN_GUEST_MAX=3 PLAYPEN_GUEST_WAIT=5
+check "11. two qemu running, PLAYPEN_GUEST_MAX=3, 56 GiB: refuses (40 + 2 x 8)" eval '[ "$st" = 1 ] && grep -q "^guest: waiting: available memory 56 GiB, not over 56 (40 + 8 for each of 2 qemu running)" "$T/two-mem56.log" && ! booted two-mem56'
+avail 57
+r11 two-mem57 PLAYPEN_GUEST_MAX=3
+check "11. two qemu running, PLAYPEN_GUEST_MAX=3, 57 GiB: boots" eval '[ "$st" = 0 ] && grep -q "^guest: booting .*, 57 GiB available, 2 other qemu running, PLAYPEN_GUEST_MAX=3)" "$T/two-mem57.log"'
+kill "$q2"
+wait "$q2" 2> /dev/null
+# PLAYPEN_GUEST_MAX unset: waits while the qemu runs, boots once it ends.
+avail 60
+renv PLAYPEN_GUEST_WAIT=60 PATH="$F11:$F:$PATH" bash "$RUNNER" "$BIN" > "$T/wait-then-boot.log" 2>&1 &
+wpid=$!
+for _ in $(seq 300); do grep -q '^guest: waiting: 1 qemu running' "$T/wait-then-boot.log" && break; sleep 0.1; done
+check "11. PLAYPEN_GUEST_MAX unset, one qemu running: the runner waits" eval 'grep -q "^guest: waiting: 1 qemu running, PLAYPEN_GUEST_MAX=1" "$T/wait-then-boot.log" && ! booted wait-then-boot'
+kill "$q1"
+wait "$q1" 2> /dev/null
+st=0
+wait "$wpid" || st=$?
+check "11. and boots once it ends, with no other qemu, and passes" eval '[ "$st" = 0 ] && grep -q "^guest: booting .*, 60 GiB available, no other qemu)" "$T/wait-then-boot.log"'
+avail 40
+r11 none-mem40 PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=5
+check "11. no qemu running, 40 GiB: refuses, as before" eval '[ "$st" = 1 ] && grep -q "^guest: waiting: available memory 40 GiB, not over 40 (40 + 8 for each of 0 qemu running)" "$T/none-mem40.log" && ! booted none-mem40'
+avail 41
+r11 none-mem41 PLAYPEN_GUEST_MAX=2
+check "11. no qemu running, 41 GiB: boots" eval '[ "$st" = 0 ] && booted none-mem41'
+# A run held in its guest (the runner's own fake QEMU) under another scratch base.
+avail 60
+mkdir -m 700 "$T/base11"
+renv PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_SCRATCH="$T/base11" PATH="$F11:$F:$PATH" FAKE_QEMU=hold bash "$RUNNER" "$BIN" > "$T/held11.log" 2>&1 &
+hpid=$!
+for _ in $(seq 300); do D11=$(ls -d "$T/base11"/run.?????? 2> /dev/null | head -1); [ -n "$D11" ] && break; sleep 0.1; done
+wait_for "$D11/fake-qemu.ready"
+check "11. the held run's QEMU runs, and pgrep counts it" status_is "$(qemus)" 1
+r11 beside-held PLAYPEN_GUEST_MAX=2
+check "11. a runner under another scratch base, PLAYPEN_GUEST_MAX=2, boots while the held run's QEMU runs" eval '[ "$st" = 0 ] && grep -q "^guest: booting .*, 1 other qemu running, PLAYPEN_GUEST_MAX=2)" "$T/beside-held.log"'
+r11 same-base-held PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_SCRATCH="$T/base11" PLAYPEN_GUEST_WAIT=5
+check "11. one under the held run's scratch base waits for its boot lock and refuses" eval '[ "$st" = 1 ] && grep -q "refusing to boot: another runner held $T/base11/.boot.lock for 5 s" "$T/same-base-held.log" && ! booted same-base-held'
+: > "$D11/fake-qemu.release"
+st=0
+wait "$hpid" || st=$?
+check "11. the held run passes once released" status_is "$st" 0
+# The admission lock, held as a runner holds it between its check and its QEMU's pidfile: an flock on
+# /dev/kvm, the same for every runner on the host whatever its user or environment.
+AL=/dev/kvm
+exec {al}< "$AL"
+flock "$al"
+r11 admit-held PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=2
+check "11. while the admission lock is held, a runner refuses, naming it, without booting" eval '[ "$st" = 1 ] && grep -q "refusing to boot after waiting 2 s: another runner held the boot admission lock $AL" "$T/admit-held.log" && ! booted admit-held'
+r11 admit-held-xdg2 PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=2 XDG_RUNTIME_DIR="$T/xdg2"
+check "11. so does one with another private XDG_RUNTIME_DIR" eval '[ "$st" = 1 ] && grep -q "another runner held the boot admission lock $AL" "$T/admit-held-xdg2.log" && ! booted admit-held-xdg2'
+st=0
+renv PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=2 PATH="$F11:$F:$PATH" env -u XDG_RUNTIME_DIR bash "$RUNNER" "$BIN" > "$T/admit-held-noxdg.log" 2>&1 || st=$?
+check "11. and one with no XDG_RUNTIME_DIR" eval '[ "$st" = 1 ] && grep -q "another runner held the boot admission lock $AL" "$T/admit-held-noxdg.log" && ! booted admit-held-noxdg'
+exec {al}>&-
+# Held by another UID: root of a new user namespace (when unprivileged ones can be made).
+if unshare -r true 2> /dev/null; then
+	unshare -r flock "$AL" sh -c ': > "$1/ns.held"; while [ ! -e "$1/ns.release" ]; do sleep 0.1; done' sh "$T" &
+	nspid=$!
+	wait_for "$T/ns.held"
+	r11 admit-held-userns PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_WAIT=2
+	check "11. held by another UID (root of a user namespace), the lock makes a runner refuse too" eval '[ "$st" = 1 ] && grep -q "another runner held the boot admission lock $AL" "$T/admit-held-userns.log" && ! booted admit-held-userns'
+	: > "$T/ns.release"
+	wait "$nspid"
+else
+	echo "skip  11. held by another UID: no unprivileged user namespace here"
+fi
+r11 admit-free PLAYPEN_GUEST_MAX=2
+check "11. once it is dropped, the runner boots" eval '[ "$st" = 0 ] && booted admit-free'
+for bad in 0 100 01 2x -1 ' 2'; do
+	r11 badmax PLAYPEN_GUEST_MAX="$bad"
+	check "11. PLAYPEN_GUEST_MAX='$bad': the runner refuses to run" eval '[ "$st" = 2 ] && grep -q "PLAYPEN_GUEST_MAX=.* is not a number of guests from 1 to 99" "$T/badmax.log" && ! booted badmax'
+done
 
 echo "runner-images: $fails failed of $checks; logs in $T"
 if [ "$fails" = 0 ]; then
