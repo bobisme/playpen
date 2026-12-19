@@ -154,6 +154,16 @@ fn exit(r: Result<(), Failed>) -> i32 {
     }
 }
 
+/// An observed-native qualification that did not finish may have left the
+/// service as its suite changed it: install and uninstall wait until it
+/// is put back (independent review F4 of bn-2rlo), and hold the
+/// qualification lock until they return so that none begins while they
+/// change the host (review cr-cfym68, round 8). (`unpin`, the unit's
+/// `ExecStopPost`, does not: it runs as the suite stops the unit.)
+fn no_pending_qualification() -> Result<crate::qualification::pending::Lock, Failed> {
+    crate::qualification::pending::exclude().map_err(refused)
+}
+
 fn need_root() -> Result<(), Failed> {
     if nix::unistd::getuid().is_root() && nix::unistd::geteuid().is_root() {
         Ok(())
@@ -2904,6 +2914,7 @@ fn not_named_by(kept: Vec<Kept>, cfg: &Config) -> Vec<Kept> {
 
 fn install_inner(opts: &InstallOptions) -> Result<(), Failed> {
     need_root()?;
+    let _qualify_lock = no_pending_qualification()?;
     this_is_the_installed_binary()?;
     let operators = operator_uids(&opts.operators)?;
     for (what, p) in [
@@ -3972,6 +3983,7 @@ fn uninstall_roots(cfg: Option<&Config>, purge: bool) -> Result<(Vec<Kept>, bool
 
 fn uninstall_inner(purge: bool) -> Result<(), Failed> {
     need_root()?;
+    let _qualify_lock = no_pending_qualification()?;
     let config = Path::new(CONFIG);
     let cfg = match std::fs::symlink_metadata(config) {
         Ok(_) => Some(read_config(config).map_err(|e| refused(e.message))?),

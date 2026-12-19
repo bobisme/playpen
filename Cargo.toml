@@ -137,7 +137,19 @@ name = "guest_lifecycle"
 harness = false
 
 [[test]]
+name = "guest_qualify"
+harness = false
+
+[[test]]
 name = "guest_reboot"
+harness = false
+
+# The observed-native qualify cases (bn-2rlo): run by `playpen qualify
+# --profile observed-native` as root against the installed binary and
+# service; each case runs in a child of its own, so the suite has its own
+# main (tests/observed_qualify.rs). Without --include-ignored it runs none.
+[[test]]
+name = "observed_qualify"
 harness = false
 
 # The hostile-preview qualify rows (bn-3ngg): their planted cases need a

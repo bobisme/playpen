@@ -3,6 +3,7 @@
 
 pub mod admission;
 pub mod collect;
+pub mod coverage;
 pub mod evaluate;
 pub mod guard;
 pub mod install;

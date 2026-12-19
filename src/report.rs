@@ -126,8 +126,16 @@ pub struct ObserverReport {
     pub verdict_error: Option<String>,
     /// What the verdict covers: `qualified_effect_paths`.
     pub claim_scope: &'static str,
-    /// The effect families claimed (plan 14.17).
-    pub claimed: &'static [&'static str],
+    /// The effect families claimed: those of the coverage table every
+    /// path of which a qualify test covers (plan 14.17; bn-2rlo).
+    pub claimed: Vec<&'static str>,
+    /// The table's paths that no qualify test covers, as `FAMILY: PATH`,
+    /// and its families with no path: not assessed, never claimed.
+    pub not_assessed: Vec<String>,
+    /// Whether the claim was verified for this installation: it is
+    /// [`OBSERVED_QUALIFICATION`], since no run checks that the installed
+    /// binary and service passed `qualify` (review cr-cfym68; bn-hum6).
+    pub qualification: &'static str,
     /// What is not claimed (plan 14.17).
     pub not_claimed: &'static [&'static str],
     /// What the claim rests on.
@@ -139,6 +147,11 @@ pub struct ObserverReport {
 }
 
 /// The effect families `observed-native` claims (plan 14.17).
+///
+/// They are those of the coverage table (`observer::coverage`, bn-2rlo) every one of whose
+/// paths names a test that `qualify --profile observed-native` runs
+/// against the installed binary and service; each path with none is in
+/// [`ObserverReport::not_assessed`].
 ///
 /// The TCP and UDP sends are those of the only `AF_INET` and `AF_INET6`
 /// sockets the profile's filter lets a run make (stream with protocol 0 or
@@ -154,17 +167,26 @@ pub struct ObserverReport {
 /// bn-sfo4; plan 14.21) makes such a run incomplete, naming the protocol
 /// (`unhooked-send-mptcp`, `unhooked-send-tcp-ulp-tls`);
 /// [`OBSERVED_NOT_CLAIMED`] names them.
-pub const OBSERVED_CLAIMED: &[&str] = &[
-    "file content written, truncated or allocated",
-    "file metadata changed",
-    "out-of-policy read by a system call",
-    "exec",
-    "udp send over ipv4 and ipv6 (as sent)",
-    "unix datagram and fifo send",
-    "tcp and unix stream send on a recorded connection",
-    "cgroup departure",
-    "registered broker ledger write",
-];
+#[must_use]
+pub fn observed_claimed() -> Vec<&'static str> {
+    crate::observer::coverage::table().claimed()
+}
+
+/// The paths of the coverage table that no test qualifies, and the
+/// families with no path: `not_assessed`, never claimed (bn-2rlo).
+#[must_use]
+pub fn observed_not_assessed() -> Vec<String> {
+    crate::observer::coverage::table().not_assessed()
+}
+
+/// The report's `qualification`: the claim is not verified.
+///
+/// `claimed` is the coverage table's scope for an installation that
+/// passes `playpen qualify --profile observed-native`, and no run checks
+/// that this one did; until a passing qualify leaves a record a run can
+/// verify (bn-hum6), the claim is not verified for the installed binary
+/// and service.
+pub const OBSERVED_QUALIFICATION: &str = "not_verified: claimed is the coverage table's scope for an installation that passes playpen qualify --profile observed-native; this run does not check that the installed binary and service passed it (bn-hum6)";
 
 /// What `observed-native` does not claim (plan 14.17).
 pub const OBSERVED_NOT_CLAIMED: &[&str] = &[
@@ -175,6 +197,8 @@ pub const OBSERVED_NOT_CLAIMED: &[&str] = &[
     "sends on a socket of an inet protocol other than tcp and udp (mptcp, sctp, ping, raw), with a tcp upper-layer protocol (kernel tls, espintcp) or of another family than unix, inet and route netlink, and route netlink sends to another party than the kernel: seccomp refuses a run's own socket() and TCP_ULP; a send on such a socket received from outside the run (or connected outside it), or made by a host that rewrites the protocol, each message of a sendmmsg included, is not recorded and makes the run incomplete (unhooked-send-<protocol>); so does a bind, a ring mapping, a poll or a receive on an af_xdp socket, which can transmit with no send (unhooked-send-xdp); a transmit through a tun, tap, vhost-net or rdma device received from outside the run is not a socket send, and no send hook sees it",
     "regular-file creation",
     "ipv6 tcp sends",
+    "reads and writes through io_uring: seccomp refuses a run's io_uring calls and the sensor its ring; a run task's use of a ring (made, held from before its enrollment, submitted, mapped, registered, messaged or unmapped) is not recorded and makes the run incomplete (unhooked-io-uring-<how>)",
+    "stores into writable shared memory held from before the enrollment: such a mapping the policy would refuse makes the run incomplete (shared-memory-held, shared-memory-unmapped), and a root whose memory another task shares is refused before release (mm-shared)",
     "host root or a compromised kernel",
 ];
 

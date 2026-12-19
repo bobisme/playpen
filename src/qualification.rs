@@ -3,6 +3,8 @@
 use crate::cli::discovery::{self, Format};
 use std::path::{Path, PathBuf};
 
+mod observed;
+pub mod pending;
 mod profile;
 
 pub use profile::Profile;

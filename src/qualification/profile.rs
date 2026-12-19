@@ -23,6 +23,9 @@ use crate::cli::discovery::{self, Format};
 pub enum Profile {
     Native,
     HostilePreview,
+    /// Run as root against the installed binary and service, from a
+    /// prebuilt suite (`--tests DIR`; `super::observed`).
+    ObservedNative,
 }
 
 impl Profile {
@@ -30,13 +33,17 @@ impl Profile {
         match self {
             Self::Native => "native",
             Self::HostilePreview => "hostile-preview",
+            Self::ObservedNative => "observed-native",
         }
     }
 
+    /// The rows of a profile `cargo test` runs; `observed-native` has its
+    /// own (`super::observed::ROWS`), and `run` and `list` send it there.
     const fn rows(self) -> &'static [Row] {
         match self {
             Self::Native => NATIVE_ROWS,
             Self::HostilePreview => HOSTILE_ROWS,
+            Self::ObservedNative => &[],
         }
     }
 
@@ -44,7 +51,7 @@ impl Profile {
     /// test; the profile does not pass without it.
     const fn selection(self) -> Case {
         match self {
-            Self::Native => SELECTION_CHECK,
+            Self::Native | Self::ObservedNative => SELECTION_CHECK,
             Self::HostilePreview => HOSTILE_SELECTION_CHECK,
         }
     }
@@ -420,7 +427,7 @@ fn host_prerequisites(suite: &str) -> &'static [&'static str] {
 /// The result of one case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum CaseStatus {
+pub enum CaseStatus {
     /// It ran and passed against the executable under test.
     Passed,
     Failed,
@@ -439,7 +446,7 @@ pub(super) enum CaseStatus {
 /// The result of one row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum RowStatus {
+pub enum RowStatus {
     Passed,
     Failed,
     /// A case was not started.
@@ -452,7 +459,7 @@ pub(super) enum RowStatus {
 
 /// A row passes only if it has cases and every one passed; a failure
 /// outranks everything else.
-pub(super) fn row_status(cases: &[CaseStatus]) -> RowStatus {
+pub fn row_status(cases: &[CaseStatus]) -> RowStatus {
     if cases.is_empty() {
         RowStatus::NotImplemented
     } else if cases.contains(&CaseStatus::Failed) {
@@ -537,6 +544,9 @@ fn selection_descriptor(check: Case) -> Value {
 /// `qualify --profile P --list`: the table only. Starts nothing and reads
 /// nothing.
 pub fn list(profile: Profile, format: Format) -> i32 {
+    if profile == Profile::ObservedNative {
+        return super::observed::list(format);
+    }
     let rows: Vec<Value> = profile.rows().iter().map(row_descriptor).collect();
     if format == Format::Json {
         outln!(
@@ -577,7 +587,7 @@ pub fn list(profile: Profile, format: Format) -> i32 {
 
 /// The executable under test: the installed file this playpen runs from.
 #[derive(Debug, Serialize)]
-struct Executable {
+pub(super) struct Executable {
     /// Its canonical path, which the tests run (`PLAYPEN_BIN`).
     path: String,
     sha256: String,
@@ -589,8 +599,8 @@ struct Executable {
 /// The file under test as qualify found it at the start. The tests run it
 /// at its own path, so that a host grant for that path (the `AppArmor`
 /// `userns` rule of an Ubuntu install) applies to them.
-struct Identity {
-    path: PathBuf,
+pub(super) struct Identity {
+    pub(super) path: PathBuf,
     sha256: String,
     /// Device, inode, size and modification time when it was hashed.
     stamp: (u64, u64, u64, i64, i64),
@@ -759,7 +769,7 @@ fn stamp(meta: &std::fs::Metadata) -> (u64, u64, u64, i64, i64) {
 }
 
 /// The SHA-256 of `file`, read from its start, and its metadata.
-fn sha256_of(path: &Path) -> Result<(String, std::fs::Metadata), String> {
+pub(super) fn sha256_of(path: &Path) -> Result<(String, std::fs::Metadata), String> {
     let mut file =
         std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let meta = file
@@ -828,13 +838,13 @@ impl Identity {
         Ok(identity)
     }
 
-    fn dev_ino(&self) -> String {
+    pub(super) fn dev_ino(&self) -> String {
         format!("{}:{}", self.stamp.0, self.stamp.1)
     }
 
     /// Why the file at the path is no longer the one that was hashed, if
     /// it is not.
-    fn drift(&self) -> Option<String> {
+    pub(super) fn drift(&self) -> Option<String> {
         if let Ok(watch) = &self.watch
             && let Some(why) = watch.changed()
         {
@@ -865,7 +875,7 @@ impl Identity {
     }
 }
 
-fn executable() -> Result<(Identity, Executable), String> {
+pub(super) fn executable() -> Result<(Identity, Executable), String> {
     let identity = Identity::new()?;
     let executable = Executable {
         path: identity.path.display().to_string(),
@@ -1298,7 +1308,7 @@ fn ask_test_profile() -> std::io::Result<()> {
 }
 
 /// `Ok` when cargo exited 0, else how it ended.
-fn exit_of(status: std::process::ExitStatus) -> Result<(), String> {
+pub(super) fn exit_of(status: std::process::ExitStatus) -> Result<(), String> {
     use std::os::unix::process::ExitStatusExt as _;
     if status.success() {
         return Ok(());
@@ -1320,7 +1330,7 @@ fn exit_of(status: std::process::ExitStatus) -> Result<(), String> {
 /// every test's captured output cannot be attributed, so no case of the run
 /// passes. cargo test exits 0 when it ran no test or only skipped ones;
 /// those cases are `not_run` and `skipped`.
-pub(super) fn classify(
+pub fn classify(
     exit: &Result<(), String>,
     stdout: &str,
     stderr: &str,
@@ -2751,13 +2761,26 @@ fn confirm_selection(mut check: CaseResult, exe: &Path, dev_ino: &str) -> CaseRe
 /// Why the `playpen that ran:` and `playpen inode that ran:` lines of a
 /// passed case's `detail` do not show the executable under test, if they
 /// do not; `who` names what printed them.
-fn selection_mismatch(detail: &str, exe: &Path, dev_ino: &str, who: &str) -> Option<String> {
+pub(super) fn selection_mismatch(
+    detail: &str,
+    exe: &Path,
+    dev_ino: &str,
+    who: &str,
+) -> Option<String> {
+    // Every line of each kind must agree: one that names another file
+    // makes the first line's word worthless (independent review F6: the
+    // observed selection case's launches mark their own lines too).
     let line = |prefix: &str| {
-        detail
+        let all: Vec<&str> = detail
             .lines()
             .map(|l| l.trim().trim_start_matches("passed: "))
-            .find_map(|l| l.strip_prefix(prefix))
-            .map(str::to_owned)
+            .filter_map(|l| l.strip_prefix(prefix))
+            .collect();
+        match all.as_slice() {
+            [first, rest @ ..] if rest.iter().all(|r| r == first) => Some((*first).to_owned()),
+            [] => None,
+            _ => Some(all.join(" and ")),
+        }
     };
     let ran = line("playpen that ran: ");
     let inode = line("playpen inode that ran: ");
@@ -2859,14 +2882,14 @@ fn driver_advice(profile: Profile, driver: &Value, advice: &mut Vec<Value>) {
     push_advice(advice, "environment-overrides", &message);
 }
 
-fn push_advice(advice: &mut Vec<Value>, kind: &str, message: &str) {
+pub(super) fn push_advice(advice: &mut Vec<Value>, kind: &str, message: &str) {
     let entry = json!({"type": kind, "message": message});
     if !advice.contains(&entry) {
         advice.push(entry);
     }
 }
 
-const fn status_word(status: CaseStatus) -> &'static str {
+pub(super) const fn status_word(status: CaseStatus) -> &'static str {
     match status {
         CaseStatus::Passed => "passed",
         CaseStatus::Failed => "failed",
@@ -2878,7 +2901,7 @@ const fn status_word(status: CaseStatus) -> &'static str {
     }
 }
 
-const fn row_word(status: RowStatus) -> &'static str {
+pub(super) const fn row_word(status: RowStatus) -> &'static str {
     match status {
         RowStatus::Passed => "passed",
         RowStatus::Failed => "failed",
@@ -2888,9 +2911,48 @@ const fn row_word(status: RowStatus) -> &'static str {
     }
 }
 
+/// `observed-native` runs on its own (`super::observed`), with `--tests`
+/// and nothing else; `--tests` is for it alone. `None` for the others.
+fn observed_or_invalid(
+    profile: Profile,
+    source: Option<&Path>,
+    bones: Option<&Path>,
+    tests: Option<&Path>,
+    format: Format,
+) -> Option<i32> {
+    if profile == Profile::ObservedNative {
+        if source.is_some() || bones.is_some() {
+            return Some(discovery::error(
+                format,
+                "invalid-request",
+                "--profile observed-native runs a prebuilt suite against the installed service: give --tests DIR, not --source or --bones",
+                2,
+            ));
+        }
+        return Some(super::observed::run(tests, format));
+    }
+    tests.is_some().then(|| {
+        discovery::error(
+            format,
+            "invalid-request",
+            "--tests is for --profile observed-native",
+            2,
+        )
+    })
+}
+
 /// `qualify --profile P [--source PATH]`. Exit 0 only when the profile
 /// passed, 1 otherwise, 2 when the request is invalid.
-pub fn run(profile: Profile, source: Option<&Path>, bones: Option<&Path>, format: Format) -> i32 {
+pub fn run(
+    profile: Profile,
+    source: Option<&Path>,
+    bones: Option<&Path>,
+    tests: Option<&Path>,
+    format: Format,
+) -> i32 {
+    if let Some(code) = observed_or_invalid(profile, source, bones, tests, format) {
+        return code;
+    }
     let source = match source.map(super::validate_source).transpose() {
         Ok(source) => source,
         Err(e) => {

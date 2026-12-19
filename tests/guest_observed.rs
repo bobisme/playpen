@@ -1546,6 +1546,14 @@ fn positive() {
     }
     assert_eq!(n["observer"]["verdict"], "clean", "{n}");
     assert_eq!(n["observer"]["claim_scope"], "qualified_effect_paths");
+    // The claim is the table's, not verified for this installation
+    // (review cr-cfym68; bn-hum6), and the report says so.
+    assert!(
+        n["observer"]["qualification"]
+            .as_str()
+            .is_some_and(|q| q.starts_with("not_verified: ") && q.contains("bn-hum6")),
+        "{n}"
+    );
     // The command's standard output was a file the launcher held: its
     // write was granted by the file's identity, and it is there.
     assert_eq!(std::fs::read_to_string(&stdout).expect("stdout"), "held\n");

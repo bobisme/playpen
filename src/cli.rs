@@ -121,7 +121,7 @@ enum Cmd {
     #[command(display_order = 9, after_help = discovery::QUALIFY)]
     Qualify {
         /// List scenario IDs and prerequisites, or a profile's rows, without executing any probes or tests.
-        #[arg(long, conflicts_with_all = ["source", "required", "bones"])]
+        #[arg(long, conflicts_with_all = ["source", "required", "bones", "tests"])]
         list: bool,
         /// Explicit trusted source tree for integration-test scenarios and profile rows.
         #[arg(long, value_name = "PATH")]
@@ -135,6 +135,14 @@ enum Cmd {
         /// The Bones checkout the profile's workload row builds and tests (an input outside the source).
         #[arg(long, value_name = "PATH", requires = "profile")]
         bones: Option<PathBuf>,
+        /// With --profile observed-native: a directory of root's holding the prebuilt `observed_qualify` suite.
+        #[arg(long, value_name = "DIR", requires = "profile")]
+        tests: Option<PathBuf>,
+        /// With --profile observed-native, as root: put the host back as an
+        /// interrupted qualification found it, from its pending-restore
+        /// record, and remove the record once nothing differs.
+        #[arg(long, requires = "profile", conflicts_with_all = ["list", "source", "bones", "tests"])]
+        restore: bool,
     },
     /// Show usage, examples and the suggested workflow for a public command.
     #[command(display_order = 10, after_help = discovery::HELP)]
@@ -247,6 +255,11 @@ enum ObserverCmd {
         #[arg(long)]
         purge: bool,
     },
+    /// Say whether an observed-native qualification did not finish and
+    /// left its pending-restore record (as root): exit 0 with none, 1 with
+    /// one, which names the command that puts the host back, 2 when it
+    /// cannot be read.
+    Status,
     /// Remove the sensor's pins a stopped service left (the unit's
     /// `ExecStopPost`); refused while a service runs.
     #[command(hide = true)]
@@ -687,6 +700,11 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Doctor { mode } => crate::doctor::run_formatted(mode, format),
         Cmd::Cleanup { quiet } => cleanup(quiet, format),
         Cmd::Qualify {
+            restore: true,
+            profile,
+            ..
+        } => qualify_restore(profile, format),
+        Cmd::Qualify {
             list: true,
             profile: Some(profile),
             ..
@@ -696,10 +714,15 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
             source,
             profile: Some(profile),
             bones,
+            tests,
             ..
-        } => {
-            crate::qualification::run_profile(profile, source.as_deref(), bones.as_deref(), format)
-        }
+        } => crate::qualification::run_profile(
+            profile,
+            source.as_deref(),
+            bones.as_deref(),
+            tests.as_deref(),
+            format,
+        ),
         Cmd::Qualify {
             source, required, ..
         } => crate::qualification::run_formatted(&required, source.as_deref(), format),
@@ -735,8 +758,38 @@ fn dispatch(cmd: Cmd, format: Format) -> i32 {
         Cmd::Observer {
             what: ObserverCmd::Unpin,
         } => crate::observer::install::unpin(),
+        Cmd::Observer {
+            what: ObserverCmd::Status,
+        } => {
+            let (code, said) = crate::qualification::pending::status();
+            outln!("{said}");
+            code
+        }
         Cmd::Probe { what } => probe(what),
     }
+}
+
+/// `playpen qualify --profile observed-native --restore` (independent
+/// review F4 of bn-2rlo).
+fn qualify_restore(profile: Option<crate::qualification::Profile>, format: Format) -> i32 {
+    if profile != Some(crate::qualification::Profile::ObservedNative) {
+        return discovery::error(
+            format,
+            "invalid-request",
+            "--restore is for --profile observed-native",
+            2,
+        );
+    }
+    if !nix::unistd::geteuid().is_root() {
+        return discovery::error(format, "invalid-request", "--restore runs as root", 2);
+    }
+    let (code, said) = crate::qualification::pending::restore_command();
+    if format == Format::Json {
+        outln!("{}", serde_json::json!({"ok": code == 0, "said": said}));
+    } else {
+        outln!("{said}");
+    }
+    code
 }
 
 /// `playpen hostile fetch`: an explicit step of its own, not part of doctor
@@ -1342,7 +1395,9 @@ fn observer_report(
         verdict: verdict.map(|v| v.class),
         verdict_error,
         claim_scope: "qualified_effect_paths",
-        claimed: crate::report::OBSERVED_CLAIMED,
+        claimed: crate::report::observed_claimed(),
+        not_assessed: crate::report::observed_not_assessed(),
+        qualification: crate::report::OBSERVED_QUALIFICATION,
         not_claimed: crate::report::OBSERVED_NOT_CLAIMED,
         trust_assumptions: crate::report::OBSERVED_TRUST,
         second_layer: service.second_layer.report(),
