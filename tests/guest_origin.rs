@@ -2569,7 +2569,7 @@ fn tcfg_get(map: &OwnedFd, key: u32) -> u64 {
 
 /// A broker that forks one child for each byte the test writes to its go
 /// pipe after its release, and reports the child's PID (tag 1) once the
-/// fork returns. A child waits for `round` to move from the value its
+/// fork returns, or the fork's errno (tag 2). A child waits for `round` to move from the value its
 /// fork saw, then exits; the kernel reaps it.
 fn one_fork_broker(sh: &'static Shared) -> Root {
     use std::sync::atomic::Ordering::SeqCst;
@@ -2590,7 +2590,8 @@ fn one_fork_broker(sh: &'static Shared) -> Root {
                 exit0();
             }
             if pid < 0 {
-                fail(c, 2);
+                say(c, 2, u64::try_from(errno()).unwrap_or(0));
+                continue;
             }
             say(c, 1, u64::try_from(pid).unwrap_or(0));
         }
@@ -2641,7 +2642,7 @@ fn held_fork(
     tcfg_set(tcfg, T_HELPER_HOLD, u64::try_from(broker.pid).expect("pid"));
     nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
     wait_for("the broker's fork holds in task_alloc", || {
-        tcfg_get(tcfg, T_HELPER_HELD) == 1
+        tcfg_get(tcfg, T_HELPER_HELD) == u64::from(T_HELPER_HOLD) + 1
     });
     let before = origins.counters(slot).expect("counters");
     assert_eq!(before.helper_live, 0, "{before:?}");
@@ -2894,4 +2895,868 @@ fn a_closure_whose_second_read_shows_a_helper_task_is_none() {
     origins
         .release(enrolled)
         .unwrap_or_else(|u| panic!("release once the child is gone: {u}"));
+}
+
+// ---- a helper's write in flight across the release of its run (bn-36lh) ----
+
+/// `tcfg` slots of the test build's holds of a helper's write (bn-36lh):
+/// in `helper_write` before its sequence number, in `helper_refused`
+/// before its count of `helper_writes`.
+const T_WRITE_HOLD: u32 = 11;
+const T_PERMIT_HOLD: u32 = 12;
+
+/// The directory the writing broker's ledger is in: tmpfs, so the device
+/// `stat` gives is the superblock's.
+const LEDGER_DIR: &str = "/run/playpen-held-write";
+
+/// A broker that, for each byte the test writes to its go pipe after its
+/// release, writes one line to `LEDGER_DIR/ledger` and reports the write's
+/// result (tag 1), or for an `f` forks a child as [`one_fork_broker`]'s do
+/// and reports its PID (tag 3).
+fn writing_broker(sh: &'static Shared) -> Root {
+    use std::sync::atomic::Ordering::SeqCst;
+    park(move |c| {
+        // SAFETY: the broker's children are reaped by the kernel.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let path = c"/run/playpen-held-write/ledger";
+        // SAFETY: opening a path from a C string literal.
+        let fd = unsafe {
+            libc::open(
+                path.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            fail(c, 3);
+        }
+        let line = b"spend 1\n";
+        let mut b = 0_u8;
+        // SAFETY: reading into a live byte from the go pipe.
+        while unsafe { libc::read(0, std::ptr::from_mut(&mut b).cast(), 1) } == 1 {
+            if b == b'f' {
+                let g = sh.round.load(SeqCst);
+                // SAFETY: the child only reads the shared page and sleeps.
+                let pid = unsafe { libc::fork() };
+                if pid == 0 {
+                    while sh.round.load(SeqCst) == g {
+                        // SAFETY: sleeps 200 us.
+                        unsafe { libc::usleep(200) };
+                    }
+                    exit0();
+                }
+                if pid < 0 {
+                    fail(c, 5);
+                }
+                say(c, 3, u64::try_from(pid).unwrap_or(0));
+                continue;
+            }
+            // SAFETY: writing a live buffer to the ledger.
+            let r = unsafe { libc::write(fd, line.as_ptr().cast(), line.len()) };
+            if r < 0 {
+                fail(c, 4);
+            }
+            say(c, 1, u64::try_from(r).unwrap_or(0));
+        }
+        exit0()
+    })
+}
+
+/// What the held writes of one hold point did, by the counter the hold
+/// point precedes (`seq` or `helper_writes`).
+#[derive(Debug, Default)]
+struct HeldWrites {
+    attempts: u64,
+    /// The add landed after the next enrollment read the counters: the
+    /// next run's interval holds it.
+    landed: u64,
+    /// The add landed between the next enrollment's read and its write,
+    /// which overwrote it.
+    lost: u64,
+    /// The add landed before the next enrollment read the counters.
+    clean: u64,
+}
+
+/// The counter a hold point precedes.
+fn held_field(at: u32, c: &RunCounters) -> u64 {
+    if at == T_WRITE_HOLD {
+        c.seq
+    } else {
+        c.helper_writes
+    }
+}
+
+/// One held write of the broker on `slot`, whose claim `e` holds (its root
+/// ended, the broker registered as its helper): the write holds at `at`
+/// after its test of the claim; `before_release` runs (with the gate thread
+/// armed), then the test releases `e` and enrolls a new root in the slot,
+/// with the gate opened `gate` after `before_release` begins (`None`:
+/// after the enrollment returns). Returns the new enrollment.
+#[allow(clippy::too_many_arguments, reason = "the test's rig, passed as it is")]
+fn held_write(
+    origins: &Origins,
+    tcfg: &OwnedFd,
+    broker: &Root,
+    slot: u64,
+    e: Enrolled,
+    at: u32,
+    gate: Option<Duration>,
+    before_release: &dyn Fn(&Enrolled),
+    seen: &mut HeldWrites,
+) -> Enrolled {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering::SeqCst;
+    seen.attempts += 1;
+    let next = park(|c| {
+        hold(c);
+        exit0()
+    });
+    tcfg_set(tcfg, T_HELPER_GO, 0);
+    tcfg_set(tcfg, T_HELPER_HELD, 0);
+    tcfg_set(tcfg, at, u64::try_from(broker.pid).expect("pid"));
+    nix::unistd::write(&broker.go, b"w").expect("ask the broker to write");
+    wait_for("the broker's write holds", || {
+        tcfg_get(tcfg, T_HELPER_HELD) == u64::from(at) + 1
+    });
+    let before = held_field(at, &origins.counters(slot).expect("counters"));
+    let armed = &AtomicBool::new(false);
+    let ready = &AtomicBool::new(gate.is_none());
+    let got = std::thread::scope(|s| {
+        if let Some(d) = gate {
+            s.spawn(move || {
+                ready.store(true, SeqCst);
+                while !armed.load(SeqCst) {
+                    std::hint::spin_loop();
+                }
+                let t = Instant::now();
+                while t.elapsed() < d {
+                    std::hint::spin_loop();
+                }
+                tcfg_set(tcfg, T_HELPER_GO, 1);
+            });
+        }
+        while !ready.load(SeqCst) {
+            std::hint::spin_loop();
+        }
+        armed.store(true, SeqCst);
+        before_release(&e);
+        origins
+            .release(e)
+            .unwrap_or_else(|u| panic!("release across the held write: {u}"));
+        let got = origins.enroll(slot, next.pidfd.as_fd());
+        if gate.is_none() {
+            tcfg_set(tcfg, T_HELPER_GO, 1);
+        }
+        got
+    });
+    tcfg_set(tcfg, at, 0);
+    let wrote = broker.reports(1)[0];
+    assert_eq!(wrote, (1, 8), "the broker's write: {wrote:?}");
+    let e2 = got.unwrap_or_else(|err| panic!("enroll the next run: {err}"));
+    let start = held_field(at, e2.counters());
+    let end = held_field(at, &origins.counters(slot).expect("counters"));
+    match (start - before, end - before) {
+        (1, 1) => seen.clean += 1,
+        (0, 1) => {
+            seen.landed += 1;
+            show(&format!(
+                "attempt {} (gate {gate:?}): the next run's interval holds the held write's add ({before} -> start {start}, now {end})",
+                seen.attempts
+            ));
+        }
+        (0, 0) => {
+            seen.lost += 1;
+            show(&format!(
+                "attempt {} (gate {gate:?}): the next enrollment's write lost the held write's add ({before} -> start {start}, now {end})",
+                seen.attempts
+            ));
+        }
+        other => panic!("held write at {at}: before {before}, start {start}, now {end}: {other:?}"),
+    }
+    next.release();
+    assert_eq!(next.finish(), 0);
+    wait_for("the next run's live count reaches 0", || {
+        origins.counters(slot).is_ok_and(|c| c.live == 0)
+    });
+    e2
+}
+
+/// The records of `slot` in the ring, by sequence number: how many carry
+/// each number, and how many are helper records (`K_HELPER_WRITE`).
+fn slot_seqs(sensor: &mut Sensor, slot: u64) -> (BTreeMap<u64, u32>, u32) {
+    const K_HELPER_WRITE: u16 = 95;
+    let mut rb = RingBuf::try_from(sensor.ebpf_mut().map_mut("rb").expect("rb map")).expect("ring");
+    let mut out = BTreeMap::new();
+    let mut helper = 0;
+    while let Some(item) = rb.next() {
+        let r = decode(&item);
+        if r.run == slot && r.seq != 0 {
+            *out.entry(r.seq).or_insert(0) += 1;
+            helper += u32::from(r.kind == K_HELPER_WRITE);
+        }
+    }
+    (out, helper)
+}
+
+/// Held writes at `at` on slots from `first`, with `before_release` run
+/// before each release; the counts, and the sequence numbers more than one
+/// record of a slot carries.
+fn held_writes(
+    sensor: &mut Loaded,
+    origins: &Origins,
+    tcfg: &OwnedFd,
+    at: u32,
+    first: u64,
+    gates: impl Iterator<Item = Option<Duration>>,
+    before_release: &dyn Fn(&Enrolled),
+) -> (HeldWrites, Vec<(u64, u64)>) {
+    std::fs::create_dir_all(LEDGER_DIR).expect("make the ledger's directory");
+    let dir = std::fs::metadata(LEDGER_DIR).expect("stat the ledger's directory");
+    let dir = (dir.dev(), dir.ino());
+    let mut seen = HeldWrites::default();
+    let mut dup = Vec::new();
+    let mut slot = first;
+    let mut gates = gates.peekable();
+    while gates.peek().is_some() {
+        let broker = writing_broker(shared());
+        let leader = inode(&broker.pidfd);
+        let mut e = closed_enrollment(origins, slot);
+        assert!(
+            origins
+                .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+                .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+            "the broker was marked already"
+        );
+        broker.release();
+        // A slot for each 100 writes, so the ring is drained by slot.
+        for _ in 0..100 {
+            let Some(gate) = gates.next() else {
+                break;
+            };
+            origins
+                .set_helper(&e, dir, leader)
+                .unwrap_or_else(|err| panic!("register the helper: {err}"));
+            e = held_write(
+                origins,
+                tcfg,
+                &broker,
+                slot,
+                e,
+                at,
+                gate,
+                before_release,
+                &mut seen,
+            );
+        }
+        origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+        broker.abandon();
+        let (seqs, helper) = slot_seqs(sensor, slot);
+        show(&format!(
+            "slot {slot}: {} records ({helper} of the helper), numbers {:?} to {:?}",
+            seqs.values().sum::<u32>(),
+            seqs.keys().next(),
+            seqs.keys().next_back()
+        ));
+        dup.extend(
+            seqs.into_iter()
+                .filter(|&(_, n)| n > 1)
+                .map(|(s, _)| (slot, s)),
+        );
+        slot += 1;
+    }
+    (seen, dup)
+}
+
+/// The gates of a held write: after the next enrollment returns, then a
+/// sweep of `n` over 0 to 40 us after `before_release` begins (each case asks
+/// for 1,000, or fewer by [`race_attempts`]).
+fn write_gates(n: u64) -> impl Iterator<Item = Option<Duration>> {
+    std::iter::once(None).chain((0..n).map(|i| Some(Duration::from_nanos((i * 7919) % 40_000))))
+}
+
+/// The test build's sensor and its `tcfg`, through a descriptor of its own.
+fn test_sensor(name: &str) -> (Loaded, Origins, OwnedFd) {
+    let sensor = load(SENSOR_TEST_OBJECT, name);
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let tcfg = match sensor.ebpf().map("tcfg") {
+        Some(aya::maps::Map::Array(m)) => m.fd().as_fd().try_clone_to_owned().expect("dup tcfg"),
+        _ => panic!("the test build's tcfg"),
+    };
+    (sensor, origins, tcfg)
+}
+
+/// A refused broker's write held after its test of the claim (the test
+/// build's `T_WRITE_HOLD` and `T_PERMIT_HOLD`, bn-36lh), across the
+/// refusal's disarm of its helper (`Origins::disarm_helper`, which
+/// admission runs for a refused registration), the release of its run and
+/// the next enrollment of the slot, a run with no helper. The gate opens
+/// after that enrollment returns, then at 1,000 delays over 0 to 40 us
+/// after the disarm begins. The write's sequence number and its count in
+/// `helper_writes` must land before the next run's start: never in its
+/// interval (at 86a5767c, with no disarm, 80 and 43 of 1,001 did), never
+/// lost to the enrollment's write (9 and 7), and no sequence number given
+/// to two records (9).
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_refused_helpers_write_held_after_its_check_lands_on_no_next_run() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut sensor, origins, tcfg) = test_sensor("held-write");
+    let disarm = |e: &Enrolled| {
+        let t = Instant::now();
+        origins
+            .disarm_helper(e)
+            .unwrap_or_else(|err| panic!("disarm the refused helper: {err}"));
+        if t.elapsed() > Duration::from_millis(500) {
+            show(&format!("the disarm waited {:?}", t.elapsed()));
+        }
+    };
+    let (seq, dup) = held_writes(
+        &mut sensor,
+        &origins,
+        &tcfg,
+        T_WRITE_HOLD,
+        400,
+        write_gates(race_attempts(1000)),
+        &disarm,
+    );
+    show(&format!(
+        "held writes before their sequence number: {seq:?}; numbers two records were given {dup:?}"
+    ));
+    let (permit, _) = held_writes(
+        &mut sensor,
+        &origins,
+        &tcfg,
+        T_PERMIT_HOLD,
+        450,
+        write_gates(race_attempts(1000)),
+        &disarm,
+    );
+    show(&format!("held writes before their count: {permit:?}"));
+    assert_eq!(
+        (seq.landed, seq.lost, permit.landed, permit.lost, dup.len()),
+        (0, 0, 0, 0, 0),
+        "a held write reached the next run: seq {seq:?}, helper_writes {permit:?}, duplicates {dup:?}"
+    );
+}
+
+/// The same held writes with no disarm, as for a slot given back by a path
+/// that does not disarm: the add may then land in the next run's interval,
+/// which the disarm is for, but the next enrollment, which sets only the
+/// live count (bn-36lh), never loses it, and no sequence number is given
+/// to two records. At 86a5767c, whose enrollment wrote the whole counter
+/// value, 9 of 1,001 sequence numbers and 7 of 1,001 counts were lost.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn an_enrollment_loses_no_add_a_helpers_write_makes_between_its_read_and_its_write() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (mut sensor, origins, tcfg) = test_sensor("held-write-undisarmed");
+    let none = |_: &Enrolled| {};
+    let (seq, dup) = held_writes(
+        &mut sensor,
+        &origins,
+        &tcfg,
+        T_WRITE_HOLD,
+        600,
+        write_gates(race_attempts(1000)),
+        &none,
+    );
+    show(&format!(
+        "undisarmed held writes before their sequence number: {seq:?}; numbers two records were given {dup:?}"
+    ));
+    let (permit, _) = held_writes(
+        &mut sensor,
+        &origins,
+        &tcfg,
+        T_PERMIT_HOLD,
+        650,
+        write_gates(race_attempts(1000)),
+        &none,
+    );
+    show(&format!(
+        "undisarmed held writes before their count: {permit:?}"
+    ));
+    assert_eq!(
+        (seq.lost, permit.lost, dup.len()),
+        (0, 0, 0),
+        "the next enrollment lost a held write's add: seq {seq:?}, helper_writes {permit:?}, duplicates {dup:?}"
+    );
+}
+
+/// The `tcfg` slot of the test build's hold of a helper's fork before it
+/// reads the word it counts from (bn-36lh).
+const T_HELPER_HOLD_EARLY: u32 = 13;
+
+/// Whether `fd` has something to read now.
+fn readable(fd: &OwnedFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(fd),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polling one live pollfd, without waiting.
+    unsafe { libc::poll(&raw mut pfd, 1, 0) == 1 }
+}
+
+/// Release's order (review finding 1 of bn-2183, bn-36lh): it deletes the
+/// claim, then steps the slot's helper generation. A broker's fork is held
+/// before it reads the word it counts from (`T_HELPER_HOLD_EARLY`); the
+/// release runs to its seam between the two steps (`release_between`),
+/// where the fork is let go, to read the word and test the claim, and is
+/// held again after the test (`T_HELPER_HOLD`) if it passes. The release
+/// then finishes, a run with no helper is enrolled in the slot, and the
+/// fork is let go. With the claim deleted at the seam, the fork's test
+/// fails and nothing is counted. With the step first, the fork reads the
+/// stepped word and passes the test before the delete, and its count lands
+/// on the next run. Every one of 20 forks must count nothing.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_helpers_fork_that_reads_the_word_at_the_release_finds_the_claim_gone() {
+    use std::sync::atomic::Ordering::SeqCst;
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_sensor, origins, tcfg) = test_sensor("release-order");
+    let sh = shared();
+    let dir = std::fs::metadata("/").expect("stat /");
+    let dir = (dir.dev(), dir.ino());
+    let slot = 700;
+    let broker = one_fork_broker(sh);
+    let leader = inode(&broker.pidfd);
+    let mut e = closed_enrollment(&origins, slot);
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+        "the broker was marked already"
+    );
+    broker.release();
+    let pid = u64::try_from(broker.pid).expect("pid");
+    let (mut landed, mut passed) = (0, 0);
+    for attempt in 0..20 {
+        origins
+            .set_helper(&e, dir, leader)
+            .unwrap_or_else(|err| panic!("register the helper: {err}"));
+        let next = park(|c| {
+            hold(c);
+            exit0()
+        });
+        tcfg_set(&tcfg, T_HELPER_GO, 0);
+        tcfg_set(&tcfg, T_HELPER_HELD, 0);
+        tcfg_set(&tcfg, T_HELPER_HOLD, pid);
+        tcfg_set(&tcfg, T_HELPER_HOLD_EARLY, pid);
+        nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+        wait_for("the broker's fork holds before its read", || {
+            tcfg_get(&tcfg, T_HELPER_HELD) == u64::from(T_HELPER_HOLD_EARLY) + 1
+        });
+        let mut at_seam = 0;
+        origins
+            .release_between(e, || {
+                tcfg_set(&tcfg, T_HELPER_HOLD_EARLY, 0);
+                wait_for("the fork holds after its test, or returns", || {
+                    tcfg_get(&tcfg, T_HELPER_HELD) == u64::from(T_HELPER_HOLD) + 1
+                        || readable(&broker.report)
+                });
+                at_seam = tcfg_get(&tcfg, T_HELPER_HELD);
+            })
+            .unwrap_or_else(|u| panic!("release across the held fork: {u}"));
+        if at_seam == u64::from(T_HELPER_HOLD) + 1 {
+            passed += 1;
+        }
+        let e2 = origins
+            .enroll(slot, next.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("enroll the next run: {err}"));
+        tcfg_set(&tcfg, T_HELPER_HOLD, 0);
+        let child = broker.reports(1)[0];
+        assert_eq!(child.0, 1, "{child:?}");
+        let child = pidfd(i32::try_from(child.1).expect("pid"), 0);
+        let held = origins.counters(slot).expect("counters").helper_live;
+        if held != 0 {
+            landed += 1;
+            show(&format!(
+                "attempt {attempt}: the fork passed the test at the seam and the next run holds helper_live {held}"
+            ));
+        }
+        sh.round.fetch_add(1, SeqCst);
+        let mut pfd = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(&child),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: polling one live pollfd.
+        assert_eq!(
+            unsafe { libc::poll(&raw mut pfd, 1, 10_000) },
+            1,
+            "the child did not end"
+        );
+        wait_for("the slot's helper count reaches 0", || {
+            origins.counters(slot).is_ok_and(|c| c.helper_live == 0)
+        });
+        next.release();
+        assert_eq!(next.finish(), 0);
+        wait_for("the next run's live count reaches 0", || {
+            origins.counters(slot).is_ok_and(|c| c.live == 0)
+        });
+        e = e2;
+    }
+    broker.abandon();
+    origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+    show(&format!(
+        "forks let go at the release's seam: {passed} of 20 passed the claim's test, {landed} counted on the next run"
+    ));
+    assert_eq!(
+        (passed, landed),
+        (0, 0),
+        "a fork that read the word at the release's seam passed the claim's test"
+    );
+}
+
+/// `tcfg` slot: the thread group whose helper forks' compare-and-exchanges
+/// all miss (bn-36lh).
+const T_HELPER_CAS_MISS: u32 = 14;
+
+/// `gc` slot: helper tasks refused after every compare-and-exchange of the
+/// count missed (bn-36lh).
+const G_HELPER_CAS_REFUSED: u32 = 6;
+
+/// A helper's fork whose every compare-and-exchange of its slot's count
+/// misses (`T_HELPER_CAS_MISS`) is refused with `ENOMEM` after 8 tries,
+/// and counted in `gc[G_HELPER_CAS_REFUSED]` (review NIT 3 of bn-2183),
+/// not in the run's counters; the next fork, with the misses off, is
+/// counted.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_helpers_fork_refused_after_its_tries_is_counted_apart() {
+    use std::sync::atomic::Ordering::SeqCst;
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (sensor, origins, tcfg) = test_sensor("cas-refused");
+    let sh = shared();
+    let dir = std::fs::metadata("/").expect("stat /");
+    let slot = 710;
+    let e = closed_enrollment(&origins, slot);
+    let broker = one_fork_broker(sh);
+    let leader = inode(&broker.pidfd);
+    origins
+        .set_helper(&e, (dir.dev(), dir.ino()), leader)
+        .unwrap_or_else(|err| panic!("register the helper: {err}"));
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+        "the broker was marked already"
+    );
+    broker.release();
+    let g0 = gc(&sensor, G_HELPER_CAS_REFUSED);
+    let c0 = origins.counters(slot).expect("counters");
+    tcfg_set(
+        &tcfg,
+        T_HELPER_CAS_MISS,
+        u64::try_from(broker.pid).expect("pid"),
+    );
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    let refused = broker.reports(1)[0];
+    tcfg_set(&tcfg, T_HELPER_CAS_MISS, 0);
+    let g1 = gc(&sensor, G_HELPER_CAS_REFUSED);
+    let c1 = origins.counters(slot).expect("counters");
+    show(&format!(
+        "fork with every compare-and-exchange missing: {refused:?}; gc {g0} -> {g1}; counters {c0:?} -> {c1:?}"
+    ));
+    assert_eq!(refused, (2, u64::try_from(libc::ENOMEM).expect("errno")));
+    assert_eq!(g1, g0 + 1, "the refusal is not counted");
+    assert_eq!(c1, c0, "the refusal moved the run's counters");
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    let child = broker.reports(1)[0];
+    assert_eq!(child.0, 1, "{child:?}");
+    assert_eq!(origins.counters(slot).expect("counters").helper_live, 1);
+    assert_eq!(gc(&sensor, G_HELPER_CAS_REFUSED), g1);
+    sh.round.fetch_add(1, SeqCst);
+    wait_for("the helper's child is uncounted", || {
+        origins.counters(slot).is_ok_and(|c| c.helper_live == 0)
+    });
+    broker.abandon();
+    origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+}
+
+/// A refused broker's fork whose task storage cannot be had
+/// (`T_FAIL_STORAGE`) after its run's slot went to a run with no helper is
+/// refused with `ENOMEM` and counted in no run's `refuse_storage`: at
+/// 86a5767c it was counted in the next run's, which then read incomplete
+/// (bn-36lh). The broker's registered fork before that is counted in its
+/// own run's.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_refused_brokers_storage_failure_makes_no_later_run_incomplete() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_sensor, origins, tcfg) = test_sensor("stale-storage");
+    let sh = shared();
+    let dir = std::fs::metadata("/").expect("stat /");
+    let slot = 720;
+    let e = closed_enrollment(&origins, slot);
+    let broker = one_fork_broker(sh);
+    let leader = inode(&broker.pidfd);
+    let pid = u64::try_from(broker.pid).expect("pid");
+    origins
+        .set_helper(&e, (dir.dev(), dir.ino()), leader)
+        .unwrap_or_else(|err| panic!("register the helper: {err}"));
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+        "the broker was marked already"
+    );
+    broker.release();
+    let enomem = (2, u64::try_from(libc::ENOMEM).expect("errno"));
+    tcfg_set(&tcfg, T_FAIL_STORAGE, pid);
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    assert_eq!(broker.reports(1)[0], enomem);
+    tcfg_set(&tcfg, T_FAIL_STORAGE, 0);
+    let own = origins.counters(slot).expect("counters").refuse_storage;
+    assert_eq!(own, 1, "the registered broker's refusal in its own run");
+    origins
+        .disarm_helper(&e)
+        .unwrap_or_else(|err| panic!("disarm: {err}"));
+    origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+    let next = park(|c| {
+        hold(c);
+        exit0()
+    });
+    let e2 = origins
+        .enroll(slot, next.pidfd.as_fd())
+        .unwrap_or_else(|err| panic!("enroll the next run: {err}"));
+    let start = e2.counters().refuse_storage;
+    tcfg_set(&tcfg, T_FAIL_STORAGE, pid);
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    let got = broker.reports(1)[0];
+    tcfg_set(&tcfg, T_FAIL_STORAGE, 0);
+    let now = origins.counters(slot).expect("counters").refuse_storage;
+    show(&format!(
+        "the refused broker's fork without storage: {got:?}; next run's refuse_storage {start} -> {now}"
+    ));
+    assert_eq!(got, enomem);
+    assert_eq!(now, start, "counted against the next run of the slot");
+    broker.abandon();
+    next.release();
+    assert_eq!(next.finish(), 0);
+    wait_for("the next run's live count reaches 0", || {
+        origins.counters(slot).is_ok_and(|c| c.live == 0)
+    });
+    origins.release(e2).unwrap_or_else(|u| panic!("{u}"));
+}
+
+/// What the disarm of a refused run's helper does (bn-36lh): with the
+/// broker registered, a write is counted (`helper_writes`, `seq`). A fork
+/// is held after its test of the claim (`T_HELPER_HOLD`) and let go 50 ms
+/// into the disarm: the disarm waits for it, and its count, read before
+/// the generation's step, misses and is not made, so the refused run is
+/// not held open by that child. After the disarm the slot's entry names
+/// no root, the generation has stepped once, and the broker's next write
+/// and fork count nowhere.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_disarmed_brokers_work_in_flight_lands_and_its_later_work_counts_nowhere() {
+    use std::sync::atomic::Ordering::SeqCst;
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_sensor, origins, tcfg) = test_sensor("disarm");
+    std::fs::create_dir_all(LEDGER_DIR).expect("make the ledger's directory");
+    let dir = std::fs::metadata(LEDGER_DIR).expect("stat the ledger's directory");
+    let sh = shared();
+    let slot = 730;
+    let e = closed_enrollment(&origins, slot);
+    let broker = writing_broker(sh);
+    let leader = inode(&broker.pidfd);
+    origins
+        .set_helper(&e, (dir.dev(), dir.ino()), leader)
+        .unwrap_or_else(|err| panic!("register the helper: {err}"));
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+        "the broker was marked already"
+    );
+    broker.release();
+    let c0 = origins.counters(slot).expect("counters");
+    nix::unistd::write(&broker.go, b"w").expect("ask the broker to write");
+    assert_eq!(broker.reports(1)[0], (1, 8));
+    let c1 = origins.counters(slot).expect("counters");
+    assert_eq!(
+        (c1.seq - c0.seq, c1.helper_writes - c0.helper_writes),
+        (1, 1),
+        "the registered broker's write: {c0:?} -> {c1:?}"
+    );
+    tcfg_set(&tcfg, T_HELPER_GO, 0);
+    tcfg_set(&tcfg, T_HELPER_HELD, 0);
+    tcfg_set(
+        &tcfg,
+        T_HELPER_HOLD,
+        u64::try_from(broker.pid).expect("pid"),
+    );
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    wait_for("the broker's fork holds after its test", || {
+        tcfg_get(&tcfg, T_HELPER_HELD) == u64::from(T_HELPER_HOLD) + 1
+    });
+    let took = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            tcfg_set(&tcfg, T_HELPER_HOLD, 0);
+        });
+        let t = Instant::now();
+        origins
+            .disarm_helper(&e)
+            .unwrap_or_else(|err| panic!("disarm: {err}"));
+        t.elapsed()
+    });
+    let child = broker.reports(1)[0];
+    assert_eq!(child.0, 3, "{child:?}");
+    let c2 = origins.counters(slot).expect("counters");
+    let entry = origins.helper_entry(slot).expect("the helper entry");
+    show(&format!(
+        "disarm took {took:?}; counters {c1:?} -> {c2:?}; entry {entry:?}"
+    ));
+    nix::unistd::write(&broker.go, b"w").expect("ask the broker to write");
+    assert_eq!(broker.reports(1)[0], (1, 8));
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    assert_eq!(broker.reports(1)[0].0, 3);
+    let c3 = origins.counters(slot).expect("counters");
+    show(&format!(
+        "after the disarm, a write and a fork: {c2:?} -> {c3:?}"
+    ));
+    assert!(
+        took >= Duration::from_millis(40),
+        "the disarm did not wait for the held fork: {took:?}"
+    );
+    assert_eq!(
+        c2.helper_live, 0,
+        "the held fork counted against the refused run"
+    );
+    assert_eq!(c3, c2, "the disarmed broker's write or fork counted");
+    assert_eq!(entry.root, 0, "the entry still names the claim: {entry:?}");
+    assert_eq!(c2.helper_gen, c1.helper_gen + 1, "{c1:?} -> {c2:?}");
+    sh.round.fetch_add(1, SeqCst);
+    broker.abandon();
+    origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+}
+
+/// The disarm's order (bn-36lh, finding 1 of its independent review): it
+/// clears the slot's helper entry, then waits for the programs in flight.
+/// At the waiter's seam after each wait (`Origins::after_disarm_waits`) the
+/// broker begins a write, which is held after its test of the claim
+/// (`T_WRITE_HOLD`) if it passes. The disarm returns, the run is released,
+/// a run with no helper is enrolled in the slot, and the gate opens. With
+/// the clear first, the write begun after the wait fails the claim's test:
+/// it is not held and takes no sequence number. With the wait first, it
+/// passes, is held across the release, and its number lands in the next
+/// run's interval. Every one of 10 writes must reach no hold and add
+/// nothing.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_write_the_broker_begins_after_the_disarms_wait_fails_the_claims_test() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_sensor, origins, tcfg) = test_sensor("disarm-order");
+    std::fs::create_dir_all(LEDGER_DIR).expect("make the ledger's directory");
+    let dir = std::fs::metadata(LEDGER_DIR).expect("stat the ledger's directory");
+    let dir = (dir.dev(), dir.ino());
+    let slot = 770;
+    let broker = writing_broker(shared());
+    let leader = inode(&broker.pidfd);
+    let mut e = closed_enrollment(&origins, slot);
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+        "the broker was marked already"
+    );
+    broker.release();
+    let pid = u64::try_from(broker.pid).expect("pid");
+    // What the seam saw: T_HELPER_HELD when the write held or returned.
+    let at_seam = Arc::new(AtomicU64::new(u64::MAX));
+    {
+        let tcfg = tcfg.try_clone().expect("dup tcfg");
+        let go = broker.go.try_clone().expect("dup the go pipe");
+        let report = broker.report.try_clone().expect("dup the report pipe");
+        let at_seam = Arc::clone(&at_seam);
+        origins.after_disarm_waits(Some(Box::new(move || {
+            tcfg_set(&tcfg, T_HELPER_GO, 0);
+            tcfg_set(&tcfg, T_HELPER_HELD, 0);
+            tcfg_set(&tcfg, T_WRITE_HOLD, pid);
+            nix::unistd::write(&go, b"w").expect("ask the broker to write");
+            wait_for("the write holds after its test, or returns", || {
+                tcfg_get(&tcfg, T_HELPER_HELD) == u64::from(T_WRITE_HOLD) + 1 || readable(&report)
+            });
+            at_seam.store(tcfg_get(&tcfg, T_HELPER_HELD), SeqCst);
+        })));
+    }
+    let (mut held, mut landed) = (0, 0);
+    for attempt in 0..10 {
+        origins
+            .set_helper(&e, dir, leader)
+            .unwrap_or_else(|err| panic!("register the helper: {err}"));
+        let next = park(|c| {
+            hold(c);
+            exit0()
+        });
+        at_seam.store(u64::MAX, SeqCst);
+        origins
+            .disarm_helper(&e)
+            .unwrap_or_else(|err| panic!("disarm: {err}"));
+        let seen = at_seam.load(SeqCst);
+        assert_ne!(seen, u64::MAX, "the seam did not run");
+        if seen == u64::from(T_WRITE_HOLD) + 1 {
+            held += 1;
+        }
+        origins
+            .release(e)
+            .unwrap_or_else(|u| panic!("release after the disarm: {u}"));
+        let e2 = origins
+            .enroll(slot, next.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("enroll the next run: {err}"));
+        tcfg_set(&tcfg, T_HELPER_GO, 1);
+        tcfg_set(&tcfg, T_WRITE_HOLD, 0);
+        let wrote = broker.reports(1)[0];
+        assert_eq!(wrote, (1, 8), "the broker's write: {wrote:?}");
+        let now = origins.counters(slot).expect("counters");
+        let start = e2.counters();
+        if (now.seq, now.helper_writes) != (start.seq, start.helper_writes) {
+            landed += 1;
+            show(&format!(
+                "attempt {attempt}: the write begun after the wait added to the next run: {start:?} -> {now:?}"
+            ));
+        }
+        next.release();
+        assert_eq!(next.finish(), 0);
+        wait_for("the next run's live count reaches 0", || {
+            origins.counters(slot).is_ok_and(|c| c.live == 0)
+        });
+        e = e2;
+    }
+    origins.after_disarm_waits(None);
+    broker.abandon();
+    origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+    show(&format!(
+        "writes begun at the disarm's seam after its wait: {held} of 10 held after the claim's test, {landed} added to the next run"
+    ));
+    assert_eq!(
+        (held, landed),
+        (0, 0),
+        "a write begun after the disarm's wait passed the claim's test"
+    );
 }

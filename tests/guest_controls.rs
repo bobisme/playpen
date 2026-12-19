@@ -134,7 +134,7 @@ const EPERM: i32 = libc::EPERM;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 26] = [
+const CASES: [(&str, Case); 28] = [
     ("clean_only_permitted_effects_read_clean", clean_case),
     (
         "file_write_widened_is_violated_responded_and_killed",
@@ -203,6 +203,14 @@ const CASES: [(&str, Case); 26] = [
         "broker_left_marked_by_a_refused_enrollment_holds_no_later_run_open",
         stale_broker,
     ),
+    (
+        "a_refused_brokers_long_disarm_stalls_no_other_admission",
+        slow_disarm,
+    ),
+    (
+        "a_disarm_that_keeps_failing_holds_its_slot_says_so_and_ends_once_it_clears",
+        failing_disarm,
+    ),
 ];
 
 fn main() {
@@ -270,17 +278,72 @@ fn main() {
 
 /// `--planted-service noguard CONFIG`: the service with the test sensor
 /// whose guard refuses nothing (the cgroup widening); never returns.
+/// `--planted-service hooked CONFIG`: the same, whose enrollment handle's
+/// waits for a disarm fail while the test sensor's `tcfg[T_DISARM_FAULT]`
+/// is nonzero (bn-36lh; `Origins::fault_disarm_waits`).
 fn planted_service(args: &[String]) -> ! {
-    let (Some("noguard"), Some(config)) = (args.get(1).map(String::as_str), args.get(2)) else {
-        eprintln!("usage: --planted-service noguard CONFIG");
+    let (Some(mode @ ("noguard" | "hooked")), Some(config)) =
+        (args.get(1).map(String::as_str), args.get(2))
+    else {
+        eprintln!("usage: --planted-service noguard|hooked CONFIG");
         std::process::exit(2);
     };
-    std::process::exit(playpen::observer::service::serve_planted_sensor(
+    if mode == "noguard" {
+        std::process::exit(playpen::observer::service::serve_planted_sensor(
+            Path::new(config),
+            &admission::Rules::SERVICE,
+            Procedure::SERVICE,
+            NO_GUARD_OBJECT,
+        ));
+    }
+    let hook = |sensor: &playpen::observer::load::Sensor,
+                origins: &playpen::observer::origin::Origins| {
+        let fd = match sensor.ebpf().map("tcfg") {
+            Some(aya::maps::Map::Array(m)) => {
+                m.fd().as_fd().try_clone_to_owned().expect("dup tcfg")
+            }
+            _ => panic!("the test sensor's tcfg"),
+        };
+        let tcfg = std::sync::Mutex::new(
+            Array::<MapData, u64>::try_from(aya::maps::Map::Array(
+                MapData::from_fd(fd).expect("tcfg's map"),
+            ))
+            .expect("tcfg"),
+        );
+        origins.fault_disarm_waits(Some(Box::new(move || {
+            tcfg.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&T_DISARM_FAULT, 0)
+                .is_ok_and(|v| v != 0)
+        })));
+    };
+    std::process::exit(playpen::observer::service::serve_planted_hooked(
         Path::new(config),
         &admission::Rules::SERVICE,
         Procedure::SERVICE,
         NO_GUARD_OBJECT,
+        &hook,
     ));
+}
+
+/// The test sensor's `tcfg` slots these cases use (sensor.bpf.c).
+const T_HELPER_GO: u32 = 9;
+const T_HELPER_HELD: u32 = 10;
+const T_ANY_HOLD: u32 = 15;
+const T_DISARM_FAULT: u32 = 16;
+
+/// The planted service's pinned `tcfg`.
+fn tcfg() -> Array<MapData, u64> {
+    let m = MapData::from_pin(Path::new(PIN_DIR).join("map-tcfg")).expect("tcfg's pin");
+    Array::try_from(aya::maps::Map::Array(m)).expect("tcfg")
+}
+
+fn tcfg_set(k: u32, v: u64) {
+    tcfg().set(k, &v, 0).expect("tcfg set");
+}
+
+fn tcfg_get(k: u32) -> u64 {
+    tcfg().get(&k, 0).expect("tcfg get")
 }
 
 // ---- small helpers ----
@@ -606,18 +669,27 @@ fn remove_pins() {
 /// `noguard`, this binary with the test sensor whose guard refuses
 /// nothing; waits until it is ready.
 fn start(s: &Setup, noguard: bool) -> Svc {
+    start_as(s, noguard.then_some("noguard"))
+}
+
+/// The service, or with `planted` the planted service of that mode
+/// (`--planted-service`).
+fn start_as(s: &Setup, planted: Option<&str>) -> Svc {
     let out = s.dir.join("stdout");
     let err = s.dir.join("stderr");
     let procs = format!("{SVC_CGROUP}/cgroup.procs");
-    let mut cmd = if noguard {
-        let mut c = Command::new(std::env::current_exe().expect("this binary"));
-        c.args(["--planted-service", "noguard"]);
-        c
-    } else {
-        let mut c = Command::new(PLAYPEN);
-        c.args(["observer", "serve", "--config"]);
-        c
-    };
+    let mut cmd = planted.map_or_else(
+        || {
+            let mut c = Command::new(PLAYPEN);
+            c.args(["observer", "serve", "--config"]);
+            c
+        },
+        |mode| {
+            let mut c = Command::new(std::env::current_exe().expect("this binary"));
+            c.args(["--planted-service", mode]);
+            c
+        },
+    );
     // SAFETY: pre_exec writes one file before exec.
     let child = unsafe {
         use std::os::unix::process::CommandExt as _;
@@ -2950,6 +3022,15 @@ fn inject(ebpf: &mut Ebpf, bytes: &[u8]) {
     );
 }
 
+/// The slot's helper entry (root, dev, ino, revoked, matched, leader), from
+/// the service's pinned `helpers` map.
+fn helper_entry(slot: u64) -> [u64; 6] {
+    let m = MapData::from_pin(Path::new(PIN_DIR).join("map-helpers")).expect("the helpers' pin");
+    let a: Array<MapData, [u64; 6]> = Array::try_from(aya::maps::Map::Array(m)).expect("helpers");
+    a.get(&u32::try_from(slot).expect("slot"), 0)
+        .expect("helpers[slot]")
+}
+
 /// The run slot's counter, from the service's pinned `rc` map.
 fn counter(slot: u64) -> u64 {
     let m = MapData::from_pin(Path::new(PIN_DIR).join("map-rc")).expect("the counters' pin");
@@ -3758,6 +3839,15 @@ fn stale_broker() {
         "the unstopped broker refused: {reply}"
     );
     let stale = broker.expect("the refused broker");
+    // The refusal disarmed the broker's helper entry before the run was
+    // orphaned (bn-36lh): nothing the broker does from here passes the
+    // sensor's test of the claim, and what it had in flight has landed.
+    let entry = helper_entry(admission::FIRST_SLOT);
+    show(&format!("the refused run's helper entry: {entry:?}"));
+    assert_eq!(
+        entry[0], 0,
+        "the refused run's helper entry still names its root: {entry:?}"
+    );
     // SAFETY: kill of the test's own child.
     unsafe { libc::kill(root_r, libc::SIGKILL) };
     assert_eq!(
@@ -3831,5 +3921,285 @@ fn stale_broker() {
     assert_eq!(
         child_records, 0,
         "the refused broker's child in B's journal"
+    );
+}
+
+// ---- a refused registration's disarm (bn-36lh) ----
+
+/// A process of the operator whose one write, made once the test writes
+/// to `go`, is to `done`: with `tcfg[T_ANY_HOLD]` naming it, that write's
+/// `file_permission` holds at its entry, a program in flight, until the
+/// gate opens or about 2 s pass.
+struct HeldWriter {
+    pid: libc::pid_t,
+    go: OwnedFd,
+    done: OwnedFd,
+}
+
+fn held_writer() -> HeldWriter {
+    let (go_r, go_w) = pipe();
+    let (done_r, done_w) = pipe();
+    // SAFETY: the test is single-threaded; the child ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        drop(go_w);
+        drop(done_r);
+        let code = std::panic::catch_unwind(|| {
+            become_user(OPERATOR).expect("become the operator");
+            let _ = line_of(&go_r);
+            say(&done_w, "wrote");
+            0
+        })
+        .unwrap_or(101);
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(code) };
+    }
+    HeldWriter {
+        pid,
+        go: go_w,
+        done: done_r,
+    }
+}
+
+/// Whether `fd` has something to read now.
+fn readable(fd: &OwnedFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polling one live pollfd, without waiting.
+    unsafe { libc::poll(&raw mut pfd, 1, 0) == 1 }
+}
+
+/// The status log's lines that begin with `prefix`.
+fn lines_of(s: &Setup, prefix: &str) -> Vec<String> {
+    s.status_log()
+        .lines()
+        .filter(|l| l.starts_with(prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Waits up to `limit` for a status line beginning with `prefix`.
+fn await_line(s: &Setup, prefix: &str, limit: Duration) -> Vec<String> {
+    let end = Instant::now() + limit;
+    loop {
+        let got = lines_of(s, prefix);
+        if !got.is_empty() || Instant::now() >= end {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Each of the service's threads' blocked signals (`SigBlk`).
+fn blocked_signals(svc: &Svc) -> Vec<(String, String)> {
+    let pid = svc.child.as_ref().expect("the service").id();
+    let mut out = Vec::new();
+    for t in std::fs::read_dir(format!("/proc/{pid}/task")).expect("the service's tasks") {
+        let t = t.expect("a task");
+        let status = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+        let blk = status
+            .lines()
+            .find_map(|l| l.strip_prefix("SigBlk:"))
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        out.push((t.file_name().to_string_lossy().into_owned(), blk));
+    }
+    out
+}
+
+/// How long an admission may take while another operator's refused
+/// broker's disarm waits for a held program (bn-36lh): an admission here
+/// takes tens of milliseconds, and the held program holds for about 2 s.
+const ADMIT_BOUND: Duration = Duration::from_millis(500);
+
+/// bn-36lh, finding 2 of its independent review: a refused registration's
+/// disarm waits for every program in flight when it began, and a program
+/// can stay in flight, preempted, as long as its thread is not run, which
+/// the refused operator's own threads can arrange. That wait must hold no
+/// other admission. A process of the operator is held inside
+/// `file_permission` (`T_ANY_HOLD`, standing in for a preempted reader;
+/// the wait waits for every reader, whoever's), then an `ENROLL` whose
+/// broker is not stopped is refused `not-stopped`, which disarms its
+/// helper, and another run is launched on another slot. Both replies must
+/// come within [`ADMIT_BOUND`] while the program is still held; the
+/// disarm's slot stays held until the wait returns, which the status log
+/// says (`HELPER-DISARM-SLOW`, then `HELPER-DISARM-DONE`). Every thread of
+/// the service, the disarm's waiter among them, blocks the same signals.
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn slow_disarm() {
+    let s = Setup::new("slowdis");
+    let svc = start_as(&s, Some("hooked"));
+    let _rcv = Receivers::new();
+    let fr = Fx::new("slowdis");
+    let fb = Fx::new("slowdisb");
+    let (root_r, _go_r) = fork_root(&fr, Act::Quiet, Widen::None);
+    let root_fd_r = pidfd_open(root_r);
+    let root_pidfs = pidfs_of(&root_fd_r);
+    let doc = authorized(&fr, Permit::None, true);
+    let p = held_writer();
+    tcfg_set(T_HELPER_GO, 0);
+    tcfg_set(T_HELPER_HELD, 0);
+    tcfg_set(T_ANY_HOLD, u64::try_from(p.pid).expect("pid"));
+    say(&p.go, "go");
+    let end = Instant::now() + Duration::from_secs(10);
+    while tcfg_get(T_HELPER_HELD) != u64::from(T_ANY_HOLD) + 1 {
+        assert!(Instant::now() < end, "the operator's write did not hold");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let held_at = Instant::now();
+    let t = Instant::now();
+    let (reply, broker) = enroll(&s, &fr, root_fd_r.as_raw_fd(), &doc, true, false);
+    let refused_in = t.elapsed();
+    let t = Instant::now();
+    let lb = launch(&s, &fb, Act::Clean, Widen::None, Permit::None);
+    let admitted_in = t.elapsed();
+    let slot_b = lb.enrolled.slot;
+    let report_b = lb.report.clone();
+    let still_held = !readable(&p.done);
+    let held_for = held_at.elapsed();
+    let blocked = blocked_signals(&svc);
+    // Held past DISARM_SLOW (100 ms), so the disarm's wait is slow.
+    std::thread::sleep(Duration::from_millis(400).saturating_sub(held_at.elapsed()));
+    let held_long = !readable(&p.done);
+    tcfg_set(T_HELPER_GO, 1);
+    let wrote = line_of(&p.done);
+    let p_end = reap(p.pid, Duration::from_secs(10));
+    tcfg_set(T_ANY_HOLD, 0);
+    let slow = await_line(&s, "HELPER-DISARM-SLOW slot=", Duration::from_secs(5));
+    let done = await_line(&s, "HELPER-DISARM-DONE slot=", Duration::from_secs(5));
+    show(&format!(
+        "with a program held: ENROLL refused in {refused_in:?} ({reply}); another run admitted in {admitted_in:?} on slot {slot_b}; the program still held {still_held} after {held_for:?}, and {held_long} at 400 ms; then {wrote:?}, {p_end}"
+    ));
+    show(&format!("status log: {slow:?} {done:?}"));
+    show(&format!(
+        "the service's threads' blocked signals: {blocked:?}"
+    ));
+    // SAFETY: kill of the test's own child.
+    unsafe { libc::kill(root_r, libc::SIGKILL) };
+    assert_eq!(
+        reap(root_r, Duration::from_secs(10)),
+        "signal 9",
+        "R's root"
+    );
+    drop(root_fd_r);
+    lb.finish_clean(&fb);
+    let stale_end = broker.map(Broker::end);
+    show(&format!("the refused broker {stale_end:?}"));
+    assert!(
+        reply.starts_with("not ") && reply.contains("not-stopped"),
+        "the unstopped broker refused: {reply}"
+    );
+    assert!(report_b.contains("reply=ok_"), "{report_b}");
+    assert!(
+        still_held,
+        "the held program returned before both admissions were answered ({held_for:?}): the case shows nothing"
+    );
+    assert!(
+        held_long,
+        "the held program returned before 400 ms: the disarm's wait was not slow"
+    );
+    assert!(
+        refused_in < ADMIT_BOUND && admitted_in < ADMIT_BOUND,
+        "an admission waited for the disarm's wait: refused in {refused_in:?}, admitted in {admitted_in:?}"
+    );
+    assert_ne!(
+        slot_b,
+        admission::FIRST_SLOT,
+        "the run took the slot whose disarm was waiting"
+    );
+    let named = format!("slot={} root_pidfs={root_pidfs} ", admission::FIRST_SLOT);
+    assert!(
+        slow.len() == 1 && slow[0].contains(&named),
+        "HELPER-DISARM-SLOW for the refused run: {slow:?}"
+    );
+    assert!(
+        done.len() == 1 && done[0].contains(&named),
+        "HELPER-DISARM-DONE for the refused run: {done:?}"
+    );
+    assert!(
+        blocked.len() >= 2 && blocked.iter().all(|(_, b)| *b == blocked[0].1),
+        "the service's threads block different signals, or there is no waiter: {blocked:?}"
+    );
+}
+
+/// bn-36lh, finding 3 of its independent review: a disarm whose wait
+/// keeps failing keeps its run, and so its slot, and says so once. The
+/// planted service's waits fail while `tcfg[T_DISARM_FAULT]` is set. An
+/// `ENROLL` whose broker is not stopped is refused, its root killed: the
+/// status log says `HELPER-DISARM-FAIL` once, naming the slot and the
+/// root, however many waits fail; a run launched then takes another slot.
+/// Once the fault is cleared the waiter's next wait returns, the log says
+/// `HELPER-DISARM-DONE`, the run is released, and the next run launched
+/// takes its slot.
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn failing_disarm() {
+    let s = Setup::new("faildis");
+    let _svc = start_as(&s, Some("hooked"));
+    let _rcv = Receivers::new();
+    let fr = Fx::new("faildis");
+    let fb = Fx::new("faildisb");
+    let fc = Fx::new("faildisc");
+    tcfg_set(T_DISARM_FAULT, 1);
+    let (root_r, _go_r) = fork_root(&fr, Act::Quiet, Widen::None);
+    let root_fd_r = pidfd_open(root_r);
+    let root_pidfs = pidfs_of(&root_fd_r);
+    let doc = authorized(&fr, Permit::None, true);
+    let (reply, broker) = enroll(&s, &fr, root_fd_r.as_raw_fd(), &doc, true, false);
+    show(&format!("ENROLL with an unstopped broker: {reply}"));
+    assert!(
+        reply.starts_with("not ") && reply.contains("not-stopped"),
+        "the unstopped broker refused: {reply}"
+    );
+    // SAFETY: kill of the test's own child.
+    unsafe { libc::kill(root_r, libc::SIGKILL) };
+    assert_eq!(
+        reap(root_r, Duration::from_secs(10)),
+        "signal 9",
+        "R's root"
+    );
+    drop(root_fd_r);
+    // Many turns and several of the waiter's tries (one each 100 ms).
+    std::thread::sleep(Duration::from_millis(800));
+    let failed = lines_of(&s, "HELPER-DISARM-FAIL ");
+    show(&format!("with the waits failing: {failed:?}"));
+    let lb = launch(&s, &fb, Act::Clean, Widen::None, Permit::None);
+    assert!(lb.report.contains("reply=ok_"), "{}", lb.report);
+    show(&format!("a run launched then: slot {}", lb.enrolled.slot));
+    tcfg_set(T_DISARM_FAULT, 0);
+    let done = await_line(&s, "HELPER-DISARM-DONE ", Duration::from_secs(5));
+    show(&format!("with the fault cleared: {done:?}"));
+    // The released slot is given back at the turn that reads it done.
+    std::thread::sleep(Duration::from_millis(300));
+    let lc = launch(&s, &fc, Act::Clean, Widen::None, Permit::None);
+    assert!(lc.report.contains("reply=ok_"), "{}", lc.report);
+    show(&format!("a run launched after: slot {}", lc.enrolled.slot));
+    let (b_slot, c_slot) = (lb.enrolled.slot, lc.enrolled.slot);
+    lb.finish_clean(&fb);
+    lc.finish_clean(&fc);
+    let stale_end = broker.map(Broker::end);
+    show(&format!("the refused broker {stale_end:?}"));
+    let named = format!("slot={} root_pidfs={root_pidfs} ", admission::FIRST_SLOT);
+    assert!(
+        failed.len() == 1 && failed[0].contains(&named) && failed[0].contains(" error="),
+        "HELPER-DISARM-FAIL once for the refused run: {failed:?}"
+    );
+    assert_ne!(
+        b_slot,
+        admission::FIRST_SLOT,
+        "a run took the slot whose disarm was failing"
+    );
+    assert!(
+        done.len() == 1 && done[0].contains(&named),
+        "HELPER-DISARM-DONE for the refused run: {done:?}"
+    );
+    assert_eq!(
+        c_slot,
+        admission::FIRST_SLOT,
+        "the refused run's slot was not given back once its disarm was done"
     );
 }

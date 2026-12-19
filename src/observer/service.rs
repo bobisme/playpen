@@ -1607,7 +1607,34 @@ pub fn serve_planted_sensor(
     procedure: Procedure,
     object: &[u8],
 ) -> i32 {
-    match run(config, rules, procedure, object) {
+    match run(config, rules, procedure, object, None) {
+        Ok(status) => status,
+        Err(e) => {
+            sayln!("playpen observer: {}", e.message);
+            e.status
+        }
+    }
+}
+
+/// A planted service's hook on its handles (`#[doc(hidden)]`): run once,
+/// with the sensor loaded and the enrollment handle made, before the drop.
+#[doc(hidden)]
+pub type HandleHook<'a> = &'a dyn Fn(&Sensor, &Origins);
+
+/// [`serve_planted_sensor`], running `hook` on the sensor and the
+/// enrollment handle before the drop: for a test whose planted service
+/// installs one of [`Origins`]' test hooks (bn-36lh). The service itself
+/// runs no hook ([`serve`]).
+#[doc(hidden)]
+#[must_use]
+pub fn serve_planted_hooked(
+    config: &Path,
+    rules: &Rules,
+    procedure: Procedure,
+    object: &[u8],
+    hook: HandleHook<'_>,
+) -> i32 {
+    match run(config, rules, procedure, object, Some(hook)) {
         Ok(status) => status,
         Err(e) => {
             sayln!("playpen observer: {}", e.message);
@@ -1626,13 +1653,17 @@ type Handles = (
     Walker,
 );
 
-fn handles(sensor: &mut Sensor) -> Result<Handles, String> {
+/// A planted service's `hook` runs once they are made.
+fn handles(sensor: &mut Sensor, hook: Option<HandleHook<'_>>) -> Result<Handles, String> {
     let registry =
         super::guard::Registry::take(sensor).map_err(|e| format!("the guard's registry: {e}"))?;
     let mappings = super::mappings::Mappings::take(sensor)
         .map_err(|e| format!("the mapping policy maps: {e}"))?;
     let origins = Origins::of(sensor).map_err(|e| format!("the enrollment handle: {e}"))?;
     let walker = Walker::take(sensor).map_err(|e| format!("the response's walk: {e}"))?;
+    if let Some(hook) = hook {
+        hook(sensor, &origins);
+    }
     Ok(((registry, mappings), origins, walker))
 }
 
@@ -1745,6 +1776,7 @@ fn run(
     rules: &Rules,
     procedure: Procedure,
     object: &[u8],
+    hook: Option<HandleHook<'_>>,
 ) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
         return Err(refused(
@@ -1779,7 +1811,7 @@ fn run(
         super::load::remove_pins(Path::new(PIN_DIR));
         return Err(failed(format!("the guard's protected inodes: {e}")));
     }
-    let (guard, origins, mut walker) = match handles(&mut sensor) {
+    let (guard, origins, mut walker) = match handles(&mut sensor, hook) {
         Ok(t) => t,
         Err(e) => {
             drop(sensor);

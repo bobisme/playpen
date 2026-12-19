@@ -107,7 +107,7 @@ use std::time::{Duration, Instant};
 use super::collect::{CollectError, Collector, Role, Source};
 use super::journal::{self, RunId};
 use super::judge::{CgroupGrant, Clocks, Judge};
-use super::origin::{EnrollError, Enrolled, MAX_RUN, Origin, Origins};
+use super::origin::{Disarm, EnrollError, Enrolled, MAX_RUN, Origin, Origins};
 use super::respond::{self, Ask, Procedure, Walker};
 use super::service::Config;
 
@@ -1175,6 +1175,34 @@ fn run_helper(
 /// about 6 s of the command's end.
 const HELPER_LIVE_TOLD: Duration = Duration::from_secs(10);
 
+/// How long a refused registration's disarm may wait for the programs in
+/// flight before the service says so (`HELPER-DISARM-SLOW`, bn-36lh). The
+/// wait is one RCU grace period: on the test guest 6 to 9 us at the median,
+/// 21 to 43 us at the 99th percentile, and 5.4 ms at most with four
+/// threads busy in system calls (bn-36lh independent review, run 3).
+/// 100 ms is about 18 times that worst case, so a line means a program in
+/// flight was held, as by a preempted reader, not a busy host; and it is
+/// below the kernel's RCU boost delay (`CONFIG_RCU_BOOST_DELAY`, 500 ms
+/// here), so it is said before boosting would act on such a reader.
+const DISARM_SLOW: Duration = Duration::from_millis(100);
+
+/// A refused registration's run whose helper's disarm is not done
+/// (bn-36lh): kept, with its slot, until it is.
+#[derive(Debug)]
+struct Armed {
+    enrolled: Enrolled,
+    /// The disarm's ticket ([`Origins::disarm_start`]); `None` while the
+    /// start itself fails, which is tried again each turn.
+    ticket: Option<u64>,
+    /// The last failure, not yet said.
+    error: Option<String>,
+    since: Instant,
+    /// Whether `HELPER-DISARM-FAIL` or `HELPER-DISARM-SLOW` was said, so
+    /// `HELPER-DISARM-DONE` is said too.
+    told_fail: bool,
+    told_slow: bool,
+}
+
 /// Registers `helper` as the helper of the run `enrolled` (bn-285i): the
 /// sensor's `helpers` entry at the run's slot, with the ledger's directory
 /// `dir`, then the helper's mark in every thread's task storage. The
@@ -2218,6 +2246,11 @@ pub struct Admission {
     /// Enrollments whose registration failed: released once their run has
     /// no live task.
     orphans: Vec<Enrolled>,
+    /// Enrollments whose registration was refused with a helper, whose
+    /// disarm ([`Origins::disarm_start`]) is not done: read each turn, and
+    /// orphaned only once it is, so the slot is not given back while a
+    /// refused broker's work may be in flight (bn-36lh).
+    armed: Vec<Armed>,
     lines: BTreeMap<String, u32>,
     observing: Option<Observing>,
     /// The runs a stop's response, or their own before it, has ended: the
@@ -2267,6 +2300,7 @@ impl Admission {
                 .collect(),
             runs: BTreeMap::new(),
             orphans: Vec::new(),
+            armed: Vec::new(),
             lines: BTreeMap::new(),
             observing: None,
             ended: BTreeSet::new(),
@@ -3068,7 +3102,7 @@ impl Admission {
         {
             Ok(h) => h.unzip(),
             Err(why) => {
-                self.not_helped(enrolled, observed.as_ref(), mapped.as_ref());
+                self.not_helped(origins, enrolled, observed.as_ref(), mapped.as_ref());
                 return Err(Refusal::Helper(why));
             }
         };
@@ -3119,13 +3153,14 @@ impl Admission {
                 }
             }
         }
-        Err(self.not_registered(enrolled, observed.as_ref(), mapped.as_ref(), last))
+        Err(self.not_registered(origins, enrolled, observed.as_ref(), mapped.as_ref(), last))
     }
 
     /// A run enrolled whose helper could not be registered (bn-285i): as
     /// [`Admission::not_registered`], before anything was registered.
     fn not_helped(
         &mut self,
+        origins: &Origins,
         enrolled: super::origin::Enrolled,
         observed: Option<&Checked>,
         mapped: Option<&super::mappings::Installed>,
@@ -3133,8 +3168,94 @@ impl Admission {
         if let (Some(o), Some(obs)) = (self.observing.as_mut(), observed) {
             let _ = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1);
         }
-        self.orphans.push(enrolled);
+        self.orphan(origins, enrolled, observed);
         self.unmap(mapped);
+    }
+
+    /// Orphans a run whose registration was refused: once its helper, if
+    /// `observed` named one, is disarmed (bn-36lh), so a write or fork its
+    /// broker has in flight counts against this run and not the slot's
+    /// next; until then it is kept in [`Admission::armed`]. The disarm's
+    /// clear and step are made now, before the refusal's reply; its wait is
+    /// the waiter's, off this turn ([`Admission::disarm_again`]).
+    fn orphan(
+        &mut self,
+        origins: &Origins,
+        enrolled: super::origin::Enrolled,
+        observed: Option<&Checked>,
+    ) {
+        if observed.is_none_or(|o| o.helper.is_none()) {
+            self.orphans.push(enrolled);
+            return;
+        }
+        let (ticket, error) = match origins.disarm_start(&enrolled) {
+            Ok(t) => (Some(t), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        self.armed.push(Armed {
+            enrolled,
+            ticket,
+            error,
+            since: Instant::now(),
+            told_fail: false,
+            told_slow: false,
+        });
+    }
+
+    /// Reads the disarm of each run in [`Admission::armed`]: one done joins
+    /// the orphans; one whose start failed is started again. The first
+    /// failure of each is said (`HELPER-DISARM-FAIL`), and a wait longer
+    /// than [`DISARM_SLOW`] (`HELPER-DISARM-SLOW`), each once; a disarm
+    /// either was said of is said done (`HELPER-DISARM-DONE`).
+    fn disarm_again(&mut self, t: &mut Turn<'_, '_>) {
+        for mut a in std::mem::take(&mut self.armed) {
+            let slot = a.enrolled.origin().run;
+            let root = a.enrolled.origin().pidfs;
+            let state = match a.ticket {
+                Some(ticket) => t.origins.disarmed(ticket),
+                None => match t.origins.disarm_start(&a.enrolled) {
+                    Ok(ticket) => {
+                        a.ticket = Some(ticket);
+                        t.origins.disarmed(ticket)
+                    }
+                    Err(e) => {
+                        a.error = Some(e.to_string());
+                        Disarm::Waiting
+                    }
+                },
+            };
+            if let Disarm::Failed(errno) = state {
+                a.error = Some(io::Error::from_raw_os_error(errno).to_string());
+            }
+            if let Some(e) = a.error.take()
+                && !a.told_fail
+            {
+                a.told_fail = true;
+                t.c.status_line(&format!(
+                    "HELPER-DISARM-FAIL slot={slot} root_pidfs={root} error={}",
+                    words(&e).replace(' ', "-")
+                ));
+            }
+            let waited = a.since.elapsed();
+            if state == Disarm::Done {
+                if a.told_fail || a.told_slow {
+                    t.c.status_line(&format!(
+                        "HELPER-DISARM-DONE slot={slot} root_pidfs={root} waited_ms={}",
+                        waited.as_millis()
+                    ));
+                }
+                self.orphans.push(a.enrolled);
+                continue;
+            }
+            if !a.told_slow && waited >= DISARM_SLOW {
+                a.told_slow = true;
+                t.c.status_line(&format!(
+                    "HELPER-DISARM-SLOW slot={slot} root_pidfs={root} waited_ms={}",
+                    waited.as_millis()
+                ));
+            }
+            self.armed.push(a);
+        }
     }
 
     /// A run enrolled and not registered, for `last` (the registration's
@@ -3143,12 +3264,13 @@ impl Admission {
     /// mapping policy the sensor. The refusal.
     fn not_registered(
         &mut self,
+        origins: &Origins,
         enrolled: super::origin::Enrolled,
         observed: Option<&Checked>,
         mapped: Option<&super::mappings::Installed>,
         last: Option<CollectError>,
     ) -> Refusal {
-        self.orphans.push(enrolled);
+        self.orphan(origins, enrolled, observed);
         if let Some(o) = self.observing.as_mut() {
             if let Some(obs) = observed {
                 let _ = o.guard.unprotect(obs.cgroup.0, obs.cgroup.1);
@@ -3323,6 +3445,7 @@ impl Admission {
                 }
             }
         }
+        self.disarm_again(t);
         let orphans = std::mem::take(&mut self.orphans);
         for e in orphans {
             if let Err(u) = t.origins.release(e) {

@@ -1034,4 +1034,8 @@ fn the_release_lost_slot_is_the_sensors() {
         u32::try_from(at("G_FOWN_LOST")).ok(),
         Some(crate::observer::guard::G_FOWN_LOST)
     );
+    assert_eq!(
+        u32::try_from(at("G_HELPER_CAS_REFUSED")).ok(),
+        Some(crate::observer::guard::G_HELPER_CAS_REFUSED)
+    );
 }

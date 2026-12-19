@@ -22,9 +22,11 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::Ordering::SeqCst;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use aya::maps::Map;
 
@@ -461,14 +463,285 @@ pub struct Origins {
     /// The creator's identity when the handle was made, for messages.
     creator: ProcessId,
     /// The `rc` map's values, mapped shared (bn-2183): the release steps a
-    /// slot's helper generation here, with an atomic add.
+    /// slot's helper generation here, with an atomic add, and an enrollment
+    /// sets the live count here, by a compare-and-exchange (bn-36lh).
     counter_words: CounterWords,
+    /// The waits for the sensor's programs in flight that disarms ask for
+    /// (bn-36lh), on a thread of their own.
+    waiter: Arc<Waiter>,
     serial: Mutex<()>,
 }
 
-/// The sensor's `rc` array (`BPF_F_MMAPABLE`), mapped read-write. Only the
-/// `helper_live` word of a slot is ever written through it, and only by
-/// an atomic add.
+impl Drop for Origins {
+    fn drop(&mut self) {
+        let mut s = self.waiter.state();
+        s.closing = true;
+        drop(s);
+        self.waiter.cv.notify_all();
+    }
+}
+
+/// A wait for every non-sleepable BPF program running on the host to
+/// return (bn-36lh): an array of maps the service makes for itself, one
+/// entry, and the map it puts there. The kernel's update of an
+/// array-of-maps entry from userspace returns only after an RCU grace
+/// period (`maybe_wait_bpf_programs`, kernel/bpf/syscall.c, as
+/// `synchronize_rcu_expedited` today): "so that userspace, when we return
+/// to it, knows that all non-sleepable programs that could be running use
+/// the new map value". Every program of the sensor that tests a helper's
+/// claim is non-sleepable (`lsm/`, `kretprobe/` sessions), and runs inside
+/// an RCU read-side section, so each one that began before
+/// [`Quiesce::wait`] has returned when it returns. The maps are made at
+/// [`Origins::of`], while the service may still make maps; the update
+/// needs only their descriptors. No program uses them.
+#[derive(Debug)]
+struct Quiesce {
+    outer: OwnedFd,
+    inner: OwnedFd,
+}
+
+/// `BPF_MAP_CREATE`'s part of `union bpf_attr`, up to the name.
+#[repr(C)]
+struct MapCreateAttr {
+    map_type: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+    inner_map_fd: u32,
+    numa_node: u32,
+    map_name: [u8; 16],
+}
+
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
+const BPF_MAP_TYPE_ARRAY_OF_MAPS: u32 = 12;
+
+impl Quiesce {
+    fn new() -> io::Result<Self> {
+        let create = |map_type: u32, inner_map_fd: u32, name: &[u8]| -> io::Result<OwnedFd> {
+            let mut map_name = [0_u8; 16];
+            map_name[..name.len()].copy_from_slice(name);
+            let attr = MapCreateAttr {
+                map_type,
+                key_size: 4,
+                value_size: 4,
+                max_entries: 1,
+                map_flags: 0,
+                inner_map_fd,
+                numa_node: 0,
+                map_name,
+            };
+            // SAFETY: BPF_MAP_CREATE with an attribute of the size passed;
+            // it returns a new descriptor (close-on-exec) or -1.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_bpf,
+                    BPF_MAP_CREATE,
+                    std::ptr::from_ref(&attr),
+                    std::mem::size_of::<MapCreateAttr>(),
+                )
+            };
+            if r < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let fd = i32::try_from(r).map_err(|_| io::Error::other("a descriptor above i32"))?;
+            // SAFETY: a new descriptor this process owns.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        };
+        let inner = create(BPF_MAP_TYPE_ARRAY, 0, b"pp_quiesce_in")?;
+        let inner_fd =
+            u32::try_from(inner.as_raw_fd()).map_err(|_| io::Error::other("a bad descriptor"))?;
+        let outer = create(BPF_MAP_TYPE_ARRAY_OF_MAPS, inner_fd, b"pp_quiesce")?;
+        Ok(Self { outer, inner })
+    }
+
+    /// Returns once every non-sleepable BPF program that was running when
+    /// it was called has returned.
+    fn wait(&self) -> io::Result<()> {
+        let fd = u32::try_from(self.inner.as_raw_fd())
+            .map_err(|_| io::Error::from_raw_os_error(libc::EBADF))?;
+        map_update(self.outer.as_fd(), &0_u32, &fd, BPF_ANY)
+    }
+}
+
+/// How long the waiter waits before it tries a failed wait again.
+const WAIT_RETRY: Duration = Duration::from_millis(100);
+
+/// Where a disarm's wait for the programs in flight is
+/// ([`Origins::disarmed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Disarm {
+    /// A wait that began after the disarm's clear has returned: every
+    /// program that passed the claim's test before the clear has made its
+    /// add.
+    Done,
+    /// Not yet.
+    Waiting,
+    /// The last wait failed, with this error number; the waiter tries
+    /// again ([`WAIT_RETRY`]).
+    Failed(i32),
+}
+
+/// A test hook of the waiter (`#[doc(hidden)]` setters on [`Origins`]).
+type Fault = Box<dyn Fn() -> bool + Send + Sync>;
+/// A test seam of the waiter, run after each wait that returned.
+type Seam = Box<dyn FnMut() + Send>;
+
+/// What the waiter has been asked and has done. Tickets are numbered from
+/// 1: a disarm takes `asked + 1` once its clear is made, and is done once
+/// `done` reaches it.
+#[derive(Debug, Default)]
+struct WaitState {
+    asked: u64,
+    done: u64,
+    /// The last wait's error number, cleared by a wait that returns.
+    failed: Option<i32>,
+    started: bool,
+    closing: bool,
+}
+
+/// The waits that disarms ask for, made on a thread of their own
+/// (bn-36lh), so that a long one holds neither the handle's mutex nor the
+/// service's admission turn: a wait lasts until every program in flight
+/// when it began has returned, and a refused operator's own broker may be
+/// such a program, preempted. One wait serves every ticket asked before it
+/// began.
+///
+/// The thread is made at the first ask, not with the handle: the service
+/// drops its privileges with one thread (`service::drop_to`), and blocks its
+/// stop signals with one thread (`service::block_stop_signals`). A thread
+/// made after that inherits the blocked signals from the thread that makes
+/// it (`pthread_create`), so a stop signal still waits for the serving loop.
+/// It makes no system call but the wait's and the futex's, and allocates
+/// nothing but in a test's seam.
+struct Waiter {
+    quiesce: Quiesce,
+    state: Mutex<WaitState>,
+    cv: Condvar,
+    fault: Mutex<Option<Fault>>,
+    seam: Mutex<Option<Seam>>,
+}
+
+impl fmt::Debug for Waiter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Waiter")
+            .field("quiesce", &self.quiesce)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Waiter {
+    fn state(&self) -> MutexGuard<'_, WaitState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A ticket for a wait that begins after this call; makes the thread
+    /// at the first.
+    fn ask(self: &Arc<Self>) -> io::Result<u64> {
+        let mut s = self.state();
+        if !s.started {
+            let w = Arc::clone(self);
+            std::thread::Builder::new()
+                .name("pp-disarm-wait".to_owned())
+                .spawn(move || w.serve())?;
+            s.started = true;
+        }
+        s.asked += 1;
+        let ticket = s.asked;
+        drop(s);
+        self.cv.notify_all();
+        Ok(ticket)
+    }
+
+    fn poll(&self, ticket: u64) -> Disarm {
+        let s = self.state();
+        if s.done >= ticket {
+            Disarm::Done
+        } else if let Some(e) = s.failed {
+            Disarm::Failed(e)
+        } else {
+            Disarm::Waiting
+        }
+    }
+
+    /// Blocks until `ticket` is done, or a wait fails.
+    fn wait_for(&self, ticket: u64) -> io::Result<()> {
+        let mut s = self.state();
+        loop {
+            if s.done >= ticket {
+                return Ok(());
+            }
+            if let Some(e) = s.failed {
+                return Err(io::Error::from_raw_os_error(e));
+            }
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The thread: each wait serves every ticket asked before it began.
+    fn serve(&self) {
+        loop {
+            let target = {
+                let mut s = self.state();
+                while !s.closing && s.asked == s.done {
+                    s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+                }
+                if s.closing {
+                    return;
+                }
+                s.asked
+            };
+            let faulted = self
+                .fault
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|f| f());
+            let r = if faulted {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            } else {
+                self.quiesce.wait()
+            };
+            if r.is_ok()
+                && let Some(seam) = self
+                    .seam
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_mut()
+            {
+                seam();
+            }
+            let mut s = self.state();
+            match r {
+                Ok(()) => {
+                    s.done = s.done.max(target);
+                    s.failed = None;
+                }
+                Err(e) => s.failed = Some(e.raw_os_error().unwrap_or(libc::EIO)),
+            }
+            let failed = s.failed.is_some();
+            drop(s);
+            self.cv.notify_all();
+            if failed {
+                let s = self.state();
+                if !s.closing {
+                    drop(
+                        self.cv
+                            .wait_timeout(s, WAIT_RETRY)
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The sensor's `rc` array (`BPF_F_MMAPABLE`), mapped read-write. Only two
+/// words of a slot are ever written through it, each by an atomic: the
+/// `helper_live` word, by an add, and the `live` word, by a
+/// compare-and-exchange (bn-36lh).
 #[derive(Debug)]
 struct CounterWords {
     ptr: std::ptr::NonNull<libc::c_void>,
@@ -507,10 +780,22 @@ impl CounterWords {
 
     /// The `helper_live` word of slot `key`.
     fn helper_word(&self, key: u32) -> &std::sync::atomic::AtomicU64 {
+        self.word(key, std::mem::offset_of!(RunCounters, helper_live))
+    }
+
+    /// The `live` word of slot `key`.
+    fn live_word(&self, key: u32) -> &std::sync::atomic::AtomicU64 {
+        self.word(key, std::mem::offset_of!(RunCounters, live))
+    }
+
+    /// The word at byte `offset` of slot `key`'s counters.
+    fn word(&self, key: u32, offset: usize) -> &std::sync::atomic::AtomicU64 {
         const WORD: usize = std::mem::size_of::<u64>();
         const _: () = assert!(std::mem::offset_of!(RunCounters, helper_live) % WORD == 0);
+        const _: () = assert!(std::mem::offset_of!(RunCounters, live) % WORD == 0);
+        assert!(offset.is_multiple_of(WORD), "a word at offset {offset}");
         let at = usize::try_from(key).unwrap_or(usize::MAX) * std::mem::size_of::<RunCounters>()
-            + std::mem::offset_of!(RunCounters, helper_live);
+            + offset;
         assert!(at + WORD <= self.len, "slot {key} is outside the counters");
         // SAFETY: inside the mapping, which lives as long as self; 8-byte
         // aligned (the mapping is page aligned, values are 64 bytes and
@@ -558,6 +843,13 @@ impl Origins {
             _ => return Err(missing("no array map `rc` in the sensor")),
         };
         let counter_words = CounterWords::map(counters.as_fd()).map_err(OriginsError::Map)?;
+        let waiter = Arc::new(Waiter {
+            quiesce: Quiesce::new().map_err(OriginsError::Map)?,
+            state: Mutex::new(WaitState::default()),
+            cv: Condvar::new(),
+            fault: Mutex::new(None),
+            seam: Mutex::new(None),
+        });
         let runs = match sensor.ebpf().map("runs") {
             Some(Map::HashMap(m)) => dup(m.fd().as_fd())?,
             _ => return Err(missing("no hash map `runs` in the sensor")),
@@ -575,6 +867,7 @@ impl Origins {
             creator_fd,
             creator,
             counter_words,
+            waiter,
             serial: Mutex::new(()),
         })
     }
@@ -666,18 +959,17 @@ impl Origins {
                 tasks: before.helper_live,
             }));
         }
-        // One write of the whole value. It loses no helper count (bn-2183):
-        // the word holds none (read above), and gets none while the slot's
-        // helper entry is an earlier claim's, until set_helper; a helper's
-        // fork in flight from an earlier claim read the word before the
-        // release stepped its generation, so its compare-and-exchange
-        // fails, and no counted task lives to uncount. A helper's write in
-        // flight across the release can still add to seq, loss_reserve or
-        // helper_writes between the read and this write (bn-36lh); no
-        // task of the run does, while live is 0.
+        // Only the live count is written, by a compare-and-exchange from
+        // the 0 read above through the mapping (bn-36lh): an add the sensor
+        // makes to another counter of the slot between the read and this
+        // write is kept, where a write of the whole value would put back
+        // what the read saw. No task of the run moves the count while it
+        // is 0 and the claim is this call's.
+        let live = self.counter_words.live_word(key);
+        if let Err(now) = live.compare_exchange(0, 1, SeqCst, SeqCst) {
+            return Err(unclaim(EnrollError::RunLive { run, live: now }));
+        }
         let counters = RunCounters { live: 1, ..before };
-        self.write_counters(run, &counters)
-            .map_err(|e| unclaim(EnrollError::Counters(e)))?;
         let origin = Origin {
             run,
             birth: ROOT_BIRTH | pidfs,
@@ -689,12 +981,8 @@ impl Origins {
         let fd = root.as_raw_fd();
         if let Err(e) = map_update(self.origin.as_fd(), &fd, &origin, BPF_NOEXIST) {
             // No task carries the run, so the live count is still the 1
-            // written above; put back the 0 this call found.
-            if let Ok(now) = self.counters(run)
-                && now.live == 1
-            {
-                let _ = self.write_counters(run, &RunCounters { live: 0, ..now });
-            }
+            // set above; put back the 0 this call found.
+            let _ = live.compare_exchange(1, 0, SeqCst, SeqCst);
             return Err(unclaim(EnrollError::Origin(e)));
         }
         Ok(Enrolled { origin, counters })
@@ -721,11 +1009,41 @@ impl Origins {
             }));
         }
         let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
-        self.release_claim(&enrolled)
+        self.release_claim(&enrolled, || {})
             .map_err(|error| Box::new(Unreleased { enrolled, error }))
     }
 
-    fn release_claim(&self, enrolled: &Enrolled) -> Result<(), EnrollError> {
+    /// [`Origins::release`], running `between` after the release deletes
+    /// the claim and before it steps the slot's helper generation, with the
+    /// handle's mutex held: a test seam, so a guest test can show that a
+    /// helper's fork whose test of the claim follows the step finds the
+    /// claim gone (bn-36lh, review finding 1 of bn-2183).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Origins::release`].
+    #[doc(hidden)]
+    pub fn release_between(
+        &self,
+        enrolled: Enrolled,
+        between: impl FnOnce(),
+    ) -> Result<(), Box<Unreleased>> {
+        if let Err(e) = self.in_own_process() {
+            return Err(Box::new(Unreleased {
+                enrolled,
+                error: EnrollError::Handle(e),
+            }));
+        }
+        let _serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        self.release_claim(&enrolled, between)
+            .map_err(|error| Box::new(Unreleased { enrolled, error }))
+    }
+
+    fn release_claim(
+        &self,
+        enrolled: &Enrolled,
+        between: impl FnOnce(),
+    ) -> Result<(), EnrollError> {
         let run = enrolled.origin.run;
         let key = u32::try_from(run)
             .ok()
@@ -751,17 +1069,119 @@ impl Origins {
             });
         }
         map_delete(self.runs.as_fd(), &key).map_err(EnrollError::Counters)?;
+        between();
         // The claim is gone: step the slot's helper generation (bn-2183). A
         // helper's fork whose test of the claim passed before the delete
         // and that has not counted yet finds the word changed and tests the
         // claim again, so it counts against no later run of the slot. One
         // that counted after the read above and before this step is in the
         // count, which the next enrollment of the slot reads and refuses
-        // until that task is freed.
+        // until that task is freed. The delete comes first: a fork that
+        // reads the word after the step tests the claim after the delete,
+        // so it finds the claim gone; with the step first, a fork could
+        // read the stepped word, pass the test before the delete, and count
+        // on the next run (review finding 1 of bn-2183).
         self.counter_words
             .helper_word(key)
-            .fetch_add(1 << 32, std::sync::atomic::Ordering::SeqCst);
+            .fetch_add(1 << 32, SeqCst);
         Ok(())
+    }
+
+    /// Disarms the helper of the run `enrolled` (bn-36lh), whose
+    /// registration was refused, and blocks until the disarm is done:
+    /// [`Origins::disarm_start`], then the wait for its ticket.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Origins::disarm_start`]; [`OriginsError::Map`] when the
+    /// wait fails.
+    pub fn disarm_helper(&self, enrolled: &Enrolled) -> Result<(), OriginsError> {
+        let ticket = self.disarm_start(enrolled)?;
+        self.waiter.wait_for(ticket).map_err(OriginsError::Map)
+    }
+
+    /// Begins the disarm of the helper of the run `enrolled` (bn-36lh),
+    /// whose registration was refused: with the handle's mutex held, clears
+    /// the slot's helper entry if it names the run's claim and steps the
+    /// slot's helper generation; then, without it, asks the waiter for a
+    /// wait for every program of the sensor in flight ([`Quiesce`]), and
+    /// returns its ticket, which [`Origins::disarmed`] reads.
+    ///
+    /// A refused broker stays marked and running, its marks naming the
+    /// slot. From the clear on, its threads pass no test of the claim
+    /// (`helper_of`): they write no record, count no write and no task. A
+    /// write, count or fork of the broker that passed the test before the
+    /// clear has made its add to the slot's counters once the ticket is
+    /// done: against the refused run, which still holds the slot, never
+    /// against the slot's next run, whose enrollment reads the counters only
+    /// after [`Origins::release`]. The clear comes before the ask: a wait
+    /// that began before the clear would not wait for a program that passed
+    /// the test after the wait began and before the clear. It is the clear
+    /// and the wait that keep the next run's counters clean; the step only
+    /// keeps a fork that read its word before the step from counting
+    /// against the refused run, which would hold that run open. Admission
+    /// keeps a refused registration's run, and so its slot, until its ticket
+    /// is done.
+    ///
+    /// # Errors
+    ///
+    /// [`OriginsError::Forked`] in a fork of the process that made the
+    /// handle; [`OriginsError::Map`] when the slot is not claimed by the
+    /// run's root, a map cannot be read or written, or the waiter's thread
+    /// cannot be made.
+    pub fn disarm_start(&self, enrolled: &Enrolled) -> Result<u64, OriginsError> {
+        self.in_own_process()?;
+        let serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = run_key(enrolled.origin.run).map_err(OriginsError::Map)?;
+        let mut holder = 0_u64;
+        map_lookup(self.runs.as_fd(), &key, &mut holder).map_err(OriginsError::Map)?;
+        if holder != enrolled.origin.pidfs {
+            return Err(OriginsError::Map(io::Error::other(format!(
+                "slot {} is not claimed by the run's root",
+                enrolled.origin.run
+            ))));
+        }
+        let mut entry = HelperEntry::default();
+        map_lookup(self.helpers.as_fd(), &key, &mut entry).map_err(OriginsError::Map)?;
+        if entry.root == enrolled.origin.pidfs {
+            map_update(self.helpers.as_fd(), &key, &HelperEntry::default(), BPF_ANY)
+                .map_err(OriginsError::Map)?;
+        }
+        self.counter_words
+            .helper_word(key)
+            .fetch_add(1 << 32, SeqCst);
+        drop(serial);
+        self.waiter.ask().map_err(OriginsError::Map)
+    }
+
+    /// Where the disarm whose ticket is `ticket` ([`Origins::disarm_start`])
+    /// is.
+    #[must_use]
+    pub fn disarmed(&self, ticket: u64) -> Disarm {
+        self.waiter.poll(ticket)
+    }
+
+    /// A test hook (bn-36lh): while `fault` returns true, each of the
+    /// waiter's waits fails with `EIO` before it is made. `None` removes it.
+    #[doc(hidden)]
+    pub fn fault_disarm_waits(&self, fault: Option<Box<dyn Fn() -> bool + Send + Sync>>) {
+        *self
+            .waiter
+            .fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fault;
+    }
+
+    /// A test seam (bn-36lh): `seam` runs on the waiter's thread after each
+    /// wait returns, before the tickets it serves are done. `None` removes
+    /// it.
+    #[doc(hidden)]
+    pub fn after_disarm_waits(&self, seam: Option<Box<dyn FnMut() + Send>>) {
+        *self
+            .waiter
+            .seam
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = seam;
     }
 
     /// The origin of the task `pidfd` names (a process, or a thread with
@@ -986,11 +1406,6 @@ impl Origins {
         let mut c = RunCounters::default();
         map_lookup(self.counters.as_fd(), &key, &mut c)?;
         Ok(c)
-    }
-
-    fn write_counters(&self, run: u64, c: &RunCounters) -> io::Result<()> {
-        let key = run_key(run)?;
-        map_update(self.counters.as_fd(), &key, c, BPF_ANY)
     }
 }
 

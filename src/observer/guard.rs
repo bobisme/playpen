@@ -261,6 +261,14 @@ pub fn fown_lost(sensor: &Sensor) -> io::Result<u64> {
 /// space for (`G_RELEASE_LOST` in the sensor; bn-1wy5).
 pub const G_RELEASE_LOST: u32 = 4;
 
+/// The `gc` slot of a registered helper's tasks refused after their counts
+/// all missed (`G_HELPER_CAS_REFUSED` in the sensor; bn-36lh).
+///
+/// Each of the sensor's compare-and-exchanges of the slot's count found
+/// the word changed. No reader in the service: it is the slot of the
+/// sensor's pinned `gc` map to read.
+pub const G_HELPER_CAS_REFUSED: u32 = 6;
+
 /// The socket releases the sensor could not record (`gc`
 /// [`G_RELEASE_LOST`]), read as [`fown_lost`] is (bn-ut3f).
 ///
