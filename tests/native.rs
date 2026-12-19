@@ -2943,8 +2943,19 @@ fn killed_run(tree: &Path, cache: &Path, other: Option<&Path>) -> std::path::Pat
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    drop(lock);
+    give_back(lock);
     run
+}
+
+/// Gives back the `flock` `f` holds, then closes `f`. A `flock` belongs to
+/// the open file description, which a child forked meanwhile by another
+/// test thread shares until its `exec` closes it; closing `f` alone leaves
+/// the lock with that child for as long, and a `playpen cleanup` that tries
+/// it once then counts a killed run alive (bn-18du, as bn-kmq3 in the lib
+/// tests). `LOCK_UN` releases it whoever holds a copy.
+fn give_back(f: std::fs::File) {
+    f.unlock().unwrap_or_else(|e| panic!("unlock: {e}"));
+    drop(f);
 }
 
 #[test]
@@ -5535,8 +5546,11 @@ fn lock_free_within(path: &Path, window: std::time::Duration) -> bool {
     let file = std::fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let deadline = std::time::Instant::now() + window;
     loop {
-        // SAFETY: flock on a descriptor this test owns; closing it releases.
+        // SAFETY: flock on a descriptor this test owns.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            // Given back, not only closed: the slot is shared with every
+            // other test's runs and sweeps (bn-18du).
+            give_back(file);
             return true;
         }
         if std::time::Instant::now() >= deadline {

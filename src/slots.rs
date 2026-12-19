@@ -1207,7 +1207,10 @@ fn sweep_in(
     // when it names `runs`, in `elsewhere` when it names another runs
     // directory (review cr-16fk4w). A live run of another runs directory
     // is not this sweep's and is not reported. The file is read again: a
-    // run that took the slot meanwhile has named itself.
+    // run that took the slot meanwhile has named itself, and one that
+    // released it meanwhile has marked it free. A free slot is nobody's
+    // to judge, whoever holds its lock: a released run's processes not all
+    // gone yet, or a take judging it (bn-18du).
     for (uid, _) in contended {
         let bytes = std::fs::read(slots.join(uid.to_string())).unwrap_or_default();
         let launcher = parse_launcher(&bytes).filter(|l| l.alive());
@@ -1217,6 +1220,7 @@ fn sweep_in(
             out.alive.push((theirs.clone(), l.pid));
         }
         match state {
+            State::Free => {}
             State::Busy(theirs) if theirs != runs => {
                 if !alive {
                     out.elsewhere.push((
@@ -1228,8 +1232,8 @@ fn sweep_in(
                     ));
                 }
             }
-            _ if alive => out.held.push(uid),
-            _ => out.unjudged.push(uid),
+            State::Busy(_) if alive => out.held.push(uid),
+            State::Busy(_) => out.unjudged.push(uid),
         }
     }
     Ok(())
@@ -1344,6 +1348,57 @@ mod tests {
         // One BRIEF of retries for all three held slots, not one each.
         assert!(took < BRIEF * 2, "the sweep took {took:?}");
         drop(holders);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A slot found busy and locked whose run marks it free while its lock
+    /// stays taken to the end of the retry (the run's processes not all
+    /// gone yet, or a take judging it) is nobody's to judge: the sweep
+    /// reports it neither unjudged nor held (bn-18du). It said that the
+    /// run that had it had ended and another process held its lock, and
+    /// `playpen cleanup` called itself unfinished for a slot that was free.
+    #[test]
+    fn a_slot_freed_while_its_lock_stays_taken_is_not_reported_unjudged() {
+        let range: Range = (4_000_000_400, 1);
+        let tmp = std::env::temp_dir().join(format!("playpen-freed-{}", std::process::id()));
+        let slots = tmp.join("slots");
+        let runs = tmp.join("runs");
+        std::fs::create_dir_all(&runs).unwrap_or_else(|e| panic!("{e}"));
+        let dir = open_dir(&slots).unwrap_or_else(|e| panic!("{e}"));
+        let (uid, _) = ids(range, range, 0);
+        let me = Launcher::me().unwrap_or_else(|e| panic!("{e}"));
+        // A live run's slot: this process's, its lock held throughout.
+        let holder = busy_and_locked(&dir, &slots, &runs, uid, me);
+        // Read first, so the sweep's first pass finds the slot still busy.
+        let procs = Processes::read().unwrap_or_else(|e| panic!("{e}"));
+        let path = slots.join(uid.to_string());
+        let freer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            // The run releases it as verified; the lock is not let go.
+            std::fs::write(&path, b"free\n").unwrap_or_else(|e| panic!("{e}"));
+        });
+        let mut swept = Swept::default();
+        let start = Instant::now();
+        sweep_in(
+            &mut read(procs),
+            &dir,
+            &slots,
+            (range, range),
+            &runs,
+            &mut swept,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // It was found locked and busy, and tried again for the whole retry.
+        assert!(
+            start.elapsed() >= BRIEF,
+            "the sweep took {:?}",
+            start.elapsed()
+        );
+        freer
+            .join()
+            .unwrap_or_else(|_| panic!("the freeing thread panicked"));
+        assert_eq!(swept, Swept::default(), "a free slot: {swept:?}");
+        drop(holder);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
