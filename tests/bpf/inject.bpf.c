@@ -41,8 +41,10 @@ struct inj_rec {
 struct rcnt {
 	u64 seq, live, loss_reserve, loss_insert, stage2_missed, refuse_storage, pad[2];
 };
+// Its flags must be the sensor's for the pin to be reused: mappable since bn-2183.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_MMAPABLE);
 	__uint(max_entries, 1024);
 	__type(key, u32);
 	__type(value, struct rcnt);

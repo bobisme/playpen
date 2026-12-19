@@ -136,9 +136,23 @@ pub struct RunCounters {
     /// freed. The helper's own threads, marked at registration, are its
     /// leader's, whose pidfd the service waits on. Like [`Self::live`], it
     /// must be 0 for the run to close, its slot to be given back, and a
-    /// root to be enrolled in the slot (docs/sandbox-plan.md 14.35).
-    pub helper_live: u64,
+    /// root to be enrolled in the slot (docs/sandbox-plan.md 14.35). The low
+    /// half of the sensor's 64-bit `helper_live` word.
+    pub helper_live: u32,
+    /// The slot's helper generation (bn-2183): the high half of the word,
+    /// which [`Origins::release`] steps after it deletes the claim. The
+    /// sensor counts a helper's task by a compare-and-exchange of the whole
+    /// word from a value it read before its test of the claim, so a count
+    /// whose test passed before a release either lands before the step,
+    /// or finds the word changed and tests the claim again.
+    pub helper_gen: u32,
 }
+
+// The sensor's word is one little-endian u64: count low, generation high.
+#[cfg(not(target_endian = "little"))]
+compile_error!("RunCounters splits the sensor's helper_live word as little-endian");
+
+const _: () = assert!(std::mem::size_of::<RunCounters>() == 64);
 
 // SAFETY: plain integers, repr(C), no padding bytes.
 unsafe impl aya::Pod for RunCounters {}
@@ -367,7 +381,7 @@ pub enum EnrollError {
         /// The run.
         run: u64,
         /// Its helper's live count ([`RunCounters::helper_live`]).
-        tasks: u64,
+        tasks: u32,
     },
     /// The run's claim or counters could not be read or written.
     Counters(io::Error),
@@ -446,7 +460,77 @@ pub struct Origins {
     creator_fd: OwnedFd,
     /// The creator's identity when the handle was made, for messages.
     creator: ProcessId,
+    /// The `rc` map's values, mapped shared (bn-2183): the release steps a
+    /// slot's helper generation here, with an atomic add.
+    counter_words: CounterWords,
     serial: Mutex<()>,
+}
+
+/// The sensor's `rc` array (`BPF_F_MMAPABLE`), mapped read-write. Only the
+/// `helper_live` word of a slot is ever written through it, and only by
+/// an atomic add.
+#[derive(Debug)]
+struct CounterWords {
+    ptr: std::ptr::NonNull<libc::c_void>,
+    len: usize,
+}
+
+// SAFETY: the mapping is shared memory the kernel and the sensor's
+// programs write atomically; this handle only reads and adds through
+// atomics, from any thread.
+unsafe impl Send for CounterWords {}
+// SAFETY: as for Send: every access is atomic.
+unsafe impl Sync for CounterWords {}
+
+impl CounterWords {
+    fn map(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        let len = usize::try_from(MAX_RUN).map_err(|_| io::Error::other("MAX_RUN"))?
+            * std::mem::size_of::<RunCounters>();
+        // SAFETY: a new shared mapping of the array's values; the kernel
+        // checks the length against the map and that it is mappable.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        let ptr = std::ptr::NonNull::new(ptr).ok_or_else(|| io::Error::other("mmap gave null"))?;
+        Ok(Self { ptr, len })
+    }
+
+    /// The `helper_live` word of slot `key`.
+    fn helper_word(&self, key: u32) -> &std::sync::atomic::AtomicU64 {
+        const WORD: usize = std::mem::size_of::<u64>();
+        const _: () = assert!(std::mem::offset_of!(RunCounters, helper_live) % WORD == 0);
+        let at = usize::try_from(key).unwrap_or(usize::MAX) * std::mem::size_of::<RunCounters>()
+            + std::mem::offset_of!(RunCounters, helper_live);
+        assert!(at + WORD <= self.len, "slot {key} is outside the counters");
+        // SAFETY: inside the mapping, which lives as long as self; 8-byte
+        // aligned (the mapping is page aligned, values are 64 bytes and
+        // the word's offset is a multiple of 8); the sensor writes the word
+        // only atomically.
+        unsafe {
+            &*self
+                .ptr
+                .as_ptr()
+                .cast::<std::sync::atomic::AtomicU64>()
+                .add(at / WORD)
+        }
+    }
+}
+
+impl Drop for CounterWords {
+    fn drop(&mut self) {
+        // SAFETY: unmaps exactly the mapping made in map.
+        unsafe { libc::munmap(self.ptr.as_ptr(), self.len) };
+    }
 }
 
 impl Origins {
@@ -473,6 +557,7 @@ impl Origins {
             Some(Map::Array(m)) => dup(m.fd().as_fd())?,
             _ => return Err(missing("no array map `rc` in the sensor")),
         };
+        let counter_words = CounterWords::map(counters.as_fd()).map_err(OriginsError::Map)?;
         let runs = match sensor.ebpf().map("runs") {
             Some(Map::HashMap(m)) => dup(m.fd().as_fd())?,
             _ => return Err(missing("no hash map `runs` in the sensor")),
@@ -489,6 +574,7 @@ impl Origins {
             _lock: lock,
             creator_fd,
             creator,
+            counter_words,
             serial: Mutex::new(()),
         })
     }
@@ -580,6 +666,15 @@ impl Origins {
                 tasks: before.helper_live,
             }));
         }
+        // One write of the whole value. It loses no helper count (bn-2183):
+        // the word holds none (read above), and gets none while the slot's
+        // helper entry is an earlier claim's, until set_helper; a helper's
+        // fork in flight from an earlier claim read the word before the
+        // release stepped its generation, so its compare-and-exchange
+        // fails, and no counted task lives to uncount. A helper's write in
+        // flight across the release can still add to seq, loss_reserve or
+        // helper_writes between the read and this write (bn-36lh); no
+        // task of the run does, while live is 0.
         let counters = RunCounters { live: 1, ..before };
         self.write_counters(run, &counters)
             .map_err(|e| unclaim(EnrollError::Counters(e)))?;
@@ -655,7 +750,18 @@ impl Origins {
                 tasks: c.helper_live,
             });
         }
-        map_delete(self.runs.as_fd(), &key).map_err(EnrollError::Counters)
+        map_delete(self.runs.as_fd(), &key).map_err(EnrollError::Counters)?;
+        // The claim is gone: step the slot's helper generation (bn-2183). A
+        // helper's fork whose test of the claim passed before the delete
+        // and that has not counted yet finds the word changed and tests the
+        // claim again, so it counts against no later run of the slot. One
+        // that counted after the read above and before this step is in the
+        // count, which the next enrollment of the slot reads and refuses
+        // until that task is freed.
+        self.counter_words
+            .helper_word(key)
+            .fetch_add(1 << 32, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 
     /// The origin of the task `pidfd` names (a process, or a thread with

@@ -116,7 +116,11 @@ struct rcnt {
 	u64 stage2_missed;
 	u64 refuse_storage;
 	u64 helper_writes; // the run's helper's writes in its directory lsm/file_permission let through (bn-285i)
-	u64 helper_live; // live tasks its registered helper made since its registration (bn-2nnh): O_HELPER_LIVE
+	// Live tasks its registered helper made since its registration (bn-2nnh), O_HELPER_LIVE, in the
+	// low 32 bits; in the high 32, the slot's helper generation, which the service's release steps
+	// (bn-2183): a count is made by a compare-and-exchange of the whole word, so a fork that tested
+	// the claim before a release and counts after it finds the generation moved and counts nothing.
+	u64 helper_live;
 };
 
 // Origin in task storage (S06), set by enrollment for a run's root and by task_alloc for every task
@@ -244,7 +248,10 @@ struct {
 // whose messages of sendmmsg that the kernel sends past the LSM hook spin at the entry of
 // ____sys_sendmsg before their check, so that a test can change the socket's protocol between two
 // messages of one call (bn-sfo4); [T_NO_RET_STACK] one whose new tasks and execs read as having no
-// function-graph return stack (bn-1jih).
+// function-graph return stack (bn-1jih); [T_HELPER_HOLD] one whose tasks' new tasks, when
+// helper_alloc counts them, wait between its test of the claim and the count until [T_HELPER_GO] is
+// nonzero (at most about 2 s), having set [T_HELPER_HELD] to 1, so that a test can release the slot
+// and enroll it again across a fork in flight (bn-2183).
 enum {
 	T_FAIL_STORAGE,
 	T_SKIP_STAGE2,
@@ -254,7 +261,10 @@ enum {
 	T_SLOW_SEND,
 	T_SLOW_MMSG,
 	T_NO_RET_STACK,
-	T_N = 8
+	T_HELPER_HOLD,
+	T_HELPER_GO,
+	T_HELPER_HELD,
+	T_N = 11
 };
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -295,8 +305,11 @@ struct {
 	__uint(max_entries, RB_BYTES);
 } rb SEC(".maps");
 
+// Mappable (bn-2183): the service steps a slot's helper generation with an atomic add on its word
+// in this mapping, never by a write of the whole value through the map.
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(map_flags, BPF_F_MMAPABLE);
 	__uint(max_entries, MAXRUN);
 	__type(key, u32);
 	__type(value, struct rcnt);
@@ -3389,6 +3402,32 @@ static __always_inline void refused(struct origin *po, struct task_struct *cur, 
 // helper too, its mark copied with the slot and leader it serves. A task that cannot have the mark
 // is refused with -ENOMEM, as a run task's child that cannot have an origin: a helper thread
 // without it would write the ledger unobserved.
+#define HELPER_COUNT_TRIES 8
+
+#ifdef SENSOR_TEST
+static long helper_hold_spin(u64 i, void *ctx)
+{
+	u32 k = T_HELPER_GO;
+	u64 *go = bpf_map_lookup_elem(&tcfg, &k);
+	return (go && *go) || bpf_ktime_get_ns() >= *(u64 *)ctx;
+}
+
+// The test build's hold of a helper's fork between helper_alloc's test of the claim and its count
+// (tcfg[T_HELPER_HOLD], bn-2183).
+static __always_inline void test_helper_hold(void)
+{
+	if (!test_current_is(T_HELPER_HOLD))
+		return;
+	u32 k = T_HELPER_HELD;
+	u64 *held = bpf_map_lookup_elem(&tcfg, &k);
+	if (held)
+		*held = 1;
+	u64 end = bpf_ktime_get_ns() + 2000000000ULL;
+	for (int i = 0; i < 8; i++)
+		bpf_loop(1 << 23, helper_hold_spin, &end, 0);
+}
+#endif
+
 static __always_inline int helper_alloc(struct origin *ho, struct task_struct *task)
 {
 	if (ho->run || !(ho->flags & O_HELPER))
@@ -3410,12 +3449,33 @@ static __always_inline int helper_alloc(struct origin *ho, struct task_struct *t
 	// registered leader (helper_of's test): a mark that outlived its claim (a broker whose run was
 	// refused after its threads were marked) counts against no later run of the slot, whatever
 	// helper that run registers.
+	//
+	// The test and the count are one step with respect to a release (bn-2183). The word (count and
+	// generation) is read before the test, by a fully ordered atomic, and the count is a
+	// compare-and-exchange from that value. The release deletes the claim and then steps the
+	// generation. So a count whose test passed before the delete either lands before the step,
+	// where the release sees it, or finds the word changed and tries again, and its next test
+	// finds the claim gone. A fork held between its test and its count across a release and the
+	// next enrollment of the slot no longer counts against that run, and no count is made between
+	// that enrollment's read of the counters and its write. A word changed by another count or
+	// free is tried again; after HELPER_COUNT_TRIES the task is refused (-ENOMEM), as one whose
+	// mark cannot be had: a helper task the count does not hold could write after its run's fence.
 	struct rcnt *c = runc(ho->birth);
-	if (c && helper_of(ho)) {
-		co->flags |= O_HELPER_LIVE;
-		__sync_fetch_and_add(&c->helper_live, 1);
+	if (!c)
+		return 0;
+	for (int i = 0; i < HELPER_COUNT_TRIES; i++) {
+		u64 w = __sync_fetch_and_add(&c->helper_live, 0);
+		if (!helper_of(ho))
+			return 0;
+#ifdef SENSOR_TEST
+		test_helper_hold();
+#endif
+		if (__sync_val_compare_and_swap(&c->helper_live, w, w + 1) == w) {
+			co->flags |= O_HELPER_LIVE;
+			return 0;
+		}
 	}
-	return 0;
+	return 1;
 }
 
 #ifdef SENSOR_TEST_HELPER_NO_SESSION
@@ -3608,7 +3668,10 @@ int BPF_PROG(task_free, struct task_struct *task)
 		return 0;
 	if (!o->run) {
 		// A helper's task (bn-2nnh): written after every record it made, so a closure that reads
-		// helper_live 0 has them all in the ring.
+		// helper_live 0 has them all in the ring. A counted task's count is in the word's low 32 bits
+		// until this decrement, whatever generation the word has stepped to since (bn-2183), so it
+		// never goes below 0 there. It does not stop at 0: a count that did would hide a lost one
+		// and let the run close while a task of its helper lived; a wrapped count holds the slot.
 		if (o->flags & O_HELPER_LIVE) {
 			struct rcnt *hc = runc(o->birth);
 			o->flags &= ~O_HELPER_LIVE;

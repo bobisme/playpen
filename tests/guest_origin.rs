@@ -1882,8 +1882,12 @@ fn an_enrollment_waits_for_a_closure_in_progress() {
 /// refuses), so for the enrollment's check the test deletes the slot's
 /// claim from the sensor's `runs` map itself. That is the state a
 /// release reaches when a broker of a refused registration, still marked,
-/// forks between the release's read of the count and its delete of the
-/// claim; that race itself is not reproduced.
+/// counts a fork between the release's read of the count and its delete
+/// of the claim (bn-2183). Since bn-2183 a fork counts there only if its
+/// count lands before the release steps the slot's helper generation, a
+/// window of a few microseconds that no test reaches on demand; a fork
+/// held across the release counts nothing
+/// (`a_helpers_fork_held_between_its_check_and_its_count_…`).
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
 #[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
@@ -2443,4 +2447,413 @@ fn reuse_in_fork(
         }
     ));
     worst
+}
+
+// ---- a helper's fork in flight across the release of its run (bn-2183) ----
+
+/// Memory the test shares with the broker and its children: a page
+/// mapped `MAP_SHARED` before the broker is forked.
+#[repr(C)]
+struct Shared {
+    /// Moved by the test: a child waits until it moves from the value its
+    /// fork saw.
+    round: std::sync::atomic::AtomicU32,
+}
+
+fn shared() -> &'static Shared {
+    // SAFETY: a new anonymous shared page, zeroed, never unmapped; Shared
+    // is atomics only, for which all zero bytes are valid.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED, "mmap the shared page");
+        &*p.cast::<Shared>()
+    }
+}
+
+/// `tcfg` slots of the test build's hold of a helper's fork (bn-2183).
+const T_HELPER_HOLD: u32 = 8;
+const T_HELPER_GO: u32 = 9;
+const T_HELPER_HELD: u32 = 10;
+
+/// `bpf(2)` on an array of `u64`: `BPF_MAP_LOOKUP_ELEM` (1) or
+/// `BPF_MAP_UPDATE_ELEM` (2). Its own descriptor, so a second thread can
+/// write while the test's thread enrolls.
+fn tcfg_op(map: &OwnedFd, cmd: libc::c_long, key: u32, value: &mut u64) {
+    #[repr(C)]
+    struct Attr {
+        map_fd: u32,
+        pad: u32,
+        key: u64,
+        value: u64,
+        flags: u64,
+    }
+    let attr = Attr {
+        map_fd: u32::try_from(std::os::fd::AsRawFd::as_raw_fd(map)).expect("fd"),
+        pad: 0,
+        key: std::ptr::from_ref(&key) as u64,
+        value: std::ptr::from_mut(value) as u64,
+        flags: 0,
+    };
+    // SAFETY: the attribute and the key and value it points to outlive the
+    // call; the kernel reads or writes 8 bytes of value.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            std::ptr::from_ref(&attr),
+            std::mem::size_of::<Attr>(),
+        )
+    };
+    assert_eq!(
+        r,
+        0,
+        "bpf {cmd} tcfg[{key}]: {}",
+        std::io::Error::last_os_error()
+    );
+}
+
+fn tcfg_set(map: &OwnedFd, key: u32, mut value: u64) {
+    tcfg_op(map, 2, key, &mut value);
+}
+
+fn tcfg_get(map: &OwnedFd, key: u32) -> u64 {
+    let mut v = 0;
+    tcfg_op(map, 1, key, &mut v);
+    v
+}
+
+/// A broker that forks one child for each byte the test writes to its go
+/// pipe after its release, and reports the child's PID (tag 1) once the
+/// fork returns. A child waits for `round` to move from the value its
+/// fork saw, then exits; the kernel reaps it.
+fn one_fork_broker(sh: &'static Shared) -> Root {
+    use std::sync::atomic::Ordering::SeqCst;
+    park(move |c| {
+        // SAFETY: the broker's children are reaped by the kernel.
+        unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+        let mut b = 0_u8;
+        // SAFETY: reading into a live byte from the go pipe.
+        while unsafe { libc::read(0, std::ptr::from_mut(&mut b).cast(), 1) } == 1 {
+            let g = sh.round.load(SeqCst);
+            // SAFETY: the child only reads the shared page and sleeps.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                while sh.round.load(SeqCst) == g {
+                    // SAFETY: sleeps 200 us.
+                    unsafe { libc::usleep(200) };
+                }
+                exit0();
+            }
+            if pid < 0 {
+                fail(c, 2);
+            }
+            say(c, 1, u64::try_from(pid).unwrap_or(0));
+        }
+        exit0()
+    })
+}
+
+/// What the held forks of [`a_helpers_fork_held_between_its_check_and_its_count_neither_lands_on_the_next_run_nor_is_lost`] did.
+#[derive(Debug, Default)]
+struct Held {
+    attempts: u64,
+    /// The next enrollment refused `HelperLive`.
+    refused: u64,
+    /// The next run held the held fork's count while its child lived.
+    landed: u64,
+    /// The count wrapped once the child was freed.
+    wrapped: u64,
+    /// Neither: the count stayed 0.
+    clean: u64,
+}
+
+/// One held fork on `slot`, whose claim `e` holds (its root ended, the
+/// broker registered as its helper): the fork holds after its test of the
+/// claim; the test releases `e`, and enrolls a new root in the slot with
+/// the gate opened `gate` after the enrollment begins (`None`: after it
+/// returns). Returns the new enrollment, unless the slot was left wedged.
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+#[allow(clippy::too_many_arguments, reason = "the test's rig, passed as it is")]
+fn held_fork(
+    origins: &Origins,
+    tcfg: &OwnedFd,
+    broker: &Root,
+    sh: &'static Shared,
+    slot: u64,
+    e: Enrolled,
+    gate: Option<Duration>,
+    seen: &mut Held,
+) -> Option<Enrolled> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering::SeqCst;
+    seen.attempts += 1;
+    let next = park(|c| {
+        hold(c);
+        exit0()
+    });
+    tcfg_set(tcfg, T_HELPER_GO, 0);
+    tcfg_set(tcfg, T_HELPER_HELD, 0);
+    tcfg_set(tcfg, T_HELPER_HOLD, u64::try_from(broker.pid).expect("pid"));
+    nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+    wait_for("the broker's fork holds in task_alloc", || {
+        tcfg_get(tcfg, T_HELPER_HELD) == 1
+    });
+    let before = origins.counters(slot).expect("counters");
+    assert_eq!(before.helper_live, 0, "{before:?}");
+    origins
+        .release(e)
+        .unwrap_or_else(|u| panic!("release across the held fork: {u}"));
+    let armed = &AtomicBool::new(false);
+    let ready = &AtomicBool::new(gate.is_none());
+    let got = std::thread::scope(|s| {
+        if let Some(d) = gate {
+            s.spawn(move || {
+                ready.store(true, SeqCst);
+                while !armed.load(SeqCst) {
+                    std::hint::spin_loop();
+                }
+                let t = Instant::now();
+                while t.elapsed() < d {
+                    std::hint::spin_loop();
+                }
+                tcfg_set(tcfg, T_HELPER_GO, 1);
+            });
+        }
+        while !ready.load(SeqCst) {
+            std::hint::spin_loop();
+        }
+        armed.store(true, SeqCst);
+        let got = origins.enroll(slot, next.pidfd.as_fd());
+        if gate.is_none() {
+            tcfg_set(tcfg, T_HELPER_GO, 1);
+        }
+        got
+    });
+    tcfg_set(tcfg, T_HELPER_HOLD, 0);
+    let child = broker.reports(1)[0];
+    assert_eq!(child.0, 1, "{child:?}");
+    let child = pidfd(i32::try_from(child.1).expect("pid"), 0);
+    let e2 = match got {
+        Ok(e2) => Some(e2),
+        Err(origin::EnrollError::HelperLive { .. }) => {
+            seen.refused += 1;
+            show(&format!(
+                "attempt {} (gate {gate:?}): the next enrollment was refused",
+                seen.attempts
+            ));
+            None
+        }
+        Err(err) => panic!("enroll the next run: {err}"),
+    };
+    // The fork has returned: its count, if kept, is in the slot now, and
+    // stays while the child lives.
+    let held = origins.counters(slot).expect("counters").helper_live;
+    if e2.is_some() && held != 0 {
+        seen.landed += 1;
+        show(&format!(
+            "attempt {} (gate {gate:?}): the next run holds helper_live {held}",
+            seen.attempts
+        ));
+    }
+    sh.round.fetch_add(1, SeqCst);
+    let mut pfd = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(&child),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polling one live pollfd.
+    assert_eq!(
+        unsafe { libc::poll(&raw mut pfd, 1, 10_000) },
+        1,
+        "the child did not end"
+    );
+    // task_free runs after an RCU grace period: a count that reads 0
+    // already (none kept, or one lost) is read for 100 ms, for a wrap.
+    let settling = Instant::now();
+    let mut now = origins.counters(slot).expect("counters").helper_live;
+    while now < 1 << 31
+        && (now != 0 || settling.elapsed() < Duration::from_millis(100))
+        && settling.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+        now = origins.counters(slot).expect("counters").helper_live;
+    }
+    if now >= 1 << 31 {
+        seen.wrapped += 1;
+        show(&format!(
+            "attempt {} (gate {gate:?}): slot {slot}'s helper_live wrapped to {now:#x}",
+            seen.attempts
+        ));
+    } else {
+        assert_eq!(now, 0, "slot {slot}'s count stayed at {now}");
+        if held == 0 && e2.is_some() {
+            seen.clean += 1;
+        }
+    }
+    let e2 = if let Some(e2) = e2 {
+        e2
+    } else {
+        origins
+            .enroll(slot, next.pidfd.as_fd())
+            .unwrap_or_else(|err| panic!("enroll once the child is gone: {err}"))
+    };
+    next.release();
+    assert_eq!(next.finish(), 0);
+    wait_for("the next run's live count reaches 0", || {
+        origins.counters(slot).is_ok_and(|c| c.live == 0)
+    });
+    if now >= 1 << 31 {
+        let refused = origins.release(e2).expect_err("a wrapped slot released");
+        show(&format!("release of the wedged slot: {refused}"));
+        return None;
+    }
+    Some(e2)
+}
+
+/// A broker's fork held in `task_alloc` between `helper_alloc`'s test of
+/// the slot's claim and its count (the test build's `T_HELPER_HOLD`,
+/// bn-2183), across the release of the broker's run and the next
+/// enrollment of the slot, a run with no helper. Real timing reaches this
+/// only through preemption inside the program: a broker of six nice-19
+/// threads forking against four spinning ones, released across 1,514
+/// times in 150 s at 357df14a, gave only refusals (evidence in
+/// playpen-evidence/bn-2183), so the test build holds the fork for it.
+///
+/// First the gate opens after the next enrollment returned: the count
+/// must not land on the next run. Then it opens a swept delay after the
+/// enrollment began, so that it falls before the enrollment's read of the
+/// counters, or between that read and its write: the held fork must not
+/// be counted after the release (no refusal), and no count may be lost
+/// (the slot's count must not wrap when the child is freed). The test
+/// registers the broker again for each fork (`set_helper`). At 357df14a,
+/// of 2,001 held forks 680 were refused, 1,290 landed on the next run and
+/// 31 wrapped their slot.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_helpers_fork_held_between_its_check_and_its_count_neither_lands_on_the_next_run_nor_is_lost() {
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(SENSOR_TEST_OBJECT, "held-fork");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let tcfg = match sensor.ebpf().map("tcfg") {
+        Some(aya::maps::Map::Array(m)) => m.fd().as_fd().try_clone_to_owned().expect("dup tcfg"),
+        _ => panic!("the test build's tcfg"),
+    };
+    let sh = shared();
+    let dir = std::fs::metadata("/").expect("stat /");
+    let dir = (dir.dev(), dir.ino());
+    let mut seen = Held::default();
+    let mut slot = 300;
+    let mut wedged = Vec::new();
+    // The gate after the enrollment, then swept across it.
+    let gates = std::iter::once(None)
+        .chain((0..2000_u64).map(|i| Some(Duration::from_nanos((i * 7919) % 40_000))));
+    let mut gates = gates.peekable();
+    while gates.peek().is_some() {
+        let broker = one_fork_broker(sh);
+        let leader = inode(&broker.pidfd);
+        let mut e = closed_enrollment(&origins, slot);
+        assert!(
+            origins
+                .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+                .unwrap_or_else(|err| panic!("mark the broker: {err}")),
+            "the broker was marked already"
+        );
+        broker.release();
+        loop {
+            let Some(gate) = gates.next() else {
+                origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+                break;
+            };
+            origins
+                .set_helper(&e, dir, leader)
+                .unwrap_or_else(|err| panic!("register the helper: {err}"));
+            let Some(e2) = held_fork(&origins, &tcfg, &broker, sh, slot, e, gate, &mut seen) else {
+                wedged.push(slot);
+                break;
+            };
+            e = e2;
+        }
+        broker.abandon();
+        slot += 1;
+    }
+    show(&format!("held forks: {seen:?}, wedged slots {wedged:?}"));
+    assert_eq!(
+        (seen.refused, seen.landed, seen.wrapped),
+        (0, 0, 0),
+        "a held fork was counted after the release of its run: {seen:?}"
+    );
+}
+
+/// The fence's second read refuses a helper's task counted after its first
+/// read (review NIT 2 of bn-3fix, with bn-2183): with the run's last task
+/// gone and no helper task live, the broker forks between the two reads
+/// of `closure_between`, so only the second read shows `helper_live` 1;
+/// the closure is `None`. Once the child is freed it is `Some`.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_closure_whose_second_read_shows_a_helper_task_is_none() {
+    use std::sync::atomic::Ordering::SeqCst;
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor = load(playpen::observer::load::SENSOR_OBJECT, "second-read-helper");
+    let origins = Origins::of(&sensor).expect("the sensor's origin maps");
+    let sh = shared();
+    let slot = 16;
+    let enrolled = closed_enrollment(&origins, slot);
+    let broker = one_fork_broker(sh);
+    let leader = inode(&broker.pidfd);
+    let dir = std::fs::metadata("/").expect("stat /");
+    origins
+        .set_helper(&enrolled, (dir.dev(), dir.ino()), leader)
+        .unwrap_or_else(|e| panic!("register the helper: {e}"));
+    assert!(
+        origins
+            .mark_helper_thread(slot, leader, broker.pidfd.as_fd())
+            .unwrap_or_else(|e| panic!("mark the broker: {e}")),
+        "the broker was marked already"
+    );
+    broker.release();
+    let mut child = None;
+    let got = origins
+        .closure_between(&enrolled, || {
+            nix::unistd::write(&broker.go, b"f").expect("ask the broker to fork");
+            child = Some(broker.reports(1)[0]);
+        })
+        .expect("closure");
+    let child = child.expect("the broker forked between the reads");
+    assert_eq!(child.0, 1, "{child:?}");
+    let now = origins.counters(slot).expect("counters");
+    show(&format!(
+        "closure with a helper task made between its reads: {got:?}; now {now:?}"
+    ));
+    assert_eq!((now.live, now.helper_live), (0, 1), "{now:?}");
+    assert_eq!(
+        got, None,
+        "the fence closed a run whose helper made a task between its reads"
+    );
+    sh.round.fetch_add(1, SeqCst);
+    wait_for("the helper's child is uncounted", || {
+        origins.counters(slot).is_ok_and(|c| c.helper_live == 0)
+    });
+    let got = origins.closure(&enrolled).expect("closure");
+    assert!(
+        got.is_some_and(|c| c.live == 0 && c.helper_live == 0),
+        "{got:?}"
+    );
+    broker.abandon();
+    origins
+        .release(enrolled)
+        .unwrap_or_else(|u| panic!("release once the child is gone: {u}"));
 }
