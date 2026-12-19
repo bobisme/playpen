@@ -795,8 +795,10 @@ fn main() {
 const SETUPS: u32 = 15_000;
 
 /// At most how many setups [`vacated_setup`] makes in place, to see its
-/// first EBUSY: about 1 in 3,750 fail in a guest, so a correct host
-/// misses all of them about once in e^26 runs.
+/// first EBUSY. In a guest about 1 in 3,750 fail (24 in six runs of
+/// 15,000; the first came at setups 294, 615, 8,022, 5,082 and 4,609,
+/// bn-33b5 and its review), so a correct tree sees none in the cap with
+/// a chance of about e^(-100000/3750) = e^-26.7, some 3 in 10^12 runs.
 const CONTROL_CAP: u32 = 100_000;
 
 /// bn-33b5: in a delegated cgroup it holds alone, a launcher does what
@@ -813,8 +815,8 @@ const CONTROL_CAP: u32 = 100_000;
 ///   process that has exited is not gone from the cgroup until it was
 ///   last switched out, and enabling the run's controllers there fails
 ///   with EBUSY now and then. That one does shows the test can see the
-///   race; none in the cap is reported as a control skipped, not a
-///   failure (review S2), since the race is the kernel's to show.
+///   race; none in the cap fails the case (bn-2sh2): a control that no
+///   longer reproduces the race shows nothing about the vacated half.
 fn vacated_setup() {
     let base = Path::new("/sys/fs/cgroup/bn-33b5");
     let _ = std::fs::create_dir(base);
@@ -849,12 +851,11 @@ fn vacated_setup() {
             };
             assert_eq!(count("other_errors="), 0, "{said}");
             assert_eq!(count("vacated_busy="), 0, "{said}");
-            if count("in_place_busy=") == 0 {
-                println!(
-                    "control skipped: control saw no EBUSY in {} setups in place, so this run does not show that the test sees the race",
-                    count("in_place_setups=")
-                );
-            }
+            assert!(
+                count("in_place_busy=") > 0,
+                "control saw no EBUSY in {} setups in place: the race is no longer reproduced, so 0 after the move shows nothing ({said})",
+                count("in_place_setups=")
+            );
         }
     }
 }
