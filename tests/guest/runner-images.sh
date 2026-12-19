@@ -55,6 +55,11 @@
 #      held makes a runner refuse, naming it, whatever its XDG_RUNTIME_DIR (two private ones, none),
 #      and held by another UID (root of a user namespace, where one can be made), until it is dropped;
 #      a bad PLAYPEN_GUEST_MAX refuses to run.
+#  12. readers that stop early under pipefail (bn-16eg, bn-9g2v): a guest that prints a MiB after its
+#      end marker passes; one that prints a MiB after its reboot marker (a target with guest_boots=2) is
+#      booted again and passes; with 600 sources newer than the release binary, guest_service's and
+#      guest_lifecycle's staging refuse with their message, not exit 141; with 1000 builds of the suite,
+#      guest_qualify's staging takes the newest.
 # The last line counts the failed checks; exit 0 only if none failed.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -100,7 +105,17 @@ for f in test.log status end; do
 	"$REAL_DEBUGFS" -w -R "write $w/$f $f" "$out" > /dev/null 2>&1 || { echo "fake qemu: cannot write $f" >&2; exit 1; }
 done
 rm -r -- "$w"
+# A MiB of console output after a marker, more than a pipe and a grep's read hold (step 12).
+noise() { yes 'console output after the marker' | head -c 1048576; echo; }
 case ${FAKE_QEMU:-pass} in
+reboot-noise)
+	# The first boot resets the guest: its reboot marker, then more output, and no end marker.
+	if [ ! -e "$D/serial.boot1.log" ]; then
+		echo "=== playpen-guest reboot $token"
+		noise
+		exit 0
+	fi
+	;;
 corrupt) dd if=/dev/zero of="$out" bs=1024 seek=1 count=1 conv=notrunc status=none ;;
 hold)
 	: > "$D/fake-qemu.ready"
@@ -108,6 +123,7 @@ hold)
 	;;
 esac
 echo "=== playpen-guest done $token"
+[ "${FAKE_QEMU:-}" != done-noise ] || noise
 EOF
 cat > "$F/debugfs" << 'EOF'
 #!/usr/bin/env bash
@@ -653,6 +669,66 @@ for bad in 0 100 01 2x -1 ' 2'; do
 	r11 badmax PLAYPEN_GUEST_MAX="$bad"
 	check "11. PLAYPEN_GUEST_MAX='$bad': the runner refuses to run" eval '[ "$st" = 2 ] && grep -q "PLAYPEN_GUEST_MAX=.* is not a number of guests from 1 to 99" "$T/badmax.log" && ! booted badmax'
 done
+
+echo "--- 12. readers that stop early, under pipefail (bn-16eg, bn-9g2v)"
+# A pipe into grep -q or head under pipefail fails with 141 when its writer still writes after the
+# reader has left: the marker was printed, or more lines are there than are read.
+runner donenoise FAKE_QEMU=done-noise
+check "12. a run whose guest prints a MiB after its end marker passes" eval '[ "$st" = 0 ] && grep -q "ok    guest reached its end marker" "$T/donenoise.log"'
+# In the copy of step 9: a target that boots twice, and guest_service's staging script as it is.
+rrepo() { # NAME BIN [VAR=VALUE...]: runner.sh of the copy on BIN
+	local n=$1 b=$2
+	shift 2
+	st=0
+	renv PLAYPEN_GUEST_WAIT=60 "$@" bash "$T/repo/tests/guest/runner.sh" "$b" > "$T/$n.log" 2>&1 || st=$?
+	grep -E '^guest: ' "$T/$n.log" | sed "s|^|  $n: |"
+}
+printf 'guest_boots=2\n' > "$T/repo/tests/guest/stage/guest_fakeboots.sh"
+cp -- "$BIN" "$T/bin/guest_fakeboots-0123abcd"
+rrepo reboots "$T/bin/guest_fakeboots-0123abcd" FAKE_QEMU=reboot-noise
+check "12. a guest that prints a MiB after its reboot marker is booted again, and passes" eval '[ "$st" = 0 ] && grep -q "(boot 2 of at most 2" "$T/reboots.log" && grep -q "the guest reset itself (boot 1)" "$T/reboots.log"'
+cp -- "$HERE/stage/guest_service.sh" "$T/repo/tests/guest/stage/"
+mkdir -p "$T/repo/target/x86_64-unknown-linux-musl/release" "$T/repo/src" "$T/repo/build" "$T/repo/packaging/systemd" "$T/repo/tests"
+# The other sources the staging scripts look at, older than the release.
+: > "$T/repo/build.rs"
+: > "$T/repo/Cargo.toml"
+: > "$T/repo/Cargo.lock"
+: > "$T/repo/tests/observed_qualify.rs"
+touch -d "3 days ago" "$T/repo/build.rs" "$T/repo/Cargo.toml" "$T/repo/Cargo.lock" "$T/repo/tests/observed_qualify.rs"
+printf '#!/bin/sh\n' > "$T/repo/target/x86_64-unknown-linux-musl/release/playpen"
+chmod 755 "$T/repo/target/x86_64-unknown-linux-musl/release/playpen"
+touch -d '1 day ago' "$T/repo/target/x86_64-unknown-linux-musl/release/playpen"
+# 600 sources newer than the release, as after a rebase: more paths than find writes at once.
+for i in $(seq 600); do : > "$T/repo/src/a_source_file_newer_than_the_release_binary_$i.rs"; done
+cp -- "$BIN" "$T/bin/guest_service-0123abcd"
+rrepo stale "$T/bin/guest_service-0123abcd"
+check "12. with 600 sources newer than the release binary, guest_service's staging refuses, saying so" eval '[ "$st" = 1 ] && grep -q "is older than its sources (.*a_source_file_newer_than_the_release_binary_.*); build it again" "$T/stale.log"'
+# guest_lifecycle's and guest_qualify's staging scripts as they are, with what they source before
+# their checks (systemd.sh, guest_observed.sh) empty, and cargo naming the copy's target directory.
+cp -- "$HERE/stage/guest_lifecycle.sh" "$HERE/stage/guest_qualify.sh" "$T/repo/tests/guest/stage/"
+: > "$T/repo/tests/guest/stage/systemd.sh"
+: > "$T/repo/tests/guest/stage/guest_observed.sh"
+printf '#!/bin/sh\necho '\''{"target_directory":"%s"}'\''\n' "$T/repo/target" > "$T/fake-cargo12"
+chmod 755 "$T/fake-cargo12"
+cp -- "$BIN" "$T/bin/guest_lifecycle-0123abcd"
+rrepo stalelc "$T/bin/guest_lifecycle-0123abcd" CARGO="$T/fake-cargo12"
+check "12. with 600 sources newer than the release binary, guest_lifecycle's staging refuses, saying so" eval '[ "$st" = 1 ] && grep -q "is older than its sources (.*a_source_file_newer_than_the_release_binary_.*); build it again" "$T/stalelc.log"'
+# 1000 builds of the suite (more lines than sort writes at once to head), the newest older than
+# tests/observed_qualify.rs (the release newer than its sources): the newest is found, and named in the
+# refusal.
+mkdir -p "$T/repo/target/debug/deps"
+for i in $(seq 1000); do
+	q=$T/repo/target/debug/deps/observed_qualify-$(printf '%016x' "$i")
+	printf '#!/bin/sh\n' > "$q"
+	chmod 755 "$q"
+	touch -d "$((5000 - i)) minutes ago" "$q"
+done
+touch -d '50 hours ago' "$T/repo/tests/observed_qualify.rs"
+touch -d '60 hours ago' "$T/repo/src"/*.rs
+touch -d '10 hours ago' "$T/repo/target/x86_64-unknown-linux-musl/release/playpen"
+cp -- "$BIN" "$T/bin/guest_qualify-0123abcd"
+rrepo suites "$T/bin/guest_qualify-0123abcd" CARGO="$T/fake-cargo12"
+check "12. with 1000 builds of the suite, guest_qualify's staging takes the newest, and refuses it as older than its source" eval '[ "$st" = 1 ] && grep -q "the suite $T/repo/target/debug/deps/observed_qualify-00000000000003e8 is older than tests/observed_qualify.rs" "$T/suites.log"'
 
 echo "runner-images: $fails failed of $checks; logs in $T"
 if [ "$fails" = 0 ]; then

@@ -8,7 +8,9 @@ top=$(cd "$HERE/../.." && pwd)
 rel=$top/target/x86_64-unknown-linux-musl/release/playpen
 [ -f "$rel" ] && [ -x "$rel" ] ||
 	die "guest_service needs the static release binary $rel; build it: cargo build --offline --release --target x86_64-unknown-linux-musl"
-newer=$(find "$top/src" "$top/build" "$top/build.rs" "$top/Cargo.toml" "$top/Cargo.lock" -newer "$rel" -type f | head -3)
-[ -z "$newer" ] || die "the release binary $rel is older than its sources ($(tr '\n' ' ' <<< "$newer")); build it again"
+# All of them, then the first three: find | head -3 fails under pipefail (and set -e ends the run, with
+# no word) once find writes more than head reads (bn-9g2v).
+newer=$(find "$top/src" "$top/build" "$top/build.rs" "$top/Cargo.toml" "$top/Cargo.lock" -newer "$rel" -type f)
+[ -z "$newer" ] || die "the release binary $rel is older than its sources ($(head -3 <<< "$newer" | tr '\n' ' ')); build it again"
 put "$rel" "$R/etc/guest/playpen-release"
 chmod 755 "$R/etc/guest/playpen-release"

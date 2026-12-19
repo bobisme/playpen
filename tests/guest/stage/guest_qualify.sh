@@ -12,7 +12,10 @@
 # chmod, for the plant that changes the pin directory's mode during a case.
 copy /usr/bin/chmod
 tree=${target:-$top/target}/debug
-suite=$(find "$tree" -type f -executable -name 'observed_qualify-*' ! -name '*.d' -printf '%T@ %p\n' | sort -rn | head -1 | cut -d' ' -f2-)
+# The newest: sorted whole, then its first line read from that (not sort | head -1, which fails under
+# pipefail once sort writes more than head reads, bn-9g2v).
+suite=$(find "$tree" -type f -executable -name 'observed_qualify-*' ! -name '*.d' -printf '%T@ %p\n' | sort -rn)
+suite=$(sed -n '1s/^[^ ]* //p' <<< "$suite")
 [ -n "$suite" ] || die "guest_qualify needs the prebuilt suite in $tree: cargo test --offline --no-run --test observed_qualify"
 [ "$suite" -nt "$top/tests/observed_qualify.rs" ] || die "the suite $suite is older than tests/observed_qualify.rs; build it again"
 copy "$suite"

@@ -34,7 +34,9 @@ case $smax in "" | *[!0-9]*) bad "serial bound missing" ;; *)
 	if [ "$ssize" -gt "$smax" ]; then bad "serial output over its bound of $smax bytes: capture stopped, the guest was killed"
 	else ok "serial output $ssize bytes, within $smax"; fi ;;
 esac
-if tr -d '\r' < "$S" | grep -qxF "=== playpen-guest done $token"; then
+# Not tr | grep -q: under pipefail, tr killed by SIGPIPE once grep has found the marker would fail the
+# pipe, as if the marker were not there (bn-16eg).
+if grep -qxF "=== playpen-guest done $token" < <(tr -d '\r' < "$S"); then
 	ok "guest reached its end marker"
 else
 	bad "guest end marker missing in $D/serial.log"

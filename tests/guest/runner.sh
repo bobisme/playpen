@@ -553,7 +553,9 @@ while :; do
 		cat > /dev/null
 	} || true
 	[ "$boot" -lt "$boots" ] || break
-	tr -d '\r' < "$D/serial.log" | grep -qxF "=== playpen-guest reboot $token" || break
+	# Not tr | grep -q: under pipefail, tr killed by SIGPIPE once grep has found the marker and left
+	# would fail the pipe, as if the marker were not there (bn-16eg).
+	grep -qxF "=== playpen-guest reboot $token" < <(tr -d '\r' < "$D/serial.log") || break
 	# The guest reset itself mid-test, as a crash: boot it again on the same disks. Each earlier boot
 	# keeps its serial log and QEMU status, and must have ended with status 0.
 	cp -- "$D/serial.log" "$D/serial.boot$boot.log"
