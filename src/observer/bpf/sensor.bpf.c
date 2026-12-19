@@ -262,8 +262,9 @@ struct {
 // so that a test can keep a program in flight, as a preempted one would be, across a disarm's wait
 // (bn-36lh). [T_HELPER_CAS_MISS] names a thread group whose helper forks' every
 // compare-and-exchange of the count misses, as against a word that changed each time (bn-36lh).
-// [T_DISARM_FAULT] is read by no program: a planted service's test hook fails each disarm's wait
-// while it is nonzero (bn-36lh).
+// [T_DISARM_FAULT] is read by no program: a planted service's test hooks fail each disarm's wait
+// while its bit 0 is set (bn-36lh), and refuse the disarm waiter's thread while its bit 1 is
+// (bn-1614).
 enum {
 	T_FAIL_STORAGE,
 	T_SKIP_STAGE2,

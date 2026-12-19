@@ -2975,7 +2975,42 @@ struct HeldWrites {
     lost: u64,
     /// The add landed before the next enrollment read the counters.
     clean: u64,
+    /// Of the swept gates, those opened while `before_release` (the disarm)
+    /// was still waiting [`DISARM_WAITING`] after it began, not after the
+    /// release (bn-1614).
+    opened_in_wait: u64,
+    /// How long `before_release` (the disarm) took, at the swept gates.
+    took: Took,
 }
+
+/// Durations, shown as their count, least, median, 99th percentile and
+/// greatest (bn-1614: how a disarm's time compares with
+/// [`DISARM_WAITING`]).
+#[derive(Default)]
+struct Took(Vec<Duration>);
+
+impl std::fmt::Debug for Took {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut v = self.0.clone();
+        v.sort();
+        let at = |q: usize| v.get((v.len().saturating_sub(1)) * q / 100).copied();
+        write!(
+            f,
+            "n {} min {:?} median {:?} p99 {:?} max {:?}",
+            v.len(),
+            v.first(),
+            at(50),
+            at(99),
+            v.last()
+        )
+    }
+}
+
+/// How long after a disarm begins a swept gate is opened if the disarm has
+/// not returned: a disarm that waits for the held write cannot return
+/// before the gate opens, and one that does not wait returns in about
+/// 110 us, its hand-off to the waiter (bn-1614).
+const DISARM_WAITING: Duration = Duration::from_millis(1);
 
 /// The counter a hold point precedes.
 fn held_field(at: u32, c: &RunCounters) -> u64 {
@@ -2988,10 +3023,17 @@ fn held_field(at: u32, c: &RunCounters) -> u64 {
 
 /// One held write of the broker on `slot`, whose claim `e` holds (its root
 /// ended, the broker registered as its helper): the write holds at `at`
-/// after its test of the claim; `before_release` runs (with the gate thread
-/// armed), then the test releases `e` and enrolls a new root in the slot,
-/// with the gate opened `gate` after `before_release` begins (`None`:
-/// after the enrollment returns). Returns the new enrollment.
+/// after its test of the claim; `before_release` runs, then the test
+/// releases `e` and enrolls a new root in the slot, with the gate opened
+/// `gate` after `before_release` returns, when the release begins (`None`:
+/// after the enrollment returns). Timed from the release, the gates fall
+/// between the release and the enrollment's read and write whatever the
+/// disarm before them takes (bn-1614: timed from the disarm's start, a
+/// disarm's hand-off to its waiter, about 110 us, outlasted nearly every
+/// gate). A disarm that waits for the write cannot return before the gate
+/// opens: one still running [`DISARM_WAITING`] after it began has the gate
+/// opened then, during its wait (counted in `opened_in_wait`). Returns the
+/// new enrollment.
 #[allow(clippy::too_many_arguments, reason = "the test's rig, passed as it is")]
 fn held_write(
     origins: &Origins,
@@ -3019,13 +3061,24 @@ fn held_write(
         tcfg_get(tcfg, T_HELPER_HELD) == u64::from(at) + 1
     });
     let before = held_field(at, &origins.counters(slot).expect("counters"));
+    let began = &AtomicBool::new(false);
     let armed = &AtomicBool::new(false);
+    let in_wait = &AtomicBool::new(false);
     let ready = &AtomicBool::new(gate.is_none());
     let got = std::thread::scope(|s| {
         if let Some(d) = gate {
             s.spawn(move || {
                 ready.store(true, SeqCst);
+                while !began.load(SeqCst) {
+                    std::hint::spin_loop();
+                }
+                let b = Instant::now();
                 while !armed.load(SeqCst) {
+                    if b.elapsed() >= DISARM_WAITING {
+                        in_wait.store(true, SeqCst);
+                        tcfg_set(tcfg, T_HELPER_GO, 1);
+                        return;
+                    }
                     std::hint::spin_loop();
                 }
                 let t = Instant::now();
@@ -3038,8 +3091,13 @@ fn held_write(
         while !ready.load(SeqCst) {
             std::hint::spin_loop();
         }
-        armed.store(true, SeqCst);
+        began.store(true, SeqCst);
+        let t = Instant::now();
         before_release(&e);
+        armed.store(true, SeqCst);
+        if gate.is_some() {
+            seen.took.0.push(t.elapsed());
+        }
         origins
             .release(e)
             .unwrap_or_else(|u| panic!("release across the held write: {u}"));
@@ -3049,6 +3107,7 @@ fn held_write(
         }
         got
     });
+    seen.opened_in_wait += u64::from(in_wait.load(SeqCst));
     tcfg_set(tcfg, at, 0);
     let wrote = broker.reports(1)[0];
     assert_eq!(wrote, (1, 8), "the broker's write: {wrote:?}");
@@ -3168,7 +3227,7 @@ fn held_writes(
 }
 
 /// The gates of a held write: after the next enrollment returns, then a
-/// sweep of `n` over 0 to 40 us after `before_release` begins (each case asks
+/// sweep of `n` over 0 to 40 us after `before_release` returns (each case asks
 /// for 1,000, or fewer by [`race_attempts`]).
 fn write_gates(n: u64) -> impl Iterator<Item = Option<Duration>> {
     std::iter::once(None).chain((0..n).map(|i| Some(Duration::from_nanos((i * 7919) % 40_000))))
@@ -3191,7 +3250,7 @@ fn test_sensor(name: &str) -> (Loaded, Origins, OwnedFd) {
 /// admission runs for a refused registration), the release of its run and
 /// the next enrollment of the slot, a run with no helper. The gate opens
 /// after that enrollment returns, then at 1,000 delays over 0 to 40 us
-/// after the disarm begins. The write's sequence number and its count in
+/// after the disarm returns (bn-1614). The write's sequence number and its count in
 /// `helper_writes` must land before the next run's start: never in its
 /// interval (at 86a5767c, with no disarm, 80 and 43 of 1,001 did), never
 /// lost to the enrollment's write (9 and 7), and no sequence number given
@@ -3649,6 +3708,78 @@ fn a_disarmed_brokers_work_in_flight_lands_and_its_later_work_counts_nowhere() {
     sh.round.fetch_add(1, SeqCst);
     broker.abandon();
     origins.release(e).unwrap_or_else(|u| panic!("{u}"));
+}
+
+/// bn-1614 (finding 2 of bn-36lh's round-2 review): a failed wait is the
+/// failure of the tickets it served, not of a ticket asked after it, whose
+/// own wait has not run. The waiter's first wait fails
+/// (`Origins::fault_disarm_waits`); its second is held in the hook, before
+/// it is made. A disarm whose ticket the failed wait served reads
+/// `Failed`; one asked after the failure reads `Waiting` while its wait is
+/// held; once the hook lets it go, both read `Done`.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_origin"]
+fn a_disarm_asked_after_a_failed_wait_is_not_failed_before_its_own_wait() {
+    use playpen::observer::origin::Disarm;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::{Arc, Mutex};
+    in_guest();
+    let _turn = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (_sensor, origins, _tcfg) = test_sensor("disarm-failed-ticket");
+    let ea = closed_enrollment(&origins, 780);
+    let eb = closed_enrollment(&origins, 781);
+    let calls = Arc::new(AtomicU32::new(0));
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    {
+        let calls = Arc::clone(&calls);
+        let gone = Mutex::new(gone);
+        origins.fault_disarm_waits(Some(Box::new(move || match calls.fetch_add(1, SeqCst) {
+            0 => true,
+            1 => {
+                let _ = gone
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .recv();
+                false
+            }
+            _ => false,
+        })));
+    }
+    let ta = origins
+        .disarm_start(&ea)
+        .unwrap_or_else(|err| panic!("disarm A: {err}"));
+    wait_for("A's wait fails", || {
+        matches!(origins.disarmed(ta), Disarm::Failed(_))
+    });
+    let tb = origins
+        .disarm_start(&eb)
+        .unwrap_or_else(|err| panic!("disarm B: {err}"));
+    wait_for("the waiter's next wait is held in the hook", || {
+        calls.load(SeqCst) >= 2
+    });
+    let (a_held, b_held) = (origins.disarmed(ta), origins.disarmed(tb));
+    go.send(()).expect("let the held wait go");
+    wait_for("both disarms are done", || {
+        origins.disarmed(ta) == Disarm::Done && origins.disarmed(tb) == Disarm::Done
+    });
+    origins.fault_disarm_waits(None);
+    show(&format!(
+        "tickets {ta} and {tb}, with the second wait held: A {a_held:?}, B {b_held:?}; the hook called {} times",
+        calls.load(SeqCst)
+    ));
+    origins.release(ea).unwrap_or_else(|u| panic!("{u}"));
+    origins.release(eb).unwrap_or_else(|u| panic!("{u}"));
+    assert!(
+        matches!(a_held, Disarm::Failed(libc::EIO)),
+        "the disarm whose wait failed: {a_held:?}"
+    );
+    assert_eq!(
+        b_held,
+        Disarm::Waiting,
+        "a disarm asked after the failed wait read its failure before its own wait ran"
+    );
 }
 
 /// The disarm's order (bn-36lh, finding 1 of its independent review): it

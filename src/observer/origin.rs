@@ -578,8 +578,10 @@ pub enum Disarm {
     Done,
     /// Not yet.
     Waiting,
-    /// The last wait failed, with this error number; the waiter tries
-    /// again ([`WAIT_RETRY`]).
+    /// The last wait, which served this ticket, failed with this error
+    /// number; the waiter tries again ([`WAIT_RETRY`]). A ticket asked after
+    /// that wait began reads [`Disarm::Waiting`] until a wait that serves it
+    /// returns or fails (bn-1614).
     Failed(i32),
 }
 
@@ -588,6 +590,14 @@ type Fault = Box<dyn Fn() -> bool + Send + Sync>;
 /// A test seam of the waiter, run after each wait that returned.
 type Seam = Box<dyn FnMut() + Send>;
 
+impl WaitState {
+    /// The error of the last wait, when it served `ticket`.
+    fn failed_for(&self, ticket: u64) -> Option<i32> {
+        self.failed
+            .and_then(|(e, upto)| (ticket <= upto).then_some(e))
+    }
+}
+
 /// What the waiter has been asked and has done. Tickets are numbered from
 /// 1: a disarm takes `asked + 1` once its clear is made, and is done once
 /// `done` reaches it.
@@ -595,8 +605,11 @@ type Seam = Box<dyn FnMut() + Send>;
 struct WaitState {
     asked: u64,
     done: u64,
-    /// The last wait's error number, cleared by a wait that returns.
-    failed: Option<i32>,
+    /// The last wait's error number and the last ticket it served (the
+    /// `asked` it began with), cleared by a wait that returns: a ticket
+    /// above it was asked after that wait began, so the failure is not its
+    /// own (bn-1614).
+    failed: Option<(i32, u64)>,
     started: bool,
     closing: bool,
 }
@@ -620,6 +633,7 @@ struct Waiter {
     state: Mutex<WaitState>,
     cv: Condvar,
     fault: Mutex<Option<Fault>>,
+    spawn_fault: Mutex<Option<Fault>>,
     seam: Mutex<Option<Seam>>,
 }
 
@@ -642,6 +656,15 @@ impl Waiter {
     fn ask(self: &Arc<Self>) -> io::Result<u64> {
         let mut s = self.state();
         if !s.started {
+            let refused = self
+                .spawn_fault
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(|f| f());
+            if refused {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+            }
             let w = Arc::clone(self);
             std::thread::Builder::new()
                 .name("pp-disarm-wait".to_owned())
@@ -659,7 +682,7 @@ impl Waiter {
         let s = self.state();
         if s.done >= ticket {
             Disarm::Done
-        } else if let Some(e) = s.failed {
+        } else if let Some(e) = s.failed_for(ticket) {
             Disarm::Failed(e)
         } else {
             Disarm::Waiting
@@ -673,7 +696,7 @@ impl Waiter {
             if s.done >= ticket {
                 return Ok(());
             }
-            if let Some(e) = s.failed {
+            if let Some(e) = s.failed_for(ticket) {
                 return Err(io::Error::from_raw_os_error(e));
             }
             s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
@@ -719,7 +742,7 @@ impl Waiter {
                     s.done = s.done.max(target);
                     s.failed = None;
                 }
-                Err(e) => s.failed = Some(e.raw_os_error().unwrap_or(libc::EIO)),
+                Err(e) => s.failed = Some((e.raw_os_error().unwrap_or(libc::EIO), target)),
             }
             let failed = s.failed.is_some();
             drop(s);
@@ -848,6 +871,7 @@ impl Origins {
             state: Mutex::new(WaitState::default()),
             cv: Condvar::new(),
             fault: Mutex::new(None),
+            spawn_fault: Mutex::new(None),
             seam: Mutex::new(None),
         });
         let runs = match sensor.ebpf().map("runs") {
@@ -1168,6 +1192,18 @@ impl Origins {
         *self
             .waiter
             .fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fault;
+    }
+
+    /// A test hook (bn-1614): while `fault` returns true, the waiter's
+    /// thread is not made, and the ask fails with `EAGAIN`, as when
+    /// `pthread_create` fails; the next ask tries again. `None` removes it.
+    #[doc(hidden)]
+    pub fn fault_waiter_spawns(&self, fault: Option<Box<dyn Fn() -> bool + Send + Sync>>) {
+        *self
+            .waiter
+            .spawn_fault
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = fault;
     }

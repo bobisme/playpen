@@ -134,7 +134,7 @@ const EPERM: i32 = libc::EPERM;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 28] = [
+const CASES: [(&str, Case); 29] = [
     ("clean_only_permitted_effects_read_clean", clean_case),
     (
         "file_write_widened_is_violated_responded_and_killed",
@@ -211,6 +211,10 @@ const CASES: [(&str, Case); 28] = [
         "a_disarm_that_keeps_failing_holds_its_slot_says_so_and_ends_once_it_clears",
         failing_disarm,
     ),
+    (
+        "a_disarm_whose_waiter_cannot_be_made_holds_its_slot_says_so_and_ends_once_it_can",
+        unspawned_waiter,
+    ),
 ];
 
 fn main() {
@@ -279,8 +283,10 @@ fn main() {
 /// `--planted-service noguard CONFIG`: the service with the test sensor
 /// whose guard refuses nothing (the cgroup widening); never returns.
 /// `--planted-service hooked CONFIG`: the same, whose enrollment handle's
-/// waits for a disarm fail while the test sensor's `tcfg[T_DISARM_FAULT]`
-/// is nonzero (bn-36lh; `Origins::fault_disarm_waits`).
+/// waits for a disarm fail while bit 0 of the test sensor's
+/// `tcfg[T_DISARM_FAULT]` is set (bn-36lh; `Origins::fault_disarm_waits`),
+/// and whose waiter's thread is not made while bit 1 is (bn-1614;
+/// `Origins::fault_waiter_spawns`).
 fn planted_service(args: &[String]) -> ! {
     let (Some(mode @ ("noguard" | "hooked")), Some(config)) =
         (args.get(1).map(String::as_str), args.get(2))
@@ -304,18 +310,22 @@ fn planted_service(args: &[String]) -> ! {
             }
             _ => panic!("the test sensor's tcfg"),
         };
-        let tcfg = std::sync::Mutex::new(
+        let tcfg = std::sync::Arc::new(std::sync::Mutex::new(
             Array::<MapData, u64>::try_from(aya::maps::Map::Array(
                 MapData::from_fd(fd).expect("tcfg's map"),
             ))
             .expect("tcfg"),
-        );
-        origins.fault_disarm_waits(Some(Box::new(move || {
-            tcfg.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&T_DISARM_FAULT, 0)
-                .is_ok_and(|v| v != 0)
-        })));
+        ));
+        let bit = |tcfg: std::sync::Arc<std::sync::Mutex<Array<MapData, u64>>>, bit: u64| {
+            Box::new(move || {
+                tcfg.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&T_DISARM_FAULT, 0)
+                    .is_ok_and(|v| v & bit != 0)
+            })
+        };
+        origins.fault_disarm_waits(Some(bit(std::sync::Arc::clone(&tcfg), FAULT_WAITS)));
+        origins.fault_waiter_spawns(Some(bit(tcfg, FAULT_SPAWNS)));
     };
     std::process::exit(playpen::observer::service::serve_planted_hooked(
         Path::new(config),
@@ -331,6 +341,10 @@ const T_HELPER_GO: u32 = 9;
 const T_HELPER_HELD: u32 = 10;
 const T_ANY_HOLD: u32 = 15;
 const T_DISARM_FAULT: u32 = 16;
+/// `tcfg[T_DISARM_FAULT]`'s bits: the hooked service's waits fail.
+const FAULT_WAITS: u64 = 1;
+/// The hooked service's waiter's thread is not made (bn-1614).
+const FAULT_SPAWNS: u64 = 2;
 
 /// The planted service's pinned `tcfg`.
 fn tcfg() -> Array<MapData, u64> {
@@ -4014,8 +4028,11 @@ fn blocked_signals(svc: &Svc) -> Vec<(String, String)> {
 
 /// How long an admission may take while another operator's refused
 /// broker's disarm waits for a held program (bn-36lh): an admission here
-/// takes tens of milliseconds, and the held program holds for about 2 s.
-const ADMIT_BOUND: Duration = Duration::from_millis(500);
+/// takes tens of milliseconds (29 ms in bn-36lh's review), and the held
+/// program holds for about 2 s; the wait under the mutex took 1.74 s when
+/// planted. 1 s leaves about 35 times the measured admission for a loaded
+/// host (bn-1614; it was 500 ms).
+const ADMIT_BOUND: Duration = Duration::from_secs(1);
 
 /// bn-36lh, finding 2 of its independent review: a refused registration's
 /// disarm waits for every program in flight when it began, and a program
@@ -4136,15 +4153,34 @@ fn slow_disarm() {
 /// Once the fault is cleared the waiter's next wait returns, the log says
 /// `HELPER-DISARM-DONE`, the run is released, and the next run launched
 /// takes its slot.
-#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
 fn failing_disarm() {
-    let s = Setup::new("faildis");
+    disarm_failing("faildis", FAULT_WAITS, "Input/output-error");
+}
+
+/// bn-1614 (finding 3 of bn-36lh's round-2 review): the same, with the
+/// waiter's thread not made (bit 1 of `tcfg[T_DISARM_FAULT]`): the
+/// refusal's disarm cannot ask for its wait, so its run is kept with no
+/// ticket and its start tried again each turn. The status log says
+/// `HELPER-DISARM-FAIL` once with the error (`EAGAIN`), a run launched then
+/// takes another slot; once the thread can be made, the start's next try
+/// makes it, the wait returns, `HELPER-DISARM-DONE` is said, and the next
+/// run takes the slot.
+fn unspawned_waiter() {
+    disarm_failing("nowaiter", FAULT_SPAWNS, "Resource-temporarily-unavailable");
+}
+
+/// [`failing_disarm`] and [`unspawned_waiter`]: the hooked service with
+/// `fault` set in `tcfg[T_DISARM_FAULT]` until the refused run has failed
+/// for 800 ms; its FAIL line names `error`.
+#[allow(clippy::too_many_lines, reason = "one scenario, step by step")]
+fn disarm_failing(name: &str, fault: u64, error: &str) {
+    let s = Setup::new(name);
     let _svc = start_as(&s, Some("hooked"));
     let _rcv = Receivers::new();
-    let fr = Fx::new("faildis");
-    let fb = Fx::new("faildisb");
-    let fc = Fx::new("faildisc");
-    tcfg_set(T_DISARM_FAULT, 1);
+    let fr = Fx::new(name);
+    let fb = Fx::new(&format!("{name}b"));
+    let fc = Fx::new(&format!("{name}c"));
+    tcfg_set(T_DISARM_FAULT, fault);
     let (root_r, _go_r) = fork_root(&fr, Act::Quiet, Widen::None);
     let root_fd_r = pidfd_open(root_r);
     let root_pidfs = pidfs_of(&root_fd_r);
@@ -4185,7 +4221,10 @@ fn failing_disarm() {
     show(&format!("the refused broker {stale_end:?}"));
     let named = format!("slot={} root_pidfs={root_pidfs} ", admission::FIRST_SLOT);
     assert!(
-        failed.len() == 1 && failed[0].contains(&named) && failed[0].contains(" error="),
+        failed.len() == 1
+            && failed[0].contains(&named)
+            && failed[0].contains(" error=")
+            && failed[0].contains(error),
         "HELPER-DISARM-FAIL once for the refused run: {failed:?}"
     );
     assert_ne!(
