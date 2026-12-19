@@ -113,6 +113,12 @@ const CASE_LIMIT: Duration = Duration::from_secs(600);
 /// make cases fail.
 const PLANT_HANG: &str = "OBSERVED_QUALIFY_PLANT_HANG_IN_STANDIN";
 
+/// Test-only (`guest_qualify`'s plant of qualify killed while a case has
+/// the unit frozen, bn-3fmi): with it set, a case that freezes the unit
+/// hangs once it is frozen, and a case's limit is [`PLANT_HANG`]'s or
+/// [`CASE_LIMIT`]. It can only make cases fail.
+const PLANT_HANG_FROZEN: &str = "OBSERVED_QUALIFY_PLANT_HANG_FROZEN";
+
 /// Test-only (`guest_qualify`'s forged-report plant): with it set to an
 /// address and port, the IPv4 UDP case's runs send there, to another
 /// unapproved address than the case's. It can only make the case fail.
@@ -4253,6 +4259,11 @@ fn freeze(cg: &Path) -> Thaw {
     {
         assert!(Instant::now() < end, "the service did not freeze");
         std::thread::sleep(Duration::from_millis(5));
+    }
+    if std::env::var_os(PLANT_HANG_FROZEN).is_some() {
+        println!("plant: hanging with {UNIT} frozen");
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_secs(3600));
     }
     Thaw(cg.to_path_buf())
 }

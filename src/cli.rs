@@ -140,7 +140,9 @@ enum Cmd {
         tests: Option<PathBuf>,
         /// With --profile observed-native, as root: put the host back as an
         /// interrupted qualification found it, from its pending-restore
-        /// record, and remove the record once nothing differs.
+        /// record, and remove the record once nothing qualify changed
+        /// differs; a service that then does not start is reported (exit 1)
+        /// and does not keep the record.
         #[arg(long, requires = "profile", conflicts_with_all = ["list", "source", "bones", "tests"])]
         restore: bool,
     },
@@ -783,9 +785,12 @@ fn qualify_restore(profile: Option<crate::qualification::Profile>, format: Forma
     if !nix::unistd::geteuid().is_root() {
         return discovery::error(format, "invalid-request", "--restore runs as root", 2);
     }
-    let (code, said) = crate::qualification::pending::restore_command();
+    let (code, said, outcome) = crate::qualification::pending::restore_command();
     if format == Format::Json {
-        outln!("{}", serde_json::json!({"ok": code == 0, "said": said}));
+        outln!(
+            "{}",
+            serde_json::json!({"ok": code == 0, "record": outcome.record(), "said": said})
+        );
     } else {
         outln!("{said}");
     }

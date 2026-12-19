@@ -945,26 +945,23 @@ fn finish_suite(
     lock: super::pending::Lock,
     advice: &mut Vec<Value>,
 ) {
-    let put_back = super::pending::restore(record, true);
+    let restored = super::pending::restore_tried(record, true);
+    let put_back = restored.said;
     if !put_back.is_empty() {
         sayln!("qualify put back at the end: {}", put_back.join("; "));
     }
-    let left = super::pending::differs(record, true);
-    let kept = if left.is_empty() {
-        super::pending::end(record, lock).err()
-    } else {
-        Some(format!("not as found: {}", left.join("; ")))
-    };
-    if let Some(why) = kept {
-        push_advice(
+    // The record goes once nothing qualify changed differs, also when the
+    // unit did not start again, which is said (bn-3fmi).
+    match super::pending::settle(record, lock, true, restored.start_ran) {
+        (super::pending::Outcome::AsFound | super::pending::Outcome::None, _) => {}
+        (super::pending::Outcome::UnitDown, said) => {
+            push_advice(advice, "not-restored", &said);
+        }
+        (super::pending::Outcome::Kept, why) => push_advice(
             advice,
             "not-restored",
-            &format!(
-                "{why}; the record {} is kept: run `{}` as root",
-                super::pending::RECORD,
-                super::pending::RESTORE_COMMAND
-            ),
-        );
+            &format!("{why}; the record {} is kept", super::pending::RECORD),
+        ),
     }
 }
 

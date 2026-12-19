@@ -31,6 +31,10 @@
 //!   counts); a case left out of the suite's run (not run), the cases run
 //!   without `--include-ignored` (ignored), and a case reported failed;
 //!   and the service stopped.
+//! - Qualify killed with its suite (bn-3fmi): with the unit frozen, the
+//!   restore thaws it; with the unit stopped and then unable to start, the
+//!   restore puts back what qualify changed, removes the record and says
+//!   so, and install and uninstall are no longer refused.
 //!
 //! The service must start single-threaded and the parties are forked, so
 //! this target has no libtest harness, as `guest_lifecycle`.
@@ -94,7 +98,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 20] = [
+const CASES: [(&str, Case); 23] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -168,6 +172,19 @@ const CASES: [(&str, Case); 20] = [
     (
         "plant_qualify_killed_with_its_suite_leaves_a_record_that_refuses_until_restored",
         qualify_killed,
+    ),
+    (
+        "plant_qualify_killed_with_the_service_frozen_is_thawed_by_the_restore",
+        qualify_killed_frozen,
+    ),
+    (
+        "plant_a_restore_that_did_not_try_the_start_keeps_the_record",
+        qualify_killed_show_fails_once,
+    ),
+    // Last: it uninstalls the service and installs it again.
+    (
+        "plant_qualify_killed_and_a_service_that_will_not_start_the_restore_still_ends",
+        qualify_killed_no_start,
     ),
 ];
 
@@ -1087,14 +1104,46 @@ fn forged_report() {
 /// suite and its case) killed with SIGKILL, and qualify too when
 /// `kill_qualify`. What qualify printed, if it ended on its own.
 fn killed_mid_case(name: &str, kill_qualify: bool) -> (Vec<u8>, Option<(i32, Value)>) {
-    let case = "adm01_a_service_uid_that_is_the_command_s_is_refused_before_release";
+    let config = std::fs::read(playpen::observer::service::CONFIG).expect("the configuration");
+    let changed = move || {
+        !systemctl(&["is-active", "--quiet", UNIT]).status.success()
+            && std::fs::read(playpen::observer::service::CONFIG).ok() != Some(config.clone())
+    };
+    killed_in(
+        name,
+        "adm01_a_service_uid_that_is_the_command_s_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_IN_STANDIN=900",
+        &changed,
+        kill_qualify,
+    )
+}
+
+/// Whether the unit's cgroup reads frozen.
+fn unit_frozen() -> bool {
+    let rel = String::from_utf8_lossy(
+        &systemctl(&["show", "-p", "ControlGroup", "--value", UNIT]).stdout,
+    )
+    .trim()
+    .to_owned();
+    rel.starts_with('/')
+        && std::fs::read_to_string(format!("/sys/fs/cgroup{rel}/cgroup.events"))
+            .is_ok_and(|e| e.lines().any(|l| l == "frozen 1"))
+}
+
+/// As [`killed_mid_case`], for `case` run with the suite's test-only
+/// `knob` (`NAME=VALUE`), killed once `hung` holds.
+fn killed_in(
+    name: &str,
+    case: &str,
+    knob: &str,
+    hung: &dyn Fn() -> bool,
+    kill_qualify: bool,
+) -> (Vec<u8>, Option<(i32, Value)>) {
     let config = std::fs::read(playpen::observer::service::CONFIG).expect("the configuration");
     let dir = wrapper(
         name,
         &[case],
-        &format!(
-            "if [ \"${{@: -1}}\" = {case} ]; then export OBSERVED_QUALIFY_PLANT_HANG_IN_STANDIN=900; fi\nexec \"$SUITE\" \"$@\""
-        ),
+        &format!("if [ \"${{@: -1}}\" = {case} ]; then export {knob}; fi\nexec \"$SUITE\" \"$@\""),
     );
     let mut q = Command::new(BIN)
         .args([
@@ -1111,13 +1160,10 @@ fn killed_mid_case(name: &str, kill_qualify: bool) -> (Vec<u8>, Option<(i32, Val
         .stderr(Stdio::piped())
         .spawn()
         .expect("qualify");
-    // The hang: the unit stopped and the configuration rewritten.
+    // The hang.
     let end = std::time::Instant::now() + Duration::from_secs(600);
     loop {
-        let stopped = !systemctl(&["is-active", "--quiet", UNIT]).status.success();
-        let changed =
-            std::fs::read(playpen::observer::service::CONFIG).ok() != Some(config.clone());
-        if stopped && changed {
+        if hung() {
             break;
         }
         assert!(
@@ -1589,6 +1635,414 @@ fn qualify_killed() {
     );
     let (code, said) = run(&["observer", "status"]);
     assert_eq!(code, 0, "{said}");
+}
+
+/// `playpen ARGS`, stdin closed: its exit code and what it printed, shown.
+fn playpen(args: &[&str]) -> (i32, String) {
+    let out = Command::new(BIN)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("playpen");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    show(&format!("playpen {args:?}: {:?}: {said}", out.status));
+    (out.status.code().unwrap_or(-1), said)
+}
+
+/// `playpen ARGS` in a mount namespace of its own where
+/// `/usr/bin/systemctl` is a script that fails, as when systemd's bus is
+/// down: its exit code and what it printed, shown.
+fn without_systemctl(args: &[&str]) -> (i32, String) {
+    with_systemctl(
+        "#!/usr/bin/bash\necho 'Failed to connect to bus: the test' >&2\nexit 1\n",
+        args,
+    )
+}
+
+/// Where [`show_fails_once`]'s script counts the `show` calls.
+const SHOW_COUNT: &str = "/usr/local/libexec/qualify-show-count";
+
+/// `playpen ARGS` with a `systemctl` that fails only its `n`th `show` call
+/// (as a transient bus error would) and is otherwise the real one: its
+/// exit code, what it printed, and how many `show` calls it saw.
+fn show_fails_once(n: u32, args: &[&str]) -> (i32, String, u32) {
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let _ = std::fs::remove_file(SHOW_COUNT);
+    let (code, said) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\nif [ \"$1\" = show ]; then\n  n=0\n  [ -e {SHOW_COUNT} ] && read -r n < {SHOW_COUNT}\n  n=$((n + 1))\n  echo \"$n\" > {SHOW_COUNT}\n  if [ \"$n\" = {n} ]; then echo 'Failed to connect to bus: the test' >&2; exit 1; fi\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        args,
+    );
+    let seen = std::fs::read_to_string(SHOW_COUNT)
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0);
+    (code, said, seen)
+}
+
+/// `playpen ARGS` with a `systemctl` whose `start` fails without reaching
+/// systemd (as with its bus down) and which is otherwise the real one: its
+/// exit code and what it printed.
+fn start_fails(args: &[&str]) -> (i32, String) {
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\nif [ \"$1\" = start ]; then echo 'Failed to connect to bus: the test' >&2; exit 1; fi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        args,
+    )
+}
+
+/// `playpen ARGS` with a `systemctl` whose `start` fails without reaching
+/// systemd and whose second `show` (the restore's read before its start)
+/// exits 0 without its `InactiveExitTimestampMonotonic` line; otherwise
+/// the real one (review cr-1qsxld th-2rjclv): its exit code and what it
+/// printed, and how many `show` calls it saw.
+fn start_fails_unstamped(args: &[&str]) -> (i32, String, u32) {
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let _ = std::fs::remove_file(SHOW_COUNT);
+    let (code, said) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\nif [ \"$1\" = start ]; then echo 'Failed to connect to bus: the test' >&2; exit 1; fi\nif [ \"$1\" = show ]; then\n  n=0\n  [ -e {SHOW_COUNT} ] && read -r n < {SHOW_COUNT}\n  n=$((n + 1))\n  echo \"$n\" > {SHOW_COUNT}\n  if [ \"$n\" = 2 ]; then\n    (exec -a systemctl {real} \"$@\") | while IFS= read -r l; do case $l in InactiveExitTimestampMonotonic=*) ;; *) printf '%s\\n' \"$l\" ;; esac; done\n    exit \"${{PIPESTATUS[0]}}\"\n  fi\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        args,
+    );
+    let seen = std::fs::read_to_string(SHOW_COUNT)
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0);
+    (code, said, seen)
+}
+
+/// `playpen ARGS` in a mount namespace of its own where
+/// `/usr/bin/systemctl` is the script `body`: its exit code and what it
+/// printed, shown.
+fn with_systemctl(body: &str, args: &[&str]) -> (i32, String) {
+    let script = "/usr/local/libexec/qualify-test-systemctl";
+    write(script, body);
+    std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let src = std::ffi::CString::new(script).expect("path");
+    // SAFETY: pre_exec runs unshare and mount with NUL-terminated strings
+    // made before the fork.
+    let out = unsafe {
+        Command::new(BIN)
+            .args(args)
+            .stdin(Stdio::null())
+            .pre_exec(move || {
+                if libc::unshare(libc::CLONE_NEWNS) != 0
+                    || libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) != 0
+                    || libc::mount(
+                        src.as_ptr(),
+                        c"/usr/bin/systemctl".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .output()
+    }
+    .expect("playpen without systemctl");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    show(&format!(
+        "with systemctl failing, playpen {args:?}: {:?}: {said}",
+        out.status
+    ));
+    (out.status.code().unwrap_or(-1), said)
+}
+
+/// Qualify and its suite killed while the obs07 case has the unit's
+/// cgroup frozen (the suite's test-only hang after its freeze), so
+/// nothing of the suite's thaws it: the restore does, and then removes
+/// the record (independent review V3 of bn-2rlo; bn-3fmi).
+fn qualify_killed_frozen() {
+    use playpen::qualification::pending::RECORD;
+    let (config, _) = killed_in(
+        "qualify-killed-frozen",
+        "obs07_a_ring_overflow_while_the_service_is_frozen_reads_incomplete",
+        "OBSERVED_QUALIFY_PLANT_HANG_FROZEN=1",
+        &unit_frozen,
+        true,
+    );
+    let frozen = unit_frozen();
+    let kept = std::path::Path::new(RECORD).exists();
+    // First with systemctl failing (as with its bus down): the unit's state
+    // is not known, so the restore keeps the record and leaves the unit as
+    // it is (review cr-1qsxld th-18h0z0).
+    let (blind_code, blind_said) = without_systemctl(&[
+        "--format",
+        "json",
+        "qualify",
+        "--profile",
+        "observed-native",
+        "--restore",
+    ]);
+    let blind_kept = std::path::Path::new(RECORD).exists();
+    let blind_frozen = unit_frozen();
+    let (code, said) = playpen(&["qualify", "--profile", "observed-native", "--restore"]);
+    let thawed = !unit_frozen();
+    let removed = !std::path::Path::new(RECORD).exists();
+    if !thawed {
+        // Leave the guest usable for the cases after this one.
+        let rel = String::from_utf8_lossy(
+            &systemctl(&["show", "-p", "ControlGroup", "--value", UNIT]).stdout,
+        )
+        .trim()
+        .to_owned();
+        let _ = std::fs::write(format!("/sys/fs/cgroup{rel}/cgroup.freeze"), "0");
+    }
+    assert!(frozen, "the unit was not left frozen by the killed suite");
+    assert!(kept, "no record after qualify was killed");
+    assert_eq!(blind_code, 1, "{blind_said}");
+    assert!(
+        blind_said.contains("\"record\":\"kept\"") && blind_said.contains("could not be read"),
+        "{blind_said}"
+    );
+    assert!(
+        blind_kept,
+        "the restore removed the record with the unit's state unknown: {blind_said}"
+    );
+    assert!(
+        blind_frozen,
+        "the restore with systemctl failing changed the unit's freeze: {blind_said}"
+    );
+    assert_eq!(code, 0, "{said}");
+    assert!(
+        said.contains(&format!("put back {UNIT}'s cgroup.freeze 0")),
+        "{said}"
+    );
+    assert!(thawed, "the restore left {UNIT} frozen: {said}");
+    assert!(removed, "the record was kept: {said}");
+    as_found(&config);
+}
+
+/// Qualify and its suite killed with the unit stopped and the
+/// configuration rewritten; then a restore whose second `systemctl show`
+/// (the one that decides the start) fails once, as a transient bus error
+/// would, so it does not try the start, and whose later reads succeed and
+/// say the unit is inactive: the record is kept, since systemd ran no
+/// start of the unit (review cr-1qsxld th-3qctbt); before it, a restore
+/// whose `systemctl start` alone fails without reaching systemd keeps it
+/// too (th-13smje); the next plain restore starts the unit and removes
+/// the record.
+fn qualify_killed_show_fails_once() {
+    use playpen::qualification::pending::RECORD;
+    let (config, _) = killed_mid_case("qualify-killed-show-once", true);
+    assert!(
+        std::path::Path::new(RECORD).exists(),
+        "no record after qualify was killed"
+    );
+    let json_restore = [
+        "--format",
+        "json",
+        "qualify",
+        "--profile",
+        "observed-native",
+        "--restore",
+    ];
+    // The start alone failing before it reaches systemd, the reads after it
+    // succeeding (review cr-1qsxld th-13smje).
+    let (start_code, start_said) = start_fails(&json_restore);
+    let start_kept = std::path::Path::new(RECORD).exists();
+    let start_active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    // The same with the read before the start giving no timestamp (review
+    // cr-1qsxld th-2rjclv).
+    let (stamp_code, stamp_said, stamp_seen) = start_fails_unstamped(&json_restore);
+    let stamp_kept = std::path::Path::new(RECORD).exists();
+    let stamp_active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let (code, said, seen) = show_fails_once(
+        2,
+        &[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--restore",
+        ],
+    );
+    let kept = std::path::Path::new(RECORD).exists();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let (again, again_said) = playpen(&["qualify", "--profile", "observed-native", "--restore"]);
+    assert_eq!(start_code, 1, "{start_said}");
+    assert!(
+        start_said.contains("\"record\":\"kept\"")
+            && start_said.contains("no sign that systemd ran a start"),
+        "{start_said}"
+    );
+    assert!(
+        start_kept,
+        "the restore removed the record with its start not reaching systemd: {start_said}"
+    );
+    assert!(
+        !start_active,
+        "the unit was started with systemctl start failing"
+    );
+    assert!(
+        stamp_seen >= 3,
+        "the unstamped restore made {stamp_seen} show calls: {stamp_said}"
+    );
+    assert_eq!(stamp_code, 1, "{stamp_said}");
+    assert!(
+        stamp_said.contains("\"record\":\"kept\"")
+            && stamp_said.contains("no sign that systemd ran a start"),
+        "{stamp_said}"
+    );
+    assert!(
+        stamp_kept,
+        "the restore removed the record with no timestamp before its failed start: {stamp_said}"
+    );
+    assert!(
+        !stamp_active,
+        "the unit was started with systemctl start failing"
+    );
+    assert!(
+        seen >= 3,
+        "the restore made {seen} show calls, not 3 or more: {said}"
+    );
+    assert!(
+        !active,
+        "the unit was started with the start decision's read failing"
+    );
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        said.contains("\"record\":\"kept\"") && said.contains("no sign that systemd ran a start"),
+        "{said}"
+    );
+    assert!(
+        kept,
+        "the restore removed the record with no start tried: {said}"
+    );
+    assert_eq!(again, 0, "{again_said}");
+    assert!(
+        again_said.contains(&format!("started {UNIT}")),
+        "{again_said}"
+    );
+    assert!(!std::path::Path::new(RECORD).exists(), "{again_said}");
+    as_found(&config);
+}
+
+/// Where the operator's drop-in that keeps the unit from starting goes.
+const BROKEN_DROPIN: &str = "/etc/systemd/system/playpen-observer.service.d/zz-bn-3fmi.conf";
+
+/// Qualify and its suite killed with the unit stopped and the
+/// configuration rewritten, and then the unit made unable to start (a
+/// drop-in of the operator's whose `ExecStartPre` fails), as a broken
+/// configuration, binary or kernel would: the restore puts back all that
+/// qualify changed, says the unit did not start and how to start it,
+/// removes the record and exits 1; `observer install` and `uninstall` are
+/// then not refused for the record, so the operator's tools to fix the
+/// service work (independent review V2 of bn-2rlo; bn-3fmi). Before, the
+/// restore kept the record for the stopped unit, and install and
+/// uninstall stayed refused naming only the restore.
+fn qualify_killed_no_start() {
+    use playpen::qualification::pending::RECORD;
+    let (config, _) = killed_mid_case("qualify-killed-no-start", true);
+    assert!(
+        std::path::Path::new(RECORD).exists(),
+        "no record after qualify was killed"
+    );
+    std::fs::create_dir_all(
+        std::path::Path::new(BROKEN_DROPIN)
+            .parent()
+            .expect("a parent"),
+    )
+    .expect("mkdir the drop-in directory");
+    write(
+        BROKEN_DROPIN,
+        "[Service]\nExecStartPre=/usr/bin/bash -c \"exit 1\"\n",
+    );
+    let reload = systemctl(&["daemon-reload"]);
+    assert!(reload.status.success(), "daemon-reload");
+    let (restore, restored) = playpen(&[
+        "--format",
+        "json",
+        "qualify",
+        "--profile",
+        "observed-native",
+        "--restore",
+    ]);
+    let record_after = std::path::Path::new(RECORD).exists();
+    let config_after = std::fs::read(playpen::observer::service::CONFIG).ok();
+    let left = playpen::qualification::pending::prefixed();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let (status_code, status) = playpen(&["observer", "status"]);
+    let op = OPERATOR.to_string();
+    let (install_code, installed) = playpen(&["observer", "install", "--operator", &op]);
+    let (uninstall_code, uninstalled) = playpen(&["observer", "uninstall"]);
+    // The operator's fix: the drop-in removed, the service installed again.
+    let _ = std::fs::remove_file(BROKEN_DROPIN);
+    let _ = systemctl(&["daemon-reload"]);
+    let gate = |said: &str| {
+        said.contains("did not finish")
+            || said.contains(playpen::qualification::pending::RESTORE_COMMAND)
+    };
+    if !record_after {
+        install();
+    }
+    assert_eq!(restore, 1, "{restored}");
+    let v: Value = serde_json::from_str(restored.lines().next().unwrap_or_default())
+        .unwrap_or_else(|e| panic!("the restore's JSON: {e}: {restored}"));
+    let said = v["said"].as_str().unwrap_or_default();
+    assert_eq!(v["record"], "removed", "{restored}");
+    assert!(!record_after, "the record was kept: {restored}");
+    assert!(!active, "the unit started with the drop-in");
+    for want in [
+        "put back /etc/playpen/observer.conf",
+        "did not start",
+        "systemctl start playpen-observer.service",
+        &format!("removed {RECORD}"),
+    ] {
+        assert!(
+            said.contains(want),
+            "the restore does not say {want:?}: {said}"
+        );
+    }
+    assert_eq!(
+        config_after.as_deref(),
+        Some(&config[..]),
+        "the configuration was not put back"
+    );
+    assert!(left.is_empty(), "left: {left:?}");
+    assert_eq!(status_code, 0, "status still reports the record: {status}");
+    assert!(
+        status.contains("no pending-restore record"),
+        "status still reports the record: {status}"
+    );
+    assert!(
+        !gate(&installed),
+        "install refused for the record: {installed}"
+    );
+    assert!(
+        !gate(&uninstalled),
+        "uninstall refused for the record: {uninstalled}"
+    );
+    show(&format!(
+        "install with the drop-in exited {install_code}; uninstall exited {uninstall_code}"
+    ));
+    assert_eq!(uninstall_code, 0, "{uninstalled}");
+    as_found(&config);
 }
 
 /// One case's launches mark another build of the suite than qualify's (the
