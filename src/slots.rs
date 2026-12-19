@@ -1222,6 +1222,7 @@ fn sweep_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forked_tests::unlock;
 
     /// A reading of `/proc` already made: `procs`.
     fn read(procs: Processes) -> OnDemand<'static> {
@@ -1232,14 +1233,17 @@ mod tests {
     }
 
     /// Marks slot `uid` busy for `runs` by launcher `by`, then takes its
-    /// lock as another process would, and returns that lock.
+    /// lock as another process would, and returns that lock. A test that
+    /// lets that lock go, to stand for a run that ended, gives it back with
+    /// [`unlock`]: closing it alone would leave it with a child another
+    /// test thread forked meanwhile, until that child's exec (bn-kmq3).
     fn busy_and_locked(dir: &OwnedFd, slots: &Path, runs: &Path, uid: u32, by: Launcher) -> File {
         use std::os::fd::AsRawFd as _;
         let mut file = lock(dir, uid)
             .unwrap_or_else(|e| panic!("{e}"))
             .unwrap_or_else(|| panic!("the slot is locked"));
         put(&mut file, &busy(runs, by)).unwrap_or_else(|e| panic!("{e}"));
-        drop(file);
+        unlock(file);
         let other = File::open(slots.join(uid.to_string())).unwrap_or_else(|e| panic!("{e}"));
         // SAFETY: flock on a descriptor this test owns.
         assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
@@ -1289,7 +1293,7 @@ mod tests {
         let brief = busy_and_locked(&dir, &slots, &runs, dead, gone);
         let releaser = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            drop(brief);
+            unlock(brief);
         });
         let start = Instant::now();
         let mut swept = Swept::default();
@@ -1350,7 +1354,7 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"))
             .unwrap_or_else(|| panic!("the slot is locked"));
         set(&mut file, &State::Free).unwrap_or_else(|e| panic!("{e}"));
-        drop(file);
+        unlock(file);
         let (live, _) = ids(range, range, 1);
         let holder = busy_and_locked(&dir, &slots, &runs, live, me);
         let (dead, _) = ids(range, range, 3);
@@ -1361,10 +1365,14 @@ mod tests {
         let reader = || {
             calls.set(calls.get() + 1);
             let lock = File::open(slots.join(dead.to_string())).ok();
-            // SAFETY: flock on a descriptor this test owns; closing it
-            // releases.
-            unlocked.set(lock.map(|f| unsafe {
-                libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0
+            unlocked.set(lock.map(|f| {
+                // SAFETY: flock on a descriptor this test owns.
+                let took =
+                    unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+                if took {
+                    unlock(f);
+                }
+                took
             }));
             Processes::read()
         };
@@ -1386,7 +1394,7 @@ mod tests {
         assert_eq!(swept.held, [live], "{swept:?}");
         assert!(swept.freed.is_empty(), "{swept:?}");
         // Twin: a killed run's slot, its lock free and its file busy.
-        drop(busy_and_locked(&dir, &slots, &runs, dead, gone));
+        unlock(busy_and_locked(&dir, &slots, &runs, dead, gone));
         let mut swept = Swept::default();
         sweep_in(
             &mut OnDemand::new(&reader),
@@ -1427,7 +1435,7 @@ mod tests {
         // Dead, their locks free: one with a process left as its IDs, one
         // with nothing left. The third is held by a live launcher.
         for (uid, _) in [owning, empty] {
-            drop(busy_and_locked(&dir, &slots, &theirs, uid, gone));
+            unlock(busy_and_locked(&dir, &slots, &theirs, uid, gone));
         }
         let holder = busy_and_locked(&dir, &slots, &theirs, live.0, me);
         // Held for the whole sweep, its launcher gone: as another cleanup,

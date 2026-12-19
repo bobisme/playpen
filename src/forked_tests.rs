@@ -17,6 +17,16 @@ use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
+/// Gives back the `flock` `f` holds, then closes `f`, for a test that
+/// needs the lock free afterwards. A `flock` belongs to the open file
+/// description, which a child forked by another test thread shares until
+/// its `exec` closes it; closing `f` alone would leave the lock with that
+/// child for as long (bn-kmq3). `LOCK_UN` releases it whoever holds a copy.
+pub fn unlock(f: std::fs::File) {
+    f.unlock().unwrap_or_else(|e| panic!("unlock: {e}"));
+    drop(f);
+}
+
 /// Waits for `child` for at most `limit`, then kills and reaps it.
 pub fn wait_bounded(child: Pid, limit: Duration) -> Result<WaitStatus, String> {
     let end = Instant::now() + limit;

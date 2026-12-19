@@ -6,6 +6,7 @@ use std::os::unix::fs::DirBuilderExt as _;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
+use crate::forked_tests::unlock;
 
 /// Where the tests make their directories: `$TMPDIR`, else `target/tmp` of
 /// this tree (as `CARGO_TARGET_TMPDIR` is for integration tests), else
@@ -378,10 +379,15 @@ fn a_dropped_lock_is_released_while_a_copy_of_its_descriptor_lives() {
     let copy = held.file.try_clone().unwrap_or_else(|e| panic!("{e}"));
     assert!(other().try_lock().is_err(), "the run's lock was not taken");
     drop(held);
+    // Each probe that takes the lock gives it back by `unlock`: a child
+    // another test thread forks may hold a copy of the probe's descriptor
+    // (bn-kmq3).
+    let probe = other();
     assert!(
-        other().try_lock().is_ok(),
+        probe.try_lock().is_ok(),
         "the run's lock outlived its guard in a copy of the descriptor"
     );
+    unlock(probe);
     drop(copy);
     // An install's exclusive lock.
     let f = other();
@@ -389,10 +395,12 @@ fn a_dropped_lock_is_released_while_a_copy_of_its_descriptor_lives() {
     let excl = DirLock::held(f);
     let copy = excl.file.try_clone().unwrap_or_else(|e| panic!("{e}"));
     drop(excl);
+    let probe = other();
     assert!(
-        other().try_lock_shared().is_ok(),
+        probe.try_lock_shared().is_ok(),
         "the install's lock outlived its guard in a copy of the descriptor"
     );
+    unlock(probe);
     drop(copy);
     install_pins(&pins(), &t.cache(), &t.from()).unwrap_or_else(|e| panic!("{e}"));
     unchanged(&t);
@@ -460,7 +468,11 @@ fn the_holders_of_a_lock_are_named() {
     assert_eq!(lock_holders(&probe), vec![(me, false), (me, false)]);
     let d = describe_holders(&lock_holders(&probe));
     assert!(d.starts_with(&format!("PID {me} (")), "{d}");
-    drop((first, second));
+    // Unlocked, not only closed: a child another test thread forks keeps
+    // copies of these descriptors until its exec, and with them the locks
+    // (bn-kmq3).
+    unlock(first);
+    unlock(second);
     let excl = open();
     excl.try_lock().unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(lock_holders(&probe), vec![(me, true)]);
@@ -940,7 +952,10 @@ fn a_guard_dropped_outside_its_taker_leaves_the_lock() {
         ),
         "a guard dropped outside its taker released the lock"
     );
-    drop(copy);
+    // The taker lets go, by `unlock` as a `DirLock` does: closing the copy
+    // alone would leave the lock to a child another test thread forked
+    // meanwhile (bn-kmq3).
+    unlock(copy);
     assert!(other.try_lock_shared().is_ok());
 }
 
