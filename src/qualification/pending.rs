@@ -59,6 +59,16 @@ pub const RESTORE_COMMAND: &str = "playpen qualify --profile observed-native --r
 
 const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
+/// The format of [`CREATED`] this playpen writes and reads.
+///
+/// Its first line is `format 2` (bn-2mtc independent review V4). A list with no such line
+/// is of format 1 (identities only, and the lines of bn-2mtc), read the
+/// same. A list of a newer format is not acted on, and keeps the record
+/// ([`newer_format_in`]). Lines of a kind not known are otherwise ignored:
+/// a torn last line is one, and keeping the record for it would keep it
+/// for good.
+pub const LIST_FORMAT: u32 = 2;
+
 /// Where the suite keeps the time of its last start of the unit.
 ///
 /// Kept between the suite's processes (their starts are spaced by it),
@@ -93,6 +103,10 @@ pub struct Found {
     pub config: Option<Vec<u8>>,
     /// Its mode.
     pub config_mode: Option<u32>,
+    /// Its owner and group (bn-2mtc); `None` in a record made before
+    /// they were recorded, and then not compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_owner: Option<(u32, u32)>,
     /// The mode of its directory.
     pub dir_mode: Option<u32>,
     /// The unit cgroup's `cgroup.freeze`, when the unit had one.
@@ -186,11 +200,30 @@ fn create_record_in(dir: &Path, text: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot make {}: {e}", path.display()))
 }
 
+/// Writes `line` at the end of the list open in `f`, synced: after a
+/// newline when the list does not end in one, so that `line` is a line of
+/// its own after a torn last line (a writer killed or failing mid-append;
+/// bn-2mtc independent review V1).
+fn write_line(f: &mut std::fs::File, line: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt as _;
+    let len = f.metadata()?.len();
+    let mut last = [0_u8; 1];
+    let torn = len > 0 && f.read_at(&mut last, len - 1)? == 1 && last[0] != b'\n';
+    let text = if torn {
+        format!("\n{line}")
+    } else {
+        line.to_owned()
+    };
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
 /// Appends `path`'s identity to the list `list`, synced, if the list is
 /// there (it is while a qualification owns the record).
 fn note_in(list: &Path, path: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let open = std::fs::OpenOptions::new()
+        .read(true)
         .append(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(list);
@@ -200,9 +233,7 @@ fn note_in(list: &Path, path: &Path) -> Result<(), String> {
         Err(e) => return Err(format!("{}: {e}", list.display())),
     };
     let line = format!("{} {} {}\n", m.dev(), m.ino(), path.display());
-    f.write_all(line.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("{}: {e}", list.display()))
+    write_line(&mut f, &line).map_err(|e| format!("{}: {e}", list.display()))
 }
 
 /// Notes that this qualification (or its suite) made `path`, which it
@@ -215,10 +246,246 @@ pub fn note_created(path: &Path) -> Result<(), String> {
     note_in(Path::new(CREATED), path)
 }
 
+/// Appends `line` to the list `list`, synced, if the list is there.
+fn append_in(list: &Path, line: &str) -> Result<(), String> {
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(list);
+    let mut f = match open {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", list.display())),
+    };
+    write_line(&mut f, line).map_err(|e| format!("{}: {e}", list.display()))
+}
+
+/// Appends `line` to the list `list`, synced; the list must be there.
+fn append_strict(list: &Path, line: &str) -> Result<(), String> {
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(list)
+        .map_err(|e| format!("{}: {e}", list.display()))?;
+    write_line(&mut f, line).map_err(|e| format!("{}: {e}", list.display()))
+}
+
+/// Notes, durably and before the restore removes `path` at one of the
+/// service's paths, that it is about to, with the unit's
+/// `InactiveExitTimestampMonotonic` as read `before` (`-` when not known):
+/// `removing TS PATH` in the list `list`. Until a read after the removal
+/// ends it ([`check_no_start_between`]), it keeps the record while the unit
+/// is not read down ([`open_races_in`]), so a restore killed between, or
+/// one that could not note the outcome, leaves the record (review cr-2094eo
+/// th-v6tij4). When it cannot be noted (the list not there included),
+/// nothing is removed: said in `done`, and false.
+fn begin_removal(
+    list: &Path,
+    path: &Path,
+    before: Option<&UnitRead>,
+    done: &mut Vec<String>,
+) -> bool {
+    let ts = before
+        .and_then(|u| u.inactive_exit)
+        .map_or_else(|| "-".to_owned(), |t| t.to_string());
+    match append_strict(list, &format!("removing {ts} {}\n", path.display())) {
+        Ok(()) => true,
+        Err(e) => {
+            done.push(format!(
+                "left {}: could not note its removal first ({e})",
+                path.display()
+            ));
+            false
+        }
+    }
+}
+
+/// Removes `path` at one of the service's paths, for the suite.
+///
+/// For the suite's cleanup and its stand-ins (a socket, or with `dir` an
+/// empty directory), only as the restore does (review cr-2094eo
+/// th-10bk60): with the unit read
+/// `inactive` or `failed` first; while a record is there, noted durably
+/// before ([`begin_removal`]; refused when that cannot be); and checked by
+/// a read after ([`check_no_start_between`]), so that a start of another's
+/// in between keeps the record until the unit is restarted. A path that is
+/// not there is nothing to do. What was done, one line each.
+///
+/// # Errors
+/// When the unit is not read stopped, or the removal cannot be noted: then
+/// nothing is removed.
+pub fn remove_service_path(path: &Path, dir: bool) -> Result<Vec<String>, String> {
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(Vec::new());
+    }
+    let before = unit_read()
+        .filter(|u| matches!(u.state.as_str(), "inactive" | "failed"))
+        .ok_or_else(|| {
+            format!(
+                "left {}: {UNIT} is not read stopped, and the running service may hold it",
+                path.display()
+            )
+        })?;
+    let mut done = Vec::new();
+    let list = Path::new(CREATED);
+    let noted = Path::new(RECORD).exists();
+    if noted && !begin_removal(list, path, Some(&before), &mut done) {
+        return Err(done.join("; "));
+    }
+    let removed = if dir {
+        std::fs::remove_dir(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    done.push(match removed {
+        Ok(()) => format!("removed {}", path.display()),
+        Err(e) => format!("could not remove {}: {e}", path.display()),
+    });
+    if noted {
+        check_no_start_between(
+            list,
+            Some(&before),
+            unit_read().as_ref(),
+            &[path.to_path_buf()],
+            &mut done,
+        );
+    } else if !no_start_between(Some(&before), unit_read().as_ref()) {
+        done.push(format!(
+            "{UNIT} may have been started while {} was removed: restart it (`systemctl restart {UNIT}`)",
+            path.display()
+        ));
+    }
+    Ok(done)
+}
+
+/// Notes that the suite is about to make `path`, before it does.
+///
+/// For a stand-in's directory at one of the service's paths, which is not
+/// there now: in [`CREATED`] as `intent PATH`, while a qualification owns
+/// the record. Noted again by [`note_created`] once
+/// made; a qualify killed between the two leaves an intent no identity
+/// follows, which the restore removes before it starts the unit, or which
+/// keeps the record while the unit is down (review cr-2094eo th-255rbr).
+///
+/// # Errors
+/// When the list cannot be written.
+pub fn note_intent(path: &Path) -> Result<(), String> {
+    append_in(Path::new(CREATED), &format!("intent {}\n", path.display()))
+}
+
+/// The list `list` as text this playpen reads, or why it acts on none of
+/// it: the line that keeps the record (review cr-2094eo th-xxwsn0,
+/// th-15363o). Every reader of the list reads it through this.
+///
+/// - No list: empty (nothing was made).
+/// - A list that cannot be read: refused.
+/// - Its first line `format N`, read as bytes before any decoding: a
+///   number above [`LIST_FORMAT`] (or too large to read) is refused, and
+///   so is a format line whose rest is not a number. `format` with nothing
+///   after it is a torn first write, and reads as format 1, as no line.
+/// - Bytes that are not UTF-8: refused, except a character cut off at the
+///   very end, which only a torn last write leaves: the text before it is
+///   read, its torn line as any other ([`write_line`]).
+fn list_text(list: &Path) -> Result<String, String> {
+    let shown = list.display();
+    let bytes = match std::fs::read(list) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => {
+            return Err(format!(
+                "{shown} cannot be read ({e}): nothing was restored; run `{RESTORE_COMMAND}` again once it can be"
+            ));
+        }
+    };
+    let head = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
+    if let Some(rest) = head.strip_prefix(b"format ") {
+        let n = rest.trim_ascii();
+        if !n.is_empty() && n.iter().all(u8::is_ascii_digit) {
+            let read = std::str::from_utf8(n)
+                .ok()
+                .and_then(|t| t.parse::<u32>().ok());
+            if read.is_none_or(|v| v > LIST_FORMAT) {
+                return Err(format!(
+                    "{shown} is of format {}, newer than this playpen reads ({LIST_FORMAT}): nothing was restored; run `{RESTORE_COMMAND}` with the playpen that ran the qualification",
+                    String::from_utf8_lossy(n)
+                ));
+            }
+        } else if !n.is_empty() {
+            return Err(format!(
+                "{shown} has a format line this playpen does not read ({:?}): nothing was restored; run `{RESTORE_COMMAND}` with the playpen that ran the qualification",
+                String::from_utf8_lossy(head)
+            ));
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(t) => Ok(t),
+        Err(e) => {
+            let u = e.utf8_error();
+            if u.error_len().is_none() {
+                Ok(String::from_utf8_lossy(&e.as_bytes()[..u.valid_up_to()]).into_owned())
+            } else {
+                Err(format!(
+                    "{shown} is not text this playpen reads (byte {} of {} is not UTF-8): nothing was restored; run `{RESTORE_COMMAND}` with the playpen that ran the qualification, or put back the list",
+                    u.valid_up_to(),
+                    e.as_bytes().len()
+                ))
+            }
+        }
+    }
+}
+
+/// What keeps the record when the list `list` is not acted on, read with
+/// the record there: [`list_text`]'s refusals, and a list that is not
+/// there. [`begin`] makes and syncs the list before the record, and
+/// [`end`] removes the record before the list, so a record with no list
+/// has lost what qualify made: none of it is known, and nothing is done
+/// (review cr-2094eo th-17snet). Once what it may have left is checked by
+/// hand, the line `format 2` written alone at the list lets the restore
+/// run.
+fn list_refused(list: &Path) -> Option<String> {
+    if let Err(e) = std::fs::symlink_metadata(list)
+        && e.kind() == std::io::ErrorKind::NotFound
+    {
+        return Some(format!(
+            "{} is not there, while {RECORD} is: what qualify made is not known, and nothing was restored; check by hand what it may have left (entries with the suite's names, a stand-in's paths at the service's, the configuration, the unit), then write the line `format {LIST_FORMAT}` alone to {} and run `{RESTORE_COMMAND}` again",
+            list.display(),
+            list.display()
+        ));
+    }
+    list_text(list).err()
+}
+
+/// The paths of the list `list`'s intents that no identity line of the
+/// same path and no `resolved` line follow.
+fn open_intents_in(list: &Path) -> Vec<PathBuf> {
+    let text = list_text(list).unwrap_or_default();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for l in text.lines() {
+        if let Some(p) = l.strip_prefix("intent ") {
+            out.push(PathBuf::from(p));
+        } else if let Some(p) = l.strip_prefix("resolved ") {
+            out.retain(|q| q != Path::new(p));
+        } else {
+            let mut w = l.splitn(3, ' ');
+            if let (Some(d), Some(i), Some(p)) = (w.next(), w.next(), w.next())
+                && d.parse::<u64>().is_ok()
+                && i.parse::<u64>().is_ok()
+            {
+                out.retain(|q| q != Path::new(p));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The entries of the list `list` whose path still names the same file
 /// (device and inode).
 fn listed_in(list: &Path) -> Vec<PathBuf> {
-    let text = std::fs::read_to_string(list).unwrap_or_default();
+    let text = list_text(list).unwrap_or_default();
     let mut out: Vec<PathBuf> = text
         .lines()
         .filter_map(|l| {
@@ -260,6 +527,15 @@ pub struct UnitRead {
     /// unit leaves `inactive` or `failed` (a start it ran, even one whose
     /// `ExecStartPre` then fails); `None` when not given.
     pub inactive_exit: Option<u64>,
+    /// Its `LoadState`, when given.
+    pub load_state: Option<String>,
+    /// Its `ConditionTimestampMonotonic` and `ConditionResult`: systemd
+    /// sets them when it tests the unit's conditions for a start, also one
+    /// it then skips for a failed condition (bn-2mtc).
+    pub condition: (Option<u64>, Option<String>),
+    /// Its `AssertTimestampMonotonic` and `AssertResult`, likewise for its
+    /// assertions.
+    pub assertion: (Option<u64>, Option<String>),
 }
 
 /// `systemctl show -p ActiveState -p ControlGroup`'s output read: only
@@ -285,6 +561,15 @@ fn parse_show(ok: bool, text: &str) -> Option<UnitRead> {
         state,
         cgroup: (!cg.is_empty()).then(|| PathBuf::from(format!("/sys/fs/cgroup{cg}"))),
         inactive_exit: field("InactiveExitTimestampMonotonic=").and_then(|v| v.parse().ok()),
+        load_state: field("LoadState=").filter(|v| !v.is_empty()),
+        condition: (
+            field("ConditionTimestampMonotonic=").and_then(|v| v.parse().ok()),
+            field("ConditionResult=").filter(|v| !v.is_empty()),
+        ),
+        assertion: (
+            field("AssertTimestampMonotonic=").and_then(|v| v.parse().ok()),
+            field("AssertResult=").filter(|v| !v.is_empty()),
+        ),
     })
 }
 
@@ -299,6 +584,16 @@ fn unit_read() -> Option<UnitRead> {
             "ControlGroup",
             "-p",
             "InactiveExitTimestampMonotonic",
+            "-p",
+            "LoadState",
+            "-p",
+            "ConditionTimestampMonotonic",
+            "-p",
+            "ConditionResult",
+            "-p",
+            "AssertTimestampMonotonic",
+            "-p",
+            "AssertResult",
             UNIT,
         ])
         .output()
@@ -328,6 +623,9 @@ fn found_with(unit: Option<&UnitRead>) -> Found {
         unit: unit.map_or_else(String::new, |u| u.state.clone()),
         config,
         config_mode: mode_of(Path::new(CONFIG)),
+        config_owner: std::fs::symlink_metadata(CONFIG)
+            .ok()
+            .map(|m| (m.uid(), m.gid())),
         dir_mode: mode_of(config_dir()),
         freeze: unit
             .and_then(|u| u.cgroup.as_ref())
@@ -407,7 +705,10 @@ pub fn begin(lock: Lock) -> Result<(Record, Lock), String> {
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
         .open(CREATED)
-        .and_then(|f| f.sync_all())
+        .and_then(|mut f| {
+            f.write_all(format!("format {LIST_FORMAT}\n").as_bytes())
+                .and_then(|()| f.sync_all())
+        })
         .map_err(|e| format!("cannot make {CREATED}: {e}"))?;
     let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
     create_record_in(Path::new(DIR), &text)?;
@@ -543,7 +844,7 @@ pub fn differs(record: &Record, last: bool) -> Left {
         &record.found,
         &found_with(unit.as_ref()),
         unit.as_ref(),
-        leftover_lines(record, last),
+        leftover_lines(record, last, unit.as_ref()),
     )
 }
 
@@ -582,6 +883,12 @@ fn split(was: &Found, now: &Found, unit: Option<&UnitRead>, leftovers: Vec<Strin
             was.config_mode, now.config_mode
         ));
     }
+    if was.config_owner.is_some() && now.config_owner != was.config_owner {
+        out.push(format!(
+            "{CONFIG}'s owner and group were {:?}, are {:?}",
+            was.config_owner, now.config_owner
+        ));
+    }
     if now.dir_mode != was.dir_mode {
         out.push(format!(
             "{}'s mode was {:?}, is {:?}",
@@ -606,12 +913,40 @@ fn split(was: &Found, now: &Found, unit: Option<&UnitRead>, leftovers: Vec<Strin
     }
 }
 
-/// What qualify or its suite made that is left, and the entries with the
-/// suite's names it did not make: one line each.
-fn leftover_lines(record: &Record, last: bool) -> Vec<String> {
+/// What qualify or its suite made that is left, the entries with the
+/// suite's names it did not make, a removal of service paths that a start
+/// may have overlapped and that the unit has not put behind it
+/// ([`open_races_in`]), and, unless the unit is read active (the
+/// service then holds what is at its paths), a stand-in's intent that
+/// was not ended and whose path is there ([`remove_intended`]): one line
+/// each.
+fn leftover_lines(record: &Record, last: bool, unit: Option<&UnitRead>) -> Vec<String> {
     let mut out = Vec::new();
+    out.extend(list_refused(Path::new(CREATED)));
     for p in leftovers(last) {
         out.push(format!("{} is left", p.display()));
+    }
+    for (p, how) in open_races_in(Path::new(CREATED), unit) {
+        out.push(match how {
+            Race::Raced => format!(
+                "{UNIT} may have been started while a restore removed {}, and has not been restarted since: it may run without it; restart it (`systemctl restart {UNIT}`), then run `{RESTORE_COMMAND}` again",
+                p.display()
+            ),
+            Race::Unresolved => format!(
+                "a restore removed {} and ended, or could not note the outcome, before it could tell whether {UNIT} was started meanwhile: stop {UNIT} (`systemctl stop {UNIT}`), then run `{RESTORE_COMMAND}`, which starts it again",
+                p.display()
+            ),
+        });
+    }
+    if unit.is_none_or(|u| u.state != "active") {
+        for p in open_intents_in(Path::new(CREATED)) {
+            if std::fs::symlink_metadata(&p).is_ok() {
+                out.push(format!(
+                    "{} may be a stand-in's, made before it was listed: left; with {UNIT} stopped, remove it by hand if it is",
+                    p.display()
+                ));
+            }
+        }
     }
     for p in unknown(record) {
         out.push(format!(
@@ -627,9 +962,11 @@ fn leftover_lines(record: &Record, last: bool) -> Vec<String> {
 /// In this order: what the suite
 /// left running (its cgroups killed and removed), the configuration's
 /// directory's mode (so only root writes there again), the unit thawed,
-/// the configuration's bytes and mode (never through a link), the unit
-/// started if it was active, and the suite's directories removed
-/// ([`LAST_START`] too when `last`). What could not be is said too.
+/// the configuration's bytes, mode and owner (never through a link), what
+/// the suite and its stand-ins made removed ([`LAST_START`] too when
+/// `last`; before the start, so the service starts with directories of its
+/// own, bn-2mtc), and the unit started if it was active. What could not be
+/// is said too.
 #[must_use]
 pub fn restore(record: &Record, last: bool) -> Vec<String> {
     restore_tried(record, last).said
@@ -649,6 +986,18 @@ pub struct Restored {
 /// [`restore`], saying whether it tried to start the unit.
 #[must_use]
 pub fn restore_tried(record: &Record, last: bool) -> Restored {
+    // A list this playpen does not act on (of a newer format, unreadable,
+    // not text it reads; [`list_text`]): nothing is done, before any of its
+    // entries is read or the host changed (no cgroup ended, nothing
+    // removed, the configuration, the freeze and the unit left alone); the
+    // record is kept ([`leftover_lines`]; review cr-2094eo th-xxwsn0,
+    // th-15363o).
+    if let Some(line) = list_refused(Path::new(CREATED)) {
+        return Restored {
+            said: vec![line],
+            start_ran: false,
+        };
+    }
     let was = &record.found;
     let mut done = Vec::new();
     for p in leftovers(last) {
@@ -697,17 +1046,66 @@ pub fn restore_tried(record: &Record, last: bool) -> Restored {
     }
     if let Some(bytes) = &was.config {
         let mode = was.config_mode.unwrap_or(0o644);
-        let same = std::fs::symlink_metadata(CONFIG)
-            .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o7777 == mode)
-            && std::fs::read(CONFIG).ok().as_ref() == Some(bytes);
+        // A record made before owners were recorded has none: then the
+        // owner is neither compared nor changed, as before (review cr-2094eo
+        // th-2n1fcd).
+        let owner = was.config_owner;
+        let same = std::fs::symlink_metadata(CONFIG).is_ok_and(|m| {
+            m.is_file()
+                && m.uid() == 0
+                && m.mode() & 0o7777 == mode
+                && owner.is_none_or(|o| (m.uid(), m.gid()) == o)
+        }) && std::fs::read(CONFIG).ok().as_ref() == Some(bytes);
         if !same {
-            done.push(match put_back_config(bytes, mode) {
+            done.push(match put_back_config(bytes, mode, owner) {
                 Ok(()) => format!("put back {CONFIG}"),
                 Err(e) => e,
             });
         }
     }
+    // Before the start (bn-2mtc): a stand-in's directories at the
+    // service's paths (its pin directory among them, which the service
+    // will not start over) are gone when it starts.
+    remove_made(last, unit.as_ref(), &mut done);
     let start_ran = start_if_down(was, &mut done);
+    Restored {
+        said: done,
+        start_ran,
+    }
+}
+
+/// Whether `p` is at one of the service's paths, which the running service
+/// may hold: neither of the suite's names ([`suite_named`]) nor in
+/// qualify's own [`DIR`] ([`LAST_START`]).
+fn at_a_service_path(p: &Path) -> bool {
+    !suite_named(p) && !p.starts_with(DIR)
+}
+
+/// Whether `p` has one of the suite's names ([`LEFTOVERS`]).
+fn suite_named(p: &Path) -> bool {
+    LEFTOVERS.iter().any(|(dir, prefix)| {
+        p.parent() == Some(Path::new(dir))
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(prefix))
+    })
+}
+
+/// Removes what this qualification listed as made ([`leftovers`]), but
+/// its cgroups (ended first, in [`restore_tried`]); said in `done`.
+///
+/// An entry not of root's is removed only when its directory is root's and
+/// writable by no one else, so that no other user can have put it at the
+/// listed path (a stand-in's directory given to the service's UID,
+/// bn-2mtc). An entry at one of the service's paths ([`at_a_service_path`])
+/// is left while the unit is active or its state is not known
+/// (`unit`): the running service may hold it; stopped, the next restore
+/// removes it.
+fn remove_made(last: bool, unit: Option<&UnitRead>, done: &mut Vec<String>) {
+    let service_may_hold = unit.is_none_or(|u| u.state != "inactive" && u.state != "failed");
+    if !service_may_hold {
+        close_removals(Path::new(CREATED), done);
+    }
+    let mut touched: Vec<PathBuf> = Vec::new();
     for p in leftovers(last) {
         if p.starts_with("/sys/fs/cgroup") {
             continue;
@@ -715,29 +1113,264 @@ pub fn restore_tried(record: &Record, last: bool) -> Restored {
         let Ok(m) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        if m.uid() != 0 {
-            done.push(format!("left {}: not root's", p.display()));
+        if service_may_hold && at_a_service_path(&p) {
+            done.push(format!(
+                "left {}: {UNIT} is not stopped and may hold it; stop {UNIT} and run `{RESTORE_COMMAND}` again",
+                p.display()
+            ));
             continue;
         }
-        let removed = if m.is_dir() {
+        let parent_root_only = p
+            .parent()
+            .and_then(|d| std::fs::symlink_metadata(d).ok())
+            .is_some_and(|d| d.is_dir() && d.uid() == 0 && d.mode() & 0o022 == 0);
+        if m.uid() != 0 && !parent_root_only {
+            done.push(format!(
+                "left {}: not root's, in a directory another than root may write",
+                p.display()
+            ));
+            continue;
+        }
+        if at_a_service_path(&p) {
+            if !begin_removal(Path::new(CREATED), &p, unit, done) {
+                continue;
+            }
+            touched.push(p.clone());
+        }
+        // A stand-in's directory at a service path is empty: one that is
+        // not holds what another made there, the service started by hand
+        // after a killed qualify among them, and is left, which keeps the
+        // record while it is there ([`leftover_lines`]; bn-2mtc independent
+        // review V2).
+        let removed = if m.is_dir() && at_a_service_path(&p) {
+            std::fs::remove_dir(&p)
+        } else if m.is_dir() {
             std::fs::remove_dir_all(&p)
         } else {
             std::fs::remove_file(&p)
         };
         done.push(match removed {
             Ok(()) => format!("removed {}", p.display()),
+            Err(e) if e.raw_os_error() == Some(libc::ENOTEMPTY) => format!(
+                "left {}: a stand-in made it, and it is not empty, so another (the service, started by hand, among them) made something in it; with {UNIT} stopped, look at it and remove it by hand, then run `{RESTORE_COMMAND}` again",
+                p.display()
+            ),
             Err(e) => format!("could not remove {}: {e}", p.display()),
         });
     }
-    Restored {
-        said: done,
-        start_ran,
+    if !service_may_hold {
+        touched.extend(remove_intended(Path::new(CREATED), unit, done));
+    }
+    if !touched.is_empty() {
+        check_no_start_between(
+            Path::new(CREATED),
+            unit,
+            unit_read().as_ref(),
+            &touched,
+            done,
+        );
     }
 }
 
-/// Starts the unit if it was active and systemd says it is not (a socket
-/// at the service's path, then a stand-in's, removed first); said in
-/// `done`. Whether systemd ran a start of it ([`systemd_ran_start`]): a
+/// With the unit read `inactive` or `failed` (before this restore removes
+/// or starts anything): closes every removal of a service path the list
+/// `list` holds open ([`open_races_in`]) with a `settled` line. Such a
+/// line is a `removing` one that no read after closed (a restore killed
+/// between its removal and that read, its note of the outcome failed, or
+/// the line torn), or a `raced` one. The service is not running, so it
+/// runs without none of those paths, and the start that follows makes its
+/// own. Left open, a `removing` line kept the record for good: every
+/// restore ends with its own start, and then reads the unit active (bn-2mtc
+/// independent review V1). Said; when the line cannot be written, said too,
+/// and the record stays.
+fn close_removals(list: &Path, done: &mut Vec<String>) {
+    let open = open_races_in(list, None);
+    if open.is_empty() {
+        return;
+    }
+    let paths = open
+        .iter()
+        .map(|(p, _)| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    done.push(match append_strict(list, "settled\n") {
+        Ok(()) => format!("{UNIT} is stopped: closed the open removals of {paths}"),
+        Err(e) => format!("could not close the open removals of {paths} ({e})"),
+    });
+}
+
+/// Whether no start of the unit began between the reads `before` and
+/// `after`: both read, the unit `inactive` or `failed` in `after`, and its
+/// `InactiveExitTimestampMonotonic` given by `before` and the same in
+/// `after`. systemd sets that timestamp when the unit leaves `inactive` or
+/// `failed`, before the service runs, a start that then fails included; so
+/// with it unchanged the service touched none of its paths in between
+/// (review cr-2094eo th-2dk9l7).
+fn no_start_between(before: Option<&UnitRead>, after: Option<&UnitRead>) -> bool {
+    matches!((before, after), (Some(b), Some(a))
+        if matches!(a.state.as_str(), "inactive" | "failed")
+            && b.inactive_exit.is_some()
+            && a.inactive_exit == b.inactive_exit)
+}
+
+/// After the restore removed `touched` at the service's paths, on the
+/// read `before` that the unit was stopped: unless [`no_start_between`]
+/// that read and `after` (read once they are removed), a start may have
+/// begun while they were, and the service may run without them. Each is
+/// then noted in the list `list` as `raced TS PATH` (TS: `after`'s
+/// `InactiveExitTimestampMonotonic`, `-` when not known), which keeps the
+/// record until the unit is restarted after it or is down
+/// ([`open_races_in`]), and said.
+fn check_no_start_between(
+    list: &Path,
+    before: Option<&UnitRead>,
+    after: Option<&UnitRead>,
+    touched: &[PathBuf],
+    done: &mut Vec<String>,
+) {
+    if no_start_between(before, after) {
+        for p in touched {
+            if let Err(e) = append_strict(list, &format!("removed {}\n", p.display())) {
+                done.push(format!(
+                    "could not note that {} was removed with no start of {UNIT} between ({e}): the record waits for {UNIT} to be read down",
+                    p.display()
+                ));
+            }
+        }
+        return;
+    }
+    let ts = after
+        .and_then(|a| a.inactive_exit)
+        .map_or_else(|| "-".to_owned(), |t| t.to_string());
+    for p in touched {
+        done.push(format!(
+            "{UNIT} may have been started while this restore removed {}: it may run without it; restart it (`systemctl restart {UNIT}`), then run `{RESTORE_COMMAND}` again",
+            p.display()
+        ));
+        if let Err(e) = append_strict(list, &format!("raced {ts} {}\n", p.display())) {
+            done.push(format!(
+                "could not note it ({e}): its removal stays unresolved, which keeps the record until {UNIT} is read down"
+            ));
+        }
+    }
+}
+
+/// What of the list `list`'s removals of service paths the unit as read
+/// (`unit`) has not put behind it, each with how: a `raced TS PATH`
+/// ([`check_no_start_between`]) open while the unit is not read, or is
+/// neither `inactive` nor `failed` and has not left `inactive` since TS
+/// (its `InactiveExitTimestampMonotonic` not greater, or either not known);
+/// a `removing TS PATH` ([`begin_removal`]) that no `removed PATH` or
+/// `raced … PATH` followed (the restore killed, or its note failing, before
+/// it read the unit again) open until the unit is read `inactive` or
+/// `failed`, since a start after it cannot be told from one that overlapped
+/// it (review cr-2094eo th-v6tij4). A `settled` line ([`close_removals`])
+/// closes every one before it.
+fn open_races_in(list: &Path, unit: Option<&UnitRead>) -> Vec<(PathBuf, Race)> {
+    let text = list_text(list).unwrap_or_default();
+    let down = unit.is_some_and(|u| matches!(u.state.as_str(), "inactive" | "failed"));
+    let mut pending: Vec<PathBuf> = Vec::new();
+    let mut raced: Vec<(PathBuf, Option<u64>)> = Vec::new();
+    for l in text.lines() {
+        let (kind, rest) = l.split_once(' ').unwrap_or((l, ""));
+        match kind {
+            "removing" | "raced" => {
+                let Some((ts, path)) = rest.split_once(' ') else {
+                    continue;
+                };
+                let path = PathBuf::from(path);
+                pending.retain(|q| q != &path);
+                if kind == "removing" {
+                    pending.push(path);
+                } else {
+                    raced.push((path, ts.parse().ok()));
+                }
+            }
+            "removed" => pending.retain(|q| q != Path::new(rest)),
+            "settled" => {
+                pending.clear();
+                raced.clear();
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<(PathBuf, Race)> = Vec::new();
+    if !down {
+        out.extend(pending.into_iter().map(|p| (p, Race::Unresolved)));
+        out.extend(raced.into_iter().filter_map(|(p, ts)| {
+            let restarted = unit
+                .is_some_and(|u| matches!((ts, u.inactive_exit), (Some(t), Some(now)) if now > t));
+            (!restarted).then_some((p, Race::Raced))
+        }));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// How a removal of a service path is open ([`open_races_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Race {
+    /// A read after it found that a start may have overlapped it.
+    Raced,
+    /// No read after it said either way.
+    Unresolved,
+}
+
+/// With the unit stopped, ends each open intent of the list `list`
+/// ([`note_intent`]): its path gone, or an empty directory there (which
+/// the stand-in made and qualify was killed before it was listed; the
+/// service, stopped, holds nothing in it) removed, and the intent then
+/// marked resolved, so that what the service makes there once started is
+/// not taken for the stand-in's. Anything else there is left and said,
+/// and keeps the record while the unit is down ([`leftover_lines`]).
+fn remove_intended(list: &Path, before: Option<&UnitRead>, done: &mut Vec<String>) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    for p in open_intents_in(list) {
+        let gone = match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                done.push(format!("could not read {}: {e}", p.display()));
+                false
+            }
+            Ok(m) if m.is_dir() && !begin_removal(list, &p, before, done) => false,
+            Ok(m) if m.is_dir() => match std::fs::remove_dir(&p) {
+                Ok(()) => {
+                    removed.push(p.clone());
+                    done.push(format!(
+                        "removed {} (a stand-in made it, and qualify was killed before it was listed)",
+                        p.display()
+                    ));
+                    true
+                }
+                Err(e) => {
+                    done.push(format!(
+                        "left {}: a stand-in may have made it before it was listed, and it cannot be removed as an empty directory ({e})",
+                        p.display()
+                    ));
+                    false
+                }
+            },
+            Ok(_) => {
+                done.push(format!(
+                    "left {}: a stand-in was about to make a directory there, and it is not one",
+                    p.display()
+                ));
+                false
+            }
+        };
+        if gone && let Err(e) = append_in(list, &format!("resolved {}\n", p.display())) {
+            done.push(e);
+        }
+    }
+    removed
+}
+
+/// Starts the unit if it was active and systemd says it is stopped
+/// (`inactive` or `failed`; a socket at the service's path, then a
+/// stand-in's, removed first); in any other state not active, neither is
+/// done (review cr-2094eo th-1xtwsh); said in
+/// `done`. Whether systemd ran or answered a start of it ([`systemd_answered`]): a
 /// `systemctl start` that failed to run or to reach systemd is not one
 /// (review cr-1qsxld th-13smje).
 fn start_if_down(was: &Found, done: &mut Vec<String>) -> bool {
@@ -747,7 +1380,25 @@ fn start_if_down(was: &Found, done: &mut Vec<String>) -> bool {
     let Some(before) = unit_read().filter(|u| u.state != "active") else {
         return false;
     };
-    // Not running, so a socket at its path is a stand-in's.
+    // Only a unit systemd says is stopped (`inactive` or `failed`) runs no
+    // service. One `activating` (a `Type=notify` unit is, until its
+    // READY=1, after the service has bound its socket), `deactivating`
+    // (its `ExecStop` runs, the service still serving) or in any other
+    // state may: its socket and its start are left alone. The record is
+    // kept, since the unit is not as found ([`split`]), and the next restore
+    // decides once it has settled (review cr-2094eo th-1xtwsh).
+    if !matches!(before.state.as_str(), "inactive" | "failed") {
+        done.push(format!(
+            "{UNIT} is {}: did not remove a socket at the service's admission path or start {UNIT}, since the service may hold it; run `{RESTORE_COMMAND}` again once {UNIT} is active or stopped",
+            before.state
+        ));
+        return false;
+    }
+    // Not running, so a socket at its path is a stand-in's. Its removal is
+    // noted first and checked by a read after it, as every removal at the
+    // service's paths is: a start of another's between the read above and
+    // the unlink may have bound the service's own (review cr-2094eo
+    // th-ndpgg4).
     if let Some(socket) = was
         .config
         .as_deref()
@@ -755,40 +1406,138 @@ fn start_if_down(was: &Found, done: &mut Vec<String>) -> bool {
         .and_then(|t| Config::parse(t).ok())
         .map(|c| c.shared_dir().join(crate::observer::admission::SOCKET))
         && std::fs::symlink_metadata(&socket).is_ok()
+        && begin_removal(Path::new(CREATED), &socket, Some(&before), done)
     {
-        let _ = std::fs::remove_file(&socket);
+        if let Err(e) = std::fs::remove_file(&socket) {
+            done.push(format!("could not remove {}: {e}", socket.display()));
+        }
+        check_no_start_between(
+            Path::new(CREATED),
+            Some(&before),
+            unit_read().as_ref(),
+            std::slice::from_ref(&socket),
+            done,
+        );
     }
     let _ = Command::new(SYSTEMCTL)
         .args(["reset-failed", UNIT])
         .status();
-    let started = Command::new(SYSTEMCTL).args(["start", UNIT]).status();
+    // Its reply read in the C locale: what systemd said decides whether a
+    // start it did not run was answered (review cr-2094eo th-1p5b7x).
+    let started = Command::new(SYSTEMCTL)
+        .args(["start", UNIT])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let reply = Reply {
+        code: started.as_ref().ok().and_then(|o| o.status.code()),
+        stderr: started
+            .as_ref()
+            .map_or_default(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned()),
+    };
     let end = Instant::now() + Duration::from_secs(60);
     while unit_now().0 != "active" && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(200));
     }
-    done.push(match started {
-        Ok(s) if s.success() && unit_now().0 == "active" => format!("started {UNIT}"),
-        other => format!("could not start {UNIT}: {other:?}, {}", unit_now().0),
+    done.push(match &started {
+        Ok(o) if o.status.success() && unit_now().0 == "active" => format!("started {UNIT}"),
+        Ok(o) => format!(
+            "could not start {UNIT}: `systemctl start` exited {:?}{}, {}",
+            o.status.code(),
+            if reply.stderr.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", reply.stderr)
+            },
+            unit_now().0
+        ),
+        Err(e) => format!(
+            "could not start {UNIT}: `systemctl start` did not run: {e}, {}",
+            unit_now().0
+        ),
     });
-    let ran = systemd_ran_start(&before, unit_read().as_ref());
-    if !ran {
-        done.push(format!(
-            "no sign that systemd ran a start of {UNIT} (it is not active and its InactiveExitTimestampMonotonic did not change)"
-        ));
+    match systemd_answered(&before, unit_read().as_ref(), &reply) {
+        Some(Answer::Ran) => true,
+        Some(Answer::Without(how)) => {
+            done.push(format!(
+                "systemd answered the start of {UNIT} without running it: {how}"
+            ));
+            true
+        }
+        None => {
+            done.push(format!(
+                "no sign that systemd ran or answered a start of {UNIT} (it is not active, its InactiveExitTimestampMonotonic did not change, and neither a grown Condition or Assert timestamp nor a masked or missing unit came with systemd's own reply to this start)"
+            ));
+            false
+        }
     }
-    ran
 }
 
-/// Whether systemd ran a start of the unit between the reads `before` and
-/// `after`: it is active, or it left `inactive` or `failed` again since
-/// (its `InactiveExitTimestampMonotonic`, given by both reads, grew). An
-/// unread `after`, or a timestamp either read did not give, is no sign of
-/// one (review cr-1qsxld th-2rjclv).
-fn systemd_ran_start(before: &UnitRead, after: Option<&UnitRead>) -> bool {
-    after.is_some_and(|a| {
-        a.state == "active"
-            || matches!((before.inactive_exit, a.inactive_exit), (Some(b), Some(t)) if t > b)
-    })
+/// What `systemctl start` returned: its exit code (`None` when it did not
+/// run or was killed) and its standard error, trimmed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Reply {
+    code: Option<i32>,
+    stderr: String,
+}
+
+/// How systemd answered a start of the unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Answer {
+    /// It ran it.
+    Ran,
+    /// It answered without running it, and how.
+    Without(String),
+}
+
+/// Whether systemd ran or answered this restore's start of the unit, from
+/// the reads `before` and `after` it and its `reply`. Ran: it is active, or
+/// it left `inactive` or `failed` again since (its
+/// `InactiveExitTimestampMonotonic`, given by both reads, grew). Answered
+/// without running (bn-2mtc), each only with both the read after and this
+/// start's own reply saying so, since a state the unit was already in says
+/// nothing of whether this start reached systemd (review cr-2094eo
+/// th-1p5b7x): masked or with no unit file (`LoadState`, and systemd's
+/// "Unit … is masked." or "Unit … not found." in the reply, with a failing
+/// exit); an assertion failed (its timestamp grew, and the reply says
+/// "Assertion failed on job for …"); a condition failed and the start was
+/// skipped (its timestamp grew, and the start exited 0, which a start that
+/// did not reach systemd never does). An unread `after`, or a timestamp
+/// either read did not give, is no sign (review cr-1qsxld th-2rjclv).
+fn systemd_answered(before: &UnitRead, after: Option<&UnitRead>, reply: &Reply) -> Option<Answer> {
+    let a = after?;
+    let grew = |b: Option<u64>, t: Option<u64>| matches!((b, t), (Some(b), Some(t)) if t > b);
+    if a.state == "active" || grew(before.inactive_exit, a.inactive_exit) {
+        return Some(Answer::Ran);
+    }
+    let failed = reply.code.is_some_and(|c| c != 0);
+    let said = |what: &str| failed && reply.stderr.contains(what);
+    if let Some(load @ ("masked" | "not-found")) = a.load_state.as_deref()
+        && said(&if load == "masked" {
+            format!("Unit {UNIT} is masked.")
+        } else {
+            format!("Unit {UNIT} not found.")
+        })
+    {
+        return Some(Answer::Without(format!(
+            "it cannot be started (LoadState={load}); unmask it or install it again"
+        )));
+    }
+    if grew(before.assertion.0, a.assertion.0)
+        && said(&format!("Assertion failed on job for {UNIT}."))
+    {
+        let result = a.assertion.1.as_deref().unwrap_or("not given");
+        return Some(Answer::Without(format!(
+            "it tested the unit's assertions (AssertResult={result}); `systemctl status {UNIT}` names the one that failed"
+        )));
+    }
+    if grew(before.condition.0, a.condition.0) && reply.code == Some(0) {
+        let result = a.condition.1.as_deref().unwrap_or("not given");
+        return Some(Answer::Without(format!(
+            "it tested the unit's conditions (ConditionResult={result}) and did not start it; `systemctl status {UNIT}` names the one that failed"
+        )));
+    }
+    None
 }
 
 /// Whether the cgroup `dir` or one below it holds a process.
@@ -823,12 +1572,17 @@ fn remove_cgroup_tree(dir: &Path) -> std::io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
-/// Writes `bytes` to the configuration, root's with `mode`, never through
-/// a link: into the regular file of root's at its name, or else (a link,
-/// another type or owner) that entry removed and the file made anew;
-/// only when its directory and those above it are root's and writable by
-/// no one else.
-fn put_back_config(bytes: &[u8], mode: u32) -> Result<(), String> {
+/// Writes `bytes` to the configuration, with `mode` and `owner` (its UID
+/// and GID as recorded; with none, the regular file's kept, or root's for a
+/// file made anew), never through a link: into the regular file of
+/// root's at its name, or else (a link, another type or owner) that entry
+/// removed and the file made anew; only when its directory and those
+/// above it are root's and writable by no one else.
+fn put_back_config(bytes: &[u8], mode: u32, owner: Option<(u32, u32)>) -> Result<(), String> {
+    let chown = |f: &std::fs::File| match owner {
+        Some((uid, gid)) => std::os::unix::fs::fchown(f, Some(uid), Some(gid)),
+        None => Ok(()),
+    };
     let mut at = Some(config_dir());
     while let Some(d) = at {
         let m = std::fs::symlink_metadata(d).map_err(|e| format!("{}: {e}", d.display()))?;
@@ -850,6 +1604,7 @@ fn put_back_config(bytes: &[u8], mode: u32) -> Result<(), String> {
         return f
             .set_len(0)
             .and_then(|()| (&*f).write_all(bytes))
+            .and_then(|()| chown(f))
             .and_then(|()| f.set_permissions(std::fs::Permissions::from_mode(mode)))
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("could not put back {CONFIG}: {e}"));
@@ -862,7 +1617,12 @@ fn put_back_config(bytes: &[u8], mode: u32) -> Result<(), String> {
         .custom_flags(libc::O_NOFOLLOW)
         .mode(mode)
         .open(CONFIG)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|mut f| {
+            f.write_all(bytes)
+                .and_then(|()| chown(&f))
+                .and_then(|()| f.set_permissions(std::fs::Permissions::from_mode(mode)))
+                .and_then(|()| f.sync_all())
+        })
         .map_err(|e| format!("could not make {CONFIG} anew: {e}"))
 }
 
@@ -898,7 +1658,7 @@ impl Outcome {
 fn held_unless_tried(mut left: Left, start_ran: bool) -> Left {
     if !start_ran && let Some(state) = left.unit_down.take() {
         left.owned.push(format!(
-            "{UNIT} was active and is {state}, and this restore has no sign that systemd ran a start of it (the start or a read of the unit failed): kept until a restore's start reaches systemd"
+            "{UNIT} was active and is {state}, and this restore has no sign that systemd ran or answered a start of it (the start or a read of the unit failed): kept until a restore's start reaches systemd"
         ));
     }
     left
@@ -1027,6 +1787,7 @@ mod tests {
                 unit: "active".into(),
                 config: None,
                 config_mode: None,
+                config_owner: None,
                 dir_mode: None,
                 freeze: None,
             },
@@ -1114,6 +1875,7 @@ mod tests {
             unit: unit.into(),
             config: Some(config.to_vec()),
             config_mode: Some(0o644),
+            config_owner: Some((0, 0)),
             dir_mode: Some(0o755),
             freeze: freeze.map(str::to_owned),
         }
@@ -1124,7 +1886,16 @@ mod tests {
             state: state.into(),
             cgroup: cgroup.then(|| PathBuf::from("/sys/fs/cgroup/system.slice/u")),
             inactive_exit: None,
+            load_state: None,
+            condition: (None, None),
+            assertion: (None, None),
         }
+    }
+
+    /// Whether `systemd_answered` counts the start (it ran, or it was
+    /// answered).
+    fn counts(before: &UnitRead, after: Option<&UnitRead>) -> bool {
+        systemd_answered(before, after, &Reply::default()).is_some()
     }
 
     /// bn-3fmi: a unit that was active and that systemd says is settled
@@ -1221,6 +1992,389 @@ mod tests {
         assert!(split(&was, &was.clone(), Some(&read("active", true)), Vec::new()).is_empty());
     }
 
+    /// bn-2mtc (R4 of bn-3fmi's review): the configuration's owner or
+    /// group differing keeps the record; a record made before they were
+    /// recorded (none) does not compare them, and reads as before.
+    #[test]
+    fn the_configuration_s_owner_is_compared_when_recorded() {
+        let was = found("active", None, b"c");
+        let other = Found {
+            config_owner: Some((0, 1000)),
+            ..was.clone()
+        };
+        let left = split(&was, &other, Some(&read("active", true)), Vec::new());
+        assert_eq!(left.owned.len(), 1, "{left:?}");
+        assert!(left.owned[0].contains("owner and group"), "{left:?}");
+        let old = Found {
+            config_owner: None,
+            ..was
+        };
+        assert!(split(&old, &other, Some(&read("active", true)), Vec::new()).is_empty());
+        let text = serde_json::to_string(&old).expect("json");
+        assert!(!text.contains("config_owner"), "{text}");
+        let back: Found = serde_json::from_str(&text).expect("an old record's found");
+        assert_eq!(back, old);
+    }
+
+    /// Review cr-2094eo th-255rbr: an intent stays open until an identity
+    /// line of its path or a `resolved` line follows; with the unit
+    /// stopped, an open intent's empty directory is removed and the intent
+    /// resolved, a path gone is resolved, and anything else is left open.
+    #[test]
+    fn an_intent_is_open_until_listed_or_resolved_and_its_empty_directory_goes() {
+        let d = std::env::temp_dir().join(format!("playpen-intent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        let made = d.join("made");
+        let empty = d.join("empty");
+        let full = d.join("full");
+        let gone = d.join("gone");
+        let file = d.join("file");
+        std::fs::create_dir(&made).expect("mkdir");
+        std::fs::create_dir(&empty).expect("mkdir");
+        std::fs::create_dir(&full).expect("mkdir");
+        std::fs::write(full.join("x"), b"x").expect("write");
+        std::fs::write(&file, b"x").expect("write");
+        let m = std::fs::symlink_metadata(&made).expect("stat");
+        let text: String = [&made, &empty, &full, &gone, &file]
+            .iter()
+            .map(|p| format!("intent {}\n", p.display()))
+            .chain(std::iter::once(format!(
+                "{} {} {}\n",
+                m.dev(),
+                m.ino(),
+                made.display()
+            )))
+            .collect();
+        std::fs::write(&list, text).expect("write the list");
+        let mut want = vec![empty.clone(), file.clone(), full.clone(), gone];
+        want.sort();
+        assert_eq!(open_intents_in(&list), want);
+        let mut done = Vec::new();
+        let stopped = UnitRead {
+            inactive_exit: Some(5),
+            ..read("inactive", false)
+        };
+        remove_intended(&list, Some(&stopped), &mut done);
+        assert!(!empty.exists(), "{done:?}");
+        assert!(
+            full.join("x").exists() && file.exists() && made.exists(),
+            "{done:?}"
+        );
+        let mut open = vec![file, full];
+        open.sort();
+        assert_eq!(open_intents_in(&list), open, "{done:?}");
+        assert_eq!(done.len(), 3, "{done:?}");
+        // A list that is not there: nothing noted, nothing open.
+        assert_eq!(append_in(&d.join("none"), "intent /x\n"), Ok(()));
+        assert!(!d.join("none").exists());
+        assert_eq!(open_intents_in(&d.join("none")), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-2094eo th-2dk9l7: removing service paths is shown safe
+    /// only by a read after it with the unit still stopped and its
+    /// `InactiveExitTimestampMonotonic` unchanged.
+    #[test]
+    fn no_start_between_needs_the_unit_stopped_with_the_same_timestamp() {
+        let at = |state: &str, t: Option<u64>| UnitRead {
+            inactive_exit: t,
+            ..read(state, false)
+        };
+        let before = at("inactive", Some(100));
+        assert!(no_start_between(
+            Some(&before),
+            Some(&at("inactive", Some(100)))
+        ));
+        assert!(no_start_between(
+            Some(&before),
+            Some(&at("failed", Some(100)))
+        ));
+        for after in [
+            at("inactive", Some(150)),
+            at("failed", Some(150)),
+            at("active", Some(100)),
+            at("activating", Some(150)),
+            at("inactive", None),
+        ] {
+            assert!(!no_start_between(Some(&before), Some(&after)), "{after:?}");
+        }
+        assert!(!no_start_between(Some(&before), None));
+        assert!(!no_start_between(None, Some(&before)));
+        assert!(!no_start_between(
+            Some(&at("inactive", None)),
+            Some(&at("inactive", None))
+        ));
+    }
+
+    /// bn-2mtc independent review V1: with the unit read stopped, the
+    /// restore closes every removal left open, a torn last line's among
+    /// them, which then keeps no record; a removal noted after the close is
+    /// open again. A list with nothing open gets no line.
+    #[test]
+    fn a_stopped_unit_closes_every_open_removal_a_torn_one_too() {
+        let at = |state: &str, t: Option<u64>| UnitRead {
+            inactive_exit: t,
+            ..read(state, false)
+        };
+        let d = std::env::temp_dir().join(format!("playpen-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        let mut done = Vec::new();
+        std::fs::write(&list, b"format 2\n").expect("the list");
+        close_removals(&list, &mut done);
+        assert_eq!(
+            std::fs::read_to_string(&list).expect("the list"),
+            "format 2\n",
+            "nothing open, nothing written: {done:?}"
+        );
+        // Open: a raced line, a removing line never closed, and a torn
+        // last line (a restore killed mid-append).
+        std::fs::write(
+            &list,
+            b"format 2\nraced 700 /run/playpen/observer/shared/admit.sock\nremoving 5 /run/playpen/observer\nremoving 9 /sys/fs/bpf/pla",
+        )
+        .expect("the list");
+        let active = at("active", Some(100));
+        assert_eq!(open_races_in(&list, Some(&active)).len(), 3);
+        close_removals(&list, &mut done);
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(done[0].contains("closed the open removals"), "{done:?}");
+        let text = std::fs::read_to_string(&list).expect("the list");
+        assert!(
+            text.ends_with("/sys/fs/bpf/pla\nsettled\n"),
+            "the close is a line of its own after the torn one: {text:?}"
+        );
+        assert_eq!(open_races_in(&list, Some(&active)), Vec::new());
+        assert_eq!(open_races_in(&list, None), Vec::new());
+        // A removal after the close is open until a read after it.
+        let pins = PathBuf::from("/sys/fs/bpf/playpen");
+        assert!(begin_removal(
+            &list,
+            &pins,
+            Some(&at("inactive", Some(100))),
+            &mut done
+        ));
+        assert_eq!(
+            open_races_in(&list, Some(&active)),
+            vec![(pins.clone(), Race::Unresolved)]
+        );
+        // Every append after a torn line starts a line of its own.
+        std::fs::write(&list, b"format 2\nremoving 9 /sys/fs/bpf/pla").expect("the list");
+        append_in(&list, "resolved /x\n").expect("append");
+        assert_eq!(
+            std::fs::read_to_string(&list).expect("the list"),
+            "format 2\nremoving 9 /sys/fs/bpf/pla\nresolved /x\n"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-2mtc independent review V4 and review cr-2094eo th-15363o: a list
+    /// whose first line names a format newer than this playpen reads, one
+    /// whose format line it cannot read, one that is not UTF-8 (after a
+    /// newer head or a known one) and one that cannot be read are refused,
+    /// saying so, and so is no list at all with the record there
+    /// (th-17snet); one of this format, of none (format 1), with a torn line,
+    /// or with a character cut off at its very end (a torn write) is read.
+    #[test]
+    fn a_list_not_read_keeps_the_record() {
+        let d = std::env::temp_dir().join(format!("playpen-format-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        assert_eq!(list_text(&list), Ok(String::new()), "no list");
+        let line = list_refused(&list).expect("no list, with the record there (th-17snet)");
+        assert!(
+            line.contains("is not there")
+                && line.contains("format 2")
+                && line.contains(RESTORE_COMMAND),
+            "{line}"
+        );
+        let read: [(&[u8], &str); 7] = [
+            (b"", ""),
+            (b"1 2 /x\n", "1 2 /x\n"),
+            (b"format 1\n", "format 1\n"),
+            (b"format 2\nremov", "format 2\nremov"),
+            (b"format \n", "format \n"),
+            (b"1 2 /x\nformat 3\n", "1 2 /x\nformat 3\n"),
+            (
+                b"format 2\n1 2 /r\xc3\xa9\n3 4 /\xc3",
+                "format 2\n1 2 /r\u{e9}\n3 4 /",
+            ),
+        ];
+        for (bytes, want) in read {
+            std::fs::write(&list, bytes).expect("the list");
+            assert_eq!(list_text(&list).as_deref(), Ok(want), "{bytes:?}");
+            assert_eq!(list_refused(&list), None, "{bytes:?}");
+        }
+        let refused: [(&[u8], &str); 7] = [
+            (b"format 3\n", "is of format 3, newer"),
+            (b"format 10\nsomething new /x\n", "is of format 10, newer"),
+            (b"format 99999999999\n", "is of format 99999999999, newer"),
+            (
+                b"format 3x\n1 2 /x\n",
+                "has a format line this playpen does not read",
+            ),
+            (b"format 3\n1 2 /x\xff\n5 6 /y\n", "is of format 3, newer"),
+            (
+                b"format 2\n1 2 /x\xff\n5 6 /y\n",
+                "byte 15 of 24 is not UTF-8",
+            ),
+            (b"1 2 /x\n\xff\xfe\n", "byte 7 of 10 is not UTF-8"),
+        ];
+        for (bytes, want) in refused {
+            std::fs::write(&list, bytes).expect("the list");
+            let line = list_refused(&list).unwrap_or_else(|| panic!("read: {bytes:?}"));
+            assert!(
+                line.contains(want)
+                    && line.contains(RESTORE_COMMAND)
+                    && line.contains("nothing was restored"),
+                "{bytes:?}: {line}"
+            );
+            for n in [
+                open_intents_in(&list).len(),
+                listed_in(&list).len(),
+                open_races_in(&list, None).len(),
+            ] {
+                assert_eq!(n, 0, "{bytes:?}");
+            }
+        }
+        std::fs::remove_file(&list).expect("rm");
+        std::fs::create_dir(&list).expect("a directory at the list");
+        let line = list_refused(&list).expect("a list that cannot be read");
+        assert!(line.contains("cannot be read"), "{line}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-2094eo th-2dk9l7 and th-v6tij4: a removal is noted before
+    /// it is made, and stays open (keeping the record) until a read after it
+    /// ends it: safe, it closes; raced, it stays open until the unit is down
+    /// or restarted since; never ended (the restore killed, or its note
+    /// failing), it stays open until the unit is read down. With no list,
+    /// nothing is removed.
+    #[test]
+    fn a_removal_is_noted_first_and_closes_only_on_a_read_after_it() {
+        let at = |state: &str, t: Option<u64>| UnitRead {
+            inactive_exit: t,
+            ..read(state, false)
+        };
+        let before = at("inactive", Some(100));
+        let d = std::env::temp_dir().join(format!("playpen-raced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        let pins = PathBuf::from("/sys/fs/bpf/playpen");
+        let mut done = Vec::new();
+        // No list: refused, nothing noted.
+        assert!(!begin_removal(&list, &pins, Some(&before), &mut done));
+        assert_eq!(done.len(), 1, "{done:?}");
+        std::fs::write(&list, b"").expect("the list");
+        let open = |u: Option<&UnitRead>| open_races_in(&list, u);
+        let none: Vec<(PathBuf, Race)> = Vec::new();
+        // Noted, and nothing after it: open until the unit is read down,
+        // whatever its timestamp says.
+        assert!(begin_removal(&list, &pins, Some(&before), &mut done));
+        for u in [
+            Some(at("active", Some(150))),
+            Some(at("active", Some(10_000))),
+            Some(at("activating", Some(150))),
+            None,
+        ] {
+            assert_eq!(
+                open(u.as_ref()),
+                vec![(pins.clone(), Race::Unresolved)],
+                "{u:?}"
+            );
+        }
+        assert_eq!(open(Some(&at("inactive", Some(150)))), none);
+        assert_eq!(open(Some(&at("failed", Some(150)))), none);
+        // A read after it with no start between: closed.
+        check_no_start_between(
+            &list,
+            Some(&before),
+            Some(&at("inactive", Some(100))),
+            std::slice::from_ref(&pins),
+            &mut done,
+        );
+        assert_eq!(open(Some(&at("active", Some(150)))), none);
+        // Again, and a start began: raced, open until a restart or down.
+        assert!(begin_removal(&list, &pins, Some(&before), &mut done));
+        let said = done.len();
+        check_no_start_between(
+            &list,
+            Some(&before),
+            Some(&at("active", Some(150))),
+            std::slice::from_ref(&pins),
+            &mut done,
+        );
+        assert_eq!(done.len(), said + 1, "{done:?}");
+        assert!(done[said].contains("systemctl restart"), "{done:?}");
+        let raced = vec![(pins.clone(), Race::Raced)];
+        assert_eq!(open(Some(&at("active", Some(150)))), raced);
+        assert_eq!(open(Some(&at("active", None))), raced);
+        assert_eq!(open(None), raced);
+        assert_eq!(open(Some(&at("active", Some(151)))), none);
+        assert_eq!(open(Some(&at("inactive", Some(150)))), none);
+        // A raced timestamp not known: open until the unit is down.
+        std::fs::write(&list, b"").expect("the list");
+        assert!(begin_removal(&list, &pins, Some(&before), &mut done));
+        check_no_start_between(
+            &list,
+            Some(&before),
+            None,
+            std::slice::from_ref(&pins),
+            &mut done,
+        );
+        assert_eq!(
+            open(Some(&at("active", Some(10_000)))),
+            vec![(pins.clone(), Race::Raced)]
+        );
+        assert_eq!(open(Some(&at("inactive", Some(10_000)))), none);
+        // The outcome cannot be noted (the list gone): the removal noted
+        // before stays open, as it would after a kill.
+        std::fs::write(&list, b"").expect("the list");
+        assert!(begin_removal(&list, &pins, Some(&before), &mut done));
+        let kept = std::fs::read(&list).expect("the list");
+        std::fs::remove_file(&list).expect("remove the list");
+        let said = done.len();
+        check_no_start_between(
+            &list,
+            Some(&before),
+            Some(&at("inactive", Some(100))),
+            std::slice::from_ref(&pins),
+            &mut done,
+        );
+        assert_eq!(done.len(), said + 1, "{done:?}");
+        std::fs::write(&list, kept).expect("the list as it was");
+        assert_eq!(
+            open(Some(&at("active", Some(150)))),
+            vec![(pins, Race::Unresolved)]
+        );
+        // Neither intents nor identities read these lines.
+        assert_eq!(open_intents_in(&list), Vec::<PathBuf>::new());
+        assert_eq!(listed_in(&list), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-2mtc: only entries directly in a [`LEFTOVERS`] directory with
+    /// its prefix are the suite's by name.
+    #[test]
+    fn suite_names_are_the_leftover_prefixes_only() {
+        assert!(suite_named(Path::new("/run/observed-qualify.ab")));
+        assert!(suite_named(Path::new("/etc/playpen-qualify-link.x")));
+        assert!(!suite_named(Path::new("/run/playpen")));
+        assert!(!suite_named(Path::new("/sys/fs/bpf/playpen")));
+        assert!(!suite_named(Path::new("/run/x/observed-qualify.ab")));
+        // qualify's own file is no service path (the full guest_qualify
+        // run at 672a01d2 kept every record for it with the unit active).
+        assert!(!at_a_service_path(Path::new(LAST_START)));
+        assert!(!at_a_service_path(Path::new("/run/observed-qualify.ab")));
+        assert!(at_a_service_path(Path::new("/sys/fs/bpf/playpen")));
+        assert!(at_a_service_path(Path::new("/run/playpen/shared")));
+    }
+
     /// Review cr-1qsxld th-3qctbt: a unit down is left to the operator only
     /// when the restore tried to start it.
     #[test]
@@ -1234,9 +2388,190 @@ mod tests {
         let skipped = held_unless_tried(down, false);
         assert_eq!(skipped.unit_down, None);
         assert_eq!(skipped.owned.len(), 1, "{skipped:?}");
-        assert!(skipped.owned[0].contains("no sign that systemd ran a start"));
+        assert!(skipped.owned[0].contains("no sign that systemd ran or answered a start"));
         let as_found = Left::default();
         assert_eq!(held_unless_tried(as_found.clone(), false), as_found);
+    }
+
+    /// bn-2mtc (R2 of bn-3fmi's review): a start systemd answered without
+    /// running it counts, said as how: masked or with no unit file, an
+    /// assertion or a condition tested again, each only with systemd's own
+    /// reply to this start saying so (review cr-2094eo th-1p5b7x: a unit
+    /// already masked, with a start that failed before it reached systemd,
+    /// is no answer). A timestamp that did not grow, or that a read did not
+    /// give, is no sign.
+    #[test]
+    fn a_start_systemd_answered_without_running_counts_and_says_how() {
+        let before = answer_before();
+        let [masked, missing, asserted, skipped, bus, unrun] = replies();
+        let without = |a: &UnitRead, r: &Reply| match systemd_answered(&before, Some(a), r) {
+            Some(Answer::Without(how)) => how,
+            other => panic!("{other:?} for {a:?} {r:?}"),
+        };
+        for (load, r) in [("masked", &masked), ("not-found", &missing)] {
+            let a = UnitRead {
+                load_state: Some(load.into()),
+                ..before.clone()
+            };
+            assert!(without(&a, r).contains(&format!("LoadState={load}")));
+            // Masked before and after, with a start that never reached
+            // systemd, or with the other kind's reply: no answer.
+            for other in [&bus, &unrun, &skipped, &asserted] {
+                assert_eq!(
+                    systemd_answered(&a, Some(&a), other),
+                    None,
+                    "{load} {other:?}"
+                );
+            }
+            let wrong = if load == "masked" { &missing } else { &masked };
+            assert_eq!(systemd_answered(&a, Some(&a), wrong), None, "{load}");
+            // The message with exit 0 is no refusal.
+            let zero = Reply {
+                code: Some(0),
+                ..r.clone()
+            };
+            assert_eq!(systemd_answered(&a, Some(&a), &zero), None, "{load}");
+        }
+        let cond = UnitRead {
+            condition: (Some(20), Some("no".into())),
+            ..before.clone()
+        };
+        assert!(without(&cond, &skipped).contains("ConditionResult=no"));
+        for other in [&bus, &unrun, &asserted, &masked] {
+            assert_eq!(
+                systemd_answered(&before, Some(&cond), other),
+                None,
+                "{other:?}"
+            );
+        }
+        let assert = UnitRead {
+            condition: (Some(20), Some("yes".into())),
+            assertion: (Some(20), Some("no".into())),
+            ..before.clone()
+        };
+        assert!(without(&assert, &asserted).contains("AssertResult=no"));
+        // A grown assertion timestamp with a start that failed locally: the
+        // condition's growth is no answer either, since the start did not
+        // exit 0.
+        for other in [&bus, &unrun, &masked] {
+            assert_eq!(
+                systemd_answered(&before, Some(&assert), other),
+                None,
+                "{other:?}"
+            );
+        }
+    }
+
+    /// The unit read before a start, for the answer tests.
+    fn answer_before() -> UnitRead {
+        UnitRead {
+            inactive_exit: Some(100),
+            condition: (Some(10), Some("yes".into())),
+            assertion: (Some(10), Some("yes".into())),
+            load_state: Some("loaded".into()),
+            ..read("inactive", false)
+        }
+    }
+
+    /// Replies to a start: masked, not found, an assertion failed, skipped
+    /// (exit 0), a bus failure before systemd, and a start that did not run.
+    fn replies() -> [Reply; 6] {
+        let reply = |code: Option<i32>, stderr: &str| Reply {
+            code,
+            stderr: stderr.into(),
+        };
+        [
+            reply(
+                Some(1),
+                "Failed to start playpen-observer.service: Unit playpen-observer.service is masked.",
+            ),
+            reply(
+                Some(5),
+                "Failed to start playpen-observer.service: Unit playpen-observer.service not found.",
+            ),
+            reply(
+                Some(1),
+                "Assertion failed on job for playpen-observer.service.",
+            ),
+            reply(Some(0), ""),
+            reply(
+                Some(1),
+                "Failed to connect to bus: No such file or directory",
+            ),
+            reply(None, ""),
+        ]
+    }
+
+    /// bn-2mtc: what did not move, a timestamp either read omits or one
+    /// that went back is no answer, whatever the reply; a start systemd ran
+    /// is one whatever the reply.
+    #[test]
+    fn no_answer_without_a_grown_timestamp_and_ran_whatever_the_reply() {
+        let before = answer_before();
+        let [masked, missing, asserted, skipped, bus, unrun] = replies();
+        // Nothing moved; a timestamp gone; one that went back.
+        for r in [&masked, &missing, &asserted, &skipped] {
+            assert_eq!(systemd_answered(&before, Some(&before), r), None, "{r:?}");
+        }
+        for (c, a) in [(None, Some(20)), (Some(20), None)] {
+            let gone = UnitRead {
+                condition: (c, Some("no".into())),
+                assertion: (a, Some("no".into())),
+                ..before.clone()
+            };
+            let none_before = UnitRead {
+                condition: (None, None),
+                assertion: (None, None),
+                ..before.clone()
+            };
+            for r in [&asserted, &skipped] {
+                assert_eq!(
+                    systemd_answered(&none_before, Some(&gone), r),
+                    None,
+                    "{gone:?}"
+                );
+            }
+        }
+        let back = UnitRead {
+            condition: (Some(5), Some("no".into())),
+            ..before.clone()
+        };
+        assert_eq!(systemd_answered(&before, Some(&back), &skipped), None);
+        // Loaded or another load state is no answer of its own.
+        let bad = UnitRead {
+            load_state: Some("bad-setting".into()),
+            ..before.clone()
+        };
+        assert_eq!(systemd_answered(&before, Some(&bad), &masked), None);
+        // An unread after is none.
+        assert_eq!(systemd_answered(&before, None, &skipped), None);
+        // A start it ran is Ran, whatever else moved or was replied.
+        let ran = UnitRead {
+            inactive_exit: Some(200),
+            condition: (Some(20), Some("no".into())),
+            ..before.clone()
+        };
+        for r in [&bus, &unrun, &skipped] {
+            assert_eq!(systemd_answered(&before, Some(&ran), r), Some(Answer::Ran));
+        }
+        // Parsed from `systemctl show`.
+        let u = parse_show(
+            true,
+            "ActiveState=inactive\nControlGroup=\nLoadState=masked\nConditionTimestampMonotonic=7\nConditionResult=no\nAssertTimestampMonotonic=8\nAssertResult=yes\n",
+        )
+        .expect("parsed");
+        assert_eq!(u.load_state.as_deref(), Some("masked"));
+        assert_eq!(u.condition, (Some(7), Some("no".into())));
+        assert_eq!(u.assertion, (Some(8), Some("yes".into())));
+        let u = parse_show(
+            true,
+            "ActiveState=inactive\nControlGroup=\nLoadState=\nConditionTimestampMonotonic=\nConditionResult=\n",
+        )
+        .expect("parsed");
+        assert_eq!(
+            (u.load_state, u.condition, u.assertion),
+            (None, (None, None), (None, None))
+        );
     }
 
     /// Review cr-1qsxld th-13smje: a start counts only when systemd ran it.
@@ -1247,23 +2582,17 @@ mod tests {
             ..read(state, false)
         };
         let before = at("inactive", Some(100));
-        assert!(systemd_ran_start(&before, Some(&at("failed", Some(200)))));
-        assert!(systemd_ran_start(&before, Some(&at("active", Some(100)))));
-        assert!(!systemd_ran_start(
-            &before,
-            Some(&at("inactive", Some(100)))
-        ));
-        assert!(!systemd_ran_start(&before, Some(&at("failed", None))));
-        assert!(!systemd_ran_start(&before, Some(&at("failed", Some(0)))));
-        assert!(!systemd_ran_start(&before, Some(&at("failed", Some(50)))));
-        assert!(!systemd_ran_start(&before, None));
+        assert!(counts(&before, Some(&at("failed", Some(200)))));
+        assert!(counts(&before, Some(&at("active", Some(100)))));
+        assert!(!counts(&before, Some(&at("inactive", Some(100)))));
+        assert!(!counts(&before, Some(&at("failed", None))));
+        assert!(!counts(&before, Some(&at("failed", Some(0)))));
+        assert!(!counts(&before, Some(&at("failed", Some(50)))));
+        assert!(!counts(&before, None));
         // Review cr-1qsxld th-2rjclv: a timestamp the before read did not
         // give is no sign of a start.
-        assert!(!systemd_ran_start(
-            &at("inactive", None),
-            Some(&at("failed", Some(5)))
-        ));
-        assert!(systemd_ran_start(
+        assert!(!counts(&at("inactive", None), Some(&at("failed", Some(5)))));
+        assert!(counts(
             &at("inactive", Some(0)),
             Some(&at("failed", Some(5)))
         ));

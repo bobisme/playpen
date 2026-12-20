@@ -119,6 +119,21 @@ const PLANT_HANG: &str = "OBSERVED_QUALIFY_PLANT_HANG_IN_STANDIN";
 /// [`CASE_LIMIT`]. It can only make cases fail.
 const PLANT_HANG_FROZEN: &str = "OBSERVED_QUALIFY_PLANT_HANG_FROZEN";
 
+/// Test-only (`guest_qualify`'s plant of qualify killed while a stand-in
+/// listens, bn-2mtc): with it set, a stand-in hangs once it has made the
+/// service's directories and listens. It can only make cases fail.
+const PLANT_HANG_LISTENING: &str = "OBSERVED_QUALIFY_PLANT_HANG_LISTENING";
+
+/// Test-only (`guest_qualify`'s plant of qualify killed between a
+/// stand-in's making the pin directory and its listing it, review
+/// cr-2094eo th-255rbr): with it set, a stand-in hangs there. It can only
+/// make cases fail.
+const PLANT_HANG_CREATED: &str = "OBSERVED_QUALIFY_PLANT_HANG_CREATED";
+/// Test-only: a stand-in that listens first removes the service's runtime
+/// directory (with the unit stopped), as on a host where it is not there
+/// yet, so that the stand-in makes it (bn-2mtc independent review V2).
+const PLANT_FRESH_RUNTIME: &str = "OBSERVED_QUALIFY_PLANT_FRESH_RUNTIME";
+
 /// Test-only (`guest_qualify`'s forged-report plant): with it set to an
 /// address and port, the IPv4 UDP case's runs send there, to another
 /// unapproved address than the case's. It can only make the case fail.
@@ -3402,10 +3417,13 @@ fn recover(env: &Env, config: Option<&[u8]>, dir_mode: Option<u32>) -> Vec<Strin
         .status()
         .is_ok_and(|s| s.success());
     if !active {
-        // Not running, so a socket at its path is a stand-in's.
+        // Not running, so a socket at its path is a stand-in's: removed
+        // only as the restore removes service paths, checked against a
+        // start of another's in between (review cr-2094eo th-10bk60).
         let socket = env.config.shared_dir().join(admission::SOCKET);
-        if std::fs::symlink_metadata(&socket).is_ok() {
-            let _ = std::fs::remove_file(&socket);
+        match playpen::qualification::pending::remove_service_path(&socket, false) {
+            Ok(said) => done.extend(said),
+            Err(why) => done.push(why),
         }
         match start_unit("start") {
             Ok(()) if active_within(env) => done.push(format!("started {UNIT}")),
@@ -4118,9 +4136,19 @@ impl Drop for Standin<'_> {
             let _ = f.kill();
             let _ = f.wait();
         }
-        let _ = std::fs::remove_file(&self.socket);
-        for dir in self.made.iter().rev() {
-            let _ = std::fs::remove_dir(dir);
+        // As the restore removes service paths (review cr-2094eo
+        // th-10bk60): what cannot be removed safely is said, and the check
+        // after the drop fails the case.
+        let paths =
+            std::iter::once((&self.socket, false)).chain(self.made.iter().rev().map(|d| (d, true)));
+        for (path, dir) in paths {
+            match playpen::qualification::pending::remove_service_path(path, dir) {
+                Ok(said) => said
+                    .iter()
+                    .filter(|l| !l.starts_with("removed "))
+                    .for_each(|l| println!("RESTORE FAILED: {l}")),
+                Err(why) => println!("RESTORE FAILED: {why}"),
+            }
         }
         if let Some(text) = &self.config
             && let Err(why) = put_back_config(text.as_bytes())
@@ -4178,7 +4206,19 @@ impl Standin<'_> {
         if path.exists() {
             return;
         }
+        // Noted before it is made and listed once made, so a restore after
+        // a suite killed at any point removes it before the unit starts
+        // (bn-2mtc; review cr-2094eo th-255rbr).
+        playpen::qualification::pending::note_intent(path).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir(path).expect("mkdir");
+        if std::env::var_os(PLANT_HANG_CREATED).is_some()
+            && path == Path::new(playpen::observer::load::PIN_DIR)
+        {
+            println!("plant: hanging with the pin directory made and not listed");
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+        playpen::qualification::pending::note_created(path).unwrap_or_else(|e| panic!("{e}"));
         std::os::unix::fs::chown(path, Some(uid), Some(uid)).expect("chown");
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
         self.made.push(path.to_path_buf());
@@ -4187,12 +4227,18 @@ impl Standin<'_> {
     /// Starts the stand-in at the installed shared socket: bound by root
     /// and given `owner` (`root`), or bound by `uid` itself (`user`).
     fn listen(&mut self, owner: u32, uid: u32, gid: u32, bind: &str, reply: &str) {
+        if std::env::var_os(PLANT_FRESH_RUNTIME).is_some() {
+            let _ = std::fs::remove_dir_all(&self.env.config.runtime_dir);
+        }
         let pins = PathBuf::from(playpen::observer::load::PIN_DIR);
         self.dir(&pins, 0, 0o700);
         let rt = self.env.config.runtime_dir.clone();
         self.dir(&rt, 0, 0o755);
         self.dir(&self.env.config.shared_dir(), owner, 0o755);
-        let _ = std::fs::remove_file(&self.socket);
+        if let Err(why) = playpen::qualification::pending::remove_service_path(&self.socket, false)
+        {
+            panic!("{why}");
+        }
         let mut c = Command::new(&self.env.helper)
             .arg("--fake-service")
             .arg(&self.socket)
@@ -4215,6 +4261,11 @@ impl Standin<'_> {
             .expect("the stand-in's line");
         assert_eq!(&line, b"listening\n");
         self.fake = Some(c);
+        if std::env::var_os(PLANT_HANG_LISTENING).is_some() {
+            println!("plant: hanging with the stand-in listening");
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(Duration::from_secs(3600));
+        }
     }
 }
 

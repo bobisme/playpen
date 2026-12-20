@@ -988,11 +988,17 @@ fn finish_suite(
         (super::pending::Outcome::UnitDown, said) => {
             push_advice(advice, "not-restored", &said);
         }
-        (super::pending::Outcome::Kept, why) => push_advice(
-            advice,
-            "not-restored",
-            &format!("{why}; the record {} is kept", super::pending::RECORD),
-        ),
+        (super::pending::Outcome::Kept, why) => {
+            let mut said = format!("{why}; the record {} is kept", super::pending::RECORD);
+            // Every keep names the way out (bn-2mtc, review R5 of bn-3fmi).
+            if !said.contains(super::pending::RESTORE_COMMAND) {
+                said = format!(
+                    "{said}; run `{}` as root once that is fixed",
+                    super::pending::RESTORE_COMMAND
+                );
+            }
+            push_advice(advice, "not-restored", &said);
+        }
     }
 }
 

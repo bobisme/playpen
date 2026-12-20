@@ -98,7 +98,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 24] = [
+const CASES: [(&str, Case); 45] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -184,6 +184,90 @@ const CASES: [(&str, Case); 24] = [
     (
         "plant_a_restore_that_did_not_try_the_start_keeps_the_record",
         qualify_killed_show_fails_once,
+    ),
+    (
+        "plant_an_unlisted_entry_left_at_the_suite_s_end_keeps_the_record",
+        end_finds_an_unlisted_entry,
+    ),
+    (
+        "plant_the_unit_down_at_the_suite_s_end_is_said_and_the_record_removed",
+        end_finds_the_unit_down,
+    ),
+    (
+        "plant_a_record_qualify_s_end_cannot_remove_is_kept_naming_the_restore",
+        end_cannot_remove_the_record,
+    ),
+    (
+        "plant_a_start_skipped_by_a_condition_ends_the_record",
+        start_skipped_by_a_condition,
+    ),
+    (
+        "plant_a_start_refused_by_an_assertion_ends_the_record",
+        start_refused_by_an_assertion,
+    ),
+    (
+        "plant_a_start_of_a_masked_unit_ends_the_record",
+        start_refused_masked,
+    ),
+    (
+        "plant_qualify_killed_while_a_stand_in_listens_leaves_none_of_its_directories",
+        killed_while_a_standin_listens,
+    ),
+    (
+        "plant_qualify_killed_while_a_stand_in_makes_a_directory_leaves_none_of_it",
+        killed_while_a_standin_makes_a_directory,
+    ),
+    (
+        "plant_a_start_while_the_restore_removes_service_paths_keeps_the_record",
+        a_start_while_the_restore_removes_service_paths,
+    ),
+    (
+        "plant_a_start_while_the_restore_removes_the_stand_in_s_socket_keeps_the_record",
+        a_start_while_the_restore_removes_the_socket,
+    ),
+    (
+        "plant_a_start_while_a_stand_in_s_drop_removes_its_paths_keeps_the_record",
+        a_start_while_a_stand_in_s_drop_removes_its_paths,
+    ),
+    (
+        "plant_an_old_record_leaves_the_configuration_s_owner",
+        an_old_record_leaves_the_configuration_s_owner,
+    ),
+    (
+        "plant_a_restore_killed_between_its_removal_and_its_read_after_can_be_recovered",
+        killed_restore,
+    ),
+    (
+        "plant_a_restore_killed_between_its_removal_and_its_read_after_with_its_last_line_torn_can_be_recovered",
+        killed_restore_torn,
+    ),
+    (
+        "plant_a_stand_in_s_directory_the_service_filled_is_left_and_keeps_the_record",
+        a_filled_stand_in_directory,
+    ),
+    (
+        "plant_a_start_just_after_the_restore_reads_the_unit_stopped_keeps_the_record",
+        a_start_just_after_the_restore_reads_the_unit_stopped,
+    ),
+    (
+        "plant_a_kill_while_the_suite_stops_the_unit_leaves_the_service_s_pins",
+        a_kill_while_the_suite_stops_the_unit_leaves_the_service_s_pins,
+    ),
+    (
+        "plant_a_restore_leaves_the_socket_of_a_unit_not_settled",
+        a_restore_leaves_the_socket_of_a_unit_not_settled,
+    ),
+    (
+        "plant_a_list_of_a_newer_format_is_not_acted_on",
+        a_list_of_a_newer_format_is_not_acted_on,
+    ),
+    (
+        "plant_the_configuration_s_owner_is_put_back_by_the_restore",
+        killed_config_group,
+    ),
+    (
+        "plant_a_start_with_no_unit_file_ends_the_record_and_install_fixes_it",
+        start_refused_no_unit_file,
     ),
     // Last: it uninstalls the service and installs it again.
     (
@@ -1892,7 +1976,7 @@ fn qualify_killed_show_fails_once() {
     assert_eq!(start_code, 1, "{start_said}");
     assert!(
         start_said.contains("\"record\":\"kept\"")
-            && start_said.contains("no sign that systemd ran a start"),
+            && start_said.contains("no sign that systemd ran or answered a start"),
         "{start_said}"
     );
     assert!(
@@ -1910,7 +1994,7 @@ fn qualify_killed_show_fails_once() {
     assert_eq!(stamp_code, 1, "{stamp_said}");
     assert!(
         stamp_said.contains("\"record\":\"kept\"")
-            && stamp_said.contains("no sign that systemd ran a start"),
+            && stamp_said.contains("no sign that systemd ran or answered a start"),
         "{stamp_said}"
     );
     assert!(
@@ -1931,7 +2015,8 @@ fn qualify_killed_show_fails_once() {
     );
     assert_eq!(code, 1, "{said}");
     assert!(
-        said.contains("\"record\":\"kept\"") && said.contains("no sign that systemd ran a start"),
+        said.contains("\"record\":\"kept\"")
+            && said.contains("no sign that systemd ran or answered a start"),
         "{said}"
     );
     assert!(
@@ -2313,4 +2398,1680 @@ fn stopped() {
         v["installed"]
     );
     nothing_passed(&v);
+}
+
+// ---- qualify's own end, and a start systemd answers without running (bn-2mtc) ----
+
+/// The wrapper's line for a case it does not run (as [`wrapper`]'s).
+const IGNORED_LINE: &str = "printf '\\nrunning 1 test\\ntest %s ... ignored, not run by this plant\\n\\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\\n' \"${@: -1}\"";
+
+/// The last case qualify runs: its order is the selection case, then each
+/// row's cases, then each family's, each once (`observed::all_cases`),
+/// read from `qualify --list`.
+fn last_case() -> String {
+    let out = Command::new(BIN)
+        .args([
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--list",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("qualify --list");
+    let v: Value = serde_json::from_slice(&out.stdout).expect("qualify --list's JSON");
+    let mut order: Vec<String> = vec![SELECTION.to_owned()];
+    for group in ["rows", "families"] {
+        for r in v[group].as_array().into_iter().flatten() {
+            for c in r["cases"].as_array().into_iter().flatten() {
+                let c = c.as_str().unwrap_or_default().to_owned();
+                if !order.contains(&c) {
+                    order.push(c);
+                }
+            }
+        }
+    }
+    order.pop().expect("a case")
+}
+
+/// The advice of `type` in a report, its messages.
+fn advice_of(v: &Value, kind: &str) -> Vec<String> {
+    v["advice"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["type"] == kind)
+        .filter_map(|a| a["message"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `--restore`, as JSON: its exit code, its `said` and its `record`.
+fn restore_json() -> (i32, String, String) {
+    let (code, out) = playpen(&[
+        "--format",
+        "json",
+        "qualify",
+        "--profile",
+        "observed-native",
+        "--restore",
+    ]);
+    let v: Value = serde_json::from_str(out.lines().next().unwrap_or_default())
+        .unwrap_or_else(|e| panic!("the restore's JSON: {e}: {out}"));
+    (
+        code,
+        v["said"].as_str().unwrap_or_default().to_owned(),
+        v["record"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+/// The unit started again by hand, and active within 60 s.
+fn start_by_hand() {
+    let _ = systemctl(&["reset-failed", UNIT]);
+    let _ = systemctl(&["start", UNIT]);
+    lifecycle::wait_active(0, Duration::from_secs(60));
+}
+
+/// R1 of bn-3fmi's independent review: an entry with the suite's names
+/// that no process of the suite listed, made by a process of the suite.
+/// The restore after each process puts back what it can and reports only
+/// that, so qualify's end, which reads what differs, is the first and only
+/// place that finds it: the record is kept, the advice names the entry
+/// and the restore, and the profile is not ok. Removed by hand, the
+/// restore ends the record. With qualify's end planted to remove the
+/// record unchecked, `guest_qualify` passed (bn-3fmi review, `finish_suite`).
+fn end_finds_an_unlisted_entry() {
+    use playpen::qualification::pending::{RECORD, RESTORE_COMMAND};
+    let config = std::fs::read(playpen::observer::service::CONFIG).expect("the configuration");
+    let entry = "/run/observed-qualify.bn-2mtc-unlisted";
+    let dir = wrapper(
+        "end-unlisted",
+        &[],
+        &format!("\"$SUITE\" \"$@\"; rc=$?\nmkdir -p {entry}\nexit $rc"),
+    );
+    let (code, v) = qualify(BIN, &dir);
+    let kept = std::path::Path::new(RECORD).exists();
+    let not_restored = advice_of(&v, "not-restored");
+    let _ = std::fs::remove_dir(entry);
+    let (rcode, rsaid, rrecord) = restore_json();
+    show(&format!(
+        "after removing {entry}: restore {rcode} {rrecord}: {rsaid}"
+    ));
+    assert_eq!(code, 1, "{v}");
+    assert_ne!(v["ok"], true, "{v}");
+    assert!(kept, "qualify's end removed the record with {entry} left");
+    assert!(
+        not_restored
+            .iter()
+            .any(|m| m.contains(entry) && m.contains("kept") && m.contains(RESTORE_COMMAND)),
+        "no advice names {entry}, the record kept and the restore: {not_restored:?}"
+    );
+    assert_eq!((rcode, rrecord.as_str()), (0, "removed"), "{rsaid}");
+    as_found(&config);
+}
+
+/// R1: the suite's last process leaves the unit unable to start (an
+/// operator's drop-in whose `ExecStartPre` fails) and stopped. The restore
+/// after that process cannot start it, and qualify's end tries again:
+/// systemd runs that start, so all that qualify changed is put back and the
+/// record is removed, and the advice says the unit did not start again and
+/// how to start it.
+fn end_finds_the_unit_down() {
+    use playpen::qualification::pending::RECORD;
+    let config = std::fs::read(playpen::observer::service::CONFIG).expect("the configuration");
+    let last = last_case();
+    let stamp = "/run/qualify-end-unit-down.stamp";
+    let _ = std::fs::remove_file(stamp);
+    let parent = std::path::Path::new(BROKEN_DROPIN)
+        .parent()
+        .expect("a parent")
+        .display()
+        .to_string();
+    let dir = wrapper(
+        "end-unit-down",
+        &[&last],
+        &format!(
+            "if [ \"${{@: -1}}\" = {last} ]; then\n  mkdir -p {parent}\n  printf '[Service]\\nExecStartPre=/usr/bin/bash -c \"exit 1\"\\n' > {BROKEN_DROPIN}\n  systemctl daemon-reload\n  systemctl stop {UNIT}\n  : > {stamp}\n  {IGNORED_LINE}\n  exit 0\nfi\nexec \"$SUITE\" \"$@\""
+        ),
+    );
+    let (code, v) = qualify(BIN, &dir);
+    let planted = std::path::Path::new(stamp).exists();
+    let kept = std::path::Path::new(RECORD).exists();
+    let not_restored = advice_of(&v, "not-restored");
+    let _ = std::fs::remove_file(BROKEN_DROPIN);
+    let _ = systemctl(&["daemon-reload"]);
+    if kept {
+        let (c, said, rec) = restore_json();
+        show(&format!("cleanup restore {c} {rec}: {said}"));
+    }
+    start_by_hand();
+    assert!(planted, "the last case, {last}, was not run by the wrapper");
+    assert_eq!(code, 1, "{v}");
+    assert_ne!(v["ok"], true, "{v}");
+    assert!(!kept, "the record was kept with all of qualify's put back");
+    assert!(
+        not_restored
+            .iter()
+            .any(|m| m.contains("did not start again")
+                && m.contains(&format!("systemctl start {UNIT}"))
+                && m.contains(&format!("removed {RECORD}"))),
+        "no advice says the unit did not start again: {not_restored:?}"
+    );
+    as_found(&config);
+}
+
+/// R5 of bn-3fmi's review: qualify's end cannot remove the record (a
+/// process of the suite rewrote its nonce, as another qualification's
+/// record would carry another): the record is kept, and the advice names
+/// the restore, as every other keep does.
+fn end_cannot_remove_the_record() {
+    use playpen::qualification::pending::{RECORD, RESTORE_COMMAND};
+    let config = std::fs::read(playpen::observer::service::CONFIG).expect("the configuration");
+    let dir = wrapper(
+        "end-nonce",
+        &[],
+        &format!(
+            "\"$SUITE\" \"$@\"; rc=$?\nr=$(<{RECORD})\nif [[ $r =~ \\\"nonce\\\":[0-9]+ ]]; then printf '%s' \"${{r/${{BASH_REMATCH[0]}}/\\\"nonce\\\":1}}\" > {RECORD}; fi\nexit $rc"
+        ),
+    );
+    let (code, v) = qualify(BIN, &dir);
+    let kept = std::path::Path::new(RECORD).exists();
+    let not_restored = advice_of(&v, "not-restored");
+    let (rcode, rsaid, rrecord) = restore_json();
+    show(&format!("restore {rcode} {rrecord}: {rsaid}"));
+    assert_eq!(code, 1, "{v}");
+    assert!(kept, "the record another nonce names was removed");
+    assert!(
+        not_restored
+            .iter()
+            .any(|m| m.contains("another qualification's") && m.contains(RESTORE_COMMAND)),
+        "the advice does not name the restore: {not_restored:?}"
+    );
+    assert_eq!((rcode, rrecord.as_str()), (0, "removed"), "{rsaid}");
+    as_found(&config);
+}
+
+/// How systemd answers a start without running it (R2 of bn-3fmi's
+/// review).
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// A condition of the unit fails: the start is skipped and
+    /// `systemctl start` exits 0.
+    Condition,
+    /// An assertion fails.
+    Assert,
+    /// The unit is masked.
+    Masked,
+    /// Its unit file is gone.
+    NotFound,
+}
+
+const ANSWER_DROPIN: &str = "/etc/systemd/system/playpen-observer.service.d/zz-bn-2mtc.conf";
+
+/// Makes the unit so that systemd answers its start without running it,
+/// as `answer` says.
+fn make_answer(answer: Answer, unit_file: &str) {
+    let dropin_dir = std::path::Path::new(ANSWER_DROPIN)
+        .parent()
+        .expect("a parent");
+    match answer {
+        Answer::Condition | Answer::Assert => {
+            std::fs::create_dir_all(dropin_dir).expect("mkdir the drop-in directory");
+            let key = if matches!(answer, Answer::Condition) {
+                "ConditionPathExists"
+            } else {
+                "AssertPathExists"
+            };
+            write(
+                ANSWER_DROPIN,
+                &format!("[Unit]\n{key}=/nonexistent/bn-2mtc\n"),
+            );
+        }
+        Answer::Masked => {
+            let m = systemctl(&["mask", UNIT]);
+            assert!(
+                m.status.success(),
+                "mask: {}",
+                String::from_utf8_lossy(&m.stderr)
+            );
+        }
+        Answer::NotFound => std::fs::remove_file(unit_file).expect("remove the unit file"),
+    }
+}
+
+/// The operator's fix of [`make_answer`]: its exit code and what it said.
+fn undo_answer(answer: Answer, unit_file: &str, unit_text: &[u8]) -> (i32, String) {
+    match answer {
+        Answer::Condition | Answer::Assert => {
+            let _ = std::fs::remove_file(ANSWER_DROPIN);
+            let _ = systemctl(&["daemon-reload"]);
+            (0, String::new())
+        }
+        Answer::Masked => {
+            let _ = systemctl(&["unmask", UNIT]);
+            let _ = systemctl(&["daemon-reload"]);
+            (0, String::new())
+        }
+        Answer::NotFound => {
+            let op = OPERATOR.to_string();
+            let got = playpen(&["observer", "install", "--operator", &op]);
+            if got.0 != 0 {
+                // Put back by hand, so later cases have a unit.
+                std::fs::write(unit_file, unit_text).expect("put back the unit file");
+                let _ = systemctl(&["daemon-reload"]);
+            }
+            got
+        }
+    }
+}
+
+/// R2: qualify and its suite killed mid-case, and then the unit made so
+/// that systemd answers its start without running it (`answer`). The
+/// restore puts back all that qualify changed and starts the unit; systemd
+/// answers; the restore says how, removes the record and exits 1. Before,
+/// the unit's `InactiveExitTimestampMonotonic` did not move, so every
+/// restore kept the record, saying "the start or a read of the unit
+/// failed" when systemd had answered; and for a unit file gone, `observer
+/// install`, the fix, stayed refused for the record. Here the operator's
+/// fix is made, and works. Before that restore, one whose `systemctl
+/// start` fails before it reaches systemd (the unit already masked, without
+/// its file, or with its failing condition or assertion) keeps the record:
+/// only systemd's own reply to this start is its answer (review cr-2094eo
+/// th-1p5b7x).
+fn start_answered(answer: Answer) {
+    use playpen::qualification::pending::RECORD;
+    let (config, _) = killed_mid_case(&format!("answered-{answer:?}"), true);
+    assert!(
+        std::path::Path::new(RECORD).exists(),
+        "no record after qualify was killed"
+    );
+    let unit_file = playpen::observer::install::UNIT_FILE;
+    let unit_text = std::fs::read(unit_file).expect("the unit file");
+    make_answer(answer, unit_file);
+    assert!(
+        systemctl(&["daemon-reload"]).status.success(),
+        "daemon-reload"
+    );
+    // First a restore whose `systemctl start` fails before it reaches
+    // systemd, the reads around it succeeding: the unit's state (masked,
+    // without a unit file) or its timestamps alone are no answer of this
+    // start, so the record is kept (review cr-2094eo th-1p5b7x).
+    let (local_code, local_said) = start_fails(&[
+        "--format",
+        "json",
+        "qualify",
+        "--profile",
+        "observed-native",
+        "--restore",
+    ]);
+    let local_kept = std::path::Path::new(RECORD).exists();
+    show(&format!(
+        "{answer:?}: a start that failed locally: restore {local_code}: {local_said}"
+    ));
+    let (code, said, record) = restore_json();
+    let kept = std::path::Path::new(RECORD).exists();
+    show(&format!("{answer:?}: restore {code} {record}: {said}"));
+    // The operator's fix.
+    let (fix_code, fixed) = undo_answer(answer, unit_file, &unit_text);
+    if kept {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    start_by_hand();
+    let want = match answer {
+        Answer::Condition => "ConditionResult=no",
+        Answer::Assert => "AssertResult=no",
+        Answer::Masked => "LoadState=masked",
+        Answer::NotFound => "LoadState=not-found",
+    };
+    assert_eq!(local_code, 1, "{local_said}");
+    assert!(
+        local_kept && local_said.contains("\"record\":\"kept\""),
+        "a start that never reached systemd ended the record: {local_said}"
+    );
+    assert!(
+        local_said.contains("put back /etc/playpen/observer.conf"),
+        "the configuration was not put back: {local_said}"
+    );
+    assert_eq!((code, record.as_str()), (1, "removed"), "{said}");
+    assert!(!kept, "the record was kept: {said}");
+    assert!(
+        said.contains(want),
+        "the restore does not say {want}: {said}"
+    );
+    assert!(
+        !said.contains("the start or a read of the unit failed"),
+        "the restore says the start failed to reach systemd: {said}"
+    );
+    assert_eq!(fix_code, 0, "the operator's fix: {fixed}");
+    as_found(&config);
+}
+
+fn start_skipped_by_a_condition() {
+    start_answered(Answer::Condition);
+}
+
+fn start_refused_by_an_assertion() {
+    start_answered(Answer::Assert);
+}
+
+fn start_refused_masked() {
+    start_answered(Answer::Masked);
+}
+
+fn start_refused_no_unit_file() {
+    start_answered(Answer::NotFound);
+}
+
+/// R3: qualify and its suite killed while a stand-in listens, with the
+/// service's directories it made (the sensor's pin directory among them)
+/// still there and the unit stopped. The restore removes what the stand-in
+/// made before it starts the unit, so the service starts with directories
+/// of its own. Before, they were not listed and the restore left them; at
+/// 9ae13bd8 the service replaced the pin directory itself (another inode
+/// after the start), so what this case adds there is the restore's own
+/// removal, said, not a service that ran with the stand-in's.
+fn killed_while_a_standin_listens() {
+    standin_killed(
+        "killed-listening",
+        "OBSERVED_QUALIFY_PLANT_HANG_LISTENING=1",
+    );
+}
+
+/// Review cr-2094eo th-255rbr: qualify and its suite killed after a
+/// stand-in made the pin directory and before it listed it. Its intent,
+/// noted before the directory was made, has the restore remove it before
+/// it starts the unit, as a listed one is.
+fn killed_while_a_standin_makes_a_directory() {
+    standin_killed("killed-creating", "OBSERVED_QUALIFY_PLANT_HANG_CREATED=1");
+}
+
+/// Qualify and its suite killed in a stand-in's case, hung by `knob` with
+/// the unit stopped and the stand-in's pin directory there: the restore
+/// removes the directory, says so, and the service starts with its own.
+fn standin_killed(name: &str, knob: &str) {
+    use std::os::unix::fs::MetadataExt as _;
+    let pins = playpen::observer::load::PIN_DIR;
+    let hung = standin_made_pins;
+    let (config, _) = killed_in(
+        name,
+        "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release",
+        knob,
+        &hung,
+        true,
+    );
+    let standin = std::fs::symlink_metadata(pins).expect("the stand-in's pin directory");
+    let (code, said, record) = restore_json();
+    let now = std::fs::symlink_metadata(pins).ok();
+    show(&format!(
+        "restore {code} {record}: {said}; the pin directory was {}:{}, is {:?}",
+        standin.dev(),
+        standin.ino(),
+        now.as_ref().map(|m| (m.dev(), m.ino()))
+    ));
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert_eq!((code, record.as_str()), (0, "removed"), "{said}");
+    assert!(
+        said.contains(&format!("removed {pins}")),
+        "the restore did not remove the stand-in's {pins}: {said}"
+    );
+    assert!(
+        now.is_some_and(|m| (m.dev(), m.ino()) != (standin.dev(), standin.ino())),
+        "the service runs with the stand-in's {pins}"
+    );
+    as_found(&config);
+}
+
+/// R4: qualify and its suite killed mid-case, the configuration's bytes
+/// then put back by hand and its group changed. The restore puts back its
+/// owner as recorded; before, the record had no owner, and a configuration
+/// of root's with the recorded bytes and mode and another group was taken
+/// as put back.
+fn killed_config_group() {
+    use std::os::unix::fs::MetadataExt as _;
+    let cfg = playpen::observer::service::CONFIG;
+    let (config, _) = killed_mid_case("killed-config-group", true);
+    // Its bytes put back by hand (in place: its mode and owner kept), so
+    // that only its group differs and nothing else makes the restore write
+    // it.
+    std::fs::write(cfg, &config).expect("put back the configuration's bytes");
+    let was = std::fs::symlink_metadata(cfg).expect("the configuration");
+    std::os::unix::fs::chown(cfg, None, Some(OPERATOR)).expect("chgrp the configuration");
+    let (code, said, record) = restore_json();
+    let now = std::fs::symlink_metadata(cfg).expect("the configuration");
+    show(&format!(
+        "restore {code} {record}: {said}; owner {}:{} -> {}:{}",
+        was.uid(),
+        was.gid(),
+        now.uid(),
+        now.gid()
+    ));
+    if now.gid() != 0 {
+        std::os::unix::fs::chown(cfg, Some(0), Some(0)).expect("chown back");
+    }
+    assert_eq!((code, record.as_str()), (0, "removed"), "{said}");
+    assert_eq!(
+        (now.uid(), now.gid()),
+        (0, 0),
+        "the configuration's owner was not put back: {said}"
+    );
+    as_found(&config);
+}
+
+/// Takes every `config_owner` out of `v`: how many there were.
+fn strip(v: &mut Value) -> usize {
+    match v {
+        Value::Object(m) => {
+            usize::from(m.remove("config_owner").is_some())
+                + m.values_mut().map(strip).sum::<usize>()
+        }
+        Value::Array(a) => a.iter_mut().map(strip).sum(),
+        _ => 0,
+    }
+}
+
+/// Review cr-2094eo th-2n1fcd: a record made before owners were recorded
+/// (`config_owner` taken out of it) and a configuration of root's with
+/// another group: the restore neither compares nor changes its owner, as
+/// before, both with its bytes and mode as recorded and with its mode to
+/// put back (written in place, its group kept); the record is removed.
+fn an_old_record_leaves_the_configuration_s_owner() {
+    use playpen::qualification::pending::RECORD;
+    use std::os::unix::fs::MetadataExt as _;
+    let cfg = playpen::observer::service::CONFIG;
+    for changed_mode in [false, true] {
+        let (config, _) = killed_mid_case("killed-old-record", true);
+        let mut v: Value = serde_json::from_slice(&std::fs::read(RECORD).expect("the record"))
+            .expect("the record's JSON");
+        assert_eq!(
+            strip(&mut v),
+            1,
+            "the record has no config_owner to take out: {v}"
+        );
+        // In place: the record's mode and owner kept.
+        std::fs::write(RECORD, serde_json::to_vec(&v).expect("JSON")).expect("rewrite the record");
+        std::fs::write(cfg, &config).expect("put back the configuration's bytes");
+        let was = std::fs::symlink_metadata(cfg).expect("the configuration");
+        std::os::unix::fs::chown(cfg, None, Some(OPERATOR)).expect("chgrp the configuration");
+        if changed_mode {
+            std::fs::set_permissions(cfg, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        }
+        let (code, said, record) = restore_json();
+        let now = std::fs::symlink_metadata(cfg).expect("the configuration");
+        show(&format!(
+            "mode changed {changed_mode}: restore {code} {record}: {said}; mode {:o} -> {:o}, owner {}:{} -> {}:{}",
+            was.mode() & 0o7777,
+            now.mode() & 0o7777,
+            was.uid(),
+            was.gid(),
+            now.uid(),
+            now.gid()
+        ));
+        std::os::unix::fs::chown(cfg, Some(0), Some(0)).expect("chown back");
+        if std::path::Path::new(RECORD).exists() {
+            let (c, s, r) = restore_json();
+            show(&format!("cleanup restore {c} {r}: {s}"));
+        }
+        assert_eq!((code, record.as_str()), (0, "removed"), "{said}");
+        assert_eq!(
+            (now.uid(), now.gid()),
+            (0, OPERATOR),
+            "the restore changed the owner of the configuration of an old record: {said}"
+        );
+        assert_eq!(
+            now.mode() & 0o7777,
+            was.mode() & 0o7777,
+            "its mode was not put back: {said}"
+        );
+        as_found(&config);
+    }
+}
+
+/// Review cr-2094eo th-2dk9l7: qualify and its suite killed while a
+/// stand-in listens, then a restore during which the unit is started by
+/// another (a `systemctl` whose first `show` after the stand-in's pin
+/// directory is gone starts the unit for real first): its removal of the
+/// service's paths may have overlapped the start, so the record is kept and
+/// the restore says to restart the unit. A second restore, the unit not
+/// restarted, keeps it too; after `systemctl restart`, the restore ends it.
+fn a_start_while_the_restore_removes_service_paths() {
+    let pins = playpen::observer::load::PIN_DIR;
+    let hung = standin_made_pins;
+    let (config, _) = killed_in(
+        "killed-raced",
+        "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_LISTENING=1",
+        &hung,
+        true,
+    );
+    started_while_removed(pins, &config);
+}
+
+/// Review cr-2094eo th-ndpgg4: qualify and its suite killed mid-case with
+/// the unit stopped, and a socket at the service's admission path (bound
+/// here, as a stand-in's would be); then a restore during which the unit is
+/// started by another as soon as that socket is removed. The removal is
+/// noted and checked as every removal at the service's paths: the record is
+/// kept until the unit is restarted. Before, the restore unlinked the
+/// socket on its earlier read, and a start between could lose the
+/// service's own with the record removed.
+fn a_start_while_the_restore_removes_the_socket() {
+    let (config, _) = killed_mid_case("killed-socket-raced", true);
+    let socket = lifecycle::config()
+        .shared_dir()
+        .join(playpen::observer::admission::SOCKET);
+    let _ = std::fs::remove_file(&socket);
+    let held = std::os::unix::net::UnixListener::bind(&socket)
+        .unwrap_or_else(|e| panic!("bind {}: {e}", socket.display()));
+    started_while_removed(&socket.display().to_string(), &config);
+    drop(held);
+}
+
+/// After qualify was killed with the unit stopped and `path`, at one of
+/// the service's paths, there for the restore to remove: a restore whose
+/// `systemctl` starts the unit for real at its first `show` after `path` is
+/// gone (and checks that the removal was noted first) keeps the record and
+/// says the start may have overlapped; a second restore keeps it; after a
+/// restart, the restore removes it.
+fn started_while_removed(path: &str, config: &[u8]) {
+    use playpen::qualification::pending::RECORD;
+    let pins = path;
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let stamp = "/run/qualify-raced.stamp";
+    let created = playpen::qualification::pending::CREATED;
+    let _ = std::fs::remove_file(stamp);
+    let (code, said) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\nif [ \"$1\" = show ] && [ ! -e {pins} ] && [ ! -e {stamp} ]; then\n  noted=unnoted\n  while IFS= read -r l; do case $l in \"removing \"*\" {pins}\") noted=noted ;; esac; done < {created}\n  echo \"$noted\" > {stamp}\n  {real} start {UNIT}\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        &[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--restore",
+        ],
+    );
+    let noted = std::fs::read_to_string(stamp).unwrap_or_default();
+    let raced = !noted.is_empty();
+    let kept = std::path::Path::new(RECORD).exists();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let (again_code, again_said, again_record) = restore_json();
+    let _ = systemctl(&["restart", UNIT]);
+    lifecycle::wait_active(0, Duration::from_secs(60));
+    let (last_code, last_said, last_record) = restore_json();
+    show(&format!(
+        "raced restore {code}: {said}\nagain {again_code} {again_record}: {again_said}\nafter a restart {last_code} {last_record}: {last_said}"
+    ));
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(
+        raced,
+        "the wrapper did not start the unit during the restore: {said}"
+    );
+    assert!(active, "the unit the wrapper started is not active: {said}");
+    assert_eq!(
+        noted.trim(),
+        "noted",
+        "the restore removed {pins} before it noted the removal (review cr-2094eo th-v6tij4)"
+    );
+    assert_eq!(code, 1, "{said}");
+    assert!(
+        kept && said.contains("\"record\":\"kept\""),
+        "a restore that a start may have overlapped ended the record: {said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "may have been started while this restore removed {pins}"
+        )),
+        "the restore does not say the start may have overlapped: {said}"
+    );
+    assert_eq!(
+        (again_code, again_record.as_str()),
+        (1, "kept"),
+        "{again_said}"
+    );
+    assert!(
+        again_said.contains("has not been restarted since"),
+        "{again_said}"
+    );
+    assert_eq!(
+        (last_code, last_record.as_str()),
+        (0, "removed"),
+        "{last_said}"
+    );
+    as_found(config);
+}
+
+/// Review cr-2094eo th-10bk60: qualify runs a stand-in's case, and the unit
+/// is started by another while the stand-in's drop removes what it made (a
+/// `systemctl`, bound over the real one for qualify and its suite, that
+/// starts the unit for real at its first `show` after the drop has noted
+/// and removed the stand-in's pin directory). The suite removes service
+/// paths only as the restore does, so the removal is found raced and qualify
+/// keeps the record, saying to restart the unit; after a restart, the
+/// restore ends it. Before, the drop unlinked the socket and the
+/// directories on its earlier read, and the record could go with the
+/// service's own paths removed.
+fn a_start_while_a_stand_in_s_drop_removes_its_paths() {
+    use playpen::qualification::pending::{CREATED, RECORD};
+    let config = std::fs::read(playpen::observer::service::CONFIG).expect("the configuration");
+    let pins = playpen::observer::load::PIN_DIR;
+    let case = "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release";
+    let dir = wrapper("drop-raced", &[case], "exec \"$SUITE\" \"$@\"");
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let stamp = "/run/qualify-drop-raced.stamp";
+    let _ = std::fs::remove_file(stamp);
+    let (code, out) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\nif [ \"$1\" = show ] && [ ! -e {pins} ] && [ ! -e {stamp} ] && [ -e {CREATED} ]; then\n  hit=0\n  while IFS= read -r l; do case $l in \"removing \"*\" {pins}\") hit=1 ;; esac; done < {CREATED}\n  if [ $hit = 1 ]; then : > {stamp}; {real} start {UNIT}; fi\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        &[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--tests",
+            &dir,
+        ],
+    );
+    let raced = std::path::Path::new(stamp).exists();
+    let kept = std::path::Path::new(RECORD).exists();
+    let v: Value = serde_json::from_str(out.lines().next().unwrap_or_default())
+        .unwrap_or_else(|e| panic!("qualify's JSON: {e}: {out}"));
+    let not_restored = advice_of(&v, "not-restored");
+    let _ = systemctl(&["restart", UNIT]);
+    lifecycle::wait_active(0, Duration::from_secs(60));
+    let (rcode, rsaid, rrecord) = restore_json();
+    show(&format!(
+        "qualify {code}: {not_restored:?}\nafter a restart: restore {rcode} {rrecord}: {rsaid}"
+    ));
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(
+        raced,
+        "the wrapper did not start the unit during the drop: {out}"
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(
+        kept,
+        "qualify removed the record after a raced removal: {out}"
+    );
+    assert!(
+        not_restored.iter().any(|m| m.contains(&format!(
+            "may have been started while a restore removed {pins}"
+        ))),
+        "qualify's end does not name the raced removal: {not_restored:?}"
+    );
+    assert_eq!((rcode, rrecord.as_str()), (0, "removed"), "{rsaid}");
+    as_found(&config);
+}
+
+/// Whether a stand-in has made the pin directory: the unit not active,
+/// the directory there, and the stand-in's `intent` line for it in the
+/// list, which it writes before its `mkdir` and only when nothing is there
+/// (`Standin::dir`). The directory alone is not enough: while the suite's
+/// `systemctl stop` runs, the unit reads `deactivating` and the service's
+/// own pins are there until the unit's `ExecStopPost` (`unpin`) removes
+/// them. A case that takes that for its hang kills qualify before the
+/// stand-in made anything (bn-2mtc: `trace-b43d1a5d-4.log`, 2 failures of
+/// 25; made certain by [`SlowUnpin`] in
+/// `plant_a_kill_while_the_suite_stops_the_unit_leaves_the_service_s_pins`).
+fn standin_made_pins() -> bool {
+    let pins = playpen::observer::load::PIN_DIR;
+    !systemctl(&["is-active", "--quiet", UNIT]).status.success()
+        && std::fs::symlink_metadata(pins).is_ok()
+        && std::fs::read_to_string(playpen::qualification::pending::CREATED)
+            .is_ok_and(|l| l.lines().any(|l| l == format!("intent {pins}")))
+}
+
+/// Test-only: a runtime drop-in that holds the unit's `ExecStopPost` 20 s
+/// before its `unpin` (bash's builtins only: the guest has no `sleep`), so
+/// that a stop's window with the unit `deactivating` and the service's pins
+/// still there lasts long enough to be seen. Removed when dropped.
+struct SlowUnpin;
+
+const SLOW_UNPIN: &str =
+    "/run/systemd/system/playpen-observer.service.d/zz-qualify-slow-unpin.conf";
+
+impl SlowUnpin {
+    fn install() -> Self {
+        std::fs::create_dir_all(std::path::Path::new(SLOW_UNPIN).parent().expect("a parent"))
+            .expect("mkdir the drop-in directory");
+        // `$$` is systemd's `$`.
+        write(
+            SLOW_UNPIN,
+            "[Service]\nExecStopPost=\nExecStopPost=/usr/bin/bash -c 'coproc { read -r _; }; read -t 20 -r _ <&$${COPROC[0]}; exit 0'\nExecStopPost=/usr/local/bin/playpen observer unpin\n",
+        );
+        assert!(
+            systemctl(&["daemon-reload"]).status.success(),
+            "daemon-reload"
+        );
+        Self
+    }
+}
+
+impl Drop for SlowUnpin {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(SLOW_UNPIN);
+        let _ = systemctl(&["daemon-reload"]);
+    }
+}
+
+/// The device and inode at `path`, if anything is there.
+fn identity(path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+/// bn-2mtc: qualify killed while its suite stops the unit, the unit
+/// `deactivating` and the service's own pins still there (held 20 s by
+/// [`SlowUnpin`]), before any stand-in made or listed anything: the state
+/// `trace-b43d1a5d-4.log` found. A restore then, the unit still
+/// `deactivating`, must leave the pins (which it did not make, and which
+/// the unit's `unpin` removes) and the unit alone (no start: review
+/// cr-2094eo th-1xtwsh), say why, and keep the record; one once the unit is
+/// down ends it.
+fn a_kill_while_the_suite_stops_the_unit_leaves_the_service_s_pins() {
+    use playpen::qualification::pending::{CREATED, RECORD};
+    let pins = playpen::observer::load::PIN_DIR;
+    let mut trace = UnitTrace::begin();
+    let service_pins = identity(pins);
+    let slow = SlowUnpin::install();
+    let stopping = || {
+        !systemctl(&["is-active", "--quiet", UNIT]).status.success()
+            && std::fs::symlink_metadata(pins).is_ok()
+            && std::fs::read_to_string(CREATED)
+                .is_ok_and(|l| !l.lines().any(|l| l.ends_with(&format!(" {pins}"))))
+    };
+    let (config, _) = killed_in(
+        "killed-stopping",
+        "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_LISTENING=1",
+        &stopping,
+        true,
+    );
+    let at_kill = identity(pins);
+    let after_kill = UnitTrace::after_kill();
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let calls = "/run/qualify-killed-stopping.calls";
+    let _ = std::fs::remove_file(calls);
+    let (code, said) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\necho \"call: $*\" >> {calls}\nif [ \"$1\" = start ]; then\n  if [ -d {pins} ]; then echo 'start: the pins there' >> {calls}; else echo 'start: the pins gone' >> {calls}; fi\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        &[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--restore",
+        ],
+    );
+    let kept = std::path::Path::new(RECORD).exists();
+    let after_restore = identity(pins);
+    let state_then = unit_state();
+    let calls_text = std::fs::read_to_string(calls).unwrap_or_default();
+    wait_for("the unit down", &|| {
+        matches!(unit_state().as_str(), "inactive" | "failed")
+    });
+    let (c2, s2, r2) = restore_json();
+    show(&format!(
+        "the service's pins {service_pins:?}, at the kill {at_kill:?}, after the restore {after_restore:?}, the unit then {state_then}\nafter the kill of qualify: {after_kill}\nrestore {code}: {said}\nits systemctl calls:\n{calls_text}\nonce the unit is down: restore {c2} {r2}: {s2}"
+    ));
+    show(&trace.dump());
+    drop(slow);
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if unit_state() != "active" {
+        start_by_hand();
+    }
+    assert!(
+        service_pins.is_some(),
+        "the service had no pins before the case"
+    );
+    assert_eq!(
+        at_kill, service_pins,
+        "qualify was not killed with the service's own pins there"
+    );
+    assert_eq!(
+        state_then, "deactivating",
+        "the restore did not run with the unit deactivating"
+    );
+    assert_eq!(
+        after_restore, service_pins,
+        "the restore removed the service's pins: {said}"
+    );
+    assert!(
+        !said.contains(&format!("removed {pins}")),
+        "the restore says it removed the service's pins: {said}"
+    );
+    assert!(
+        !calls_text.contains("call: start"),
+        "the restore started a unit not settled: {calls_text}"
+    );
+    assert!(
+        kept && code == 1 && said.contains(&format!("{UNIT} is deactivating: did not remove")),
+        "the restore did not keep the record, or did not say why: {said}"
+    );
+    assert_eq!((c2, r2.as_str()), (0, "removed"), "{s2}");
+    as_found(&config);
+}
+
+/// What systemd did with the unit while a case ran, for the case's log
+/// (bn-2mtc: a killed-restore case once read the unit started in the
+/// middle of its restore, with nothing to say what started it). The guest
+/// runs no journald, so PID 1 logs to the kernel's ring buffer: the trace
+/// sets PID 1 to debug, which logs every client of its private socket
+/// ("Accepting direct incoming connection from PID (comm)"), every
+/// method call (`member=StartUnit`, …) and every job of the unit, and lets
+/// userspace write to kmsg unthrottled for the case. [`UnitTrace::dump`]
+/// says the unit as read, its jobs, what may pull it in, and those lines.
+struct UnitTrace {
+    kmsg: Option<std::fs::File>,
+    devkmsg_was: Option<String>,
+}
+
+const DEVKMSG: &str = "/proc/sys/kernel/printk_devkmsg";
+
+impl UnitTrace {
+    fn begin() -> Self {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::OpenOptionsExt;
+        let devkmsg_was = std::fs::read_to_string(DEVKMSG).ok();
+        let _ = std::fs::write(DEVKMSG, "on\n");
+        let _ = systemctl(&["log-level", "debug"]);
+        let kmsg = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/kmsg")
+            .and_then(|mut f| f.seek(SeekFrom::End(0)).map(|_| f))
+            .ok();
+        Self { kmsg, devkmsg_was }
+    }
+
+    /// The unit as read now and its jobs: one line each.
+    fn state() -> String {
+        let out = |args: &[&str]| {
+            let o = systemctl(args);
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            )
+            .replace('\n', " | ")
+        };
+        format!(
+            "unit: {}; jobs: {}",
+            out(&[
+                "show",
+                "-p",
+                "ActiveState",
+                "-p",
+                "SubState",
+                "-p",
+                "Job",
+                "-p",
+                "InvocationID",
+                "-p",
+                "InactiveExitTimestampMonotonic",
+                "-p",
+                "ActiveEnterTimestampMonotonic",
+                "-p",
+                "NRestarts",
+                UNIT,
+            ]),
+            out(&["list-jobs", "--no-pager", "--no-legend"]),
+        )
+    }
+
+    /// The unit as read, the pin directory's identity and the list, once
+    /// qualify and its suite are killed.
+    fn after_kill() -> String {
+        use std::os::unix::fs::MetadataExt;
+        let pins = std::fs::symlink_metadata(playpen::observer::load::PIN_DIR)
+            .map_or_else(|e| e.to_string(), |m| format!("{} {}", m.dev(), m.ino()));
+        let list = std::fs::read_to_string(playpen::qualification::pending::CREATED)
+            .unwrap_or_else(|e| e.to_string());
+        format!(
+            "{}\nthe pin directory then: {pins}\nthe list then:\n{list}",
+            Self::state()
+        )
+    }
+
+    /// Everything, once the case is done: PID 1's lines since
+    /// [`UnitTrace::begin`] that name the unit, a client or a call.
+    fn dump(&mut self) -> String {
+        use std::io::Read;
+        let mut lines = Vec::new();
+        if let Some(f) = self.kmsg.as_mut() {
+            let mut buf = vec![0_u8; 8192];
+            // One record per read; EAGAIN once none is left. EPIPE says
+            // records were overwritten before they were read: the next
+            // read goes on from the oldest one left.
+            let mut lost = 0_u32;
+            loop {
+                let n = match f.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.raw_os_error() == Some(libc::EPIPE) && lost < 64 => {
+                        lost += 1;
+                        lines.push("  (records overwritten before they were read)".to_owned());
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let rec = String::from_utf8_lossy(&buf[..n]);
+                let (meta, msg) = rec.split_once(';').unwrap_or(("", &rec));
+                let msg = msg.lines().next().unwrap_or_default();
+                if msg.contains("playpen-observer")
+                    || msg.contains("incoming connection")
+                    || (msg.contains("member=") && msg.contains("Unit"))
+                {
+                    let us = meta.split(',').nth(2).unwrap_or("?");
+                    lines.push(format!("  [{us}] {msg}"));
+                }
+            }
+        } else {
+            lines.push("  (/dev/kmsg could not be opened)".to_owned());
+        }
+        let keep = 400;
+        let cut = lines.len().saturating_sub(keep);
+        let out = |args: &[&str]| {
+            let o = systemctl(args);
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout).trim(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            )
+        };
+        format!(
+            "unit trace: {}\nwhat may pull it in: {}\nreverse dependencies:\n{}\nsocket units:\n{}\nPID 1's lines ({} of {}, the last kept):\n{}",
+            Self::state(),
+            out(&[
+                "show",
+                "-p",
+                "TriggeredBy",
+                "-p",
+                "WantedBy",
+                "-p",
+                "RequiredBy",
+                "-p",
+                "BoundBy",
+                "-p",
+                "UpheldBy",
+                "-p",
+                "PartOf",
+                "-p",
+                "Restart",
+                UNIT,
+            ])
+            .replace('\n', "; "),
+            out(&["list-dependencies", "--reverse", "--no-pager", UNIT]),
+            out(&[
+                "list-units",
+                "--type=socket",
+                "--all",
+                "--no-pager",
+                "--no-legend"
+            ]),
+            lines.len() - cut,
+            lines.len(),
+            lines[cut..].join("\n")
+        )
+    }
+}
+
+impl Drop for UnitTrace {
+    fn drop(&mut self) {
+        let _ = systemctl(&["log-level", "info"]);
+        if let Some(was) = &self.devkmsg_was {
+            let _ = std::fs::write(DEVKMSG, was);
+        }
+    }
+}
+
+/// bn-2mtc independent review V1 (its case, adopted): qualify and its suite
+/// killed while a stand-in listens; then a restore killed (SIGKILL, by its
+/// `systemctl` wrapper) at its first `show` after it unlinked the
+/// stand-in's pin directory, its `removing` line written and no read after
+/// it; with `torn`, the list's last line then cut short, as a restore
+/// killed mid-append leaves it. Then the recovery the restore names: stop
+/// the unit, run the restore. The record must end at the first round:
+/// with the unit read stopped, the restore closes every open removal.
+/// Before, the open line kept the record for good.
+fn killed_after_removal(name: &str, torn: bool) {
+    use playpen::qualification::pending::RECORD;
+    let mut trace = UnitTrace::begin();
+    let pins = playpen::observer::load::PIN_DIR;
+    let hung = standin_made_pins;
+    let (config, _) = killed_in(
+        name,
+        "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_LISTENING=1",
+        &hung,
+        true,
+    );
+    let after_kill = UnitTrace::after_kill();
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let stamp = "/run/qualify-killed-restore.stamp";
+    let calls = "/run/qualify-killed-restore.calls";
+    let _ = std::fs::remove_file(calls);
+    let created = playpen::qualification::pending::CREATED;
+    let _ = std::fs::remove_file(stamp);
+    let (code, said) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\necho \"call: $*\" >> {calls}\nif [ \"$1\" = show ] && [ ! -e {pins} ] && [ ! -e {stamp} ]; then\n  while IFS= read -r l; do case $l in \"removing \"*\" {pins}\") : > {stamp}; echo killed >> {calls}; kill -9 $PPID; exit 1 ;; esac; done < {created}\nfi\nif [ \"$1\" = show ]; then\n  out=$({real} \"$@\"); rc=$?\n  echo \"  rc $rc: ${{out//$'\\n'/ }}\" >> {calls}\n  printf '%s\\n' \"$out\"\n  exit $rc\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        &[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--restore",
+        ],
+    );
+    let killed = std::path::Path::new(stamp).exists();
+    let kept_after_kill = std::path::Path::new(RECORD).exists();
+    show(&format!(
+        "after the kill of qualify: {after_kill}\nthe killed restore's systemctl calls:\n{}",
+        std::fs::read_to_string(calls).unwrap_or_default()
+    ));
+    if !kept_after_kill {
+        // The restore ended the record: no list to cut or read. Say what
+        // systemd did before the assertions below fail.
+        show(&trace.dump());
+    }
+    if torn && kept_after_kill {
+        let text = std::fs::read(created).expect("the list");
+        // The last line, `removing TS /sys/fs/bpf/playpen\n`, cut to
+        // `removing TS /sys/fs/bpf/pla`.
+        let cut = text.len().saturating_sub(5);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(created)
+            .expect("the list");
+        f.set_len(u64::try_from(cut).expect("len"))
+            .expect("cut the list");
+    }
+    let list = std::fs::read_to_string(created).unwrap_or_default();
+    let mut rounds = Vec::new();
+    for _ in 0..2 {
+        if !std::path::Path::new(RECORD).exists() {
+            break;
+        }
+        let _ = systemctl(&["stop", UNIT]);
+        let (c, s, r) = restore_json();
+        rounds.push(format!("restore {c} {r}: {s}"));
+    }
+    let ended = !std::path::Path::new(RECORD).exists();
+    show(&format!(
+        "killed restore {code}: {said}\nthe list after the kill{}:\n{list}\n{}",
+        if torn { ", its last line cut" } else { "" },
+        rounds.join("\n")
+    ));
+    if kept_after_kill {
+        show(&trace.dump());
+    }
+    if !ended {
+        // Leave the guest usable: the record by hand.
+        let _ = std::fs::remove_file(RECORD);
+        let _ = std::fs::remove_file(created);
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(killed, "the wrapper did not kill the restore: {said}");
+    assert!(kept_after_kill, "the killed restore left no record");
+    assert!(
+        !torn || !list.ends_with('\n'),
+        "the list's last line was not cut: {list:?}"
+    );
+    assert!(
+        ended && rounds.len() == 1,
+        "the record did not end at the first stop and restore: {}",
+        rounds.join("\n")
+    );
+    assert!(
+        rounds[0].contains("closed the open removals"),
+        "the restore did not say it closed the open removal: {}",
+        rounds[0]
+    );
+    as_found(&config);
+}
+
+fn killed_restore() {
+    killed_after_removal("killed-restore", false);
+}
+
+fn killed_restore_torn() {
+    killed_after_removal("killed-restore-torn", true);
+}
+
+/// bn-2mtc independent review V2: a stand-in's directory at a service path
+/// that is not empty is left, and keeps the record. qualify and its suite
+/// killed while a stand-in listens, its runtime directory made by the
+/// stand-in (the suite's test-only `OBSERVED_QUALIFY_PLANT_FRESH_RUNTIME`
+/// removes it first, as on a host where it is not there yet). The operator
+/// then removes the stand-in's pin directory, starts the service by hand,
+/// which takes the stand-in's runtime directory as its own and fills it, and
+/// stops it. The restore must leave that directory and what the service
+/// made in it, say so, and keep the record; once it is removed by hand, the
+/// restore ends the record. Before, it was removed with all in it.
+fn a_filled_stand_in_directory() {
+    use playpen::qualification::pending::RECORD;
+    use std::os::unix::fs::MetadataExt as _;
+    let pins = playpen::observer::load::PIN_DIR;
+    let rt = lifecycle::config().runtime_dir;
+    let socket = lifecycle::config()
+        .shared_dir()
+        .join(playpen::observer::admission::SOCKET);
+    let hung = || standin_made_pins() && std::fs::symlink_metadata(&socket).is_ok();
+    let (config, _) = killed_in(
+        "killed-filled",
+        "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_LISTENING=1 OBSERVED_QUALIFY_PLANT_FRESH_RUNTIME=1",
+        &hung,
+        true,
+    );
+    let made = std::fs::symlink_metadata(&rt).expect("the stand-in's runtime directory");
+    let listed = std::fs::read_to_string(playpen::qualification::pending::CREATED)
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l == format!("{} {} {}", made.dev(), made.ino(), rt.display()));
+    // The operator: the stand-in's pin directory out of the way, the
+    // service started by hand, then stopped.
+    std::fs::remove_dir(pins).expect("remove the stand-in's pin directory");
+    let started = systemctl(&["start", UNIT]);
+    lifecycle::wait_active(0, Duration::from_secs(60));
+    let _ = systemctl(&["stop", UNIT]);
+    let now = std::fs::symlink_metadata(&rt).ok();
+    let adopted = now.is_some_and(|m| (m.dev(), m.ino()) == (made.dev(), made.ino()));
+    let filled: Vec<String> = entries(&rt);
+    let (code, said, record) = restore_json();
+    let left: Vec<String> = entries(&rt);
+    show(&format!(
+        "the stand-in's {} listed {listed}; the service started by hand: {:?}, took it {adopted}, filled it with {filled:?}; restore {code} {record}: {said}; left in it {left:?}",
+        rt.display(),
+        started.status
+    ));
+    // Cleanup: what the service made there removed by hand, then the
+    // restore.
+    let _ = systemctl(&["stop", UNIT]);
+    let _ = std::fs::remove_dir_all(&rt);
+    let (c2, s2, r2) = restore_json();
+    show(&format!(
+        "after removing it by hand: restore {c2} {r2}: {s2}"
+    ));
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(listed, "the stand-in's runtime directory was not listed");
+    assert!(
+        started.status.success() && adopted && filled.len() > 1,
+        "the service did not take and fill the stand-in's runtime directory: {:?}, {adopted}, {filled:?}",
+        started.status
+    );
+    assert_eq!((code, record.as_str()), (1, "kept"), "{said}");
+    assert!(
+        said.contains(&format!(
+            "left {}: a stand-in made it, and it is not empty",
+            rt.display()
+        )),
+        "the restore does not name the directory it left: {said}"
+    );
+    assert_eq!(
+        left, filled,
+        "the restore removed what the service made: {said}"
+    );
+    assert_eq!((c2, r2.as_str()), (0, "removed"), "{s2}");
+    as_found(&config);
+}
+
+/// bn-2mtc independent review V3: the socket race itself, at the restore's
+/// read before it removes a socket at the service's admission path. qualify
+/// killed mid-case with the unit stopped, a socket bound there (as a
+/// stand-in's would be). The restore's `systemctl` runs its second `show`
+/// (the one `start_if_down` reads the unit with, before it removes the
+/// socket) for real, keeps what it said, starts the unit for real (the
+/// service binds its own socket over the path), and only then answers with
+/// what it kept: a start that began just after the read. The restore then
+/// removes the live service's socket. With the read after the removal, it
+/// sees the start and keeps the record, saying to restart the unit; after
+/// a restart, the restore ends it. Without it (main's unlink), the record
+/// was removed with the active service's socket gone.
+fn a_start_just_after_the_restore_reads_the_unit_stopped() {
+    use playpen::qualification::pending::RECORD;
+    use std::os::unix::fs::MetadataExt as _;
+    let (config, _) = killed_mid_case("killed-socket-read", true);
+    let socket = lifecycle::config()
+        .shared_dir()
+        .join(playpen::observer::admission::SOCKET);
+    let _ = std::fs::remove_file(&socket);
+    let held = std::os::unix::net::UnixListener::bind(&socket)
+        .unwrap_or_else(|e| panic!("bind {}: {e}", socket.display()));
+    let standin = std::fs::symlink_metadata(&socket)
+        .expect("the stand-in's socket")
+        .ino();
+    let real = "/usr/local/libexec/qualify-real-systemctl";
+    std::fs::copy("/usr/bin/systemctl", real).expect("copy systemctl");
+    let log = "/run/qualify-socket-read.log";
+    let live = "/run/qualify-socket-read.live";
+    let _ = std::fs::remove_file(log);
+    let _ = std::fs::remove_file(live);
+    let s = socket.display();
+    let (code, said) = with_systemctl(
+        &format!(
+            "#!/usr/bin/bash\necho \"$*\" >> {log}\nif [ \"$1\" = show ] && [ ! -e {live} ] && [ -S {s} ]; then\n  n=0\n  while IFS= read -r l; do case $l in \"show \"*) n=$((n+1)) ;; esac; done < {log}\n  if [ $n = 2 ]; then\n    out=$({real} \"$@\"); rc=$?\n    {real} start {UNIT}\n    if [ -S {s} ]; then echo bound > {live}; else echo none > {live}; fi\n    printf '%s\\n' \"$out\"\n    exit $rc\n  fi\nfi\nexec -a systemctl {real} \"$@\"\n"
+        ),
+        &[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--restore",
+        ],
+    );
+    drop(held);
+    let calls: Vec<String> = std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.split(' ').next().unwrap_or_default().to_owned())
+        .collect();
+    // The guest has no grep or stat: the wrapper uses bash's builtins, and
+    // says only whether a socket was at the path once the unit started.
+    let fired = std::fs::read_to_string(live).ok();
+    // Which call came after the second show: the read after the removal
+    // (`show`), or, with none, the restore's own `reset-failed`.
+    let after = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.as_str() == "show")
+        .nth(1)
+        .and_then(|(i, _)| calls.get(i + 1))
+        .cloned();
+    let socket_now = std::fs::symlink_metadata(&socket).ok().map(|m| m.ino());
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let kept = std::path::Path::new(RECORD).exists();
+    let _ = systemctl(&["restart", UNIT]);
+    lifecycle::wait_active(0, Duration::from_secs(60));
+    let (last_code, last_said, last_record) = restore_json();
+    show(&format!(
+        "the stand-in's socket {standin}; at the wrapper's start {fired:?}; after the restore {socket_now:?}; unit active {active}; systemctl calls {calls:?}, after the second show {after:?}\nrestore {code}: {said}\nafter a restart {last_code} {last_record}: {last_said}"
+    ));
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert_eq!(
+        fired.as_deref().map(str::trim),
+        Some("bound"),
+        "the wrapper did not start the unit, or no socket was at the path once it had"
+    );
+    assert!(
+        matches!(after.as_deref(), Some("show" | "reset-failed")),
+        "the second show was not the read before the socket's removal: {calls:?}"
+    );
+    assert!(active, "the unit the wrapper started is not active");
+    assert!(
+        kept && said.contains("\"record\":\"kept\""),
+        "the restore removed the live service's socket (now {socket_now:?}) and ended the record: {said}"
+    );
+    assert!(
+        said.contains(&format!(
+            "may have been started while this restore removed {s}"
+        )),
+        "the restore does not say the start may have overlapped: {said}"
+    );
+    assert_eq!(
+        (last_code, last_record.as_str()),
+        (0, "removed"),
+        "{last_said}"
+    );
+    as_found(&config);
+}
+
+/// The names in `dir`, sorted; none when it cannot be read.
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir).map_or_default(|d| {
+        d.flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    });
+    out.sort();
+    out
+}
+
+/// What [`a_list_of_a_newer_format_is_not_acted_on`] puts at the list.
+enum AtList {
+    Bytes(Vec<u8>),
+    Directory,
+    Nothing,
+}
+
+/// The lists of [`a_list_of_a_newer_format_is_not_acted_on`], made from
+/// the list `list` (of format 2): a name, what is put at the list, and
+/// what the restore must say.
+fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 5] {
+    let newer = list.replacen("format 2\n", "format 3\n", 1).into_bytes();
+    let mut newer_bad = newer.clone();
+    newer_bad.extend_from_slice(b"1 2 /x\xff\n");
+    let (head, rest) = list.split_at("format 2\n".len());
+    let bad = [head.as_bytes(), b"\xff", rest.as_bytes()].concat();
+    [
+        (
+            "format 3",
+            AtList::Bytes(newer),
+            "is of format 3, newer than this playpen reads",
+        ),
+        (
+            "format 3 and a byte not UTF-8",
+            AtList::Bytes(newer_bad),
+            "is of format 3, newer than this playpen reads",
+        ),
+        (
+            "format 2 and a byte not UTF-8",
+            AtList::Bytes(bad),
+            "is not text this playpen reads",
+        ),
+        (
+            "a directory at the list",
+            AtList::Directory,
+            "cannot be read",
+        ),
+        (
+            "no list",
+            AtList::Nothing,
+            "is not there, while /var/lib/playpen-qualify/pending.json is",
+        ),
+    ]
+}
+/// Review cr-2094eo th-xxwsn0 and th-15363o: a restore that finds a list it
+/// does not read changes nothing. qualify and its suite killed mid-case
+/// (the unit stopped, the configuration rewritten, the suite's cgroups and
+/// service paths listed); a process put in one of those listed cgroups;
+/// then, in turn, the list's first line made `format 3`, as a newer
+/// playpen would write it; that with a byte not UTF-8 after it; the
+/// list of format 2 with a byte not UTF-8 within it; and a directory at
+/// the list, which cannot be read; and no list at all, with the record
+/// there (th-17snet). Each time the restore must keep the
+/// record and say why, and must not kill that process, remove its cgroup
+/// or any listed path that was there, put back the configuration, or
+/// start the unit. With the list put back, the restore ends the record.
+fn a_list_of_a_newer_format_is_not_acted_on() {
+    use playpen::qualification::pending::{CREATED, RECORD};
+    let (config, _) = killed_mid_case("killed-newer-list", true);
+    let cfg = playpen::observer::service::CONFIG;
+    let rewritten = std::fs::read(cfg).expect("the configuration");
+    let list = std::fs::read_to_string(CREATED).expect("the list");
+    let cgroup = list
+        .lines()
+        .filter_map(|l| l.splitn(3, ' ').nth(2))
+        .map(std::path::PathBuf::from)
+        .find(|p| {
+            p.starts_with("/sys/fs/cgroup")
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("observed-qualify."))
+                && p.is_dir()
+                && std::fs::read_dir(p).is_ok_and(|d| !d.flatten().any(|e| e.path().is_dir()))
+        })
+        .unwrap_or_else(|| panic!("no listed leaf cgroup of the suite's is there: {list}"));
+    // bash, waiting on its input (the guest may have no sleep).
+    let mut child = Command::new("/usr/bin/bash")
+        .args(["-c", "read -r _"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("bash");
+    std::fs::write(cgroup.join("cgroup.procs"), child.id().to_string())
+        .unwrap_or_else(|e| panic!("move the process into {}: {e}", cgroup.display()));
+    assert!(list.starts_with("format 2\n"), "the list's head: {list:?}");
+    let there: Vec<std::path::PathBuf> = list
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.splitn(3, ' ');
+            w.next()?.parse::<u64>().ok()?;
+            w.next()?.parse::<u64>().ok()?;
+            Some(std::path::PathBuf::from(w.next()?))
+        })
+        .filter(|p| std::fs::symlink_metadata(p).is_ok())
+        .collect();
+    let mut wrong = Vec::new();
+    for (name, bytes, why) in lists_not_read(&list) {
+        match bytes {
+            AtList::Bytes(b) => std::fs::write(CREATED, b).expect("rewrite the list"),
+            AtList::Directory => {
+                std::fs::remove_file(CREATED).expect("remove the list");
+                std::fs::create_dir(CREATED).expect("a directory at the list");
+            }
+            // The variant before may have left nothing there (a
+            // directory, removed after it).
+            AtList::Nothing => match std::fs::remove_file(CREATED) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    panic!("remove the list: {e}")
+                }
+                _ => {}
+            },
+        }
+        let (code, said, record) = restore_json();
+        let alive = child.try_wait().expect("try_wait").is_none();
+        let still = cgroup.is_dir();
+        let gone: Vec<_> = there
+            .iter()
+            .filter(|p| std::fs::symlink_metadata(p).is_err())
+            .collect();
+        let config_left = std::fs::read(cfg).expect("the configuration") == rewritten;
+        let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+        show(&format!(
+            "{name}: restore {code} {record}: {said}; the process in {} alive {alive}, the cgroup there {still}, listed paths gone {gone:?}, the configuration left {config_left}, the unit active {active}",
+            cgroup.display(),
+        ));
+        if (code, record.as_str()) != (1, "kept")
+            || !said.contains(why)
+            || !alive
+            || !still
+            || !gone.is_empty()
+            || !config_left
+            || active
+        {
+            wrong.push(format!("{name}: {code} {record} {said}"));
+        }
+        if std::path::Path::new(CREATED).is_dir() {
+            std::fs::remove_dir(CREATED).expect("remove the directory");
+        }
+        if !active && alive && still && gone.is_empty() && config_left {
+            continue;
+        }
+        break;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    std::fs::write(CREATED, list).expect("put back the list");
+    let (c2, s2, r2) = restore_json();
+    show(&format!("with format 2 again: restore {c2} {r2}: {s2}"));
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(
+        wrong.is_empty(),
+        "a restore acted on a list it does not read, or did not say why: {wrong:#?}"
+    );
+    assert_eq!((c2, r2.as_str()), (0, "removed"), "{s2}");
+    as_found(&config);
+}
+
+/// A runtime drop-in for the unit, removed when dropped (daemon-reload
+/// both times).
+struct DropIn(&'static str);
+
+impl DropIn {
+    fn install(path: &'static str, text: &str) -> Self {
+        std::fs::create_dir_all(std::path::Path::new(path).parent().expect("a parent"))
+            .expect("mkdir the drop-in directory");
+        write(path, text);
+        assert!(
+            systemctl(&["daemon-reload"]).status.success(),
+            "daemon-reload"
+        );
+        Self(path)
+    }
+}
+
+impl Drop for DropIn {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+        let _ = systemctl(&["daemon-reload"]);
+    }
+}
+
+/// A command for a unit file that waits `secs` s (bash's builtins only:
+/// the guest has no `sleep`; `$$` is systemd's `$`).
+fn held(secs: u32) -> String {
+    format!(
+        "/usr/bin/bash -c 'coproc {{ read -r _; }}; read -t {secs} -r _ <&$${{COPROC[0]}}; exit 0'"
+    )
+}
+
+/// The unit's `ActiveState`.
+fn unit_state() -> String {
+    String::from_utf8_lossy(&systemctl(&["show", "-p", "ActiveState", "--value", UNIT]).stdout)
+        .trim()
+        .to_owned()
+}
+
+/// Waits up to 60 s for `ok`.
+fn wait_for(what: &str, ok: &dyn Fn() -> bool) {
+    let end = std::time::Instant::now() + Duration::from_secs(60);
+    while !ok() {
+        assert!(std::time::Instant::now() < end, "{what} did not come");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Review cr-2094eo th-1xtwsh: a restore that finds the unit `activating`
+/// or `deactivating`, the real service serving at its admission socket,
+/// removes neither that socket nor starts the unit, and keeps the record.
+/// qualify and its suite killed with the unit stopped before any stand-in
+/// made anything (the record there). Then the real service started with
+/// its `ExecStartPost` held 20 s: `Type=notify`, the unit stays
+/// `activating` after the service bound its socket. A restore then; once
+/// the unit is active, it stopped with its `ExecStop` held 20 s (the unit
+/// `deactivating`, the service still serving), and a restore again. Each
+/// time the socket must be the service's, the record kept and the reason
+/// said; with the holds gone, the restore ends the record.
+fn a_restore_leaves_the_socket_of_a_unit_not_settled() {
+    use playpen::qualification::pending::RECORD;
+    use std::os::unix::fs::MetadataExt as _;
+    let mut trace = UnitTrace::begin();
+    let socket = lifecycle::config()
+        .shared_dir()
+        .join(playpen::observer::admission::SOCKET);
+    let stopped = || unit_state() == "inactive";
+    let (config, _) = killed_in(
+        "killed-unsettled",
+        "adm01_a_listener_under_the_operator_s_uid_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_IN_STANDIN=900",
+        &stopped,
+        true,
+    );
+    let ino = || std::fs::symlink_metadata(&socket).ok().map(|m| m.ino());
+    let mut rounds = Vec::new();
+    let mut wrong = Vec::new();
+    for (name, path, key, state) in [
+        (
+            "activating",
+            "/run/systemd/system/playpen-observer.service.d/zz-qualify-held-start.conf",
+            "ExecStartPost",
+            "activating",
+        ),
+        (
+            "deactivating",
+            "/run/systemd/system/playpen-observer.service.d/zz-qualify-held-stop.conf",
+            "ExecStop",
+            "deactivating",
+        ),
+    ] {
+        let hold = DropIn::install(path, &format!("[Service]\n{key}={}\n", held(20)));
+        if state == "activating" {
+            let _ = systemctl(&["start", "--no-block", UNIT]);
+        } else {
+            wait_for("the unit active", &|| unit_state() == "active");
+            let _ = systemctl(&["stop", "--no-block", UNIT]);
+        }
+        wait_for(&format!("the unit {state} with its socket"), &|| {
+            unit_state() == state && ino().is_some()
+        });
+        let before = ino();
+        let (code, said, record) = restore_json();
+        let after = ino();
+        let now = unit_state();
+        rounds.push(format!(
+            "{name}: the socket {before:?}, after the restore {after:?}, the unit then {now}; restore {code} {record}: {said}"
+        ));
+        if after != before
+            || (code, record.as_str()) != (1, "kept")
+            || !said.contains(&format!("{UNIT} is {state}: did not remove a socket"))
+        {
+            wrong.push(name);
+            drop(hold);
+            break;
+        }
+        drop(hold);
+    }
+    wait_for("the unit settled", &|| {
+        matches!(unit_state().as_str(), "inactive" | "failed" | "active")
+    });
+    let (c, last_said, r) = restore_json();
+    rounds.push(format!("with the holds gone: restore {c} {r}: {last_said}"));
+    show(&rounds.join("\n"));
+    show(&trace.dump());
+    if std::path::Path::new(RECORD).exists() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if unit_state() != "active" {
+        start_by_hand();
+    }
+    assert!(
+        wrong.is_empty(),
+        "a restore removed the socket of a unit not settled, or ended the record, or did not say why ({wrong:?}): {rounds:#?}"
+    );
+    assert_eq!((c, r.as_str()), (0, "removed"), "{last_said}");
+    as_found(&config);
 }
