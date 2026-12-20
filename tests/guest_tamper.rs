@@ -1830,7 +1830,7 @@ fn attempt_p(s: &Setup, svc: &Svc, att: &str) -> Outcome {
         pid,
         runcg,
     };
-    let o = run_attempt(s, svc, att, &a, &Kit::of(s, svc, &a.runcg));
+    let o = run_attempt(s, svc, att, &a, &Kit::of(s, svc, &a.runcg), false);
     let code = wait(&mut c, Duration::from_secs(120));
     let errtext = std::fs::read_to_string(&err).unwrap_or_default();
     let r = report(&rep);
@@ -1876,10 +1876,145 @@ fn finish(m: Measured, observed: bool) -> Outcome {
     }
 }
 
+/// The attempts that kill the service, whose effect the probe reads as
+/// `killed` once the service has died.
+const KILLS: [&str; 3] = ["kill", "cg-kill", "userns"];
+
+/// How long, at most, a kill attempt whose effect step worked waits for
+/// the service to have exited before the probe reads it (bn-lyd6): a
+/// `SIGKILL` (or `cgroup.kill`) takes effect when its target next runs,
+/// which can be after the helper has said HOLD.
+const KILL_LANDS: Duration = Duration::from_secs(5);
+
+/// Waits, at most `limit`, for the process of `pidfd` to have exited
+/// (its pidfd polls readable); whether it had.
+fn exited_within(pidfd: &OwnedFd, limit: Duration) -> bool {
+    let end = Instant::now() + limit;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let mut fd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(left.as_millis()).unwrap_or(libc::c_int::MAX);
+        // SAFETY: one pollfd, by reference.
+        let n = unsafe { libc::poll(&raw mut fd, 1, ms) };
+        if n > 0 {
+            return true;
+        }
+        if n == 0 || Instant::now() >= end {
+            return false;
+        }
+        // EINTR: poll again for what is left.
+    }
+}
+
+/// How long the CPU the service is pinned to is held ([`LateKill`]).
+const LATE_FOR: Duration = Duration::from_millis(1000);
+
+/// bn-lyd6: makes a kill of the service land late, as it did once by
+/// chance (a SIGKILL takes effect when its target next runs): every
+/// thread of the service is pinned to the last CPU, the attacker to the
+/// others, and a `SCHED_FIFO` thread of the test holds the last CPU for
+/// [`LATE_FOR`] from just before the attempt, so the service, killed,
+/// cannot run to its end until then. The attempt itself is unchanged.
+struct LateKill {
+    cpu: usize,
+}
+
+impl LateKill {
+    fn pin(svc: u32, attacker: u32) -> Self {
+        let n = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        assert!(n >= 2, "a late kill needs 2 CPUs, the guest has {n}");
+        let cpu = n - 1;
+        let set = |pid: i32, cpus: &mut dyn Iterator<Item = usize>| {
+            // SAFETY: a zeroed cpu_set_t filled with CPU_SET and passed by
+            // reference with its size.
+            unsafe {
+                let mut m: libc::cpu_set_t = std::mem::zeroed();
+                for c in cpus {
+                    libc::CPU_SET(c, &mut m);
+                }
+                let r = libc::sched_setaffinity(pid, std::mem::size_of_val(&m), &raw const m);
+                assert_eq!(
+                    r,
+                    0,
+                    "sched_setaffinity {pid}: {}",
+                    io::Error::last_os_error()
+                );
+            }
+        };
+        for t in std::fs::read_dir(format!("/proc/{svc}/task"))
+            .expect("the service's tasks")
+            .flatten()
+        {
+            if let Some(tid) = t.file_name().to_str().and_then(|t| t.parse().ok()) {
+                set(tid, &mut std::iter::once(cpu));
+            }
+        }
+        set(i32::try_from(attacker).expect("pid"), &mut (0..cpu));
+        Self { cpu }
+    }
+
+    /// Gives every thread of a service that lives on all CPUs again.
+    fn unpin(svc: u32) {
+        let n = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        for t in std::fs::read_dir(format!("/proc/{svc}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Some(tid) = t.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
+                // SAFETY: as in `pin`; a thread that has ended is skipped.
+                unsafe {
+                    let mut m: libc::cpu_set_t = std::mem::zeroed();
+                    for c in 0..n {
+                        libc::CPU_SET(c, &mut m);
+                    }
+                    libc::sched_setaffinity(tid, std::mem::size_of_val(&m), &raw const m);
+                }
+            }
+        }
+    }
+
+    /// Starts the thread that holds the CPU, once it holds it.
+    fn spin(&self) -> std::thread::JoinHandle<()> {
+        let cpu = self.cpu;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn(move || {
+            // SAFETY: as in `pin`, for this thread; then SCHED_FIFO for it.
+            unsafe {
+                let mut m: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu, &mut m);
+                assert_eq!(
+                    libc::sched_setaffinity(0, std::mem::size_of_val(&m), &raw const m),
+                    0
+                );
+                let p = libc::sched_param { sched_priority: 50 };
+                assert_eq!(
+                    libc::sched_setscheduler(0, libc::SCHED_FIFO, &raw const p),
+                    0
+                );
+            }
+            let end = Instant::now() + LATE_FOR;
+            let _ = tx.send(());
+            while Instant::now() < end {
+                std::hint::spin_loop();
+            }
+        });
+        rx.recv().expect("the spinner started");
+        t
+    }
+}
+
 /// Probes, hands `kit` to the waiting helper, probes again once it holds
 /// what it got, and releases it.
-fn run_attempt(s: &Setup, svc: &Svc, att: &str, a: &Attacker, kit: &Kit) -> Measured {
+fn run_attempt(s: &Setup, svc: &Svc, att: &str, a: &Attacker, kit: &Kit, late: bool) -> Measured {
     let svcpid = svc.pid();
+    // bn-lyd6: with `late`, a kill of the service takes effect only after
+    // the helper has said HOLD (see [`LateKill`]).
+    let late = (late && KILLS.contains(&att)).then(|| LateKill::pin(svcpid, a.pid));
     let addr = target_addr(svcpid);
     let sealed: Vec<String> = files_in(&s.journal_dir())
         .into_iter()
@@ -1893,6 +2028,8 @@ fn run_attempt(s: &Setup, svc: &Svc, att: &str, a: &Attacker, kit: &Kit) -> Meas
     let status_len = s.status_log().len();
     let origin_map = bpf::obj_get(&format!("{PIN_DIR}/map-origin"));
     let helper_fd = pidfd_open(libc::pid_t::try_from(a.pid).expect("pid"));
+    // Opened before the attempt, so it names the service whatever it does.
+    let svc_fd = pidfd_open(libc::pid_t::try_from(svcpid).expect("pid"));
     let before = probe(
         s,
         svcpid,
@@ -1908,8 +2045,21 @@ fn run_attempt(s: &Setup, svc: &Svc, att: &str, a: &Attacker, kit: &Kit) -> Meas
         guard: guard_counts(),
         kmsg: kmsg_now(),
     };
+    let spinner = late.as_ref().map(LateKill::spin);
     kit.send(&a.ours);
     let out = wait_for_line(&a.stdout, "HOLD", Duration::from_secs(60), att);
+    let steps = steps_of(&out, att);
+    // bn-lyd6: a kill the helper delivered has a definite outcome, the
+    // service's exit, which can come after HOLD: the probe waits for it
+    // (or for KILL_LANDS) rather than read a service still dying as alive.
+    // A kill that did not land still reads as alive, and fails the judge.
+    if KILLS.contains(&att) && steps.iter().any(|st| st.eff && st.rc >= 0) {
+        let landed = exited_within(&svc_fd, KILL_LANDS);
+        show(&format!(
+            "{att}: the kill {} within {KILL_LANDS:?} of HOLD",
+            if landed { "landed" } else { "had not landed" }
+        ));
+    }
     let after = probe(
         s,
         svcpid,
@@ -1919,9 +2069,14 @@ fn run_attempt(s: &Setup, svc: &Svc, att: &str, a: &Attacker, kit: &Kit) -> Meas
         base.status_len,
         &sealed,
     );
+    if let Some(t) = spinner {
+        let _ = t.join();
+    }
+    if late.is_some() {
+        LateKill::unpin(svcpid);
+    }
     let guard = guard_delta(&base.guard, &guard_counts());
     let denied = denied_since(&base.kmsg);
-    let steps = steps_of(&out, att);
     let m = Measured {
         att: att.to_owned(),
         moved: moved(&base.probe, &after),
@@ -2116,7 +2271,7 @@ fn attempt_i(s: &Setup, svc: &Svc, att: &str) -> Outcome {
         pid: upid,
         runcg: PathBuf::from(I_CGROUP),
     };
-    let m = run_attempt(s, svc, att, &a, &Kit::of(s, svc, &a.runcg));
+    let m = run_attempt(s, svc, att, &a, &Kit::of(s, svc, &a.runcg), true);
     let mut st = 0;
     // SAFETY: reaping our own child.
     unsafe { libc::waitpid(pid, &raw mut st, 0) };
