@@ -197,7 +197,10 @@ const OBS: &str = "/run/obs";
 type Case = fn();
 
 /// The cases, by name.
-const CASES: [(&str, Case); 78] = [
+#[path = "guest_observed/teardown.rs"]
+mod teardown;
+
+const CASES: [(&str, Case); 85] = [
     (
         "a_launcher_s_exited_threads_and_processes_never_block_its_run_s_controllers",
         vacated_setup,
@@ -507,6 +510,34 @@ const CASES: [(&str, Case); 78] = [
         "broker_a_short_capture_after_the_ring_wrapped_holds_no_bytes_of_another_run",
         helper_stale_tail_case,
     ),
+    (
+        "teardown_a_pass_broker_sigkill_cannot_end_costs_a_bounded_wait_and_a_report",
+        teardown::broker_stuck_case,
+    ),
+    (
+        "teardown_an_nft_that_does_not_answer_costs_a_bounded_wait_and_a_report",
+        teardown::nft_hang_case,
+    ),
+    (
+        "teardown_an_nft_left_running_without_a_run_cgroup_is_said_and_is_an_error",
+        teardown::nft_default_profile_case,
+    ),
+    (
+        "teardown_an_nft_that_blocks_every_live_reading_is_left_once_not_once_per_reading",
+        teardown::nft_live_readings_case,
+    ),
+    (
+        "teardown_on_drop_stop_that_can_no_longer_read_the_counters_stops_the_command",
+        teardown::nft_on_drop_stop_case,
+    ),
+    (
+        "teardown_a_listing_that_leaves_a_forked_child_in_d_counts_as_left",
+        teardown::nft_forked_child_case,
+    ),
+    (
+        "teardown_a_listing_past_its_deadline_with_an_escaped_child_in_d_counts_as_left",
+        teardown::nft_escaped_child_case,
+    ),
 ];
 
 /// The planted services of bn-314v (see [`planted_service`]): the sensor
@@ -702,6 +733,7 @@ fn planted_service(args: &[String]) -> ! {
 }
 
 fn main() {
+    teardown::modes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--planted-service") {
         planted_service(&args);

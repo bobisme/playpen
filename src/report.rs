@@ -568,6 +568,10 @@ pub struct BrokerReport {
     /// What the broker did, as it said when it ended; null when it did not
     /// run or did not say.
     pub activity: Option<crate::broker::Stats>,
+    /// Why the broker was left running when the run ended: `SIGKILL` did
+    /// not end it (bn-1wqu). Absent when it ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_error: Option<String>,
 }
 
 /// A moment as the report writes it: RFC 3339 in UTC, like `until`.

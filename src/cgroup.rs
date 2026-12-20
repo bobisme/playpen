@@ -440,6 +440,11 @@ fn configure_from(
         fs::create_dir(scope.join(g))
             .map_err(|e| format!("cannot make the {g} group in {}: {e}", scope.display()))?;
     }
+    // Who made the run's group, so that a next launch can remove one this
+    // launcher could not close (bn-1wqu, [`delegated_own`]), as for `sup`.
+    if delegated && let Ok(me) = crate::slots::Launcher::me() {
+        let _ = set_mark(&scope.join("run"), &me.mark());
+    }
     if !vacated {
         write(&scope.join("sup/cgroup.procs"), &pid.to_string())?;
     }
@@ -660,18 +665,33 @@ fn delegated_own() -> Result<Option<PathBuf>, String> {
         return Ok(None);
     }
     // A `sup` left by a launcher that was killed between its early move
-    // and its run's setup ([`vacate_delegated`]): marked by that launcher,
-    // which has ended. One with no such mark, or whose launcher still
-    // runs, is kept (review cr-2t0n0d), and the kernel removes the group
-    // only if it holds no task and no group.
-    let childless = match children.as_slice() {
-        [] => true,
-        [only] => {
-            let sup = scope.join("sup");
-            only == "sup" && stale(mark_of(&sup).as_deref()) && fs::remove_dir(&sup).is_ok()
+    // and its run's setup ([`vacate_delegated`]), or a `sup` and a `run`
+    // left by one whose run's group did not empty in time (bn-1wqu: a
+    // process SIGKILL could not end, [`RunGroup::finish`]): each marked by
+    // that launcher, which has ended. One with no such mark, or whose
+    // launcher still runs, is kept (review cr-2t0n0d), and the kernel
+    // removes a group only if it holds no task and no group.
+    //
+    // A stale group that cannot be removed still holds a task (one that
+    // SIGKILL did not end, in uninterruptible sleep): the launch is
+    // refused, naming it, rather than taken elsewhere or into a group that
+    // still holds another run's task (review findings 3 and 4 of bn-1wqu).
+    let mut childless = true;
+    for c in &children {
+        let g = scope.join(c);
+        if !((c == "sup" || c == "run") && stale(mark_of(&g).as_deref())) {
+            childless = false;
+            continue;
         }
-        _ => false,
-    };
+        if let Err(e) = fs::remove_dir(&g) {
+            return Err(format!(
+                "{} holds {}, left by an earlier launch that has ended, which could not be removed ({e}){}; this launch does not use it",
+                scope.display(),
+                g.display(),
+                still_in(&g)
+            ));
+        }
+    }
     Ok(childless.then_some(scope))
 }
 
@@ -773,21 +793,68 @@ impl RunGroup {
             cleanup: None,
         };
         drop(self.procs);
-        usage.cleanup = remove(&run).err();
-        if self.delegated && usage.cleanup.is_none() {
-            // Back to the delegated cgroup, with no group left in it.
+        let left = remove(&run).err();
+        if self.delegated {
+            // Back to the delegated cgroup, with no group left in it but a
+            // run's group that did not empty (bn-1wqu: a process SIGKILL
+            // could not end): the controllers are turned off all the same
+            // (its own subtree enables none, so the kernel allows it),
+            // since with them on no process could join the delegated
+            // cgroup again, and the next launch removes the group, marked
+            // as this launcher's, once it is empty ([`delegated_own`]).
             let scope = &self.scope;
             // This process moves out of `sup` first; what it started there
             // may still be ending (pasta, signalled on its way out and not
             // waited for: bn-2e1v, a networked observed run's `sup` was
             // busy), and is ended and waited for as the run group's is.
-            usage.cleanup = write(&scope.join("cgroup.subtree_control"), "-memory -pids")
+            let back = write(&scope.join("cgroup.subtree_control"), "-memory -pids")
                 .and_then(|()| write(&scope.join("cgroup.procs"), &std::process::id().to_string()))
                 .and_then(|()| remove(&scope.join("sup")))
                 .err();
+            usage.cleanup = match (left, back) {
+                (Some(l), Some(b)) => Some(format!("{l}; {b}")),
+                (l, b) => l.or(b),
+            };
+        } else {
+            usage.cleanup = left;
         }
         usage
     }
+}
+
+/// What is still in `group` after its kill, for the operator (bn-1wqu):
+/// `: it still holds PID N (COMMAND, state D, waiting in WCHAN), ...`
+/// and what ends it.
+fn still_in(group: &Path) -> String {
+    let procs = listed(group, "cgroup.procs");
+    if procs.is_empty() {
+        return String::new();
+    }
+    let each: Vec<String> = procs
+        .iter()
+        .map(|pid| {
+            let read = |f: &str| {
+                fs::read_to_string(format!("/proc/{pid}/{f}"))
+                    .map_or_else(|_| String::new(), |s| s.trim().to_owned())
+            };
+            let stat = read("stat");
+            let state = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.chars().next())
+                .unwrap_or('?');
+            let wchan = read("wchan");
+            let waiting = if wchan.is_empty() || wchan == "0" {
+                String::new()
+            } else {
+                format!(", waiting in {wchan}")
+            };
+            format!("PID {pid} ({}, state {state}{waiting})", read("comm"))
+        })
+        .collect();
+    format!(
+        ": it still holds {}; a task in uninterruptible sleep (state D) ends when that wait does; the group can be removed once it is empty, and the next observed-native launch in the same delegated cgroup removes it then",
+        each.join(", ")
+    )
 }
 
 /// Kills what is left in `group`, waits until it is empty, and removes it.
@@ -799,7 +866,11 @@ fn remove(group: &Path) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !empty() {
         if Instant::now() > deadline {
-            return Err(format!("{} did not empty within 5 s", group.display()));
+            return Err(format!(
+                "{} did not empty within 5 s of cgroup.kill{}",
+                group.display(),
+                still_in(group)
+            ));
         }
         std::thread::sleep(Duration::from_millis(5));
     }

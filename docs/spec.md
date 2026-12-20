@@ -227,7 +227,14 @@ written as JSON to `--report FILE` (section 4.5).
   `landlock` in the kernel's active security modules. Without it `run`
   does not start unless `--without-landlock` is given.
 - `nft` (nftables). Found from the `PLAYPEN_NFT` environment variable, else
-  `PATH`, else `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`.
+  `PATH`, else `/usr/sbin`, `/usr/bin`, `/sbin`, `/bin`. It is the
+  operator's own tool, and its output is trusted to be nft's. Playpen
+  bounds a real `nft` that hangs or sleeps (in uninterruptible sleep too),
+  that exits with an error or prints garbage, or whose listing never
+  answers: each costs a bounded wait, is said, and fails the run or its
+  drop count. It does not defend against an `nft` that forks children
+  which escape or outlive it, or that otherwise acts against playpen: such
+  a tool can already print false counters (plan section 14.35).
 - `pasta` (passt package), unless `--no-network`. Found the same way, with
   `PLAYPEN_PASTA`.
 - Not running as root (playpen refuses).
@@ -1302,6 +1309,8 @@ as it starts, finds nothing of it left (see "IDs under `--profile
 native`").
 
 A stdout that cannot be written never changes an exit status. The listing commands (`rules`, `plan`, `suggest`, `doctor`, `compare`, `help`) stop writing at the first failed write and exit with the status they would have had, normally 0. With `--format json` and no `--report`, `run` loses the report when stdout is closed (`EPIPE` or `EIO`), says so on stderr, and exits with the status it would have had.
+
+With `--on-drop stop`, a run whose drop counters can no longer be read while the command runs (an `nft` listing was left running, and playpen starts no other) is stopped as at a drop: playpen says so on stderr at that moment, the report's `stop_reason` is `the drop counters could no longer be read (WHY), so a drop could not be seen (--on-drop stop)`, and the run never exits 0, as for a tripped cut: 143 when the SIGTERM ends the command, 1 if it exits 0 (the `--events-fd` stream has the reading's `denied_unreadable`, and no `stopping` record for it). With `--on-drop cut` or `--live-drops` the command runs on, and playpen says on stderr that dropped destinations are no longer reported while it runs.
 
 With `--on-drop stop`, a run whose cut tripped never exits 0. That covers
 a command that catches SIGTERM and exits 0 in its grace, and one that
@@ -2679,7 +2688,7 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `playpen_version` | string | version of playpen |
 | `outcome` | `"ran"`, `"refused"`, `"not_started"`, `"error"` | see 4.2 |
 | `startup_evidence` | `"not_started"`, `"exec_and_exit"`, `"unknown"` | evidence available for deciding whether a retry is safe |
-| `message` | string or null | why, for anything but `"ran"`; with `"ran"`, says so when the `--report` file was replaced while the command ran, and is null otherwise |
+| `message` | string or null | why, for anything but `"ran"`; with `"ran"`, says so when the `--report` file was replaced while the command ran, and what the teardown could not finish: the run's cgroup not closed, or a process left running because `SIGKILL` did not end it within 2 s (the pass broker, or an `nft` that did not answer), with its PID and what it was waiting in; playpen then exits 1, whether or not the run had a cgroup of its own. It is null otherwise |
 | `command` | array of strings | the command line |
 | `allowed` | array of strings | approved specs (canonical form once parsed; as typed when refused; with `--pass`, the rules from the pass once loaded) |
 | `hosts` | array of strings | `--host` entries as given; then, with `--pass-hosts` and once the pass is loaded, each entry taken from the pass as `NAME=ADDR (pass: LABEL[, LABEL]...)` |
@@ -2693,12 +2702,12 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `stopped_by_pass` | bool | playpen stopped the command after re-reading the pass |
 | `stop_reason` | string or null | why playpen stopped the command, when `stopped_by_until`, `stopped_by_pass` or `stopped_by_drop` |
 | `enforcement_coverage` | object, if available | selected pass enforcement coverage; omitted when unavailable |
-| `pass` | object or null | null without `--pass`; else `{"file", "id", "name", "owner", "digest", "valid_until", "labels"}`: the file as given, the pass id, name, `approval.owner`, `sha256:` digest of the file at start, `valid_until` (RFC 3339 UTC), and the labels in use. When the pass could not be loaded, everything but `file` is null and `labels` is empty. A run that got past its checks also has `directory`: `"hidden"` (by `--hide`, the mount layer or playpen), `"read_only"`, or `"writable"` with `--pass-dir-writable` (4.1, "The pass inside the sandbox"); it is absent from a refusal and from `rules`. With `--pass-broker` it also has `broker`: `{"protocol", "hallpass_revision", "socket", "state_directory", "state_directory_view", "activity"}` ("The pass broker", section 4). `state_directory_view` is `"hidden"` (by playpen, `--hide` or the mount layer). `socket` and `state_directory` are null when the run was refused before they were made. `activity` is what the broker did, `{"connections", "refused_connections", "requests", "recorded", "refused", "errors"}` (spend requests; a batch counts once), or null when the broker did not run or did not say |
+| `pass` | object or null | null without `--pass`; else `{"file", "id", "name", "owner", "digest", "valid_until", "labels"}`: the file as given, the pass id, name, `approval.owner`, `sha256:` digest of the file at start, `valid_until` (RFC 3339 UTC), and the labels in use. When the pass could not be loaded, everything but `file` is null and `labels` is empty. A run that got past its checks also has `directory`: `"hidden"` (by `--hide`, the mount layer or playpen), `"read_only"`, or `"writable"` with `--pass-dir-writable` (4.1, "The pass inside the sandbox"); it is absent from a refusal and from `rules`. With `--pass-broker` it also has `broker`: `{"protocol", "hallpass_revision", "socket", "state_directory", "state_directory_view", "activity"}` ("The pass broker", section 4). `state_directory_view` is `"hidden"` (by playpen, `--hide` or the mount layer). `socket` and `state_directory` are null when the run was refused before they were made. `activity` is what the broker did, `{"connections", "refused_connections", "requests", "recorded", "refused", "errors"}` (spend requests; a batch counts once), or null when the broker did not run or did not say. `end_error`, present only then, says that the broker was left running when the run ended, because `SIGKILL` did not end it within 2 s (in uninterruptible sleep, on a filesystem that does not answer), with its PID and what it was waiting in; `message` says the same and playpen exits 1 |
 | `capture` | object or null | null without `--capture` and when nothing was run; else `{"file", "bytes", "sha256"}`: the capture file (absolute), its size, and the SHA-256 of its bytes in lower-case hex as `sha256sum` prints it, read through the descriptor playpen created it with, after pasta has exited. Also null when the file could not be read back; `message` then says why |
 | `playpen_exit_status` | integer | the status playpen exits with |
 | `dropped` | object or null | `{"packets": N, "destinations": [{"address", "protocol", "port", "packets"}], "destinations_truncated": bool, "destinations_unlisted": N or null, "addresses": [{"address", "protocol", "packets"}] or null, "addresses_truncated": bool, "addresses_unlisted": N or null, "full": [...]}`. `destinations` is the per-port record (the drop sets); `port` is null for protocols other than TCP and UDP. `addresses` is the per-address record (the sets `dropaddr4` and `dropaddr6`): the packets to each address and protocol, any port; null when the table has no such sets. Both lists are sorted by packet count, largest first. `destinations_truncated` and `addresses_truncated` are true when the list does not account for every packet in `packets`, or its consistency cannot be established (always true when `addresses` is null). `destinations_unlisted` and `addresses_unlisted` are the packets in `packets` that are in no entry of the list; null when the listing is inconsistent (and `addresses_unlisted` when `addresses` is null). `full` names each record that holds as many entries as its set's size (1024), so it took no new entry after that: `"destinations_ipv4"`, `"destinations_ipv6"`, `"addresses_ipv4"`, `"addresses_ipv6"`. Packets to a known entry of a full set are still counted there |
 | `drop_assertion` | `"pass"`, `"violated"`, or `"unknown"` | present only with `--fail-on-drop` |
-| `dropped_error` | string or null | why the counters could not be read |
+| `dropped_error` | string or null | why the counters could not be read; an `nft` that does not answer within 10 s is killed, and one that `SIGKILL` does not end within 2 s is named as left running |
 | `uncounted` | string or null | why packets to other hosts may have failed at routing in this run, before the output chain could count them: playpen could not give an address family a default route (section 5, steps 6 and 8). Null when every family had one. With it, `--fail-on-drop` gives `unknown` for a zero count, and `compare` calls the drop evidence incomplete. Not in the shareable report |
 | `lookups` | object or null | the names the command looked up: `{"names": [{"name", "count", "mapped"}], "truncated": bool}`, in the order first asked, as shown in "Name lookups" (4.1); `mapped` is true for a `--host` name; null when the command did not run or the record could not be read |
 | `lookups_error` | string or null | why the record of names could not be read |

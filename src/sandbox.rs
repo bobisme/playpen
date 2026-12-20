@@ -73,7 +73,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStderr, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
@@ -448,6 +448,16 @@ pub struct RunResult {
     pub refused_after_end: Option<u64>,
     /// With `--pass-broker`: what the broker did, when it said.
     pub broker: Option<crate::broker::Stats>,
+    /// With `--pass-broker`: why the broker was left running, when
+    /// `SIGKILL` did not end it (bn-1wqu).
+    pub broker_left: Option<String>,
+    /// With `--on-drop stop`: playpen stopped the command because it could
+    /// no longer read the drop counters, and why (bn-1wqu).
+    pub stopped_blind: Option<String>,
+    /// What C left running, each with why: an `nft` that `SIGKILL` did not
+    /// end (bn-1wqu, review finding 2: said whether or not the run has a
+    /// cgroup of its own).
+    pub left_running: Vec<String>,
     /// With `--report-contacts`: the destinations the command contacted
     /// through a grant, or why they could not be read. `None` without it.
     pub contacts: Option<Result<crate::contacts::Contacted, String>>,
@@ -1543,6 +1553,11 @@ struct ParentState {
     cut_packets: Option<u64>,
     /// Why packets to other hosts fail at routing, from C.
     uncounted: Option<String>,
+    /// What C's bounded runs left running, each with why (bn-1wqu).
+    left_running: Vec<String>,
+    /// Why C stopped reading the drop counters while the command runs
+    /// (bn-1wqu).
+    blind: Option<String>,
     /// The reasons C gave that [`Events::uncounted`] has not been told yet.
     uncounted_unsaid: Option<String>,
     /// The sandbox's VSOCK mode, from C.
@@ -1643,6 +1658,11 @@ impl ParentState {
                 );
             }
             "dropserr" => self.drops = Some(Err(rest.to_owned())),
+            "blind" => self.blind = Some(rest.to_owned()),
+            "left" => {
+                sayln!("playpen: {rest}");
+                self.left_running.push(rest.to_owned());
+            }
             "grants" => self.grant_packets = serde_json::from_str(rest).unwrap_or_default(),
             "lookups" => {
                 self.lookups = Some(
@@ -1972,6 +1992,8 @@ fn parent(
     let mut shutdown = Shutdown::default();
     let mut stopped_by_pass: Option<String> = None;
     let mut stopped_by_drop = false;
+    let mut stopped_blind: Option<String> = None;
+    let mut blind_acted = false;
     let mut terminal_failure: Option<String> = None;
     let mut next_recheck = watch.as_ref().map(|w| Instant::now() + w.interval);
     let mut next_beat = Instant::now();
@@ -2121,6 +2143,38 @@ fn parent(
                 stop_after_cut(&cut, st.init, child, &down_w, &mut shutdown);
             } else {
                 events.tripped(&tripped_by, None);
+            }
+        }
+        // C can no longer read the drop counters while the command runs
+        // (bn-1wqu). With `--on-drop stop` P cannot see a drop any more,
+        // so it stops the command as at a drop rather than go on blind;
+        // otherwise it says, now, that drops are no longer reported live.
+        if !blind_acted
+            && let Some(why) = st.blind.clone()
+            && shutdown.started.is_none()
+            && st.status.is_none()
+        {
+            blind_acted = true;
+            if plan.on_drop == Some(OnDrop::Stop) {
+                sayln!(
+                    "playpen: the drop counters can no longer be read ({why}): --on-drop stop cannot see a drop, so the command is stopped"
+                );
+                tell_broker(
+                    broker,
+                    "the drop counters can no longer be read (--on-drop stop)",
+                );
+                stopped_blind = Some(why);
+                shutdown.request(Instant::now());
+                stop_command(st.init, child, &down_w);
+            } else {
+                sayln!(
+                    "playpen: the drop counters can no longer be read ({why}): dropped destinations are no longer reported while the command runs{}",
+                    if plan.on_drop == Some(OnDrop::Cut) {
+                        "; --on-drop cut still closes egress in the kernel at a drop, but playpen cannot tell whether it has"
+                    } else {
+                        ""
+                    }
+                );
             }
         }
         // W's reports are read before P's own signals. A signal for the
@@ -2274,6 +2328,10 @@ fn parent(
     if let Some(p) = pasta {
         p.stop();
     }
+    let (broker, broker_left) = link.map_or((None, None), crate::broker::Link::finish);
+    if let Some(why) = &broker_left {
+        sayln!("playpen: {why}");
+    }
     st.launch_result()?;
     if let Some(error) = terminal_failure {
         return Err(RunError::Failed(error));
@@ -2295,7 +2353,8 @@ fn parent(
         status,
         stopped_by_until: shutdown.started.is_some()
             && stopped_by_pass.is_none()
-            && !stopped_by_drop,
+            && !stopped_by_drop
+            && stopped_blind.is_none(),
         stopped_by_pass,
         drops: st
             .drops
@@ -2305,7 +2364,10 @@ fn parent(
             .lookups
             .unwrap_or_else(|| Err("the names the command looked up were not reported".into())),
         refused_after_end: st.refused_after_end,
-        broker: link.and_then(crate::broker::Link::finish),
+        broker,
+        broker_left,
+        stopped_blind,
+        left_running: std::mem::take(&mut st.left_running),
         contacts: plan.report_contacts.then(|| {
             st.contacts
                 .unwrap_or_else(|| Err("the contacted destinations were not reported".into()))
@@ -3104,6 +3166,7 @@ fn stage_c(
     // S has ended, and with it the command: nothing can look up a name now.
     stub.report(up_w);
     report_counters(&plan.nft, with, plan.approval.ends_at.is_some(), up_w);
+    send_left_running(up_w);
     Ok(())
 }
 
@@ -3134,9 +3197,20 @@ fn watch_sandbox(
     let mut cut: Option<Result<(), String>> = None;
     let mut next_reading = Instant::now() + live_drops::INTERVAL;
     loop {
+        // Once a listing has been left running, no other is started
+        // ([`LEFT_ANY`]): the readings end, and P is told so once, so that
+        // `--on-drop stop` does not go on blind (bn-1wqu).
+        if live.is_some() && LEFT_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+            live = None;
+            write_line(
+                up_w,
+                "blind an nft listing of the drop counters was left running, and no other is started",
+            );
+        }
         let timeout = live.as_mut().map_or(PollTimeout::NONE, |live| {
             if Instant::now() >= next_reading {
                 read_drops_live(nft, live, up_w);
+                send_left_running(up_w);
                 // A fixed schedule, unless C fell a whole interval behind.
                 let now = Instant::now();
                 next_reading += live_drops::INTERVAL;
@@ -3249,26 +3323,16 @@ fn read_drops_live(nft: &Path, live: &mut LiveDrops, up_w: &OwnedFd) {
 
 /// `nft --json list counter inet playpen dropped`.
 fn list_dropped_counter(nft: &Path) -> Result<String, String> {
-    let out = nft_command(nft)
-        .stdin(Stdio::null())
-        .args([
-            "--json",
-            "list",
-            "counter",
-            "inet",
-            ruleset::TABLE,
-            "dropped",
-        ])
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", nft.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "nft could not list the drop counter ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    String::from_utf8(out.stdout).map_err(|_| "nft printed non-UTF-8 output".into())
+    let mut cmd = Command::new(nft);
+    cmd.args([
+        "--json",
+        "list",
+        "counter",
+        "inet",
+        ruleset::TABLE,
+        "dropped",
+    ]);
+    listing(nft, cmd, NFT_WAIT, "the drop counter")
 }
 
 /// Adds the element [`ruleset::CUT_MARK`] to the [`ruleset::CUT_SET`]:
@@ -3388,14 +3452,19 @@ fn nonblocking(fd: std::os::fd::BorrowedFd<'_>) -> Result<(), Errno> {
 /// when the pipe is done with: at its end, on an error, or once `into`
 /// holds [`CAPTURE_MAX`] bytes (then the caller closes it, so a writer that
 /// goes on gets EPIPE or SIGPIPE instead of being read for ever).
-fn read_once(r: &mut dyn std::io::Read, into: &mut Vec<u8>, truncated: &mut bool) -> bool {
+fn read_once(
+    r: &mut dyn std::io::Read,
+    into: &mut Vec<u8>,
+    truncated: &mut bool,
+    cap: usize,
+) -> bool {
     let mut chunk = [0u8; 4096];
     match r.read(&mut chunk) {
         Ok(0) => false,
         Ok(n) => {
-            let room = CAPTURE_MAX.saturating_sub(into.len());
+            let room = cap.saturating_sub(into.len());
             into.extend_from_slice(&chunk[..n.min(room)]);
-            if into.len() >= CAPTURE_MAX {
+            if into.len() >= cap {
                 // What follows is not read: count it as cut short.
                 *truncated = true;
                 return false;
@@ -3446,6 +3515,260 @@ const CAPTURE_MAX: usize = 64 * 1024;
 /// its pipes hold; a descendant still holding them is then killed.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_millis(50);
 
+/// How long a teardown waits for a process it has sent `SIGKILL` before it
+/// leaves it (bn-1wqu). `SIGKILL` ends any process at its next return from
+/// the kernel, at once in practice; one that is still there after this is
+/// in uninterruptible sleep, and ends only when that wait does, which no
+/// signal can hasten.
+pub(crate) const REAP_WAIT: Duration = Duration::from_secs(2);
+
+/// Waits, up to `wait`, for the child `pid` to end, and reaps it. It never
+/// waits longer: past `wait` the child is left, unreaped, and the error
+/// says what it was doing ([`stuck`]). A child already reaped (`ECHILD`)
+/// has ended.
+///
+/// # Errors
+/// The child had not ended within `wait`, or cannot be waited for.
+pub(crate) fn reap_within(pid: Pid, wait: Duration) -> Result<(), String> {
+    let end = Instant::now() + wait;
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {}
+            Ok(_) | Err(Errno::ECHILD) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(e) => return Err(format!("PID {pid} cannot be waited for: {e}")),
+        }
+        if Instant::now() >= end {
+            return Err(stuck(pid, wait));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Why the process `pid` was left, by its threads' states in `/proc`:
+/// `PID N had not ended W ms after SIGKILL: its thread T is in
+/// uninterruptible sleep (state D, waiting in WCHAN) ...`. A process whose
+/// leader has exited is not reaped until its last thread has, so a thread
+/// other than the leader can be the one that holds it.
+pub(crate) fn stuck(pid: Pid, wait: Duration) -> String {
+    let state = |at: &str| {
+        let stat = fs::read_to_string(format!("{at}/stat")).unwrap_or_default();
+        stat.rsplit_once(") ")
+            .and_then(|(_, rest)| rest.chars().next())
+    };
+    let wchan = |at: &str| {
+        fs::read_to_string(format!("{at}/wchan"))
+            .ok()
+            .map(|w| w.trim().to_owned())
+            .filter(|w| !w.is_empty() && w != "0")
+    };
+    let mut tids: Vec<u32> = fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect();
+    tids.sort_unstable();
+    let asleep = tids.iter().find_map(|tid| {
+        let at = format!("/proc/{pid}/task/{tid}");
+        (state(&at) == Some('D')).then(|| (*tid, wchan(&at)))
+    });
+    let doing = match (asleep, state(&format!("/proc/{pid}"))) {
+        (Some((tid, wchan)), _) => format!(
+            "{} in uninterruptible sleep (state D{}), which no signal interrupts; it ends when that wait does",
+            if i32::try_from(tid) == Ok(pid.as_raw()) {
+                "it is".to_owned()
+            } else {
+                format!("its thread {tid} is")
+            },
+            wchan.map_or_else(String::new, |w| format!(", waiting in {w}"))
+        ),
+        (None, Some(c)) => format!("it is in state {c}"),
+        (None, None) => "its state cannot be read".to_owned(),
+    };
+    format!(
+        "PID {pid} had not ended {} ms after SIGKILL: {doing}",
+        wait.as_millis()
+    )
+}
+
+/// `; it was left running: WHY; WHY` for what [`kill_group`] (or
+/// [`run_bounded`] after an exit) left, each also kept for
+/// [`take_left_running`]; empty when nothing was left.
+fn left_note(left: &[String]) -> String {
+    if left.is_empty() {
+        return String::new();
+    }
+    keep_left(left);
+    format!("; it was left running: {}", left.join("; "))
+}
+
+/// Keeps each of `left` for [`take_left_running`], and sets [`LEFT_ANY`].
+fn keep_left(left: &[String]) {
+    if left.is_empty() {
+        return;
+    }
+    LEFT_RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(left.iter().cloned());
+    LEFT_ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The processes in `/proc` whose process group is `pgid`, but for `pgid`
+/// itself.
+fn group_members(pgid: Pid) -> Vec<Pid> {
+    let mut members: Vec<Pid> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&n| n != pgid.as_raw())
+        .filter(|n| {
+            // `PID (COMM) STATE PPID PGRP ...`; COMM can hold `) `.
+            fs::read_to_string(format!("/proc/{n}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let (_, rest) = stat.rsplit_once(") ")?;
+                    rest.split(' ').nth(2)?.parse::<i32>().ok()
+                })
+                == Some(pgid.as_raw())
+        })
+        .map(Pid::from_raw)
+        .collect();
+    members.sort_unstable();
+    members
+}
+
+/// Waits until `end` for the process group `pgid`, already sent `SIGKILL`,
+/// to hold nothing but its leader; says what is left of it then ([`stuck`],
+/// review th-3j3al0 of cr-1m4dwt: a listing can fork a child that blocks in
+/// uninterruptible sleep and exit, and that child outlives the kill).
+fn group_left(pgid: Pid, end: Instant) -> Vec<String> {
+    loop {
+        let members = group_members(pgid);
+        if members.is_empty() {
+            return Vec::new();
+        }
+        if Instant::now() >= end {
+            return members
+                .into_iter()
+                .map(|m| format!("in its process group, {}", stuck(m, REAP_WAIT)))
+                .collect();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Kills the group of the unreaped leader `pid` and waits, at most
+/// [`REAP_WAIT`] in all, for the leader to end (reaping it) and for the
+/// rest of the group to end; says what was left, and what outside the
+/// group still holds one of the pipes `open` then (review th-uqo8m7 of
+/// cr-1m4dwt: a descendant that left the group is not reached by its
+/// `SIGKILL`, whichever way the run ends).
+fn kill_group(pid: Pid, open: &[std::os::fd::BorrowedFd<'_>]) -> Vec<String> {
+    let end = Instant::now() + REAP_WAIT;
+    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    let mut left: Vec<String> = reap_within(pid, REAP_WAIT).err().into_iter().collect();
+    left.extend(group_left(pid, end));
+    left.extend(held_from_outside(pid, open).into_iter().map(|h| {
+        format!(
+            "outside its process group, PID {h} still held its output when the group was killed"
+        )
+    }));
+    left
+}
+
+/// The descriptors of whichever of `out` and `err` are still open.
+fn open_pipes<'a>(
+    out: Option<&'a ChildStdout>,
+    err: Option<&'a ChildStderr>,
+) -> Vec<std::os::fd::BorrowedFd<'a>> {
+    [out.map(AsFd::as_fd), err.map(AsFd::as_fd)]
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// The processes other than the leader `pid` and the members of its
+/// group that hold one of the pipes `open`. They are not signalled: a PID
+/// read from `/proc` may name another process by the time a signal
+/// reached it.
+fn held_from_outside(pid: Pid, open: &[std::os::fd::BorrowedFd<'_>]) -> Vec<Pid> {
+    if open.is_empty() {
+        return Vec::new();
+    }
+    let members = group_members(pid);
+    pipe_holders(open)
+        .into_iter()
+        .filter(|h| *h != pid && !members.contains(h))
+        .collect()
+}
+
+/// The processes other than this one with an open descriptor for one of
+/// the pipes `fds` (by their inode, `pipe:[INODE]` in `/proc/PID/fd`).
+fn pipe_holders(fds: &[std::os::fd::BorrowedFd<'_>]) -> Vec<Pid> {
+    let inodes: Vec<String> = fds
+        .iter()
+        .filter_map(|fd| nix::sys::stat::fstat(fd).ok())
+        .map(|st| format!("pipe:[{}]", st.st_ino))
+        .collect();
+    let me = getpid().as_raw();
+    let mut holders: Vec<Pid> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter(|&n| n != me)
+        .filter(|n| {
+            fs::read_dir(format!("/proc/{n}/fd"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|fd| {
+                    fs::read_link(fd.path())
+                        .ok()
+                        .and_then(|l| l.to_str().map(str::to_owned))
+                        .is_some_and(|l| inodes.contains(&l))
+                })
+        })
+        .map(Pid::from_raw)
+        .collect();
+    holders.sort_unstable();
+    holders
+}
+
+/// Set once [`run_bounded`] has left a process running in this process:
+/// from then on [`listing`] starts no `nft`, so a stage that reads the
+/// counters every 2 s while the command runs leaves at most one listing
+/// behind, not one per reading (review th-3j3al0 of cr-1m4dwt).
+static LEFT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sends P a `left WHY` line for each process [`run_bounded`] has left
+/// running since the last call, as soon as C learns of it.
+fn send_left_running(up_w: &OwnedFd) {
+    for why in take_left_running() {
+        // One line, so one write on the pipe others write to as well.
+        let why: String = why.chars().take(1024).collect();
+        write_line(up_w, &format!("left {}", why.replace('\n', " ")));
+    }
+}
+
+/// What [`run_bounded`] left running in this process, until taken: C sends
+/// each to P as it ends (`left WHY`), so that the run's result says it
+/// whatever the run's error text that named it became (review finding 2
+/// of bn-1wqu).
+static LEFT_RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes what [`run_bounded`] has left running so far.
+pub(crate) fn take_left_running() -> Vec<String> {
+    std::mem::take(
+        &mut *LEFT_RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
 /// What [`run_bounded`] got.
 pub(crate) struct Ran {
     pub status: std::process::ExitStatus,
@@ -3491,11 +3814,19 @@ impl Ran {
 /// it has exited and its pipes are closed, or [`DRAIN_AFTER_EXIT`] after
 /// its exit. Whatever is left of its group is then killed, so a background
 /// descendant holding a pipe neither blocks this nor outlives it. Past
-/// `deadline` the group is killed and reaped and this is an error.
+/// `deadline` the group is killed and reaped and this is an error. A
+/// leader that `SIGKILL` does not end within [`REAP_WAIT`] (in
+/// uninterruptible sleep) is left running, unreaped, and the error says so
+/// (bn-1wqu): this never waits longer than that.
 ///
 /// # Errors
 /// When `cmd` cannot be started or waited for, or does not end in time.
-pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, String> {
+pub(crate) fn run_bounded(cmd: Command, deadline: Instant) -> Result<Ran, String> {
+    run_bounded_capped(cmd, deadline, CAPTURE_MAX)
+}
+
+/// [`run_bounded`], keeping up to `cap` bytes of each stream.
+fn run_bounded_capped(mut cmd: Command, deadline: Instant, cap: usize) -> Result<Ran, String> {
     use nix::sys::wait::{Id, waitid};
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -3513,9 +3844,11 @@ pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, St
     .flatten()
     .try_for_each(nonblocking)
     {
-        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
-        let _ = child.wait();
-        return Err(format!("cannot read its output without blocking: {e}"));
+        let left = kill_group(pid, &open_pipes(out_pipe.as_ref(), err_pipe.as_ref()));
+        return Err(format!(
+            "cannot read its output without blocking: {e}{}",
+            left_note(&left)
+        ));
     }
     let (mut stdout, mut stderr, mut truncated) = (Vec::new(), Vec::new(), false);
     let mut exited: Option<Instant> = None;
@@ -3525,15 +3858,15 @@ pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, St
     loop {
         if Instant::now() >= deadline {
             // The leader is not reaped yet, so its ID still names the group.
-            let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
-            let _ = child.wait();
+            let left = kill_group(pid, &open_pipes(out_pipe.as_ref(), err_pipe.as_ref()));
             return Err(format!(
-                "did not finish in time and was killed with its process group{}",
+                "did not finish in time and was killed with its process group{}{}",
                 if exited.is_some() {
                     " (it had exited, a descendant held its output)"
                 } else {
                     ""
-                }
+                },
+                left_note(&left)
             ));
         }
         let wait_ms = deadline
@@ -3547,20 +3880,19 @@ pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, St
         ) {
             Ok(ready) => ready,
             Err(e) => {
-                let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
-                let _ = child.wait();
-                return Err(format!("cannot poll its output: {e}"));
+                let left = kill_group(pid, &open_pipes(out_pipe.as_ref(), err_pipe.as_ref()));
+                return Err(format!("cannot poll its output: {e}{}", left_note(&left)));
             }
         };
         if out_ready
             && let Some(p) = out_pipe.as_mut()
-            && !read_once(p, &mut stdout, &mut truncated)
+            && !read_once(p, &mut stdout, &mut truncated, cap)
         {
             out_pipe = None;
         }
         if err_ready
             && let Some(p) = err_pipe.as_mut()
-            && !read_once(p, &mut stderr, &mut truncated)
+            && !read_once(p, &mut stderr, &mut truncated, cap)
         {
             err_pipe = None;
         }
@@ -3583,8 +3915,16 @@ pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, St
         }
     }
     // The leader has exited but is not reaped: its group's ID is still its
-    // own. Anything left in the group is a descendant of nft's.
-    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    // own. Anything left in the group is a descendant of nft's: it is
+    // killed, and what `SIGKILL` does not end within [`REAP_WAIT`] is left
+    // and said, as a leader would be (review th-3j3al0 of cr-1m4dwt).
+    let left = left_after_exit(
+        pid,
+        (&mut out_pipe, &mut err_pipe),
+        (&mut stdout, &mut stderr, &mut truncated),
+        cap,
+    );
+    keep_left(&left);
     let status = child
         .wait()
         .map_err(|e| format!("cannot be waited for: {e}"))?;
@@ -3594,6 +3934,68 @@ pub(crate) fn run_bounded(mut cmd: Command, deadline: Instant) -> Result<Ran, St
         stderr,
         truncated,
     })
+}
+
+/// For [`run_bounded`], once the leader `pid` has exited (unreaped):
+/// kills what is left of its group and says what `SIGKILL` did not end
+/// within [`REAP_WAIT`], and what outside the group still holds its output
+/// by then, reading on until it ends.
+fn left_after_exit(
+    pid: Pid,
+    (out_pipe, err_pipe): (&mut Option<ChildStdout>, &mut Option<ChildStderr>),
+    (stdout, stderr, truncated): (&mut Vec<u8>, &mut Vec<u8>, &mut bool),
+    cap: usize,
+) -> Vec<String> {
+    let end = Instant::now() + REAP_WAIT;
+    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    let mut left = group_left(pid, end);
+    // A descendant that left the group can still hold the output: read on
+    // until the pipes end or `end`, then name whoever still holds them.
+    // It is not killed: a PID found in `/proc` may be another process by
+    // the time a signal reached it.
+    while (out_pipe.is_some() || err_pipe.is_some()) && Instant::now() < end {
+        let (o, e) = pipes_ready(
+            out_pipe.as_ref().map(AsFd::as_fd),
+            err_pipe.as_ref().map(AsFd::as_fd),
+            PollTimeout::from(5u16),
+        )
+        .unwrap_or((false, false));
+        if o && let Some(p) = out_pipe.as_mut()
+            && !read_once(p, stdout, truncated, cap)
+        {
+            *out_pipe = None;
+        }
+        if e && let Some(p) = err_pipe.as_mut()
+            && !read_once(p, stderr, truncated, cap)
+        {
+            *err_pipe = None;
+        }
+    }
+    let open: Vec<std::os::fd::BorrowedFd<'_>> = [
+        out_pipe.as_ref().map(AsFd::as_fd),
+        err_pipe.as_ref().map(AsFd::as_fd),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !open.is_empty() {
+        // Members of the group still there are said above already.
+        let members = group_members(pid);
+        let holders = held_from_outside(pid, &open);
+        if holders.is_empty() && members.is_empty() {
+            left.push(format!(
+                "something outside its process group still held its output {} ms after it exited",
+                REAP_WAIT.as_millis()
+            ));
+        }
+        left.extend(holders.into_iter().map(|h| {
+            format!(
+                "outside its process group, PID {h} still held its output {} ms after it exited",
+                REAP_WAIT.as_millis()
+            )
+        }));
+    }
+    left
 }
 
 /// The nft call that adds the cut mark to the cut set.
@@ -3673,19 +4075,67 @@ pub(crate) fn load_ruleset(nft: &Path, text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// How long one `nft` listing may take (bn-1wqu). A listing takes about
+/// 1 ms, about 40 ms with both drop sets full.
+pub(crate) const NFT_WAIT: Duration = Duration::from_secs(10);
+
+/// The most of a listing kept: more than the table can hold, the drop sets
+/// full included.
+const LISTING_MAX: usize = 64 * 1024 * 1024;
+
+/// `nft --json list table inet playpen`, within [`NFT_WAIT`].
+///
+/// # Errors
+/// When nft cannot be run, fails, prints what is not UTF-8, or does not
+/// answer in time: it is then killed, or named as left running.
 pub(crate) fn list_table(nft: &Path) -> Result<String, String> {
-    let out = nft_command(nft)
-        .stdin(Stdio::null())
-        // nft prints `meta time` as a date in its own time zone.
-        .env("TZ", crate::nft_readback::LISTING_TZ)
-        .args(["--json", "list", "table", "inet", ruleset::TABLE])
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", nft.display()))?;
+    list_table_within(nft, NFT_WAIT)
+}
+
+fn list_table_within(nft: &Path, limit: Duration) -> Result<String, String> {
+    let mut cmd = Command::new(nft);
+    // nft prints `meta time` as a date in its own time zone.
+    cmd.env("TZ", crate::nft_readback::LISTING_TZ).args([
+        "--json",
+        "list",
+        "table",
+        "inet",
+        ruleset::TABLE,
+    ]);
+    listing(nft, cmd, limit, "the table")
+}
+
+/// Runs the nft listing `cmd` within `limit` and returns its output.
+fn listing(nft: &Path, cmd: Command, limit: Duration, what: &str) -> Result<String, String> {
+    if LEFT_ANY.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(format!(
+            "{what} was not listed: an earlier nft of this run was left running, and no other is started"
+        ));
+    }
+    let out = run_bounded_capped(cmd, Instant::now() + limit, LISTING_MAX).map_err(|e| {
+        e.strip_prefix("did not finish in time and was killed with its process group")
+            .map_or_else(
+                || format!("{} could not list {what}: {e}", nft.display()),
+                |rest| {
+                    format!(
+                        "{} did not answer a listing of {what} within {} s and was killed{rest}",
+                        nft.display(),
+                        limit.as_secs_f32()
+                    )
+                },
+            )
+    })?;
+    if out.truncated {
+        return Err(format!(
+            "nft printed more than {} MiB listing {what}",
+            LISTING_MAX >> 20
+        ));
+    }
     if !out.status.success() {
         return Err(format!(
-            "nft could not list the table ({}): {}",
+            "nft could not list {what} ({}): {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr_text()
         ));
     }
     String::from_utf8(out.stdout).map_err(|_| "nft printed non-UTF-8 output".into())
@@ -6409,6 +6859,76 @@ mod tests {
             .count()
     }
 
+    /// bn-1wqu: an `nft` that does not answer a listing of the table is
+    /// killed with its group at the limit, and the error says so; one that
+    /// answers is read whole, past the 64 KiB `run_bounded` keeps of other
+    /// commands. Bounded by the test as well, so a regression fails it.
+    #[test]
+    fn an_nft_listing_that_does_not_answer_is_killed_at_its_limit() {
+        let dir = std::env::temp_dir().join(format!("bn-1wqu-nft-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
+            fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .expect("chmod");
+            p
+        };
+        let hung = script("hung", "exec sleep 30.91");
+        let big = script("big", "head -c 200000 /dev/zero | tr '\\0' x");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let e = list_table_within(&hung, Duration::from_millis(300));
+            let took = started.elapsed();
+            let _ = tx.send((e, took, list_table_within(&big, Duration::from_secs(5))));
+        });
+        let (e, took, big) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| panic!("the listing was held for 10 s by an nft that hung"));
+        let e = e.err().unwrap_or_default();
+        assert!(
+            e.contains("did not answer a listing of the table within 0.3 s and was killed"),
+            "{e}"
+        );
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(running(&["sleep", "30.91"]), 0, "the hung nft was left");
+        assert_eq!(big.map(|s| s.len()), Ok(200_000));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// bn-1wqu: `reap_within` reaps a child that has ended, and leaves one
+    /// that has not by the limit, saying what it was doing; it never waits
+    /// longer than the limit.
+    #[test]
+    fn a_bounded_reap_reaps_what_ended_and_names_what_did_not() {
+        let mut done = Command::new("true").spawn().expect("true");
+        let pid = Pid::from_raw(i32::try_from(done.id()).expect("pid"));
+        assert_eq!(reap_within(pid, Duration::from_secs(5)), Ok(()));
+        // Reaped above: this wait finds nothing left (ECHILD).
+        assert!(done.wait().is_err());
+        let mut on = Command::new("sleep").arg("30.92").spawn().expect("sleep");
+        let pid = Pid::from_raw(i32::try_from(on.id()).expect("pid"));
+        let started = Instant::now();
+        let e = reap_within(pid, Duration::from_millis(200))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            e.starts_with(&format!(
+                "PID {pid} had not ended 200 ms after SIGKILL: it is in state S"
+            )),
+            "{e}"
+        );
+        let _ = on.kill();
+        let _ = on.wait();
+    }
+
     /// A process that exits but leaves a descendant holding its stderr does
     /// not block the bounded run, and the descendant is killed; one that
     /// does not end is killed with its group at the deadline; output is
@@ -6468,6 +6988,97 @@ mod tests {
         );
         assert_eq!(ran.stdout.len(), CAPTURE_MAX);
         assert!(ran.truncated);
+    }
+
+    /// One at a time: the tests that read what [`run_bounded`] left share
+    /// [`LEFT_RUNNING`] and [`LEFT_ANY`].
+    static LEFT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Review th-3j3al0 of cr-1m4dwt: a descendant that has left the
+    /// process group (so the group's `SIGKILL` does not reach it) and still
+    /// holds the output once the process has exited is named, by PID, as
+    /// left running, and from then on no listing is started. The run itself
+    /// is not failed by it (its output is what nft printed), and it costs at
+    /// most [`REAP_WAIT`] more.
+    #[test]
+    fn a_bounded_run_names_a_descendant_outside_its_group_that_holds_its_output() {
+        let _one = LEFT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let started = Instant::now();
+        let mut held = Command::new("sh");
+        held.args(["-c", "setsid sleep 30.75 & echo listed"]);
+        let ran = run_bounded(held, Instant::now() + Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let took = started.elapsed();
+        let left = take_left_running();
+        let flagged = LEFT_ANY.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let pids: Vec<String> = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|n| {
+                fs::read(format!("/proc/{n}/cmdline")).is_ok_and(|c| c == b"sleep\x0030.75\x00")
+            })
+            .collect();
+        for p in &pids {
+            if let Ok(p) = p.parse() {
+                let _ = nix::sys::signal::kill(Pid::from_raw(p), Signal::SIGKILL);
+            }
+        }
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "listed");
+        assert_eq!(pids.len(), 1, "the setsid sleep: {pids:?}");
+        let want = format!(
+            "outside its process group, PID {} still held its output 2000 ms after it exited",
+            pids[0]
+        );
+        assert_eq!(left, vec![want], "what was said left");
+        assert!(flagged, "LEFT_ANY was not set");
+        assert!(
+            took >= REAP_WAIT && took < REAP_WAIT + Duration::from_millis(1000),
+            "{took:?}"
+        );
+    }
+
+    /// Review th-uqo8m7 of cr-1m4dwt: at the deadline too, a descendant
+    /// outside the process group that holds the output is named as left
+    /// running, and no listing is started after it.
+    #[test]
+    fn a_bounded_run_past_its_deadline_names_a_descendant_outside_its_group() {
+        let _one = LEFT_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hung = Command::new("sh");
+        hung.args(["-c", "setsid sleep 30.76 & exec sleep 30.77"]);
+        let e = run_bounded(hung, Instant::now() + Duration::from_millis(300))
+            .err()
+            .unwrap_or_default();
+        let left = take_left_running();
+        let flagged = LEFT_ANY.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let pids: Vec<String> = fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|n| {
+                fs::read(format!("/proc/{n}/cmdline")).is_ok_and(|c| c == b"sleep\x0030.76\x00")
+            })
+            .collect();
+        for p in &pids {
+            if let Ok(p) = p.parse() {
+                let _ = nix::sys::signal::kill(Pid::from_raw(p), Signal::SIGKILL);
+            }
+        }
+        assert_eq!(pids.len(), 1, "the setsid sleep: {pids:?}");
+        let want = format!(
+            "outside its process group, PID {} still held its output when the group was killed",
+            pids[0]
+        );
+        assert!(e.contains("did not finish in time"), "{e}");
+        assert!(e.contains(&want), "{want:?} not in {e:?}");
+        assert_eq!(left, vec![want], "what was said left");
+        assert!(flagged, "LEFT_ANY was not set");
     }
 
     /// th-17rvvk: a process that writes without end, as fast as it is read,

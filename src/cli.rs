@@ -3875,6 +3875,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
                         .map(|b| b.state().path().display().to_string()),
                     state_directory_view: Some("hidden"),
                     activity: None,
+                    end_error: None,
                 }),
             ..pass_report(&p.identity)
         });
@@ -4229,6 +4230,11 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         report.stopped_by_pass = true;
         report.stop_reason = Some(why);
     }
+    if let Some(why) = &result.stopped_blind {
+        report.stop_reason = Some(format!(
+            "the drop counters could no longer be read ({why}), so a drop could not be seen (--on-drop stop)"
+        ));
+    }
     if let Some(ending) = result.stopped_by_observer {
         let why = observer_stop_reason(ending);
         sayln!("playpen: {why}");
@@ -4294,6 +4300,20 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     report.without_limits = args.without_limits;
     if let Some(b) = report.pass.as_mut().and_then(|p| p.broker.as_mut()) {
         b.activity = result.broker;
+        b.end_error.clone_from(&result.broker_left);
+    }
+    // What the teardown left running (bn-1wqu) is said in the message too,
+    // after what the cgroup could not close.
+    let left_running = result.broker_left.is_some()
+        || !result.left_running.is_empty()
+        || result.stopped_blind.is_some();
+    for why in result.broker_left.iter().chain(&result.left_running) {
+        report.message = Some(
+            report
+                .message
+                .take()
+                .map_or_else(|| why.clone(), |m| format!("{m}; {why}")),
+        );
     }
     if let Some(on_drop) = args.on_drop {
         let seen = tripwire::Observed {
@@ -4313,6 +4333,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     let code = tripwire::exit_status(report.on_drop.as_ref(), code);
     let code = workspace_exit_status(report.workspace.as_ref(), code);
     let code = resources_exit_status(report.resources.as_ref(), code);
+    let code = left_running_exit_status(left_running, code);
     report.playpen_exit_status = code;
     say!("{}", text_summary(&report));
     finish(report_file.as_mut(), &mut report)
@@ -4336,6 +4357,16 @@ pub(crate) fn workspace_exit_status(
 /// (review cr-1bqx8p).
 pub(crate) fn resources_exit_status(resources: Option<&crate::cgroup::Usage>, code: i32) -> i32 {
     if code == 0 && resources.is_some_and(|r| r.cleanup.is_some()) {
+        EXIT_ERROR
+    } else {
+        code
+    }
+}
+
+/// A run whose teardown left a process running never exits 0, as for a
+/// cgroup not closed (bn-1wqu).
+const fn left_running_exit_status(left_running: bool, code: i32) -> i32 {
+    if code == 0 && left_running {
         EXIT_ERROR
     } else {
         code

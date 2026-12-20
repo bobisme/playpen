@@ -488,17 +488,31 @@ impl Link {
         Ok(unsafe { OwnedFd::from_raw_fd(i32::try_from(r).unwrap_or(-1)) })
     }
 
-    /// Kills B and waits for it.
-    fn kill(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-            let _ = nix::sys::wait::waitpid(pid, None);
-        }
+    /// Kills B and waits for it, up to [`crate::sandbox::REAP_WAIT`]: a B
+    /// that `SIGKILL` does not end by then (in uninterruptible sleep, on a
+    /// filesystem that does not answer) is left, and P goes on (bn-1wqu).
+    ///
+    /// # Errors
+    /// B was left running: what it was doing, and what that means.
+    fn kill(&mut self) -> Result<(), String> {
+        let Some(pid) = self.pid.take() else {
+            return Ok(());
+        };
+        let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+        crate::sandbox::reap_within(pid, crate::sandbox::REAP_WAIT).map_err(|why| {
+            format!(
+                "the pass broker did not end and was left running: {why}. Until it ends it \
+                 holds the pass's ledger open, and under --profile observed-native the \
+                 observer service keeps the run open (HELPER-LIVE in its status) and closes \
+                 it once the broker has ended"
+            )
+        })
     }
 
-    /// Ends B and returns what it did, or `None` when it did not say.
+    /// Ends B and returns what it did, or `None` when it did not say, and
+    /// why B was left running when `SIGKILL` did not end it.
     #[must_use]
-    pub fn finish(mut self) -> Option<Stats> {
+    pub fn finish(mut self) -> (Option<Stats>, Option<String>) {
         drop(self.control.take());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut line = Vec::new();
@@ -525,23 +539,22 @@ impl Link {
             }
         }
         // B exits right after the line; one that does not is killed.
-        let end = Instant::now() + Duration::from_secs(1);
-        while let Some(pid) = self.pid {
-            match nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
-                Ok(nix::sys::wait::WaitStatus::StillAlive) if Instant::now() < end => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Ok(nix::sys::wait::WaitStatus::StillAlive) => self.kill(),
-                _ => self.pid = None,
+        let left = match self.pid {
+            Some(pid) if crate::sandbox::reap_within(pid, Duration::from_secs(1)).is_ok() => {
+                self.pid = None;
+                None
             }
-        }
-        serde_json::from_slice(line.trim_ascii()).ok()
+            _ => self.kill().err(),
+        };
+        (serde_json::from_slice(line.trim_ascii()).ok(), left)
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.kill();
+        if let Err(why) = self.kill() {
+            sayln!("playpen: {why}");
+        }
     }
 }
 

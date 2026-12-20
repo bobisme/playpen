@@ -3371,8 +3371,11 @@ impl Admission {
             // the broker once the command has ended, before it reads the
             // verdict.
             // A helper that outlives its run by HELPER_LIVE_TOLD holds it
-            // open, and the service's stop with it: said once on the status
-            // log (review F6 of bn-285i).
+            // open: said once on the status log (review F6 of bn-285i). It
+            // holds the service's stop only until the stop's settle and
+            // grace have passed: with no live task in the run's origin, the
+            // stop then exits with the run open (`EXIT open runs=N`, exit
+            // 4), and the next start makes it EPOCHLOST (plan 14.35).
             if let Some(obs) = r.observed.as_mut()
                 && let Some(fd) = obs.helper_fd.as_ref()
                 && alive(fd.as_fd()).unwrap_or(true)

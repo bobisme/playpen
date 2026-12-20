@@ -580,6 +580,22 @@ command runs:
 playpen: a packet to an unapproved destination was dropped: 198.51.100.7 udp port 53 (--on-drop stop); the firewall now refuses all traffic but loopback; sending SIGTERM to the command (SIGKILL in 3 s)
 ```
 
+`stop` acts on what that reading finds, so it never goes on blind. If
+the counters can no longer be read while the command runs (an `nft`
+listing that `SIGKILL` cannot end, stuck in the kernel, after which
+playpen starts no other), playpen stops the command as at a drop. It
+says so at that moment, the report's `stop_reason` says why, and the run
+never exits 0 (143 when the `SIGTERM` ends the command, 1 if the command
+exits 0):
+
+```text
+playpen: the drop counters can no longer be read (an nft listing of the drop counters was left running, and no other is started): --on-drop stop cannot see a drop, so the command is stopped
+```
+
+With `cut`, or `--live-drops` alone, the command runs on and playpen
+says, at that moment, that dropped destinations are no longer reported
+while it runs. The firewall still closes egress at a drop by itself.
+
 The report gets `on_drop`, `stopped_by_drop` and `egress_cut`: the
 destinations that tripped it (`tripped_by`) and the packets refused after
 that (`refused`, not counted as dropped). With `stop` it also has the
