@@ -61,10 +61,12 @@ const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
 /// The format of [`CREATED`] this playpen writes and reads.
 ///
-/// Its first line is `format 2` (bn-2mtc independent review V4). A list with no such line
-/// is of format 1 (identities only, and the lines of bn-2mtc), read the
-/// same. A list of a newer format is not acted on, and keeps the record
-/// ([`newer_format_in`]). Lines of a kind not known are otherwise ignored:
+/// Its first line is `format 2` (bn-2mtc independent review V4), which
+/// [`begin`] writes and syncs before the record. A list with no such line
+/// is not acted on and keeps the record (bn-2oz8, review R2-2): only an
+/// unreleased playpen wrote one (format 1, whose lines this one reads), and
+/// otherwise it is damaged; the restore says how to go on. A list of a
+/// newer format is not acted on either, and keeps the record. Lines of a kind not known are otherwise ignored:
 /// a torn last line is one, and keeping the record for it would keep it
 /// for good.
 pub const LIST_FORMAT: u32 = 2;
@@ -379,15 +381,23 @@ pub fn note_intent(path: &Path) -> Result<(), String> {
 /// it: the line that keeps the record (review cr-2094eo th-xxwsn0,
 /// th-15363o). Every reader of the list reads it through this.
 ///
-/// - No list: empty (nothing was made).
+/// - No list: empty (nothing was made; with the record there,
+///   [`list_refused`] refuses it).
 /// - A list that cannot be read: refused.
 /// - Its first line `format N`, read as bytes before any decoding: a
 ///   number above [`LIST_FORMAT`] (or too large to read) is refused, and
-///   so is a format line whose rest is not a number. `format` with nothing
-///   after it is a torn first write, and reads as format 1, as no line.
+///   so is a format line whose rest is not a number. A first line that is
+///   not `format N` at all (none, or `format` with no number) is refused
+///   too, rather than guessed at: [`begin`] writes the line and syncs it
+///   before the record, so only an unreleased playpen or damage leaves a
+///   list without it (bn-2oz8, review R2-2).
 /// - Bytes that are not UTF-8: refused, except a character cut off at the
 ///   very end, which only a torn last write leaves: the text before it is
 ///   read, its torn line as any other ([`write_line`]).
+///
+/// A list of this format refused (no format line, or not text) is not one
+/// another playpen reads: its refusal says how to go on by hand
+/// ([`by_hand`]; review R2-1).
 fn list_text(list: &Path) -> Result<String, String> {
     let shown = list.display();
     let bytes = match std::fs::read(list) {
@@ -400,9 +410,22 @@ fn list_text(list: &Path) -> Result<String, String> {
         }
     };
     let head = bytes.split(|&b| b == b'\n').next().unwrap_or_default();
-    if let Some(rest) = head.strip_prefix(b"format ") {
-        let n = rest.trim_ascii();
-        if !n.is_empty() && n.iter().all(u8::is_ascii_digit) {
+    let number = head
+        .strip_prefix(b"format ")
+        .map(<[u8]>::trim_ascii)
+        .filter(|n| !n.is_empty());
+    let Some(n) = number else {
+        return Err(format!(
+            "{shown} does not begin with a format line (its first line is {:?}): a playpen before format {LIST_FORMAT} wrote it, or it is damaged; nothing was restored; {}",
+            String::from_utf8_lossy(head),
+            by_hand(
+                list,
+                "put the line `format 2` before its lines, or write it alone,"
+            )
+        ));
+    };
+    {
+        if n.iter().all(u8::is_ascii_digit) {
             let read = std::str::from_utf8(n)
                 .ok()
                 .and_then(|t| t.parse::<u32>().ok());
@@ -412,7 +435,7 @@ fn list_text(list: &Path) -> Result<String, String> {
                     String::from_utf8_lossy(n)
                 ));
             }
-        } else if !n.is_empty() {
+        } else {
             return Err(format!(
                 "{shown} has a format line this playpen does not read ({:?}): nothing was restored; run `{RESTORE_COMMAND}` with the playpen that ran the qualification",
                 String::from_utf8_lossy(head)
@@ -427,13 +450,25 @@ fn list_text(list: &Path) -> Result<String, String> {
                 Ok(String::from_utf8_lossy(&e.as_bytes()[..u.valid_up_to()]).into_owned())
             } else {
                 Err(format!(
-                    "{shown} is not text this playpen reads (byte {} of {} is not UTF-8): nothing was restored; run `{RESTORE_COMMAND}` with the playpen that ran the qualification, or put back the list",
+                    "{shown} is not text this playpen reads (byte {} of {} is not UTF-8): nothing was restored; {}",
                     u.valid_up_to(),
-                    e.as_bytes().len()
+                    e.as_bytes().len(),
+                    by_hand(list, "write the line `format 2` alone to it")
                 ))
             }
         }
     }
+}
+
+/// How to go on when the list `list` cannot be acted on and no other
+/// playpen would read it: check by hand what qualify may have left, then
+/// `fix` the list, and restore again. An empty list removes nothing by
+/// itself, and entries with the suite's names still keep the record.
+fn by_hand(list: &Path, fix: &str) -> String {
+    format!(
+        "check by hand what it may have left (entries with the suite's names, a stand-in's paths at the service's, the configuration, the unit), then {fix} at {} and run `{RESTORE_COMMAND}` again",
+        list.display()
+    )
 }
 
 /// What keeps the record when the list `list` is not acted on, read with
@@ -449,18 +484,19 @@ fn list_refused(list: &Path) -> Option<String> {
         && e.kind() == std::io::ErrorKind::NotFound
     {
         return Some(format!(
-            "{} is not there, while {RECORD} is: what qualify made is not known, and nothing was restored; check by hand what it may have left (entries with the suite's names, a stand-in's paths at the service's, the configuration, the unit), then write the line `format {LIST_FORMAT}` alone to {} and run `{RESTORE_COMMAND}` again",
+            "{} is not there, while {RECORD} is: what qualify made is not known, and nothing was restored; {}",
             list.display(),
-            list.display()
+            by_hand(list, "write the line `format 2` alone")
         ));
     }
     list_text(list).err()
 }
 
 /// The paths of the list `list`'s intents that no identity line of the
-/// same path and no `resolved` line follow.
-fn open_intents_in(list: &Path) -> Vec<PathBuf> {
-    let text = list_text(list).unwrap_or_default();
+/// same path and no `resolved` line follow; [`list_text`]'s refusal, never
+/// "none", when the list is not read (bn-2oz8, review invariant 1).
+fn open_intents_in(list: &Path) -> Result<Vec<PathBuf>, String> {
+    let text = list_text(list)?;
     let mut out: Vec<PathBuf> = Vec::new();
     for l in text.lines() {
         if let Some(p) = l.strip_prefix("intent ") {
@@ -479,13 +515,13 @@ fn open_intents_in(list: &Path) -> Vec<PathBuf> {
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// The entries of the list `list` whose path still names the same file
-/// (device and inode).
-fn listed_in(list: &Path) -> Vec<PathBuf> {
-    let text = list_text(list).unwrap_or_default();
+/// (device and inode); [`list_text`]'s refusal when it is not read.
+fn listed_in(list: &Path) -> Result<Vec<PathBuf>, String> {
+    let text = list_text(list)?;
     let mut out: Vec<PathBuf> = text
         .lines()
         .filter_map(|l| {
@@ -501,7 +537,7 @@ fn listed_in(list: &Path) -> Vec<PathBuf> {
         .collect();
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 fn mode_of(path: &Path) -> Option<u32> {
@@ -697,22 +733,57 @@ pub fn begin(lock: Lock) -> Result<(Record, Lock), String> {
         preexisting: prefixed(),
     };
     // A list with no record is an ended qualification's: begun afresh.
-    let _ = std::fs::remove_file(CREATED);
     let _ = std::fs::remove_file(LAST_START);
+    let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
+    list_then_record(Path::new(CREATED), Path::new(DIR), &text, &mut || {})?;
+    Ok((record, lock))
+}
+
+/// [`begin`]'s two steps, in this order: the list `list` made afresh with
+/// its format line and synced, then (after `between`) the record `text`
+/// in `dir`. A qualify killed between them leaves a list and no record,
+/// which the next [`begin`] makes afresh; never a record with no list,
+/// which [`list_refused`] refuses as lost (review cr-2094eo th-17snet;
+/// bn-2oz8, review invariant 2, pinned by a test that stops at `between`).
+fn list_then_record(
+    list: &Path,
+    dir: &Path,
+    text: &[u8],
+    between: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let _ = std::fs::remove_file(list);
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .custom_flags(libc::O_NOFOLLOW)
         .mode(0o600)
-        .open(CREATED)
+        .open(list)
         .and_then(|mut f| {
             f.write_all(format!("format {LIST_FORMAT}\n").as_bytes())
                 .and_then(|()| f.sync_all())
         })
-        .map_err(|e| format!("cannot make {CREATED}: {e}"))?;
-    let text = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
-    create_record_in(Path::new(DIR), &text)?;
-    Ok((record, lock))
+        .map_err(|e| format!("cannot make {}: {e}", list.display()))?;
+    between();
+    create_record_in(dir, text)
+}
+
+/// [`end`]'s two steps, in this order: the record `record` removed, then
+/// (after `between`) the list `list`, then `dir` synced. A qualify killed
+/// between them leaves a list and no record, as [`list_then_record`]
+/// does.
+fn record_then_list(
+    record: &Path,
+    list: &Path,
+    dir: &Path,
+    between: &mut dyn FnMut(),
+) -> std::io::Result<()> {
+    std::fs::remove_file(record)?;
+    between();
+    match std::fs::remove_file(list) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
 /// [`DIR`], made root's with mode 0700 if it is not there; refused if it
@@ -755,13 +826,13 @@ pub fn end(record: &Record, lock: Lock) -> Result<(), String> {
         }
         None => return Err(format!("{RECORD} is gone: another removed it")),
     }
-    std::fs::remove_file(RECORD)
-        .and_then(|()| match std::fs::remove_file(CREATED) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        })
-        .and_then(|()| std::fs::File::open(DIR).and_then(|d| d.sync_all()))
-        .map_err(|e| format!("cannot remove {RECORD}: {e}"))?;
+    record_then_list(
+        Path::new(RECORD),
+        Path::new(CREATED),
+        Path::new(DIR),
+        &mut || {},
+    )
+    .map_err(|e| format!("cannot remove {RECORD}: {e}"))?;
     drop(lock);
     Ok(())
 }
@@ -784,23 +855,27 @@ pub fn prefixed() -> Vec<PathBuf> {
 
 /// What this qualification made that is still there ([`CREATED`], same
 /// device and inode); [`LAST_START`] only when `last`.
-#[must_use]
-pub fn leftovers(last: bool) -> Vec<PathBuf> {
-    listed_in(Path::new(CREATED))
+///
+/// # Errors
+/// [`list_text`]'s refusal, when the list is not read.
+pub fn leftovers(last: bool) -> Result<Vec<PathBuf>, String> {
+    Ok(listed_in(Path::new(CREATED))?
         .into_iter()
         .filter(|p| last || p != Path::new(LAST_START))
-        .collect()
+        .collect())
 }
 
 /// Entries with the suite's names that this qualification did not list
 /// and that were not there before it: never touched, only reported.
-#[must_use]
-pub fn unknown(record: &Record) -> Vec<PathBuf> {
-    let listed = listed_in(Path::new(CREATED));
-    prefixed()
+///
+/// # Errors
+/// [`list_text`]'s refusal, when the list is not read.
+pub fn unknown(record: &Record) -> Result<Vec<PathBuf>, String> {
+    let listed = listed_in(Path::new(CREATED))?;
+    Ok(prefixed()
         .into_iter()
         .filter(|p| !listed.contains(p) && !record.preexisting.contains(p))
-        .collect()
+        .collect())
 }
 
 /// What differs from the record now, after a [`restore`].
@@ -921,12 +996,27 @@ fn split(was: &Found, now: &Found, unit: Option<&UnitRead>, leftovers: Vec<Strin
 /// was not ended and whose path is there ([`remove_intended`]): one line
 /// each.
 fn leftover_lines(record: &Record, last: bool, unit: Option<&UnitRead>) -> Vec<String> {
+    let created = Path::new(CREATED);
+    if let Some(line) = list_refused(created) {
+        return vec![line];
+    }
+    let read = (|| {
+        Ok::<_, String>((
+            leftovers(last)?,
+            open_races_in(created, unit)?,
+            open_intents_in(created)?,
+            unknown(record)?,
+        ))
+    })();
+    let (left, races, intents, unknown) = match read {
+        Ok(r) => r,
+        Err(e) => return vec![e],
+    };
     let mut out = Vec::new();
-    out.extend(list_refused(Path::new(CREATED)));
-    for p in leftovers(last) {
+    for p in left {
         out.push(format!("{} is left", p.display()));
     }
-    for (p, how) in open_races_in(Path::new(CREATED), unit) {
+    for (p, how) in races {
         out.push(match how {
             Race::Raced => format!(
                 "{UNIT} may have been started while a restore removed {}, and has not been restarted since: it may run without it; restart it (`systemctl restart {UNIT}`), then run `{RESTORE_COMMAND}` again",
@@ -939,7 +1029,7 @@ fn leftover_lines(record: &Record, last: bool, unit: Option<&UnitRead>) -> Vec<S
         });
     }
     if unit.is_none_or(|u| u.state != "active") {
-        for p in open_intents_in(Path::new(CREATED)) {
+        for p in intents {
             if std::fs::symlink_metadata(&p).is_ok() {
                 out.push(format!(
                     "{} may be a stand-in's, made before it was listed: left; with {UNIT} stopped, remove it by hand if it is",
@@ -948,7 +1038,7 @@ fn leftover_lines(record: &Record, last: bool, unit: Option<&UnitRead>) -> Vec<S
             }
         }
     }
-    for p in unknown(record) {
+    for p in unknown {
         out.push(format!(
             "{} has a name of the suite's but is not listed as this qualification's: left alone; remove it by hand if it is one",
             p.display()
@@ -999,8 +1089,17 @@ pub fn restore_tried(record: &Record, last: bool) -> Restored {
         };
     }
     let was = &record.found;
+    let listed = match leftovers(last) {
+        Ok(m) => m,
+        Err(e) => {
+            return Restored {
+                said: vec![e],
+                start_ran: false,
+            };
+        }
+    };
     let mut done = Vec::new();
-    for p in leftovers(last) {
+    for p in listed {
         if p.starts_with("/sys/fs/cgroup") {
             done.push(match end_cgroup(&p) {
                 Ok(()) => format!("ended and removed {}", p.display()),
@@ -1105,8 +1204,15 @@ fn remove_made(last: bool, unit: Option<&UnitRead>, done: &mut Vec<String>) {
     if !service_may_hold {
         close_removals(Path::new(CREATED), done);
     }
+    let made = match leftovers(last) {
+        Ok(m) => m,
+        Err(e) => {
+            done.push(e);
+            return;
+        }
+    };
     let mut touched: Vec<PathBuf> = Vec::new();
-    for p in leftovers(last) {
+    for p in made {
         if p.starts_with("/sys/fs/cgroup") {
             continue;
         }
@@ -1184,7 +1290,13 @@ fn remove_made(last: bool, unit: Option<&UnitRead>, done: &mut Vec<String>) {
 /// independent review V1). Said; when the line cannot be written, said too,
 /// and the record stays.
 fn close_removals(list: &Path, done: &mut Vec<String>) {
-    let open = open_races_in(list, None);
+    let open = match open_races_in(list, None) {
+        Ok(o) => o,
+        Err(e) => {
+            done.push(e);
+            return;
+        }
+    };
     if open.is_empty() {
         return;
     }
@@ -1265,9 +1377,10 @@ fn check_no_start_between(
 /// it read the unit again) open until the unit is read `inactive` or
 /// `failed`, since a start after it cannot be told from one that overlapped
 /// it (review cr-2094eo th-v6tij4). A `settled` line ([`close_removals`])
-/// closes every one before it.
-fn open_races_in(list: &Path, unit: Option<&UnitRead>) -> Vec<(PathBuf, Race)> {
-    let text = list_text(list).unwrap_or_default();
+/// closes every one before it. [`list_text`]'s refusal when the list is
+/// not read.
+fn open_races_in(list: &Path, unit: Option<&UnitRead>) -> Result<Vec<(PathBuf, Race)>, String> {
+    let text = list_text(list)?;
     let down = unit.is_some_and(|u| matches!(u.state.as_str(), "inactive" | "failed"));
     let mut pending: Vec<PathBuf> = Vec::new();
     let mut raced: Vec<(PathBuf, Option<u64>)> = Vec::new();
@@ -1305,7 +1418,7 @@ fn open_races_in(list: &Path, unit: Option<&UnitRead>) -> Vec<(PathBuf, Race)> {
     }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 /// How a removal of a service path is open ([`open_races_in`]).
@@ -1326,7 +1439,14 @@ enum Race {
 /// and keeps the record while the unit is down ([`leftover_lines`]).
 fn remove_intended(list: &Path, before: Option<&UnitRead>, done: &mut Vec<String>) -> Vec<PathBuf> {
     let mut removed = Vec::new();
-    for p in open_intents_in(list) {
+    let intents = match open_intents_in(list) {
+        Ok(i) => i,
+        Err(e) => {
+            done.push(e);
+            return removed;
+        }
+    };
+    for p in intents {
         let gone = match std::fs::symlink_metadata(&p) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
             Err(e) => {
@@ -1777,6 +1897,20 @@ pub fn status() -> (i32, String) {
 mod tests {
     use super::*;
 
+    // The readers on a list the test made readable (a refused one is
+    // tested against `super::`'s own).
+    fn open_intents_in(list: &Path) -> Vec<PathBuf> {
+        super::open_intents_in(list).expect("the list is read")
+    }
+
+    fn listed_in(list: &Path) -> Vec<PathBuf> {
+        super::listed_in(list).expect("the list is read")
+    }
+
+    fn open_races_in(list: &Path, unit: Option<&UnitRead>) -> Vec<(PathBuf, Race)> {
+        super::open_races_in(list, unit).expect("the list is read")
+    }
+
     #[test]
     fn the_refusal_names_the_restore_command_and_the_record() {
         let r = Record {
@@ -1838,7 +1972,7 @@ mod tests {
         std::fs::create_dir(&made).unwrap_or_else(|e| panic!("{e}"));
         note_in(&list, &made).unwrap_or_else(|e| panic!("{e}"));
         assert!(!list.exists());
-        std::fs::write(&list, "").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&list, "format 2\n").unwrap_or_else(|e| panic!("{e}"));
         note_in(&list, &made).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir(&other).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir(&swapped).unwrap_or_else(|e| panic!("{e}"));
@@ -2047,7 +2181,7 @@ mod tests {
                 made.display()
             )))
             .collect();
-        std::fs::write(&list, text).expect("write the list");
+        std::fs::write(&list, format!("format 2\n{text}")).expect("write the list");
         let mut want = vec![empty.clone(), file.clone(), full.clone(), gone];
         want.sort();
         assert_eq!(open_intents_in(&list), want);
@@ -2171,13 +2305,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// bn-2oz8 (review invariant 2): `begin` makes the list, its format line
+    /// synced, before the record, and `end` removes the record before the
+    /// list. Stopped between the two steps (as a kill there leaves them),
+    /// each leaves a list and no record, never a record with no list (which
+    /// is refused as lost, th-17snet); the next begin makes that list afresh.
+    #[test]
+    fn begin_and_end_leave_a_list_without_a_record_never_the_reverse() {
+        let d = std::env::temp_dir().join(format!("playpen-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        let record = d.join("pending.json");
+        let state = || {
+            (
+                std::fs::read(&list).ok(),
+                std::fs::symlink_metadata(&record).is_ok(),
+            )
+        };
+        // A list an ended qualification left, a line in it.
+        std::fs::write(&list, b"format 2\n1 2 /x\n").expect("an old list");
+        let mut at = None;
+        list_then_record(&list, &d, b"{}", &mut || at = Some(state())).expect("begin's steps");
+        assert_eq!(
+            at,
+            Some((Some(b"format 2\n".to_vec()), false)),
+            "begin, between its steps: a fresh list and no record"
+        );
+        assert_eq!(state(), (Some(b"format 2\n".to_vec()), true));
+        let mut at = None;
+        record_then_list(&record, &list, &d, &mut || at = Some(state())).expect("end's steps");
+        assert_eq!(
+            at,
+            Some((Some(b"format 2\n".to_vec()), false)),
+            "end, between its steps: the list and no record"
+        );
+        assert_eq!(state(), (None, false));
+        // What a kill between end's steps leaves: begun afresh.
+        std::fs::write(&list, b"format 2\n1 2 /x\n").expect("the list a kill left");
+        list_then_record(&list, &d, b"{}", &mut || {}).expect("begin again");
+        assert_eq!(state(), (Some(b"format 2\n".to_vec()), true));
+        // And the reverse, a record with no list, is refused.
+        std::fs::remove_file(&list).expect("rm the list");
+        assert!(list_refused(&list).is_some_and(|l| l.contains("is not there")));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// bn-2mtc independent review V4 and review cr-2094eo th-15363o: a list
     /// whose first line names a format newer than this playpen reads, one
     /// whose format line it cannot read, one that is not UTF-8 (after a
     /// newer head or a known one) and one that cannot be read are refused,
     /// saying so, and so is no list at all with the record there
-    /// (th-17snet); one of this format, of none (format 1), with a torn line,
-    /// or with a character cut off at its very end (a torn write) is read.
+    /// (th-17snet), and one whose first line is not a format line (bn-2oz8,
+    /// R2-2); one of this format or format 1 named, with a torn line, or
+    /// with a character cut off at its very end (a torn write) is read. A
+    /// refusal of a list no other playpen reads says how to go on by hand
+    /// (R2-1), and every reader returns it, not an empty list (invariant 1).
     #[test]
     fn a_list_not_read_keeps_the_record() {
         let d = std::env::temp_dir().join(format!("playpen-format-{}", std::process::id()));
@@ -2192,13 +2375,9 @@ mod tests {
                 && line.contains(RESTORE_COMMAND),
             "{line}"
         );
-        let read: [(&[u8], &str); 7] = [
-            (b"", ""),
-            (b"1 2 /x\n", "1 2 /x\n"),
+        let read: [(&[u8], &str); 3] = [
             (b"format 1\n", "format 1\n"),
             (b"format 2\nremov", "format 2\nremov"),
-            (b"format \n", "format \n"),
-            (b"1 2 /x\nformat 3\n", "1 2 /x\nformat 3\n"),
             (
                 b"format 2\n1 2 /r\xc3\xa9\n3 4 /\xc3",
                 "format 2\n1 2 /r\u{e9}\n3 4 /",
@@ -2209,7 +2388,13 @@ mod tests {
             assert_eq!(list_text(&list).as_deref(), Ok(want), "{bytes:?}");
             assert_eq!(list_refused(&list), None, "{bytes:?}");
         }
-        let refused: [(&[u8], &str); 7] = [
+        let headless = "does not begin with a format line";
+        let refused: [(&[u8], &str); 12] = [
+            (b"", headless),
+            (b"1 2 /x\n", headless),
+            (b"format \n", headless),
+            (b"format\n1 2 /x\n", headless),
+            (b"1 2 /x\nformat 3\n", headless),
             (b"format 3\n", "is of format 3, newer"),
             (b"format 10\nsomething new /x\n", "is of format 10, newer"),
             (b"format 99999999999\n", "is of format 99999999999, newer"),
@@ -2222,7 +2407,7 @@ mod tests {
                 b"format 2\n1 2 /x\xff\n5 6 /y\n",
                 "byte 15 of 24 is not UTF-8",
             ),
-            (b"1 2 /x\n\xff\xfe\n", "byte 7 of 10 is not UTF-8"),
+            (b"1 2 /x\n\xff\xfe\n", headless),
         ];
         for (bytes, want) in refused {
             std::fs::write(&list, bytes).expect("the list");
@@ -2233,13 +2418,29 @@ mod tests {
                     && line.contains("nothing was restored"),
                 "{bytes:?}: {line}"
             );
-            for n in [
-                open_intents_in(&list).len(),
-                listed_in(&list).len(),
-                open_races_in(&list, None).len(),
-            ] {
-                assert_eq!(n, 0, "{bytes:?}");
+            // One no other playpen reads: the way out by hand (R2-1), not
+            // another playpen or a list to put back.
+            if want == headless || want.contains("not UTF-8") {
+                let fix = if want == headless {
+                    "put the line `format 2` before its lines"
+                } else {
+                    "write the line `format 2` alone"
+                };
+                assert!(
+                    line.contains("check by hand")
+                        && line.contains(fix)
+                        && !line.contains("put back the list")
+                        && !line.contains("the playpen that ran"),
+                    "{bytes:?}: {line}"
+                );
             }
+            assert_eq!(
+                super::open_intents_in(&list),
+                Err(line.clone()),
+                "{bytes:?}"
+            );
+            assert_eq!(super::listed_in(&list), Err(line.clone()), "{bytes:?}");
+            assert_eq!(super::open_races_in(&list, None), Err(line), "{bytes:?}");
         }
         std::fs::remove_file(&list).expect("rm");
         std::fs::create_dir(&list).expect("a directory at the list");
@@ -2270,7 +2471,7 @@ mod tests {
         // No list: refused, nothing noted.
         assert!(!begin_removal(&list, &pins, Some(&before), &mut done));
         assert_eq!(done.len(), 1, "{done:?}");
-        std::fs::write(&list, b"").expect("the list");
+        std::fs::write(&list, b"format 2\n").expect("the list");
         let open = |u: Option<&UnitRead>| open_races_in(&list, u);
         let none: Vec<(PathBuf, Race)> = Vec::new();
         // Noted, and nothing after it: open until the unit is read down,
@@ -2318,7 +2519,7 @@ mod tests {
         assert_eq!(open(Some(&at("active", Some(151)))), none);
         assert_eq!(open(Some(&at("inactive", Some(150)))), none);
         // A raced timestamp not known: open until the unit is down.
-        std::fs::write(&list, b"").expect("the list");
+        std::fs::write(&list, b"format 2\n").expect("the list");
         assert!(begin_removal(&list, &pins, Some(&before), &mut done));
         check_no_start_between(
             &list,
@@ -2334,7 +2535,7 @@ mod tests {
         assert_eq!(open(Some(&at("inactive", Some(10_000)))), none);
         // The outcome cannot be noted (the list gone): the removal noted
         // before stays open, as it would after a kill.
-        std::fs::write(&list, b"").expect("the list");
+        std::fs::write(&list, b"format 2\n").expect("the list");
         assert!(begin_removal(&list, &pins, Some(&before), &mut done));
         let kept = std::fs::read(&list).expect("the list");
         std::fs::remove_file(&list).expect("remove the list");

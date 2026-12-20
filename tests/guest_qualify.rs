@@ -3785,7 +3785,7 @@ enum AtList {
 /// The lists of [`a_list_of_a_newer_format_is_not_acted_on`], made from
 /// the list `list` (of format 2): a name, what is put at the list, and
 /// what the restore must say.
-fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 5] {
+fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 6] {
     let newer = list.replacen("format 2\n", "format 3\n", 1).into_bytes();
     let mut newer_bad = newer.clone();
     newer_bad.extend_from_slice(b"1 2 /x\xff\n");
@@ -3806,6 +3806,13 @@ fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 5] {
             "format 2 and a byte not UTF-8",
             AtList::Bytes(bad),
             "is not text this playpen reads",
+        ),
+        (
+            // What a playpen before format 2 (unreleased) wrote: its lines
+            // with no format line (bn-2oz8, review R2-2).
+            "no format line",
+            AtList::Bytes(rest.as_bytes().to_vec()),
+            "does not begin with a format line",
         ),
         (
             "a directory at the list",
