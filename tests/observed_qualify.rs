@@ -133,6 +133,11 @@ const PLANT_HANG_LISTENING: &str = "OBSERVED_QUALIFY_PLANT_HANG_LISTENING";
 /// cr-2094eo th-255rbr): with it set, a stand-in hangs there. It can only
 /// make cases fail.
 const PLANT_HANG_CREATED: &str = "OBSERVED_QUALIFY_PLANT_HANG_CREATED";
+/// Test-only (`guest_qualify`'s plant of qualify killed while the
+/// link-at-the-configuration case has its directory in /etc, bn-1uni):
+/// with it set, that case hangs once the directory and its link are made.
+/// It can only make cases fail.
+const PLANT_HANG_LINKED: &str = "OBSERVED_QUALIFY_PLANT_HANG_LINKED";
 /// Test-only: a stand-in that listens first removes the service's runtime
 /// directory (with the unit stopped), as on a host where it is not there
 /// yet, so that the stand-in makes it (bn-2mtc independent review V2).
@@ -3932,6 +3937,11 @@ fn linked_config(env: &Env) {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let link = dir.join("observer.conf");
     std::os::unix::fs::symlink(CONFIG, &link).expect("symlink");
+    if std::env::var_os(PLANT_HANG_LINKED).is_some() {
+        println!("plant: hanging with {} made", dir.display());
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(Duration::from_secs(3600));
+    }
     refused(
         env,
         "linkconf",

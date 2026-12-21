@@ -102,7 +102,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 51] = [
+const CASES: [(&str, Case); 52] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -268,6 +268,10 @@ const CASES: [(&str, Case); 51] = [
     (
         "plant_a_lost_state_directory_is_not_nothing_to_do",
         lost_state_dir,
+    ),
+    (
+        "plant_a_lost_state_directory_with_only_an_etc_entry_is_not_nothing_to_do",
+        lost_state_dir_etc,
     ),
     (
         "plant_a_lost_state_directory_with_only_the_unit_down_is_not_nothing_to_do",
@@ -983,7 +987,11 @@ fn cgroup_view_below_root() {
         match restore_in_view(cgroupns) {
             Ok((code, said, rec)) => {
                 show(&format!("frozen, {name}: restore {code} {rec}: {said}"));
-                if code != 2 || rec != "none" || !said.contains("cannot be told") {
+                if code != 2
+                    || rec != "none"
+                    || !said.contains("cannot be told")
+                    || !said.contains("does not see what observed-native qualify needs")
+                {
                     wrong.push(format!("{name}: restore {code} {rec} [{said}]"));
                 }
             }
@@ -1023,6 +1031,35 @@ fn clean_host_restore() {
     ));
     if code != 0 || rec != "none" || !said.contains("no trace of qualify found") {
         wrong.push(format!("there: restore {code} {rec} [{said}]"));
+    }
+    // bn-1uni (independent review of bn-3jgh, finding 3): with the lock
+    // held by another process (as by an observer install), the restore
+    // names every possible holder and what it found.
+    if std::path::Path::new(playpen::qualification::pending::LOCK).exists() {
+        let holder = std::fs::File::open(playpen::qualification::pending::LOCK).expect("the lock");
+        let held = holder.try_lock().is_ok();
+        let (code, said, rec) = restore_json();
+        let (status_code, status_said) = playpen(&["observer", "status"]);
+        let _ = holder.unlock();
+        drop(holder);
+        show(&format!(
+            "clean, the lock held: restore {code} {rec}: {said}"
+        ));
+        if !held
+            || code != 0
+            || rec != "none"
+            || !said.contains("`playpen observer install` or `uninstall`")
+            || !said.contains("its restore")
+            || !said.contains("Nothing of qualify's is on the host now")
+            || status_code != 0
+            || !status_said.contains("`playpen observer install` or `uninstall`")
+        {
+            wrong.push(format!(
+                "the lock held ({held}): restore {code} {rec} [{said}]; status {status_code} [{status_said}]"
+            ));
+        }
+    } else {
+        wrong.push("no lock to hold on this host".to_owned());
     }
     let moved = format!("{DIR}.never");
     let had = std::path::Path::new(DIR).exists();
@@ -1109,6 +1146,174 @@ fn lost_state_dir_unit_down() {
 /// the directory back it puts the host back. And at the lock, a directory or
 /// another's file is named by `observer status` (exit 2), never read as a
 /// qualification running.
+/// Whether the link case's directory is in /etc with its link made.
+fn etc_link_made() -> bool {
+    std::fs::read_dir("/etc").is_ok_and(|d| {
+        d.flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("playpen-qualify-link.")
+                && std::fs::symlink_metadata(e.path().join("observer.conf"))
+                    .is_ok_and(|m| m.file_type().is_symlink())
+        })
+    })
+}
+
+/// Reviews cr-15qnyp th-3j85ut and th-6dm4dw: with only the /etc entries
+/// `etc` left and the state directory lost, the restore run in a child
+/// cgroup view, first with no state directory, then with one made afresh
+/// holding only its lock, held: each time exit 2, the entries named, never
+/// a claim that nothing ran. What was wrong.
+fn only_etc_in_child_views(etc: &[std::path::PathBuf]) -> Vec<String> {
+    use playpen::qualification::pending::DIR;
+    let mut wrong = Vec::new();
+    // Review cr-15qnyp th-3j85ut: the same host seen where qualify cannot
+    // run (a bind mount of a child cgroup at /sys/fs/cgroup): the restore
+    // cannot tell (exit 2), names the /etc entry it saw, and never says that
+    // no qualification ran or that nothing needs restoring.
+    match restore_in_view(false) {
+        Ok((code, said, record)) => {
+            show(&format!(
+                "only /etc, a child view: restore {code} {record}: {said}"
+            ));
+            if code != 2
+                || record != "none"
+                || !etc.iter().all(|p| said.contains(&p.display().to_string()))
+                || !said.contains("says nothing of what an earlier qualification left")
+                || said.contains("nothing to restore")
+                || said.contains("no qualification has run")
+            {
+                wrong.push(format!(
+                    "only /etc, a child view: restore {code} {record} [{said}]"
+                ));
+            }
+        }
+        Err(e) => wrong.push(format!("only /etc, a child view: {e}")),
+    }
+    // Review cr-15qnyp th-6dm4dw: a state directory made afresh with only its
+    // lock, held (as by an observer install), and the restore in the child
+    // view: never exit 0 over a scan cut short; the holders, the error and
+    // the /etc entry it saw are said, exit 2.
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(DIR)
+            .expect("a fresh state directory");
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(playpen::qualification::pending::LOCK)
+            .expect("the lock");
+        let held = lock.try_lock().is_ok();
+        let r = restore_in_view(false);
+        let _ = lock.unlock();
+        drop(lock);
+        std::fs::remove_dir_all(DIR).expect("the fresh state directory removed");
+        match r {
+            Ok((code, said, record)) => {
+                show(&format!(
+                    "only /etc, held, a child view: restore {code} {record}: {said}"
+                ));
+                if !held
+                    || code != 2
+                    || record != "none"
+                    || !said.contains("is held")
+                    || !said.contains("cannot be told")
+                    || !etc.iter().all(|p| said.contains(&p.display().to_string()))
+                {
+                    wrong.push(format!(
+                        "only /etc, held ({held}), a child view: restore {code} {record} [{said}]"
+                    ));
+                }
+            }
+            Err(e) => wrong.push(format!("only /etc, held, a child view: {e}")),
+        }
+    }
+    wrong
+}
+
+/// bn-1uni (independent review of bn-3jgh, finding 2). Qualify and its
+/// suite killed in the link-at-the-configuration case, which has its
+/// directory in /etc: what is left is shown, and the /etc entry is never
+/// the only trace (the suite's own directory in /run and its cgroups are
+/// left with it). Every other entry then removed by hand and the state
+/// directory lost: the restore names the /etc entry and exits 1, changing
+/// nothing; with the directory back it removes it.
+fn lost_state_dir_etc() {
+    use playpen::qualification::pending::{DIR, RECORD, end_cgroup, prefixed};
+    let (config, _) = killed_in(
+        "lost-state-dir-etc",
+        "adm01_a_symbolic_link_to_the_configuration_is_refused_before_release",
+        "OBSERVED_QUALIFY_PLANT_HANG_LINKED=1",
+        &etc_link_made,
+        true,
+    );
+    assert!(
+        std::path::Path::new(RECORD).exists(),
+        "no record after qualify was killed"
+    );
+    let left = prefixed();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    show(&format!(
+        "killed in the link case: entries {left:?}; the unit active {active}, frozen {}",
+        unit_frozen()
+    ));
+    let mut wrong = Vec::new();
+    let (etc, other): (Vec<_>, Vec<_>) = left.into_iter().partition(|p| p.starts_with("/etc"));
+    if etc.is_empty() || other.is_empty() {
+        wrong.push(format!(
+            "the /etc entry alone or not there: /etc {etc:?}, others {other:?}"
+        ));
+    }
+    let lost = format!("{DIR}.lost");
+    std::fs::rename(DIR, &lost).expect("the state directory lost");
+    for p in &other {
+        if p.starts_with("/sys/fs/cgroup") {
+            end_cgroup(p).unwrap_or_else(|e| panic!("end {}: {e}", p.display()));
+        } else {
+            std::fs::remove_dir_all(p).unwrap_or_else(|e| panic!("rm {}: {e}", p.display()));
+        }
+    }
+    let before = prefixed();
+    let (code, said, record) = restore_json();
+    let after = prefixed();
+    show(&format!(
+        "only /etc: entries {before:?}: restore {code} {record}: {said}"
+    ));
+    if before != etc
+        || code != 1
+        || record != "none"
+        || !etc.iter().all(|p| said.contains(&p.display().to_string()))
+    {
+        wrong.push(format!(
+            "only /etc: entries {before:?}, restore {code} {record} [{said}]"
+        ));
+    }
+    if after != before {
+        wrong.push(format!(
+            "only /etc: the restore changed the entries: {before:?} then {after:?}"
+        ));
+    }
+    wrong.extend(only_etc_in_child_views(&etc));
+    std::fs::rename(&lost, DIR).expect("the state directory back");
+    let (code, said, record) = restore_json();
+    let remaining = prefixed();
+    show(&format!(
+        "put back: restore {code} {record}: {said}; entries {remaining:?}"
+    ));
+    as_found(&config);
+    if code != 0 || record != "removed" || !remaining.is_empty() {
+        wrong.push(format!(
+            "back: restore {code} {record} [{said}]; entries {remaining:?}"
+        ));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 fn lost_state_dir() {
     use playpen::qualification::pending::{DIR, LOCK, RECORD};
     let (config, _) = killed_mid_case("lost-state-dir", true);
@@ -2381,7 +2586,8 @@ fn install_holds_the_lock() {
     );
     assert!(!out.status.success(), "{said}");
     assert!(
-        said.contains("observer install or uninstall is running"),
+        // bn-1uni: every holder named, the install among them.
+        said.contains("`playpen observer install` or `uninstall` is running"),
         "{said}"
     );
     assert!(done.status.success(), "the install failed");

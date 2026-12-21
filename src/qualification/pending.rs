@@ -167,6 +167,10 @@ pub struct Lock {
     _held: std::fs::File,
 }
 
+/// Who may hold [`LOCK`], after "an" or "another": every one of them takes
+/// it before it reads or changes the host (bn-1uni).
+const LOCK_HOLDERS: &str = "observed-native qualification, its restore (`playpen qualify --profile observed-native --restore`), or `playpen observer install` or `uninstall`";
+
 /// Takes [`LOCK`] in `dir` without waiting.
 fn lock_in(dir: &Path) -> Result<Lock, String> {
     use std::os::fd::AsRawFd as _;
@@ -184,7 +188,7 @@ fn lock_in(dir: &Path) -> Result<Lock, String> {
         let e = std::io::Error::last_os_error();
         return Err(if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
             format!(
-                "another observed-native qualification, its restore, or an observer install or uninstall is running (it holds {})",
+                "another {LOCK_HOLDERS} is running (it holds {})",
                 path.display()
             )
         } else {
@@ -2478,7 +2482,14 @@ pub fn restore_command() -> (i32, String, Outcome) {
 /// restore holds the lock, so its own lock would read as another
 /// qualification running (review cr-34h28v th-3gadea).
 fn restore_command_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> (i32, String, Outcome) {
-    let none = || no_record(traces_now(), running_in(dir, uid));
+    let none = || {
+        let traces = traces_now();
+        let unseen = traces
+            .is_err()
+            .then(|| qualify_unseen_in(Path::new(CGROUP_ROOT), Path::new(SYSTEMCTL)))
+            .flatten();
+        no_record(traces, running_in(dir, uid), unseen)
+    };
     let shown = dir.display();
     // The state directory by lstat before the record in it, and the same
     // directory once the lock is taken (review cr-1uyjza th-1xr845).
@@ -2547,11 +2558,41 @@ fn restore_command_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> (i32, 
 /// clean host (review cr-34h28v th-1clbo3).
 fn traces_now() -> Result<Vec<String>, String> {
     traces_in(
-        Path::new("/sys/fs/cgroup"),
-        &LEFTOVERS,
+        Path::new(CGROUP_ROOT),
+        trace_places(),
         unit_read().as_ref(),
         &mut unit_read,
     )
+}
+
+/// Where [`traces_now`] looks for entries with the suite's names: every
+/// one of [`LEFTOVERS`], /etc's links included (bn-1uni, independent
+/// review of bn-3jgh, finding 2).
+const fn trace_places() -> &'static [(&'static str, &'static str)] {
+    &LEFTOVERS
+}
+
+/// The cgroup2 hierarchy observed-native qualify runs in.
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+
+/// What this restore cannot see of what observed-native qualify needs:
+/// `systemctl` at `systemctl`, and the cgroup2 hierarchy whole at
+/// `cgroup_root` ([`cgroup_root_seen`]). Without them observed-native
+/// qualify cannot run, nor be checked, where this restore runs now; that
+/// says nothing of an earlier qualification, made before the host changed
+/// (review cr-15qnyp th-3j85ut). `None` when both are seen (bn-1uni,
+/// independent review of bn-3jgh, finding 4).
+fn qualify_unseen_in(cgroup_root: &Path, systemctl: &Path) -> Option<String> {
+    let mut why = Vec::new();
+    match std::fs::metadata(systemctl) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => why.push(format!("{} is not a program", systemctl.display())),
+        Err(e) => why.push(format!("{} is not there ({e})", systemctl.display())),
+    }
+    if let Err(e) = cgroup_root_seen(cgroup_root) {
+        why.push(e);
+    }
+    (!why.is_empty()).then(|| why.join("; "))
 }
 
 /// [`traces_now`] with the cgroup hierarchy at `cgroup_root`, the trace
@@ -2563,9 +2604,22 @@ fn traces_in(
     unit: Option<&UnitRead>,
     reread: &mut dyn FnMut() -> Option<UnitRead>,
 ) -> Result<Vec<String>, String> {
-    cgroup_root_seen(cgroup_root)?;
+    // The directories first, so that what is seen there is named even when
+    // the rest cannot be looked at (review cr-15qnyp th-3j85ut).
     let mut out = leftover_traces_in(places)?;
-    out.extend(unit_trace(unit, reread)?);
+    let seen = |e: String, out: &[String]| {
+        if out.is_empty() {
+            e
+        } else {
+            format!(
+                "{e}; seen meanwhile, entries with the suite's names: {}",
+                out.join(", ")
+            )
+        }
+    };
+    cgroup_root_seen(cgroup_root).map_err(|e| seen(e, &out))?;
+    let unit = unit_trace(unit, reread).map_err(|e| seen(e, &out))?;
+    out.extend(unit);
     Ok(out)
 }
 
@@ -2708,13 +2762,34 @@ fn unit_trace(
 fn no_record(
     traces: Result<Vec<String>, String>,
     running: Result<bool, String>,
+    unseen: Option<String>,
 ) -> (i32, String, Outcome) {
     match running {
         Ok(true) => {
+            // Every holder named, and what is on the host now, which the
+            // holder may be making (bn-1uni). A scan that could not be made
+            // whole is never exit 0, held lock or not: its error, and what
+            // it saw, are said (review cr-15qnyp th-6dm4dw).
+            let now = match &traces {
+                Ok(t) if t.is_empty() => " Nothing of qualify's is on the host now.".to_owned(),
+                Ok(t) => format!(
+                    " On the host now: {}; if they are still there once it has ended, run `{RESTORE_COMMAND}` again.",
+                    t.join(", ")
+                ),
+                Err(e) => {
+                    return (
+                        2,
+                        format!(
+                            "no pending-restore record ({RECORD}); {LOCK} is held: an {LOCK_HOLDERS} is running; and whether qualify left the host changed cannot be told: {e}. Once it has ended, check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then run `{RESTORE_COMMAND}` again"
+                        ),
+                        Outcome::None,
+                    );
+                }
+            };
             return (
                 0,
                 format!(
-                    "no pending-restore record ({RECORD}); a qualification is running ({LOCK} is held)"
+                    "no pending-restore record ({RECORD}); {LOCK} is held: an {LOCK_HOLDERS} is running.{now}"
                 ),
                 Outcome::None,
             );
@@ -2725,10 +2800,24 @@ fn no_record(
     let traces = match traces {
         Ok(t) => t,
         Err(e) => {
+            // Exit 2 kept, with why, where the host cannot run qualify
+            // (bn-1uni, independent review of bn-3jgh, finding 4).
+            let host = unseen.map_or_else(String::new, |why| {
+                // Each reason once: one already said is not repeated.
+                let more: Vec<&str> = why.split("; ").filter(|w| !e.contains(w)).collect();
+                let more = if more.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", more.join("; "))
+                };
+                format!(
+                    " This restore does not see what observed-native qualify needs{more}: observed-native qualify cannot run, nor be checked, where it runs now (no systemctl, cgroup v1 or hybrid, systemd in a container, or a view of the host such as another mount or cgroup namespace; there, run it in the host's own). That says nothing of what an earlier qualification left, before the host changed or the state directory was lost."
+                )
+            });
             return (
                 2,
                 format!(
-                    "no pending-restore record ({RECORD}), and whether qualify left the host changed cannot be told: {e}. Check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then run `{RESTORE_COMMAND}` again"
+                    "no pending-restore record ({RECORD}), and whether qualify left the host changed cannot be told: {e}.{host} Check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then run `{RESTORE_COMMAND}` again"
                 ),
                 Outcome::None,
             );
@@ -2783,7 +2872,7 @@ pub fn status() -> (i32, String) {
         (Ok(_), Err(e)) => (2, e),
         (Ok(None), Ok(true)) => (
             0,
-            format!("no pending-restore record; a qualification is running ({LOCK} is held)"),
+            format!("no pending-restore record; {LOCK} is held: an {LOCK_HOLDERS} is running"),
         ),
         (Ok(None), Ok(false)) => (0, format!("no pending-restore record ({RECORD})")),
         (Ok(Some(r)), Ok(true)) => (
@@ -3208,13 +3297,147 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// bn-1uni (independent review of bn-3jgh, finding 2): the scan looks
+    /// in every one of [`LEFTOVERS`], /etc's links included, and finds an
+    /// entry with each one's names in a directory standing for it.
+    #[test]
+    fn the_trace_scan_looks_in_every_leftovers_source() {
+        assert_eq!(trace_places(), &LEFTOVERS[..]);
+        assert!(
+            trace_places().contains(&("/etc", "playpen-qualify-link.")),
+            "{:?}",
+            trace_places()
+        );
+        let d = std::env::temp_dir().join(format!("playpen-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut places = Vec::new();
+        let mut want = Vec::new();
+        for (i, (_, prefix)) in trace_places().iter().enumerate() {
+            let dir = d.join(i.to_string());
+            std::fs::create_dir_all(dir.join(format!("{prefix}left"))).expect("mkdir");
+            std::fs::create_dir_all(dir.join("other")).expect("mkdir");
+            want.push(dir.join(format!("{prefix}left")).display().to_string());
+            places.push((dir.display().to_string(), *prefix));
+        }
+        let places: Vec<(&str, &str)> = places.iter().map(|(d, p)| (d.as_str(), *p)).collect();
+        want.sort();
+        assert_eq!(leftover_traces_in(&places), Ok(want));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-15qnyp th-3j85ut: a qualification's entry left (as when it
+    /// ran before the host lost what qualify needs), then the cgroup root or
+    /// the unit not seen: the scan cannot be made whole (exit 2), and names
+    /// the entry it saw.
+    #[test]
+    fn what_the_scan_saw_is_named_when_it_cannot_be_made_whole() {
+        let d = std::env::temp_dir().join(format!("playpen-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("etc/playpen-qualify-link.0123")).expect("mkdir");
+        std::fs::create_dir_all(d.join("not-cgroup")).expect("mkdir");
+        let etc = d.join("etc").display().to_string();
+        let entry = d
+            .join("etc/playpen-qualify-link.0123")
+            .display()
+            .to_string();
+        let places = [(etc.as_str(), "playpen-qualify-link.")];
+        let active = UnitRead {
+            load_state: Some("loaded".to_owned()),
+            ..read("active", false)
+        };
+        let r = traces_in(&d.join("not-cgroup"), &places, Some(&active), &mut || None);
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("not a cgroup2 mount") && e.contains(&entry)),
+            "{r:?}"
+        );
+        let host = Path::new(CGROUP_ROOT);
+        if cgroup_root_seen(host).is_ok() {
+            let r = traces_in(host, &places, None, &mut || None);
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("cannot be read") && e.contains(&entry)),
+                "{r:?}"
+            );
+        }
+        let (code, said, _) = no_record(r, Ok(false), Some("x is not there".to_owned()));
+        assert!(code == 2 && said.contains(&entry), "{code}: {said}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-1uni (independent review of bn-3jgh, finding 4): a host that
+    /// cannot run observed-native qualify is said, with why: no systemctl,
+    /// /sys/fs/cgroup not the cgroup2 hierarchy seen whole; the exit stays 2
+    /// and "cannot be told" stays.
+    #[test]
+    fn a_host_that_cannot_run_qualify_is_said() {
+        let d = std::env::temp_dir().join(format!("playpen-unseen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let none = d.join("no-systemctl");
+        let why = qualify_unseen_in(&d, &none).expect("neither is there");
+        assert!(
+            why.contains(&format!("{} is not there", none.display()))
+                && why.contains("not a cgroup2 mount"),
+            "{why}"
+        );
+        let host = Path::new(CGROUP_ROOT);
+        let real = Path::new(SYSTEMCTL);
+        if cgroup_root_seen(host).is_ok() && real.is_file() {
+            assert_eq!(qualify_unseen_in(host, real), None);
+            let why = qualify_unseen_in(host, &none).expect("no systemctl");
+            assert!(!why.contains("cgroup2"), "{why}");
+        } else {
+            eprintln!("skipped the host's own: it cannot run observed-native qualify");
+        }
+        let (code, said, outcome) = no_record(
+            Err("/sys/fs/cgroup is not the cgroup2 hierarchy".to_owned()),
+            Ok(false),
+            Some(why),
+        );
+        assert!(
+            code == 2
+                && outcome == Outcome::None
+                && said.contains("cannot be told")
+                && said.contains("does not see what observed-native qualify needs")
+                && said.contains("is not there")
+                && said.contains("observed-native qualify cannot run, nor be checked")
+                && said.contains("says nothing of what an earlier qualification left")
+                && said.contains("Check by hand that the host is as before qualify"),
+            "{said}"
+        );
+        // Review cr-15qnyp th-3j85ut: what is not seen now never says that
+        // no qualification ran or that nothing needs restoring.
+        for never in [
+            "no qualification has run",
+            "nothing to restore",
+            "nothing needs restoring",
+        ] {
+            assert!(!said.contains(never), "{never}: {said}");
+        }
+        let e = "/sys/fs/cgroup is not the cgroup2 hierarchy (not a cgroup2 mount)";
+        let (_, said, _) = no_record(Err(e.to_owned()), Ok(false), Some(e.to_owned()));
+        assert!(
+            said.matches(e).count() == 1
+                && said.contains("does not see what observed-native qualify needs:"),
+            "{said}"
+        );
+        let (_, said, _) = no_record(
+            Err("a directory cannot be read".to_owned()),
+            Ok(false),
+            None,
+        );
+        assert!(!said.contains("observed-native qualify needs"), "{said}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// bn-3jgh (independent review F2 of bn-3jo1): with no record, the
     /// restore says none and exits 0 only when nothing of qualify's is
     /// there or a qualification is running; traces are named with the
     /// check by hand, exit 1; a lock it cannot try is named, exit 2.
     #[test]
     fn no_record_with_qualify_s_traces_is_not_nothing_to_do() {
-        let (code, said, outcome) = no_record(Ok(Vec::new()), Ok(false));
+        let (code, said, outcome) = no_record(Ok(Vec::new()), Ok(false), None);
         assert!(
             code == 0 && outcome == Outcome::None && said.contains("no pending-restore record"),
             "{said}"
@@ -3223,7 +3446,7 @@ mod tests {
             "/run/observed-qualify.0123".to_owned(),
             format!("{UNIT}'s cgroup frozen"),
         ];
-        let (code, said, outcome) = no_record(Ok(traces.to_vec()), Ok(false));
+        let (code, said, outcome) = no_record(Ok(traces.to_vec()), Ok(false), None);
         assert!(
             code == 1
                 && outcome == Outcome::None
@@ -3234,17 +3457,42 @@ mod tests {
                 && said.contains(RESTORE_COMMAND),
             "{said}"
         );
-        let (code, said, _) = no_record(Ok(traces.to_vec()), Ok(true));
+        let (code, said, _) = no_record(Ok(traces.to_vec()), Ok(true), None);
+        // bn-1uni: every holder named, and what is on the host now.
         assert!(
-            code == 0 && said.contains("a qualification is running"),
+            code == 0
+                && said.contains("an observed-native qualification")
+                && said.contains("its restore")
+                && said.contains("`playpen observer install` or `uninstall`")
+                && said.contains("On the host now: /run/observed-qualify.0123"),
             "{said}"
         );
-        let (code, said, _) = no_record(Ok(traces.to_vec()), Err("the lock: named".to_owned()));
+        // Review cr-15qnyp th-6dm4dw: a held lock never hides a scan cut
+        // short, nor the entries it saw: exit 2, both said.
+        let cut = "/sys/fs/cgroup is a cgroup below the hierarchy's root; seen meanwhile, entries with the suite's names: /etc/playpen-qualify-link.0123";
+        let (code, said, outcome) = no_record(Err(cut.to_owned()), Ok(true), None);
+        assert!(
+            code == 2
+                && outcome == Outcome::None
+                && said.contains("is held")
+                && said.contains("`playpen observer install` or `uninstall`")
+                && said.contains("cannot be told")
+                && said.contains("/etc/playpen-qualify-link.0123")
+                && said.contains("check by hand"),
+            "{code}: {said}"
+        );
+        let (_, said, _) = no_record(Ok(Vec::new()), Ok(true), None);
+        assert!(
+            said.contains("Nothing of qualify's is on the host now"),
+            "{said}"
+        );
+        let (code, said, _) =
+            no_record(Ok(traces.to_vec()), Err("the lock: named".to_owned()), None);
         assert!(code == 2 && said == "the lock: named", "{said}");
         // Review cr-34h28v th-1clbo3: exit 0 says what it looked at and what
         // it cannot; a scan cut short is exit 2, never none.
         let down = vec![format!("{UNIT} is installed and not active (inactive)")];
-        let (code, said, outcome) = no_record(Ok(down), Ok(false));
+        let (code, said, outcome) = no_record(Ok(down), Ok(false), None);
         assert!(
             code == 1
                 && outcome == Outcome::None
@@ -3255,14 +3503,18 @@ mod tests {
                 && said.contains("Nothing was changed"),
             "{said}"
         );
-        let (_, said, _) = no_record(Ok(traces.to_vec()), Ok(false));
+        let (_, said, _) = no_record(Ok(traces.to_vec()), Ok(false), None);
         assert!(!said.contains("if you stopped it yourself"), "{said}");
-        let (_, said, _) = no_record(Ok(Vec::new()), Ok(false));
+        let (_, said, _) = no_record(Ok(Vec::new()), Ok(false), None);
         assert!(
             said.contains("no trace of qualify found") && said.contains("cannot be compared"),
             "{said}"
         );
-        let (code, said, _) = no_record(Err("/run cannot be read (denied)".to_owned()), Ok(false));
+        let (code, said, _) = no_record(
+            Err("/run cannot be read (denied)".to_owned()),
+            Ok(false),
+            None,
+        );
         assert!(
             code == 2 && said.contains("/run cannot be read") && said.contains("cannot be told"),
             "{said}"
@@ -3646,7 +3898,11 @@ mod tests {
         let d = scratch("lock");
         let first = lock_in(&d).unwrap_or_else(|e| panic!("{e}"));
         let second = lock_in(&d).map(|_| ()).expect_err("a second lock");
-        assert!(second.contains("another"), "{second}");
+        assert!(
+            second.contains("another observed-native qualification")
+                && second.contains("`playpen observer install` or `uninstall`"),
+            "{second}"
+        );
         // Given back, not only closed: a child another test thread forks
         // shares the open file description, and the flock with it, until
         // its exec closes it (bn-2l0h, as bn-kmq3).
