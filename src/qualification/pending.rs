@@ -3639,7 +3639,11 @@ mod tests {
         let first = lock_in(&d).unwrap_or_else(|e| panic!("{e}"));
         let second = lock_in(&d).map(|_| ()).expect_err("a second lock");
         assert!(second.contains("another"), "{second}");
-        drop(first);
+        // Given back, not only closed: a child another test thread forks
+        // shares the open file description, and the flock with it, until
+        // its exec closes it (bn-2l0h, as bn-kmq3).
+        let Lock { _held: file } = first;
+        crate::forked_tests::unlock(file);
         assert!(lock_in(&d).is_ok());
         create_record_in(&d, b"one").unwrap_or_else(|e| panic!("{e}"));
         assert!(create_record_in(&d, b"two").is_err());
@@ -4065,7 +4069,9 @@ mod tests {
             Ok(true),
             "a directory, its lock held"
         );
-        drop(held);
+        // Given back, not only closed (bn-2l0h, as bn-kmq3).
+        let Lock { _held: file } = held;
+        crate::forked_tests::unlock(file);
         assert_eq!(
             running_in(&dir, uid),
             Ok(false),
