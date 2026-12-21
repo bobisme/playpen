@@ -3652,3 +3652,19 @@ fn the_process_names_btrfs_files_by_the_answer_the_sensor_was_loaded_with() {
         assert_eq!(sensor_reads_subvolumes().ok(), Some(a));
     }
 }
+
+/// bn-ke53: a `statx` answer without `STATX_SUBVOL` (a kernel older than
+/// 6.10) gives no subvolume, whatever its field holds, and the refusal says
+/// which Linux it needs. One with it gives the field.
+#[test]
+fn a_kernel_that_gives_no_subvolume_is_refused_naming_the_linux_it_needs() {
+    let e = subvolume_given(libc::STATX_BASIC_STATS, 256)
+        .expect_err("a subvolume the kernel did not give")
+        .to_string();
+    assert!(e.contains("STATX_SUBVOL"), "{e}");
+    assert!(e.contains("needs Linux 6.10 or later"), "{e}");
+    assert_eq!(
+        subvolume_given(libc::STATX_BASIC_STATS | libc::STATX_SUBVOL, 256).ok(),
+        Some(256)
+    );
+}

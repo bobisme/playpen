@@ -1410,12 +1410,21 @@ fn subvolume_of(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
     if r != 0 {
         return Err(io::Error::last_os_error());
     }
-    if st.stx_mask & libc::STATX_SUBVOL == 0 {
+    subvolume_given(st.stx_mask, st.stx_subvol)
+}
+
+/// The subvolume ID `subvol` of a `statx` answer, when its mask `mask` says
+/// the kernel gave it; one older than Linux 6.10 does not.
+///
+/// # Errors
+/// When the kernel did not give it.
+fn subvolume_given(mask: u32, subvol: u64) -> io::Result<u64> {
+    if mask & libc::STATX_SUBVOL == 0 {
         return Err(io::Error::other(
-            "the kernel does not say which btrfs subvolume it is in (STATX_SUBVOL)",
+            "the kernel does not say which btrfs subvolume it is in (statx's STATX_SUBVOL, which needs Linux 6.10 or later)",
         ));
     }
-    Ok(st.stx_subvol)
+    Ok(subvol)
 }
 
 /// [`sensor_name`]'s decision, without system calls.
