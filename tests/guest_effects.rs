@@ -1083,7 +1083,7 @@ fn reading_work() -> Work {
                     iov_len: 8,
                 },
             ];
-            libc::pipe(pfd.as_mut_ptr());
+            libc::pipe2(pfd.as_mut_ptr(), libc::O_CLOEXEC);
             [
                 libc::read(fd, buf.as_mut_ptr().cast(), 16) as i64,
                 libc::pread(fd, buf.as_mut_ptr().cast(), 16, 0) as i64,
@@ -1146,7 +1146,7 @@ fn secret_read_work(splice: bool) -> Work {
         // SAFETY: a read into a live buffer, or a pipe and a splice into it.
         let n = unsafe {
             if splice {
-                libc::pipe(pfd.as_mut_ptr());
+                libc::pipe2(pfd.as_mut_ptr(), libc::O_CLOEXEC);
                 libc::splice(fd, null, pfd[1], null, 16, 0)
             } else {
                 libc::read(fd, buf.as_mut_ptr().cast(), 16)
@@ -1859,7 +1859,7 @@ fn pipe_work() -> Work {
         let null = std::ptr::null_mut();
         // SAFETY: a pipe, and calls on live descriptors and buffers.
         let moved = unsafe {
-            libc::pipe(pfd.as_mut_ptr());
+            libc::pipe2(pfd.as_mut_ptr(), libc::O_CLOEXEC);
             [
                 libc::write(pfd[1], b"PIPED!".as_ptr().cast(), 6) as i64,
                 libc::read(pfd[0], buf.as_mut_ptr().cast(), 6) as i64,

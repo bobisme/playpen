@@ -4,3 +4,7 @@ disallowed-macros = [
     { path = "std::println", reason = "panics when stdout cannot be written; use outln! from src/say.rs" },
     { path = "std::print", reason = "panics when stdout cannot be written; use out! from src/say.rs" },
 ]
+disallowed-methods = [
+    { path = "nix::unistd::pipe", reason = "not close-on-exec: every process started meanwhile, by any thread, keeps the ends (bn-6ynb, bn-9b66); use nix::unistd::pipe2(OFlag::O_CLOEXEC)" },
+    { path = "libc::pipe", reason = "not close-on-exec: every process started meanwhile, by any thread, keeps the ends (bn-6ynb, bn-9b66); use libc::pipe2(.., libc::O_CLOEXEC)" },
+]

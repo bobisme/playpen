@@ -1344,7 +1344,7 @@ fn a_connection_shut_for_eviction_keeps_a_frame_sent_before_and_refuses_one_afte
 
     // A shutdown that fails is said (review cr-2xnam0): here on a pipe,
     // which is no socket.
-    let (r, _w) = nix::unistd::pipe().expect("pipe");
+    let (r, _w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe");
     assert_eq!(stop_and_take(r.as_fd()).1, libc::ENOTSOCK);
 }
 

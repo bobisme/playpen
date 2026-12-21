@@ -1938,7 +1938,7 @@ fn helper_mode(mode: &str, arg: &str) -> Result<(), String> {
             }
             "splice0" => {
                 let mut p = [0; 2];
-                rci(libc::pipe(p.as_mut_ptr()), "pipe")?;
+                rci(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC), "pipe")?;
                 rcs(
                     libc::write(p[1], data.as_ptr().cast(), data.len()),
                     "write(pipe)",
@@ -2010,7 +2010,7 @@ fn helper_mode(mode: &str, arg: &str) -> Result<(), String> {
                     }
                     "splice1" => {
                         let mut p = [0; 2];
-                        rci(libc::pipe(p.as_mut_ptr()), "pipe")?;
+                        rci(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC), "pipe")?;
                         rcs(
                             libc::splice(
                                 1,
@@ -2064,7 +2064,7 @@ fn helper_mode(mode: &str, arg: &str) -> Result<(), String> {
                 rcs(libc::writev(fd, iov.as_ptr(), 1), "writev(own)")?;
                 rcs(libc::pwritev2(fd, iov.as_ptr(), 1, 16, 0), "pwritev2(own)")?;
                 let mut p = [0; 2];
-                rci(libc::pipe(p.as_mut_ptr()), "pipe")?;
+                rci(libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC), "pipe")?;
                 rcs(
                     libc::write(p[1], data.as_ptr().cast(), data.len()),
                     "write(pipe)",

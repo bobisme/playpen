@@ -925,7 +925,9 @@ fn splice_with(p: &str, flags: i32) -> Work {
         let mut q = [0_i32; 2];
         // SAFETY: a pipe filled with MSG, then spliced into the file.
         unsafe {
-            if libc::pipe(q.as_mut_ptr()) != 0 || libc::write(q[1], MSG.as_ptr().cast(), 16) != 16 {
+            if libc::pipe2(q.as_mut_ptr(), libc::O_CLOEXEC) != 0
+                || libc::write(q[1], MSG.as_ptr().cast(), 16) != 16
+            {
                 return -1;
             }
             libc::splice(q[0], std::ptr::null_mut(), fd, std::ptr::null_mut(), 16, 0)

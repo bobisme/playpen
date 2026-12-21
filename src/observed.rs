@@ -1707,7 +1707,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
         let path = dir.join("out");
         let file = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{e}"));
-        let (r, w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+        let (r, w) =
+            nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
         let held =
             Held::of(&[(file.as_fd(), true), (r.as_fd(), false)]).unwrap_or_else(|e| panic!("{e}"));
         let m = std::fs::metadata(&path).unwrap_or_else(|e| panic!("{e}"));

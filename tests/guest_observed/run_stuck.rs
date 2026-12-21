@@ -219,7 +219,7 @@ pub fn stuck_run_with(name: &str, profile: &str, shape: Shape, env: &[(&str, &st
                 .open(&target)
                 .expect("open the target"),
         );
-        let (gate_r, gate_w) = nix::unistd::pipe().expect("pipe");
+        let (gate_r, gate_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe");
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         // The command's stdout is the frozen file: the profile shows no
         // host path writable.

@@ -3456,7 +3456,7 @@ fn a_memfd_is_named_by_its_st_dev_and_a_pipe_is_refused() {
     let m = f.metadata().expect("fstat");
     assert_eq!((name.dev, name.ino), (m.dev(), m.ino()));
     assert!(!name.repeats());
-    let (r, _w) = nix::unistd::pipe().expect("pipe");
+    let (r, _w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe");
     let e = sensor_name(r.as_fd()).expect_err("a pipe was named");
     assert!(e.to_string().contains("mountinfo"), "{e}");
 }
@@ -3508,7 +3508,7 @@ fn a_cgroup_directory_from_another_mount_namespace_is_named() {
     let dir = File::open("/sys/fs/cgroup").expect("open /sys/fs/cgroup");
     let here = sensor_name(dir.as_fd()).expect("named here");
     assert_eq!(here.dev, dir.metadata().expect("fstat").dev());
-    let (r, w) = nix::unistd::pipe().expect("pipe");
+    let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe");
     // SAFETY: the child makes system calls, writes one line and _exits.
     let pid = unsafe { libc::fork() };
     assert!(pid >= 0, "fork");

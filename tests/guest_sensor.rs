@@ -262,8 +262,8 @@ fn child_send(
             libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, sv.as_mut_ptr()),
             0
         );
-        assert_eq!(libc::pipe(go.as_mut_ptr()), 0);
-        assert_eq!(libc::pipe(res.as_mut_ptr()), 0);
+        assert_eq!(libc::pipe2(go.as_mut_ptr(), libc::O_CLOEXEC), 0);
+        assert_eq!(libc::pipe2(res.as_mut_ptr(), libc::O_CLOEXEC), 0);
     }
     // SAFETY: the child calls only async-signal-safe functions, then _exit.
     let pid = unsafe { libc::fork() };

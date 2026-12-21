@@ -568,8 +568,10 @@ fn a_holder_this_process_may_not_inspect_is_named_beside_one_it_may_alone() {
     installed(&t);
     let path =
         std::ffi::CString::new(t.guest().as_os_str().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
-    let (ready_r, ready_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
-    let (go_r, go_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (ready_r, ready_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+    let (go_r, go_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
     // SAFETY: the child makes system calls only, then `_exit`s
     // (crate::forked_tests).
     let child = match unsafe { nix::unistd::fork() } {
@@ -704,8 +706,10 @@ fn the_holders_are_named_by_the_deadline_beside_many_other_locks_alone() {
     std::fs::write(&other, b"").unwrap_or_else(|e| panic!("{e}"));
     let path =
         std::ffi::CString::new(other.as_os_str().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
-    let (ready_r, ready_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
-    let (go_r, go_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (ready_r, ready_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+    let (go_r, go_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
     // A child holds the many locks, so this process's own descriptors stay
     // few. SAFETY: the child makes system calls only, then `_exit`s
     // (crate::forked_tests).
@@ -801,8 +805,10 @@ fn many_locks_of_one_hidden_holder_are_named_once_within_the_budget_alone() {
     installed(&t);
     let path =
         std::ffi::CString::new(t.guest().as_os_str().as_bytes()).unwrap_or_else(|e| panic!("{e}"));
-    let (ready_r, ready_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
-    let (go_r, go_w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (ready_r, ready_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
+    let (go_r, go_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
     // SAFETY: the child makes system calls only, then `_exit`s
     // (crate::forked_tests).
     let child = match unsafe { nix::unistd::fork() } {

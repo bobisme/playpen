@@ -879,7 +879,7 @@ fn vacated_setup() {
         .expect("enable memory and pids below the test's cgroup");
     let park = base.join("park");
     let _ = std::fs::create_dir(&park);
-    let (r, w) = nix::unistd::pipe().expect("pipe");
+    let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe");
     // SAFETY: the child runs the setups and leaves with `_exit`.
     match unsafe { nix::unistd::fork() }.expect("fork") {
         nix::unistd::ForkResult::Child => {

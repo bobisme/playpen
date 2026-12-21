@@ -280,7 +280,7 @@ fn this_hosts_ordinary_streams_are_let_through() {
     assert_eq!(stream_refusal("standard input", null.as_fd()), None);
     let null_path = o_path("/dev/null").unwrap_or_else(|| panic!("O_PATH /dev/null"));
     assert_eq!(stream_refusal("standard input", null_path.as_fd()), None);
-    let (r, w) = nix::unistd::pipe().unwrap_or_else(|e| panic!("{e}"));
+    let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(stream_refusal("standard input", r.as_fd()), None);
     assert_eq!(stream_refusal("standard output", w.as_fd()), None);
     let exe = std::fs::File::open("/proc/self/exe").unwrap_or_else(|e| panic!("{e}"));
