@@ -312,29 +312,44 @@ fn main() {
     put_binary(RELEASE);
     install();
     install_suite();
-    let mut failed = 0;
-    for (name, case) in &chosen {
+    // The chosen cases that passed, and the failures: cases that failed or
+    // were not run, and then the end's own checks, which are no case's; the
+    // count passed is never derived from the failures (review cr-1sa7l7
+    // th-hcee6s).
+    let mut passed = 0_usize;
+    let mut failed = 0_usize;
+    for (i, (name, case)) in chosen.iter().enumerate() {
         println!("--- {name}");
         let _ = std::io::stdout().flush();
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(case)) {
-            Ok(()) => println!("test {name} ... ok"),
-            Err(e) => {
+        let (why, left) = run_case(*case);
+        if why.is_empty() {
+            passed += 1;
+            println!("test {name} ... ok");
+        } else {
+            failed += 1;
+            println!("test {name} ... FAILED\n{}\n", why.join("\n"));
+        }
+        if !left.is_empty() {
+            // The host is not one a case can begin on; the rest are not run
+            // rather than failed for this case's state (review cr-1sa7l7).
+            for (rest, _) in &chosen[i + 1..] {
                 failed += 1;
-                let why = e
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                    .unwrap_or_default();
-                println!("test {name} ... FAILED\n{why}\n");
-                let _ = systemctl(&["start", UNIT]);
+                println!(
+                    "test {rest} ... FAILED\nnot run: {name} left the host unclean ({})\n",
+                    left.join("; ")
+                );
             }
+            break;
         }
     }
     // Nothing of the test may hold /out when it ends, or the guest cannot
     // unmount it and print its end marker: the service (it writes
     // /var/log/playpen, bound from /out) is stopped, and a process a case
     // left holding a file there fails the run.
-    let _ = systemctl(&["stop", UNIT]);
+    if let Err(e) = caught(|| systemctl(&["stop", UNIT])) {
+        failed += 1;
+        println!("test stopping the unit at the end ... FAILED\n{e}\n");
+    }
     let holders = out_holders();
     if !holders.is_empty() {
         failed += 1;
@@ -345,7 +360,7 @@ fn main() {
     println!(
         "\ntest result: {}. {} passed; {failed} failed; 0 ignored; 0 measured; {filtered} filtered out",
         if failed > 0 { "FAILED" } else { "ok" },
-        chosen.len() - failed
+        passed
     );
     if failed > 0 {
         std::process::exit(101);
@@ -1353,6 +1368,432 @@ fn owns_the_record_while_it_runs() {
 
 /// The host is as qualify found it: the configuration's bytes, the unit
 /// active, and nothing of the suite's or qualify's left.
+/// What a case may change on the host and must leave as it found it, by
+/// path: the configuration, the unit file and its drop-in directories, the
+/// pin and shared directories, the installed binary (each its type, owner,
+/// mode and, for a file, bytes; for a link, its target), and the paths of
+/// qualify's prefixes (review cr-1sa7l7 th-1xw8oi).
+fn host_state() -> Vec<(String, String)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
+    let cfg = lifecycle::config();
+    let shared = cfg.shared_dir();
+    // The service's admission sockets, each a socket that accepts a
+    // connection (review cr-1sa7l7 th-op3rum).
+    let operator = cfg.operator_dir(lifecycle::OPERATOR);
+    let mut paths = vec![
+        shared.join(playpen::observer::admission::SOCKET),
+        playpen::observer::admission::operator_socket(&cfg, lifecycle::OPERATOR),
+        shared,
+        operator,
+    ];
+    for p in [
+        playpen::observer::service::CONFIG,
+        playpen::observer::install::UNIT_FILE,
+        playpen::observer::load::PIN_DIR,
+        BIN,
+    ] {
+        paths.push(p.into());
+    }
+    for d in [
+        "/run/systemd/system/playpen-observer.service.d",
+        "/etc/systemd/system/playpen-observer.service.d",
+        "/usr/local/lib/systemd/system/playpen-observer.service.d",
+    ] {
+        paths.push(d.into());
+        let mut names: Vec<_> = std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        names.sort();
+        paths.extend(names);
+    }
+    paths.extend(playpen::qualification::pending::prefixed());
+    paths
+        .into_iter()
+        .map(|p| {
+            // lstat, and a file's bytes read with O_NOFOLLOW: a link put in
+            // its place reads as a link, not as what it points at.
+            let state = match std::fs::symlink_metadata(&p) {
+                Err(e) => format!("absent ({})", e.kind()),
+                Ok(m) => {
+                    let t = m.file_type();
+                    let what = if t.is_symlink() {
+                        format!(
+                            "link to {:?}",
+                            std::fs::read_link(&p).map(|l| l.display().to_string())
+                        )
+                    } else if t.is_file() {
+                        let bytes = std::fs::OpenOptions::new()
+                            .read(true)
+                            .custom_flags(libc::O_NOFOLLOW)
+                            .open(&p)
+                            .and_then(|mut f| {
+                                let mut b = Vec::new();
+                                std::io::Read::read_to_end(&mut f, &mut b).map(|_| b)
+                            });
+                        match bytes {
+                            Ok(b) => {
+                                format!("file of {} bytes, sha256 {}", b.len(), sha256_hex(&b))
+                            }
+                            Err(e) => format!("file not read ({})", e.kind()),
+                        }
+                    } else if t.is_dir() {
+                        "directory".to_owned()
+                    } else if t.is_socket() {
+                        format!("socket, {}", accepting(&p))
+                    } else {
+                        format!("{t:?}")
+                    };
+                    format!(
+                        "{what}, {}:{} mode {:o}",
+                        m.uid(),
+                        m.gid(),
+                        m.mode() & 0o7777
+                    )
+                }
+            };
+            (p.display().to_string(), state)
+        })
+        .collect()
+}
+
+/// Whether the socket at `path` accepts a connection (closed at once):
+/// tried for up to 5 s, so a socket being bound is not taken for a stale
+/// one, which stays refused.
+///
+/// A connect proves only that something listens there: the listener's
+/// process (`SO_PEERCRED` of the connection, which names the process that
+/// called listen(2), whether or not it ever accepts) must be in the unit's
+/// cgroup, or the socket is said to be another's: a replacement bound at
+/// the path diverts admission from the service (review cr-1sa7l7
+/// th-20fhb5). It must be the unit's main process itself (`MainPID`, read
+/// from systemd; one that cannot be read is no match), not only a process
+/// in its cgroup (th-2w9i5x). The PID is not part of what is said, since a
+/// restart of the unit changes it.
+fn accepting(path: &std::path::Path) -> String {
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, UnixAddr, connect, getsockopt, socket, sockopt,
+    };
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    let Ok(addr) = UnixAddr::new(path) else {
+        return "not accepting (a path too long for a socket address)".to_owned();
+    };
+    // Nonblocking: a listener whose backlog is full answers EAGAIN at once
+    // rather than holding connect(2) (review cr-1sa7l7 th-15jw1v).
+    let fd = loop {
+        let fd = match socket(
+            AddressFamily::Unix,
+            SockType::Stream,
+            SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+            None,
+        ) {
+            Ok(fd) => fd,
+            Err(e) => return format!("not checked (socket: {e})"),
+        };
+        match connect(std::os::fd::AsRawFd::as_raw_fd(&fd), &addr) {
+            Ok(()) => break fd,
+            Err(e) if std::time::Instant::now() >= end => {
+                return format!("not accepting ({e})");
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    };
+    let pid = match getsockopt(&fd, sockopt::PeerCredentials) {
+        Ok(c) => c.pid(),
+        Err(e) => return format!("accepting, its listener not known ({e})"),
+    };
+    // The unit's own cgroup, exactly, or one below it: a name that only
+    // begins as the unit's is another's (review cr-1sa7l7 th-10sbnf).
+    let unit_cg = String::from_utf8_lossy(
+        &systemctl(&["show", "-p", "ControlGroup", "--value", UNIT]).stdout,
+    )
+    .trim()
+    .to_owned();
+    let peer_cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+    let peer = peer_cg
+        .as_deref()
+        .ok()
+        .and_then(|cg| cg.lines().find_map(|l| l.strip_prefix("0::")))
+        .map(str::to_owned);
+    let main_pid: Option<i32> =
+        String::from_utf8_lossy(&systemctl(&["show", "-p", "MainPID", "--value", UNIT]).stdout)
+            .trim()
+            .parse()
+            .ok()
+            .filter(|p| *p > 0);
+    match peer {
+        Some(cg)
+            if !unit_cg.is_empty() && (cg == unit_cg || cg.starts_with(&format!("{unit_cg}/"))) =>
+        {
+            if main_pid == Some(pid) {
+                format!("accepting, listened on by {UNIT}")
+            } else {
+                format!(
+                    "accepting, listened on by process {pid} in {UNIT}'s cgroup, not its main process ({main_pid:?})"
+                )
+            }
+        }
+        Some(cg) => {
+            format!("accepting, listened on by process {pid} in {cg}, not {UNIT}'s ({unit_cg:?})")
+        }
+        None => format!(
+            "accepting, listened on by process {pid}, whose cgroup cannot be read ({peer_cg:?})"
+        ),
+    }
+}
+
+/// `b`'s SHA-256, in hex.
+fn sha256_hex(b: &[u8]) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    sha2::Sha256::digest(b)
+        .iter()
+        .fold(String::new(), |mut h, x| {
+            let _ = write!(h, "{x:02x}");
+            h
+        })
+}
+
+/// One case, with its teardown (bn-29eg): why it failed (none: it passed)
+/// and what of the host it left unclean (none: the next case may run).
+///
+/// Every step of the harness's own is caught as the case is: a panic in it
+/// (a command that cannot be run or times out, a configuration that cannot
+/// be read) is this case's failure and leaves the host unclean, which stops
+/// the run, never an abort before the report (review cr-1sa7l7 th-18d5ly,
+/// th-343exh). A state that cannot be read before the case keeps it from
+/// running.
+///
+/// Scope: the harness catches what a failing or buggy case leaves behind;
+/// it does not defend against a case built to deceive the check. A case
+/// runs as root and could defeat any check made from inside the same
+/// guest; examples of what is out of scope are a listener put in a cgroup
+/// named like the unit's (th-10sbnf), a listener with a full backlog left
+/// to hang the probe (th-15jw1v), and a listener moved into the unit's own
+/// cgroup (th-2w9i5x; the main-process check above closes that one, and
+/// the next such variant is not pursued). The product's own handling of
+/// a dangling link at the record is bn-3jo1.
+fn run_case(case: Case) -> (Vec<String>, Vec<String>) {
+    let before = match caught(host_state) {
+        Ok(b) => b,
+        Err(e) => {
+            let left = format!(
+                "the host's state could not be read before the case, which was not run ({e})"
+            );
+            return (vec![left.clone()], vec![left]);
+        }
+    };
+    let outcome = caught(case);
+    // Every case leaves the host clean for the next, whatever it did; that
+    // it had to be made so is this case's failure, not the next's.
+    let (forced, left) = caught(|| (force_clean(), unclean(&before))).unwrap_or_else(|e| {
+        (
+            vec![format!("panicked before it finished ({e})")],
+            vec![format!(
+                "the teardown did not finish, so the host is not known to be clean ({e})"
+            )],
+        )
+    });
+    let mut why: Vec<String> = outcome.err().into_iter().collect();
+    if !forced.is_empty() {
+        why.push(format!(
+            "the case left the host unclean; its teardown {}",
+            forced.join("; ")
+        ));
+    }
+    if !left.is_empty() {
+        why.push(format!(
+            "its teardown could not make the host clean, so the run stops here: {}",
+            left.join("; ")
+        ));
+    }
+    (why, left)
+}
+
+/// Whether anything is at the pending-restore record's path, by lstat: a
+/// link is an entry whether or not it leads anywhere (`Path::exists`
+/// follows it, and reads a dangling one as nothing). An error other than
+/// "not there" is said, and is not taken for either (review cr-1sa7l7
+/// th-o0krl8).
+fn record_entry() -> Result<bool, String> {
+    let record = playpen::qualification::pending::RECORD;
+    match std::fs::symlink_metadata(record) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{record} cannot be read ({e})")),
+    }
+}
+
+/// `f` run with its panic caught: its message, as a case's failure.
+fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|e| {
+        e.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    })
+}
+
+/// What of a case is left that the next case cannot begin with: a
+/// pending-restore record, a qualification still running, the unit not
+/// active (bn-29eg) or not thawed (th-1ca3e6), and any path of [`host_state`] not as it was when the
+/// case began (`before`; th-1xw8oi).
+fn unclean(before: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let now = host_state();
+    for (path, was) in before {
+        match now.iter().find(|(p, _)| p == path) {
+            Some((_, is)) if is == was => {}
+            Some((_, is)) => out.push(format!("{path} was {was}, is {is}")),
+            None => out.push(format!("{path} was {was}, is no longer listed")),
+        }
+    }
+    for (path, is) in &now {
+        if !before.iter().any(|(p, _)| p == path) {
+            out.push(format!("{path} was not there, is {is}"));
+        }
+    }
+    match record_entry() {
+        Ok(false) => {}
+        Ok(true) => out.push(format!(
+            "{} is there",
+            playpen::qualification::pending::RECORD
+        )),
+        Err(e) => out.push(e),
+    }
+    for (pid, cmd) in qualifications() {
+        out.push(format!("a qualification still runs: pid {pid} [{cmd}]"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        out.push(format!("{UNIT} is not active"));
+    }
+    if let Err(e) = unit_thawed() {
+        out.push(e);
+    }
+    out
+}
+
+/// Whether the unit's cgroup is thawed: `cgroup.freeze` 0 and `frozen 0` in
+/// `cgroup.events`. An active unit left frozen cannot serve admission, and
+/// no restore thaws it once the record is gone (review cr-1sa7l7
+/// th-1ca3e6). A `ControlGroup` that systemd does not give, or a value that
+/// cannot be read or is not 0 or 1, is said, and is not taken for thawed.
+fn unit_thawed() -> Result<(), String> {
+    let rel = String::from_utf8_lossy(
+        &systemctl(&["show", "-p", "ControlGroup", "--value", UNIT]).stdout,
+    )
+    .trim()
+    .to_owned();
+    if !rel.starts_with('/') {
+        return Err(format!(
+            "{UNIT}'s cgroup is not known (ControlGroup {rel:?})"
+        ));
+    }
+    let dir = format!("/sys/fs/cgroup{rel}");
+    let freeze = std::fs::read_to_string(format!("{dir}/cgroup.freeze"))
+        .map_err(|e| format!("{dir}/cgroup.freeze cannot be read ({e})"))?;
+    let events = std::fs::read_to_string(format!("{dir}/cgroup.events"))
+        .map_err(|e| format!("{dir}/cgroup.events cannot be read ({e})"))?;
+    let freeze = freeze.trim();
+    let frozen = events.lines().find_map(|l| l.strip_prefix("frozen "));
+    match (freeze, frozen) {
+        ("0", Some("0")) => Ok(()),
+        ("0" | "1", Some("0" | "1")) => Err(format!(
+            "{UNIT} is frozen: {dir} cgroup.freeze {freeze}, frozen {}",
+            frozen.unwrap_or_default()
+        )),
+        _ => Err(format!(
+            "{dir}'s freezer state is not known (cgroup.freeze {freeze:?}, frozen {frozen:?})"
+        )),
+    }
+}
+
+/// The `playpen … qualify` processes that are not a restore: a case that
+/// panicked before it killed the qualify it started leaves it running (a
+/// dropped `Child` is not killed). Their PIDs and command lines.
+fn qualifications() -> Vec<(i32, String)> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = cmd
+            .split(|b| *b == 0)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        if args.first().is_some_and(|a| a == BIN)
+            && args.iter().any(|a| a == "qualify")
+            && !args.iter().any(|a| a == "--restore")
+        {
+            out.push((pid, args.join(" ").trim().to_owned()));
+        }
+    }
+    out
+}
+
+/// A case's teardown (bn-29eg): a qualification the case left running
+/// killed; with a record there, the unit stopped and the restore run; the
+/// unit started if it is not active. What it had to do, one line each
+/// (none: the case left the host clean). The record and its list are never
+/// removed here: one the restore keeps is the only state to recover the
+/// host from, so the run stops on it instead (review cr-1sa7l7 th-3rqqdg).
+/// Nothing in it panics: a unit that does not start is said (th-qdiwv8).
+fn force_clean() -> Vec<String> {
+    use playpen::qualification::pending::{RECORD, RESTORE_COMMAND};
+    let mut did = Vec::new();
+    for (pid, cmd) in qualifications() {
+        // SAFETY: kill(2) with a PID read from /proc; no memory is passed.
+        let r = unsafe { libc::kill(pid, libc::SIGKILL) };
+        let end = std::time::Instant::now() + Duration::from_secs(10);
+        while std::path::Path::new(&format!("/proc/{pid}/cmdline")).exists()
+            && std::time::Instant::now() < end
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        did.push(format!(
+            "killed a qualification the case left running: pid {pid} [{cmd}] (kill {r})"
+        ));
+    }
+    // Any entry there, a link that leads nowhere too, is restored from
+    // (review cr-1sa7l7 th-o0krl8); one the restore does not end keeps the
+    // host unclean and is left for recovery by hand.
+    if record_entry() != Ok(false) {
+        let _ = systemctl(&["stop", UNIT]);
+        let (code, said) = playpen(&["qualify", "--profile", "observed-native", "--restore"]);
+        did.push(format!(
+            "found {RECORD} and ran `{RESTORE_COMMAND}` with {UNIT} stopped (exit {code}: {})",
+            said.trim().replace('\n', " | ")
+        ));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        let _ = systemctl(&["reset-failed", UNIT]);
+        let start = systemctl(&["start", UNIT]);
+        let end = std::time::Instant::now() + Duration::from_secs(60);
+        let mut active = false;
+        while !active && std::time::Instant::now() < end {
+            active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+            if !active {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        did.push(if active {
+            format!("started {UNIT}, which was not active")
+        } else {
+            format!(
+                "could not start {UNIT} ({:?}: {})",
+                start.status,
+                String::from_utf8_lossy(&start.stderr).trim()
+            )
+        });
+    }
+    did
+}
+
 fn as_found(config: &[u8]) {
     assert_eq!(
         std::fs::read(playpen::observer::service::CONFIG).expect("the configuration"),
@@ -2033,6 +2474,16 @@ fn qualify_killed_show_fails_once() {
 }
 
 /// Where the operator's drop-in that keeps the unit from starting goes.
+/// Removes a drop-in a case made, then its directory if that is left
+/// empty: the cases make the directory, and a case leaves the host as it
+/// found it (review cr-1sa7l7 th-1xw8oi).
+fn remove_dropin(path: &str) {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 const BROKEN_DROPIN: &str = "/etc/systemd/system/playpen-observer.service.d/zz-bn-3fmi.conf";
 
 /// Qualify and its suite killed with the unit stopped and the
@@ -2081,7 +2532,7 @@ fn qualify_killed_no_start() {
     let (install_code, installed) = playpen(&["observer", "install", "--operator", &op]);
     let (uninstall_code, uninstalled) = playpen(&["observer", "uninstall"]);
     // The operator's fix: the drop-in removed, the service installed again.
-    let _ = std::fs::remove_file(BROKEN_DROPIN);
+    remove_dropin(BROKEN_DROPIN);
     let _ = systemctl(&["daemon-reload"]);
     let gate = |said: &str| {
         said.contains("did not finish")
@@ -2539,7 +2990,7 @@ fn end_finds_the_unit_down() {
     let planted = std::path::Path::new(stamp).exists();
     let kept = std::path::Path::new(RECORD).exists();
     let not_restored = advice_of(&v, "not-restored");
-    let _ = std::fs::remove_file(BROKEN_DROPIN);
+    remove_dropin(BROKEN_DROPIN);
     let _ = systemctl(&["daemon-reload"]);
     if kept {
         let (c, said, rec) = restore_json();
@@ -2644,7 +3095,7 @@ fn make_answer(answer: Answer, unit_file: &str) {
 fn undo_answer(answer: Answer, unit_file: &str, unit_text: &[u8]) -> (i32, String) {
     match answer {
         Answer::Condition | Answer::Assert => {
-            let _ = std::fs::remove_file(ANSWER_DROPIN);
+            remove_dropin(ANSWER_DROPIN);
             let _ = systemctl(&["daemon-reload"]);
             (0, String::new())
         }
@@ -3170,7 +3621,7 @@ impl SlowUnpin {
 
 impl Drop for SlowUnpin {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(SLOW_UNPIN);
+        remove_dropin(SLOW_UNPIN);
         let _ = systemctl(&["daemon-reload"]);
     }
 }
@@ -3962,7 +4413,7 @@ impl DropIn {
 
 impl Drop for DropIn {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(self.0);
+        remove_dropin(self.0);
         let _ = systemctl(&["daemon-reload"]);
     }
 }
