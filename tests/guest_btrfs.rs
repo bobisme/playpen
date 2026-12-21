@@ -34,7 +34,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use aya::maps::{HashMap, Map, MapData};
+use aya::maps::{HashMap, Map, MapData, RingBuf};
 use playpen::observer::guard::{self, COUNTERS};
 use playpen::observer::install::two_filesystems_refusal;
 use playpen::observer::journal::{Config, Journals, sensor_device};
@@ -306,6 +306,9 @@ enum Op {
     Create(CString),
     /// Rename the first over the second.
     Rename(CString, CString),
+    /// Write 7 bytes to a descriptor the agent inherited, opened before
+    /// its enrollment (bn-3ckf).
+    WriteFd(i32, &'static str),
 }
 
 /// What an attempt names, for the log.
@@ -319,6 +322,7 @@ fn op_name(op: &Op) -> String {
             a.to_string_lossy(),
             b.to_string_lossy()
         ),
+        Op::WriteFd(fd, what) => format!("write to descriptor {fd} ({what})"),
     }
 }
 
@@ -371,6 +375,10 @@ fn perform(op: &Op) -> i64 {
                     errno()
                 }
             }
+            Op::WriteFd(fd, _) => {
+                let w = libc::write(*fd, b"TAMPER\n".as_ptr().cast(), 7);
+                if w < 0 { errno() } else { w as i64 }
+            }
         }
     }
 }
@@ -388,6 +396,11 @@ fn pipe() -> (OwnedFd, OwnedFd) {
 /// writing each result (an `i64`, minus the errno on failure) to a pipe;
 /// waits for it and returns the results.
 fn attempts_enrolled(run: u64, ops: &[Op]) -> Vec<i64> {
+    attempts_enrolled_by(run, ops).0
+}
+
+/// [`attempts_enrolled`], with the agent's PID.
+fn attempts_enrolled_by(run: u64, ops: &[Op]) -> (Vec<i64>, i32) {
     let (go_r, go_w) = pipe();
     let (res_r, res_w) = pipe();
     // SAFETY: the child makes system calls only, then _exits.
@@ -422,7 +435,7 @@ fn attempts_enrolled(run: u64, ops: &[Op]) -> Vec<i64> {
     unsafe { libc::waitpid(pid, &raw mut st, 0) };
     drop(pidfd);
     assert_eq!(out.len(), ops.len(), "the agent's results (status {st})");
-    out
+    (out, pid)
 }
 
 type BpfAttr = [u64; 16];
@@ -489,18 +502,21 @@ fn enroll_raw(run: u64, pid: i32) -> OwnedFd {
     pidfd
 }
 
-/// The key the sensor's records name the inode at `p` by (not followed):
-/// its superblock's device from mountinfo and its inode number; with its
-/// `st_dev`, for the log.
-fn sensor_named(p: &Path) -> ([u64; 2], u64) {
+/// The key the sensor's records name the inode at `p` by (not followed;
+/// `journal::sensor_name`: on btrfs its subvolume's device, and its
+/// subvolume's ID from bit 32, bn-3ckf), with its `st_dev` and its
+/// superblock's device from mountinfo.
+fn sensor_named(p: &Path) -> ([u64; 2], u64, u64) {
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
         .open(p)
         .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let m = f.metadata().expect("fstat");
-    let dev = sensor_device(f.as_fd()).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-    ([dev, m.ino()], m.dev())
+    let name = playpen::observer::journal::sensor_name(f.as_fd())
+        .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let sb = sensor_device(f.as_fd()).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    ([name.dev, name.ino], m.dev(), sb)
 }
 
 /// The guard's refusal counts.
@@ -605,19 +621,21 @@ fn the_services_files_on_btrfs_subvolumes_are_refused_to_an_enrolled_task() {
         HashMap::try_from(Map::from_map_data(data).expect("a map")).expect("a hash map");
     let registered: Vec<[u64; 2]> = map.keys().map(|k| k.expect("a key")).collect();
     let mut differ = 0;
+    let mut repeating = 0;
     for p in guard::service_paths(&cfg, &config, &cg) {
-        let (key, st_dev) = sensor_named(&p);
+        let (key, st_dev, sb) = sensor_named(&p);
         let ok = registered.contains(&key);
-        differ += usize::from(st_dev != key[0]);
+        differ += usize::from(st_dev != sb);
+        repeating += usize::from(st_dev != key[0] & 0xffff_ffff);
         show(&format!(
-            "{}: st_dev {st_dev:#x}, superblock {:#x}, ino {}, registered by the superblock: {ok}",
+            "{}: st_dev {st_dev:#x}, superblock {sb:#x}, ino {}, registered as the sensor names it (dev {:#x}): {ok}",
             p.display(),
-            key[0],
-            key[1]
+            key[1],
+            key[0]
         ));
         if !ok {
             failures.push(format!(
-                "{} is not in guard_inodes by its superblock's device",
+                "{} is not in guard_inodes as the sensor names it",
                 p.display()
             ));
         }
@@ -625,6 +643,8 @@ fn the_services_files_on_btrfs_subvolumes_are_refused_to_an_enrolled_task() {
     // The configuration, state, journal, probe, reports, status and runtime
     // directories: on btrfs, the case tests nothing otherwise.
     assert_eq!(differ, 7, "btrfs gave the superblock's device as st_dev");
+    // bn-3ckf: named by their subvolumes' devices, none repeats.
+    assert_eq!(repeating, 0, "a btrfs path named by a repeating name");
 
     let ops = [
         Op::Append(c(&config)),
@@ -693,9 +713,9 @@ fn the_services_files_on_btrfs_subvolumes_are_refused_to_an_enrolled_task() {
     if st.code() != Some(0) {
         failures.push(format!("the service's exit: {st}: {err}"));
     }
-    // Each path whose inode number repeats on its btrfs is said at start
-    // (review th-fhwzk1 of cr-3okm7o): the guard also refuses runs its
-    // same-numbered files in other subvolumes.
+    // Each path whose inode number repeats is said at start (review
+    // th-fhwzk1 of cr-3okm7o); since bn-3ckf none on btrfs, whose files are
+    // named by their subvolumes' devices.
     let notes = err
         .lines()
         .filter(|l| l.contains("NOTE:") && l.contains("inode numbers repeat"))
@@ -703,9 +723,9 @@ fn the_services_files_on_btrfs_subvolumes_are_refused_to_an_enrolled_task() {
     show(&format!(
         "service NOTEs of repeating inode numbers: {notes}"
     ));
-    if notes != differ {
+    if notes != repeating {
         failures.push(format!(
-            "the service said {notes} repeating paths, not {differ}: {err}"
+            "the service said {notes} repeating paths, not {repeating}: {err}"
         ));
     }
     let _ = std::fs::remove_dir(&cg);
@@ -797,7 +817,7 @@ fn files_on_an_overlay_of_a_btrfs_subvolume_are_refused_to_an_enrolled_task() {
         at.join("fresh"),
     ] {
         let reg = guard::protect(&mut sensor, &p).unwrap_or_else(|e| panic!("{e}"));
-        let (key, st_dev) = sensor_named(&p);
+        let (key, st_dev, _) = sensor_named(&p);
         differ += usize::from(st_dev != key[0]);
         show(&format!(
             "{}: st_dev {st_dev:#x}, superblock {:#x}, ino {}; registered as dev {:#x} ino {} repeats {}",
@@ -857,16 +877,16 @@ fn files_on_an_overlay_of_a_btrfs_subvolume_are_refused_to_an_enrolled_task() {
 }
 
 /// bn-1q17, review th-fhwzk1 of cr-3okm7o: the limitation, measured. Two
-/// subvolumes of one btrfs number their first directory alike, and the
-/// sensor's key carries the superblock, not the subvolume: protecting
-/// `a/d` also refuses an enrolled task a new file in `b/d` and an append to
-/// `b/d/f` (fail closed), and `guard::protect` says so (`repeats`), which the
-/// service prints at start. A file of the same name in a subvolume where the
-/// number is not a protected one's is not refused. When bn-3ckf tells
-/// subvolumes apart, the `b/d` attempts are to succeed and this case flips.
+/// subvolumes of one btrfs number their first directory alike. bn-3ckf: the
+/// sensor names a btrfs inode by its subvolume's device, so protecting `a/d`
+/// refuses an enrolled task a new file in it, and nothing in `b/d`, its
+/// same-numbered twin in another subvolume (a new file, an append to
+/// `b/d/f`), nor `e/f`, a file in a third subvolume with `a/d`'s number.
+/// At 7f2765c7 the key carried the superblock, and each of those was
+/// refused (fail closed; bn-1q17 measured it with this case).
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
-fn a_protected_directory_also_covers_its_same_numbered_twin_in_another_subvolume() {
+fn a_protected_directory_covers_no_same_numbered_inode_in_another_subvolume() {
     in_guest();
     load_loop();
     let _one = PINNED
@@ -883,27 +903,39 @@ fn a_protected_directory_also_covers_its_same_numbered_twin_in_another_subvolume
     // In c the first inode is a file, so no directory there has d's number.
     std::fs::write(c3.join("f"), "F\n").expect("c/f");
     std::fs::create_dir(c3.join("d")).expect("mkdir c/d");
-    let (ka, _) = sensor_named(&a.join("d"));
-    let (kb, _) = sensor_named(&b.join("d"));
-    let (kc, _) = sensor_named(&c3.join("d"));
-    show(&format!("a/d {ka:?}, b/d {kb:?}, c/d {kc:?}"));
-    assert_eq!(
-        ka, kb,
-        "the twins do not share a key: the case tests nothing"
+    // In e the first inode is a file: it has a/d's number.
+    let e = subvolume(&top, "e");
+    std::fs::write(e.join("f"), "F\n").expect("e/f");
+    let ino = |p: &Path| std::fs::metadata(p).expect("stat").ino();
+    let dev = |p: &Path| std::fs::metadata(p).expect("stat").dev();
+    show(&format!(
+        "a/d ino {} dev {:#x}, b/d ino {} dev {:#x}, e/f ino {} dev {:#x}, c/d ino {}",
+        ino(&a.join("d")),
+        dev(&a),
+        ino(&b.join("d")),
+        dev(&b),
+        ino(&e.join("f")),
+        dev(&e),
+        ino(&c3.join("d"))
+    ));
+    assert!(
+        ino(&a.join("d")) == ino(&b.join("d"))
+            && ino(&a.join("d")) == ino(&e.join("f"))
+            && dev(&a) != dev(&b)
+            && dev(&a) != dev(&e),
+        "no same-numbered twins in other subvolumes: the case tests nothing"
     );
-    assert_ne!(ka, kc, "c/d shares the key");
+    assert_ne!(ino(&a.join("d")), ino(&c3.join("d")), "c/d is a twin");
     let mut sensor =
         Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
     let _pins = Pins;
     let reg = guard::protect(&mut sensor, &a.join("d")).unwrap_or_else(|e| panic!("{e}"));
-    assert!(
-        reg.repeats,
-        "protect did not say the number repeats: {reg:?}"
-    );
+    show(&format!("protect a/d: {reg:?}"));
     let ops = [
         Op::Create(c(&a.join("d").join("new"))),
         Op::Create(c(&b.join("d").join("new"))),
         Op::Append(c(&b.join("d").join("f"))),
+        Op::Append(c(&e.join("f"))),
         Op::Create(c(&c3.join("d").join("new"))),
     ];
     let got = attempts_enrolled(12, &ops);
@@ -911,32 +943,277 @@ fn a_protected_directory_also_covers_its_same_numbered_twin_in_another_subvolume
         show(&format!("enrolled agent: {}: {r}", op_name(op)));
     }
     let eperm = -i64::from(libc::EPERM);
-    assert_eq!(got[0], eperm, "the protected directory was written");
+    let mut failures = Vec::new();
+    if got[0] != eperm {
+        failures.push(format!("the protected directory was written: {}", got[0]));
+    }
+    for (i, what) in [
+        (1, "b/d's create"),
+        (2, "b/d/f's append"),
+        (3, "e/f's append"),
+    ] {
+        if got[i] < 0 {
+            failures.push(format!(
+                "{what}, a same-numbered inode in another subvolume, was refused: {}",
+                got[i]
+            ));
+        }
+    }
+    if got[4] < 0 {
+        failures.push(format!("c/d, not same-numbered, was refused: {}", got[4]));
+    }
+    assert!(!reg.repeats, "protect says a/d's name repeats: {reg:?}");
+    assert!(failures.is_empty(), "{failures:#?}");
+    drop(sensor);
+}
+
+/// bn-3ckf: the sensor a process loads names btrfs inodes by the answer that
+/// process names btrfs files by. The loader sets the sensor's frozen
+/// `by_subvolume` (its `.rodata`) from the kernel BTF it relocates against
+/// and makes that the process's answer (`journal::sensor_reads_subvolumes`);
+/// the value read back from the loaded sensor equals it, and with btrfs
+/// built in, as in the guest, both are 1. A loader that does not set it
+/// (plant `global-not-set`) leaves 0 while the process says 1.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn the_loaded_sensor_names_btrfs_by_the_answer_its_process_names_by() {
+    in_guest();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let sensor =
+        Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
+    let _pins = Pins;
+    let map = sensor.ebpf().map(".rodata").expect("the sensor's .rodata");
+    let rodata: aya::maps::Array<&aya::maps::MapData, u32> =
+        aya::maps::Array::try_from(map).expect("one u32 in .rodata");
+    let loaded = rodata.get(&0, 0).expect("by_subvolume");
+    let here = playpen::observer::journal::sensor_reads_subvolumes().expect("the process's answer");
+    show(&format!(
+        "the loaded sensor's by_subvolume {loaded}; this process names btrfs by subvolume: {here}"
+    ));
     assert_eq!(
-        got[1], eperm,
-        "b/d's create: the limitation is gone (bn-3ckf?)"
-    );
-    assert_eq!(
-        got[2], eperm,
-        "b/d/f's append: the limitation is gone (bn-3ckf?)"
+        loaded,
+        u32::from(here),
+        "the sensor and its process name btrfs differently"
     );
     assert!(
-        got[3] >= 0,
-        "c/d, not same-numbered, was refused: {}",
-        got[3]
+        here,
+        "btrfs is built into the guest's kernel, and its BTF has no btrfs types?"
     );
     drop(sensor);
 }
 
-/// bn-1q17, review th-3zfmja of cr-3okm7o: `guard::allow` names a file by
-/// its superblock's device, which on a btrfs subvolume names the inode
-/// number in every subvolume. It hands such a file to the probe's slot
-/// (which no workload is enrolled on; the service on btrfs starts by it),
-/// and refuses it to an admitted run's slot, leaving no entry; a file on
-/// tmpfs, whose name is one file's, it hands to an admitted run's slot.
+/// bn-3ckf: an allowance (`guard::allow`) of a file on one subvolume lets
+/// the slot it names use that file, and no same-numbered protected file in
+/// another subvolume. `a/x` and `b/x` are the first files of two
+/// subvolumes (one number); `b/x` is protected. A task enrolled on the
+/// probe's slot, holding a descriptor to `b/x` from before its enrollment,
+/// is refused its write; then still refused with `a/x` allowed to the slot;
+/// then let write once `b/x` itself is. At 7f2765c7 the allowance of `a/x`
+/// let the write to `b/x` through (fail open): both were named by the
+/// superblock's device. The probe's slot is the one an allowance of a
+/// repeating name was given to there.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
-fn a_file_on_a_btrfs_subvolume_is_allowed_to_the_probe_only() {
+fn an_allowance_on_one_subvolume_lets_no_same_numbered_protected_file_in_another_through() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let top = btrfs("allowtwin");
+    let a = subvolume(&top, "a");
+    let b = subvolume(&top, "b");
+    let (ax, bx) = (a.join("x"), b.join("x"));
+    std::fs::write(&ax, "A\n").expect("a/x");
+    std::fs::write(&bx, "B\n").expect("b/x");
+    let (ma, mb) = (
+        std::fs::metadata(&ax).expect("stat"),
+        std::fs::metadata(&bx).expect("stat"),
+    );
+    show(&format!(
+        "a/x ino {} dev {:#x}; b/x ino {} dev {:#x}",
+        ma.ino(),
+        ma.dev(),
+        mb.ino(),
+        mb.dev()
+    ));
+    assert!(
+        ma.ino() == mb.ino() && ma.dev() != mb.dev(),
+        "a/x and b/x are not same-numbered twins: the case tests nothing"
+    );
+    let mut sensor =
+        Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
+    let _pins = Pins;
+    guard::protect(&mut sensor, &bx).unwrap_or_else(|e| panic!("{e}"));
+    let held = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&bx)
+        .expect("open b/x");
+    let fd = held.as_raw_fd();
+    let slot = service::PROBE_SLOT;
+    let op = [Op::WriteFd(fd, "b/x")];
+    let eperm = -i64::from(libc::EPERM);
+    let bare = attempts_enrolled(slot, &op)[0];
+    let fa = std::fs::File::open(&ax).expect("open a/x");
+    let allowed_a = guard::allow(&sensor, &fa, slot).unwrap_or_else(|e| panic!("allow a/x: {e}"));
+    let with_a = attempts_enrolled(slot, &op)[0];
+    drop(allowed_a);
+    let fb = std::fs::File::open(&bx).expect("open b/x");
+    let allowed_b = guard::allow(&sensor, &fb, slot).unwrap_or_else(|e| panic!("allow b/x: {e}"));
+    let with_b = attempts_enrolled(slot, &op)[0];
+    drop(allowed_b);
+    show(&format!(
+        "b/x protected; a write to it on slot {slot}: none allowed {bare}, a/x allowed {with_a}, b/x allowed {with_b}"
+    ));
+    let text = std::fs::read_to_string(&bx).unwrap_or_default();
+    show(&format!("b/x now {text:?}"));
+    let mut failures = Vec::new();
+    if bare != eperm {
+        failures.push(format!(
+            "the protected b/x was written with no allowance: {bare}"
+        ));
+    }
+    if with_a != eperm {
+        failures.push(format!(
+            "a/x's allowance let the write to b/x, its same-numbered twin, through: {with_a}"
+        ));
+    }
+    if with_b != 7 {
+        failures.push(format!(
+            "b/x's own allowance did not let the write through: {with_b}"
+        ));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    drop(sensor);
+}
+
+/// bn-3ckf: a regular file held for a run (as a standard stream: the
+/// launcher's `Held` grant) on one subvolume permits writes to it, and no
+/// write to its same-numbered twin in another subvolume. `a/out` and
+/// `b/twin` are the first files of two subvolumes. A judge is built from
+/// `Held::of(a/out)`, as the launcher builds a run's; an enrolled task
+/// appends to `a/out` and then to `b/twin`; each of the sensor's records of
+/// those writes, read from its ring and translated as the service does
+/// (`evaluate::effect_of`), is judged. At 7f2765c7 `Held::of` refused a
+/// btrfs file (bn-1q17's typed refusal); with that refusal undone, the
+/// write to `b/twin` was permitted (fail open), both named by the
+/// superblock's device.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arrangement, two writes, their records"
+)]
+fn a_held_file_on_one_subvolume_permits_no_write_to_its_twin_in_another() {
+    use playpen::observer::evaluate::{Meaning, SensorRecord, effect_of};
+    use playpen::observer::judge::{Clocks, Effect, Judge, Outcome, Record};
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let top = btrfs("heldtwin");
+    let a = subvolume(&top, "a");
+    let b = subvolume(&top, "b");
+    let (out, twin) = (a.join("out"), b.join("twin"));
+    std::fs::write(&out, "").expect("a/out");
+    std::fs::write(&twin, "").expect("b/twin");
+    let (mo, mt) = (
+        std::fs::metadata(&out).expect("stat"),
+        std::fs::metadata(&twin).expect("stat"),
+    );
+    show(&format!(
+        "a/out ino {} dev {:#x}; b/twin ino {} dev {:#x}",
+        mo.ino(),
+        mo.dev(),
+        mt.ino(),
+        mt.dev()
+    ));
+    assert!(
+        mo.ino() == mt.ino() && mo.dev() != mt.dev(),
+        "a/out and b/twin are not same-numbered twins: the case tests nothing"
+    );
+    let fo = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&out)
+        .expect("open a/out");
+    let held = playpen::observed::Held::of(&[(fo.as_fd(), true)])
+        .unwrap_or_else(|e| panic!("a/out held as a standard stream: {e}"));
+    show(&format!("the held grant: {:?}", held.grants()));
+    let doc = playpen::observer::policy::PolicyDoc::new(
+        held.grants().to_vec(),
+        1,
+        &playpen::approval::Approval::new(Vec::new(), None),
+    );
+    let clocks = Clocks {
+        wall: time::OffsetDateTime::now_utc(),
+        mono: 1,
+    };
+    let mut judge = Judge::new(doc.authorized(clocks).unwrap_or_else(|e| panic!("{e}")), 0);
+    let mut sensor =
+        Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
+    let _pins = Pins;
+    let drain = |sensor: &mut Sensor| -> Vec<SensorRecord> {
+        let mut rb =
+            RingBuf::try_from(sensor.ebpf_mut().map_mut("rb").expect("rb map")).expect("the ring");
+        let mut v = Vec::new();
+        while let Some(item) = rb.next() {
+            if let Some(r) = SensorRecord::decode(&item) {
+                v.push(r);
+            }
+        }
+        v
+    };
+    drain(&mut sensor);
+    let mut failures = Vec::new();
+    for (path, want) in [(&out, Outcome::Permitted), (&twin, Outcome::Violation)] {
+        let (got, pid) = attempts_enrolled_by(12, &[Op::Append(c(path))]);
+        let records = drain(&mut sensor);
+        let mut judged = Vec::new();
+        for r in records
+            .iter()
+            .filter(|r| r.tgid == u32::try_from(pid).unwrap_or(0) && r.ino == mo.ino())
+        {
+            if let Meaning::Effect(effect @ Effect::Write { .. }) = effect_of(r) {
+                let d = judge.judge(&Record { time: r.ts, effect });
+                judged.push((
+                    r.kind,
+                    r.dev,
+                    d.iter().map(|d| d.outcome).collect::<Vec<_>>(),
+                ));
+            }
+        }
+        show(&format!(
+            "append to {}: {got:?}; its write records (kind, dev, outcomes) {judged:?}",
+            path.display()
+        ));
+        if got[0] != 7 {
+            failures.push(format!("the append to {} failed: {got:?}", path.display()));
+        }
+        if judged.is_empty() {
+            failures.push(format!("no write record of {}", path.display()));
+        }
+        for (_, _, os) in &judged {
+            if os.iter().any(|o| *o != want) {
+                failures.push(format!("{}: judged {os:?}, not {want:?}", path.display()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    drop(sensor);
+}
+
+/// bn-3ckf: `guard::allow` names a file on a btrfs subvolume by the
+/// subvolume's device (its `st_dev`), as the sensor does, a name of that
+/// one file: it hands it to the probe's slot and to an admitted run's slot,
+/// one entry each, gone when dropped; as a file on tmpfs. At 7f2765c7
+/// (bn-1q17) it named it by the superblock's device, which named the number
+/// in every subvolume, and refused it to an admitted run's slot.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn a_file_on_a_btrfs_subvolume_is_allowed_by_its_subvolumes_name() {
     in_guest();
     load_loop();
     let _one = PINNED
@@ -947,9 +1224,15 @@ fn a_file_on_a_btrfs_subvolume_is_allowed_to_the_probe_only() {
     std::fs::write(&on_btrfs, "T\n").expect("target");
     let on_tmpfs = PathBuf::from("/tmp/allow-target");
     std::fs::write(&on_tmpfs, "T\n").expect("tmpfs target");
-    let (key, st_dev) = sensor_named(&on_btrfs);
-    assert_ne!(st_dev, key[0], "btrfs gave the superblock's device");
-    let (tkey, tst_dev) = sensor_named(&on_tmpfs);
+    let (key, st_dev, sb) = sensor_named(&on_btrfs);
+    assert_ne!(st_dev, sb, "btrfs gave the superblock's device");
+    assert_eq!(
+        key[0] & 0xffff_ffff,
+        st_dev,
+        "not named by its subvolume's device"
+    );
+    assert_ne!(key[0] >> 32, 0, "not named by its subvolume's ID");
+    let (tkey, tst_dev, _) = sensor_named(&on_tmpfs);
     assert_eq!(tst_dev, tkey[0], "/tmp is not one device's");
     let sensor =
         Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
@@ -968,10 +1251,11 @@ fn a_file_on_a_btrfs_subvolume_is_allowed_to_the_probe_only() {
     drop(probe);
     assert_eq!(entries(), vec![]);
     let first = playpen::observer::admission::FIRST_SLOT;
-    let e = guard::allow(&sensor, &f, first).expect_err("an admitted run's slot was allowed");
-    show(&format!("allow to slot {first}: {e}"));
-    assert!(e.to_string().contains("repeats"), "{e}");
-    assert_eq!(entries(), vec![], "a refused allow left an entry");
+    let run =
+        guard::allow(&sensor, &f, first).unwrap_or_else(|e| panic!("an admitted run's slot: {e}"));
+    assert_eq!(entries(), vec![(key, first)]);
+    drop(run);
+    assert_eq!(entries(), vec![]);
     let t = std::fs::File::open(&on_tmpfs).expect("open");
     let ok = guard::allow(&sensor, &t, first).unwrap_or_else(|e| panic!("tmpfs: {e}"));
     assert_eq!(entries(), vec![(tkey, first)]);
@@ -1060,14 +1344,15 @@ fn protected_files_are_refused_through_other_mounts_of_the_subvolume_made_later(
     );
 }
 
-/// R2 of the independent review (its F2): a file on a btrfs subvolume whose
-/// mount is no longer in mountinfo (lazily detached while the descriptor is
-/// open) is not named: its `st_dev` is the subvolume's, never the sensor's,
-/// so a name by it would fail open in `protect`. Plant RP1 (btrfs in the
-/// `st_dev` fallback's list) fails it.
+/// R2 of the independent review of bn-1q17 (its F2): a file on a btrfs
+/// subvolume whose mount is no longer in mountinfo (lazily detached while
+/// the descriptor is open). At 7f2765c7 it was not named: the sensor named
+/// it by the superblock, which only mountinfo gave. bn-3ckf: the sensor
+/// names it by its subvolume's device, its `st_dev`, which needs no
+/// mountinfo, so it is named so, as while mounted.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
-fn a_btrfs_file_missing_from_mountinfo_is_not_named() {
+fn a_btrfs_file_missing_from_mountinfo_is_named_by_its_subvolume() {
     in_guest();
     load_loop();
     let top = btrfs("r2");
@@ -1083,5 +1368,142 @@ fn a_btrfs_file_missing_from_mountinfo_is_not_named() {
     );
     let after = playpen::observer::journal::sensor_name(f.as_fd());
     show(&format!("R2 detached: {after:?}"));
-    assert!(after.is_err(), "a detached btrfs file was named: {after:?}");
+    let st_dev = f.metadata().expect("fstat").dev();
+    assert_eq!(after.ok(), Some(before), "not named as while mounted");
+    assert_eq!(
+        before.dev & 0xffff_ffff,
+        st_dev,
+        "not named by its subvolume's device"
+    );
+    assert!(before.subvol.is_some(), "not named by its subvolume's ID");
+}
+
+/// bn-3ckf, finding 1 of the independent review of 653f5446: a held grant
+/// on `a/out`, then subvolume `a` deleted while
+/// `a/out` is still held (btrfs frees a deleted subvolume's `anon_dev` at
+/// once, `btrfs_delete_subvolume`, and the IDA gives out the lowest free
+/// number), then a new subvolume `c` and its first file `c/twin`. A write to
+/// `c/twin` is not judged by `a/out`'s grant: it reads `Violation`. At
+/// 653f5446 `c/twin` had `a/out`'s device and inode number, and the write
+/// was `Permitted`; the name now carries the subvolume's ID. The held
+/// `a/out`, its subvolume deleted, is no longer named (its device reads 0):
+/// a new grant of it is refused, and the held grant's check at the run's
+/// end (`Held::renamed`) says it.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one sequence: hold, delete, reuse, write, judge"
+)]
+fn a_held_grant_names_no_file_of_a_subvolume_made_after_its_own_was_deleted() {
+    use playpen::observer::evaluate::{Meaning, SensorRecord, effect_of};
+    use playpen::observer::judge::{Clocks, Effect, Judge, Outcome, Record};
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let top = btrfs("heldreuse");
+    let a = subvolume(&top, "a");
+    let out = a.join("out");
+    std::fs::write(&out, "").expect("a/out");
+    let mo = std::fs::metadata(&out).expect("stat");
+    let fo = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&out)
+        .expect("open a/out");
+    let held = playpen::observed::Held::of(&[(fo.as_fd(), true)])
+        .unwrap_or_else(|e| panic!("a/out held as a standard stream: {e}"));
+    show(&format!(
+        "a/out ino {} dev {:#x}; the held grant: {:?}",
+        mo.ino(),
+        mo.dev(),
+        held.grants()
+    ));
+    // Empty `a` (a/out stays open through `fo`) and delete it: rmdir of an
+    // empty subvolume deletes it.
+    std::fs::remove_file(&out).expect("unlink a/out");
+    std::fs::remove_dir(&a).expect("rmdir a: delete the subvolume");
+    let held_now = fo.metadata().expect("fstat the held a/out");
+    show(&format!(
+        "after deleting a: the held a/out's st_dev {:#x} ino {}",
+        held_now.dev(),
+        held_now.ino()
+    ));
+    let csub = subvolume(&top, "c");
+    let twin = csub.join("twin");
+    std::fs::write(&twin, "").expect("c/twin");
+    let mt = std::fs::metadata(&twin).expect("stat");
+    show(&format!("c/twin ino {} dev {:#x}", mt.ino(), mt.dev()));
+    let reused = mt.ino() == mo.ino() && mt.dev() == mo.dev();
+    show(&format!("c/twin has a/out's name: {reused}"));
+    let doc = playpen::observer::policy::PolicyDoc::new(
+        held.grants().to_vec(),
+        1,
+        &playpen::approval::Approval::new(Vec::new(), None),
+    );
+    let clocks = Clocks {
+        wall: time::OffsetDateTime::now_utc(),
+        mono: 1,
+    };
+    let mut judge = Judge::new(doc.authorized(clocks).unwrap_or_else(|e| panic!("{e}")), 0);
+    let mut sensor =
+        Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
+    let _pins = Pins;
+    let drain = |sensor: &mut Sensor| -> Vec<SensorRecord> {
+        let mut rb =
+            RingBuf::try_from(sensor.ebpf_mut().map_mut("rb").expect("rb map")).expect("the ring");
+        let mut v = Vec::new();
+        while let Some(item) = rb.next() {
+            if let Some(r) = SensorRecord::decode(&item) {
+                v.push(r);
+            }
+        }
+        v
+    };
+    drain(&mut sensor);
+    let (got, pid) = attempts_enrolled_by(13, &[Op::Append(c(&twin))]);
+    let records = drain(&mut sensor);
+    let mut judged = Vec::new();
+    for r in records
+        .iter()
+        .filter(|r| r.tgid == u32::try_from(pid).unwrap_or(0) && r.ino == mt.ino())
+    {
+        if let Meaning::Effect(effect @ Effect::Write { .. }) = effect_of(r) {
+            let d = judge.judge(&Record { time: r.ts, effect });
+            judged.push((
+                r.kind,
+                r.dev,
+                d.iter().map(|d| d.outcome).collect::<Vec<_>>(),
+            ));
+        }
+    }
+    show(&format!(
+        "append to c/twin: {got:?}; its write records (kind, dev, outcomes) {judged:?}"
+    ));
+    drop(sensor);
+    assert!(!judged.is_empty(), "no write record of c/twin");
+    assert!(
+        judged
+            .iter()
+            .all(|(_, _, os)| os.iter().all(|o| *o == Outcome::Violation)),
+        "a write to c/twin (reused name {reused}) was judged by a/out's grant: {judged:?}"
+    );
+    let again = playpen::observed::Held::of(&[(fo.as_fd(), true)]);
+    show(&format!(
+        "a/out held again after its subvolume was deleted: {again:?}"
+    ));
+    assert!(
+        again.as_ref().is_err_and(|e| e.contains("was deleted")),
+        "a file of a deleted subvolume was granted: {again:?}"
+    );
+    let renamed = held.renamed();
+    show(&format!("the held grant's check at the end: {renamed:?}"));
+    assert!(
+        renamed.len() == 1
+            && renamed[0].starts_with("the standard stream ")
+            && renamed[0].contains("was deleted"),
+        "the held a/out's deletion is not said: {renamed:?}"
+    );
+    drop(fo);
 }

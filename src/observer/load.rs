@@ -394,13 +394,28 @@ impl Sensor {
         let specs = programs(object)?;
         let epoch = draw_epoch()?;
         let btf = Btf::from_sys_fs().map_err(|e| LoadError::Object(format!("kernel BTF: {e}")))?;
+        // bn-3ckf: whether the sensor names a btrfs inode by its subvolume's
+        // device, decided once from the BTF it is relocated against, and
+        // this process's own names of files take the same answer.
+        let by_subvolume = u32::from(super::journal::reads_subvolumes(&btf));
         // aya has no type for task storage (`origin`); it still creates and
         // pins the map.
         let mut ebpf = EbpfLoader::new()
             .btf(&btf)
+            .override_global("by_subvolume", &by_subvolume, true)
             .allow_unsupported_maps()
             .load(object)
             .map_err(|e| LoadError::Object(chain(&e)))?;
+        // The value the sensor was frozen with, read back: the one its
+        // programs read, and the one this process names btrfs files by
+        // (independent review F3 of 653f5446).
+        let frozen = frozen_by_subvolume(&ebpf)?;
+        if frozen != by_subvolume {
+            return Err(LoadError::Object(format!(
+                "the loaded sensor's by_subvolume is {frozen}, not the {by_subvolume} this kernel's BTF gives; this process would name btrfs files otherwise than the sensor"
+            )));
+        }
+        super::journal::note_sensor_reads_subvolumes(frozen != 0).map_err(LoadError::Object)?;
         let mut names: Vec<&str> = ebpf.programs().map(|(n, _)| n).collect();
         names.sort_unstable();
         let mut want: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
@@ -434,7 +449,11 @@ impl Sensor {
         let kprobes = match attach_all(object, &mut ebpf, &btf, &specs, pin_dir) {
             Ok(k) => k,
             Err(e) => {
-                let maps: Vec<String> = ebpf.maps().map(|(n, _)| n.to_owned()).collect();
+                let maps: Vec<String> = ebpf
+                    .maps()
+                    .filter(|(n, _)| pinned_map(n))
+                    .map(|(n, _)| n.to_owned())
+                    .collect();
                 drop(ebpf);
                 return Err(unpin_failed_load(pin_dir, &specs, &maps, e));
             }
@@ -1265,8 +1284,34 @@ fn make_pin_dir(dir: &Path) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// The sensor's `by_subvolume` as its `.rodata` map holds it after the
+/// load: that section is this one `u32` (a second global would make it
+/// fail here, until this reads it by its offset).
+///
+/// # Errors
+/// When the map is missing or not one `u32`.
+fn frozen_by_subvolume(ebpf: &Ebpf) -> Result<u32, LoadError> {
+    let map = ebpf
+        .map(".rodata")
+        .ok_or_else(|| LoadError::Object("the sensor has no .rodata map".into()))?;
+    let rodata: aya::maps::Array<&aya::maps::MapData, u32> = aya::maps::Array::try_from(map)
+        .map_err(|e| LoadError::Object(format!("the sensor's .rodata is not one u32: {e}")))?;
+    rodata
+        .get(&0, 0)
+        .map_err(|e| LoadError::Object(format!("the sensor's .rodata cannot be read: {e}")))
+}
+
+/// Whether the map `name` is pinned (`map-NAME`): every map but a
+/// section's (`.rodata`: the sensor's `by_subvolume`, bn-3ckf). bpffs
+/// refuses a name with a dot, and refuses to remove one too (`EPERM`, not
+/// `ENOENT`), so a failed load's unpinning must skip it as the pinning
+/// does; it is frozen, and only the programs, which hold it, read it.
+fn pinned_map(name: &str) -> bool {
+    !name.starts_with('.')
+}
+
 fn pin_all(ebpf: &Ebpf, kprobes: &[KprobeProgram], dir: &Path) -> Result<(), LoadError> {
-    for (name, map) in ebpf.maps() {
+    for (name, map) in ebpf.maps().filter(|(n, _)| pinned_map(n)) {
         let path = dir.join(format!("map-{name}"));
         pin_map(map, &path)?;
     }
@@ -1716,6 +1761,43 @@ mod tests {
     /// The sensor's source as the released object was compiled from it:
     /// without the branches only the test build `SENSOR_HOT_TRAMPOLINE`
     /// compiles ([`released_source`]).
+    /// bn-3ckf: the sensor names every inode by `ino_dev` (a btrfs
+    /// subvolume's device, else the superblock's), so a record, the guard
+    /// and the policies agree with userspace's `journal::sensor_name`; the
+    /// superblock's own device (`sb_dev`) is read only by `ino_dev` and by
+    /// the two run-filesystem (`MP_SB`) lookups, whose grants name a
+    /// superblock.
+    #[test]
+    fn the_sensor_names_inodes_only_by_ino_dev() {
+        let uses: Vec<&str> = SENSOR_SOURCE
+            .lines()
+            .filter(|l| l.contains("sb_dev("))
+            .map(str::trim)
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                "static __always_inline u64 sb_dev(struct super_block *sb)",
+                "return sb_dev(sb);",
+                "u64 dev = sb_dev(BPF_CORE_READ(i, i_sb));",
+                "return !(pol(tag, MP_SB, sb_dev(s), 0) & MA_WRITE);",
+            ],
+            "a new use of the superblock's device in the sensor"
+        );
+        let held = SENSOR_SOURCE
+            .lines()
+            .filter(|l| l.contains("MP_HELD,"))
+            .collect::<Vec<_>>();
+        assert!(
+            !held.is_empty() && held.iter().all(|l| l.contains("ino_dev(")),
+            "{held:?}"
+        );
+        assert!(
+            SENSOR_SOURCE
+                .contains("if (by_subvolume && BPF_CORE_READ(sb, s_magic) == BTRFS_SUPER_MAGIC) {")
+        );
+    }
+
     static SENSOR_SOURCE: std::sync::LazyLock<String> =
         std::sync::LazyLock::new(|| released_source(include_str!("bpf/sensor.bpf.c")));
 

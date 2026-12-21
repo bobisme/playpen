@@ -2495,13 +2495,8 @@ fn enroll_parked(
     let mut grants = std::mem::take(&mut st.parked.grants);
     grants.extend(obs.held.iter().copied());
     grants.push(crate::observed::anonymous_grant()?);
-    // The run's pass broker socket (bn-285i): the command may connect to
-    // it, granted by the socket's own identity, which is what the sensor
-    // names a stream's peer by (the root reaches it through a bind mount
-    // the peer is not named by).
-    if let Some(sock) = plan.broker.as_ref().and_then(|b| b.run_socket()) {
-        grants.push(crate::observed::socket_grant(sock)?);
-    }
+    // The run's pass broker socket (bn-285i) is among `obs.held`
+    // (`observed::Held::with_broker_socket`).
     let mut doc = crate::observer::policy::PolicyDoc::new(grants, netns, &plan.approval);
     // With --pass-broker the broker is the run's helper (bn-285i): its
     // ledger writes are judged against the pass as it was at the start.

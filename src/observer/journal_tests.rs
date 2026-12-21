@@ -3546,3 +3546,109 @@ fn a_cgroup_directory_from_another_mount_namespace_is_named() {
         "the cgroup directory was not named in another mount namespace"
     );
 }
+
+/// bn-3ckf: a btrfs file is named by its `st_dev` (its subvolume's
+/// device) and its subvolume's ID above it when the sensor reads
+/// subvolumes, without a mountinfo lookup; by its superblock, a name that
+/// repeats and says why, when it does not; not at all when that cannot be
+/// told. Other filesystems are as before, and neither the sensor's answer
+/// nor a subvolume is asked for them.
+#[test]
+fn a_btrfs_file_is_named_by_its_subvolume_only_when_the_sensor_reads_subvolumes() {
+    let never_bool = || -> io::Result<bool> { panic!("asked whether the sensor reads subvolumes") };
+    let never_dev = || -> io::Result<u64> { panic!("looked up the superblock") };
+    let never_id = || -> io::Result<u64> { panic!("asked for the subvolume") };
+    let a = (0x21, 257);
+    let with = name_from(a, BTRFS_SUPER_MAGIC, || Ok(true), || Ok(256), never_dev)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (with.dev, with.ino, with.btrfs, with.subvol),
+        (256 << 32 | 0x21, 257, true, Some(256))
+    );
+    assert!(!with.repeats());
+    let without = name_from(a, BTRFS_SUPER_MAGIC, || Ok(false), never_id, || Ok(0x1f))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((without.dev, without.st_dev), (0x1f, 0x21));
+    assert!(without.repeats());
+    assert!(
+        without.why_repeats().contains("BTF has no btrfs types"),
+        "{}",
+        without.why_repeats()
+    );
+    let unknown = name_from(
+        a,
+        BTRFS_SUPER_MAGIC,
+        || Err(io::Error::other("no BTF")),
+        never_id,
+        || Ok(0x1f),
+    );
+    assert!(unknown.is_err(), "named by a guess: {unknown:?}");
+    let no_id = name_from(
+        a,
+        BTRFS_SUPER_MAGIC,
+        || Ok(true),
+        || Err(io::Error::other("no STATX_SUBVOL")),
+        never_dev,
+    );
+    assert!(no_id.is_err(), "named without its subvolume: {no_id:?}");
+    // tmpfs: by its st_dev, the superblock's; the sensor's answer not asked.
+    let tmp = name_from((0x2b, 9), 0x0102_1994, never_bool, never_id, || Ok(0x2b))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!tmp.repeats() && !tmp.btrfs && tmp.subvol.is_none());
+    // An overlay's lower file: the overlay's superblock, repeating.
+    let ovl = name_from((0x38, 12), 0x794c_7630, never_bool, never_id, || Ok(0x36))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ovl.dev, 0x36);
+    assert!(ovl.repeats());
+    assert!(
+        ovl.why_repeats().contains("overlay"),
+        "{}",
+        ovl.why_repeats()
+    );
+}
+
+/// bn-3ckf, independent review F1 of 653f5446: btrfs frees a deleted
+/// subvolume's device at once, even while a file in it is held, and the
+/// next subvolume made gets it (`a` deleted, then `c` made: both 0x21).
+/// The name carries the subvolume's ID, which is not given again, so `c`'s
+/// first file is not named as `a`'s was. A file of a deleted subvolume
+/// (device 0) is not named, nor one whose ID or device needs more than 32
+/// bits. Plant: a name without the ID names them alike.
+#[test]
+fn a_btrfs_name_is_not_given_again_when_a_deleted_subvolumes_device_is() {
+    let never_dev = || -> io::Result<u64> { panic!("looked up the superblock") };
+    let name = |st_dev: u64, id: u64| {
+        name_from(
+            (st_dev, 257),
+            BTRFS_SUPER_MAGIC,
+            || Ok(true),
+            || Ok(id),
+            never_dev,
+        )
+    };
+    let a = name(0x21, 256).unwrap_or_else(|e| panic!("{e}"));
+    let c = name(0x21, 258).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!((a.dev, a.ino), (c.dev, c.ino), "{a:?} {c:?}");
+    let deleted = name(0, 256).expect_err("a deleted subvolume's file named");
+    assert!(deleted.to_string().contains("was deleted"), "{deleted}");
+    assert!(name(0x21, 1 << 32).is_err());
+    assert!(name(1 << 32, 256).is_err());
+    // No subvolume's name is a superblock's: every ID is 5 or above 255.
+    for id in [5, 256, u64::from(u32::MAX)] {
+        let n = name(0x21, id).unwrap_or_else(|e| panic!("{e}"));
+        assert!(n.dev >> 32 != 0, "{n:?}");
+    }
+}
+
+/// bn-3ckf: the answer this process names btrfs files by is the one the
+/// loader gave the sensor, once given; another answer later is an error.
+#[test]
+fn the_process_names_btrfs_files_by_the_answer_the_sensor_was_loaded_with() {
+    let first = sensor_reads_subvolumes();
+    if let Ok(a) = first {
+        assert!(note_sensor_reads_subvolumes(a).is_ok());
+        let e = note_sensor_reads_subvolumes(!a).expect_err("a second answer taken");
+        assert!(e.contains("the sensor was loaded with"), "{e}");
+        assert_eq!(sensor_reads_subvolumes().ok(), Some(a));
+    }
+}

@@ -211,8 +211,10 @@ pub fn allow(sensor: &Sensor, file: &std::fs::File, run: u64) -> io::Result<Allo
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "its inode number repeats on its filesystem (st_dev {:#x}, superblock {:#x}), so the guard cannot let slot {run} use it alone",
-                name.st_dev, name.dev
+                "its inode number repeats on its filesystem ({}: st_dev {:#x}, superblock {:#x}), so the guard cannot let slot {run} use it alone",
+                name.why_repeats(),
+                name.st_dev,
+                name.dev
             ),
         ));
     }
@@ -319,6 +321,9 @@ pub struct Protected {
     /// ([`SensorName::repeats`]): the guard refuses an enrolled task those
     /// as well, and what is below them (fail closed).
     pub repeats: bool,
+    /// Why its name repeats, when it does ([`SensorName::why_repeats`]);
+    /// empty when it does not.
+    pub why_repeats: &'static str,
 }
 
 /// A registration that failed.
@@ -344,12 +349,14 @@ fn guard_inodes(sensor: &mut Sensor) -> Result<HashMap<&mut MapData, [u64; 2], u
 /// Registers `path` in the sensor's `guard_inodes`: a regular file or a
 /// directory, not followed if it is a symbolic link, by [`sensor_name`].
 ///
-/// On btrfs the key names the inode number in every subvolume of that
-/// btrfs, and on an overlay whose layers are on two filesystems a lower
-/// file's number in every layer, since the sensor's records carry the
-/// superblock: an enrolled task is refused a file or directory of another
-/// subvolume or layer with the same number too, and what is below such a
-/// directory ([`Protected::repeats`]; fail closed; plan 14.30, bn-3ckf).
+/// On an overlay whose layers are on two filesystems the key names a lower
+/// file's number in every layer, and on btrfs, when the kernel's BTF lacks
+/// btrfs's types, the inode number in every subvolume of that btrfs, since
+/// the sensor then names them by the superblock: an enrolled task is refused
+/// a file or directory of another subvolume or layer with the same number
+/// too, and what is below such a directory ([`Protected::repeats`]; fail
+/// closed; plan 14.30, 14.36). Otherwise a btrfs file is named by its
+/// subvolume's device, and the key names that one inode (bn-3ckf).
 ///
 /// # Errors
 ///
@@ -383,6 +390,11 @@ pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError
         ino: name.ino,
         what,
         repeats: name.repeats(),
+        why_repeats: if name.repeats() {
+            name.why_repeats()
+        } else {
+            ""
+        },
     };
     guard_inodes(sensor)?
         .insert(&[p.dev, p.ino], &(what as u32), 0)

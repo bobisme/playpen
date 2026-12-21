@@ -461,7 +461,7 @@ const CASES: [(&str, Case); 92] = [
         helper_btrfs_case,
     ),
     (
-        "broker_a_run_whose_broker_socket_is_on_btrfs_is_refused",
+        "broker_a_run_whose_broker_socket_is_on_btrfs_reaches_the_broker_and_reads_clean",
         broker_socket_btrfs_case,
     ),
     (
@@ -10247,16 +10247,15 @@ fn helper_btrfs_case() {
     );
 }
 
-/// bn-1q17: the pass broker's run socket on btrfs. With no runtime
-/// directory the launcher makes the broker's directory in the temporary
-/// one, here a btrfs subvolume, where `st_dev` is the subvolume's own
-/// device and never the superblock's, which the sensor names the socket
-/// by. The command would connect to the broker, granted by the socket's
-/// identity (`observed::socket_grant`). Granted by `st_dev`, that grant
-/// matched nothing; granted by the superblock's device, it would also grant
-/// the same-numbered socket of every other subvolume (review th-3zfmja of
-/// cr-3okm7o). So the launcher refuses the run: nothing runs, and it says
-/// why and to set `XDG_RUNTIME_DIR` to a directory on tmpfs.
+/// The pass broker's run socket on btrfs. With no runtime directory the
+/// launcher makes the broker's directory in the temporary one, here a btrfs
+/// subvolume, where `st_dev` is the subvolume's own device and never the
+/// superblock's. The command connects to the broker, granted by the
+/// socket's identity (`observed::Held::with_broker_socket`). bn-3ckf: the sensor names
+/// the socket by the subvolume's device too, a name of that one socket, so
+/// the grant holds: the command gets its reply, and the run reads clean.
+/// At 7f2765c7 (bn-1q17) the name was the superblock's, the same-numbered
+/// socket's of every subvolume too, and the launcher refused the run.
 fn broker_socket_btrfs_case() {
     net_up();
     let at = guest_btrfs("bsock");
@@ -10277,22 +10276,13 @@ fn broker_socket_btrfs_case() {
         "bsock: exit {code}; outcome {}; message {}; replies {replies:?}",
         r["outcome"], r["message"]
     ));
-    assert_ne!(
-        code,
-        0,
-        "the run was not refused; service: {}",
-        svc.stderr()
-    );
-    assert!(replies.is_empty(), "the command ran: {replies:#?}");
-    assert_ne!(r["native"]["observer"]["verdict"], "clean", "{r}");
-    let msg = r["message"].as_str().unwrap_or_default();
-    for want in [
-        "the pass broker's socket",
-        "inode numbers repeat under one superblock",
-        "set XDG_RUNTIME_DIR to a directory on tmpfs",
-    ] {
-        assert!(msg.contains(want), "{want:?} not in {msg:?}");
+    assert_eq!(code, 0, "playpen's exit; service stderr: {}", svc.stderr());
+    assert_eq!(replies.len(), 1, "{replies:#?}");
+    let n = &r["native"];
+    if n["observer"]["verdict"] != "clean" {
+        explain(n);
     }
+    assert_eq!(n["observer"]["verdict"], "clean", "{n}");
 }
 
 /// A new btrfs of 160 MiB in a sparse image on the guest's `/tmp`, mounted

@@ -1207,31 +1207,49 @@ pub fn sensor_device(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
     Ok(libc::makedev(major, minor))
 }
 
-/// How the sensor's records name a file: its superblock's device and its
-/// inode number ([`sensor_name`]), with the `st_dev` `stat(2)` gives it.
+/// How the sensor's records name a file: a device and its inode number
+/// ([`sensor_name`]), with the `st_dev` `stat(2)` gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SensorName {
-    /// The superblock's device, as [`sensor_device`] gives it.
+    /// The device: on btrfs, when the sensor reads subvolumes
+    /// ([`sensor_reads_subvolumes`]), the subvolume's (its `st_dev`) and
+    /// above it, from bit 32, the subvolume's ID ([`Self::subvol`]);
+    /// otherwise the superblock's, as [`sensor_device`] gives it.
     pub dev: u64,
+    /// The btrfs subvolume's ID (`stx_subvol`), when the name carries it.
+    pub subvol: Option<u64>,
     /// The inode number.
     pub ino: u64,
     /// The device `stat(2)` gives.
     pub st_dev: u64,
+    /// The file is on btrfs.
+    pub btrfs: bool,
 }
 
 impl SensorName {
-    /// Whether another file of the same superblock may have this inode
-    /// number: its filesystem gives `stat(2)` another device than its
-    /// superblock's, which a filesystem does when it numbers inodes in more
-    /// than one space under one superblock. btrfs gives each subvolume its
-    /// own device and numbers its inodes from 256; an overlay whose layers
-    /// are on two filesystems, without `xino`, gives a non-directory its
-    /// layer's device and that layer's inode number. The sensor's records
-    /// carry the superblock, so `(dev, ino)` does not name one file there
-    /// (bn-1q17, review of cr-3okm7o; bn-3ckf).
+    /// Whether another file may have this name: its filesystem gives
+    /// `stat(2)` another device than the one it is named by, which a
+    /// filesystem does when it numbers inodes in more than one space under
+    /// one superblock and the sensor names it by the superblock. An overlay
+    /// whose layers are on two filesystems, without `xino`, gives a
+    /// non-directory its layer's device and that layer's inode number; btrfs
+    /// gives each subvolume its own device and numbers its inodes from 256,
+    /// and is named by the subvolume's device unless the kernel's BTF lacks
+    /// btrfs's types (bn-1q17, review of cr-3okm7o; bn-3ckf). A name with
+    /// the subvolume's ID is that subvolume's, and does not.
     #[must_use]
     pub const fn repeats(&self) -> bool {
-        self.st_dev != self.dev
+        self.subvol.is_none() && self.st_dev != self.dev
+    }
+
+    /// Why a name that [`repeats`](Self::repeats) does, for the operator.
+    #[must_use]
+    pub const fn why_repeats(&self) -> &'static str {
+        if self.btrfs {
+            "a btrfs subvolume, and this kernel's BTF has no btrfs types (btrfs is built as a module), so the observer names a btrfs file by its filesystem and cannot tell its subvolumes apart"
+        } else {
+            "an overlay layer, whose inode numbers are its own filesystem's"
+        }
     }
 }
 
@@ -1262,6 +1280,74 @@ pub fn st_dev_is_superblock(magic: u64) -> bool {
     ST_DEV_IS_SUPERBLOCK.iter().any(|&(m, _)| m == magic)
 }
 
+/// btrfs's `statfs` magic (`BTRFS_SUPER_MAGIC`).
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+
+/// Whether a sensor loaded against kernel BTF `btf` names a btrfs inode by
+/// its subvolume's device (`ino_dev` in the sensor; bn-3ckf).
+///
+/// The loader
+/// sets the sensor's `by_subvolume` to this, when `btf` has
+/// `struct btrfs_inode` and `struct btrfs_root`, the types `ino_dev` reads.
+/// With btrfs built in they are in `vmlinux`'s BTF; with btrfs a module they
+/// are not, and the sensor names btrfs inodes by the superblock, as before
+/// bn-3ckf.
+#[must_use]
+pub fn reads_subvolumes(btf: &aya_obj::btf::Btf) -> bool {
+    ["btrfs_inode", "btrfs_root"].iter().all(|t| {
+        btf.id_by_type_name_kind(t, aya_obj::btf::BtfKind::Struct)
+            .is_ok()
+    })
+}
+
+static READS_SUBVOLUMES: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+
+/// Records the answer the loader gave the sensor ([`reads_subvolumes`] of
+/// the BTF it loaded against), so this process names btrfs files as that
+/// sensor does.
+///
+/// # Errors
+/// When this process had already named by another answer.
+pub fn note_sensor_reads_subvolumes(answer: bool) -> Result<(), String> {
+    match READS_SUBVOLUMES.get_or_init(|| Ok(answer)) {
+        Ok(a) if *a == answer => Ok(()),
+        other => Err(format!(
+            "this process named btrfs files by {other:?}, and the sensor was loaded with {answer}"
+        )),
+    }
+}
+
+/// Whether the sensor names a btrfs inode by its subvolume's device.
+///
+/// It is the answer the loader gave it, in the process that loaded it
+/// ([`note_sensor_reads_subvolumes`]); elsewhere (the launcher)
+/// [`reads_subvolumes`] of the kernel's BTF, which is the one the loader
+/// reads. Read once per process.
+///
+/// # Errors
+/// When the kernel's BTF cannot be read: a btrfs file is then not named
+/// rather than named by a guess.
+pub fn sensor_reads_subvolumes() -> io::Result<bool> {
+    READS_SUBVOLUMES
+        .get_or_init(|| {
+            aya_obj::btf::Btf::from_sys_fs()
+                .map(|btf| reads_subvolumes(&btf))
+                .map_err(|e| {
+                    format!("the kernel's BTF, to tell how the sensor names a btrfs file: {e}")
+                })
+        })
+        .clone()
+        .map_err(io::Error::other)
+}
+
+/// Whether a file on the filesystem of `statfs` magic `magic` is named by
+/// its `st_dev` whatever its superblock: btrfs, when `subvolumes` (the
+/// sensor names its inodes by the subvolume's device, which is `st_dev`).
+#[must_use]
+pub const fn named_by_st_dev(magic: u64, subvolumes: bool) -> bool {
+    magic == BTRFS_SUPER_MAGIC && subvolumes
+}
+
 /// The sensor's name of the file open at `fd` ([`SensorName`]).
 ///
 /// A file whose mount is not in this process's mountinfo is named by its
@@ -1275,21 +1361,116 @@ pub fn st_dev_is_superblock(magic: u64) -> bool {
 ///   namespace (toolbox, flatpak, `unshare -m`) or to a service with
 ///   `ProtectSystem=` or `PrivateTmp=` (independent review F1 of 74c07a6e).
 ///
-/// Any other filesystem missing from mountinfo (btrfs, overlayfs, one
-/// unknown) is an error: its `st_dev` may not be the superblock's.
+/// Any other filesystem missing from mountinfo (overlayfs, one unknown,
+/// btrfs without its types in the kernel's BTF) is an error: its `st_dev`
+/// may not be the superblock's.
+///
+/// A btrfs file, when the sensor reads subvolumes
+/// ([`sensor_reads_subvolumes`]), is named by its `st_dev`, its subvolume's
+/// device, and its subvolume's ID (`statx`'s `stx_subvol`), which is how
+/// the sensor names it (bn-3ckf); its mount is not looked up.
 ///
 /// # Errors
 ///
 /// As [`filesystem_of`], or when `fd` cannot be read.
 pub fn sensor_name(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<SensorName> {
     let st = nix::sys::stat::fstat(fd).map_err(io::Error::from)?;
-    let dev = match sensor_device(fd) {
+    let magic = nix::sys::statfs::fstatfs(fd)
+        .map(|fs| u64::try_from(fs.filesystem_type().0).unwrap_or(0))
+        .map_err(io::Error::from)?;
+    name_from(
+        (st.st_dev, st.st_ino),
+        magic,
+        sensor_reads_subvolumes,
+        || subvolume_of(fd),
+        || sensor_device(fd),
+    )
+}
+
+/// The ID of the btrfs subvolume of the file open at `fd` (`statx`'s
+/// `stx_subvol`, Linux 6.10).
+///
+/// # Errors
+/// When `statx` fails or does not give it.
+fn subvolume_of(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u64> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: statx fills a zeroed struct statx.
+    let mut st: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: a live descriptor, an empty NUL-terminated path with
+    // AT_EMPTY_PATH, and a live struct.
+    let r = unsafe {
+        libc::statx(
+            fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_EMPTY_PATH,
+            libc::STATX_SUBVOL,
+            &raw mut st,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.stx_mask & libc::STATX_SUBVOL == 0 {
+        return Err(io::Error::other(
+            "the kernel does not say which btrfs subvolume it is in (STATX_SUBVOL)",
+        ));
+    }
+    Ok(st.stx_subvol)
+}
+
+/// [`sensor_name`]'s decision, without system calls.
+///
+/// For a file of `stat` device and inode `(st_dev, ino)` on the filesystem
+/// of `statfs` magic `magic`: `subvolumes`
+/// answers [`sensor_reads_subvolumes`], asked only for btrfs, `subvol` the
+/// btrfs subvolume's ID, asked only when the sensor reads subvolumes, and
+/// `superblock` the device from mountinfo ([`sensor_device`]).
+///
+/// A btrfs subvolume's name carries its ID above its device: btrfs frees a
+/// deleted subvolume's device at once, even while a file in it is open,
+/// and a later subvolume can be given it, but never the ID (independent
+/// review F1 of 653f5446). A file of a deleted subvolume (`st_dev` 0) is
+/// not named: every such file has that device. Nor is one whose ID or
+/// device does not fit its 32 bits; the sensor gives it a name no other
+/// subvolume's can be, which nothing here makes.
+///
+/// # Errors
+/// As `subvolumes` and `subvol` for btrfs, or when it is not named as
+/// above; as `superblock`, unless the filesystem is one whose `st_dev` is
+/// its superblock's.
+pub fn name_from(
+    (st_dev, ino): (u64, u64),
+    magic: u64,
+    subvolumes: impl FnOnce() -> io::Result<bool>,
+    subvol: impl FnOnce() -> io::Result<u64>,
+    superblock: impl FnOnce() -> io::Result<u64>,
+) -> io::Result<SensorName> {
+    let btrfs = magic == BTRFS_SUPER_MAGIC;
+    if btrfs && named_by_st_dev(magic, subvolumes()?) {
+        if st_dev == 0 {
+            return Err(io::Error::other(
+                "its btrfs subvolume was deleted (st_dev 0), and every deleted subvolume's files have that device",
+            ));
+        }
+        let id = subvol()?;
+        if id > u64::from(u32::MAX) || st_dev > u64::from(u32::MAX) {
+            return Err(io::Error::other(format!(
+                "its btrfs subvolume's ID {id} or device {st_dev:#x} is above 32 bits, which the sensor's name of it does not carry"
+            )));
+        }
+        return Ok(SensorName {
+            dev: st_dev | id << 32,
+            subvol: Some(id),
+            ino,
+            st_dev,
+            btrfs,
+        });
+    }
+    let dev = match superblock() {
         Ok(dev) => dev,
         Err(e) => {
-            let fs = nix::sys::statfs::fstatfs(fd).map_err(io::Error::from)?;
-            let magic = u64::try_from(fs.filesystem_type().0).unwrap_or(0);
             if st_dev_is_superblock(magic) {
-                st.st_dev
+                st_dev
             } else {
                 return Err(io::Error::new(
                     e.kind(),
@@ -1302,8 +1483,10 @@ pub fn sensor_name(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<SensorName> {
     };
     Ok(SensorName {
         dev,
-        ino: st.st_ino,
-        st_dev: st.st_dev,
+        subvol: None,
+        ino,
+        st_dev,
+        btrfs,
     })
 }
 

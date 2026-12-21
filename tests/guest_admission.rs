@@ -2651,6 +2651,10 @@ fn lowest_start(held: u64, limit: u64, open: u64) -> (u64, Vec<String>) {
 /// the map in it, bn-36lh).
 const SERVICE_MAP_COPIES: u64 = 9;
 
+/// The sensor's maps held and not pinned: its `.rodata` (`by_subvolume`,
+/// bn-3ckf), which bpffs will not pin by its name.
+const UNPINNED_MAPS: &[&str] = &[".rodata"];
+
 /// What the service holds once ready, and what its start needs (bn-3c03):
 /// its ready line's `nofile-open` is what `/proc/PID/fd` lists; the
 /// sensor's descriptors are one a program, one a kprobe program's link
@@ -2708,9 +2712,9 @@ fn descriptor_accounting() -> (u64, Vec<String>) {
             "{links} link descriptors held; only the {kprobes} kprobe programs' links and the response walk's are kept"
         ));
     }
-    if kind("bpf-map") != maps + SERVICE_MAP_COPIES {
+    if kind("bpf-map") != maps + SERVICE_MAP_COPIES + UNPINNED_MAPS.len() as u64 {
         bad.push(format!(
-            "{} map descriptors for {maps} pinned maps and the service's {SERVICE_MAP_COPIES} copies",
+            "{} map descriptors for {maps} pinned maps, the service's {SERVICE_MAP_COPIES} copies and the unpinned {UNPINNED_MAPS:?}",
             kind("bpf-map")
         ));
     }

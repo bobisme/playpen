@@ -1424,6 +1424,46 @@ fn observer_report(
     })
 }
 
+/// The reason an `observed-native` verdict gets when an object granted by
+/// its identity has another name at the run's end ([`held_renamed`]).
+pub const HELD_RENAMED: &str = "held-object-renamed";
+
+/// Under `--profile observed-native`, once the verdict is read: each
+/// object granted by its identity is named again ([`Held::renamed`]). One
+/// whose name changed (its btrfs subvolume was deleted during the run, and
+/// its device may have been given to a later one) makes a `clean` verdict
+/// `incomplete`, with the reason [`HELD_RENAMED`], and is said on stderr
+/// and in the message: a write the service judged by its grant may have
+/// been to another file (bn-3ckf, independent review F1 of 653f5446).
+///
+/// [`Held::renamed`]: crate::observed::Held::renamed
+fn held_renamed(report: &mut Report, held: Option<&crate::observed::Held>) {
+    let Some(observer) = report.native.as_mut().and_then(|n| n.observer.as_mut()) else {
+        return;
+    };
+    let renamed = held.map_or_default(crate::observed::Held::renamed);
+    if renamed.is_empty() {
+        return;
+    }
+    if observer.verdict.as_deref() == Some("clean") {
+        observer.verdict = Some("incomplete".to_owned());
+        observer.coverage = "incomplete";
+    }
+    observer.reasons.push(HELD_RENAMED.to_owned());
+    for what in renamed {
+        let why = format!(
+            "{what}: a write the observer judged by its grant may have been to another file"
+        );
+        sayln!("playpen: {why}");
+        report.message = Some(
+            report
+                .message
+                .take()
+                .map_or_else(|| why.clone(), |m| format!("{m}; {why}")),
+        );
+    }
+}
+
 /// Under `--profile native`: what confined the command (bn-1ze). The
 /// Landlock rules are those the command's stage reported installing; the
 /// rest comes from the plan the sandbox stages carried out.
@@ -4077,13 +4117,18 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         .observe
         .as_ref()
         .map(|_| {
-            crate::observed::Held::stdio().and_then(|h| {
-                if checked.fixture.is_some() {
-                    h.with_own_exe()
-                } else {
-                    Ok(h)
-                }
-            })
+            crate::observed::Held::stdio()
+                .and_then(|h| {
+                    if checked.fixture.is_some() {
+                        h.with_own_exe()
+                    } else {
+                        Ok(h)
+                    }
+                })
+                .and_then(|h| match broker.as_ref().and_then(|b| b.run_socket()) {
+                    Some(sock) => h.with_broker_socket(sock),
+                    None => Ok(h),
+                })
         })
         .transpose()
     {
@@ -4289,6 +4334,7 @@ fn run(args: &RunArgs, format: Format) -> i32 {
             report.startup_evidence == StartupEvidence::ExecAndExit,
             observer_report(checked_observe.as_ref(), result.observed.as_ref()),
         );
+        held_renamed(&mut report, held.as_ref());
     }
     if let Some(line) = report
         .resources

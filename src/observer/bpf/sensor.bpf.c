@@ -552,11 +552,54 @@ struct obj {
 // The superblock's device as stat(2) and statx(2) give it (the kernel's new_encode_dev), so a record
 // names the device the judge bound by stat: s_dev is major << 20 | minor inside the kernel, which agrees
 // with the userspace encoding only for major 0 (tmpfs, pipes) and minors below 256.
-static __always_inline u64 sb_dev(struct super_block *sb)
+static __always_inline u64 dev_stat(u32 d)
 {
-	u32 d = BPF_CORE_READ(sb, s_dev);
 	u32 major = d >> 20, minor = d & 0xfffff;
 	return (minor & 0xff) | (major << 8) | ((u64)(minor & ~0xffu) << 12);
+}
+
+static __always_inline u64 sb_dev(struct super_block *sb)
+{
+	return dev_stat(BPF_CORE_READ(sb, s_dev));
+}
+
+#define BTRFS_SUPER_MAGIC 0x9123683E
+
+// The device a record names inode i by, as stat(2) gives it for i (bn-3ckf). btrfs numbers inodes per
+// subvolume under one superblock (every subvolume's root is 256, its files from 257), so the
+// superblock's device and a number name that number in every subvolume: the guard refused a protected
+// inode's same-numbered twins in other subvolumes, and an allowance or held grant of one let its twins
+// through. A btrfs inode is named by its subvolume's anonymous device, the root's anon_dev, which is
+// what btrfs_getattr gives stat(2) as st_dev, in the low 32 bits, and its subvolume's ID, the root's
+// root_key.objectid, which statx(2) gives as stx_subvol, in the high 32 (journal::sensor_name).
+// Anonymous devices come from one allocator for the whole system, so no other live filesystem has one;
+// but btrfs frees a subvolume's when it is deleted, even while a file in it is open, and the
+// allocator gives out the lowest free number next, so a later subvolume can take it (independent
+// review F1 of 653f5446): the ID, which btrfs never gives out again, tells them apart. A deleted
+// subvolume's files read anon_dev 0. An ID above 32 bits (never seen) leaves the high bits 0: a name
+// no subvolume's ID can make, which userspace does not name at all. A superblock's device has the
+// high bits 0 too, and every subvolume ID is 5 or above 255, so no name of a subvolume is one.
+// Only when the loader set by_subvolume: it does when the kernel BTF it relocates this program against
+// has struct btrfs_inode and struct btrfs_root (journal::reads_subvolumes), and the service's own names
+// take that same answer (journal::note_sensor_reads_subvolumes). by_subvolume is in .rodata, frozen at
+// load, so the verifier prunes this branch when it is 0: then (btrfs a module, whose types the loader
+// does not relocate against) a btrfs inode keeps its superblock's device, userspace names it so and
+// treats the name as repeating, and refuses grants by it, as before bn-3ckf. When it is 1 and a type or
+// field is missing, the read is poisoned and reachable, and the kernel refuses the sensor: the two
+// sides never name a btrfs inode differently. Every other filesystem: the superblock's.
+const volatile u32 by_subvolume = 0;
+
+static __always_inline u64 ino_dev(struct inode *i)
+{
+	struct super_block *sb = BPF_CORE_READ(i, i_sb);
+	if (by_subvolume && BPF_CORE_READ(sb, s_magic) == BTRFS_SUPER_MAGIC) {
+		struct btrfs_inode *bi = (void *)i - bpf_core_field_offset(struct btrfs_inode, vfs_inode);
+		struct btrfs_root *root = BPF_CORE_READ(bi, root);
+		u64 id = BPF_CORE_READ(root, root_key.objectid);
+		u64 anon = dev_stat(BPF_CORE_READ(root, anon_dev));
+		return id >> 32 ? anon : anon | id << 32;
+	}
+	return sb_dev(sb);
 }
 
 // An overlay inode's upper inode: overlayfs's private struct ovl_inode holds the merged inode
@@ -572,7 +615,7 @@ static __always_inline void ovl_upper(struct inode *i, struct obj *o)
 	bpf_probe_read_kernel(&ud, sizeof(ud), (void *)i + bpf_core_type_size(struct inode));
 	struct inode *ui = ud ? BPF_CORE_READ(ud, d_inode) : NULL;
 	if (ui) {
-		o->udev = sb_dev(BPF_CORE_READ(ui, i_sb));
+		o->udev = ino_dev(ui);
 		o->uino = BPF_CORE_READ(ui, i_ino);
 	}
 }
@@ -581,7 +624,7 @@ static __always_inline struct obj obj_of(struct inode *i)
 {
 	struct obj o = {};
 	if (i) {
-		o.dev = sb_dev(BPF_CORE_READ(i, i_sb));
+		o.dev = ino_dev(i);
 		o.ino = BPF_CORE_READ(i, i_ino);
 		o.mode = BPF_CORE_READ(i, i_mode);
 		// An anonymous pipe's inode is on pipefs; a FIFO made with mknod
@@ -652,7 +695,7 @@ static __always_inline int helper_file(struct helper *h, struct file *f)
 	if (!i || (BPF_CORE_READ(i, i_mode) & 0170000) != 0100000)
 		return 0;
 	struct inode *dir = BPF_CORE_READ(f, f_path.dentry, d_parent, d_inode);
-	return dir && sb_dev(BPF_CORE_READ(dir, i_sb)) == h->dev && BPF_CORE_READ(dir, i_ino) == h->ino;
+	return dir && ino_dev(dir) == h->dev && BPF_CORE_READ(dir, i_ino) == h->ino;
 }
 
 // bpf_ringbuf_reserve does not zero what it gives: a slot holds whatever earlier records, of any run,
@@ -715,7 +758,7 @@ static __always_inline void helper_write(struct origin *o, struct file *f, const
 	e->tgid = BPF_CORE_READ(t, tgid);
 	e->cgid = BPF_CORE_READ(t, cgroups, dfl_cgrp, kn, id);
 	bpf_probe_read_kernel_str(e->comm, sizeof(e->comm), t->comm);
-	e->dev = sb_dev(BPF_CORE_READ(i, i_sb));
+	e->dev = ino_dev(i);
 	e->ino = BPF_CORE_READ(i, i_ino);
 	e->mode = BPF_CORE_READ(i, i_mode);
 	e->ret = ret;
@@ -1058,7 +1101,7 @@ static __always_inline void fifo_end(struct file *f, s64 ret, u64 dir)
 	e->ret = ret;
 	e->a1 = mnt_of(f);
 	e->a2 = dir;
-	e->dev = sb_dev(BPF_CORE_READ(i, i_sb));
+	e->dev = ino_dev(i);
 	e->ino = BPF_CORE_READ(i, i_ino);
 	e->mode = mode;
 	e->flags |= R_NAMED_FIFO;
@@ -1251,7 +1294,7 @@ static __always_inline void fsync_entry(u32 kind, struct pt_regs *regs)
 	struct inode *i = finode(f);
 	struct fsync_obj v = {.file = (u64)f};
 	if (i) {
-		v.dev = sb_dev(BPF_CORE_READ(i, i_sb));
+		v.dev = ino_dev(i);
 		v.ino = BPF_CORE_READ(i, i_ino);
 		v.mode = BPF_CORE_READ(i, i_mode);
 	}
@@ -1275,7 +1318,7 @@ int BPF_PROG(n_file_write_and_wait_range, struct file *file, loff_t start, loff_
 		return 0;
 	struct inode *i = finode(file);
 	v->wfile = (u64)file;
-	v->wdev = i ? sb_dev(BPF_CORE_READ(i, i_sb)) : 0;
+	v->wdev = i ? ino_dev(i) : 0;
 	v->wino = inode_id(i);
 	v->witnessed = 1;
 	return 0;
@@ -1297,7 +1340,7 @@ static __always_inline void fsync_exit(u32 kind, struct pt_regs *regs, long ret)
 	}
 	struct file *f = fd_file(BPF_CORE_READ(regs, di));
 	struct inode *i = finode(f);
-	u64 xdev = i ? sb_dev(BPF_CORE_READ(i, i_sb)) : 0, xino = inode_id(i);
+	u64 xdev = i ? ino_dev(i) : 0, xino = inode_id(i);
 	if (!s.witnessed)
 		why |= FS_NO_WITNESS;
 	else if (s.wfile != s.file || s.wdev != s.dev || s.wino != s.ino)
@@ -1433,7 +1476,7 @@ static __always_inline void dio_submit(struct kiocb *iocb, struct iov_iter *iter
 	// The iterator is the data's source for a write (ITER_SOURCE), its destination for a read.
 	r.read = !BPF_CORE_READ(iter, data_source);
 	if (i) {
-		r.dev = sb_dev(BPF_CORE_READ(i, i_sb));
+		r.dev = ino_dev(i);
 		r.ino = BPF_CORE_READ(i, i_ino);
 		r.mode = BPF_CORE_READ(i, i_mode);
 	}
@@ -2032,7 +2075,7 @@ static __always_inline u64 unix_peer_rec(struct sock *peer)
 		struct socket *ps = BPF_CORE_READ(peer, sk_socket);
 		if (ps) {
 			struct inode *si = socket_inode(ps);
-			sid = sb_dev(BPF_CORE_READ(si, i_sb)) << 32 | (u32)BPF_CORE_READ(si, i_ino);
+			sid = ino_dev(si) << 32 | (u32)BPF_CORE_READ(si, i_ino);
 		}
 		struct sk_net *n = bpf_sk_storage_get(&sk_net, peer, 0, 0);
 		inst = n ? n->inst : 0;
@@ -2040,7 +2083,7 @@ static __always_inline u64 unix_peer_rec(struct sock *peer)
 		struct dentry *d = BPF_CORE_READ(u, path.dentry);
 		struct inode *pi = d ? BPF_CORE_READ(d, d_inode) : NULL;
 		if (pi) {
-			dev = sb_dev(BPF_CORE_READ(pi, i_sb));
+			dev = ino_dev(pi);
 			ino = BPF_CORE_READ(pi, i_ino);
 			mode = BPF_CORE_READ(pi, i_mode);
 			struct vfsmount *v = BPF_CORE_READ(u, path.mnt);
@@ -3834,7 +3877,7 @@ int BPF_PROG(task_free, struct task_struct *task)
 //   path_symlink, path_rmdir: an open, unlink, rename, truncate or link of a protected inode or of
 //   anything below a protected directory, and a new entry (a file made by open with O_CREAT or
 //   mknod, a directory, a symbolic link) or an rmdir there. The service registers the inodes in
-//   guard_inodes at start, by superblock device (sb_dev, not st_dev) and number: its
+//   guard_inodes at start, by device (ino_dev: a btrfs subvolume's, else the superblock's) and number: its
 //   configuration, its state, journal, probe, reports, status and runtime directories, the pin
 //   directory and its own cgroup's directory (src/observer/guard.rs). A dentry is protected
 //   when it or one of its first GUARD_DEPTH ancestors, up to its mount's root, is registered.
@@ -3899,7 +3942,7 @@ enum {
 #define GUARD_DEPTH 16 // ancestors of a dentry looked up in guard_inodes
 
 struct guard_key {
-	u64 dev, ino; // the superblock's device (sb_dev), not st_dev, which differs on btrfs (bn-1q17)
+	u64 dev, ino; // the inode's name (ino_dev: the superblock's device, a btrfs subvolume's; bn-1q17, bn-3ckf)
 };
 
 struct {
@@ -3961,7 +4004,7 @@ static __always_inline int prot_inode(struct inode *i)
 {
 	if (!i)
 		return 0;
-	struct guard_key k = {.dev = sb_dev(BPF_CORE_READ(i, i_sb)), .ino = BPF_CORE_READ(i, i_ino)};
+	struct guard_key k = {.dev = ino_dev(i), .ino = BPF_CORE_READ(i, i_ino)};
 	return bpf_map_lookup_elem(&guard_inodes, &k) != NULL;
 }
 
@@ -4555,7 +4598,7 @@ static __always_inline int prot_file(struct file *file)
 		return 0;
 	struct inode *i = BPF_CORE_READ(file, f_inode);
 	if (i) {
-		struct guard_key k = {.dev = sb_dev(BPF_CORE_READ(i, i_sb)), .ino = BPF_CORE_READ(i, i_ino)};
+		struct guard_key k = {.dev = ino_dev(i), .ino = BPF_CORE_READ(i, i_ino)};
 		u64 *run = bpf_map_lookup_elem(&guard_allow, &k);
 		if (run && *run == guarded())
 			return 0;
@@ -4787,7 +4830,7 @@ static __always_inline int map_readable(struct file *file, struct inode *i, u64 
 	u32 sb = pol(tag, MP_SB, dev, 0);
 	if (sb & MA_READ)
 		return 1;
-	if (pol(tag, MP_HELD, dev, BPF_CORE_READ(i, i_ino)) & MA_READ)
+	if (pol(tag, MP_HELD, ino_dev(i), BPF_CORE_READ(i, i_ino)) & MA_READ)
 		return 1;
 	if ((fmt == S_IFCHR_ || fmt == S_IFBLK_) && (pol(tag, MP_DEV, dev_enc(BPF_CORE_READ(i, i_rdev)), 0) & MA_READ))
 		return 1;

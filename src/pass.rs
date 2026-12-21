@@ -352,18 +352,17 @@ impl PassDir {
     }
 
     /// The held directory's identity as the sensor names it (bn-285i: the
-    /// sensor captures the broker's writes there): its filesystem's
-    /// superblock device ([`crate::observer::journal::sensor_device`], not
-    /// `st_dev`, which on btrfs is the subvolume's own and never the
-    /// superblock's; review F1 of bn-285i), and its inode.
+    /// sensor captures the broker's writes there):
+    /// [`crate::observer::journal::sensor_name`], its device (the
+    /// superblock's, or on btrfs its subvolume's: review F1 of bn-285i,
+    /// bn-3ckf) and its inode.
     ///
     /// # Errors
     /// When the directory cannot be inspected, or its filesystem not named.
     pub fn identity(&self) -> Result<(u64, u64), String> {
-        let st = fstat(&*self.fd).map_err(|e| e.to_string())?;
-        let dev =
-            crate::observer::journal::sensor_device(self.fd.as_fd()).map_err(|e| e.to_string())?;
-        Ok((dev, st.st_ino))
+        let name =
+            crate::observer::journal::sensor_name(self.fd.as_fd()).map_err(|e| e.to_string())?;
+        Ok((name.dev, name.ino))
     }
 
     /// The broker's end line in the held directory ([`ledger_probe`];

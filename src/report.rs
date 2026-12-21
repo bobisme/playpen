@@ -94,8 +94,13 @@ pub struct NativeReport {
 }
 
 /// The installed observer's account of an `observed-native` run (plan
-/// 14.17; bn-1szh). The verdict and coverage are those the service wrote
-/// from the run's journal; the launcher adds nothing it saw itself.
+/// 14.17; bn-1szh).
+///
+/// The verdict and coverage are those the service wrote
+/// from the run's journal, but for one thing the launcher saw itself: an
+/// object granted by its identity whose name changed during the run makes
+/// a `clean` verdict `incomplete`, with the reason `held-object-renamed`
+/// (bn-3ckf).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ObserverReport {
     /// The service's run id.

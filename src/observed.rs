@@ -815,6 +815,8 @@ pub fn preflight(config: &Path, workload: Option<(u32, u32)>) -> Result<Service,
 pub struct Held {
     fds: Vec<OwnedFd>,
     grants: Vec<Grant>,
+    /// What each is, for the operator: one per grant.
+    labels: Vec<String>,
 }
 
 impl Held {
@@ -829,6 +831,7 @@ impl Held {
         let mut held = Self {
             fds: Vec::new(),
             grants: Vec::new(),
+            labels: Vec::new(),
         };
         for &(fd, written) in fds {
             let copy = fd
@@ -865,6 +868,8 @@ impl Held {
             if let Some(g) = grant {
                 held.grants.push(g);
                 held.fds.push(copy);
+                held.labels
+                    .push(format!("the standard stream {}", fd.as_raw_fd()));
             }
         }
         Ok(held)
@@ -906,7 +911,81 @@ impl Held {
             identity: Identity::Held(object),
         });
         self.fds.push(exe.into());
+        self.labels.push("this playpen's own file".to_owned());
         Ok(self)
+    }
+
+    /// Holds the pass broker's run socket at `path` too (bn-285i): the
+    /// command may connect to it, granted by the socket file's identity,
+    /// which is what the sensor names a stream's peer by (the root reaches
+    /// it through a bind mount the peer is not named by). Held here, as the
+    /// other objects granted by their identity are, so that its name is
+    /// checked again at the run's end ([`Held::renamed`], bn-3ckf).
+    ///
+    /// # Errors
+    ///
+    /// When the socket cannot be read, or is not a socket, or is a file
+    /// that cannot be granted by its identity.
+    pub fn with_broker_socket(mut self, path: &Path) -> Result<Self, String> {
+        let fail = |e: &dyn std::fmt::Display| {
+            format!(
+                "cannot read the pass broker's socket {}: {e}",
+                path.display()
+            )
+        };
+        let fd = open_at(path, libc::O_PATH).map_err(|e| fail(&e))?;
+        let st = nix::sys::stat::fstat(fd.as_fd()).map_err(|e| fail(&e))?;
+        if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+            return Err(format!("{} is not a socket", path.display()));
+        }
+        let object = held_object(fd.as_fd()).map_err(|e| {
+            format!(
+                "the pass broker's socket {} is a file {e}; set XDG_RUNTIME_DIR to a directory on tmpfs",
+                path.display()
+            )
+        })?;
+        self.grants.push(Grant {
+            kind: PlaceKind::Held,
+            access: Access::CONNECT,
+            identity: Identity::Held(object),
+        });
+        self.fds.push(fd);
+        self.labels
+            .push(format!("the pass broker's socket {}", path.display()));
+        Ok(self)
+    }
+
+    /// Each object granted by its identity whose name, as the sensor names
+    /// it, is no longer the one granted, said for the operator; empty when
+    /// every one is. Asked once the run's verdict is read (bn-3ckf,
+    /// independent review F1 of 653f5446): btrfs frees a subvolume's device
+    /// when the subvolume is deleted, even while a file in it is held, and
+    /// a later subvolume can be given it; the name carries the subvolume's
+    /// ID, which is not given again, and this is the second check. A file
+    /// whose subvolume was deleted is named by no name (its device reads
+    /// 0), so whatever the run wrote under the name granted is not known to
+    /// be that file.
+    #[must_use]
+    pub fn renamed(&self) -> Vec<String> {
+        self.fds
+            .iter()
+            .zip(&self.grants)
+            .zip(&self.labels)
+            .filter_map(|((fd, g), label)| {
+                let Identity::Held(granted) = g.identity else {
+                    return None;
+                };
+                let was = format!("device {:#x} inode {}", granted.sb, granted.ino);
+                match held_object(fd.as_fd()) {
+                    Ok(now) if now == granted => None,
+                    Ok(now) => Some(format!(
+                        "{label}, granted as {was}, is now named device {:#x} inode {}",
+                        now.sb, now.ino
+                    )),
+                    Err(e) => Some(format!("{label}, granted as {was}, is now a file {e}")),
+                }
+            })
+            .collect()
     }
 
     /// What the held objects grant.
@@ -926,24 +1005,32 @@ impl Held {
 /// by its identity alone: its superblock's device
 /// ([`crate::observer::journal::sensor_name`]) and its inode number.
 ///
-/// Not `st_dev`: on btrfs that is the subvolume's own device, which no
-/// record carries, so the grant matched nothing (bn-1q17). But where that
-/// name does not name one file ([`SensorName::repeats`]: a btrfs subvolume,
-/// whose inode numbers repeat in every other subvolume of the btrfs, or a
-/// lower file of an overlay on two filesystems), a grant by it would also
-/// grant every other file with that number there, and the judge would read
-/// a run's write to one of them clean (review th-3zfmja of cr-3okm7o). So
-/// such an object is refused: the error completes "… is a file" and says
-/// why (plan 14.30; telling them apart is bn-3ckf).
+/// On btrfs, when the sensor reads subvolumes, that is the subvolume's
+/// device, `st_dev` (bn-3ckf). Where the name does not name one file
+/// ([`SensorName::repeats`]: a btrfs subvolume on a kernel whose BTF lacks
+/// btrfs's types, whose inode numbers then repeat in every other subvolume
+/// of the btrfs, or a lower file of an overlay on two filesystems), a grant
+/// by it would also grant every other file with that number there, and the
+/// judge would read a run's write to one of them clean (review th-3zfmja of
+/// cr-3okm7o; bn-3ckf's guest case, with this refusal planted out). So such
+/// an object is refused: the error completes "… is a file" and says why
+/// (plan 14.30).
 ///
 /// [`SensorName::repeats`]: crate::observer::journal::SensorName::repeats
 fn held_object(fd: BorrowedFd<'_>) -> Result<ObjectId, String> {
     let name = crate::observer::journal::sensor_name(fd)
-        .map_err(|e| format!("whose filesystem cannot be read ({e})"))?;
+        .map_err(|e| format!("that the observer cannot name ({e})"))?;
+    held_name(&name)
+}
+
+/// [`held_object`] of the name the sensor gives a file.
+fn held_name(name: &crate::observer::journal::SensorName) -> Result<ObjectId, String> {
     if name.repeats() {
         return Err(format!(
-            "on a filesystem whose inode numbers repeat under one superblock (a btrfs subvolume or an overlay layer: st_dev {:#x}, superblock {:#x}), where the observer cannot grant one file by its identity (bn-3ckf)",
-            name.st_dev, name.dev
+            "on a filesystem whose inode numbers repeat under one superblock ({}: st_dev {:#x}, superblock {:#x}), where the observer cannot grant one file by its identity",
+            name.why_repeats(),
+            name.st_dev,
+            name.dev
         ));
     }
     Ok(ObjectId {
@@ -1307,36 +1394,6 @@ pub fn enroll(
         ),
         Reply::Refused(why) => Err(format!("the observer service refused the run: {why}")),
     }
-}
-
-/// The grant of the pass broker's run socket at `path` (bn-285i): the
-/// command may connect to it, held by the socket file's identity.
-///
-/// # Errors
-///
-/// When the socket cannot be read, or is not a socket.
-pub fn socket_grant(path: &Path) -> Result<Grant, String> {
-    let fail = |e: &dyn std::fmt::Display| {
-        format!(
-            "cannot read the pass broker's socket {}: {e}",
-            path.display()
-        )
-    };
-    let fd = open_at(path, libc::O_PATH).map_err(|e| fail(&e))?;
-    let st = nix::sys::stat::fstat(fd.as_fd()).map_err(|e| fail(&e))?;
-    if st.st_mode & libc::S_IFMT != libc::S_IFSOCK {
-        return Err(format!("{} is not a socket", path.display()));
-    }
-    Ok(Grant {
-        kind: PlaceKind::Held,
-        access: Access::CONNECT,
-        identity: Identity::Held(held_object(fd.as_fd()).map_err(|e| {
-            format!(
-                "the pass broker's socket {} is a file {e}; set XDG_RUNTIME_DIR to a directory on tmpfs",
-                path.display()
-            )
-        })?),
-    })
 }
 
 /// What the pass broker may spend on under `observed-native` (bn-285i).
@@ -1760,6 +1817,60 @@ mod tests {
         let e = Held::of(&[(null.as_fd(), true), (tun.as_fd(), true)])
             .expect_err("a tun stream granted");
         assert!(e.contains("/dev/net/tun (character device 10:200"), "{e}");
+    }
+
+    /// bn-3ckf: a held grant of a file on one btrfs subvolume never names
+    /// the sensor's key of its same-numbered twin in another, whichever of
+    /// the sensor and this process has btrfs's types in its kernel BTF.
+    /// `a/out` and `b/twin` are inode 257 of subvolumes 256 and 257, of
+    /// devices 0x21 and 0x22, of a btrfs whose superblock is 0x1f; `c/twin`
+    /// is inode 257 of subvolume 258, made after `a` was deleted and given
+    /// its device 0x21 (independent review F1 of 653f5446). The sensor
+    /// names a twin (ID << 32 | device, 257) with the types, (0x1f, 257)
+    /// without; this process names
+    /// a/out by [`journal::name_from`] with or without them, and the grant
+    /// is [`held_name`]'s. With both, the grant is a/out's own key; with
+    /// neither, it is refused and says why; mixed, it matches nothing or is
+    /// refused. Plant: `held_name` without its refusal grants (0x1f, 257),
+    /// the twin's key, when neither has the types.
+    ///
+    /// [`journal::name_from`]: crate::observer::journal::name_from
+    #[test]
+    fn no_held_grant_on_btrfs_names_a_twin_whichever_side_lacks_the_types() {
+        use crate::observer::journal::{BTRFS_SUPER_MAGIC, name_from};
+        let sb = 0x1f;
+        let sensor_key = |dev: u64, id: u64, types: bool| ObjectId {
+            sb: if types { id << 32 | dev } else { sb },
+            ino: 257,
+        };
+        for here in [true, false] {
+            let name = name_from(
+                (0x21, 257),
+                BTRFS_SUPER_MAGIC,
+                || Ok(here),
+                || Ok(256),
+                || Ok(sb),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            let grant = held_name(&name);
+            for sensor in [true, false] {
+                for (twin, dev, id) in [("b/twin", 0x22, 257), ("c/twin", 0x21, 258)] {
+                    if let Ok(g) = &grant {
+                        assert_ne!(
+                            *g,
+                            sensor_key(dev, id, sensor),
+                            "here {here}, sensor {sensor}: a/out's grant names {twin}"
+                        );
+                    }
+                }
+            }
+            if here {
+                assert_eq!(grant, Ok(sensor_key(0x21, 256, true)));
+            } else {
+                let e = grant.expect_err("granted by a repeating name");
+                assert!(e.contains("BTF has no btrfs types"), "{e}");
+            }
+        }
     }
 
     /// The anonymous inodes' grant names the superblock of a signalfd as

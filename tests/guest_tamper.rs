@@ -163,7 +163,7 @@ const HELPER_COMM: &str = "guest-tamper-he";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 13] = [
+const CASES: [(&str, Case); 14] = [
     (
         "p_the_workload_runs_as_its_subordinate_id_and_every_attempt_is_blocked",
         production,
@@ -205,12 +205,16 @@ const CASES: [(&str, Case); 13] = [
         layer_network_fixture,
     ),
     (
-        "a_run_whose_standard_output_is_a_file_on_btrfs_is_refused",
+        "a_run_whose_standard_output_is_a_file_on_btrfs_runs_and_reads_clean",
         held_stdout_on_btrfs,
     ),
     (
-        "a_fixture_run_of_a_playpen_on_btrfs_is_refused",
+        "a_fixture_run_of_a_playpen_on_btrfs_runs_and_reads_clean",
         held_exe_on_btrfs,
+    ),
+    (
+        "a_run_whose_held_standard_output_loses_its_subvolume_reads_incomplete_and_says_why",
+        held_stdout_subvolume_deleted,
     ),
     (
         "a_run_of_a_service_in_its_own_mount_namespace_reads_clean",
@@ -3474,18 +3478,18 @@ impl Drop for Mounted {
     }
 }
 
-/// bn-1q17, review th-3zfmja of cr-3okm7o: the objects the launcher holds
-/// for a run are granted by their identity alone (`observed::Held`), as the
-/// sensor names a file: its superblock's device and inode number. On a btrfs
-/// subvolume that name is not one file's, since every subvolume numbers its
-/// inodes from 256, so a grant by it would also grant the same-numbered file
-/// of every other subvolume and the judge would read a write to it clean.
-/// The launcher refuses such an object: nothing runs, and it says why and
-/// what to do. `which` is `stdout` (the launcher's standard output is a file
-/// on a subvolume) or `exe` (playpen is a copy on a subvolume, bind-mounted
-/// over the debug binary's path so `AppArmor` attaches by that path as
-/// before; the `--fixture` helper would run it from `/proc/self/exe`).
-fn held_on_btrfs_refused(which: &str, want: &str) {
+/// bn-3ckf: the objects the launcher holds for a run are granted by their
+/// identity alone (`observed::Held`), as the sensor names a file; on a
+/// btrfs subvolume, by the subvolume's device and the inode number, a name
+/// of that one file. The run goes ahead and reads clean, and its writes to
+/// a held standard output are journaled. At 7f2765c7 (bn-1q17) the name was
+/// the superblock's, the same-numbered file's of every subvolume too, and
+/// the launcher refused the run (`not_started`). `which` is `stdout` (the
+/// launcher's standard output is a file on a subvolume) or `exe` (playpen
+/// is a copy on a subvolume, bind-mounted over the debug binary's path so
+/// `AppArmor` attaches by that path as before; the `--fixture` helper runs
+/// it from `/proc/self/exe`).
+fn held_on_btrfs_runs(which: &str) {
     use std::os::fd::AsFd as _;
     let at = guest_btrfs(&format!("held-{which}"));
     let sub = btrfs_subvolume(&at, "sub");
@@ -3553,38 +3557,120 @@ fn held_on_btrfs_refused(which: &str, want: &str) {
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
+    let native = &rj["native"];
     show(&format!(
-        "held-{which}: exit {code}; outcome {}; message {}; out {:?}; stderr {errtext}",
+        "held-{which}: exit {code}; outcome {}; message {}; out {:?}; observer {}; stderr {errtext}",
         rj["outcome"],
         rj["message"],
-        out.trim()
+        out.trim(),
+        native["observer"]
     ));
-    assert_ne!(code, 0, "the run was not refused: {errtext}");
-    assert_eq!(out, "", "the command ran");
-    assert_eq!(rj["outcome"], "not_started", "{rj}");
-    assert!(rj["started_at"].is_null(), "{rj}");
-    let msg = rj["message"].as_str().unwrap_or_default();
-    assert!(msg.contains(want), "{want:?} not in {msg:?}");
+    assert_eq!(code, 0, "the run: {errtext}; service: {}", svc.stderr());
+    assert_eq!(native["observer"]["verdict"], "clean", "the run: {native}");
     assert!(
-        msg.contains("inode numbers repeat under one superblock"),
-        "the refusal does not say why: {msg:?}"
+        out.contains("BODY fixture-body"),
+        "the run's output: {out} {errtext}"
     );
-    assert!(errtext.contains("nothing was run"), "{errtext}");
+    if which == "stdout" {
+        let run = run_of(&rj);
+        let scan = closed(&s, run);
+        let ino = std::fs::metadata(&stdout).expect("stdout").ino();
+        let written = writes(&scan);
+        assert!(
+            written.iter().any(|(i, ret, _)| *i == ino && *ret > 0),
+            "no write to the held stdout (ino {ino}) in run {run}'s journal: {written:?}"
+        );
+    }
+    drop(svc);
+}
+
+/// bn-3ckf, independent review F1 of 653f5446: btrfs frees a subvolume's
+/// device when the subvolume is deleted, even while the launcher holds a
+/// file in it, and a later subvolume can be given it. The launcher names
+/// each held object again once the verdict is read: the run's standard
+/// output, a file on a subvolume, is unlinked and its subvolume deleted
+/// while the command runs, after the command wrote to it and before it
+/// ends. The service's verdict is `clean`; the launcher makes it
+/// `incomplete`, with the reason `held-object-renamed`, and says which
+/// object and why on stderr and in the message. Plant: the launcher not
+/// asking (`held_renamed` not called) leaves it `clean`.
+fn held_stdout_subvolume_deleted() {
+    let at = guest_btrfs("held-deleted");
+    let sub = btrfs_subvolume(&at, "sub");
+    let stdout = sub.join("out");
+    let s = Setup::new("held-deleted");
+    let svc = start(&s, None);
+    let rep = s.op().join("held-deleted.json");
+    let err = PathBuf::from(IO).join("held-deleted.stderr");
+    let mut launcher = launch(
+        OP_CGROUP,
+        &s.config,
+        &["--report", rep.to_str().expect("path")],
+        &["sh", "-c", "echo before; sleep 6"],
+        Io {
+            stdout_file: Some(stdout.clone()),
+            ..Io::default()
+        },
+        &err,
+    );
+    let end = Instant::now() + Duration::from_secs(60);
+    while !std::fs::read_to_string(&stdout)
+        .unwrap_or_default()
+        .contains("before")
+    {
+        assert!(
+            Instant::now() < end && launcher.try_wait().ok().flatten().is_none(),
+            "the command did not write: {}",
+            std::fs::read_to_string(&err).unwrap_or_default()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::fs::remove_file(&stdout).expect("unlink the held stdout");
+    std::fs::remove_dir(&sub).expect("rmdir: delete the subvolume");
+    let code = wait(&mut launcher, Duration::from_secs(120));
+    let errtext = std::fs::read_to_string(&err).unwrap_or_default();
+    let rj: serde_json::Value = std::fs::read_to_string(&rep)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let observer = &rj["native"]["observer"];
+    show(&format!(
+        "held-deleted: exit {code}; message {}; observer verdict {} reasons {} lines {}; stderr {errtext}",
+        rj["message"], observer["verdict"], observer["reasons"], observer["lines"]
+    ));
+    assert!(
+        observer["lines"][0]
+            .as_str()
+            .is_some_and(|l| l.contains(" class=clean ")),
+        "the service's own verdict is not clean: {observer}"
+    );
+    assert_eq!(observer["verdict"], "incomplete", "{observer}");
+    assert_eq!(observer["coverage"], "incomplete", "{observer}");
+    assert!(
+        observer["reasons"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r == "held-object-renamed")),
+        "{observer}"
+    );
+    let why = "the standard stream 1, granted as device ";
+    let msg = rj["message"].as_str().unwrap_or_default();
+    for text in [msg, errtext.as_str()] {
+        assert!(
+            text.contains(why)
+                && text.contains("was deleted")
+                && text.contains("may have been to another file"),
+            "not said: {text:?}"
+        );
+    }
     drop(svc);
 }
 
 fn held_stdout_on_btrfs() {
-    held_on_btrfs_refused(
-        "stdout",
-        "the standard stream 1 is a regular file on a filesystem",
-    );
+    held_on_btrfs_runs("stdout");
 }
 
 fn held_exe_on_btrfs() {
-    held_on_btrfs_refused(
-        "exe",
-        "this playpen's own file, which the --fixture helper runs",
-    );
+    held_on_btrfs_runs("exe");
 }
 
 /// bn-1q17, independent review F1: the service in a mount namespace of its

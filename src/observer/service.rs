@@ -1237,8 +1237,9 @@ fn protect(
     let protected = super::guard::protect_service(sensor, cfg, config)?;
     for p in protected.iter().filter(|p| p.repeats) {
         sayln!(
-            "playpen observer: NOTE: {} is on a filesystem whose inode numbers repeat under one superblock (a btrfs subvolume or an overlay layer); the guard also refuses runs every file or directory numbered {} there, and what is below such a directory",
+            "playpen observer: NOTE: {} is on a filesystem whose inode numbers repeat under one superblock ({}); the guard also refuses runs every file or directory numbered {} there, and what is below such a directory",
             p.path.display(),
+            p.why_repeats,
             p.ino
         );
     }
