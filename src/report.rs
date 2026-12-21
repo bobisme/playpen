@@ -843,8 +843,20 @@ fn fail_on_drop_summary(out: &mut String, r: &Report) {
     );
 }
 
-/// The line for a cut that a dropped packet tripped (`--on-drop`).
+/// The line for a cut that a dropped packet tripped (`--on-drop`), and
+/// the one for a run with `--on-drop stop` that exits 1 because it cannot
+/// tell whether one did (bn-2u0e).
 fn egress_cut_summary(out: &mut String, r: &Report) {
+    if r.on_drop
+        .as_ref()
+        .is_some_and(|o| o.on_drop == crate::tripwire::OnDrop::Stop && o.unread)
+        && r.exit_code == Some(0)
+        && r.playpen_exit_status == 1
+    {
+        out.push_str(
+            "playpen: exiting with status 1: with --on-drop stop, a run whose drop counters could not be read at its end never exits 0: a dropped packet may have tripped the cut\n",
+        );
+    }
     let Some((on_drop, cut)) = r
         .on_drop
         .as_ref()
@@ -1061,6 +1073,7 @@ mod tests {
                 refused: Some(12),
             }),
             stopped_by_drop: true,
+            unread: false,
         });
         r.stop_reason = Some("a packet to private-destination was dropped".into());
         r.signal = Some(15);
@@ -1089,6 +1102,33 @@ mod tests {
             "private-destination"
         );
         assert_eq!(json["egress_cut"]["refused"], 12);
+    }
+
+    /// bn-2u0e: a `--on-drop stop` run that exits 1 because it cannot tell
+    /// whether its cut tripped says so; one that exits as its command did
+    /// says nothing of it.
+    #[test]
+    fn a_stop_that_cannot_tell_whether_it_tripped_says_why_it_exits_1() {
+        let line = "playpen: exiting with status 1: with --on-drop stop, a run whose drop counters could not be read at its end never exits 0: a dropped packet may have tripped the cut\n";
+        let mut r = base();
+        r.exit_code = Some(0);
+        r.playpen_exit_status = 1;
+        r.on_drop = Some(OnDropReport {
+            unread: true,
+            ..OnDropReport::new(crate::tripwire::OnDrop::Stop)
+        });
+        assert!(text_summary(&r).contains(line), "{}", text_summary(&r));
+        let mut kept = r.clone();
+        kept.exit_code = Some(3);
+        kept.playpen_exit_status = 3;
+        assert!(!text_summary(&kept).contains("exiting with status 1"));
+        let mut cut = r;
+        cut.playpen_exit_status = 0;
+        cut.on_drop = Some(OnDropReport {
+            unread: true,
+            ..OnDropReport::new(crate::tripwire::OnDrop::Cut)
+        });
+        assert!(!text_summary(&cut).contains("exiting with status 1"));
     }
 
     #[test]

@@ -1254,7 +1254,11 @@ The supervisor’s human-readable diagnostics on stderr include the following me
   egress at the first dropped packet (--on-drop cut|stop): DESTINATIONS;
   N packet(s) refused after that` (each part only when known), and with
   `stop`, when the command exited 0, `exiting with status 1: with
-  --on-drop stop, a run whose cut tripped never exits 0`;
+  --on-drop stop, a run whose cut tripped never exits 0`; with `stop`,
+  when the counter could not be read at teardown, no reading found the cut
+  tripped and the command exited 0, `exiting with status 1: with --on-drop
+  stop, a run whose drop counters could not be read at its end never exits
+  0: a dropped packet may have tripped the cut`;
   then, with `--fail-on-drop`, when the command exited 0 and playpen exits
   1: `exiting with status 1: --fail-on-drop and N packet(s) to unapproved
   destinations were dropped`, or `exiting with status 1: --fail-on-drop and
@@ -1310,7 +1314,7 @@ native`").
 
 A stdout that cannot be written never changes an exit status. The listing commands (`rules`, `plan`, `suggest`, `doctor`, `compare`, `help`) stop writing at the first failed write and exit with the status they would have had, normally 0. With `--format json` and no `--report`, `run` loses the report when stdout is closed (`EPIPE` or `EIO`), says so on stderr, and exits with the status it would have had.
 
-With `--on-drop stop`, a run whose drop counters can no longer be read while the command runs (an `nft` listing was left running, and playpen starts no other) is stopped as at a drop: playpen says so on stderr at that moment, the report's `stop_reason` is `the drop counters could no longer be read (WHY), so a drop could not be seen (--on-drop stop)`, and the run never exits 0, as for a tripped cut: 143 when the SIGTERM ends the command, 1 if it exits 0 (the `--events-fd` stream has the reading's `denied_unreadable`, and no `stopping` record for it). With `--on-drop cut` or `--live-drops` the command runs on, and playpen says on stderr that dropped destinations are no longer reported while it runs.
+With `--on-drop stop`, a run whose drop counters can no longer be read while the command runs is stopped as at a drop. That is when an `nft` listing was left running, and playpen starts no other; or when the readings have failed for at least 10 s, two or more in a row (an `nft` that exits with an error, prints what is not its JSON, or does not answer a listing within its 10 s, at every reading), and WHY is then `the readings have failed for N s: ` and the last reading's error. Playpen says so on stderr at that moment, the report's `stop_reason` is `the drop counters could no longer be read (WHY), so a drop could not be seen (--on-drop stop)`, and the run never exits 0, as for a tripped cut: 143 when the SIGTERM ends the command, 1 if it exits 0 (the `--events-fd` stream has the reading's `denied_unreadable`, and no `stopping` record for it). With `--on-drop cut` or `--live-drops` the command runs on: after a listing left running playpen says on stderr that dropped destinations are no longer reported while it runs; readings that fail go on, and the first failure is the run's `denied_unreadable`.
 
 With `--on-drop stop`, a run whose cut tripped never exits 0. That covers
 a command that catches SIGTERM and exits 0 in its grace, and one that
@@ -1318,8 +1322,12 @@ ended before playpen learned of the trip: playpen exits 1, and the
 report's `exit_code` keeps the 0. Any other status is kept, so a command
 killed by SIGTERM gives 143 and one killed after the grace 137. The cut
 counts as tripped when a reading found it or the `dropped` counter read
-at teardown is above 0 (`egress_cut` is not null). With `--on-drop cut`
-the command's status stands; `--fail-on-drop` still applies to both.
+at teardown is above 0 (`egress_cut` is not null). A run with `--on-drop
+stop` whose `dropped` counter could not be read at teardown, when no
+reading found the cut tripped, cannot tell whether a packet tripped it, and
+never exits 0 either: 1 when the command exited 0 (`dropped_error` says
+why, and `egress_cut` is null). With `--on-drop cut` the command's status
+stands, tripped or not; `--fail-on-drop` still applies to both.
 
 A command can itself exit with 1 or 2. To tell these apart, use
 `--report`: `outcome` is `"ran"` when the command ran (and `exit_code`
@@ -1574,7 +1582,7 @@ A refusal that the broker makes itself (not hallpass) has `"source":
 | `pass-unreadable` | a re-read could not read or validate the pass; for the rest of the run |
 | `pass-moved` | the pass's path no longer leads to the directory playpen opened |
 | `state-moved` | the state directory's path no longer leads to the directory playpen opened |
-| `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop`, a failed private terminal); under `--profile observed-native` also when the observer service ends the run |
+| `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop`, a failed private terminal); under `--profile observed-native` also when the observer service ends the run. Not for `--on-drop stop` stopping a run whose drop counters can no longer be read: that run ends without one |
 | `ledger-line-too-long` | under `--profile observed-native` only: the ledger line hallpass would write for the request could be longer than `limits.max_ledger_line_bytes` (4096), the most of a write the observer reads whole; nothing was recorded |
 | `outside-start-pass` | under `--profile observed-native` only: the pass as playpen verified it at the start does not allow a target of the request (or requires a target the request lacks), although the pass as it is now may; nothing was recorded |
 
@@ -3251,7 +3259,12 @@ Each step either succeeds or stops the run with a message that ends
    `global`). C then brings `lo` up through netlink and adds any
    `--lo-addr`.
 5. **C: load the ruleset** by running `nft -f -` with the ruleset on
-   stdin. A non-zero exit stops the run.
+   stdin. A non-zero exit stops the run. So does a load that has not
+   finished within 10 s: `nft` is killed with its process group, and the
+   refusal says `NFT did not load the ruleset within 10 s and was killed`,
+   with, when `SIGKILL` did not end it, `; it was left running: PID N had
+   not ended ...` (the run's setup has 30 s in all, so a load that does
+   not answer is said as such).
 6. **C: verify the ruleset.** Compare `nft --json list table inet playpen`
    with the approved policy. The comparator checks the table family, the
    filter hooks, priorities and drop policies, ordered matches and verdicts

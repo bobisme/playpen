@@ -25,6 +25,15 @@ use crate::ruleset::{self, DroppedDest};
 /// cadence of the pass re-read.
 pub const INTERVAL: Duration = crate::pass::RECHECK_INTERVAL;
 
+/// How long the readings may fail in a row before `--on-drop stop` takes
+/// them as blind (bn-2u0e).
+///
+/// At least two readings must fail, over one listing's own deadline,
+/// [`crate::sandbox::NFT_WAIT`]: an nft that does not answer is blind at
+/// its second reading, one that errs at every reading after about 10 s of
+/// 2 s readings, and the command is then stopped.
+pub const FAILING_BLIND: Duration = crate::sandbox::NFT_WAIT;
+
 /// With `--live-drops`, stderr gets a line for each of the first this many
 /// destinations, then one line that says there are more.
 pub const SHOWN: usize = 8;
@@ -68,6 +77,10 @@ pub struct LiveDrops {
     named: HashSet<(String, String)>,
     /// A failed reading has been reported.
     failure_reported: bool,
+    /// When the first of the readings failing since the last that did not
+    /// began, how many have failed since, and whether that they have failed
+    /// past [`FAILING_BLIND`] has been said.
+    failing: Option<(std::time::Instant, u32, bool)>,
     /// The ruleset has the tripwire (`--on-drop`).
     tripwire: bool,
     /// A reading has found the cut tripped.
@@ -166,6 +179,29 @@ impl LiveDrops {
         let first = !self.failure_reported;
         self.failure_reported = true;
         first
+    }
+
+    /// A reading that began at `started` failed, at `now`: how long the
+    /// readings have failed, the first time that is at least
+    /// [`FAILING_BLIND`] over at least two readings in a row (bn-2u0e), so
+    /// that one slow or failed reading does not count.
+    pub fn failed(
+        &mut self,
+        started: std::time::Instant,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let (since, n, said) = self.failing.get_or_insert((started, 0, false));
+        *n += 1;
+        let long = now.saturating_duration_since(*since);
+        (!*said && *n >= 2 && long >= FAILING_BLIND).then(|| {
+            *said = true;
+            long
+        })
+    }
+
+    /// A reading succeeded: the failures in a row are over.
+    pub const fn succeeded(&mut self) {
+        self.failing = None;
     }
 }
 
@@ -392,6 +428,37 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(keys(&third), []);
         assert!(!live.moved(10));
+    }
+
+    /// bn-2u0e: readings that fail in a row are said once, when at least
+    /// two have failed over at least [`FAILING_BLIND`]; one slow failure,
+    /// or quick failures within the bound, are not; a reading that succeeds
+    /// starts the count again.
+    #[test]
+    fn readings_that_keep_failing_are_said_once_past_the_bound() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut live = LiveDrops::default();
+        // One reading that took its whole deadline and failed: not yet.
+        assert_eq!(live.failed(at(2), at(12)), None);
+        // The second, past the bound from the first's start: said.
+        assert_eq!(live.failed(at(12), at(22)), Some(Duration::from_secs(20)));
+        // Once.
+        assert_eq!(live.failed(at(22), at(32)), None);
+        // Quick failures: said at the first past the bound, not before.
+        let mut quick = LiveDrops::default();
+        for s in [2, 4, 6, 8, 10] {
+            assert_eq!(quick.failed(at(s), at(s)), None, "at {s} s");
+        }
+        assert_eq!(quick.failed(at(12), at(12)), Some(Duration::from_secs(10)));
+        // A success between them starts again.
+        let mut again = LiveDrops::default();
+        assert_eq!(again.failed(at(2), at(8)), None);
+        again.succeeded();
+        assert_eq!(again.failed(at(10), at(12)), None);
+        assert_eq!(again.failed(at(12), at(19)), None);
+        assert_eq!(again.failed(at(19), at(20)), Some(Duration::from_secs(10)));
     }
 
     #[test]

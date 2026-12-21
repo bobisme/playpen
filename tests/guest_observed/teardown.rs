@@ -90,6 +90,28 @@ fn nft_wrapper(args: &[String]) -> ! {
             std::thread::sleep(Duration::from_secs(60));
         }
     }
+    // `load-sleep`, `load-frozen`: the ruleset load (`-f`) sleeps until
+    // killed, or blocks on the frozen filesystem (bn-2u0e).
+    if args.iter().any(|a| a == "-f") {
+        match mode {
+            Some("load-sleep") => loop {
+                std::thread::sleep(Duration::from_secs(60));
+            },
+            Some("load-frozen") => {
+                let at = lines.next().unwrap_or_default();
+                let _ = std::fs::File::create(Path::new(at).join("nft-was-here"));
+                std::process::exit(1);
+            }
+            _ => {}
+        }
+    }
+    // `sleep-counter`: every listing of the drop counter (each live
+    // reading) sleeps until killed at its deadline (bn-2u0e).
+    if mode == Some("sleep-counter") && any && args.iter().any(|a| a == "counter") {
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
     let mode = if mode == Some("frozen-all") && any {
         Some("frozen")
     } else if listing {
@@ -763,6 +785,128 @@ pub fn nft_live_readings_case() {
         Some(1),
         "an nft left running is an error of the run"
     );
+}
+
+/// bn-2u0e (NIT 5 of the bn-1wqu review): an `nft -f` that does not
+/// answer the ruleset load, first sleeping until killed, then blocked on a
+/// frozen btrfs where `SIGKILL` cannot end it. Each way the run is refused
+/// within the load's 10 s bound and before the setup's own 30 s, nothing
+/// is run, and the refusal names nft; the sleeping nft is gone, and the
+/// blocked one is said by PID as left running. At b282f3fb the setup's
+/// deadline refused the run after 30 s without naming nft, and the
+/// sleeping nft outlived playpen.
+pub fn nft_load_case() {
+    let mut failures = Vec::new();
+    for how in ["load-sleep", "load-frozen"] {
+        let name = format!("nftload-{}", how.trim_start_matches("load-"));
+        let at = guest_btrfs(&name);
+        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
+        std::fs::create_dir_all(NFT_DIR).expect("mkdir");
+        let nft = Path::new(NFT_DIR).join("nft");
+        let _ = std::fs::remove_file(&nft);
+        std::os::unix::fs::symlink(HELPER, &nft).expect("link the wrapper");
+        let flag = Path::new(NFT_DIR).join("flag");
+        let mut frozen = (how == "load-frozen").then(|| Frozen::new(&at));
+        std::fs::write(&flag, format!("{how}\n{}\n", at.display())).expect("the flag");
+        let dir = PathBuf::from(format!("/run/{name}"));
+        make_dir(&dir, OPERATOR, 0o755);
+        let rep = dir.join("report.json");
+        let out = dir.join("stdout");
+        let err = dir.join("stderr");
+        let start = Instant::now();
+        let mut c = launch_default(&nft, &[], "1", (&rep, &out, &err));
+        let code = exited_within(&mut c, HUNG);
+        let took = start.elapsed();
+        let nft_env = nft.to_str().expect("path");
+        let stuck = running(nft_env);
+        let stderr = std::fs::read_to_string(&err).unwrap_or_default();
+        let stdout = std::fs::read_to_string(&out).unwrap_or_default();
+        let _ = std::fs::remove_file(&flag);
+        show(&format!(
+            "{name}: playpen {} {} ms after the launch; nft left: {stuck:?}; stdout {stdout:?}; stderr:\n{stderr}",
+            code.map_or_else(|| "still running".to_owned(), |c| format!("exit {c}")),
+            took.as_millis()
+        ));
+        if code.is_none() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(f) = frozen.as_mut() {
+            f.thaw();
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while !running(nft_env).is_empty() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if code != Some(1) {
+            failures.push(format!("{name}: playpen exited {code:?}, not 1"));
+        }
+        if took >= Duration::from_secs(25) {
+            failures.push(format!(
+                "{name}: the refusal took {took:?}, not within the load's bound"
+            ));
+        }
+        if !stderr.contains("nothing was run") || stdout.contains("up") {
+            failures.push(format!("{name}: the command was run"));
+        }
+        if !stderr.contains("did not load the ruleset within 10 s and was killed") {
+            failures.push(format!(
+                "{name}: the refusal does not name the load: {stderr}"
+            ));
+        }
+        if how == "load-sleep" && !stuck.is_empty() {
+            failures.push(format!("{name}: nft was left running: {stuck:?}"));
+        }
+        if how == "load-frozen" {
+            let pid = stuck
+                .first()
+                .and_then(|p| p.split(' ').next())
+                .unwrap_or("none");
+            let want = format!(
+                "it was left running: PID {pid} had not ended 2000 ms after SIGKILL: it is in uninterruptible sleep (state D"
+            );
+            if stuck.len() != 1 || !stderr.contains(&want) {
+                failures.push(format!(
+                    "{name}: the nft in D is not said by PID ({stuck:?}): {stderr}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// bn-2u0e (SHOULD 1 of the bn-1wqu review, round 2): with `--on-drop
+/// stop`, an `nft` that sleeps at every live reading, killed at each
+/// listing's 10 s deadline and so never left running, must still stop the
+/// command: the readings have failed past their bound, so a drop could not
+/// be seen. The command (60 s) does not run to its end, no nft is left, and
+/// the run does not exit 0. At b282f3fb it ran its 60 s and exited 0.
+pub fn nft_every_reading_sleeps_case() {
+    let d = default_run("nftsleepall", &["--on-drop", "stop"], "60", "sleep-counter");
+    let notice = "--on-drop stop cannot see a drop, so the command is stopped";
+    assert!(
+        d.stderr.contains(notice),
+        "{notice:?} not on stderr: {}",
+        d.stderr
+    );
+    assert!(
+        d.stop_reason.starts_with(
+            "the drop counters could no longer be read (the readings have failed for "
+        ) && d
+            .stop_reason
+            .contains("did not answer a listing of the drop counter within 10 s and was killed")
+            && d.stop_reason
+                .ends_with("so a drop could not be seen (--on-drop stop)"),
+        "stop_reason {:?}",
+        d.stop_reason
+    );
+    assert!(
+        d.took < Duration::from_secs(45),
+        "the command was not stopped: playpen exited {:?} after the flag",
+        d.took
+    );
+    assert!(d.stuck.is_empty(), "nft was left running: {:?}", d.stuck);
+    assert!(d.code.is_some_and(|c| c != 0), "exit {:?}", d.code);
 }
 
 /// `playpen run --no-network ARGS --report REP -- HELPER --up SECS` under

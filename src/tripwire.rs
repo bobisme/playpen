@@ -56,6 +56,11 @@ pub struct OnDropReport {
     pub egress_cut: Option<EgressCut>,
     /// True when playpen stopped the command because the cut tripped.
     pub stopped_by_drop: bool,
+    /// No reading found the cut tripped, and the `dropped` counter could
+    /// not be read at teardown: whether a packet tripped it is not known
+    /// (bn-2u0e). Not in the report, which has `dropped_error`.
+    #[serde(skip)]
+    pub unread: bool,
 }
 
 /// The cut a dropped packet tripped.
@@ -111,6 +116,7 @@ impl OnDropReport {
             on_drop,
             egress_cut: None,
             stopped_by_drop: false,
+            unread: false,
         }
     }
 
@@ -130,6 +136,7 @@ impl OnDropReport {
         let mut report = Self::new(on_drop);
         report.stopped_by_drop = stopped;
         if !tripped {
+            report.unread = seen.drops.is_none();
             return (report, seen.refused_after_end);
         }
         let tripped_by = match (seen.drops, seen.live) {
@@ -151,14 +158,19 @@ impl OnDropReport {
 
 /// The status playpen exits with, from `code`.
 ///
-/// With `--on-drop stop`, a run whose cut tripped never exits 0. A command
-/// that exited 0 (it caught SIGTERM and exited in its grace, or ended
-/// before playpen learned of the trip) makes it 1; any other status is
-/// kept.
+/// With `--on-drop stop`, a run whose cut tripped never exits 0, nor one
+/// that cannot tell whether it did ([`OnDropReport::unread`], bn-2u0e). A
+/// command that exited 0 (it caught SIGTERM and exited in its grace, or
+/// ended before playpen learned of the trip) makes it 1; any other status
+/// is kept. With `cut` the command's status stands, tripped or not.
 #[must_use]
 pub fn exit_status(report: Option<&OnDropReport>, code: i32) -> i32 {
     match report {
-        Some(r) if r.on_drop == OnDrop::Stop && r.egress_cut.is_some() && code == 0 => 1,
+        Some(r)
+            if r.on_drop == OnDrop::Stop && (r.egress_cut.is_some() || r.unread) && code == 0 =>
+        {
+            1
+        }
         _ => code,
     }
 }
@@ -303,6 +315,43 @@ mod tests {
         let (cut, _) = OnDropReport::observe(OnDrop::Cut, false, seen);
         assert_eq!(exit_status(Some(&cut), 0), 0);
         assert_eq!(exit_status(None, 0), 0);
+    }
+
+    /// bn-2u0e: with `--on-drop stop`, a run whose `dropped` counter could
+    /// not be read at the end, and no reading found the cut tripped, cannot
+    /// tell whether it did: it never exits 0 either. With `cut`, or once a
+    /// reading or the counter says, it is as before.
+    #[test]
+    fn a_stop_that_cannot_tell_whether_it_tripped_never_exits_zero() {
+        let unread = Observed::default();
+        let (stop, after) = OnDropReport::observe(OnDrop::Stop, false, unread);
+        assert!(stop.unread && stop.egress_cut.is_none(), "{stop:?}");
+        assert_eq!(after, None);
+        assert_eq!(exit_status(Some(&stop), 0), 1);
+        assert_eq!(exit_status(Some(&stop), 3), 3);
+        let (cut, _) = OnDropReport::observe(OnDrop::Cut, false, unread);
+        assert!(cut.unread);
+        assert_eq!(exit_status(Some(&cut), 0), 0);
+        // Read, and zero: known, not tripped.
+        let zero = DropSummary::default();
+        let read = Observed {
+            drops: Some(&zero),
+            ..Observed::default()
+        };
+        let (clean, _) = OnDropReport::observe(OnDrop::Stop, false, read);
+        assert!(!clean.unread);
+        assert_eq!(exit_status(Some(&clean), 0), 0);
+        // Unread at the end, but a reading found the trip: tripped, known.
+        let live = [dest("192.0.2.9", Some(53), 1)];
+        let found = Observed {
+            live: Some(&live),
+            ..Observed::default()
+        };
+        let (tripped, _) = OnDropReport::observe(OnDrop::Stop, false, found);
+        assert!(!tripped.unread && tripped.egress_cut.is_some());
+        // Not in the report.
+        let json = serde_json::to_value(&stop).unwrap_or_default();
+        assert!(json.get("unread").is_none(), "{json}");
     }
 
     #[test]

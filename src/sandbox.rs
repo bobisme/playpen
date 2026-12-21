@@ -1558,6 +1558,9 @@ struct ParentState {
     /// Why C stopped reading the drop counters while the command runs
     /// (bn-1wqu).
     blind: Option<String>,
+    /// Why C's readings of the drop counters have kept failing past
+    /// [`live_drops::FAILING_BLIND`] (bn-2u0e).
+    failing: Option<String>,
     /// The reasons C gave that [`Events::uncounted`] has not been told yet.
     uncounted_unsaid: Option<String>,
     /// The sandbox's VSOCK mode, from C.
@@ -1602,17 +1605,8 @@ impl ParentState {
                     .split_once(' ')
                     .and_then(|(u, g)| Some((u.parse().ok()?, g.parse().ok()?)));
             }
-            "denied" => {
-                if let Ok(d) = serde_json::from_str::<live_drops::Denied>(rest) {
-                    self.denied.push(d);
-                }
-            }
-            "deniederr" => self.denied_error = Some(rest.to_owned()),
-            "tripped" if self.tripped.is_none() => {
-                let list: Vec<ruleset::DroppedDest> =
-                    serde_json::from_str(rest).unwrap_or_default();
-                self.tripped = Some(list.clone());
-                self.trip_pending = Some(list);
+            "denied" | "deniederr" | "tripped" | "blind" | "failing" => {
+                self.reading_line(word, rest);
             }
             "cut" => self.cut = Some(Ok(())),
             "cuterr" => self.cut = Some(Err(rest.to_owned())),
@@ -1658,7 +1652,6 @@ impl ParentState {
                 );
             }
             "dropserr" => self.drops = Some(Err(rest.to_owned())),
-            "blind" => self.blind = Some(rest.to_owned()),
             "left" => {
                 sayln!("playpen: {rest}");
                 self.left_running.push(rest.to_owned());
@@ -1679,6 +1672,27 @@ impl ParentState {
                 );
             }
             "contactserr" => self.contacts = Some(Err(rest.to_owned())),
+            _ => {}
+        }
+    }
+
+    /// A line of C's live readings of the drop counters.
+    fn reading_line(&mut self, word: &str, rest: &str) {
+        match word {
+            "denied" => {
+                if let Ok(d) = serde_json::from_str::<live_drops::Denied>(rest) {
+                    self.denied.push(d);
+                }
+            }
+            "deniederr" => self.denied_error = Some(rest.to_owned()),
+            "tripped" if self.tripped.is_none() => {
+                let list: Vec<ruleset::DroppedDest> =
+                    serde_json::from_str(rest).unwrap_or_default();
+                self.tripped = Some(list.clone());
+                self.trip_pending = Some(list);
+            }
+            "blind" => self.blind = Some(rest.to_owned()),
+            "failing" => self.failing = Some(rest.to_owned()),
             _ => {}
         }
     }
@@ -2177,11 +2191,18 @@ fn parent(
             }
         }
         // C can no longer read the drop counters while the command runs
-        // (bn-1wqu). With `--on-drop stop` P cannot see a drop any more,
-        // so it stops the command as at a drop rather than go on blind;
-        // otherwise it says, now, that drops are no longer reported live.
+        // (bn-1wqu), or its readings have kept failing (bn-2u0e: an nft
+        // that errs, prints garbage, or is killed at its deadline at every
+        // reading). With `--on-drop stop` P cannot see a drop any more, so
+        // it stops the command as at a drop rather than go on blind;
+        // otherwise, when C stopped reading, it says, now, that drops are
+        // no longer reported live (C reads on while its readings fail).
         if !blind_acted
-            && let Some(why) = st.blind.clone()
+            && let Some(why) = st.blind.clone().or_else(|| {
+                st.failing
+                    .clone()
+                    .filter(|_| plan.on_drop == Some(OnDrop::Stop))
+            })
             && shutdown.started.is_none()
             && st.status.is_none()
         {
@@ -3333,6 +3354,7 @@ fn watch_sandbox(
 /// so that the line stays one write; none when the listing failed. It
 /// does not matter whether C has added the element too.
 fn read_drops_live(nft: &Path, live: &mut LiveDrops, up_w: &OwnedFd) {
+    let started = Instant::now();
     let counter = list_dropped_counter(nft).and_then(|json| live_drops::parse_dropped(&json));
     let fresh = counter.clone().and_then(|packets| {
         if live.moved(packets) {
@@ -3360,13 +3382,27 @@ fn read_drops_live(nft: &Path, live: &mut LiveDrops, up_w: &OwnedFd) {
         let json = serde_json::to_string(&shown).unwrap_or_else(|_| "[]".into());
         write_line(up_w, &format!("tripped {json}"));
     }
-    if let Err(why) = fresh
-        && live.first_failure()
-    {
-        // Short enough to stay one write, and so one line, on the pipe S
-        // and I write to as well.
-        let why: String = why.chars().take(512).collect();
-        write_line(up_w, &format!("deniederr {why}"));
+    match fresh {
+        Ok(_) => live.succeeded(),
+        Err(why) => {
+            // Short enough to stay one write, and so one line, on the pipe
+            // S and I write to as well.
+            let why: String = why.chars().take(512).collect();
+            if live.first_failure() {
+                write_line(up_w, &format!("deniederr {why}"));
+            }
+            // Failing since a bound (bn-2u0e): said once, for `--on-drop
+            // stop` to act on as when a listing is left running.
+            if let Some(since) = live.failed(started, Instant::now()) {
+                write_line(
+                    up_w,
+                    &format!(
+                        "failing the readings have failed for {} s: {why}",
+                        since.as_secs()
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -3703,6 +3739,8 @@ fn keep_left(left: &[String]) {
 /// The processes in `/proc` whose process group is `pgid`, but for `pgid`
 /// itself.
 fn group_members(pgid: Pid) -> Vec<Pid> {
+    #[cfg(test)]
+    GROUP_SCANS.with(|n| n.set(n.get() + 1));
     let mut members: Vec<Pid> = fs::read_dir("/proc")
         .into_iter()
         .flatten()
@@ -3723,6 +3761,12 @@ fn group_members(pgid: Pid) -> Vec<Pid> {
         .collect();
     members.sort_unstable();
     members
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread scanned `/proc` for a group's members.
+    static GROUP_SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Waits until `end` for the process group `pgid`, already sent `SIGKILL`,
@@ -3911,9 +3955,19 @@ pub(crate) fn run_bounded(cmd: Command, deadline: Instant) -> Result<Ran, String
 }
 
 /// [`run_bounded`], keeping up to `cap` bytes of each stream.
-fn run_bounded_capped(mut cmd: Command, deadline: Instant, cap: usize) -> Result<Ran, String> {
+fn run_bounded_capped(cmd: Command, deadline: Instant, cap: usize) -> Result<Ran, String> {
+    run_bounded_input(cmd, deadline, cap, None)
+}
+
+/// [`run_bounded_capped`], with `input` as its stdin (else `/dev/null`).
+fn run_bounded_input(
+    mut cmd: Command,
+    deadline: Instant,
+    cap: usize,
+    input: Option<OwnedFd>,
+) -> Result<Ran, String> {
     use nix::sys::wait::{Id, waitid};
-    cmd.stdin(Stdio::null())
+    cmd.stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -4001,15 +4055,21 @@ fn run_bounded_capped(mut cmd: Command, deadline: Instant, cap: usize) -> Result
     }
     // The leader has exited but is not reaped: its group's ID is still its
     // own. Anything left in the group is a descendant of nft's: it is
-    // killed, and what `SIGKILL` does not end within [`REAP_WAIT`] is left
-    // and said, as a leader would be (review th-3j3al0 of cr-1m4dwt).
-    let left = left_after_exit(
+    // killed. When something still holds the output, what `SIGKILL` does
+    // not end within [`REAP_WAIT`] is left and said, as a leader would be
+    // (review th-3j3al0 of cr-1m4dwt). When the output has closed, as it
+    // has for every healthy nft, the group is killed and not looked for in
+    // `/proc`: that scan reads every process's `stat` and cost about 7 ms
+    // a call on a host of 1 000 processes (bn-2u0e). A descendant that
+    // closed its output and outlives the kill is then not said: nft does
+    // not fork, and one that does is outside what playpen defends against
+    // (plan §14.35).
+    keep_left(&end_group(
         pid,
         (&mut out_pipe, &mut err_pipe),
         (&mut stdout, &mut stderr, &mut truncated),
         cap,
-    );
-    keep_left(&left);
+    ));
     let status = child
         .wait()
         .map_err(|e| format!("cannot be waited for: {e}"))?;
@@ -4019,6 +4079,22 @@ fn run_bounded_capped(mut cmd: Command, deadline: Instant, cap: usize) -> Result
         stderr,
         truncated,
     })
+}
+
+/// For [`run_bounded`], once the leader `pid` has exited (unreaped): kills
+/// its group, and, only when its output is still open, says what is left
+/// ([`left_after_exit`]).
+fn end_group(
+    pid: Pid,
+    pipes: (&mut Option<ChildStdout>, &mut Option<ChildStderr>),
+    bufs: (&mut Vec<u8>, &mut Vec<u8>, &mut bool),
+    cap: usize,
+) -> Vec<String> {
+    if pipes.0.is_none() && pipes.1.is_none() {
+        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+        return Vec::new();
+    }
+    left_after_exit(pid, pipes, bufs, cap)
 }
 
 /// For [`run_bounded`], once the leader `pid` has exited (unreaped):
@@ -4137,27 +4213,66 @@ fn nft_command(nft: &Path) -> Command {
     cmd
 }
 
+/// Loads `text` with `nft -f -` within [`NFT_WAIT`] (bn-2u0e): past it, nft
+/// is killed with its process group, and one that `SIGKILL` does not end
+/// is left running and said ([`run_bounded`]). The ruleset is nft's stdin
+/// from a memfd, so no write of it can block on an nft that does not read.
+/// The setup's own deadline (30 s) is longer, so a load that does not
+/// answer is the error, naming nft, not the setup.
+///
+/// # Errors
+/// When nft cannot be run, refuses the ruleset, or does not answer in time.
 pub(crate) fn load_ruleset(nft: &Path, text: &str) -> Result<(), String> {
-    let mut child = nft_command(nft)
-        .args(["-f", "-"])
-        .spawn()
-        .map_err(|e| format!("cannot run {}: {e}", nft.display()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| format!("cannot send the ruleset to nft: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("nft did not finish: {e}"))?;
+    load_ruleset_within(nft, text, NFT_WAIT)
+}
+
+fn load_ruleset_within(nft: &Path, text: &str, limit: Duration) -> Result<(), String> {
+    let input = ruleset_input(text)?;
+    let mut cmd = Command::new(nft);
+    cmd.args(["-f", "-"]);
+    let out =
+        run_bounded_input(cmd, Instant::now() + limit, CAPTURE_MAX, Some(input)).map_err(|e| {
+            e.strip_prefix("did not finish in time and was killed with its process group")
+                .map_or_else(
+                    || format!("{} could not load the ruleset: {e}", nft.display()),
+                    |rest| {
+                        format!(
+                            "{} did not load the ruleset within {} s and was killed{rest}",
+                            nft.display(),
+                            limit.as_secs_f32()
+                        )
+                    },
+                )
+        })?;
     if !out.status.success() {
         return Err(format!(
             "nft refused the ruleset ({}): {}",
             out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.stderr_text()
         ));
     }
     Ok(())
+}
+
+/// A memfd holding `text`, read from its start: [`load_ruleset`]'s stdin.
+fn ruleset_input(text: &str) -> Result<OwnedFd, String> {
+    let fail = |what: &str| {
+        format!(
+            "cannot {what} the ruleset's memfd: {}",
+            std::io::Error::last_os_error()
+        )
+    };
+    // SAFETY: memfd_create takes a NUL-terminated name.
+    let fd = unsafe { libc::memfd_create(c"playpen-ruleset".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(fail("make"));
+    }
+    // SAFETY: a new descriptor this process owns.
+    let mut f = fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("cannot write the ruleset's memfd: {e}"))?;
+    std::io::Seek::rewind(&mut f).map_err(|e| format!("cannot rewind the ruleset's memfd: {e}"))?;
+    Ok(OwnedFd::from(f))
 }
 
 /// How long one `nft` listing may take (bn-1wqu). A listing takes about
@@ -7560,6 +7675,35 @@ mod tests {
     /// not block the bounded run, and the descendant is killed; one that
     /// does not end is killed with its group at the deadline; output is
     /// capped.
+    /// bn-2u0e: a bounded run whose output has closed once it exits (every
+    /// healthy nft) does not scan `/proc` for its group; one whose output a
+    /// descendant in its group still holds does, and kills that one.
+    #[test]
+    fn a_bounded_run_scans_proc_only_while_its_output_is_held() {
+        let scans = || GROUP_SCANS.with(std::cell::Cell::get);
+        let before = scans();
+        let ran = run_bounded(
+            Command::new("true"),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ran.status.success());
+        assert_eq!(scans(), before, "a run whose output closed scanned /proc");
+        let mark = test_mark("scan-held");
+        let mut held = Command::new("sh");
+        held.env(TEST_MARK, &mark)
+            .args(["-c", "sleep 32.74 & exit 0"]);
+        let ran = run_bounded(held, Instant::now() + Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(ran.status.success());
+        assert!(scans() > before, "a run whose output was held did not scan");
+        assert!(
+            marked(&mark, &["sleep", "32.74"]).is_empty(),
+            "the descendant holding the output outlived the run: {:?}",
+            marked(&mark, &["sleep", "32.74"])
+        );
+    }
+
     #[test]
     fn a_bounded_run_neither_blocks_on_a_held_pipe_nor_leaves_its_group() {
         let mark = test_mark("held-pipe");

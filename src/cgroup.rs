@@ -830,7 +830,7 @@ fn still_in(group: &Path) -> String {
     if procs.is_empty() {
         return String::new();
     }
-    let each: Vec<String> = procs
+    let each: Vec<(String, char)> = procs
         .iter()
         .map(|pid| {
             let read = |f: &str| {
@@ -848,12 +848,28 @@ fn still_in(group: &Path) -> String {
             } else {
                 format!(", waiting in {wchan}")
             };
-            format!("PID {pid} ({}, state {state}{waiting})", read("comm"))
+            (
+                format!("PID {pid} ({}, state {state}{waiting})", read("comm")),
+                state,
+            )
         })
         .collect();
+    still_text(&each)
+}
+
+/// [`still_in`]'s text from each process's description and state: what
+/// ends a task in uninterruptible sleep only when one is in state D
+/// (bn-2u0e).
+fn still_text(each: &[(String, char)]) -> String {
+    let named: Vec<&str> = each.iter().map(|(d, _)| d.as_str()).collect();
     format!(
-        ": it still holds {}; a task in uninterruptible sleep (state D) ends when that wait does; the group can be removed once it is empty, and the next observed-native launch in the same delegated cgroup removes it then",
-        each.join(", ")
+        ": it still holds {}; {}the group can be removed once it is empty, and the next observed-native launch in the same delegated cgroup removes it then",
+        named.join(", "),
+        if each.iter().any(|(_, s)| *s == 'D') {
+            "a task in uninterruptible sleep (state D) ends when that wait does; "
+        } else {
+            ""
+        }
     )
 }
 
@@ -880,6 +896,29 @@ fn remove(group: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-2u0e: what ends a task in uninterruptible sleep is said only
+    /// when one of the processes left is in state D.
+    #[test]
+    fn what_ends_a_sleeping_task_is_said_only_for_one_in_d() {
+        let d = "a task in uninterruptible sleep (state D) ends when that wait does";
+        let zombie = still_text(&[("PID 145 (playpen, state Z)".into(), 'Z')]);
+        assert!(
+            zombie.starts_with(": it still holds PID 145 (playpen, state Z); the group"),
+            "{zombie}"
+        );
+        assert!(!zombie.contains(d), "{zombie}");
+        let asleep = still_text(&[
+            ("PID 145 (playpen, state Z)".into(), 'Z'),
+            ("PID 146 (nft, state D, waiting in fsnotify)".into(), 'D'),
+        ]);
+        assert!(
+            asleep.starts_with(&format!(
+                ": it still holds PID 145 (playpen, state Z), PID 146 (nft, state D, waiting in fsnotify); {d}; the group"
+            )),
+            "{asleep}"
+        );
+    }
 
     #[test]
     fn a_cgroup_with_a_controller_on_is_not_taken_as_playpen_s_own() {
