@@ -1716,6 +1716,15 @@ mod tests {
         d
     }
 
+    /// A pipe, close-on-exec as the run's own are (`hostile.rs`): the
+    /// suite's other tests start processes while a receiver serves, and
+    /// each would hold a write end it inherited, so the receiver would not
+    /// see the stop (or the reader the loss) until that process ended
+    /// (bn-6ynb).
+    fn cloexec_pipe() -> (OwnedFd, OwnedFd) {
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe")
+    }
+
     /// A receiver serving `dir` in a thread; the closure stops it.
     struct Served {
         dir: PathBuf,
@@ -1726,7 +1735,7 @@ mod tests {
     fn start(name: &str, declared: usize, limits: Limits) -> Served {
         let dir = scratch(name);
         let listeners = Listeners::bind(&dir, None).expect("bind");
-        let (stop_r, stop_w) = nix::unistd::pipe().expect("pipe");
+        let (stop_r, stop_w) = cloexec_pipe();
         let out = dir.join("out");
         let thread = thread::spawn(move || {
             serve(
@@ -1963,8 +1972,8 @@ mod tests {
     fn start_lost(name: &str, limits: Limits) -> (Served, OwnedFd) {
         let dir = scratch(name);
         let listeners = Listeners::bind(&dir, None).expect("bind");
-        let (stop_r, stop_w) = nix::unistd::pipe().expect("pipe");
-        let (lost_r, lost_w) = nix::unistd::pipe().expect("pipe");
+        let (stop_r, stop_w) = cloexec_pipe();
+        let (lost_r, lost_w) = cloexec_pipe();
         let out = dir.join("out");
         let thread = thread::spawn(move || {
             serve(
@@ -2324,6 +2333,36 @@ mod tests {
         assert_eq!(host.len(), 6, "{failures:?}");
         assert!(host.iter().any(|f| f.contains("stdout")), "{failures:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// bn-6ynb: a process started while a receiver serves (as the suite's
+    /// other tests start theirs) does not hold back the stop. At main the
+    /// test's stop pipe was not close-on-exec, every such process kept a
+    /// write end, and the receiver saw the stop only once that process
+    /// ended: the flood test's stop then took the 2 s and more of whatever
+    /// another test had started. Here the process outlives the stop, so a
+    /// held stop cannot pass, whatever the host's load.
+    #[test]
+    fn a_process_started_while_serving_does_not_hold_back_the_stop() {
+        let served = start("stopheld", 0, Limits::PREVIEW);
+        let mut other = std::process::Command::new("sleep")
+            .arg("5")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("sleep");
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(served.finish());
+        });
+        let report = rx.recv_timeout(Duration::from_secs(20));
+        let alive = matches!(other.try_wait(), Ok(None));
+        let _ = other.kill();
+        let _ = other.wait();
+        assert!(report.is_ok(), "the stop was not seen in 20 s");
+        assert!(
+            alive,
+            "the stop was seen only once the process started meanwhile had ended"
+        );
     }
 
     #[test]
