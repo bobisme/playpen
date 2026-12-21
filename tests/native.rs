@@ -613,6 +613,69 @@ fn native_refuses_to_run_without_landlock_and_default_runs() {
     assert_eq!(text(&out.stdout), "command-ran\n");
 }
 
+/// bn-1sbp, review th-rng2tn of cr-2tm4la: when P cannot open its watch
+/// on the end of the run's first process (`PLAYPEN_TEST_REFUSE_INIT_WATCH`
+/// acts as if the open failed with `EMFILE`), the run is stopped at once and
+/// fails, naming why, under both profiles, rather than running on without a
+/// bound on that end; without the hook the same run ends 0.
+#[test]
+fn a_watch_on_the_run_s_first_process_that_cannot_be_opened_stops_the_run() {
+    require_native!();
+    let script = "echo command-ran; sleep 60; echo command-finished";
+    for profile in ["default", "native"] {
+        let start = Instant::now();
+        let out = Command::new(bin())
+            .env("PLAYPEN_TEST_REFUSE_INIT_WATCH", "1")
+            .args([
+                "run",
+                "--profile",
+                profile,
+                "--no-network",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+        let took = start.elapsed();
+        let stderr = text(&out.stderr);
+        assert_ne!(out.status.code(), Some(0), "{profile}: {stderr}");
+        assert!(
+            stderr.contains("cannot watch the run's first process")
+                && stderr.contains("Too many open files")
+                && stderr.contains("so the command is stopped"),
+            "{profile}: {stderr}"
+        );
+        assert!(
+            !text(&out.stdout).contains("command-finished"),
+            "{profile}: the command ran to its end"
+        );
+        assert!(
+            took < Duration::from_secs(30),
+            "{profile}: took {took:?}: {stderr}"
+        );
+        eprintln!(
+            "{profile}: exit {:?} in {took:?}: {}",
+            out.status.code(),
+            stderr.trim()
+        );
+        // Twin: with the watch, the same kind of run ends 0.
+        let out = run(
+            profile,
+            &["--no-network", "--", "sh", "-c", "echo command-ran"],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{profile}: {}",
+            text(&out.stderr)
+        );
+        assert_eq!(text(&out.stdout), "command-ran\n");
+    }
+}
+
 #[test]
 fn a_mapping_that_fails_stops_the_run_and_names_the_tool() {
     require_native!();

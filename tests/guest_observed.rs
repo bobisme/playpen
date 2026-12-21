@@ -196,11 +196,13 @@ const OBS: &str = "/run/obs";
 
 type Case = fn();
 
+#[path = "guest_observed/run_stuck.rs"]
+mod run_stuck;
 /// The cases, by name.
 #[path = "guest_observed/teardown.rs"]
 mod teardown;
 
-const CASES: [(&str, Case); 85] = [
+const CASES: [(&str, Case); 90] = [
     (
         "a_launcher_s_exited_threads_and_processes_never_block_its_run_s_controllers",
         vacated_setup,
@@ -538,6 +540,26 @@ const CASES: [(&str, Case); 85] = [
         "teardown_a_listing_past_its_deadline_with_an_escaped_child_in_d_counts_as_left",
         teardown::nft_escaped_child_case,
     ),
+    (
+        "run_stuck_a_default_command_in_d_costs_a_bounded_wait_and_a_report",
+        run_stuck::default_command_case,
+    ),
+    (
+        "run_stuck_a_default_child_in_d_after_the_command_exits_costs_a_bounded_wait",
+        run_stuck::default_child_case,
+    ),
+    (
+        "run_stuck_an_observed_child_in_d_after_the_command_exits_costs_a_bounded_wait",
+        run_stuck::observed_child_case,
+    ),
+    (
+        "run_stuck_a_default_command_in_d_with_no_watch_on_its_first_process_costs_a_bounded_wait",
+        run_stuck::default_command_unwatched_case,
+    ),
+    (
+        "run_stuck_a_default_command_in_d_with_the_largest_watch_delay_still_costs_a_bounded_wait",
+        run_stuck::default_command_unwatched_long_delay_case,
+    ),
 ];
 
 /// The planted services of bn-314v (see [`planted_service`]): the sensor
@@ -734,6 +756,7 @@ fn planted_service(args: &[String]) -> ! {
 
 fn main() {
     teardown::modes();
+    run_stuck::modes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--planted-service") {
         planted_service(&args);
@@ -1540,6 +1563,8 @@ impl Svc {
 struct Io {
     /// A file for standard output; a pipe the test reads otherwise.
     stdout_file: Option<PathBuf>,
+    /// A descriptor for standard output, in place of `stdout_file`.
+    stdout_fd: Option<OwnedFd>,
     /// A file for standard input, opened to read and write (the launcher
     /// grants its standard input to be read only); `/dev/null` otherwise.
     stdin_file: Option<PathBuf>,
@@ -1599,9 +1624,10 @@ fn launch_kept(config: &Path, args: &[&str], command: &[&str], io: Io, err: &Pat
         ),
         (None, None) => cmd.stdin(Stdio::null()),
     };
-    match &io.stdout_file {
-        Some(p) => cmd.stdout(std::fs::File::create(p).expect("stdout file")),
-        None => cmd.stdout(Stdio::piped()),
+    match (io.stdout_fd, &io.stdout_file) {
+        (Some(fd), _) => cmd.stdout(Stdio::from(fd)),
+        (None, Some(p)) => cmd.stdout(std::fs::File::create(p).expect("stdout file")),
+        (None, None) => cmd.stdout(Stdio::piped()),
     };
     // SAFETY: pre_exec writes one file, moves a descriptor and changes
     // credentials before exec.

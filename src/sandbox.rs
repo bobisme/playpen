@@ -1995,10 +1995,15 @@ fn parent(
     let mut stopped_blind: Option<String> = None;
     let mut blind_acted = false;
     let mut terminal_failure: Option<String> = None;
+    // P could not open its watch on I's end (bn-1sbp, review th-rng2tn).
+    let mut watch_failure: Option<String> = None;
     let mut next_recheck = watch.as_ref().map(|w| Instant::now() + w.interval);
     let mut next_beat = Instant::now();
     let mut witness: Option<Witness> = None;
     let mut witness_due = job == JobControl::CallerTerminal;
+    // I's end (bn-1sbp): a pidfd of P's own, and since when I has been
+    // exiting without ending.
+    let mut init_end = InitEnd::default();
     while !st.eof {
         let now = Instant::now();
         // W must be newer than I: see `Witness`.
@@ -2063,6 +2068,32 @@ fn parent(
             let _ = kill(st.init.unwrap_or(child), Signal::SIGKILL);
         } else if let Some(due) = shutdown.kill_at() {
             wake = wake.min(due);
+        }
+        // I is PID 1 of the run's PID namespace: the kernel ends it only
+        // once every task in that namespace has ended, and a task in
+        // uninterruptible sleep holds that, and with it S, C and P, without
+        // bound (bn-1sbp). Past ZAP_WAIT the tasks are named, left, and C
+        // is killed (S with it), so that P goes on.
+        if let Some(init) = st.init {
+            // Said now, and again as the run's error when it has ended.
+            if let Err(why) = init_end.open(init, now) {
+                sayln!("playpen: {why}");
+                tell_broker(broker, "the run's first process cannot be watched");
+                watch_failure = Some(why);
+                shutdown.request(now);
+                stop_command(st.init, child, &down_w);
+            }
+            let left = init_end.check(init, now);
+            if !left.is_empty() {
+                for why in &left {
+                    sayln!("playpen: {why}");
+                }
+                st.left_running.extend(left);
+                let _ = kill(child, Signal::SIGKILL);
+            }
+            if let Some(due) = init_end.due() {
+                wake = wake.min(due);
+            }
         }
         let ms = u16::try_from(
             wake.saturating_duration_since(Instant::now())
@@ -2304,17 +2335,28 @@ fn parent(
     st.report_uncounted(events);
     st.report_denied(events);
     events.ended(st.ended_at.unwrap_or_else(time::OffsetDateTime::now_utc));
-    let _ = waitpid(child, None);
+    if init_end.stuck {
+        // C was killed in a wait for S; it ends at once.
+        if let Err(why) = reap_within(child, REAP_WAIT) {
+            st.left_running.push(why);
+        }
+    } else {
+        let _ = waitpid(child, None);
+    }
     // C has ended, normally after S and I, or killed: either way nothing of
     // the run may outlive it. P kills I by its pidfd, as closing it would,
     // and waits until I has ended: I is PID 1 of the run's PID namespace,
     // and the kernel lets it end only once every other process of that
     // namespace is gone, so then no process of the run runs as its IDs
     // (bn-33em). Closing the pidfd after it ends I too, if it is not over.
-    if held_init
-        .take()
-        .or_else(|| killed_init.take())
-        .is_some_and(|fd| crate::hold::kill_and_wait(&fd, crate::hold::KILL_WAIT, false).is_ok())
+    // With I stuck at its end (bn-1sbp) the wait could only time out.
+    if !init_end.stuck
+        && held_init
+            .take()
+            .or_else(|| killed_init.take())
+            .is_some_and(|fd| {
+                crate::hold::kill_and_wait(&fd, crate::hold::KILL_WAIT, false).is_ok()
+            })
     {
         events.namespace_ended();
     }
@@ -2333,7 +2375,14 @@ fn parent(
         sayln!("playpen: {why}");
     }
     st.launch_result()?;
-    if let Some(error) = terminal_failure {
+    if let Some(error) = terminal_failure.or_else(|| {
+        watch_failure.map(|why| {
+            std::iter::once(why)
+                .chain(st.left_running.iter().cloned())
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+    }) {
         return Err(RunError::Failed(error));
     }
     let status = match st.status {
@@ -3573,7 +3622,33 @@ pub(crate) fn stuck(pid: Pid, wait: Duration) -> String {
         let at = format!("/proc/{pid}/task/{tid}");
         (state(&at) == Some('D')).then(|| (*tid, wchan(&at)))
     });
+    // A process whose main thread has exited (`pthread_exit`) is a zombie
+    // leader while its other threads live (review th-padv33 of
+    // cr-2tm4la): say what one of those does, or that they cannot be
+    // listed, not only the leader's state.
+    let live = tids.iter().find_map(|tid| {
+        let at = format!("/proc/{pid}/task/{tid}");
+        (i32::try_from(*tid) != Ok(pid.as_raw()))
+            .then(|| state(&at))
+            .flatten()
+            .filter(|c| !matches!(c, 'Z' | 'X'))
+            .map(|c| (*tid, c))
+    });
+    let others = fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|st| {
+            st.lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .and_then(|n| n.trim().parse::<u32>().ok())
+        })
+        .unwrap_or(1)
+        > 1;
     let doing = match (asleep, state(&format!("/proc/{pid}"))) {
+        (None, Some('Z')) if live.is_some() => {
+            let (tid, c) = live.unwrap_or_default();
+            format!("its main thread has exited; its thread {tid} is in state {c}")
+        }
+        (None, Some('Z')) if others => "its main thread has exited, and its other threads cannot be listed, so what they are waiting in is not known".to_owned(),
         (Some((tid, wchan)), _) => format!(
             "{} in uninterruptible sleep (state D{}), which no signal interrupts; it ends when that wait does",
             if i32::try_from(tid) == Ok(pid.as_raw()) {
@@ -3601,6 +3676,16 @@ fn left_note(left: &[String]) -> String {
     }
     keep_left(left);
     format!("; it was left running: {}", left.join("; "))
+}
+
+/// Keeps `why` for [`take_left_running`], without setting [`LEFT_ANY`]:
+/// what was left is not an `nft`, and does not stand in a listing's way
+/// (the DNS stub, bn-1sbp).
+pub(crate) fn note_left(why: &str) {
+    LEFT_RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(why.to_owned());
 }
 
 /// Keeps each of `left` for [`take_left_running`], and sets [`LEFT_ANY`].
@@ -4636,6 +4721,250 @@ fn bind_place(
         }
         PlaceKind::Held => Vec::new(),
     })
+}
+
+/// How long I may take to end once it has begun to exit before P names
+/// the tasks that hold it and goes on (bn-1sbp).
+const ZAP_WAIT: Duration = Duration::from_secs(5);
+
+/// P's watch on the end of I, PID 1 of the run's PID namespace (bn-1sbp).
+/// It reads I's `/proc/PID/stat` through one descriptor opened as soon as
+/// I is known, read again from its start each time: nothing that needs a
+/// new descriptor, which can fail under descriptor or memory pressure,
+/// stands between P and the bound (review th-3p1b44 of cr-2tm4la). That
+/// descriptor names I's task, never a later process given its PID. Should
+/// it not open, P cannot bound I's end by reading it, so it stops the run
+/// then, at its start, and fails it (review th-rng2tn); the path is opened
+/// at each look while the run stops, and whatever those readings say, I is
+/// taken as held once [`GRACE`] and [`ZAP_WAIT`] have passed since the
+/// failed open without a reading of its end (round 3 of th-rng2tn). A
+/// reading that fails other than by I being gone leaves the count running.
+#[derive(Default)]
+struct InitEnd {
+    stat: Option<fs::File>,
+    /// [`Self::open`] has been tried.
+    tried: bool,
+    /// When P first knew I, for the hook's delay.
+    first_seen: Option<Instant>,
+    /// When the open failed: the run is being stopped, and this bounds it.
+    failed_at: Option<Instant>,
+    /// The hook: every reading fails, as under lasting descriptor pressure.
+    refused: bool,
+    exiting_since: Option<Instant>,
+    /// I had not ended [`ZAP_WAIT`] after it began to exit.
+    stuck: bool,
+}
+
+/// What I's `/proc/PID/stat` says of its end.
+#[derive(Debug, PartialEq, Eq)]
+enum InitState {
+    /// Gone or a zombie: it has ended.
+    Ended,
+    /// Running its own code.
+    Running,
+    /// `PF_EXITING`: in the kernel's exit, which waits for the namespace.
+    Exiting,
+    /// The reading failed.
+    Unknown,
+}
+
+impl InitState {
+    /// From the text of `/proc/PID/stat`.
+    fn of(stat: &str) -> Self {
+        /// `PF_EXITING`.
+        const EXITING: u64 = 0x4;
+        // After the command name: state ppid pgrp session tty tpgid flags.
+        let Some((_, rest)) = stat.rsplit_once(") ") else {
+            return Self::Unknown;
+        };
+        let mut f = rest.split(' ');
+        let state = f.next().and_then(|s| s.chars().next());
+        let flags = f.nth(5).and_then(|s| s.parse::<u64>().ok());
+        match (state, flags) {
+            (Some('Z' | 'X'), _) => Self::Ended,
+            (Some(_), Some(flags)) if flags & EXITING != 0 => Self::Exiting,
+            (Some(_), Some(_)) => Self::Running,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// For the tests only: P acts as if opening I's `/proc/PID/stat` failed
+/// with `EMFILE`, and every later reading of it failed, so a test can see
+/// the run stopped, failed and bounded (review th-rng2tn of cr-2tm4la). A
+/// value that is a number of milliseconds delays P's first look by that
+/// long, at most [`ZAP_WAIT`] (review th-12fpil of cr-2tm4la: a delay
+/// without bound would defer the watch, and with it the bound, for ever),
+/// so a test's task can be in D by then. It only takes P's watch on I away,
+/// which stops the run.
+const REFUSE_INIT_WATCH: &str = "PLAYPEN_TEST_REFUSE_INIT_WATCH";
+
+/// The delay a [`REFUSE_INIT_WATCH`] value asks for, at most [`ZAP_WAIT`].
+fn refuse_init_watch_delay(value: &str) -> Duration {
+    value
+        .parse::<u64>()
+        .map_or(Duration::ZERO, Duration::from_millis)
+        .min(ZAP_WAIT)
+}
+
+impl InitEnd {
+    /// Opens the descriptor [`Self::read`] reads, once, the first time P
+    /// knows I. An error says why P cannot bound I's end; I already gone
+    /// is not one.
+    fn open(&mut self, init: Pid, now: Instant) -> Result<(), String> {
+        if self.tried || self.stat.is_some() {
+            return Ok(());
+        }
+        let hook = std::env::var(REFUSE_INIT_WATCH).ok();
+        if let Some(delay) = hook.as_deref().map(refuse_init_watch_delay) {
+            let first = *self.first_seen.get_or_insert(now);
+            if now.saturating_duration_since(first) < delay {
+                return Ok(());
+            }
+        }
+        self.tried = true;
+        let opened = if hook.is_some() {
+            self.refused = true;
+            Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+        } else {
+            fs::File::open(format!("/proc/{init}/stat"))
+        };
+        match opened {
+            Ok(f) => {
+                self.stat = Some(f);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => {
+                self.failed_at = Some(now);
+                Err(format!(
+                    "cannot watch the run's first process, PID {init} (/proc/{init}/stat: {e}): without it a task of the run that never ends could hold playpen without bound, so the command is stopped"
+                ))
+            }
+        }
+    }
+
+    /// When [`Self::check`] next has something to decide, for P's wait.
+    fn due(&self) -> Option<Instant> {
+        if self.stuck {
+            return None;
+        }
+        [
+            self.exiting_since.map(|t| t + ZAP_WAIT),
+            self.failed_at.map(|t| t + GRACE + ZAP_WAIT),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn read(&mut self, init: Pid) -> InitState {
+        use std::os::unix::fs::FileExt as _;
+        let path = format!("/proc/{init}/stat");
+        if self.refused {
+            return InitState::Unknown;
+        }
+        if self.stat.is_none() && self.tried {
+            self.stat = fs::File::open(&path).ok();
+        }
+        let gone = |e: &std::io::Error| {
+            e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+        };
+        let text = if let Some(f) = self.stat.as_ref() {
+            let mut buf = [0u8; 1024];
+            match f.read_at(&mut buf, 0) {
+                Ok(0) => return InitState::Ended,
+                Ok(n) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+                Err(e) if gone(&e) => return InitState::Ended,
+                Err(_) => return InitState::Unknown,
+            }
+        } else {
+            match fs::read_to_string(&path) {
+                Ok(t) => t,
+                Err(e) if gone(&e) => return InitState::Ended,
+                Err(_) => return InitState::Unknown,
+            }
+        };
+        InitState::of(&text)
+    }
+
+    /// What holds I, once it has been exiting for [`ZAP_WAIT`] without
+    /// ending; empty until then, and after it has been said once.
+    fn check(&mut self, init: Pid, now: Instant) -> Vec<String> {
+        if self.stuck {
+            return Vec::new();
+        }
+        match self.read(init) {
+            InitState::Ended => {
+                self.exiting_since = None;
+                return Vec::new();
+            }
+            InitState::Running => self.exiting_since = None,
+            InitState::Exiting => {
+                self.exiting_since.get_or_insert(now);
+            }
+            // Counted on if it was exiting: a reading that fails does not
+            // hold the bound back.
+            InitState::Unknown => {}
+        }
+        // Once the watch has failed, the run is being stopped: past its
+        // bound, I is held whatever the readings say (th-rng2tn).
+        if self.due().is_none_or(|due| now < due) {
+            return Vec::new();
+        }
+        self.stuck = true;
+        let held = descendants(init);
+        if held.is_empty() {
+            return vec![format!(
+                "the run's first process, PID {init}, had not ended {} s after {}, held by a task of its PID namespace that playpen cannot see",
+                if self.failed_at.is_some() {
+                    (GRACE + ZAP_WAIT).as_secs()
+                } else {
+                    ZAP_WAIT.as_secs()
+                },
+                if self.failed_at.is_some() {
+                    "it was stopped"
+                } else {
+                    "it began to exit"
+                }
+            )];
+        }
+        held.into_iter()
+            .map(|pid| {
+                format!(
+                    "a task of the run holds its PID namespace open and was left running: {}",
+                    stuck(pid, ZAP_WAIT)
+                )
+            })
+            .collect()
+    }
+}
+
+/// The processes below `pid`, by their parent in `/proc/PID/stat`.
+fn descendants(pid: Pid) -> Vec<Pid> {
+    let parents: Vec<(i32, i32)> = fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+        .filter_map(|n| {
+            let stat = fs::read_to_string(format!("/proc/{n}/stat")).ok()?;
+            let parent = stat.rsplit_once(") ")?.1.split(' ').nth(1)?.parse().ok()?;
+            Some((n, parent))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut next = vec![pid.as_raw()];
+    while let Some(p) = next.pop() {
+        for &(n, pp) in &parents {
+            if pp == p && !out.contains(&Pid::from_raw(n)) {
+                out.push(Pid::from_raw(n));
+                next.push(n);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
 }
 
 /// Kills every process left in the run's PID namespace and reaps them. I is
@@ -6988,6 +7317,269 @@ mod tests {
         );
         assert_eq!(ran.stdout.len(), CAPTURE_MAX);
         assert!(ran.truncated);
+    }
+
+    /// bn-1sbp, review th-3p1b44 of cr-2tm4la: what P reads of I's end.
+    /// A command name holding `) ` does not move the fields.
+    #[test]
+    fn init_state_reads_the_exit_flag_after_the_command_name() {
+        let line = |comm: &str, state: char, flags: u64| {
+            format!("7 ({comm}) {state} 1 7 7 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 99 0 0\n")
+        };
+        assert_eq!(
+            InitState::of(&line("playpen", 'S', 0x40_0000)),
+            InitState::Running
+        );
+        assert_eq!(
+            InitState::of(&line("playpen", 'S', 0x40_0044)),
+            InitState::Exiting
+        );
+        assert_eq!(
+            InitState::of(&line("a) S 1 1 1 0 -1 4", 'D', 0x40_0000)),
+            InitState::Running
+        );
+        assert_eq!(
+            InitState::of(&line("playpen", 'Z', 0x40_0044)),
+            InitState::Ended
+        );
+        assert_eq!(InitState::of("garbage"), InitState::Unknown);
+    }
+
+    /// Review th-3p1b44 of cr-2tm4la: once I's stat is open, P reads it
+    /// with no new descriptor, so a full descriptor table does not stop
+    /// the watch; and with no descriptor at all, a count that has started
+    /// still reaches the bound. Run alone: it lowers the process's
+    /// descriptor limit.
+    #[test]
+    fn the_init_watch_needs_no_new_descriptor() {
+        let out = crate::forked_tests::run_alone(
+            "sandbox::tests::init_watch_no_descriptor_alone",
+            Duration::from_secs(30),
+        );
+        assert!(out.contains("WATCH-OK"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "run alone by the_init_watch_needs_no_new_descriptor"]
+    fn init_watch_no_descriptor_alone() {
+        let set = |cur: u64, max: u64| {
+            let l = libc::rlimit {
+                rlim_cur: cur,
+                rlim_max: max,
+            };
+            // SAFETY: a plain rlimit, by reference.
+            assert_eq!(
+                unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const l) },
+                0
+            );
+        };
+        let mut child = std::process::Command::new("sleep")
+            .arg("30.81")
+            .spawn()
+            .expect("sleep");
+        let pid = Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+        let mut kept = InitEnd::default();
+        // As P does: open at its first look, then check.
+        assert_eq!(kept.open(pid, Instant::now()), Ok(()));
+        assert_eq!(kept.check(pid, Instant::now()), Vec::<String>::new());
+        assert!(kept.stat.is_some(), "the stat was not kept open");
+        let mut bare = InitEnd::default();
+        // The lowest free descriptor number: every number below it is in
+        // use (an inherited table can have gaps below its highest), so a
+        // limit of it leaves no number an open could take.
+        let lowest = {
+            let f = fs::File::open("/proc/self/stat").expect("open");
+            u64::try_from(std::os::fd::AsRawFd::as_raw_fd(&f)).expect("fd")
+        };
+        let mut old = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: as above.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut old) },
+            0
+        );
+        set(lowest, old.rlim_max);
+        let full = fs::File::open("/proc/self/stat").err();
+        let opened = InitEnd::default().open(pid, Instant::now());
+        let kept_reads = kept.read(pid);
+        let bare_reads = bare.read(pid);
+        // A count that started goes on through failed readings.
+        let start = Instant::now();
+        bare.exiting_since = Some(start);
+        let left = bare.check(pid, start + ZAP_WAIT);
+        set(old.rlim_cur, old.rlim_max);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(full.is_some(), "the descriptor table was not full");
+        let why = opened.expect_err("the watch opened with a full table");
+        assert!(
+            why.contains("cannot watch the run's first process"),
+            "{why}"
+        );
+        assert!(why.contains("so the command is stopped"), "{why}");
+        assert_eq!(kept_reads, InitState::Running);
+        assert_eq!(bare_reads, InitState::Unknown);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left[0].contains("had not ended 5 s after it began to exit"),
+            "{left:?}"
+        );
+        eprintln!("WATCH-OK {}", left[0]);
+    }
+
+    /// Review th-rng2tn of cr-2tm4la: a watch that cannot be opened is an
+    /// error the first time, never again, and I already gone is not one.
+    #[test]
+    fn the_init_watch_open_fails_once_and_a_gone_init_is_not_a_failure() {
+        let mut w = InitEnd::default();
+        assert_eq!(w.open(Pid::from_raw(i32::MAX), Instant::now()), Ok(()));
+        assert!(w.stat.is_none());
+        assert_eq!(
+            w.open(
+                Pid::from_raw(std::process::id().cast_signed()),
+                Instant::now()
+            ),
+            Ok(())
+        );
+        assert!(w.stat.is_none(), "a second open was tried");
+        let mut w = InitEnd::default();
+        assert_eq!(
+            w.open(
+                Pid::from_raw(std::process::id().cast_signed()),
+                Instant::now()
+            ),
+            Ok(())
+        );
+        assert!(w.stat.is_some());
+    }
+
+    /// Review th-12fpil of cr-2tm4la: the hook's delay is at most
+    /// `ZAP_WAIT`, so it cannot defer P's watch, and its bound, for ever.
+    #[test]
+    fn the_refuse_init_watch_delay_is_bounded() {
+        assert_eq!(refuse_init_watch_delay("1500"), Duration::from_millis(1500));
+        assert_eq!(refuse_init_watch_delay("1"), Duration::from_millis(1));
+        assert_eq!(refuse_init_watch_delay("yes"), Duration::ZERO);
+        assert_eq!(refuse_init_watch_delay("18446744073709551615"), ZAP_WAIT);
+        assert_eq!(refuse_init_watch_delay("5001"), ZAP_WAIT);
+    }
+
+    /// Round 3 of review th-rng2tn: after a failed open, with every reading
+    /// failing, I is taken as held once `GRACE` and `ZAP_WAIT` have passed, and
+    /// not before; a reading of its end still ends the watch.
+    #[test]
+    fn a_failed_watch_is_bounded_whatever_the_readings_say() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30.82")
+            .spawn()
+            .expect("sleep");
+        let init = Pid::from_raw(i32::try_from(child.id()).expect("pid"));
+        let at = Instant::now();
+        let failed = |at| InitEnd {
+            tried: true,
+            failed_at: Some(at),
+            refused: true,
+            ..InitEnd::default()
+        };
+        let mut w = failed(at);
+        assert_eq!(w.due(), Some(at + GRACE + ZAP_WAIT));
+        assert_eq!(
+            w.check(
+                init,
+                at + GRACE + ZAP_WAIT.saturating_sub(Duration::from_millis(1))
+            ),
+            Vec::<String>::new()
+        );
+        let left = w.check(init, at + GRACE + ZAP_WAIT);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(w.stuck, "{left:?}");
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left[0].contains("had not ended 8 s after it was stopped"),
+            "{left:?}"
+        );
+        assert_eq!(w.due(), None);
+        // A run whose first process has ended: nothing is left.
+        let mut gone = failed(at);
+        gone.refused = false;
+        assert_eq!(
+            gone.check(Pid::from_raw(i32::MAX), at + GRACE + ZAP_WAIT),
+            Vec::<String>::new()
+        );
+        assert!(!gone.stuck);
+    }
+
+    /// Review th-padv33 of cr-2tm4la: for a process whose main thread has
+    /// exited while another thread lives, [`stuck`] says what that thread
+    /// does, not only that the leader is a zombie. Run alone, so that the
+    /// forked child can make a thread.
+    #[test]
+    fn a_stuck_process_whose_main_thread_exited_names_its_live_thread() {
+        let out = crate::forked_tests::run_alone(
+            "sandbox::tests::stuck_main_thread_exited_alone",
+            Duration::from_secs(30),
+        );
+        assert!(out.contains("STUCK-OK"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "run alone by a_stuck_process_whose_main_thread_exited_names_its_live_thread"]
+    fn stuck_main_thread_exited_alone() {
+        // SAFETY: the child makes system calls only: a thread, and the end
+        // of its main thread.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // Raw: std's thread spawn may take a lock another thread held
+            // at the fork.
+            extern "C" fn sleeper(_: *mut libc::c_void) -> *mut libc::c_void {
+                // SAFETY: a plain sleep.
+                unsafe { libc::sleep(30) };
+                std::ptr::null_mut()
+            }
+            // SAFETY: a new thread running `sleeper`, then the main thread
+            // ends alone.
+            unsafe {
+                let mut t: libc::pthread_t = 0;
+                if libc::pthread_create(&raw mut t, std::ptr::null(), sleeper, std::ptr::null_mut())
+                    != 0
+                {
+                    libc::_exit(1);
+                }
+                libc::usleep(50_000);
+                // The `exit` system call ends this thread alone, as
+                // `pthread_exit` of a main thread does.
+                libc::syscall(libc::SYS_exit, 0);
+                libc::_exit(2);
+            }
+        }
+        let p = Pid::from_raw(pid);
+        let worker = || -> Option<String> {
+            fs::read_dir(format!("/proc/{pid}/task"))
+                .ok()?
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .find(|t| *t != pid.to_string())
+        };
+        let end = Instant::now() + Duration::from_secs(5);
+        let mut said = String::new();
+        let mut tid = None;
+        while Instant::now() < end {
+            said = stuck(p, Duration::from_millis(1));
+            tid = worker();
+            if said.contains("main thread has exited") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = nix::sys::signal::kill(p, Signal::SIGKILL);
+        let _ = waitpid(p, None);
+        let tid = tid.unwrap_or_else(|| panic!("no worker thread listed; stuck said {said:?}"));
+        let want = format!("its main thread has exited; its thread {tid} is in state S");
+        assert!(said.contains(&want), "{want:?} not in {said:?}");
+        eprintln!("STUCK-OK {said}");
     }
 
     /// One at a time: the tests that read what [`run_bounded`] left share

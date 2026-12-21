@@ -234,7 +234,7 @@ fn running(argv0: &str) -> Vec<String> {
 
 /// A plain run in the delegated cgroup as the last launcher left it: what
 /// it left must not stop the next launch.
-fn next_launch(s: &Setup, name: &str) -> (i32, String) {
+pub fn next_launch(s: &Setup, name: &str) -> (i32, String) {
     let rep = s.op().join(format!("{name}.json"));
     let err = s.dir.join(format!("{name}.stderr"));
     let mut c = launch_kept(
@@ -284,7 +284,7 @@ fn launch_broker(s: &Setup, files: &BrokerFiles, rep: &Path, err: &Path) -> Chil
 /// cgroup) still holds `pid`, left by the last launcher. It must not use
 /// the delegated cgroup, must say why, naming the group and the PID, and
 /// must leave the group as it was. What it got wrong.
-fn launch_while_left(s: &Setup, name: &str, group: &str, pid: &str) -> Vec<String> {
+pub fn launch_while_left(s: &Setup, name: &str, group: &str, pid: &str) -> Vec<String> {
     let (code, err) = next_launch(s, name);
     show(&format!(
         "{name}: a launch while {group} holds PID {pid}: exit {code}: {err}"

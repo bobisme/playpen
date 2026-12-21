@@ -31,7 +31,6 @@ use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::prctl;
 use nix::sys::signal::{Signal, kill};
 use nix::sys::stat::Mode;
-use nix::sys::wait::waitpid;
 use nix::unistd::{ForkResult, Gid, Pid, Uid, getpid, pipe2, read};
 use serde::{Deserialize, Serialize};
 
@@ -709,7 +708,15 @@ impl Stub {
         if line.is_err() {
             let _ = kill(self.pid, Signal::SIGKILL);
         }
-        while waitpid(self.pid, None) == Err(Errno::EINTR) {}
+        // Bounded (bn-1sbp): a stub that has sent its record has nothing
+        // left to do, and one that `SIGKILL` does not end within
+        // REAP_WAIT (in uninterruptible sleep) is left running and said.
+        if crate::sandbox::reap_within(self.pid, crate::sandbox::REAP_WAIT).is_err() {
+            let _ = kill(self.pid, Signal::SIGKILL);
+            if let Err(why) = crate::sandbox::reap_within(self.pid, crate::sandbox::REAP_WAIT) {
+                crate::sandbox::note_left(&format!("the DNS stub was left running: {why}"));
+            }
+        }
         self.reaped = true;
         let line = line?;
         serde_json::from_str::<Lookups>(&line)
@@ -768,7 +775,9 @@ impl Drop for Stub {
             return;
         }
         let _ = kill(self.pid, Signal::SIGKILL);
-        while waitpid(self.pid, None) == Err(Errno::EINTR) {}
+        if let Err(why) = crate::sandbox::reap_within(self.pid, crate::sandbox::REAP_WAIT) {
+            crate::sandbox::note_left(&format!("the DNS stub was left running: {why}"));
+        }
     }
 }
 
