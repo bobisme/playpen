@@ -436,12 +436,24 @@ const FDINFO_HEAD: u64 = 4096;
 /// different places: a line skipped at a break in one read is seldom at
 /// a break in all (bn-2grs: beside 16 threads taking and dropping locks,
 /// a held lock was missing from all of 3 reads of one size up to 11 times
-/// in 1 500, and from all of these 5 in none of 4 500).
+/// in 1 500, and from all of these 5 in none of 4 500). The kernel gives
+/// at most about a page per `read` whatever the buffer, so only the sizes
+/// under a page move the breaks, and a larger buffer does not make fewer
+/// reads: a whole read beside 200 000 locks took 2 849 to 2 897 `read`s
+/// and 28 to 73 s at 4 KiB, 8 KiB, 64 KiB and 1 MiB alike, against 0.03
+/// to 0.1 s beside 22 000 (bn-1svo).
 const LOCKS_READS: [usize; 5] = [8192, 1531, 2753, 907, 3301];
 
-/// The bytes of `/proc/locks` each of those reads takes at most (some
-/// 16 000 locks), line by line.
-const LOCKS_HEAD: u64 = 1 << 20;
+/// The bytes of `/proc/locks` each of those reads takes at most, line by
+/// line. A bound on a read's work besides its deadline, not the deadline,
+/// and not memory: a read keeps only its buffer, one line and the lines on
+/// `want` ([`flocks_in`]). A line is about 58 bytes (a host with 22 000
+/// locks listed 1 277 649 bytes in 22 207 lines), so 16 MiB is some
+/// 290 000 locks. At 1 MiB (some 18 000) no read of that host reached its
+/// end, and a holder listed after the first MiB was not named (bn-1svo,
+/// bn-185b). A read that reaches the cap, or its deadline, is not whole
+/// ([`Holders::unchecked`]).
+pub(crate) const LOCKS_HEAD: u64 = 16 << 20;
 
 /// The processes holding a `flock` on `dir`.
 ///
@@ -464,17 +476,69 @@ const LOCKS_HEAD: u64 = 1 << 20;
 /// bytes each are joined, one per PID and kind that the walk did not
 /// already name. The whole takes [`HOLDERS_BUDGET`] and a read's last
 /// line at most; what is not reached by then is not named.
+///
+/// When neither the walk covered every process nor a read of `/proc/locks`
+/// was whole (read to its end, by its deadline and within [`LOCKS_HEAD`],
+/// and joined), a holder may be missing, and [`Holders::unchecked`] says
+/// how many processes were not checked, and whether `/proc` may not have
+/// listed them all ([`listing_is_whole`]) (bn-1svo).
 #[must_use]
-pub fn lock_holders(dir: &File) -> Vec<(u32, bool)> {
+pub fn lock_holders(dir: &File) -> Holders {
     lock_holders_by(dir, std::time::Instant::now() + HOLDERS_BUDGET)
+}
+
+/// What [`lock_holders`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Holders {
+    /// Each holder found: its PID and whether its lock is exclusive,
+    /// sorted.
+    pub found: Vec<(u32, bool)>,
+    /// When the search stopped short (its time, [`HOLDERS_BUDGET`], ran
+    /// out, or [`LOCKS_HEAD`] was reached) with processes not checked:
+    /// which. A holder among them is not in `found`.
+    pub unchecked: Option<Unchecked>,
+}
+
+/// The processes a search that stopped short did not check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unchecked {
+    /// Those `/proc` listed that the walk did not cover.
+    pub processes: usize,
+    /// Whether `/proc` may not have listed every process (an error reading
+    /// it, PIDs it hides, or a `/proc` that is not the host's), so others,
+    /// not counted, were not checked either.
+    pub unlisted: bool,
+}
+
+/// What a search found not checked, from how many processes `/proc`
+/// listed, how many of them the walk covered, whether that listing was
+/// whole, whether a read of `/proc/locks` was, and whether `/proc` is the
+/// host's ([`proc_is_the_hosts`]): nothing when it is and a read was whole,
+/// or the walk covered a whole listing. A `/proc` of a child PID namespace
+/// lists, in its directories and in `/proc/locks` alike, only that
+/// namespace's processes, so no search through it is whole (review
+/// th-3412oj).
+pub(crate) fn unchecked_of(
+    listed: usize,
+    covered: usize,
+    listing_whole: bool,
+    read_whole: bool,
+    hosts_proc: bool,
+) -> Option<Unchecked> {
+    let processes = listed.saturating_sub(covered);
+    let whole = hosts_proc && (read_whole || (listing_whole && processes == 0));
+    (!whole).then_some(Unchecked {
+        processes,
+        unlisted: !(listing_whole && hosts_proc),
+    })
 }
 
 /// [`lock_holders`], done by `deadline`: the `fdinfo` walk stops at three
 /// quarters of the time left, the reads of `/proc/locks` at `deadline`.
-pub(crate) fn lock_holders_by(dir: &File, deadline: std::time::Instant) -> Vec<(u32, bool)> {
+pub(crate) fn lock_holders_by(dir: &File, deadline: std::time::Instant) -> Holders {
     let start = std::time::Instant::now();
     let Ok(m) = dir.metadata() else {
-        return Vec::new();
+        return Holders::default();
     };
     let want = format!(
         "{:02x}:{:02x}:{}",
@@ -488,66 +552,173 @@ pub(crate) fn lock_holders_by(dir: &File, deadline: std::time::Instant) -> Vec<(
     );
     let mut found = walk.found;
     let named: HashSet<(u32, bool)> = found.iter().copied().collect();
+    let (others, whole) = holders_by_locks(
+        || File::open("/proc/locks").ok(),
+        &want,
+        LOCKS_HEAD,
+        &walk.covered,
+        &named,
+        deadline,
+    );
+    found.extend(others);
+    found.sort_unstable();
+    Holders {
+        found,
+        unchecked: unchecked_of(
+            walk.listed,
+            walk.covered.len(),
+            walk.listing_whole && !proc_hides_any(),
+            whole,
+            proc_is_the_hosts(),
+        ),
+    }
+}
+
+/// Whether `/proc` may hide processes from its listing
+/// ([`proc_hides_pids`]); so when `mountinfo` cannot be read.
+fn proc_hides_any() -> bool {
+    std::fs::read_to_string("/proc/self/mountinfo").map_or(true, |m| proc_hides_pids(&m))
+}
+
+/// Whether `/proc` is the initial PID namespace's, which lists every
+/// process and every lock: this process is in that namespace
+/// ([`is_the_initial_pid_namespace`]) and in no namespace below the
+/// `/proc`'s own ([`in_a_child_pid_namespace`]). Not when either cannot be
+/// read.
+fn proc_is_the_hosts() -> bool {
+    let initial = std::fs::read_link("/proc/self/ns/pid")
+        .is_ok_and(|l| l.to_str().is_some_and(is_the_initial_pid_namespace));
+    let nested =
+        std::fs::read_to_string("/proc/self/status").map_or(true, |s| in_a_child_pid_namespace(&s));
+    initial && !nested
+}
+
+/// Whether `link` (the target of `/proc/self/ns/pid`) is the initial PID
+/// namespace: the kernel gives it the fixed inode `PROC_PID_INIT_INO`
+/// (`0xEFFFFFFC`), and every other namespace another.
+pub(crate) fn is_the_initial_pid_namespace(link: &str) -> bool {
+    link == "pid:[4026531836]"
+}
+
+/// Whether the `proc` mounted at `/proc` (the last such line of
+/// `mountinfo`, the one on top) may hide processes from a listing: its
+/// `hidepid` is `invisible` (2) or `ptraceable` (4). `noaccess` (1) lists
+/// every process and refuses its files, so the walk counts them as not
+/// covered. True when no `proc` is mounted at `/proc`.
+pub(crate) fn proc_hides_pids(mountinfo: &str) -> bool {
+    let Some(supers) = mountinfo
+        .lines()
+        .filter_map(|l| {
+            let (mine, theirs) = l.split_once(" - ")?;
+            let point = mine.split(' ').nth(4)?;
+            let mut t = theirs.split(' ');
+            (point == "/proc" && t.next()? == "proc").then(|| t.nth(1).unwrap_or(""))
+        })
+        .next_back()
+    else {
+        return true;
+    };
+    supers.split(',').any(|o| {
+        o.strip_prefix("hidepid=")
+            .is_some_and(|v| !matches!(v, "0" | "off" | "1" | "noaccess"))
+    })
+}
+
+/// Whether `status` (`/proc/self/status`) says this process is in a PID
+/// namespace below the one of the `/proc` it was read from, which then
+/// lists other processes than this one's namespace: `NSpid` has a PID per
+/// level from the `/proc`'s namespace down. True when there is no `NSpid`
+/// line.
+pub(crate) fn in_a_child_pid_namespace(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("NSpid:"))
+        .is_none_or(|p| p.split_whitespace().count() != 1)
+}
+
+/// The holders of `want` that the reads of `/proc/locks` (one per
+/// [`LOCKS_READS`] size, each opened by `open` and of at most `cap` bytes)
+/// list and the walk neither `covered` nor `named`, by `deadline`; and
+/// whether one of those reads was whole: read to its end and every line of
+/// it joined. A read cut by `cap` or the deadline is not whole, however
+/// few of its lines there were to join (bn-1svo).
+pub(crate) fn holders_by_locks<R: io::Read>(
+    mut open: impl FnMut() -> Option<R>,
+    want: &str,
+    cap: u64,
+    covered: &HashSet<u32>,
+    named: &HashSet<(u32, bool)>,
+    deadline: std::time::Instant,
+) -> (HashSet<(u32, bool)>, bool) {
     let mut others = HashSet::new();
+    let mut whole = false;
     for size in LOCKS_READS {
         if std::time::Instant::now() >= deadline {
             break;
         }
-        let Ok(locks) = File::open("/proc/locks") else {
+        let Some(locks) = open() else {
             break;
         };
-        let lines = flocks_in(
+        let (lines, read_whole) = flocks_in(
             io::BufReader::with_capacity(size, locks),
-            &want,
-            LOCKS_HEAD,
+            want,
+            cap,
             deadline,
         );
-        join_uncovered(&lines, &walk.covered, &named, &mut others, deadline);
+        let joined = join_uncovered(&lines, covered, named, &mut others, deadline);
+        whole |= read_whole && joined;
     }
-    found.extend(others);
-    found.sort_unstable();
-    found
+    (others, whole)
 }
 
 /// Adds to `others` each of `lines` (holders from `/proc/locks`) whose PID
 /// the walk did not cover and that `named` (what the walk named) does not
 /// hold, stopping at `deadline`; `others` keeps one per PID and kind.
+/// Whether every line was joined.
 pub(crate) fn join_uncovered(
     lines: &[(u32, bool)],
     covered: &HashSet<u32>,
     named: &HashSet<(u32, bool)>,
     others: &mut HashSet<(u32, bool)>,
     deadline: std::time::Instant,
-) {
+) -> bool {
     for h in lines {
         if std::time::Instant::now() >= deadline {
-            break;
+            return false;
         }
         if !covered.contains(&h.0) && !named.contains(h) {
             others.insert(*h);
         }
     }
+    true
 }
 
 /// The `flock`s on `want` among the lines of `locks` (the text of
-/// `/proc/locks`), reading at most `cap` bytes and stopping at `deadline`.
+/// `/proc/locks`), reading at most `cap` bytes and stopping at `deadline`,
+/// and whether it read to the end (not stopped by `cap`, the deadline or
+/// an error). Streamed: each line is matched as it is read into one reused
+/// buffer, and only the matches are kept, so `cap` bounds the bytes read,
+/// not what is held.
 pub(crate) fn flocks_in(
     locks: impl io::BufRead,
     want: &str,
     cap: u64,
     deadline: std::time::Instant,
-) -> Vec<(u32, bool)> {
+) -> (Vec<(u32, bool)>, bool) {
     let mut locks = locks.take(cap);
     let mut line = String::new();
     let mut out = Vec::new();
     while std::time::Instant::now() < deadline {
         line.clear();
         match locks.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+            // The end, unless it is the cap's: a text of exactly `cap`
+            // bytes is taken as cut.
+            Ok(0) => return (out, locks.limit() > 0),
+            Err(_) => break,
             Ok(_) => out.extend(flock_of(&line, want)),
         }
     }
-    out
+    (out, false)
 }
 
 /// The holder and kind of `line`'s lock, if it is a `flock` on `want`
@@ -555,6 +726,11 @@ pub(crate) fn flocks_in(
 /// `lock:` of one of `fdinfo`'s: `N: FLOCK ADVISORY WRITE PID MAJ:MIN:INO 0
 /// EOF`; a waiter's line has `->` after the number.
 fn flock_of(line: &str, want: &str) -> Option<(u32, bool)> {
+    // Most lines are other files' locks: no parse for a line without
+    // `want` in it.
+    if !line.contains(want) {
+        return None;
+    }
     let f: Vec<&str> = line.split_whitespace().collect();
     (f.len() >= 6 && f[1] == "FLOCK" && f[5] == want)
         .then(|| f[4].parse().ok().map(|pid| (pid, f[3] == "WRITE")))
@@ -568,6 +744,27 @@ pub(crate) struct FdinfoWalk {
     pub found: Vec<(u32, bool)>,
     /// The processes whose every descriptor was read.
     pub covered: HashSet<u32>,
+    /// How many processes `/proc` listed, this one with them: those not
+    /// in `covered` were not checked.
+    pub listed: usize,
+    /// Whether `/proc` was read without error, every entry of it.
+    pub listing_whole: bool,
+}
+
+/// The PIDs among `entries` (the names in `/proc`), and whether every
+/// entry was read: an entry that was an error makes the listing not whole.
+pub(crate) fn pids_listed(
+    entries: impl Iterator<Item = io::Result<std::ffi::OsString>>,
+) -> (Vec<i32>, bool) {
+    let mut whole = true;
+    let mut pids = Vec::new();
+    for e in entries {
+        match e {
+            Ok(n) => pids.extend(n.to_str().and_then(|n| n.parse::<i32>().ok())),
+            Err(_) => whole = false,
+        }
+    }
+    (pids, whole)
 }
 
 /// The `flock`s on `want` (`MAJ:MIN:INO`) in the `fdinfo` of every
@@ -592,12 +789,14 @@ pub(crate) fn holders_by_fdinfo(want: &str, deadline: std::time::Instant) -> Fdi
     let mut locks: Vec<(u32, bool, i32, i32)> = Vec::new();
     let mut covered = HashSet::new();
     let me = i32::try_from(std::process::id()).unwrap_or(0);
-    let others = std::fs::read_dir("/proc").into_iter().flatten().flatten();
-    let pids = std::iter::once(me).chain(
-        others
-            .filter_map(|p| p.file_name().to_str().and_then(|n| n.parse::<i32>().ok()))
-            .filter(|p| *p != me),
+    let (others, listing_whole) = std::fs::read_dir("/proc").map_or_else(
+        |_| (Vec::new(), false),
+        |d| pids_listed(d.map(|e| e.map(|e| e.file_name()))),
     );
+    let pids: Vec<i32> = std::iter::once(me)
+        .chain(others.into_iter().filter(|p| *p != me))
+        .collect();
+    let listed = pids.len();
     'procs: for pid in pids {
         if std::time::Instant::now() >= deadline {
             break;
@@ -639,6 +838,8 @@ pub(crate) fn holders_by_fdinfo(want: &str, deadline: std::time::Instant) -> Fdi
     FdinfoWalk {
         found: locks.into_iter().map(|(h, x, _, _)| (h, x)).collect(),
         covered,
+        listed,
+        listing_whole,
     }
 }
 
@@ -662,10 +863,38 @@ fn same_open_file(p1: i32, fd1: i32, p2: i32, fd2: i32) -> bool {
     !matches!(r, 1..=3)
 }
 
-/// Names the holders of a lock for a message: each PID with its command
-/// line (when it can be read) and the kind of its lock.
+/// Names the holders of a lock for a message.
+///
+/// Each PID with its command line (when it can be read) and the kind of
+/// its lock; and, when the search stopped short, that it did and how many
+/// processes it did not check, so an empty or partial list does not read
+/// as a whole one (bn-1svo).
 #[must_use]
-pub fn describe_holders(holders: &[(u32, bool)]) -> String {
+pub fn describe_holders(holders: &Holders) -> String {
+    let named = name_holders(&holders.found);
+    let Some(u) = holders.unchecked else {
+        return named;
+    };
+    let what = if holders.found.is_empty() {
+        "the holder"
+    } else {
+        "other holders"
+    };
+    let unlisted = "processes /proc may not have listed";
+    let not = match (u.processes, u.unlisted) {
+        (0, _) => format!("{unlisted} were not checked"),
+        (1, false) => "1 process was not checked".into(),
+        (n, false) => format!("{n} processes were not checked"),
+        (n, true) => format!(
+            "{n} process{} not checked, nor {unlisted}",
+            if n == 1 { " was" } else { "es were" }
+        ),
+    };
+    format!("{named} (the search for {what} stopped short: {not})")
+}
+
+/// [`describe_holders`]'s list, or "another process" when it is empty.
+fn name_holders(holders: &[(u32, bool)]) -> String {
     if holders.is_empty() {
         return "another process".into();
     }

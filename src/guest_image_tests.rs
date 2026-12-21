@@ -458,14 +458,14 @@ fn the_holders_of_a_lock_are_named() {
     installed(&t);
     let open = || std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
     let probe = open();
-    assert_eq!(lock_holders(&probe), vec![]);
-    assert_eq!(describe_holders(&[]), "another process");
+    assert_eq!(lock_holders(&probe).found, vec![]);
+    assert_eq!(describe_holders(&Holders::default()), "another process");
     let first = open();
     first.try_lock_shared().unwrap_or_else(|e| panic!("{e}"));
     let second = open();
     second.try_lock_shared().unwrap_or_else(|e| panic!("{e}"));
     let me = std::process::id();
-    assert_eq!(lock_holders(&probe), vec![(me, false), (me, false)]);
+    assert_eq!(lock_holders(&probe).found, vec![(me, false), (me, false)]);
     let d = describe_holders(&lock_holders(&probe));
     assert!(d.starts_with(&format!("PID {me} (")), "{d}");
     // Unlocked, not only closed: a child another test thread forks keeps
@@ -475,7 +475,46 @@ fn the_holders_of_a_lock_are_named() {
     unlock(second);
     let excl = open();
     excl.try_lock().unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(lock_holders(&probe), vec![(me, true)]);
+    assert_eq!(lock_holders(&probe).found, vec![(me, true)]);
+}
+
+/// bn-1svo: a search that stopped short says so and how many processes it
+/// did not check, and whether /proc may not have listed them all, beside
+/// what it named or in place of it, so neither an empty nor a partial list
+/// reads as a whole one.
+#[test]
+fn a_search_that_stopped_short_says_so() {
+    let short = |found: Vec<(u32, bool)>, processes, unlisted| Holders {
+        found,
+        unchecked: Some(Unchecked {
+            processes,
+            unlisted,
+        }),
+    };
+    assert_eq!(
+        describe_holders(&short(vec![], 893, false)),
+        "another process (the search for the holder stopped short: 893 processes were not checked)"
+    );
+    assert_eq!(
+        describe_holders(&short(vec![], 0, true)),
+        "another process (the search for the holder stopped short: processes /proc may not have listed were not checked)"
+    );
+    assert_eq!(
+        describe_holders(&short(vec![], 2, true)),
+        "another process (the search for the holder stopped short: 2 processes were not checked, nor processes /proc may not have listed)"
+    );
+    let me = std::process::id();
+    let d = describe_holders(&short(vec![(me, true)], 1, false));
+    assert!(d.starts_with(&format!("PID {me} (")), "{d}");
+    assert!(
+        d.ends_with("(the search for other holders stopped short: 1 process was not checked)"),
+        "{d}"
+    );
+    let whole = Holders {
+        found: vec![(me, true)],
+        unchecked: None,
+    };
+    assert!(!describe_holders(&whole).contains("stopped short"));
 }
 
 /// bn-2grs: the holder of a lock is named, once, however many other locks
@@ -530,7 +569,7 @@ fn the_holder_of_a_lock_is_named_once_while_other_locks_come_and_go() {
     let me = std::process::id();
     let tries = 100;
     let wrong: Vec<_> = (0..tries)
-        .map(|_| lock_holders(&probe))
+        .map(|_| lock_holders(&probe).found)
         .filter(|h| *h != [(me, true)])
         .collect();
     stop.store(true, Ordering::Relaxed);
@@ -608,10 +647,13 @@ fn a_holder_this_process_may_not_inspect_is_named_beside_one_it_may_alone() {
     // is the subject of other tests, and one of them (4 000 locks) may run
     // beside this one and leave too little of it for this test's
     // /proc/locks reads.
-    let named = lock_holders_by(
+    let holders = lock_holders_by(
         &probe,
         std::time::Instant::now() + std::time::Duration::from_secs(30),
     );
+    // Given the time, a read of /proc/locks is whole: nothing unchecked.
+    assert_eq!(holders.unchecked, None, "{holders:?}");
+    let named = holders.found;
     drop(go_w);
     let status = crate::forked_tests::wait_bounded(child, std::time::Duration::from_secs(10));
     assert_eq!((n, b[0]), (1, 0), "the child did not take its lock");
@@ -647,7 +689,7 @@ fn the_fdinfo_walk_stops_at_its_deadline() {
     );
     let spent = holders_by_fdinfo(&want, std::time::Instant::now());
     assert!(
-        spent.found.is_empty() && spent.covered.is_empty(),
+        spent.found.is_empty() && spent.covered.is_empty() && spent.listed > 0,
         "{spent:?}"
     );
     let ample = holders_by_fdinfo(
@@ -669,14 +711,32 @@ fn a_read_of_proc_locks_stops_at_its_cap_and_its_deadline() {
     let text = other.repeat(1000) + ours;
     let late = Instant::now() + Duration::from_secs(60);
     let cap = u64::try_from(text.len()).unwrap_or(0);
+    // Whole only when read to its end: a text of exactly the cap is taken
+    // as cut (bn-1svo).
+    assert_eq!(
+        flocks_in(text.as_bytes(), "00:22:33", cap + 1, late),
+        (vec![(8, true)], true)
+    );
     assert_eq!(
         flocks_in(text.as_bytes(), "00:22:33", cap, late),
-        [(8, true)]
+        (vec![(8, true)], false)
     );
-    assert_eq!(flocks_in(text.as_bytes(), "00:22:33", cap - 10, late), []);
     assert_eq!(
-        flocks_in(text.as_bytes(), "00:22:33", cap, Instant::now()),
-        []
+        flocks_in(text.as_bytes(), "00:22:33", cap - 10, late),
+        (vec![], false)
+    );
+    assert_eq!(
+        flocks_in(text.as_bytes(), "00:22:33", cap + 1, Instant::now()),
+        (vec![], false)
+    );
+    // bn-1svo, bn-185b: a host with 22 000 locks lists some 1.3 MB (the
+    // kernel's lines are longer than these); a holder listed past the
+    // first MiB is read, and the read is whole.
+    let host = other.repeat(30_000) + ours;
+    assert!(host.len() > 1 << 20);
+    assert_eq!(
+        flocks_in(host.as_bytes(), "00:22:33", LOCKS_HEAD, late),
+        (vec![(8, true)], true)
     );
 }
 
@@ -744,19 +804,325 @@ fn the_holders_are_named_by_the_deadline_beside_many_other_locks_alone() {
     let probe = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
     let spent = lock_holders_by(&probe, Instant::now());
     let start = Instant::now();
-    let named = lock_holders(&probe);
+    let named = lock_holders(&probe).found;
     let took = start.elapsed();
     drop(go_w);
     let status = crate::forked_tests::wait_bounded(child, Duration::from_secs(30));
     println!("named {named:?} in {took:?} beside {MANY} locks");
     assert_eq!((n, b[0]), (1, 0), "the child did not take its locks");
-    assert_eq!(spent, []);
+    // A spent deadline names no one, and says that it checked nothing.
+    assert_eq!(spent.found, []);
+    assert!(
+        spent.unchecked.is_some_and(|u| u.processes > 0),
+        "{spent:?}"
+    );
     assert_eq!(named, [(std::process::id(), true)]);
     assert!(took < HOLDERS_BUDGET + Duration::from_secs(2), "{took:?}");
     assert!(
         matches!(status, Ok(nix::sys::wait::WaitStatus::Exited(_, 0))),
         "{status:?}"
     );
+}
+
+/// bn-1svo review: a walk that covered every process `/proc` listed is
+/// whole only when that listing was; a listing that may have left some out,
+/// beside a read of /proc/locks that was cut, is said to be unchecked
+/// (th-3gd5u1).
+#[test]
+fn an_incomplete_listing_is_not_taken_as_whole() {
+    let u = |processes, unlisted| {
+        Some(Unchecked {
+            processes,
+            unlisted,
+        })
+    };
+    // (listed, covered, listing whole, a read whole, the host's /proc)
+    assert_eq!(unchecked_of(900, 900, true, false, true), None);
+    assert_eq!(unchecked_of(900, 900, false, false, true), u(0, true));
+    assert_eq!(unchecked_of(900, 200, true, false, true), u(700, false));
+    assert_eq!(unchecked_of(900, 200, false, false, true), u(700, true));
+    assert_eq!(unchecked_of(900, 200, false, true, true), None);
+    assert_eq!(unchecked_of(900, 900, false, true, true), None);
+    // A /proc that is not the host's is never whole, even read to its end
+    // and walked through (th-3412oj).
+    assert_eq!(unchecked_of(3, 3, true, true, false), u(0, true));
+    assert_eq!(unchecked_of(3, 3, true, false, false), u(0, true));
+    assert_eq!(unchecked_of(3, 1, true, true, false), u(2, true));
+    // An entry of /proc that could not be read makes the listing not whole.
+    let ok = |n: &str| Ok(std::ffi::OsString::from(n));
+    let listed = pids_listed([ok("1"), ok("self"), ok("42")].into_iter());
+    assert_eq!(listed, (vec![1, 42], true));
+    let broken = pids_listed([ok("1"), Err(io::Error::other("gone")), ok("42")].into_iter());
+    assert_eq!(broken, (vec![1, 42], false));
+}
+
+/// bn-1svo review (th-3gd5u1): in a child PID namespace `/proc` (the
+/// host's, here) does not list what the search would need to know it
+/// whole, so a search that stopped short says processes may be unlisted.
+/// Run in a new user and PID namespace by `unshare`.
+#[test]
+fn a_search_in_a_child_pid_namespace_says_some_may_be_unlisted() {
+    use std::time::{Duration, Instant};
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let mut child = std::process::Command::new("unshare")
+        .args(["--user", "--pid", "--fork"])
+        .arg(exe)
+        .args([
+            "--exact",
+            "guest_image::tests::a_search_in_a_child_pid_namespace_says_some_may_be_unlisted_inside",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    let end = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the test under unshare did not end within 60 s");
+            }
+        }
+    };
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("{text}");
+    assert!(status.success(), "{status}\n{text}");
+    assert!(text.contains("test result: ok. 1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "run under unshare --user --pid --fork by a_search_in_a_child_pid_namespace_says_some_may_be_unlisted"]
+fn a_search_in_a_child_pid_namespace_says_some_may_be_unlisted_inside() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        in_a_child_pid_namespace(&status),
+        "not in a child PID namespace: {}",
+        status
+            .lines()
+            .find(|l| l.starts_with("NSpid"))
+            .unwrap_or("no NSpid")
+    );
+    // Any file will do for a spent search; not a TestDir, which is named
+    // by PID, and every such test is PID 1 in its namespace.
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let probe = std::fs::File::open(exe).unwrap_or_else(|e| panic!("{e}"));
+    let spent = lock_holders_by(&probe, std::time::Instant::now());
+    println!("a spent search in a child PID namespace: {spent:?}");
+    assert!(
+        spent
+            .unchecked
+            .is_some_and(|u| u.unlisted && u.processes > 0),
+        "{spent:?}"
+    );
+}
+
+/// bn-1svo review (th-3412oj): in a child PID namespace with its own
+/// `/proc`, a holder outside it is in neither its directories nor its
+/// `/proc/locks`, so a search there, given all the time it needs, names no
+/// one, and says processes may not have been listed. The holder is this
+/// test, with a shared lock on the test binary; the search runs under
+/// `unshare --user --map-root-user --pid --fork --mount --mount-proc`.
+#[test]
+fn a_search_through_a_child_namespaces_proc_misses_an_outside_holder_and_says_so() {
+    use std::time::{Duration, Instant};
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let held = std::fs::File::open(&exe).unwrap_or_else(|e| panic!("{e}"));
+    held.lock_shared().unwrap_or_else(|e| panic!("{e}"));
+    let mut child = std::process::Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--mount",
+            "--mount-proc",
+        ])
+        .arg(&exe)
+        .args([
+            "--exact",
+            "guest_image::tests::a_search_through_a_child_namespaces_proc_misses_an_outside_holder_and_says_so_inside",
+            "--include-ignored",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    let end = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the test under unshare did not end within 90 s");
+            }
+        }
+    };
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    unlock(held);
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("{text}");
+    assert!(status.success(), "{status}\n{text}");
+    assert!(text.contains("test result: ok. 1 passed"), "{text}");
+}
+
+#[test]
+#[ignore = "run under unshare with its own /proc by a_search_through_a_child_namespaces_proc_misses_an_outside_holder_and_says_so"]
+fn a_search_through_a_child_namespaces_proc_misses_an_outside_holder_and_says_so_inside() {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_else(|e| panic!("{e}"));
+    let ns = std::fs::read_link("/proc/self/ns/pid").unwrap_or_else(|e| panic!("{e}"));
+    // Its own /proc: one NSpid, and not the initial namespace.
+    assert!(
+        !in_a_child_pid_namespace(&status)
+            && !ns.to_str().is_some_and(is_the_initial_pid_namespace),
+        "not a child namespace with its own /proc: {ns:?}"
+    );
+    let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+    let probe = std::fs::File::open(exe).unwrap_or_else(|e| panic!("{e}"));
+    // The outside holder's lock is there to be refused...
+    assert!(
+        probe.try_lock().is_err(),
+        "the outside holder's lock was not seen by flock"
+    );
+    // ...but, given the time, the search cannot name it.
+    let holders = lock_holders_by(
+        &probe,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    println!("a whole search through a child namespace's /proc: {holders:?}");
+    assert_eq!(holders.found, [], "{holders:?}");
+    assert!(holders.unchecked.is_some_and(|u| u.unlisted), "{holders:?}");
+    assert!(
+        describe_holders(&holders).contains("processes /proc may not have listed"),
+        "{}",
+        describe_holders(&holders)
+    );
+}
+
+/// bn-1svo review: /proc hides PIDs under `hidepid=invisible` or
+/// `ptraceable` (2, 4), not `noaccess` or none; the mount on top counts,
+/// and none at /proc is taken as hiding. A second `NSpid` is a child PID
+/// namespace, and no `NSpid` line is taken as one.
+#[test]
+fn a_proc_that_may_hide_processes_is_seen() {
+    let at =
+        |supers: &str| format!("51 42 0:26 / /proc rw,nosuid shared:11 - proc proc {supers}\n");
+    let root = "42 1 259:4 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw\n";
+    assert!(!proc_hides_pids(&(root.to_owned() + &at("rw"))));
+    for shown in [
+        "rw,hidepid=0",
+        "rw,hidepid=off",
+        "rw,hidepid=1",
+        "rw,hidepid=noaccess",
+    ] {
+        assert!(!proc_hides_pids(&at(shown)), "{shown}");
+    }
+    for hidden in [
+        "rw,hidepid=2",
+        "rw,hidepid=invisible",
+        "rw,hidepid=4",
+        "rw,hidepid=ptraceable",
+        "rw,gid=5,hidepid=invisible",
+    ] {
+        assert!(proc_hides_pids(&at(hidden)), "{hidden}");
+    }
+    assert!(proc_hides_pids(&(at("rw") + &at("rw,hidepid=invisible"))));
+    assert!(!proc_hides_pids(&(at("rw,hidepid=invisible") + &at("rw"))));
+    assert!(proc_hides_pids(root));
+    let tmp = "60 42 0:30 / /proc rw - tmpfs tmpfs rw\n";
+    assert!(proc_hides_pids(tmp));
+    assert!(is_the_initial_pid_namespace("pid:[4026531836]"));
+    assert!(!is_the_initial_pid_namespace("pid:[4026533547]"));
+    assert!(!in_a_child_pid_namespace("Name:\tx\nNSpid:\t2258913\n"));
+    assert!(in_a_child_pid_namespace("Name:\tx\nNSpid:\t2258913\t7\n"));
+    assert!(in_a_child_pid_namespace("Name:\tx\n"));
+}
+
+/// bn-1svo: only a `flock` on exactly `want` is taken, the lines that
+/// merely hold its text (a longer inode, a POSIX lock, a PID like it) too.
+#[test]
+fn only_a_flock_on_the_inode_itself_is_taken() {
+    use std::time::{Duration, Instant};
+    let text = "1: FLOCK  ADVISORY  WRITE 9 00:22:330 0 EOF\n\
+                2: FLOCK  ADVISORY  WRITE 9 100:22:33 0 EOF\n\
+                3: POSIX  ADVISORY  WRITE 9 00:22:33 0 EOF\n\
+                4: FLOCK  ADVISORY  READ  9 00:22:3 0 EOF\n\
+                5: FLOCK  ADVISORY  READ  7 00:22:33 0 EOF\n\
+                6: -> FLOCK  ADVISORY  WRITE 9 00:22:33 0 EOF\n\
+                00:22:33: FLOCK  ADVISORY  WRITE 6 00:22:34 0 EOF\n";
+    let late = Instant::now() + Duration::from_secs(60);
+    assert_eq!(
+        flocks_in(text.as_bytes(), "00:22:33", LOCKS_HEAD, late),
+        (vec![(7, false)], true)
+    );
+}
+
+/// bn-1svo: the reads of `/proc/locks` are whole only when one reached its
+/// end; one cut by its cap or its deadline is not, even with every line it
+/// did read joined, and what it read is still joined.
+#[test]
+fn a_cut_read_of_proc_locks_is_not_whole() {
+    use std::collections::HashSet;
+    use std::time::{Duration, Instant};
+    let other = "1: FLOCK  ADVISORY  READ  7 00:22:9 0 EOF\n";
+    let ours = "2: FLOCK  ADVISORY  WRITE 8 00:22:33 0 EOF\n";
+    let text = ours.to_owned() + &other.repeat(1000) + ours;
+    let len = u64::try_from(text.len()).unwrap_or(0);
+    let late = Instant::now() + Duration::from_secs(60);
+    let covered: HashSet<u32> = HashSet::new();
+    let named: HashSet<(u32, bool)> = HashSet::new();
+    let open = || Some(text.as_bytes());
+    let mut opened = 0;
+    let (all, whole) = holders_by_locks(
+        || {
+            opened += 1;
+            Some(text.as_bytes())
+        },
+        "00:22:33",
+        len + 1,
+        &covered,
+        &named,
+        late,
+    );
+    assert_eq!((all, whole), ([(8, true)].into(), true));
+    assert_eq!(opened, LOCKS_READS.len(), "each size is read");
+    // Cut by the cap after the first line of ours: joined, not whole.
+    let (cut, whole) = holders_by_locks(open, "00:22:33", len / 2, &covered, &named, late);
+    assert_eq!((cut, whole), ([(8, true)].into(), false));
+    // Cut by the deadline before any line: nothing to join, still not whole.
+    let (spent, whole) =
+        holders_by_locks(open, "00:22:33", len + 1, &covered, &named, Instant::now());
+    assert_eq!((spent, whole), (HashSet::new(), false));
+    // Not opened: not whole.
+    let (shut, whole) = holders_by_locks(
+        || None::<&[u8]>,
+        "00:22:33",
+        len + 1,
+        &covered,
+        &named,
+        late,
+    );
+    assert_eq!((shut, whole), (HashSet::new(), false));
 }
 
 /// bn-2grs review 3: joining `/proc/locks` holders keeps one per PID and
@@ -772,11 +1138,17 @@ fn joining_proc_locks_holders_stops_at_the_deadline() {
     let covered: HashSet<u32> = [10, 11].into();
     let named: HashSet<(u32, bool)> = [(12, true)].into();
     let mut spent = HashSet::new();
-    join_uncovered(&lines, &covered, &named, &mut spent, Instant::now());
+    assert!(!join_uncovered(
+        &lines,
+        &covered,
+        &named,
+        &mut spent,
+        Instant::now()
+    ));
     assert!(spent.is_empty(), "{}", spent.len());
     let mut all = HashSet::new();
     let late = Instant::now() + Duration::from_secs(60);
-    join_uncovered(&lines, &covered, &named, &mut all, late);
+    assert!(join_uncovered(&lines, &covered, &named, &mut all, late));
     // 50 000 PIDs, each with one kind (PID 10 + r takes r's parity), less
     // the two covered and the one named.
     assert_eq!(all.len(), 50_000 - 3);
@@ -845,13 +1217,34 @@ fn many_locks_of_one_hidden_holder_are_named_once_within_the_budget_alone() {
     let n = nix::unistd::read(&ready_r, &mut b).unwrap_or_else(|e| panic!("{e}"));
     let probe = std::fs::File::open(t.guest()).unwrap_or_else(|e| panic!("{e}"));
     let start = Instant::now();
-    let named = lock_holders(&probe);
+    let holders = lock_holders(&probe);
     let took = start.elapsed();
     drop(go_w);
     let status = crate::forked_tests::wait_bounded(child, Duration::from_secs(30));
-    println!("named {named:?} in {took:?} beside {MANY} locks of one hidden holder");
+    let named = &holders.found;
+    println!(
+        "named {named:?} in {took:?} beside {MANY} locks of one hidden holder; unchecked {:?}",
+        holders.unchecked
+    );
     assert_eq!((n, b[0]), (1, 0), "the child did not take its locks");
-    assert_eq!(named, [(child.as_raw().unsigned_abs(), false)]);
+    // bn-1svo, bn-185b: named; or, on a host whose other locks and
+    // processes take the whole budget, not named, but then the search says
+    // it stopped short, and it did run out of its time. Never no one, said
+    // as if the search were whole.
+    if named.is_empty() {
+        assert!(
+            holders
+                .unchecked
+                .is_some_and(|u| u.processes > 0 || u.unlisted),
+            "named no one and did not say the search stopped short: {holders:?}"
+        );
+        assert!(
+            took >= HOLDERS_BUDGET,
+            "said it stopped short after {took:?}, within its budget"
+        );
+    } else {
+        assert_eq!(*named, [(child.as_raw().unsigned_abs(), false)]);
+    }
     assert!(took < HOLDERS_BUDGET + Duration::from_secs(2), "{took:?}");
     assert!(
         matches!(status, Ok(nix::sys::wait::WaitStatus::Exited(_, 0))),
