@@ -762,9 +762,11 @@ fn run_suite(
             let mut put_back = Vec::new();
             if let Some(cg) = cgroup {
                 if super::pending::populated(&cg) {
+                    // Each named before it is ended (bn-2plb).
                     put_back.push(format!(
-                        "ended what the suite's process left running in {}",
-                        cg.display()
+                        "ended what the suite's process left running in {}: {}",
+                        cg.display(),
+                        super::pending::tasks_in(&cg).join(", ")
                     ));
                 }
                 if let Err(e) = super::pending::end_cgroup(&cg) {

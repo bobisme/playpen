@@ -98,7 +98,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 46] = [
+const CASES: [(&str, Case); 47] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -116,6 +116,10 @@ const CASES: [(&str, Case); 46] = [
         another_playpen,
     ),
     ("plant_a_case_left_out_fails_its_row", left_out),
+    (
+        "plant_what_a_case_leaves_running_is_named_and_ended",
+        left_running,
+    ),
     (
         "plant_ignored_and_failed_cases_fail_their_rows",
         ignored_and_failed,
@@ -756,6 +760,78 @@ fn left_out() {
     assert_eq!(code, 1);
     assert_eq!(case_status(&v, gone), ["not_run"]);
     assert_ne!(row(&v, "FAMILY-file-content")["status"], "passed");
+}
+
+/// bn-2plb: what the suite's process leaves running in its cgroup is
+/// named, process by process (PID, comm, state, wchan), ended, and fails
+/// the case. The suite's process for `content_write_…` runs the case,
+/// then leaves a bash waiting on a pipe (with its coprocess) and exits
+/// once both are there. Their state is not asserted: one may be running
+/// still when qualify looks.
+fn left_running() {
+    // Written by the process left running once its coprocess runs; the
+    // suite's process exits only after it is there, so both are there.
+    const READY: &str = "/run/bn-2plb-left-running.ready";
+    let case = "content_write_to_a_held_read_only_file_is_a_violation";
+    let dir = wrapper(
+        "left-running",
+        &[case],
+        &format!(
+            "\"$SUITE\" \"$@\"; rc=$?\nif [ \"$case\" = {case} ]; then rm -f {READY}; /usr/bin/bash -c 'coproc {{ read -r _; }}; : > {READY}; read -r _ <&${{COPROC[0]}}' </dev/null >/dev/null 2>&1 & while [ ! -e {READY} ]; do :; done; fi\nexit $rc"
+        ),
+    );
+    let (code, v) = qualify(BIN, &dir);
+    assert_eq!(code, 1);
+    assert_eq!(case_status(&v, case), ["failed"]);
+    let detail = row(&v, "FAMILY-file-content")["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["test"] == case)
+        .and_then(|r| r["detail"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let said = detail
+        .split(
+            "ended what the suite's process left running in /sys/fs/cgroup/observed-qualify.suite-",
+        )
+        .nth(1)
+        .and_then(|t| t.split_once(": "))
+        .map_or_else(
+            || panic!("qualify did not say what was left running: {detail}"),
+            |(_, named)| {
+                named
+                    .split([';', '\n'])
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned()
+            },
+        );
+    show(&format!("named: {said}"));
+    let named: Vec<&str> = said.split(", ").collect();
+    assert!(
+        named.len() == 2
+            && named.iter().all(|n| {
+                let mut w = n.split(' ');
+                w.next() == Some("pid")
+                    && w.next().is_some_and(|p| p.parse::<u32>().is_ok())
+                    && w.next() == Some("[bash]")
+                    && w.next() == Some("state")
+                    && w.next().is_some_and(|st| st.len() == 1)
+                    && w.next() == Some("wchan")
+                    && w.next().is_some_and(|c| !c.is_empty() && c != "?")
+            }),
+        "the two bash processes left, each named with its state and wchan: {said}"
+    );
+    let _ = std::fs::remove_file(READY);
+    // Ended: nothing of the suite's is left.
+    let left: Vec<String> = std::fs::read_dir("/sys/fs/cgroup")
+        .expect("/sys/fs/cgroup")
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("observed-qualify.suite-"))
+        .collect();
+    assert!(left.is_empty(), "the suite's cgroup was left: {left:?}");
 }
 
 fn ignored_and_failed() {

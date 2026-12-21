@@ -1966,6 +1966,239 @@ pub fn populated(dir: &Path) -> bool {
         .is_ok_and(|ev| ev.lines().any(|l| l == "populated 1"))
 }
 
+/// How far [`tasks_in`] looks before it stops short: it runs before the
+/// cgroup is ended, so it must not hold that up (review cr-1qa4hk
+/// th-28z8hd).
+#[derive(Clone, Copy)]
+struct TaskBound {
+    /// Processes named at most.
+    named: usize,
+    /// Cgroups below the top looked into at most, and how deep.
+    cgroups: usize,
+    depth: usize,
+    /// Bytes of one `cgroup.procs` read at most.
+    procs_bytes: u64,
+    /// Time spent at most.
+    time: Duration,
+}
+
+const TASK_BOUND: TaskBound = TaskBound {
+    named: 32,
+    cgroups: 64,
+    depth: 8,
+    procs_bytes: 64 * 1024,
+    time: Duration::from_millis(500),
+};
+
+/// Every process in the cgroup `dir` and below, each named (bn-2plb).
+///
+/// Its PID, its `comm`, its state and where it waits (`/proc/PID/stat`'s
+/// state and `/proc/PID/wchan`), and the cgroup below `dir` it is in, if
+/// any; so that what the suite's process left running can be told apart.
+/// A process gone between the list and its read is said to be gone; a
+/// cgroup that holds a task but lists no process (one exiting) is said.
+/// Bounded ([`TASK_BOUND`]): past a limit it stops and says so, and what
+/// it could not read is said, never left out unsaid.
+#[must_use]
+pub fn tasks_in(dir: &Path) -> Vec<String> {
+    tasks_in_bounded(dir, TASK_BOUND)
+}
+
+fn tasks_in_bounded(dir: &Path, bound: TaskBound) -> Vec<String> {
+    let mut walk = TaskWalk {
+        top: dir,
+        bound,
+        end: Instant::now() + bound.time,
+        named: 0,
+        cgroups: 0,
+        short: None,
+        out: Vec::new(),
+    };
+    walk.below(dir, 0);
+    let mut out = walk.out;
+    if let Some(why) = walk.short {
+        out.push(format!("and maybe more: the listing stopped short ({why})"));
+    } else if out.is_empty() && populated(dir) {
+        out.push("no process listed, while it reads populated (a task exiting?)".to_owned());
+    }
+    out
+}
+
+struct TaskWalk<'a> {
+    top: &'a Path,
+    bound: TaskBound,
+    end: Instant,
+    named: usize,
+    cgroups: usize,
+    short: Option<String>,
+    out: Vec<String>,
+}
+
+impl TaskWalk<'_> {
+    /// Whether to go on; when not, why is kept (the first reason only).
+    fn go_on(&mut self) -> bool {
+        if self.short.is_none() && Instant::now() >= self.end {
+            self.short = Some(format!("after {} ms", self.bound.time.as_millis()));
+        }
+        self.short.is_none()
+    }
+
+    fn stop(&mut self, why: String) {
+        if self.short.is_none() {
+            self.short = Some(why);
+        }
+    }
+
+    fn below(&mut self, dir: &Path, depth: usize) {
+        use std::io::Read as _;
+        if !self.go_on() {
+            return;
+        }
+        let at = dir
+            .strip_prefix(self.top)
+            .ok()
+            .filter(|r| !r.as_os_str().is_empty())
+            .map_or_else(String::new, |r| {
+                format!(" in {}", shown(r.as_os_str().as_encoded_bytes()))
+            });
+        let mut procs = Vec::new();
+        let read = std::fs::File::open(dir.join("cgroup.procs"))
+            .and_then(|f| f.take(self.bound.procs_bytes + 1).read_to_end(&mut procs));
+        if let Err(e) = read {
+            self.out
+                .push(format!("cgroup{at}: its processes cannot be read ({e})"));
+        }
+        // Past its bound, the whole lines read are named, then it stops.
+        let cut = if procs.len() as u64 > self.bound.procs_bytes {
+            procs.truncate(usize::try_from(self.bound.procs_bytes).unwrap_or(usize::MAX));
+            // The last line may be cut: only whole lines are read.
+            let whole = procs.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            procs.truncate(whole);
+            Some(format!(
+                "cgroup{at} lists more than {} bytes of processes",
+                self.bound.procs_bytes
+            ))
+        } else {
+            None
+        };
+        let pids = procs
+            .split(|&b| b == b'\n')
+            .filter_map(|l| std::str::from_utf8(l).ok()?.trim().parse::<u32>().ok());
+        for pid in pids {
+            if self.named >= self.bound.named {
+                self.stop(format!("{} processes named", self.bound.named));
+                return;
+            }
+            if !self.go_on() {
+                return;
+            }
+            self.named += 1;
+            self.out.push(format!("pid {pid} {}{at}", task_said(pid)));
+        }
+        if let Some(why) = cut {
+            self.stop(why);
+            return;
+        }
+        // What cannot be read below is said, not taken for nothing there
+        // (review cr-1qa4hk th-3nr343).
+        let mut subs: Vec<PathBuf> = Vec::new();
+        match std::fs::read_dir(dir) {
+            Err(e) => self.out.push(format!(
+                "cgroup{at}: the cgroups below it cannot be read ({e})"
+            )),
+            Ok(entries) => {
+                for e in entries {
+                    if subs.len() > self.bound.cgroups {
+                        break;
+                    }
+                    match e.and_then(|e| e.file_type().map(|t| (e, t))) {
+                        Ok((e, t)) if t.is_dir() => subs.push(e.path()),
+                        Ok(_) => {}
+                        Err(e) => self.out.push(format!(
+                            "cgroup{at}: a cgroup below it cannot be read ({e})"
+                        )),
+                    }
+                }
+            }
+        }
+        subs.sort();
+        if !subs.is_empty() && depth >= self.bound.depth {
+            self.stop(format!("cgroups more than {} deep", self.bound.depth));
+            return;
+        }
+        for d in subs {
+            if self.cgroups >= self.bound.cgroups {
+                self.stop(format!("{} cgroups looked into", self.bound.cgroups));
+                return;
+            }
+            self.cgroups += 1;
+            self.below(&d, depth + 1);
+            if self.short.is_some() {
+                return;
+            }
+        }
+    }
+}
+
+/// `b`, a name a process or cgroup chose, shown on one line and
+/// unambiguously among the delimiters of the listing and of the message it
+/// is put in: decoded lossily, and kept plain only when printable ASCII or
+/// a space and none of `\\`, `,`, `;`, `[` and `]`; any other character
+/// (a control one, a delimiter, any not ASCII) written as `\\u{..}`; so
+/// that no name can cut the listing short or pass for another entry or
+/// another message (review cr-1qa4hk th-hiuk6g, th-ryv087).
+fn shown(b: &[u8]) -> String {
+    String::from_utf8_lossy(b)
+        .chars()
+        .flat_map(|c| {
+            let escaped =
+                !(c.is_ascii_graphic() || c == ' ') || matches!(c, '\\' | ',' | ';' | '[' | ']');
+            let mut e = c.escape_unicode();
+            let mut plain = Some(c);
+            std::iter::from_fn(move || if escaped { e.next() } else { plain.take() })
+        })
+        .collect()
+}
+
+/// `[comm] state S wchan W` of the process `pid`, or that it is gone, or
+/// why it cannot be read. `stat` is read as bytes: a `comm` may hold any
+/// byte but NUL, shown lossily (review cr-1qa4hk th-14dw4s).
+fn task_said(pid: u32) -> String {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(b) => b,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            return "(gone)".to_owned();
+        }
+        Err(e) => return format!("(its stat cannot be read: {e})"),
+    };
+    // comm is between the first '(' and the last ')'; the state follows.
+    let open = stat.iter().position(|&b| b == b'(');
+    let close = stat.iter().rposition(|&b| b == b')');
+    let comm = match (open, close) {
+        (Some(a), Some(b)) if a < b => shown(&stat[a + 1..b]),
+        _ => "?".to_owned(),
+    };
+    let state = close
+        .and_then(|b| {
+            stat[b + 1..]
+                .split(u8::is_ascii_whitespace)
+                .find(|w| !w.is_empty())
+        })
+        .map_or_else(
+            || "?".to_owned(),
+            |w| String::from_utf8_lossy(w).into_owned(),
+        );
+    let wchan = std::fs::read(format!("/proc/{pid}/wchan"))
+        .map(|w| shown(w.trim_ascii()))
+        .ok()
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "?".to_owned());
+    format!("[{comm}] state {state} wchan {wchan}")
+}
+
 /// Ends every process in the cgroup `dir` and below, and removes them.
 ///
 /// # Errors
@@ -2403,6 +2636,227 @@ mod tests {
                 .is_err_and(|e| e.contains("changed between its check and its read")),
             "{:?}",
             r.map(|r| r.map(|r| r.pid))
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-2plb: what is left in a cgroup is named, process by process,
+    /// with the cgroup below it is in; one gone is said to be.
+    #[test]
+    fn what_is_left_in_a_cgroup_is_named() {
+        let d = std::env::temp_dir().join(format!("playpen-tasks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("run")).expect("mkdir");
+        let me = std::process::id();
+        std::fs::write(d.join("cgroup.procs"), format!("{me}\n")).expect("procs");
+        // A PID above pid_max is never a process.
+        std::fs::write(d.join("run").join("cgroup.procs"), "4194305\n").expect("procs");
+        let said = tasks_in(&d);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(
+            said[0].starts_with(&format!("pid {me} ["))
+                && said[0].contains("] state ")
+                && said[0].contains(" wchan ")
+                && !said[0].contains(" in "),
+            "{said:?}"
+        );
+        assert_eq!(said[1], "pid 4194305 (gone) in run", "{said:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1qa4hk th-28z8hd: the listing stops short at each of its
+    /// limits and says so, so that the cgroup's end is not held up.
+    #[test]
+    fn what_is_left_is_named_within_bounds() {
+        let d = std::env::temp_dir().join(format!("playpen-tasks-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        // 5 PIDs here; 3 cgroups below, each 1 PID; one nested 3 deep.
+        std::fs::create_dir_all(d.join("a/b/c")).expect("mkdir");
+        std::fs::create_dir_all(d.join("x")).expect("mkdir");
+        let gone = 4_194_305_u32;
+        let pids = |n: u32| {
+            (0..n)
+                .map(|i| (gone + i).to_string() + "\n")
+                .collect::<String>()
+        };
+        std::fs::write(d.join("cgroup.procs"), pids(5)).expect("procs");
+        for c in ["a", "a/b", "a/b/c", "x"] {
+            std::fs::write(d.join(c).join("cgroup.procs"), pids(1)).expect("procs");
+        }
+        let wide = TaskBound {
+            named: 100,
+            cgroups: 100,
+            depth: 100,
+            procs_bytes: 1 << 20,
+            time: Duration::from_secs(60),
+        };
+        let all = tasks_in_bounded(&d, wide);
+        assert_eq!(all.len(), 9, "all named, nothing said short: {all:?}");
+        let cases = [
+            (TaskBound { named: 3, ..wide }, 3, "3 processes named"),
+            (TaskBound { cgroups: 2, ..wide }, 7, "2 cgroups looked into"),
+            (
+                TaskBound { depth: 1, ..wide },
+                6,
+                "cgroups more than 1 deep",
+            ),
+            (
+                TaskBound {
+                    procs_bytes: 17,
+                    ..wide
+                },
+                2,
+                "lists more than 17 bytes",
+            ),
+            (
+                TaskBound {
+                    time: Duration::ZERO,
+                    ..wide
+                },
+                0,
+                "after 0 ms",
+            ),
+        ];
+        for (bound, n, why) in cases {
+            let said = tasks_in_bounded(&d, bound);
+            let (last, named) = said.split_last().expect("something said");
+            assert!(
+                named.iter().filter(|l| l.starts_with("pid ")).count() == n
+                    && last.starts_with("and maybe more: the listing stopped short (")
+                    && last.contains(why),
+                "{why}: {said:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1qa4hk th-14dw4s: a live process whose comm is not UTF-8
+    /// is named, its comm shown lossily, never said to be gone.
+    #[test]
+    fn a_process_whose_name_is_not_utf8_is_named() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-tasks-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        // comm is the name the program was run by: a link named so.
+        let link = d.join(std::ffi::OsStr::from_bytes(b"bad-\xff-name"));
+        std::os::unix::fs::symlink("/usr/bin/sleep", &link).expect("the link");
+        let mut child = std::process::Command::new(&link)
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let pid = child.id();
+        // Until its exec is done, it is still this test's comm.
+        let end = Instant::now() + Duration::from_secs(10);
+        while !std::fs::read(format!("/proc/{pid}/stat"))
+            .is_ok_and(|s| s.windows(4).any(|w| w == b"bad-"))
+        {
+            assert!(Instant::now() < end, "the child did not exec");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(d.join("cgroup.procs"), format!("{pid}\n")).expect("procs");
+        let said = tasks_in(&d);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with(&format!("pid {pid} [bad-\\u{{fffd}}-name] state ")),
+            "{said:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1qa4hk th-hiuk6g: a name with a newline, a comma or
+    /// brackets (a process's or a cgroup's) is escaped: the listing stays
+    /// one line, each entry its own, the next one not hidden.
+    #[test]
+    fn a_name_cannot_cut_or_forge_the_listing() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-tasks-forge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        // 15 bytes: all of it is the comm.
+        let name = b"ev\n, pid 1 [x]";
+        let link = d.join(std::ffi::OsStr::from_bytes(name));
+        std::os::unix::fs::symlink("/usr/bin/sleep", &link).expect("the link");
+        let mut evil = std::process::Command::new(&link)
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let mut plain = std::process::Command::new("/usr/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep");
+        let end = Instant::now() + Duration::from_secs(10);
+        for (pid, what) in [(evil.id(), &b"(ev"[..]), (plain.id(), &b"(sleep)"[..])] {
+            while !std::fs::read(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.windows(what.len()).any(|w| w == what))
+            {
+                assert!(Instant::now() < end, "the child did not exec");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Review cr-1qa4hk th-ryv087: "; " joins the messages it is put in.
+        let sub = d.join(std::ffi::OsStr::from_bytes(b"c\n, [y]; could not end x"));
+        std::fs::create_dir(&sub).expect("a cgroup named so");
+        std::fs::write(d.join("cgroup.procs"), format!("{}\n", evil.id())).expect("procs");
+        std::fs::write(sub.join("cgroup.procs"), format!("{}\n", plain.id())).expect("procs");
+        let said = tasks_in(&d);
+        for c in [&mut evil, &mut plain] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let joined = said.join(", ");
+        assert!(
+            said.len() == 2
+                && !joined.contains(['\n', '\r'])
+                && joined.split(", ").count() == 2
+                && joined.matches('[').count() == 2
+                && said[0].starts_with(&format!(
+                    "pid {} [ev\\u{{a}}\\u{{2c}} pid 1 \\u{{5b}}x\\u{{5d}}] state ",
+                    evil.id()
+                ))
+                && said[1].starts_with(&format!("pid {} [sleep] state ", plain.id()))
+                && !joined.contains(';')
+                && said[1].ends_with(" in c\\u{a}\\u{2c} \\u{5b}y\\u{5d}\\u{3b} could not end x"),
+            "{said:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1qa4hk th-3nr343: cgroups below that cannot be read are
+    /// said, not taken for none (as a user other than root, whom the mode
+    /// does not stop).
+    #[test]
+    fn what_cannot_be_read_below_is_said() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipped: root reads a directory of mode 0000");
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("playpen-tasks-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("shut")).expect("mkdir");
+        std::fs::write(d.join("cgroup.procs"), "").expect("procs");
+        // The top: its files can be opened, but its list not read.
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o300)).expect("chmod");
+        let top = tasks_in(&d);
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(d.join("shut"), std::fs::Permissions::from_mode(0o000))
+            .expect("chmod");
+        let below = tasks_in(&d);
+        std::fs::set_permissions(d.join("shut"), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod");
+        assert!(
+            top.len() == 1 && top[0].starts_with("cgroup: the cgroups below it cannot be read ("),
+            "{top:?}"
+        );
+        assert!(
+            below.iter().any(|l| l.starts_with("cgroup in shut: its processes cannot be read ("))
+                && below
+                    .iter()
+                    .any(|l| l.starts_with("cgroup in shut: the cgroups below it cannot be read (")),
+            "{below:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
