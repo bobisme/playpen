@@ -98,7 +98,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 47] = [
+const CASES: [(&str, Case); 51] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -260,6 +260,22 @@ const CASES: [(&str, Case); 47] = [
     (
         "plant_a_restore_leaves_the_socket_of_a_unit_not_settled",
         a_restore_leaves_the_socket_of_a_unit_not_settled,
+    ),
+    (
+        "plant_a_lost_state_directory_is_not_nothing_to_do",
+        lost_state_dir,
+    ),
+    (
+        "plant_a_lost_state_directory_with_only_the_unit_down_is_not_nothing_to_do",
+        lost_state_dir_unit_down,
+    ),
+    (
+        "plant_a_clean_host_s_restore_is_nothing_to_do",
+        clean_host_restore,
+    ),
+    (
+        "plant_a_cgroup_view_below_the_root_is_not_a_clean_host",
+        cgroup_view_below_root,
     ),
     (
         "plant_an_entry_at_the_record_that_is_not_root_s_file_is_refused",
@@ -832,6 +848,330 @@ fn left_running() {
         .filter(|n| n.starts_with("observed-qualify.suite-"))
         .collect();
     assert!(left.is_empty(), "the suite's cgroup was left: {left:?}");
+}
+
+/// `qualify --restore` (JSON) run in a mount namespace of its own whose
+/// `/sys/fs/cgroup` shows a child cgroup: `system.slice` bound there, or
+/// (`cgroupns`) a cgroup2 mount made in a cgroup namespace of its own,
+/// rooted at the test's cgroup. Its code, what it said and its record; an
+/// error rather than a panic, so the caller can thaw what it froze first.
+fn restore_in_view(cgroupns: bool) -> Result<(i32, String, String), String> {
+    // SAFETY: pre_exec runs unshare and mount with NUL-terminated strings
+    // that are literals.
+    let out = unsafe {
+        Command::new(BIN)
+            .args([
+                "--format",
+                "json",
+                "qualify",
+                "--profile",
+                "observed-native",
+                "--restore",
+            ])
+            .stdin(Stdio::null())
+            .pre_exec(move || {
+                let flags = if cgroupns {
+                    libc::CLONE_NEWNS | libc::CLONE_NEWCGROUP
+                } else {
+                    libc::CLONE_NEWNS
+                };
+                if libc::unshare(flags) != 0
+                    || libc::mount(
+                        std::ptr::null(),
+                        c"/".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_REC | libc::MS_PRIVATE,
+                        std::ptr::null(),
+                    ) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The host's cgroup2 mount detached first: a second one on
+                // the same mount point is refused (EBUSY).
+                let r = if cgroupns {
+                    if libc::umount2(c"/sys/fs/cgroup".as_ptr(), libc::MNT_DETACH) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    libc::mount(
+                        c"cgroup2".as_ptr(),
+                        c"/sys/fs/cgroup".as_ptr(),
+                        c"cgroup2".as_ptr(),
+                        0,
+                        std::ptr::null(),
+                    )
+                } else {
+                    libc::mount(
+                        c"/sys/fs/cgroup/system.slice".as_ptr(),
+                        c"/sys/fs/cgroup".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    )
+                };
+                if r != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+            .output()
+    }
+    .map_err(|e| format!("the restore in a child cgroup view: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let v: Value = serde_json::from_str(text.lines().next().unwrap_or_default()).map_err(|e| {
+        format!(
+            "the restore's JSON: {e}: {text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        v["said"].as_str().unwrap_or_default().to_owned(),
+        v["record"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// Review cr-34h28v th-1clbo3, round 3: no record, no entry with the
+/// suite's names, the unit active and its cgroup frozen (what a killed
+/// qualify can leave). From the host's cgroup root the restore names the
+/// frozen cgroup (exit 1). From a view of a child cgroup at
+/// `/sys/fs/cgroup` (a bind mount of `system.slice`, or a cgroup
+/// namespace's own mount), where the unit's cgroup is not seen, it says
+/// whether qualify left the host changed cannot be told (exit 2), never
+/// none; nothing is changed (the cgroup stays frozen until the case thaws
+/// it).
+fn cgroup_view_below_root() {
+    use playpen::qualification::pending::{RECORD, prefixed};
+    start_by_hand();
+    let cg = String::from_utf8_lossy(
+        &systemctl(&["show", "-p", "ControlGroup", "--value", UNIT]).stdout,
+    )
+    .trim()
+    .to_owned();
+    assert!(
+        cg.starts_with("/system.slice/"),
+        "the unit's cgroup: {cg:?}"
+    );
+    let freeze = format!("/sys/fs/cgroup{cg}/cgroup.freeze");
+    let entries = prefixed();
+    let record = std::path::Path::new(RECORD).exists();
+    assert!(
+        entries.is_empty() && !record,
+        "not a clean host: {entries:?}, record {record}"
+    );
+    std::fs::write(&freeze, "1").expect("freeze the unit's cgroup");
+    let mut wrong = Vec::new();
+    let (code, said, rec) = restore_json();
+    show(&format!(
+        "frozen, the host's root: restore {code} {rec}: {said}"
+    ));
+    if code != 1 || rec != "none" || !said.contains("cgroup frozen") {
+        wrong.push(format!("the host's root: restore {code} {rec} [{said}]"));
+    }
+    let ours = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    show(&format!(
+        "the test's cgroup (the cgroup namespace's root): {}",
+        ours.trim()
+    ));
+    for (name, cgroupns) in [
+        ("a bind mount of system.slice", false),
+        ("a cgroup namespace's mount", true),
+    ] {
+        match restore_in_view(cgroupns) {
+            Ok((code, said, rec)) => {
+                show(&format!("frozen, {name}: restore {code} {rec}: {said}"));
+                if code != 2 || rec != "none" || !said.contains("cannot be told") {
+                    wrong.push(format!("{name}: restore {code} {rec} [{said}]"));
+                }
+            }
+            Err(e) => wrong.push(format!("{name}: {e}")),
+        }
+    }
+    let still = std::fs::read_to_string(&freeze).map(|f| f.trim().to_owned());
+    std::fs::write(&freeze, "0").expect("thaw the unit's cgroup");
+    if still.as_ref().ok().map(String::as_str) != Some("1") {
+        wrong.push(format!("the restore changed the freeze: {still:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// bn-3jgh (the lead's check on review cr-34h28v th-1clbo3): a clean host,
+/// no record and nothing of qualify's (the unit installed and active, no
+/// entry with the suite's names), is nothing to do: the restore exits 0,
+/// record "none", saying it found no trace. The trace directories are
+/// there on every host, and the unit's cgroup is read; none of it is taken
+/// for "cannot be told". Twice: with the state directory there and with
+/// it never made.
+fn clean_host_restore() {
+    use playpen::qualification::pending::{DIR, RECORD, prefixed};
+    start_by_hand();
+    let mut wrong = Vec::new();
+    let entries = prefixed();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let record = std::path::Path::new(RECORD).exists();
+    if !entries.is_empty() || !active || record {
+        wrong.push(format!(
+            "not a clean host: entries {entries:?}, active {active}, record {record}"
+        ));
+    }
+    let (code, said, rec) = restore_json();
+    show(&format!(
+        "clean, the state directory there: restore {code} {rec}: {said}"
+    ));
+    if code != 0 || rec != "none" || !said.contains("no trace of qualify found") {
+        wrong.push(format!("there: restore {code} {rec} [{said}]"));
+    }
+    let moved = format!("{DIR}.never");
+    let had = std::path::Path::new(DIR).exists();
+    if had {
+        std::fs::rename(DIR, &moved).expect("the state directory aside");
+    }
+    let (code, said, rec) = restore_json();
+    show(&format!(
+        "clean, no state directory: restore {code} {rec}: {said}"
+    ));
+    if had {
+        std::fs::rename(&moved, DIR).expect("the state directory back");
+    }
+    if code != 0 || rec != "none" || !said.contains("no trace of qualify found") {
+        wrong.push(format!("never made: restore {code} {rec} [{said}]"));
+    }
+    let still = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    if !still {
+        wrong.push("the restore stopped the unit".to_owned());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Review cr-34h28v th-1clbo3: qualify killed mid-case, every entry with
+/// the suite's names then ended and removed by hand, and the state
+/// directory lost: with only the unit left stopped (and the configuration
+/// rewritten), the restore still names a trace (the unit not active) and
+/// exits 1, changing nothing; with the directory back it puts the host
+/// back.
+fn lost_state_dir_unit_down() {
+    use playpen::qualification::pending::{DIR, RECORD, end_cgroup, prefixed};
+    let (config, _) = killed_mid_case("lost-state-dir-unit-down", true);
+    assert!(
+        std::path::Path::new(RECORD).exists(),
+        "no record after qualify was killed"
+    );
+    let lost = format!("{DIR}.lost");
+    std::fs::rename(DIR, &lost).expect("the state directory lost");
+    for p in prefixed() {
+        if p.starts_with("/sys/fs/cgroup") {
+            end_cgroup(&p).unwrap_or_else(|e| panic!("end {}: {e}", p.display()));
+        } else {
+            std::fs::remove_dir_all(&p).unwrap_or_else(|e| panic!("rm {}: {e}", p.display()));
+        }
+    }
+    let entries = prefixed();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let (code, said, record) = restore_json();
+    let same = std::fs::read(playpen::observer::service::CONFIG).ok() == Some(config.clone());
+    let still = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    show(&format!(
+        "only the unit down: entries {entries:?}, active {active}: restore {code} {record}: {said}; then active {still}, configuration as found {same}"
+    ));
+    let mut wrong = Vec::new();
+    if !entries.is_empty() || active {
+        wrong.push(format!("the setup: entries {entries:?}, active {active}"));
+    }
+    if code != 1
+        || record != "none"
+        || !said.contains(&format!("{UNIT} is installed and not active"))
+        || !said.contains("if you stopped it yourself")
+    {
+        wrong.push(format!("lost: restore {code} {record} [{said}]"));
+    }
+    if still || same {
+        wrong.push(format!(
+            "lost: the restore changed something: active {still}, configuration as found {same}"
+        ));
+    }
+    std::fs::rename(&lost, DIR).expect("the state directory back");
+    let (code, said, record) = restore_json();
+    show(&format!("put back: restore {code} {record}: {said}"));
+    as_found(&config);
+    if code != 0 || record != "removed" {
+        wrong.push(format!("back: restore {code} {record} [{said}]"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// bn-3jgh (independent review F2 and F4 of bn-3jo1). With qualify
+/// killed mid-case and its state directory then lost whole (moved away), the
+/// restore does not say there is nothing to do: it names qualify's traces
+/// (the suite's entries), exits 1, record "none", and changes nothing; with
+/// the directory back it puts the host back. And at the lock, a directory or
+/// another's file is named by `observer status` (exit 2), never read as a
+/// qualification running.
+fn lost_state_dir() {
+    use playpen::qualification::pending::{DIR, LOCK, RECORD};
+    let (config, _) = killed_mid_case("lost-state-dir", true);
+    assert!(
+        std::path::Path::new(RECORD).exists(),
+        "no record after qualify was killed"
+    );
+    let lost = format!("{DIR}.lost");
+    std::fs::rename(DIR, &lost).expect("the state directory lost");
+    let before = playpen::qualification::pending::prefixed();
+    let (code, said, record) = restore_json();
+    let after = playpen::qualification::pending::prefixed();
+    let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+    let same = std::fs::read(playpen::observer::service::CONFIG).ok() == Some(config.clone());
+    show(&format!(
+        "state directory lost: restore {code} {record}: {said}; unit active {active}; configuration as found {same}; entries {before:?}"
+    ));
+    let mut wrong = Vec::new();
+    if code != 1
+        || record != "none"
+        || before.is_empty()
+        || !before
+            .iter()
+            .all(|p| said.contains(&p.display().to_string()))
+        || !said.contains("Check by hand that the host is as before qualify")
+    {
+        wrong.push(format!(
+            "lost: restore {code} {record} [{said}], entries {before:?}"
+        ));
+    }
+    if after != before || same {
+        wrong.push(format!(
+            "lost: the restore changed something: entries {before:?} then {after:?}; configuration as found {same}"
+        ));
+    }
+    std::fs::rename(&lost, DIR).expect("the state directory back");
+    // F4, as root: at the lock, a directory, then a file of another UID.
+    let lock_backup = format!("{LOCK}.kept");
+    let had_lock = std::fs::rename(LOCK, &lock_backup).is_ok();
+    for (name, make) in [
+        (
+            "a directory",
+            &(|| std::fs::create_dir(LOCK).expect("mkdir")) as &dyn Fn(),
+        ),
+        ("a file of another UID", &|| {
+            std::fs::write(LOCK, b"").expect("write");
+            std::os::unix::fs::chown(LOCK, Some(OPERATOR), Some(OPERATOR)).expect("chown");
+        }),
+    ] {
+        make();
+        let (code, said) = playpen(&["observer", "status"]);
+        show(&format!("{name} at the lock: status {code}: {said}"));
+        if code != 2 || !said.contains(LOCK) || said.contains("is running") {
+            wrong.push(format!("{name} at the lock: status {code} [{said}]"));
+        }
+        let _ = std::fs::remove_dir(LOCK).or_else(|_| std::fs::remove_file(LOCK));
+    }
+    if had_lock {
+        std::fs::rename(&lock_backup, LOCK).expect("the lock back");
+    }
+    let (code, said, record) = restore_json();
+    show(&format!("put back: restore {code} {record}: {said}"));
+    as_found(&config);
+    if code != 0 || record != "removed" {
+        wrong.push(format!("back: restore {code} {record} [{said}]"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 fn ignored_and_failed() {
@@ -4599,14 +4939,19 @@ fn state_dir_not_a_dir() -> Vec<String> {
                     "{name}: no warning to check the host first: {said}"
                 ));
             }
-            // Followed: the link removed, the restore says no record, exit
-            // 0, the host as the suite left it (the record moved aside).
+            // Followed: the link removed, the restore finds no record, and
+            // with the host as the suite left it (the record moved aside)
+            // names qualify's traces and exits 1, not 0 (bn-3jgh, F2).
             let (code, said, record) = restore_json();
             let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
             show(&format!(
                 "{name}, removed: restore {code} {record}: {said}; the unit active {active}"
             ));
-            if code != 0 || record != "none" || !said.contains("no pending-restore record") {
+            if code != 1
+                || record != "none"
+                || !said.contains("no pending-restore record")
+                || !said.contains("qualify's traces are on the host")
+            {
                 wrong.push(format!(
                     "{name}, removed: restore {code} {record} [{said}]; active {active}"
                 ));

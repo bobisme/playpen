@@ -43,6 +43,22 @@
 //! could equally edit the configuration or the unit directly; nor, so, do
 //! they hold the directory open and reach the record and list through it
 //! (review cr-1uyjza th-2x40lm, decided with the lead).
+//!
+//! With no record, the restore looks for qualify's traces ([`traces_now`]:
+//! entries with the suite's names, the unit installed and not active, its
+//! cgroup frozen) and names them, exit 1, so that a state directory lost
+//! whole is not taken for nothing to do (bn-3jgh). Scope: without the
+//! record, qualify cannot know what the configuration was before it, so a
+//! configuration changed while the unit runs, with no other trace, is not
+//! detected. Nor can it tell an operator's stop from qualify's: the unit
+//! installed and not active is a trace (exit 1, nothing changed), and the
+//! restore says that if the operator stopped it this is not qualify's and
+//! nothing needs restoring, otherwise to start it after checking the
+//! configuration (decided with the lead: `--restore` is run when qualify
+//! is suspected, and a stopped unit is what a killed qualify leaves). The exit-0 text says what was checked and that the
+//! configuration was not (review cr-34h28v th-1clbo3, decided with the
+//! lead: never exiting 0 without a record would make every clean host's
+//! "nothing to do" a failure).
 
 use crate::observer::install::UNIT;
 use crate::observer::service::{CONFIG, Config};
@@ -159,7 +175,7 @@ fn lock_in(dir: &Path) -> Result<Lock, String> {
         .read(true)
         .write(true)
         .create(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -195,10 +211,13 @@ pub fn exclude() -> Result<Lock, String> {
 }
 
 /// Whether a qualification, restore, install or uninstall holds [`LOCK`]
-/// now.
-#[must_use]
-pub fn running() -> bool {
-    running_in(Path::new(DIR))
+/// now ([`running_in`]).
+///
+/// # Errors
+/// When [`DIR`] or [`LOCK`] is not qualify's, or the lock cannot be
+/// tried: the cause named, never taken for a qualification running.
+pub fn running() -> Result<bool, String> {
+    running_in(Path::new(DIR), 0)
 }
 
 /// Whether `dir`'s lock is held, `dir` read by lstat: nothing there is no
@@ -228,7 +247,7 @@ fn dir_not_ours_in(dir: &Path) -> Option<String> {
         format!("of type {:o}", m.mode() & 0o170_000)
     };
     Some(format!(
-        "{shown} is not qualify's state directory: it is {what}; no qualification is known to run, and qualify, its restore and observer install refuse while it is there. Check by hand what it is: if it leads to qualify's state directory moved elsewhere, move that directory back to {shown} and run `{RESTORE_COMMAND}`; otherwise the record and the list are lost with that directory, and once this is removed the restore finds no record and says so, whatever the host is: so first check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then remove it (rm removes a link itself, not what it leads to), and qualify makes the directory afresh, root's with mode 0700"
+        "{shown} is not qualify's state directory: it is {what}; no qualification is known to run, and qualify, its restore and observer install refuse while it is there. Check by hand what it is: if it leads to qualify's state directory moved elsewhere, move that directory back to {shown} and run `{RESTORE_COMMAND}`; otherwise the record and the list are lost with that directory, and once this is removed the restore finds no record: it names the traces of qualify it can see (entries with the suite's names, the unit frozen) but cannot know what the configuration was: so first check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then remove it (rm removes a link itself, not what it leads to), and qualify makes the directory afresh, root's with mode 0700"
     ))
 }
 
@@ -290,11 +309,54 @@ fn record_entry_in(
     }
 }
 
-fn running_in(dir: &Path) -> bool {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Ok(m) if m.is_dir() => lock_in(dir).is_err(),
-        _ => true,
+/// Whether `dir`'s lock is held by another process, `dir` qualify's state
+/// directory of `uid`'s ([`state_dir_in`]: nothing there is no run, and
+/// anything else there not one of root's with mode 0700 is refused with
+/// what it is). The lock is opened only when it is there, never made here,
+/// without following a link or taking a terminal, and must be a regular
+/// file of `uid`'s; only `EWOULDBLOCK` is a qualification running. Any
+/// other error is named, not read as one running (independent review F4
+/// of bn-3jo1, bn-3jgh).
+fn running_in(dir: &Path, uid: u32) -> Result<bool, String> {
+    use std::os::fd::AsRawFd as _;
+    if state_dir_in(dir, uid)?.is_none() {
+        return Ok(false);
+    }
+    let path = dir.join("lock");
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .open(&path);
+    let f = match open {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(format!(
+                "{} cannot be opened to see whether a qualification holds it ({e}): check by hand what is there",
+                path.display()
+            ));
+        }
+        Ok(f) => f,
+    };
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !m.is_file() || m.uid() != uid {
+        return Err(format!(
+            "{} is not qualify's lock (type {:o}, UID {}): check by hand what it is and remove it",
+            path.display(),
+            m.mode() & 0o170_000,
+            m.uid()
+        ));
+    }
+    // SAFETY: flock of a descriptor this process holds; released with it.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(false);
+    }
+    let e = std::io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(true)
+    } else {
+        Err(format!("lock {}: {e}", path.display()))
     }
 }
 
@@ -305,7 +367,7 @@ fn create_record_in(dir: &Path, text: &[u8]) -> Result<(), String> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&path)
         .and_then(|mut f| f.write_all(text).and_then(|()| f.sync_all()))
@@ -332,16 +394,43 @@ fn write_line(f: &mut std::fs::File, line: &str) -> std::io::Result<()> {
 }
 
 /// The list `list` opened to append to, for its writer `uid`, or `None`
-/// when it is not there and need not be (`must` false): opened without
-/// following a link and without waiting, then the open file checked by
-/// fstat as its reader checks it ([`list_kind`]: a regular file of
-/// `uid`'s that no other can write), so that nothing is written to a FIFO,
-/// a directory or another's file there (independent review F3 of bn-3jo1).
+/// when it is not there and need not be (`must` false): looked at by lstat
+/// first and refused unless a list qualify made ([`list_kind`]: a regular
+/// file of `uid`'s that no other can write), so that a FIFO, a device or a
+/// link there is never opened; then opened without following a link,
+/// waiting or taking a terminal, and the open file checked by fstat the
+/// same way and required to be the file looked at (independent review F3
+/// of bn-3jo1; its verification's `O_NOCTTY`, bn-3jgh).
 fn open_list_append(list: &Path, uid: u32, must: bool) -> Result<Option<std::fs::File>, String> {
+    open_list_append_as(list, uid, must, &|p| std::fs::symlink_metadata(p))
+}
+
+/// [`open_list_append`], with the lstat done by `look`, so that a test can
+/// give what a look before a swap would have seen.
+fn open_list_append_as(
+    list: &Path,
+    uid: u32,
+    must: bool,
+    look: &dyn Fn(&Path) -> std::io::Result<std::fs::Metadata>,
+) -> Result<Option<std::fs::File>, String> {
+    let not_one = |what: String| {
+        format!(
+            "{} is not a list qualify made: it is {what}; nothing was written to it",
+            list.display()
+        )
+    };
+    let seen = match look(list) {
+        Err(e) if !must && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", list.display())),
+        Ok(m) => m,
+    };
+    if let Some(what) = list_kind(list, &seen, uid) {
+        return Err(not_one(what));
+    }
     let open = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(list);
     let f = match open {
         Ok(f) => f,
@@ -352,8 +441,11 @@ fn open_list_append(list: &Path, uid: u32, must: bool) -> Result<Option<std::fs:
         .metadata()
         .map_err(|e| format!("{}: {e}", list.display()))?;
     if let Some(what) = list_kind(list, &m, uid) {
+        return Err(not_one(what));
+    }
+    if (m.dev(), m.ino()) != (seen.dev(), seen.ino()) {
         return Err(format!(
-            "{} is not a list qualify made: it is {what}; nothing was written to it",
+            "{} changed between its check and its open: nothing was written to it",
             list.display()
         ));
     }
@@ -619,7 +711,7 @@ fn list_text_as(list: &Path, uid: u32) -> Result<String, String> {
     }
     let read = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(list)
         .and_then(|mut f| {
             let opened = f.metadata()?;
@@ -942,7 +1034,7 @@ fn pending_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> Result<Option<
     let shown = record.display();
     let mut f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .open(&record)
         .map_err(|e| format!("{shown}: {e}"))?;
     let opened = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
@@ -991,13 +1083,14 @@ pub fn refusal(record: &Record) -> String {
     if let Some(why) = dir_not_ours_in(Path::new(DIR)) {
         return why;
     }
-    if running() {
-        return format!(
+    match running() {
+        Ok(true) => format!(
             "another observed-native qualification is running (process {}, which holds {LOCK} and owns {RECORD}): wait for it to end",
             record.pid
-        );
+        ),
+        Ok(false) => unfinished(record),
+        Err(e) => e,
     }
-    unfinished(record)
 }
 
 /// Why a command that holds [`LOCK`] itself refuses while `record` is
@@ -2367,16 +2460,21 @@ pub fn settle(record: &Record, lock: Lock, last: bool, start_ran: bool) -> (Outc
 /// 2 when the record cannot be read.
 #[must_use]
 pub fn restore_command() -> (i32, String, Outcome) {
-    let none = || {
-        (
-            0,
-            format!("no pending-restore record ({RECORD})"),
-            Outcome::None,
-        )
-    };
+    restore_command_in(Path::new(DIR), 0, &mut || {})
+}
+
+/// [`restore_command`] in the state directory `dir` (of `uid`'s), with
+/// `between` run after the lock is taken and before the record is read.
+/// A record there before the lock and gone once it is held is a change
+/// made meanwhile, refused (exit 2), never taken for no record: this
+/// restore holds the lock, so its own lock would read as another
+/// qualification running (review cr-34h28v th-3gadea).
+fn restore_command_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> (i32, String, Outcome) {
+    let none = || no_record(traces_now(), running_in(dir, uid));
+    let shown = dir.display();
     // The state directory by lstat before the record in it, and the same
     // directory once the lock is taken (review cr-1uyjza th-1xr845).
-    let dir = match state_dir_in(Path::new(DIR), 0) {
+    let id = match state_dir_in(dir, uid) {
         Ok(None) => return none(),
         Ok(Some(id)) => id,
         Err(e) => return (2, e, Outcome::Kept),
@@ -2384,32 +2482,40 @@ pub fn restore_command() -> (i32, String, Outcome) {
     // By lstat (a link that leads nowhere is not no record; bn-3jo1), in
     // the directory checked, the same one before none is said
     // (th-2x40lm).
-    match record_entry_in(Path::new(DIR), 0, &mut || {}) {
+    match record_entry_in(dir, uid, &mut || {}) {
         Ok(None) => return none(),
         Ok(Some(_)) => {}
         Err(e) => return (2, e, Outcome::Kept),
     }
     // Never while the qualification that owns the record still runs.
-    let lock = match lock_in(Path::new(DIR)) {
+    let lock = match lock_in(dir) {
         Ok(l) => l,
         Err(e) => return (1, e, Outcome::Kept),
     };
-    if state_dir_in(Path::new(DIR), 0) != Ok(Some(dir)) {
+    if state_dir_in(dir, uid) != Ok(Some(id)) {
         return (
             2,
             format!(
-                "{DIR} changed while the restore took its lock: nothing was changed; run `{RESTORE_COMMAND}` again"
+                "{shown} changed while the restore took its lock: nothing was changed; run `{RESTORE_COMMAND}` again"
             ),
             Outcome::Kept,
         );
     }
-    match pending() {
+    between();
+    match pending_in(dir, uid, &mut || {}) {
         Err(e) => (
             2,
             format!("cannot read the pending-restore record: {e}"),
             Outcome::Kept,
         ),
-        Ok(None) => none(),
+        Ok(None) => (
+            2,
+            format!(
+                "{} went while the restore took its lock: nothing was changed; check by hand who removed it, then run `{RESTORE_COMMAND}` again",
+                dir.join("pending.json").display()
+            ),
+            Outcome::None,
+        ),
         Ok(Some(r)) => {
             let restored = restore_tried(&r, true);
             let mut said = restored.said;
@@ -2421,12 +2527,243 @@ pub fn restore_command() -> (i32, String, Outcome) {
     }
 }
 
+/// What of qualify's own is on the host now, whoever left it: entries
+/// with the suite's names ([`leftover_traces_in`]), and the unit installed
+/// but not active, or its cgroup frozen ([`unit_trace`]; only the suite
+/// freezes it, and stops it). With no record, nothing says what made them;
+/// they are the traces of a qualification whose state directory was lost
+/// (bn-3jgh, independent review F2 of bn-3jo1).
+///
+/// # Errors
+/// What could not be read, so that a scan cut short is never taken for a
+/// clean host (review cr-34h28v th-1clbo3).
+fn traces_now() -> Result<Vec<String>, String> {
+    traces_in(
+        Path::new("/sys/fs/cgroup"),
+        &LEFTOVERS,
+        unit_read().as_ref(),
+        &mut unit_read,
+    )
+}
+
+/// [`traces_now`] with the cgroup hierarchy at `cgroup_root`, the trace
+/// directories `places`, the unit as read in `unit`, and `reread` to read
+/// it again.
+fn traces_in(
+    cgroup_root: &Path,
+    places: &[(&str, &str)],
+    unit: Option<&UnitRead>,
+    reread: &mut dyn FnMut() -> Option<UnitRead>,
+) -> Result<Vec<String>, String> {
+    cgroup_root_seen(cgroup_root)?;
+    let mut out = leftover_traces_in(places)?;
+    out.extend(unit_trace(unit, reread)?);
+    Ok(out)
+}
+
+/// Whether `root` is the cgroup2 hierarchy, seen whole: a cgroup2 mount
+/// (by `statfs`) whose `cgroup.controllers` is there and which has none of
+/// the files the kernel gives every cgroup but the hierarchy's root
+/// (`cgroup.type`, `cgroup.freeze`, `cgroup.events`, `cgroup.kill`). A
+/// child cgroup mounted or bound there, or the root of a cgroup namespace,
+/// has them, and so sees only part of the host's cgroups; that, no mount,
+/// or an empty directory, is an error, so that cgroups not seen are never
+/// taken for none (review cr-34h28v th-1clbo3).
+fn cgroup_root_seen(root: &Path) -> Result<(), String> {
+    let shown = root.display();
+    let fs = nix::sys::statfs::statfs(root)
+        .map_err(|e| format!("{shown} cannot be looked at ({e}): its cgroups cannot be"))?;
+    if fs.filesystem_type() != nix::sys::statfs::CGROUP2_SUPER_MAGIC {
+        return Err(format!(
+            "{shown} is not the cgroup2 hierarchy (not a cgroup2 mount)"
+        ));
+    }
+    cgroup_root_files(root)
+}
+
+/// [`cgroup_root_seen`]'s look at the files in `root`, the mount aside.
+fn cgroup_root_files(root: &Path) -> Result<(), String> {
+    let shown = root.display();
+    match std::fs::symlink_metadata(root.join("cgroup.controllers")) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Err(format!("{shown} is not the cgroup2 hierarchy")),
+        Err(e) => {
+            return Err(format!(
+                "{shown} is not the cgroup2 hierarchy seen whole ({e}): its cgroups cannot be looked at"
+            ));
+        }
+    }
+    for f in [
+        "cgroup.type",
+        "cgroup.freeze",
+        "cgroup.events",
+        "cgroup.kill",
+    ] {
+        match std::fs::symlink_metadata(root.join(f)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{shown} is a cgroup below the hierarchy's root (it has {f}), not the cgroup2 hierarchy seen whole: the host's cgroups cannot all be looked at"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "{} cannot be looked at ({e})",
+                    root.join(f).display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every entry directly in one of `places`' directories whose name begins
+/// with its prefix. Each directory must be there and read whole: one not
+/// there, one that cannot be read, or an entry that cannot, is an error,
+/// never none (review cr-34h28v th-1clbo3).
+fn leftover_traces_in(places: &[(&str, &str)]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (dir, prefix) in places {
+        let entries = match std::fs::read_dir(dir) {
+            Err(e) => return Err(format!("{dir} cannot be read ({e})")),
+            Ok(entries) => entries,
+        };
+        for e in entries {
+            let e = e.map_err(|e| format!("an entry of {dir} cannot be read ({e})"))?;
+            if e.file_name().to_string_lossy().starts_with(prefix) {
+                out.push(e.path().display().to_string());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The unit's traces as read in `unit`: installed (`LoadState` loaded)
+/// and not active, or its cgroup frozen. The unit not read is an error.
+/// The cgroup it names gone whole (no directory) holds nothing frozen
+/// only if the unit, read again by `reread`, no longer names it (it
+/// stopped after `systemctl show` named it); still named, or the unit not
+/// read again, the cgroup is not seen here, an error. The cgroup there but
+/// its `cgroup.freeze` not read, not there included, is an error: absent
+/// because ended is told apart from not seen (review cr-34h28v
+/// th-1clbo3; the cgroup root is checked first, [`cgroup_root_seen`]).
+fn unit_trace(
+    unit: Option<&UnitRead>,
+    reread: &mut dyn FnMut() -> Option<UnitRead>,
+) -> Result<Vec<String>, String> {
+    let u = unit.ok_or_else(|| format!("{UNIT}'s state cannot be read (`systemctl show`)"))?;
+    let mut out = Vec::new();
+    if u.load_state.as_deref() == Some("loaded")
+        && !matches!(u.state.as_str(), "active" | "activating" | "reloading")
+    {
+        out.push(format!("{UNIT} is installed and not active ({})", u.state));
+    }
+    if let Some(cg) = &u.cgroup {
+        let freeze = cg.join("cgroup.freeze");
+        match std::fs::read_to_string(&freeze) {
+            Ok(f) if f.trim() == "1" => out.push(format!("{UNIT}'s cgroup frozen")),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::symlink_metadata(cg) {
+                    Err(g) if g.kind() == std::io::ErrorKind::NotFound => {
+                        let again = reread().ok_or_else(|| {
+                            format!(
+                                "{UNIT}'s cgroup {} is not there, and {UNIT}'s state cannot be read again (`systemctl show`)",
+                                cg.display()
+                            )
+                        })?;
+                        if again.cgroup.as_ref() == Some(cg) {
+                            return Err(format!(
+                                "systemd names {} as {UNIT}'s cgroup, but it is not seen here: the host's cgroups are not all seen",
+                                cg.display()
+                            ));
+                        }
+                    }
+                    _ => return Err(format!("{} cannot be read ({e})", freeze.display())),
+                }
+            }
+            Err(e) => return Err(format!("{} cannot be read ({e})", freeze.display())),
+        }
+    }
+    Ok(out)
+}
+
+/// The restore's word when there is no record: none (exit 0) only when no
+/// trace of qualify's is found, saying what was looked at and that the
+/// configuration cannot be, or a qualification holding the lock is
+/// running; a scan that could not be made whole, exit 2; otherwise the
+/// traces named, with the check to make by hand, and exit 1: a state directory lost whole (a rollback of /var, a restore
+/// from a backup taken before qualify, an `rm -r`) takes the record and
+/// the list with it, and the host may still be as the suite changed it
+/// (bn-3jgh, independent review F2 of bn-3jo1).
+fn no_record(
+    traces: Result<Vec<String>, String>,
+    running: Result<bool, String>,
+) -> (i32, String, Outcome) {
+    match running {
+        Ok(true) => {
+            return (
+                0,
+                format!(
+                    "no pending-restore record ({RECORD}); a qualification is running ({LOCK} is held)"
+                ),
+                Outcome::None,
+            );
+        }
+        Ok(false) => {}
+        Err(e) => return (2, e, Outcome::None),
+    }
+    let traces = match traces {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                2,
+                format!(
+                    "no pending-restore record ({RECORD}), and whether qualify left the host changed cannot be told: {e}. Check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then run `{RESTORE_COMMAND}` again"
+                ),
+                Outcome::None,
+            );
+        }
+    };
+    if traces.is_empty() {
+        // What was looked at, and what cannot be without a record (review
+        // cr-34h28v th-1clbo3).
+        return (
+            0,
+            format!(
+                "no pending-restore record ({RECORD}); no trace of qualify found ({UNIT} active or not installed, not frozen, no entry with the suite's names). Without a record, {CONFIG} cannot be compared with what qualify found: if a qualification may have been cut short and {DIR} lost, check it by hand"
+            ),
+            Outcome::None,
+        );
+    }
+    // The unit down may be the operator's own: say so (decided with the
+    // lead on review cr-34h28v th-1clbo3).
+    let down = format!("{UNIT} is installed and not active");
+    let yours = if traces.iter().any(|t| t.starts_with(&down)) {
+        format!(
+            " {down}: if you stopped it yourself, this is not qualify's and nothing needs restoring; otherwise start it after checking {CONFIG}."
+        )
+    } else {
+        String::new()
+    };
+    (
+        1,
+        format!(
+            "no pending-restore record ({RECORD}), but qualify's traces are on the host: {}.{yours} Nothing says what qualify changed: its record and list are gone (the state directory {DIR} lost whole, by a rollback, a restore from a backup or an rm, or removed by hand). Check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory), end what runs in each cgroup named and remove it (rmdir), remove the other entries named, then run `{RESTORE_COMMAND}` again. Nothing was changed",
+            traces.join(", ")
+        ),
+        Outcome::None,
+    )
+}
+
 /// `playpen observer status`'s word on the record: exit 0 with none, 1
 /// with one, 2 when it cannot be read.
 #[must_use]
 pub fn status() -> (i32, String) {
-    match pending() {
-        Err(e) => (
+    let running = running();
+    match (pending(), running) {
+        (Err(e), _) => (
             2,
             if nix::unistd::geteuid().is_root() {
                 format!("cannot read the pending-restore record: {e}")
@@ -2434,19 +2771,21 @@ pub fn status() -> (i32, String) {
                 format!("cannot read the pending-restore record (run as root): {e}")
             },
         ),
-        Ok(None) if running() => (
+        // The lock not what it should be is named (bn-3jgh).
+        (Ok(_), Err(e)) => (2, e),
+        (Ok(None), Ok(true)) => (
             0,
             format!("no pending-restore record; a qualification is running ({LOCK} is held)"),
         ),
-        Ok(None) => (0, format!("no pending-restore record ({RECORD})")),
-        Ok(Some(r)) if running() => (
+        (Ok(None), Ok(false)) => (0, format!("no pending-restore record ({RECORD})")),
+        (Ok(Some(r)), Ok(true)) => (
             1,
             format!(
                 "an observed-native qualification (process {}) is running and holds {RECORD}",
                 r.pid
             ),
         ),
-        Ok(Some(r)) => (1, refusal(&r)),
+        (Ok(Some(r)), Ok(false)) => (1, refusal(&r)),
     }
 }
 
@@ -2859,6 +3198,408 @@ mod tests {
             "{below:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-3jgh (independent review F2 of bn-3jo1): with no record, the
+    /// restore says none and exits 0 only when nothing of qualify's is
+    /// there or a qualification is running; traces are named with the
+    /// check by hand, exit 1; a lock it cannot try is named, exit 2.
+    #[test]
+    fn no_record_with_qualify_s_traces_is_not_nothing_to_do() {
+        let (code, said, outcome) = no_record(Ok(Vec::new()), Ok(false));
+        assert!(
+            code == 0 && outcome == Outcome::None && said.contains("no pending-restore record"),
+            "{said}"
+        );
+        let traces = [
+            "/run/observed-qualify.0123".to_owned(),
+            format!("{UNIT}'s cgroup frozen"),
+        ];
+        let (code, said, outcome) = no_record(Ok(traces.to_vec()), Ok(false));
+        assert!(
+            code == 1
+                && outcome == Outcome::None
+                && said.contains("/run/observed-qualify.0123")
+                && said.contains("cgroup frozen")
+                && said.contains("Check by hand that the host is as before qualify")
+                && said.contains(CONFIG)
+                && said.contains(RESTORE_COMMAND),
+            "{said}"
+        );
+        let (code, said, _) = no_record(Ok(traces.to_vec()), Ok(true));
+        assert!(
+            code == 0 && said.contains("a qualification is running"),
+            "{said}"
+        );
+        let (code, said, _) = no_record(Ok(traces.to_vec()), Err("the lock: named".to_owned()));
+        assert!(code == 2 && said == "the lock: named", "{said}");
+        // Review cr-34h28v th-1clbo3: exit 0 says what it looked at and what
+        // it cannot; a scan cut short is exit 2, never none.
+        let down = vec![format!("{UNIT} is installed and not active (inactive)")];
+        let (code, said, outcome) = no_record(Ok(down), Ok(false));
+        assert!(
+            code == 1
+                && outcome == Outcome::None
+                && said.contains(
+                    "if you stopped it yourself, this is not qualify's and nothing needs restoring"
+                )
+                && said.contains("otherwise start it after checking")
+                && said.contains("Nothing was changed"),
+            "{said}"
+        );
+        let (_, said, _) = no_record(Ok(traces.to_vec()), Ok(false));
+        assert!(!said.contains("if you stopped it yourself"), "{said}");
+        let (_, said, _) = no_record(Ok(Vec::new()), Ok(false));
+        assert!(
+            said.contains("no trace of qualify found") && said.contains("cannot be compared"),
+            "{said}"
+        );
+        let (code, said, _) = no_record(Err("/run cannot be read (denied)".to_owned()), Ok(false));
+        assert!(
+            code == 2 && said.contains("/run cannot be read") && said.contains("cannot be told"),
+            "{said}"
+        );
+    }
+
+    /// bn-3jgh (the verification NIT of bn-3jo1), the lstat first: a FIFO
+    /// at the list is refused before any open, so a reader waiting on it is
+    /// not woken (an open of a FIFO for writing would wake it).
+    #[test]
+    fn a_fifo_at_the_list_is_refused_before_it_is_opened() {
+        let d = std::env::temp_dir().join(format!("playpen-fifo-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        nix::unistd::mkfifo(&list, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("fifo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = list.clone();
+        let reader = std::thread::spawn(move || {
+            // Blocks until a writer opens the FIFO.
+            let f = std::fs::File::open(&at);
+            let _ = tx.send(f.is_ok());
+        });
+        // Give the reader time to block in its open.
+        std::thread::sleep(Duration::from_millis(200));
+        let r = append_in(&list, "intent /x\n");
+        let woken = rx.recv_timeout(Duration::from_millis(500)).is_ok();
+        // Unblock the reader, whatever happened, so the test never hangs.
+        let unblock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&list);
+        let _ = reader.join();
+        drop(unblock);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("not a regular file")) && !woken,
+            "refused {r:?}; the waiting reader woken {woken}"
+        );
+    }
+
+    #[test]
+    #[ignore = "run by a_terminal_reached_at_the_list_is_not_made_the_controlling_one"]
+    fn noctty_helper() {
+        let (Some(tty), Some(file)) = (
+            std::env::var_os("PLAYPEN_TEST_TTY"),
+            std::env::var_os("PLAYPEN_TEST_FILE"),
+        ) else {
+            return;
+        };
+        let uid = nix::unistd::geteuid().as_raw();
+        // Looked at, a regular file of ours; opened, the terminal: as when
+        // one is put at the list between the look and the open.
+        let r = open_list_append_as(Path::new(&tty), uid, true, &|_| {
+            std::fs::symlink_metadata(&file)
+        });
+        let stat = std::fs::read_to_string("/proc/self/stat").expect("stat");
+        let tty_nr = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(4))
+            .unwrap_or("?")
+            .to_owned();
+        println!("TTY_NR={tty_nr} OPEN={:?}", r.map(|f| f.is_some()));
+    }
+
+    /// bn-3jgh (the verification NIT of bn-3jo1), `O_NOCTTY`: a session
+    /// leader with no controlling terminal whose list writer reaches a
+    /// terminal (a regular file when looked at, a terminal when opened) does
+    /// not take it as its controlling terminal, and refuses it.
+    #[test]
+    fn a_terminal_reached_at_the_list_is_not_made_the_controlling_one() {
+        use std::os::unix::process::CommandExt as _;
+        let master =
+            nix::pty::posix_openpt(nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_NOCTTY)
+                .expect("a pty");
+        nix::pty::grantpt(&master).expect("grantpt");
+        nix::pty::unlockpt(&master).expect("unlockpt");
+        let slave = nix::pty::ptsname_r(&master).expect("ptsname");
+        let d = std::env::temp_dir().join(format!("playpen-noctty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let file = d.join("created");
+        std::fs::write(&file, b"format 2\n").expect("a list");
+        let mut cmd = std::process::Command::new(std::env::current_exe().expect("exe"));
+        cmd.args([
+            "--exact",
+            "qualification::pending::tests::noctty_helper",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PLAYPEN_TEST_TTY", &slave)
+        .env("PLAYPEN_TEST_FILE", &file)
+        .stdin(std::process::Stdio::null());
+        // SAFETY: setsid only, between fork and exec: a session leader with
+        // no controlling terminal.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(|_| ())
+                    .map_err(std::io::Error::from)
+            });
+        }
+        let out = cmd.output().expect("the helper");
+        drop(master);
+        let _ = std::fs::remove_dir_all(&d);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let said = text
+            .split_once("TTY_NR=")
+            .map_or("", |(_, r)| r.lines().next().unwrap_or_default());
+        assert!(
+            said.starts_with("0 ") && said.contains("OPEN=Err("),
+            "the helper: {said:?} ({text})"
+        );
+    }
+
+    /// Review cr-34h28v th-1clbo3: the entries with the suite's names are
+    /// found; a directory not there holds none; one that cannot be read is
+    /// an error, not none (as a user other than root).
+    #[test]
+    fn a_leftover_scan_that_cannot_read_is_not_clean() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-traces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("run/observed-qualify.0123")).expect("mkdir");
+        std::fs::create_dir_all(d.join("run/other")).expect("mkdir");
+        std::fs::create_dir_all(d.join("shut")).expect("mkdir");
+        let run = d.join("run").display().to_string();
+        let gone = d.join("gone").display().to_string();
+        let shut = d.join("shut").display().to_string();
+        let found = leftover_traces_in(&[(&run, "observed-qualify.")]);
+        assert_eq!(
+            found,
+            Ok(vec![
+                d.join("run/observed-qualify.0123").display().to_string()
+            ])
+        );
+        // Review cr-34h28v th-1clbo3: a directory not there is not none.
+        let r = leftover_traces_in(&[(&run, "observed-qualify."), (&gone, "observed-qualify.")]);
+        assert!(r.as_ref().is_err_and(|e| e.contains(&gone)), "{r:?}");
+        // The cgroup hierarchy only when it is one: an empty directory (a
+        // mount hidden) is refused.
+        let e = cgroup_root_seen(&d.join("run")).expect_err("not a cgroup2 mount");
+        assert!(e.contains("is not the cgroup2 hierarchy"), "{e}");
+        // And where the scan looks: the cgroup root hidden is refused before
+        // anything is taken for no trace.
+        let active = UnitRead {
+            load_state: Some("loaded".to_owned()),
+            ..read("active", false)
+        };
+        let r = traces_in(
+            &d.join("run"),
+            &[(&run, "observed-qualify.")],
+            Some(&active),
+            &mut || None,
+        );
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("is not the cgroup2 hierarchy")),
+            "{r:?}"
+        );
+        std::fs::write(d.join("run/cgroup.controllers"), "cpu memory\n").expect("write");
+        // Review cr-34h28v th-1clbo3, round 3: a directory with a
+        // cgroup.controllers is not a cgroup2 mount.
+        let e = cgroup_root_seen(&d.join("run")).expect_err("a directory is no mount");
+        assert!(e.contains("not a cgroup2 mount"), "{e}");
+        assert_eq!(cgroup_root_files(&d.join("run")), Ok(()));
+        for f in [
+            "cgroup.type",
+            "cgroup.freeze",
+            "cgroup.events",
+            "cgroup.kill",
+        ] {
+            std::fs::write(d.join("run").join(f), "").expect("write");
+            let e = cgroup_root_files(&d.join("run")).expect_err(f);
+            assert!(
+                e.contains("a cgroup below the hierarchy's root") && e.contains(f),
+                "{e}"
+            );
+            std::fs::remove_file(d.join("run").join(f)).expect("rm");
+        }
+        // The host's own: its root is seen whole; a child cgroup (what a
+        // bind mount or a cgroup namespace shows at the root) is not.
+        let host = Path::new("/sys/fs/cgroup");
+        if nix::sys::statfs::statfs(host)
+            .is_ok_and(|f| f.filesystem_type() == nix::sys::statfs::CGROUP2_SUPER_MAGIC)
+        {
+            assert_eq!(cgroup_root_seen(host), Ok(()));
+            let child = std::fs::read_dir(host)
+                .expect("read the cgroup root")
+                .filter_map(Result::ok)
+                .find(|e| e.path().join("cgroup.controllers").is_file())
+                .expect("a child cgroup")
+                .path();
+            let e = cgroup_root_seen(&child).expect_err("a child cgroup is not the root");
+            assert!(
+                e.contains("a cgroup below the hierarchy's root"),
+                "{}: {e}",
+                child.display()
+            );
+        } else {
+            eprintln!("skipped the host's cgroup root: /sys/fs/cgroup is not cgroup2 here");
+        }
+        assert_eq!(
+            traces_in(
+                Path::new("/sys/fs/cgroup"),
+                &[(&run, "observed-qualify.")],
+                Some(&active),
+                &mut || None
+            ),
+            Ok(vec![
+                d.join("run/observed-qualify.0123").display().to_string()
+            ])
+        );
+        if nix::unistd::geteuid().is_root() {
+            eprintln!("skipped the unreadable part: root reads a directory of mode 0000");
+        } else {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+            let r =
+                leftover_traces_in(&[(&run, "observed-qualify."), (&shut, "observed-qualify.")]);
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+            assert!(r.as_ref().is_err_and(|e| e.contains(&shut)), "{r:?}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// [`unit_trace`] with the unit, read again, naming no cgroup (ended).
+    fn unit_trace_ended(unit: Option<&UnitRead>) -> Result<Vec<String>, String> {
+        unit_trace(unit, &mut || Some(read("inactive", false)))
+    }
+
+    /// Review cr-34h28v th-1clbo3, round 3: a cgroup the unit names that is
+    /// not at its path is ended only if systemd, asked again, no longer
+    /// names it; still named, or not read again, it is not seen here.
+    #[test]
+    fn a_named_cgroup_not_seen_is_not_one_ended() {
+        let gone = PathBuf::from("/nonexistent/playpen-test/system.slice/u");
+        let active = UnitRead {
+            state: "active".into(),
+            cgroup: Some(gone),
+            load_state: Some("loaded".to_owned()),
+            ..read("active", false)
+        };
+        let same = active.clone();
+        let r = unit_trace(Some(&active), &mut || Some(same.clone()));
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("is not seen here")),
+            "{r:?}"
+        );
+        let r = unit_trace(Some(&active), &mut || None);
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("cannot be read again")),
+            "{r:?}"
+        );
+        assert_eq!(
+            unit_trace(Some(&active), &mut || Some(read("inactive", false))),
+            Ok(Vec::new())
+        );
+    }
+
+    /// Review cr-34h28v th-1clbo3: the unit installed and not active is a
+    /// trace, and so is its cgroup frozen; not installed, or active, is
+    /// not; the unit not read, or a freeze file not read, is an error.
+    #[test]
+    fn the_unit_down_or_frozen_is_a_trace() {
+        let d = std::env::temp_dir().join(format!("playpen-unit-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("mkdir");
+        let unit = |state: &str, load: Option<&str>, cgroup: Option<PathBuf>| UnitRead {
+            load_state: load.map(str::to_owned),
+            cgroup,
+            ..read(state, false)
+        };
+        assert!(unit_trace_ended(None).is_err(), "not read");
+        for state in ["inactive", "failed", "deactivating"] {
+            let t = unit_trace_ended(Some(&unit(state, Some("loaded"), None)));
+            assert_eq!(
+                t,
+                Ok(vec![format!(
+                    "{UNIT} is installed and not active ({state})"
+                )]),
+                "{state}"
+            );
+        }
+        assert_eq!(
+            unit_trace_ended(Some(&unit("active", Some("loaded"), None))),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            unit_trace_ended(Some(&unit("inactive", Some("not-found"), None))),
+            Ok(Vec::new())
+        );
+        std::fs::write(d.join("cgroup.freeze"), "1\n").expect("freeze");
+        assert_eq!(
+            unit_trace_ended(Some(&unit("active", Some("loaded"), Some(d.clone())))),
+            Ok(vec![format!("{UNIT}'s cgroup frozen")])
+        );
+        std::fs::remove_file(d.join("cgroup.freeze")).expect("rm");
+        // Review cr-34h28v th-1clbo3: the cgroup named, its freeze file not
+        // there: unknown, not unfrozen.
+        let r = unit_trace_ended(Some(&unit("active", Some("loaded"), Some(d.clone()))));
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("cgroup.freeze")),
+            "not there: {r:?}"
+        );
+        // The cgroup named but ended (no directory): nothing frozen, not
+        // an error, so a clean host whose unit stops meanwhile is none.
+        assert_eq!(
+            unit_trace_ended(Some(&unit("active", Some("loaded"), Some(d.join("ended"))))),
+            Ok(Vec::new())
+        );
+        std::fs::create_dir(d.join("cgroup.freeze")).expect("a directory there");
+        let r = unit_trace_ended(Some(&unit("active", Some("loaded"), Some(d.clone()))));
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("cgroup.freeze")),
+            "{r:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-34h28v th-3gadea: a record there before the restore's lock
+    /// and gone once it is held is refused as a change, exit 2; never read
+    /// as another qualification running (this restore's own lock).
+    #[test]
+    fn a_record_gone_under_the_restore_s_lock_is_a_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-gone-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let record = d.join("pending.json");
+        std::fs::write(&record, b"{}").expect("a record");
+        let uid = nix::unistd::geteuid().as_raw();
+        let (code, said, outcome) = restore_command_in(&d, uid, &mut || {
+            std::fs::remove_file(&record).expect("the record removed");
+        });
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            code == 2
+                && outcome == Outcome::None
+                && said.contains("went while the restore took its lock"),
+            "{code} {outcome:?}: {said}"
+        );
     }
 
     #[test]
@@ -3303,28 +4044,102 @@ mod tests {
 
     /// bn-3jo1: the state directory by lstat. Nothing there is no run; a
     /// directory is free until its lock is held; a link to one, a link that
-    /// leads nowhere and a file read as held, so that callers refuse.
+    /// leads nowhere and a file are refused, named, so that callers refuse
+    /// (bn-3jgh: named, no longer read as a qualification running).
     #[test]
     fn running_reads_the_directory_by_lstat() {
+        use std::os::unix::fs::PermissionsExt as _;
         let d = std::env::temp_dir().join(format!("playpen-running-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir(&d).expect("mkdir");
+        let uid = nix::unistd::geteuid().as_raw();
         let dir = d.join("state");
-        assert!(!running_in(&dir), "nothing there");
+        assert_eq!(running_in(&dir, uid), Ok(false), "nothing there");
         std::fs::create_dir(&dir).expect("the directory");
-        assert!(!running_in(&dir), "a directory, its lock free");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(running_in(&dir, uid), Ok(false), "a directory, no lock");
+        assert!(!dir.join("lock").exists(), "running_in made the lock");
         let held = lock_in(&dir).expect("the lock");
-        assert!(running_in(&dir), "a directory, its lock held");
+        assert_eq!(
+            running_in(&dir, uid),
+            Ok(true),
+            "a directory, its lock held"
+        );
         drop(held);
+        assert_eq!(
+            running_in(&dir, uid),
+            Ok(false),
+            "a directory, its lock free"
+        );
         let link = d.join("state-link");
         std::os::unix::fs::symlink(&dir, &link).expect("the link");
-        assert!(running_in(&link), "a link to a directory, its lock free");
         let gone = d.join("state-gone");
         std::os::unix::fs::symlink(d.join("not-there"), &gone).expect("the link");
-        assert!(running_in(&gone), "a link that leads nowhere");
         let file = d.join("state-file");
         std::fs::write(&file, b"").expect("the file");
-        assert!(running_in(&file), "a file");
+        for (p, name) in [
+            (&link, "a link to a directory"),
+            (&gone, "a link that leads nowhere"),
+            (&file, "a file"),
+        ] {
+            let r = running_in(p, uid);
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains("is not qualify's state directory")),
+                "{name}: {r:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-3jgh (independent review F4 of bn-3jo1): only a lock held by
+    /// another process is a qualification running. A state directory not
+    /// root's 0700 is named, and no lock is made in it; a directory, a link
+    /// or a FIFO at the lock is named, not read as one running.
+    #[test]
+    fn only_a_held_lock_is_a_qualification_running() {
+        type Make<'a> = &'a dyn Fn(&Path);
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-running-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let uid = nix::unistd::geteuid().as_raw();
+        let state = |name: &str, mode: u32| {
+            let s = d.join(name);
+            std::fs::create_dir(&s).expect("a state directory");
+            std::fs::set_permissions(&s, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            s
+        };
+        let wide = state("wide", 0o755);
+        let r = running_in(&wide, uid);
+        assert!(
+            r.as_ref().is_err_and(|e| e.contains("mode 0755")) && !wide.join("lock").exists(),
+            "a 0755 state directory: {r:?}, the lock made {}",
+            wide.join("lock").exists()
+        );
+        // (Another's file at the lock is refused too; not made here: a lib
+        // test runs as a user other than root.)
+        let at_lock: [(&str, Make); 3] = [
+            ("a directory", &|l| std::fs::create_dir(l).expect("mkdir")),
+            ("a link", &|l| {
+                std::os::unix::fs::symlink("/dev/null", l).expect("the link");
+            }),
+            ("a FIFO", &|l| {
+                nix::unistd::mkfifo(l, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                    .expect("fifo");
+            }),
+        ];
+        for (i, (name, make)) in at_lock.into_iter().enumerate() {
+            let s = state(&format!("s{i}"), 0o700);
+            let lock = s.join("lock");
+            make(&lock);
+            let r = running_in(&s, uid);
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.contains(&lock.display().to_string())),
+                "{name} at the lock: {r:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -3444,7 +4259,11 @@ mod tests {
                     && !why.contains("is running"),
                 "{why}"
             );
-            assert!(running_in(p), "{} reads as held", p.display());
+            assert!(
+                running_in(p, nix::unistd::geteuid().as_raw()).is_err(),
+                "{} is refused, not free",
+                p.display()
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }
