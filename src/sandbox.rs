@@ -7176,16 +7176,306 @@ mod tests {
         assert!(cut_mark_present(two.to_string().as_bytes()).is_err());
     }
 
-    /// Processes whose command line is exactly `args`.
-    fn running(args: &[&str]) -> usize {
-        let want = args.join("\0") + "\0";
+    /// The variable that marks the processes one test starts (bn-dhm8):
+    /// the tests below find what they started by it, never by a command
+    /// line alone, which another test binary running on the host at the
+    /// same time (another worker's suite), or anyone, may share.
+    const TEST_MARK: &str = "PLAYPEN_TEST_MARK";
+
+    /// A mark no other test carries: the test's name, this process's PID
+    /// and a count.
+    fn test_mark(name: &str) -> String {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{name}.{}.{n}", std::process::id())
+    }
+
+    /// The processes started with `mark` (in the environment they were
+    /// executed with) whose command line is exactly `args`.
+    fn marked(mark: &str, args: &[&str]) -> Vec<Pid> {
+        proc_pids()
+            .filter(|pid| is_marked(*pid, mark, args))
+            .map(Pid::from_raw)
+            .collect()
+    }
+
+    /// The PIDs listed in /proc.
+    fn proc_pids() -> impl Iterator<Item = i32> {
         fs::read_dir("/proc")
             .into_iter()
             .flatten()
             .flatten()
-            .filter_map(|e| fs::read(e.path().join("cmdline")).ok())
-            .filter(|c| c == want.as_bytes())
-            .count()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+    }
+
+    /// The process at `pid` now was started with `mark` and its command
+    /// line is exactly `args`.
+    fn is_marked(pid: i32, mark: &str, args: &[&str]) -> bool {
+        let want = args.join("\0") + "\0";
+        let entry = format!("{TEST_MARK}={mark}");
+        fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|c| c == want.as_bytes())
+            && fs::read(format!("/proc/{pid}/environ"))
+                .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == entry.as_bytes()))
+    }
+
+    /// [`marked`], each with a pidfd opened before its process was checked
+    /// (review th-3vw2fw of cr-34pi1f). A PID read from /proc can pass to
+    /// another process before a signal by number reaches it; a pidfd stays
+    /// the process it was opened for. Opened first, then checked: the
+    /// process checked is the one the pidfd is for, or that one had ended
+    /// before the check and a signal through it reaches nobody.
+    fn marked_handles(mark: &str, args: &[&str]) -> Vec<(Pid, OwnedFd)> {
+        proc_pids()
+            .filter_map(|pid| {
+                // SAFETY: pidfd_open takes a PID and flags and returns a
+                // new descriptor, or -1.
+                let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0_u32) };
+                let fd = i32::try_from(r).ok().filter(|fd| *fd >= 0)?;
+                // SAFETY: `fd` was just returned by pidfd_open; nothing
+                // else owns it.
+                let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+                is_marked(pid, mark, args).then_some((Pid::from_raw(pid), fd))
+            })
+            .collect()
+    }
+
+    /// Sends `signal` to the process of a handle from [`marked_handles`],
+    /// through its pidfd, never by its number.
+    fn signal_marked(handle: &(Pid, OwnedFd), signal: Signal) -> nix::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: pidfd_send_signal takes a pidfd, a signal number, a null
+        // siginfo and flags.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                handle.1.as_raw_fd(),
+                signal as libc::c_int,
+                std::ptr::null::<libc::siginfo_t>(),
+                0_u32,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(nix::errno::Errno::last())
+        }
+    }
+
+    /// Review th-3vw2fw of cr-34pi1f: a signal through a handle from
+    /// [`marked_handles`] does not reach a process that took its PID after
+    /// its own process ended. The PID is passed on on purpose, in a PID
+    /// namespace of the test's own (by `ns_last_pid`), so a signal by
+    /// number would reach the successor.
+    #[test]
+    fn a_marked_handle_does_not_signal_the_process_that_took_its_pid() {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let mut child = Command::new("unshare")
+            .args(["--map-root-user", "--pid", "--fork", "--mount-proc", "--"])
+            .arg(exe)
+            .args([
+                "--exact",
+                "sandbox::tests::a_marked_handle_in_a_pid_namespace",
+                "--include-ignored",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("unshare: {e}"));
+        let end = Instant::now() + Duration::from_secs(60);
+        while matches!(child.try_wait(), Ok(None)) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(text.contains("REUSE-OK"), "{}: {text}", out.status);
+    }
+
+    #[test]
+    #[ignore = "run in a PID namespace of its own by a_marked_handle_does_not_signal_the_process_that_took_its_pid"]
+    fn a_marked_handle_in_a_pid_namespace() {
+        use std::io::Write as _;
+        let mark = test_mark("pid-reuse");
+        let mut first = Command::new("sleep")
+            .arg("32.81")
+            .env(TEST_MARK, &mark)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let pid = i32::try_from(first.id()).unwrap_or_else(|e| panic!("{e}"));
+        let found = marked_handles(&mark, &["sleep", "32.81"]);
+        let pids: Vec<i32> = found.iter().map(|(p, _)| p.as_raw()).collect();
+        assert_eq!(pids, [pid], "the marked sleep");
+        let _ = first.kill();
+        let _ = first.wait();
+        // The next process takes the PID the first had.
+        fs::OpenOptions::new()
+            .append(true)
+            .open("/proc/sys/kernel/ns_last_pid")
+            .and_then(|mut f| f.write_all((pid - 1).to_string().as_bytes()))
+            .unwrap_or_else(|e| panic!("ns_last_pid: {e}"));
+        let mut next = Command::new("sleep")
+            .arg("32.82")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let reused = next.id() == first.id();
+        let sent = signal_marked(&found[0], Signal::SIGKILL);
+        std::thread::sleep(Duration::from_millis(100));
+        let alive = matches!(next.try_wait(), Ok(None));
+        let _ = next.kill();
+        let _ = next.wait();
+        assert!(
+            reused,
+            "the PID was not passed on: {pid} then {}",
+            next.id()
+        );
+        assert!(alive, "the process that took PID {pid} was killed");
+        assert_eq!(sent, Err(nix::errno::Errno::ESRCH));
+        eprintln!("REUSE-OK");
+    }
+
+    /// How many of [`marked`] there are.
+    fn running(mark: &str, args: &[&str]) -> usize {
+        marked(mark, args).len()
+    }
+
+    /// Writes the shell script `body` to `path`, executable, by a child
+    /// process (bn-dhm8): a descriptor this process opened for writing would
+    /// be inherited by a fork in another test's thread until that child's
+    /// exec, and running the script meanwhile fails with ETXTBSY.
+    fn write_script(path: &Path, body: &str) {
+        let made = Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"",
+                "sh",
+            ])
+            .arg(path)
+            .arg(body)
+            .status()
+            .expect("sh");
+        assert!(made.success(), "cannot write {}", path.display());
+    }
+
+    /// bn-dhm8: a script [`write_script`] wrote runs while other threads
+    /// of this process fork without pause, children that live on for 10 ms
+    /// as the suite's forked tests do. Run alone: those children hold every
+    /// descriptor of the process they were forked from, other tests' pipes
+    /// too, which would hold those tests' bounded runs.
+    #[test]
+    fn a_script_written_for_a_test_runs_while_other_threads_fork() {
+        let out = crate::forked_tests::run_alone(
+            "sandbox::tests::script_runs_while_forking_alone",
+            Duration::from_secs(60),
+        );
+        assert!(out.contains("SCRIPTS-OK"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "run alone by a_script_written_for_a_test_runs_while_other_threads_fork"]
+    fn script_runs_while_forking_alone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = std::env::temp_dir().join(format!("bn-dhm8-etxtbsy-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let forking = std::sync::Arc::new(AtomicBool::new(true));
+        let forks: Vec<_> = (0..4)
+            .map(|_| {
+                let forking = std::sync::Arc::clone(&forking);
+                // As the suite's forked tests do: a child that runs on for
+                // a while holds every descriptor it was forked with.
+                std::thread::spawn(move || {
+                    let mut kids = std::collections::VecDeque::new();
+                    while forking.load(Ordering::Relaxed) {
+                        // SAFETY: the child only sleeps and exits.
+                        match unsafe { libc::fork() } {
+                            0 => unsafe {
+                                libc::usleep(10_000);
+                                libc::_exit(0);
+                            },
+                            pid if pid > 0 => kids.push_back(Pid::from_raw(pid)),
+                            _ => {}
+                        }
+                        while let Some(k) = kids.front().copied() {
+                            match waitpid(k, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+                                Ok(nix::sys::wait::WaitStatus::StillAlive) => break,
+                                _ => {
+                                    kids.pop_front();
+                                }
+                            }
+                        }
+                    }
+                    for k in kids {
+                        let _ = waitpid(k, None);
+                    }
+                })
+            })
+            .collect();
+        let mut busy = Vec::new();
+        for i in 0..200 {
+            let p = dir.join(format!("s{i}"));
+            write_script(&p, "exit 0");
+            match Command::new(&p).status() {
+                Ok(s) => assert!(s.success(), "{s}"),
+                Err(e) => busy.push(format!("{i}: {e}")),
+            }
+        }
+        forking.store(false, Ordering::Relaxed);
+        for f in forks {
+            let _ = f.join();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            busy.is_empty(),
+            "{} of 200 could not run: {busy:?}",
+            busy.len()
+        );
+        eprintln!("SCRIPTS-OK");
+    }
+
+    /// Processes with the command lines a test looks for but not its mark,
+    /// as another suite's would be (bn-dhm8): the test must neither count
+    /// nor kill them. Killed when dropped.
+    struct Decoys(Vec<std::process::Child>);
+
+    impl Decoys {
+        fn start(lines: &[&[&str]]) -> Self {
+            Self(
+                lines
+                    .iter()
+                    .map(|a| {
+                        Command::new(a[0])
+                            .args(&a[1..])
+                            .env_remove(TEST_MARK)
+                            .stdin(std::process::Stdio::null())
+                            .spawn()
+                            .expect("a decoy")
+                    })
+                    .collect(),
+            )
+        }
+
+        /// Every decoy is still running: the test did not kill another's
+        /// process.
+        fn all_alive(&mut self) -> bool {
+            self.0.iter_mut().all(|c| matches!(c.try_wait(), Ok(None)))
+        }
+    }
+
+    impl Drop for Decoys {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
     }
 
     /// bn-1wqu: an `nft` that does not answer a listing of the table is
@@ -7198,12 +7488,15 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         let script = |name: &str, body: &str| {
             let p = dir.join(name);
-            fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write");
-            fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .expect("chmod");
+            write_script(&p, body);
             p
         };
-        let hung = script("hung", "exec sleep 30.91");
+        let mark = test_mark("nft-listing");
+        let mut decoys = Decoys::start(&[&["sleep", "32.91"]]);
+        let hung = script(
+            "hung",
+            &format!("export {TEST_MARK}={mark}; exec sleep 32.91"),
+        );
         let big = script("big", "head -c 200000 /dev/zero | tr '\\0' x");
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -7222,7 +7515,12 @@ mod tests {
         );
         assert!(took < Duration::from_secs(1), "{took:?}");
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(running(&["sleep", "30.91"]), 0, "the hung nft was left");
+        assert_eq!(
+            running(&mark, &["sleep", "32.91"]),
+            0,
+            "the hung nft was left"
+        );
+        assert!(decoys.all_alive(), "another's sleep 32.91 was killed");
         assert_eq!(big.map(|s| s.len()), Ok(200_000));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7264,9 +7562,16 @@ mod tests {
     /// capped.
     #[test]
     fn a_bounded_run_neither_blocks_on_a_held_pipe_nor_leaves_its_group() {
+        let mark = test_mark("held-pipe");
+        let mut decoys = Decoys::start(&[
+            &["sleep", "32.71"],
+            &["sleep", "32.72"],
+            &["sleep", "32.73"],
+        ]);
         let started = Instant::now();
         let mut held = Command::new("sh");
-        held.args(["-c", "sleep 30.71 & echo refused >&2; exit 1"]);
+        held.env(TEST_MARK, &mark)
+            .args(["-c", "sleep 32.71 & echo refused >&2; exit 1"]);
         let ran = run_bounded(held, Instant::now() + Duration::from_secs(5))
             .unwrap_or_else(|e| panic!("{e}"));
         assert!(
@@ -7278,14 +7583,15 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&ran.stderr).trim(), "refused");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
-            running(&["sleep", "30.71"]),
+            running(&mark, &["sleep", "32.71"]),
             0,
             "the background sleep was left"
         );
 
         let started = Instant::now();
         let mut hung = Command::new("sh");
-        hung.args(["-c", "sleep 30.72 & exec sleep 30.73"]);
+        hung.env(TEST_MARK, &mark)
+            .args(["-c", "sleep 32.72 & exec sleep 32.73"]);
         let e = run_bounded(hung, Instant::now() + Duration::from_millis(300))
             .err()
             .unwrap_or_default();
@@ -7297,9 +7603,10 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(
-            running(&["sleep", "30.72"]) + running(&["sleep", "30.73"]),
+            running(&mark, &["sleep", "32.72"]) + running(&mark, &["sleep", "32.73"]),
             0
         );
+        assert!(decoys.all_alive(), "another's sleep was killed");
 
         let mut loud = Command::new("head");
         loud.args(["-c", "100000", "/dev/zero"]);
@@ -7598,27 +7905,22 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let started = Instant::now();
+        let mark = test_mark("setsid-held");
+        let mut decoys = Decoys::start(&[&["sleep", "32.75"]]);
         let mut held = Command::new("sh");
-        held.args(["-c", "setsid sleep 30.75 & echo listed"]);
+        held.env(TEST_MARK, &mark)
+            .args(["-c", "setsid sleep 32.75 & echo listed"]);
         let ran = run_bounded(held, Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|e| panic!("{e}"));
         let took = started.elapsed();
         let left = take_left_running();
         let flagged = LEFT_ANY.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let pids: Vec<String> = fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-            .filter(|n| {
-                fs::read(format!("/proc/{n}/cmdline")).is_ok_and(|c| c == b"sleep\x0030.75\x00")
-            })
-            .collect();
-        for p in &pids {
-            if let Ok(p) = p.parse() {
-                let _ = nix::sys::signal::kill(Pid::from_raw(p), Signal::SIGKILL);
-            }
+        let found = marked_handles(&mark, &["sleep", "32.75"]);
+        for handle in &found {
+            let _ = signal_marked(handle, Signal::SIGKILL);
         }
+        let pids: Vec<Pid> = found.iter().map(|(p, _)| *p).collect();
+        assert!(decoys.all_alive(), "another's sleep 32.75 was killed");
         assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "listed");
         assert_eq!(pids.len(), 1, "the setsid sleep: {pids:?}");
         let want = format!(
@@ -7641,27 +7943,22 @@ mod tests {
         let _one = LEFT_TESTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mark = test_mark("setsid-deadline");
+        let mut decoys = Decoys::start(&[&["sleep", "32.76"]]);
         let mut hung = Command::new("sh");
-        hung.args(["-c", "setsid sleep 30.76 & exec sleep 30.77"]);
+        hung.env(TEST_MARK, &mark)
+            .args(["-c", "setsid sleep 32.76 & exec sleep 32.77"]);
         let e = run_bounded(hung, Instant::now() + Duration::from_millis(300))
             .err()
             .unwrap_or_default();
         let left = take_left_running();
         let flagged = LEFT_ANY.swap(false, std::sync::atomic::Ordering::Relaxed);
-        let pids: Vec<String> = fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-            .filter(|n| {
-                fs::read(format!("/proc/{n}/cmdline")).is_ok_and(|c| c == b"sleep\x0030.76\x00")
-            })
-            .collect();
-        for p in &pids {
-            if let Ok(p) = p.parse() {
-                let _ = nix::sys::signal::kill(Pid::from_raw(p), Signal::SIGKILL);
-            }
+        let found = marked_handles(&mark, &["sleep", "32.76"]);
+        for handle in &found {
+            let _ = signal_marked(handle, Signal::SIGKILL);
         }
+        let pids: Vec<Pid> = found.iter().map(|(p, _)| *p).collect();
+        assert!(decoys.all_alive(), "another's sleep 32.76 was killed");
         assert_eq!(pids.len(), 1, "the setsid sleep: {pids:?}");
         let want = format!(
             "outside its process group, PID {} still held its output when the group was killed",
@@ -7681,11 +7978,15 @@ mod tests {
     /// after 10 s, so a regression fails it instead of hanging the suite.
     #[test]
     fn a_bounded_run_is_not_held_by_a_process_that_floods_its_output() {
+        let mark = test_mark("flood");
+        let mut decoys = Decoys::start(&[&["sleep", "32.84"]]);
+        let flood_mark = mark.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let flood = |args: &[&str]| {
                 let mut cmd = Command::new("sh");
-                cmd.args(["-c", &args.join(" ")]);
+                cmd.env(TEST_MARK, &flood_mark)
+                    .args(["-c", &args.join(" ")]);
                 let started = Instant::now();
                 let ran = run_bounded(cmd, Instant::now() + Duration::from_millis(300));
                 (ran, started.elapsed())
@@ -7693,7 +7994,7 @@ mod tests {
             let dd = "dd if=/dev/zero bs=65536 status=none";
             let out = flood(&["exec", dd, "count=999999931"]);
             let err = flood(&["exec", dd, "count=999999932", ">&2"]);
-            let on = flood(&["trap '' PIPE;", dd, "count=999999933;", "exec sleep 30.84"]);
+            let on = flood(&["trap '' PIPE;", dd, "count=999999933;", "exec sleep 32.84"]);
             let _ = tx.send((out, err, on));
         });
         let (out, err, on) = rx
@@ -7747,8 +8048,9 @@ mod tests {
                 "count=999999933",
             ],
         ] {
-            assert_eq!(running(&args), 0, "{args:?} left");
+            assert_eq!(running(&mark, &args), 0, "{args:?} left");
         }
-        assert_eq!(running(&["sleep", "30.84"]), 0, "sleep left");
+        assert_eq!(running(&mark, &["sleep", "32.84"]), 0, "sleep left");
+        assert!(decoys.all_alive(), "another's sleep 32.84 was killed");
     }
 }
