@@ -1196,7 +1196,15 @@ The supervisor’s human-readable diagnostics on stderr include the following me
   now refuses all traffic but loopback; sending SIGTERM to the command
   (SIGKILL in 3 s)`. When egress could not be closed: `the approval ended
   at TIME; egress could not be closed in the firewall (WHY), so the
-  command is killed now with SIGKILL, without the grace`;
+  command is killed now with SIGKILL, without the grace`. WHY is the
+  `nft` error, `nft add element did not finish in time and was killed with
+  its process group` when it did not answer within 1.5 s, or `the sandbox
+  did not confirm the cut within 2 s`; an `nft` that `SIGKILL` did not end
+  within 2 s is then named as left running (`the cut's nft (PATH): PID N
+  had not ended ...`, on stderr and in the report's `message`; the line
+  is at most 1024 characters, and a PATH too long for it loses its
+  middle to `…`, never the PID or the state), and playpen exits 1 when
+  the command exited 0;
 - with `--pass`, when a re-read finds a harmless edit: `the pass was edited
   (now sha256:...); nothing this run uses changed, so the command continues
   under the rules loaded at start. ...`;
@@ -1314,7 +1322,7 @@ native`").
 
 A stdout that cannot be written never changes an exit status. The listing commands (`rules`, `plan`, `suggest`, `doctor`, `compare`, `help`) stop writing at the first failed write and exit with the status they would have had, normally 0. With `--format json` and no `--report`, `run` loses the report when stdout is closed (`EPIPE` or `EIO`), says so on stderr, and exits with the status it would have had.
 
-With `--on-drop stop`, a run whose drop counters can no longer be read while the command runs is stopped as at a drop. That is when an `nft` listing was left running, and playpen starts no other; or when the readings have failed for at least 10 s, two or more in a row (an `nft` that exits with an error, prints what is not its JSON, or does not answer a listing within its 10 s, at every reading), and WHY is then `the readings have failed for N s: ` and the last reading's error. Playpen says so on stderr at that moment, the report's `stop_reason` is `the drop counters could no longer be read (WHY), so a drop could not be seen (--on-drop stop)`, and the run never exits 0, as for a tripped cut: 143 when the SIGTERM ends the command, 1 if it exits 0 (the `--events-fd` stream has the reading's `denied_unreadable`, and no `stopping` record for it). With `--on-drop cut` or `--live-drops` the command runs on: after a listing left running playpen says on stderr that dropped destinations are no longer reported while it runs; readings that fail go on, and the first failure is the run's `denied_unreadable`.
+With `--on-drop stop`, a run whose drop counters can no longer be read while the command runs is stopped as at a drop. That is when an `nft` listing was left running, and playpen starts no other; or when the readings have failed for at least 10 s, two or more in a row (an `nft` that exits with an error, prints what is not its JSON, or does not answer a listing within its 10 s, at every reading), and WHY is then `the readings have failed for N s: ` and the last reading's error. How soon that is depends on how they fail: about 10 s after the first failed reading when `nft` fails at once (readings come every 2 s), and up to about 22 s when `nft` does not answer, since each such listing fails only when it is killed at its 10 s deadline, and the second ends about 12 s after the first (the next reading's start and its own 10 s). Playpen says so on stderr at that moment, the report's `stop_reason` is `the drop counters could no longer be read (WHY), so a drop could not be seen (--on-drop stop)`, and the run never exits 0, as for a tripped cut: 143 when the SIGTERM ends the command, 1 if it exits 0 (the `--events-fd` stream has the reading's `denied_unreadable`, and no `stopping` record for it). With `--on-drop cut` or `--live-drops` the command runs on: after a listing left running playpen says on stderr that dropped destinations are no longer reported while it runs; readings that fail go on, and the first failure is the run's `denied_unreadable`.
 
 With `--on-drop stop`, a run whose cut tripped never exits 0. That covers
 a command that catches SIGTERM and exits 0 in its grace, and one that
@@ -1326,7 +1334,10 @@ at teardown is above 0 (`egress_cut` is not null). A run with `--on-drop
 stop` whose `dropped` counter could not be read at teardown, when no
 reading found the cut tripped, cannot tell whether a packet tripped it, and
 never exits 0 either: 1 when the command exited 0 (`dropped_error` says
-why, and `egress_cut` is null). With `--on-drop cut` the command's status
+why the counters could not be read, `egress_cut` is null, and the
+report's `message` and the stderr summary say `with --on-drop stop, a run
+whose drop counters could not be read at its end never exits 0: a dropped
+packet may have tripped the cut`). With `--on-drop cut` the command's status
 stands, tripped or not; `--fail-on-drop` still applies to both.
 
 A command can itself exit with 1 or 2. To tell these apart, use
@@ -2696,7 +2707,7 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `playpen_version` | string | version of playpen |
 | `outcome` | `"ran"`, `"refused"`, `"not_started"`, `"error"` | see 4.2 |
 | `startup_evidence` | `"not_started"`, `"exec_and_exit"`, `"unknown"` | evidence available for deciding whether a retry is safe |
-| `message` | string or null | why, for anything but `"ran"`; with `"ran"`, says so when the `--report` file was replaced while the command ran, and what the teardown could not finish: the run's cgroup not closed, or a process left running because `SIGKILL` did not end it within 2 s (the pass broker, an `nft` that did not answer, or the DNS stub), with its PID and what it was waiting in, or a task of the run that held its PID namespace open 5 s after the namespace's first process began to exit (`a task of the run holds its PID namespace open and was left running: PID N ...`, said on stderr at that moment too; under `--profile observed-native` the service keeps the run open until it ends, and a launch meanwhile is refused naming it); playpen then exits 1 when the command exited 0, whether or not the run had a cgroup of its own. It is null otherwise |
+| `message` | string or null | why, for anything but `"ran"`; with `"ran"`, says so when the `--report` file was replaced while the command ran, and what the teardown could not finish: the run's cgroup not closed, or a process left running because `SIGKILL` did not end it within 2 s (the pass broker, an `nft` that did not answer, or the DNS stub), with its PID and what it was waiting in, or a task of the run that held its PID namespace open 5 s after the namespace's first process began to exit (`a task of the run holds its PID namespace open and was left running: PID N ...`, said on stderr at that moment too; under `--profile observed-native` the service keeps the run open until it ends, and a launch meanwhile is refused naming it); playpen then exits 1 when the command exited 0, whether or not the run had a cgroup of its own. With `--on-drop stop`, it also says why playpen exits 1 when the command exited 0 and the drop counters could not be read at the run's end (section 4.2). It is null otherwise |
 | `command` | array of strings | the command line |
 | `allowed` | array of strings | approved specs (canonical form once parsed; as typed when refused; with `--pass`, the rules from the pass once loaded) |
 | `hosts` | array of strings | `--host` entries as given; then, with `--pass-hosts` and once the pass is loaded, each entry taken from the pass as `NAME=ADDR (pass: LABEL[, LABEL]...)` |

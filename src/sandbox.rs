@@ -869,6 +869,14 @@ const CUT: u8 = b'x';
 /// instead of giving the command the grace (see [`Cut::Failed`]).
 pub const CUT_LIMIT: Duration = Duration::from_secs(2);
 
+/// How long C lets nft take to add the cut and confirm it
+/// ([`close_egress_within`]); past it nft is killed and C answers P with
+/// why. Under [`CUT_LIMIT`], so P learns why rather than that C did not
+/// answer, unless nft cannot be killed (in uninterruptible sleep): C then
+/// names it as left running ([`run_bounded`], bn-j5kv).
+const C_CUT_WITHIN: Duration = Duration::from_millis(1500);
+const _: () = assert!(C_CUT_WITHIN.as_millis() < CUT_LIMIT.as_millis());
+
 /// How often P tells I that it is running.
 const BEAT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -3310,17 +3318,21 @@ fn watch_sandbox(
                 Ok(0) => listening = false,
                 Ok(n) => {
                     for _ in bytes[..n].iter().filter(|&&b| b == CUT) {
-                        match cut.get_or_insert_with(|| close_egress(nft)) {
+                        match cut.get_or_insert_with(|| close_egress_within(nft, C_CUT_WITHIN)) {
                             Ok(()) => write_line(up_w, "cut"),
                             Err(why) => write_line(up_w, &format!("cuterr {why}")),
                         }
+                        // An nft the cut's deadline could not end is said
+                        // at once, as a listing's is, and as the cut's
+                        // (bn-j5kv).
+                        send_left_running_as(up_w, &format!("the cut's nft ({}): ", nft.display()));
                     }
                 }
                 Err(Errno::EINTR | Errno::EAGAIN) => {}
                 Err(_) => listening = false,
             }
         }
-        // SIGCHLD also comes from the nft run by `close_egress` and
+        // SIGCHLD also comes from the nft run by `close_egress_within` and
         // `read_drops_live`, and from the DNS stub, which `Stub::report`
         // reaps.
         while let Ok(Some(_)) = chld.read_signal() {}
@@ -3417,27 +3429,15 @@ fn list_dropped_counter(nft: &Path) -> Result<String, String> {
 
 /// Adds the element [`ruleset::CUT_MARK`] to the [`ruleset::CUT_SET`]:
 /// from now on the ruleset refuses every packet that is not loopback, in
-/// both directions. Nothing else in the table changes.
-pub(crate) fn close_egress(nft: &Path) -> Result<(), String> {
-    let out = cut_command(nft)
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", nft.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "nft add element failed ({}): {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-/// [`close_egress`] for the hostile preview, bounded and confirmed: nft
-/// must add the cut and a read-back of [`ruleset::CUT_SET`] must show it
-/// holding exactly [`ruleset::CUT_MARK`], both within `limit`. Each nft
-/// runs in its own process group, its output is read without blocking and
-/// capped ([`run_bounded`]), and past the deadline the group is killed and
-/// reaped. An nft that exits 0 without adding the element is a failure.
+/// both directions. Nothing else in the table changes. Bounded and
+/// confirmed, for stage C's cut ([`C_CUT_WITHIN`], bn-j5kv) and the hostile
+/// preview's: nft must add the cut and a read-back of [`ruleset::CUT_SET`]
+/// must show it holding exactly [`ruleset::CUT_MARK`], both within
+/// `limit`. Each nft runs in its own process group, its output is read
+/// without blocking and capped ([`run_bounded`]), and past the deadline the
+/// group is killed and reaped; one that `SIGKILL` does not end is left
+/// running and named. An nft that exits 0 without adding the element is a
+/// failure.
 ///
 /// # Errors
 /// When nft cannot be run, fails, does not finish in time, or the read-back
@@ -3871,11 +3871,43 @@ static LEFT_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Sends P a `left WHY` line for each process [`run_bounded`] has left
 /// running since the last call, as soon as C learns of it.
 fn send_left_running(up_w: &OwnedFd) {
+    send_left_running_as(up_w, "");
+}
+
+/// [`send_left_running`], each line's WHY led by `what`: which nft it was.
+fn send_left_running_as(up_w: &OwnedFd, what: &str) {
     for why in take_left_running() {
         // One line, so one write on the pipe others write to as well.
-        let why: String = why.chars().take(1024).collect();
-        write_line(up_w, &format!("left {}", why.replace('\n', " ")));
+        write_line(up_w, &format!("left {}", left_line(what, &why)));
     }
+}
+
+/// The most characters of a `left` line's WHY.
+const LEFT_LINE_MAX: usize = 1024;
+
+/// `what` then `why` on one line of at most [`LEFT_LINE_MAX`] characters.
+///
+/// `why` names the process and its state, so it is the part kept: a
+/// `what` too long for the rest (an operator's long `PLAYPEN_NFT` path)
+/// loses its middle to `…` (review th-1fsrow of cr-1cf1an).
+fn left_line(what: &str, why: &str) -> String {
+    let what = what.replace('\n', " ");
+    let why = why.replace('\n', " ");
+    let (what_n, why_n) = (what.chars().count(), why.chars().count());
+    if what_n + why_n <= LEFT_LINE_MAX {
+        return format!("{what}{why}");
+    }
+    let room = LEFT_LINE_MAX.saturating_sub(why_n);
+    if room < 2 {
+        return why.chars().take(LEFT_LINE_MAX).collect();
+    }
+    let head = (room - 1) / 2;
+    let tail = room - 1 - head;
+    let mut s: String = what.chars().take(head).collect();
+    s.push('…');
+    s.extend(what.chars().skip(what_n - tail));
+    s.push_str(&why);
+    s
 }
 
 /// What [`run_bounded`] left running in this process, until taken: C sends
@@ -7664,6 +7696,32 @@ mod tests {
         );
         let _ = on.kill();
         let _ = on.wait();
+    }
+
+    /// A `left` line keeps the PID and the state whatever the length of
+    /// what leads it: a long `PLAYPEN_NFT` path loses its middle, not the
+    /// PID (review th-1fsrow of cr-1cf1an).
+    #[test]
+    fn a_left_line_keeps_the_pid_whatever_the_path() {
+        let why = "PID 145 had not ended 2000 ms after SIGKILL: it is in uninterruptible sleep (state D, waiting in percpu_rwsem_wait), which no signal interrupts; it ends when that wait does";
+        let short = left_line("the cut's nft (/usr/bin/nft): ", why);
+        assert_eq!(short, format!("the cut's nft (/usr/bin/nft): {why}"));
+        let path = format!(
+            "/run/{}/nft",
+            std::iter::repeat_n("a".repeat(250), 16)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let line = left_line(&format!("the cut's nft ({path}): "), why);
+        assert_eq!(line.chars().count(), LEFT_LINE_MAX, "{line}");
+        assert!(line.starts_with("the cut's nft (/run/aaa"), "{line}");
+        assert!(line.ends_with(&format!("a/nft): {why}")), "{line}");
+        assert_eq!(line.matches('…').count(), 1, "{line}");
+        let lines = left_line("x\ny: ", "PID 1\nleft");
+        assert_eq!(lines, "x y: PID 1 left");
+        let huge = "W".repeat(5000);
+        let only = left_line("what: ", &huge);
+        assert_eq!(only, "W".repeat(LEFT_LINE_MAX));
     }
 
     /// A process that exits but leaves a descendant holding its stderr does

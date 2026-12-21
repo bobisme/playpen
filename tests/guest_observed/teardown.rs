@@ -15,17 +15,25 @@ const NFT_DIR: &str = "/run/nft-hang";
 /// returns only when `argv` is none of them.
 pub fn modes() {
     let argv: Vec<String> = std::env::args().collect();
-    if argv
-        .first()
-        .is_some_and(|a| Path::new(a).parent() == Some(Path::new(NFT_DIR)))
-    {
+    if argv.first().is_some_and(|a| {
+        let a = Path::new(a);
+        a.starts_with(NFT_DIR) && a.file_name() == Some("nft".as_ref())
+    }) {
         nft_wrapper(&argv[1..]);
     }
+    // `--up SECS [MS ADDR]`: says `up`, and with MS and ADDR sends one
+    // datagram to ADDR MS ms later (bn-j5kv); exits SECS s after `up`.
     if argv.get(1).map(String::as_str) == Some("--up") {
         println!("up");
         let _ = io::stdout().flush();
+        let start = Instant::now();
         let secs = argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
-        std::thread::sleep(Duration::from_secs(secs));
+        if let (Some(ms), Some(addr)) = (argv.get(3).and_then(|s| s.parse().ok()), argv.get(4)) {
+            std::thread::sleep(Duration::from_millis(ms));
+            let sock = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+            let _ = sock.send_to(b"x", addr.as_str());
+        }
+        std::thread::sleep(Duration::from_secs(secs).saturating_sub(start.elapsed()));
         std::process::exit(0);
     }
     if argv.get(1).map(String::as_str) == Some("--sleep") {
@@ -89,6 +97,16 @@ fn nft_wrapper(args: &[String]) -> ! {
         loop {
             std::thread::sleep(Duration::from_secs(60));
         }
+    }
+    // `cut-frozen`: the cut (`add element`) blocks on the frozen
+    // filesystem (bn-j5kv).
+    if mode == Some("cut-frozen")
+        && args.iter().any(|a| a == "add")
+        && args.iter().any(|a| a == "element")
+    {
+        let at = lines.next().unwrap_or_default();
+        let _ = std::fs::File::create(Path::new(at).join("nft-was-here"));
+        std::process::exit(1);
     }
     // `load-sleep`, `load-frozen`: the ruleset load (`-f`) sleeps until
     // killed, or blocks on the frozen filesystem (bn-2u0e).
@@ -627,10 +645,16 @@ struct DefaultRun {
 /// (after the ruleset's verification listing); thaws once the launcher
 /// has exited, and waits for the `nft` processes to end.
 fn default_run(name: &str, args: &[&str], secs: &str, mode: &str) -> DefaultRun {
+    default_run_at(name, args, secs, mode, &Path::new(NFT_DIR).join("nft"))
+}
+
+/// [`default_run`] with the wrapper at `nft`, a path named `nft` under
+/// `NFT_DIR`.
+fn default_run_at(name: &str, args: &[&str], secs: &str, mode: &str, nft: &Path) -> DefaultRun {
     let at = guest_btrfs(name);
     std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
-    std::fs::create_dir_all(NFT_DIR).expect("mkdir");
-    let nft = Path::new(NFT_DIR).join("nft");
+    std::fs::create_dir_all(nft.parent().expect("a parent")).expect("mkdir");
+    let nft = nft.to_path_buf();
     let _ = std::fs::remove_file(&nft);
     std::os::unix::fs::symlink(HELPER, &nft).expect("link the wrapper");
     let flag = Path::new(NFT_DIR).join("flag");
@@ -909,6 +933,71 @@ pub fn nft_every_reading_sleeps_case() {
     assert!(d.code.is_some_and(|c| c != 0), "exit {:?}", d.code);
 }
 
+/// bn-j5kv (NIT 4 of the bn-2u0e review): stage C's cut is bounded and
+/// what it leaves is named. With `--on-drop stop`, a dropped packet trips
+/// the cut, and the nft adding it blocks where `SIGKILL` cannot end it, on
+/// a frozen btrfs. Playpen kills the command without the grace, exits in a
+/// bounded time, and names that nft, by PID and as the cut's, as left
+/// running; the run does not exit 0. At 620e9695 C waited for it without
+/// bound, its readings stopped, and it was not named.
+pub fn nft_cut_frozen_case() {
+    // A `PLAYPEN_NFT` path longer than the line that names what the cut
+    // left: its middle is cut, never the PID (review th-1fsrow of
+    // cr-1cf1an).
+    let nft = Path::new(NFT_DIR)
+        .join(
+            std::iter::repeat_n("d".repeat(200), 6)
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+        .join("nft");
+    let d = default_run_at(
+        "nftcut",
+        &["--lo-addr", "192.0.2.2", "--on-drop", "stop"],
+        "40 1000 192.0.2.2:9581",
+        "cut-frozen",
+        &nft,
+    );
+    assert!(
+        d.stderr
+            .contains("egress could not be closed in the firewall ("),
+        "the cut did not fail: {}",
+        d.stderr
+    );
+    assert_eq!(d.stuck.len(), 1, "not one nft left in D: {:?}", d.stuck);
+    let pid = d.stuck[0].split(' ').next().unwrap_or("none");
+    let want = format!(
+        "ddd/nft): PID {pid} had not ended 2000 ms after SIGKILL: it is in uninterruptible sleep (state D"
+    );
+    // The cut's line, from its start to the end of its WHY.
+    let end = "it ends when that wait does";
+    let line = d
+        .message
+        .find("the cut's nft (")
+        .map(|i| &d.message[i..])
+        .and_then(|l| l.find(end).map(|e| &l[..e + end.len()]))
+        .unwrap_or_default();
+    assert!(
+        line.starts_with(&format!("the cut's nft ({NFT_DIR}/ddd"))
+            && line.contains('…')
+            && line.chars().count() <= 1024,
+        "the cut's line not led by its shortened path: {:?}",
+        d.message
+    );
+    assert!(
+        d.message.contains(&want),
+        "{want:?} not in the message {:?}",
+        d.message
+    );
+    assert!(
+        d.stderr.contains(&format!("playpen: {line}")),
+        "{line:?} not on stderr: {}",
+        d.stderr
+    );
+    assert!(d.took < Duration::from_secs(30), "{:?}", d.took);
+    assert!(d.code.is_some_and(|c| c != 0), "exit {:?}", d.code);
+}
+
 /// `playpen run --no-network ARGS --report REP -- HELPER --up SECS` under
 /// the default profile, as the operator, with `nft` as `PLAYPEN_NFT`.
 fn launch_default(
@@ -922,7 +1011,8 @@ fn launch_default(
         .args(args)
         .arg("--report")
         .arg(rep)
-        .args(["--", HELPER, "--up", secs])
+        .args(["--", HELPER, "--up"])
+        .args(secs.split(' '))
         .env_clear()
         .env("PATH", "/usr/bin")
         .env("HOME", "/home/op")

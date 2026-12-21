@@ -848,19 +848,30 @@ fn fail_on_drop_summary(out: &mut String, r: &Report) {
     );
 }
 
-/// The line for a cut that a dropped packet tripped (`--on-drop`), and
-/// the one for a run with `--on-drop stop` that exits 1 because it cannot
-/// tell whether one did (bn-2u0e).
-fn egress_cut_summary(out: &mut String, r: &Report) {
-    if r.on_drop
+/// Why a run with `--on-drop stop` exits 1 though its command exited 0,
+/// when its drop counters could not be read at its end.
+///
+/// It then cannot tell whether a dropped packet tripped the cut (bn-2u0e).
+/// Said on stderr ([`text_summary`]) and in the report's `message`
+/// (bn-j5kv: a reader of the JSON had to infer it).
+#[must_use]
+pub fn unread_stop(r: &Report) -> Option<&'static str> {
+    (r.on_drop
         .as_ref()
         .is_some_and(|o| o.on_drop == crate::tripwire::OnDrop::Stop && o.unread)
         && r.exit_code == Some(0)
-        && r.playpen_exit_status == 1
-    {
-        out.push_str(
-            "playpen: exiting with status 1: with --on-drop stop, a run whose drop counters could not be read at its end never exits 0: a dropped packet may have tripped the cut\n",
-        );
+        && r.playpen_exit_status == 1)
+        .then_some(
+            "with --on-drop stop, a run whose drop counters could not be read at its end never exits 0: a dropped packet may have tripped the cut",
+        )
+}
+
+/// The line for a cut that a dropped packet tripped (`--on-drop`), and
+/// the one for a run with `--on-drop stop` that exits 1 because it cannot
+/// tell whether one did ([`unread_stop`]).
+fn egress_cut_summary(out: &mut String, r: &Report) {
+    if let Some(why) = unread_stop(r) {
+        let _ = writeln!(out, "playpen: exiting with status 1: {why}");
     }
     let Some((on_drop, cut)) = r
         .on_drop

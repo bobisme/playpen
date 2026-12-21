@@ -68,7 +68,10 @@ fn tmpdir(name: &str) -> PathBuf {
 ///   `dropped` counter (each live reading) fails, prints what is not JSON,
 ///   or sleeps;
 /// - `final-error`: a listing of the table after the first (the
-///   verification) fails.
+///   verification) fails;
+/// - `counter-sleep-once`: the first listing of the `dropped` counter
+///   sleeps (and is killed at its deadline), the rest are real (bn-j5kv);
+/// - `cut-sleep`: the cut (`add element`) sleeps (bn-j5kv).
 ///
 /// Each process that sleeps writes its PID to `dir/sleepers`.
 fn wrapper(dir: &Path, mode: &str) -> PathBuf {
@@ -84,7 +87,11 @@ case " $* " in
     counter-error) echo 'simulated: the counter listing failed' >&2; exit 1 ;;
     counter-garbage) echo 'this is not JSON'; exit 0 ;;
     counter-sleep) echo $$ >>"$D/sleepers"; exec sleep 600 ;;
+    counter-sleep-once)
+        if mkdir "$D/slept" 2>/dev/null; then echo $$ >>"$D/sleepers"; exec sleep 600; fi ;;
     esac ;;
+*" add element "*)
+    if [ "$MODE" = cut-sleep ]; then echo $$ >>"$D/sleepers"; exec sleep 600; fi ;;
 *" list table "*)
     n=$(cat "$D/tables" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"$D/tables"
     if [ "$MODE" = final-error ] && [ $n -gt 1 ]; then echo 'simulated: the table listing failed' >&2; exit 1; fi ;;
@@ -247,12 +254,20 @@ fn stop_with_the_counters_unread_at_the_end_never_exits_0() {
         assert!(r.report["egress_cut"].is_null(), "{}", r.report);
         assert_eq!(r.code, Some(want), "--on-drop {on_drop}: {}", r.stderr);
         assert_eq!(r.report["playpen_exit_status"], want, "{}", r.report);
-        let line = "playpen: exiting with status 1: with --on-drop stop, a run whose drop counters could not be read at its end never exits 0: a dropped packet may have tripped the cut";
+        let why = "with --on-drop stop, a run whose drop counters could not be read at its end never exits 0: a dropped packet may have tripped the cut";
+        let line = format!("playpen: exiting with status 1: {why}");
         assert_eq!(
-            r.stderr.contains(line),
+            r.stderr.contains(&line),
             on_drop == "stop",
             "--on-drop {on_drop}: {}",
             r.stderr
+        );
+        // bn-j5kv: the report says why too, for a reader of the JSON.
+        let message = r.report["message"].as_str().unwrap_or_default();
+        assert_eq!(
+            message.contains(why),
+            on_drop == "stop",
+            "--on-drop {on_drop}: the report's message {message:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -363,5 +378,115 @@ fn a_stop_for_failing_readings_exits_1_when_the_command_exits_0() {
     assert_eq!(r.report["exit_code"], 0, "{}", r.report);
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert_eq!(r.report["playpen_exit_status"], 1, "{}", r.report);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The PIDs the wrapper wrote to `dir/sleepers`, alive or not.
+fn sleepers(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("sleepers"))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// bn-j5kv (NIT 3 of the bn-2u0e review): one reading that fails, here by
+/// not answering until it is killed at its 10 s deadline, does not stop a
+/// healthy run under `--on-drop stop`: the next reading succeeds, and the
+/// command runs its 20 s and exits 0. Its failure alone lasts the bound
+/// ([`FAILING_BLIND`] in `live_drops`), so a rule that counted one failure
+/// would stop it.
+#[test]
+fn one_reading_that_fails_does_not_stop_a_healthy_run() {
+    require!();
+    let dir = tmpdir("sleep-once");
+    let nft = wrapper(&dir, "counter-sleep-once");
+    let r = run(
+        &dir,
+        &nft,
+        &["--no-network", "--on-drop", "stop", "--", "sleep", "20"],
+        Duration::from_secs(90),
+    );
+    println!(
+        "counter-sleep-once: exit {:?} in {:?}; stop_reason {}; sleepers {:?}, left {:?}; stderr:\n{}",
+        r.code,
+        r.took,
+        r.report["stop_reason"],
+        sleepers(&dir),
+        r.sleepers_left,
+        r.stderr
+    );
+    assert_eq!(
+        sleepers(&dir).len(),
+        1,
+        "the first reading did not fail as planted"
+    );
+    assert!(
+        !r.stderr
+            .contains("--on-drop stop cannot see a drop, so the command is stopped"),
+        "the run was stopped: {}",
+        r.stderr
+    );
+    assert!(r.report["stop_reason"].is_null(), "{}", r.report);
+    assert_eq!(r.report["exit_code"], 0, "{}", r.report);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(r.took >= Duration::from_secs(20), "{:?}", r.took);
+    assert!(
+        r.sleepers_left.is_empty(),
+        "nft was left running: {:?}",
+        r.sleepers_left
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// bn-j5kv (NIT 4 of the bn-2u0e review): stage C's cut is bounded like
+/// every other nft. With `--on-drop stop`, a dropped packet trips the cut,
+/// and the nft adding it does not answer: C kills it at its deadline,
+/// under P's, and answers why; playpen kills the command without the
+/// grace, says why the cut failed, and leaves no nft. At 620e9695 C waited
+/// for that nft without bound, and P said only that the sandbox did not
+/// confirm the cut.
+#[test]
+fn a_cut_whose_nft_does_not_answer_is_killed_and_said() {
+    require!();
+    let dir = tmpdir("cut-sleep");
+    let nft = wrapper(&dir, "cut-sleep");
+    let r = run(
+        &dir,
+        &nft,
+        &[
+            "--no-network",
+            "--lo-addr",
+            "192.0.2.2",
+            "--on-drop",
+            "stop",
+            "--",
+            "sh",
+            "-c",
+            "\"$0\" probe send 192.0.2.2:9581/udp --every-ms 60000 >/dev/null & sleep 30",
+            BIN,
+        ],
+        Duration::from_secs(60),
+    );
+    println!(
+        "cut-sleep: exit {:?} in {:?}; stop_reason {}; sleepers {:?}, left {:?}; stderr:\n{}",
+        r.code,
+        r.took,
+        r.report["stop_reason"],
+        sleepers(&dir),
+        r.sleepers_left,
+        r.stderr
+    );
+    assert_eq!(sleepers(&dir).len(), 1, "the cut was not asked once");
+    assert!(r.code.is_some(), "playpen did not exit within 60 s");
+    let want = "egress could not be closed in the firewall (nft add element did not finish in time and was killed with its process group), so the command is killed now with SIGKILL, without the grace";
+    assert!(r.stderr.contains(want), "{want:?} not in: {}", r.stderr);
+    assert!(
+        r.sleepers_left.is_empty(),
+        "nft was left running: {:?}",
+        r.sleepers_left
+    );
+    assert!(r.took < Duration::from_secs(20), "{:?}", r.took);
+    assert_ne!(r.code, Some(0), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }

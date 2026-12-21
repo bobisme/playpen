@@ -202,7 +202,7 @@ mod run_stuck;
 #[path = "guest_observed/teardown.rs"]
 mod teardown;
 
-const CASES: [(&str, Case); 92] = [
+const CASES: [(&str, Case); 93] = [
     (
         "a_launcher_s_exited_threads_and_processes_never_block_its_run_s_controllers",
         vacated_setup,
@@ -547,6 +547,10 @@ const CASES: [(&str, Case); 92] = [
     (
         "teardown_on_drop_stop_whose_every_reading_sleeps_stops_the_command",
         teardown::nft_every_reading_sleeps_case,
+    ),
+    (
+        "teardown_a_cut_whose_nft_is_in_d_is_bounded_and_named",
+        teardown::nft_cut_frozen_case,
     ),
     (
         "run_stuck_a_default_command_in_d_costs_a_bounded_wait_and_a_report",

@@ -4381,6 +4381,14 @@ fn run(args: &RunArgs, format: Format) -> i32 {
     let code = resources_exit_status(report.resources.as_ref(), code);
     let code = left_running_exit_status(left_running, code);
     report.playpen_exit_status = code;
+    if let Some(why) = crate::report::unread_stop(&report) {
+        report.message = Some(
+            report
+                .message
+                .take()
+                .map_or_else(|| why.to_owned(), |m| format!("{m}; {why}")),
+        );
+    }
     say!("{}", text_summary(&report));
     finish(report_file.as_mut(), &mut report)
 }
