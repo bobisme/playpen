@@ -18,6 +18,10 @@
 //! them as ignored.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "the tests print the failure and the status log, shown when a test fails"
 )]

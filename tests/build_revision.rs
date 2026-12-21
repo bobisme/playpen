@@ -1,6 +1,11 @@
 //! The rules `build.rs` uses to name the hallpass commit, driven against
 //! lock files and registry directories written by the test.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};

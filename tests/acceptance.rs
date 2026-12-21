@@ -33,6 +33,10 @@
 //! failed` (the unconfined run), `confined run failed`, or `unexplained
 //! difference` between the two.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
 // Its progress lines go to the test's stderr, as the other suites' do.
 #![allow(clippy::disallowed_macros)]
 

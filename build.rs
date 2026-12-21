@@ -11,6 +11,11 @@
 //! so qualify can tell a suite built from another source (independent
 //! review F6 of bn-2rlo).
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "the build runs clang and llvm-strip at build time, never on a run's path (bn-3cwg)"
+)]
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 

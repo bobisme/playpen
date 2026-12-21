@@ -383,6 +383,10 @@ fn installed_here(identity: &Identity) -> Installed {
 }
 
 /// The unit's `ActiveState`, `MainPID` and `Job`, from `systemctl show`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn unit_state() -> (String, u32, String) {
     let out = Command::new("/usr/bin/systemctl")
         .args([
@@ -895,6 +899,10 @@ type CaseOutcome = ((CaseStatus, String), Vec<String>);
 
 /// One process of the suite, for `case`, in a cgroup of its own; its
 /// result, and the cgroup, for the caller to end.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn run_one(suite: &Suite, exe: &Path, case: &str) -> (CaseOutcome, Option<std::path::PathBuf>) {
     use std::os::unix::process::CommandExt as _;
     let cgroup = match suite_cgroup() {

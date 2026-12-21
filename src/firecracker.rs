@@ -692,6 +692,10 @@ const CURL_FILESIZE_EXCEEDED: i32 = 63;
 /// set before its `exec`), so a playpen that is killed during a download
 /// leaves no `curl` behind; if this process ended before that was set,
 /// `program` is never run.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the guest image download (streams to a file), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 pub(crate) fn download_with(
     program: &str,
     args: &[String],

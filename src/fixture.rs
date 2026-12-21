@@ -79,14 +79,24 @@ impl Fixture {
             .spawn()
             .map_err(|e| format!("cannot start HTTP fixture: {e}"))?;
         drop(cmd);
-        launcher.wait().map_err(|e| e.to_string())?;
+        // Bounded (bn-3cwg): the launcher forks the server and exits.
+        crate::sandbox::wait_within(&mut launcher, crate::sandbox::tool_wait::FIXTURE, false)
+            .map_err(|e| format!("the HTTP fixture's launcher {e}"))?;
         serde_json::to_writer(&io, self).map_err(|e| e.to_string())?;
         io.shutdown(Shutdown::Write).map_err(|e| e.to_string())?;
         let mut line = String::new();
         BufReader::new(io)
             .take(32)
             .read_line(&mut line)
-            .map_err(|e| format!("fixture readiness: {e}"))?;
+            .map_err(|e| {
+                // A server that never answers costs the socket's 5 s
+                // (bn-3cwg): `pre_exec` forks, so the launcher waited for
+                // above has exited at once, whatever the server does.
+                format!(
+                    "the HTTP fixture ({} probe http-fixture) did not say it was ready within 5 s: {e}",
+                    exe.display()
+                )
+            })?;
         let port = line
             .strip_suffix('\n')
             .and_then(|p| p.parse::<u16>().ok())
@@ -190,4 +200,51 @@ pub(crate) fn serve() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// bn-3cwg: a fixture server that never says it is ready costs the
+    /// socket's 5 s and is named; the wait for its launcher, which `pre_exec`
+    /// forks away from, is not where the time goes.
+    #[test]
+    fn a_fixture_that_never_says_it_is_ready_costs_5_s_and_is_named() {
+        let dir = std::env::temp_dir().join(format!("bn3cwg-fixture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let exe = dir.join("playpen");
+        let pid = dir.join("pid");
+        crate::sandbox::tests::write_script(
+            &exe,
+            &format!("echo $$ >{}; exec sleep 600", pid.display()),
+        );
+        let fixture = Fixture::read(&br#"{"method":"GET","path":"/","status":200,"body":"x"}"#[..])
+            .expect("a fixture");
+        let started = std::time::Instant::now();
+        let e = fixture.start(&exe).err().unwrap_or_default();
+        let took = started.elapsed();
+        if let Some(p) = std::fs::read_to_string(&pid)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(p),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        assert!(
+            took >= Duration::from_secs(5) && took < Duration::from_secs(7),
+            "{took:?}"
+        );
+        assert!(
+            e.starts_with(&format!(
+                "the HTTP fixture ({} probe http-fixture) did not say it was ready within 5 s: ",
+                exe.display()
+            )),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

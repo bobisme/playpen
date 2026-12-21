@@ -234,6 +234,10 @@ fn results_ok(scenarios: &[ScenarioResult]) -> bool {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn doctor(mode: &str) -> Result<Value, String> {
     let executable = std::env::current_exe().map_err(|e| format!("cannot locate playpen: {e}"))?;
     let output = Command::new(&executable)
@@ -248,6 +252,10 @@ fn doctor(mode: &str) -> Result<Value, String> {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn integration_test(source: Option<&Path>, suite: &str, test: &str) -> (&'static str, String) {
     let Some(source) = source else {
         return (
@@ -278,6 +286,10 @@ fn integration_test(source: Option<&Path>, suite: &str, test: &str) -> (&'static
     classify_test_output(suite, test, output.status.success(), &combined)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn routed_peer(source: Option<&Path>) -> (&'static str, String) {
     let Some(source) = source else {
         return (

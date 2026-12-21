@@ -2008,16 +2008,22 @@ fn reap_at_launch() {
         }
     };
     if ended_within(&child, REAP_AT_LAUNCH) {
-        let _ = child.wait();
+        // It has ended: this reaps it at once.
+        let _ = crate::sandbox::wait_within(&mut child, Duration::ZERO, true);
         return;
     }
-    if let Ok(pid) = i32::try_from(child.id()) {
-        let _ =
-            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(pid), nix::sys::signal::SIGKILL);
-    }
-    let _ = child.wait();
+    // Killed with its group, and reaped within `REAP_WAIT`: one that
+    // `SIGKILL` does not end is left and named, never waited for
+    // (bn-3cwg).
+    let left = crate::sandbox::wait_within(&mut child, Duration::ZERO, true)
+        .err()
+        .and_then(|e| {
+            e.split_once("; it was left running: ")
+                .map(|(_, w)| w.to_owned())
+        })
+        .map_or_else(String::new, |w| format!(" (it was left running: {w})"));
     sayln!(
-        "playpen: stopped removing what killed runs left after {} s; the rest waits for the next run or `playpen cleanup`",
+        "playpen: stopped removing what killed runs left after {} s{left}; the rest waits for the next run or `playpen cleanup`",
         REAP_AT_LAUNCH.as_secs()
     );
 }

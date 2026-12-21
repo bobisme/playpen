@@ -30,7 +30,7 @@ use std::fs;
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The controllers the native profile needs.
@@ -193,18 +193,18 @@ pub fn manager() -> Result<String, String> {
     bus()?;
     let busctl = crate::tools::find("PLAYPEN_BUSCTL", "busctl")
         .ok_or("busctl (from systemd), to ask the user manager for a cgroup, is not found")?;
-    let out = Command::new(&busctl)
-        .args([
-            "--user",
-            "get-property",
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "Version",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", busctl.display()))?;
+    let mut cmd = Command::new(&busctl);
+    cmd.args([
+        "--user",
+        &busctl_timeout(),
+        "get-property",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "Version",
+    ]);
+    let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::BUSCTL)
+        .map_err(|e| format!("{} {e}", busctl.display()))?;
     if !out.status.success() {
         return Err(format!(
             "the user manager does not answer on the user bus ({}: {})",
@@ -218,6 +218,14 @@ pub fn manager() -> Result<String, String> {
     let text = fs::read_to_string(&at)
         .map_err(|e| format!("your user manager's cgroup is not found ({at}: {e})"))?;
     delegates(&text)
+}
+
+/// busctl's own limit on its D-Bus call, under the runner's bound.
+fn busctl_timeout() -> String {
+    format!(
+        "--timeout={}",
+        crate::sandbox::tool_wait::BUSCTL_CALL.as_secs()
+    )
 }
 
 /// Whether a `cgroup.controllers` text has the controllers the ceilings need.
@@ -346,39 +354,7 @@ pub fn setup(limits: Limits) -> Result<RunGroup, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     let unit = format!("playpen-{pid}-{nanos:09}.scope");
-    let out = Command::new(&busctl)
-        .args([
-            "--user",
-            "call",
-            "org.freedesktop.systemd1",
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "StartTransientUnit",
-            "ssa(sv)a(sa(sv))",
-            &unit,
-            "fail",
-            "2",
-            "PIDs",
-            "au",
-            "1",
-            &pid.to_string(),
-            "Delegate",
-            "b",
-            "true",
-            "0",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", busctl.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "the user manager gave no cgroup scope for the memory and task limits ({}: {})",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
+    start_scope(&busctl, &unit, pid)?;
     // The manager moves this process once the job runs.
     let deadline = Instant::now() + Duration::from_secs(5);
     let path = loop {
@@ -395,6 +371,51 @@ pub fn setup(limits: Limits) -> Result<RunGroup, String> {
     };
     let scope = PathBuf::from(format!("/sys/fs/cgroup{path}"));
     configure(scope, unit, limits, false)
+}
+
+/// Asks the user manager, through `busctl`, for the transient scope `unit`
+/// holding `pid`, delegated; within [`crate::sandbox::tool_wait::BUSCTL`]
+/// (bn-3cwg).
+fn start_scope(busctl: &Path, unit: &str, pid: u32) -> Result<(), String> {
+    let mut cmd = Command::new(busctl);
+    cmd.args([
+        "--user",
+        &busctl_timeout(),
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        unit,
+        "fail",
+        "2",
+        "PIDs",
+        "au",
+        "1",
+        &pid.to_string(),
+        "Delegate",
+        "b",
+        "true",
+        "0",
+    ]);
+    // Bounded once started (bn-3cwg): a busctl that does not answer costs
+    // at most `tool_wait::BUSCTL` and is named. Its start is not bounded
+    // yet (bn-1nil).
+    let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::BUSCTL).map_err(|e| {
+        format!(
+            "the user manager gave no cgroup scope for the memory and task limits: {} {e}",
+            busctl.display()
+        )
+    })?;
+    if !out.status.success() {
+        return Err(format!(
+            "the user manager gave no cgroup scope for the memory and task limits ({}: {})",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
 }
 
 /// Makes the `sup` and `run` groups in `scope`, which holds this process
@@ -896,6 +917,35 @@ fn remove(group: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-3cwg: a busctl that does not answer the scope's call costs
+    /// [`crate::sandbox::tool_wait::BUSCTL`], is killed, and is named.
+    #[test]
+    fn a_busctl_that_does_not_answer_is_killed_at_its_bound_and_named() {
+        let dir = std::env::temp_dir().join(format!("bn3cwg-busctl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let busctl = dir.join("busctl");
+        crate::sandbox::tests::write_script(&busctl, "exec sleep 600");
+        let started = Instant::now();
+        let e = start_scope(&busctl, "playpen-test.scope", 1)
+            .err()
+            .unwrap_or_default();
+        let took = started.elapsed();
+        let bound = crate::sandbox::tool_wait::BUSCTL;
+        assert!(
+            took >= bound && took < bound + Duration::from_secs(3),
+            "{took:?}"
+        );
+        assert_eq!(
+            e,
+            format!(
+                "the user manager gave no cgroup scope for the memory and task limits: {} did not finish in time and was killed",
+                busctl.display()
+            )
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// bn-2u0e: what ends a task in uninterruptible sleep is said only
     /// when one of the processes left is in state D.

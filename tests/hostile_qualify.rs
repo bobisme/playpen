@@ -36,6 +36,10 @@
 //! Each case boots one guest (512 MiB); a lock keeps them one at a time.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]

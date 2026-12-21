@@ -3031,41 +3031,84 @@ impl Mapper {
             (&w.newuidmap, ids.uid.as_raw(), w.uid, "user"),
             (&w.newgidmap, ids.gid.as_raw(), w.gid, "group"),
         ] {
-            let out = Command::new(tool)
-                .args(crate::identity::map_args(c.as_raw(), own, workload))
-                .stdin(Stdio::null())
-                .output();
-            match out {
+            let mut cmd = Command::new(tool);
+            cmd.args(crate::identity::map_args(c.as_raw(), own, workload));
+            // Bounded (bn-3cwg): a tool in uninterruptible sleep is killed
+            // at its deadline, or left and named, and C hears why.
+            match run_tool(cmd, tool_wait::MAP) {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => {
                     return format!(
                         "cannot map the command's {what} ID {workload}: {} {}: {}",
                         tool.display(),
                         o.status,
-                        String::from_utf8_lossy(&o.stderr).trim()
+                        o.stderr_text()
                     );
                 }
-                Err(e) => return format!("cannot run {}: {e}", tool.display()),
+                Err(e) => {
+                    return format!(
+                        "cannot map the command's {what} ID {workload}: {} {e}",
+                        tool.display()
+                    );
+                }
             }
         }
         "ok".into()
     }
 
-    /// Called by C once it has unshared its user namespace.
+    /// How long C waits for H's result: both tools at their bound, each
+    /// with the reap of one that `SIGKILL` did not end, and a second for H
+    /// itself; under the setup's 30 s (bn-3cwg).
+    const RESULT_WAIT: Duration =
+        Duration::from_secs(2 * (tool_wait::MAP.as_secs() + REAP_WAIT.as_secs()) + 1);
+
+    /// Called by C once it has unshared its user namespace. Waits for H's
+    /// result at most [`Self::RESULT_WAIT`], then kills H; reaps H within
+    /// [`REAP_WAIT`] either way, and names it when it did not end
+    /// (bn-3cwg).
     pub(crate) fn map(self) -> Result<(), String> {
         send_byte(&self.go, 1);
         drop(self.go);
+        let end = Instant::now() + Self::RESULT_WAIT;
         let mut line = Vec::new();
         let mut buf = [0u8; 512];
-        loop {
+        let late = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break true;
+            }
+            let mut fds = [PollFd::new(self.result.as_fd(), PollFlags::POLLIN)];
+            let ms = u16::try_from(left.as_millis().saturating_add(1)).unwrap_or(u16::MAX);
+            match poll(&mut fds, PollTimeout::from(ms)) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(e) => {
+                    let _ = kill(self.child, Signal::SIGKILL);
+                    let left = reap_within(self.child, REAP_WAIT).err();
+                    return Err(format!(
+                        "cannot wait for the mapping helper's result: {e}{}",
+                        left_note(&left.into_iter().collect::<Vec<_>>(), false)
+                    ));
+                }
+            }
             match read(&self.result, &mut buf) {
-                Ok(0) => break,
+                Ok(0) => break false,
                 Ok(n) => line.extend_from_slice(&buf[..n]),
-                Err(Errno::EINTR) => {}
+                Err(Errno::EINTR | Errno::EAGAIN) => {}
                 Err(e) => return Err(format!("cannot read the mapping helper's result: {e}")),
             }
+        };
+        if late {
+            let _ = kill(self.child, Signal::SIGKILL);
         }
-        while waitpid(self.child, None) == Err(Errno::EINTR) {}
+        let left = reap_within(self.child, REAP_WAIT).err();
+        if late {
+            return Err(format!(
+                "the mapping helper (newuidmap, newgidmap) did not answer within {} s and was killed{}",
+                Self::RESULT_WAIT.as_secs(),
+                left_note(&left.into_iter().collect::<Vec<_>>(), false)
+            ));
+        }
         match String::from_utf8_lossy(&line).trim() {
             "ok" => Ok(()),
             "" => Err("the mapping helper ended without a result".into()),
@@ -3302,9 +3345,19 @@ fn watch_sandbox(
         }
         match poll(&mut fds, timeout) {
             Ok(_) | Err(Errno::EINTR) => {}
-            // Nothing to wait on any more but S itself.
-            Err(_) => {
-                while waitpid(s, None) == Err(Errno::EINTR) {}
+            // C can no longer answer a cut nor see S end: it fails closed,
+            // ending S and so the command, and waits for S only within
+            // [`REAP_WAIT`] (NIT 4 of bn-j5kv's independent review,
+            // bn-3cwg). P hears why on the `left` line, as it would of
+            // anything C left.
+            Err(e) => {
+                let _ = kill(s, Signal::SIGKILL);
+                let why = reap_within(s, REAP_WAIT)
+                    .err()
+                    .map_or_else(String::new, |w| format!("; stage S {w}"));
+                note_left(&format!(
+                    "stage C could no longer watch the command (poll: {e}), so it was killed{why}"
+                ));
                 return;
             }
         }
@@ -3442,6 +3495,10 @@ fn list_dropped_counter(nft: &Path) -> Result<String, String> {
 /// # Errors
 /// When nft cannot be run, fails, does not finish in time, or the read-back
 /// does not confirm the cut.
+/// The least time [`close_egress_within`] needs left to read the cut back:
+/// a healthy listing of the cut set takes milliseconds.
+const READ_BACK_MIN: Duration = Duration::from_millis(250);
+
 pub(crate) fn close_egress_within(nft: &Path, limit: Duration) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     let added =
@@ -3451,6 +3508,17 @@ pub(crate) fn close_egress_within(nft: &Path, limit: Duration) -> Result<(), Str
             "nft add element failed ({}): {}",
             added.status,
             added.stderr_text()
+        ));
+    }
+    // An add that took nearly the whole bound leaves too little time to
+    // read it back: no nft is started only to be killed (NIT 2 of
+    // bn-j5kv's independent review, bn-3cwg). It fails closed, as a
+    // read-back that timed out.
+    if deadline.saturating_duration_since(Instant::now()) < READ_BACK_MIN {
+        return Err(format!(
+            "the cut could not be confirmed: nft add element left less than {} ms of the {} ms to read it back",
+            READ_BACK_MIN.as_millis(),
+            limit.as_millis()
         ));
     }
     let mut list = nft_command(nft);
@@ -3698,14 +3766,17 @@ pub(crate) fn stuck(pid: Pid, wait: Duration) -> String {
     )
 }
 
-/// `; it was left running: WHY; WHY` for what [`kill_group`] (or
-/// [`run_bounded`] after an exit) left, each also kept for
-/// [`take_left_running`]; empty when nothing was left.
-fn left_note(left: &[String]) -> String {
+/// `; it was left running: WHY; WHY` for what [`kill_and_reap`] (or
+/// [`run_bounded`] after an exit) left; empty when nothing was left. What
+/// an `nft` left is also kept for [`take_left_running`] (`nft`); what
+/// another program left is said in the error alone, which names it.
+fn left_note(left: &[String], nft: bool) -> String {
     if left.is_empty() {
         return String::new();
     }
-    keep_left(left);
+    if nft {
+        keep_left(left);
+    }
     format!("; it was left running: {}", left.join("; "))
 }
 
@@ -3790,9 +3861,17 @@ fn group_left(pgid: Pid, end: Instant) -> Vec<String> {
 /// group still holds one of the pipes `open` then (review th-uqo8m7 of
 /// cr-1m4dwt: a descendant that left the group is not reached by its
 /// `SIGKILL`, whichever way the run ends).
-fn kill_group(pid: Pid, open: &[std::os::fd::BorrowedFd<'_>]) -> Vec<String> {
+///
+/// When `pid` leads no group of its own (`group` false: a program other
+/// than nft, in its caller's group, bn-3cwg), the same for `pid` alone: no
+/// other process of its caller's group is signalled.
+fn kill_and_reap(pid: Pid, open: &[std::os::fd::BorrowedFd<'_>], group: bool) -> Vec<String> {
     let end = Instant::now() + REAP_WAIT;
-    let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    if group {
+        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    } else {
+        let _ = kill(pid, Signal::SIGKILL);
+    }
     let mut left: Vec<String> = reap_within(pid, REAP_WAIT).err().into_iter().collect();
     left.extend(group_left(pid, end));
     left.extend(held_from_outside(pid, open).into_iter().map(|h| {
@@ -3891,8 +3970,15 @@ const LEFT_LINE_MAX: usize = 1024;
 /// `what` too long for the rest (an operator's long `PLAYPEN_NFT` path)
 /// loses its middle to `…` (review th-1fsrow of cr-1cf1an).
 fn left_line(what: &str, why: &str) -> String {
-    let what = what.replace('\n', " ");
-    let why = why.replace('\n', " ");
+    // Every control character, not only a newline, is a space: the line
+    // is one line on P's pipe and on stderr whatever the path holds (NIT 1
+    // of bn-j5kv's independent review, bn-3cwg).
+    let flat = |t: &str| -> String {
+        t.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let (what, why) = (flat(what), flat(why));
     let (what_n, why_n) = (what.chars().count(), why.chars().count());
     if what_n + why_n <= LEFT_LINE_MAX {
         return format!("{what}{why}");
@@ -3988,20 +4074,176 @@ fn run_bounded_capped(cmd: Command, deadline: Instant, cap: usize) -> Result<Ran
 
 /// [`run_bounded_capped`], with `input` as its stdin (else `/dev/null`).
 fn run_bounded_input(
-    mut cmd: Command,
+    cmd: Command,
     deadline: Instant,
     cap: usize,
     input: Option<OwnedFd>,
 ) -> Result<Ran, String> {
-    use nix::sys::wait::{Id, waitid};
+    let nft = Opts {
+        cap,
+        nft: true,
+        detach: false,
+    };
+    run_bounded_with(cmd, deadline, input, nft)
+}
+
+/// How long a program other than `nft` that playpen runs may take, by what
+/// it does (bn-3cwg). Each is far above what a healthy one takes and far
+/// below the deadline of what waits for it.
+pub(crate) mod tool_wait {
+    use std::time::Duration;
+    /// `newuidmap` or `newgidmap`: one write to `/proc/PID/uid_map`.
+    pub const MAP: Duration = Duration::from_secs(5);
+    /// `pasta` until it has configured the namespace and forked to the
+    /// background.
+    pub const PASTA: Duration = Duration::from_secs(10);
+    /// `busctl --user`: one D-Bus call to the user manager, whose own
+    /// timeout is set to [`BUSCTL_CALL`].
+    pub const BUSCTL: Duration = Duration::from_secs(15);
+    /// What `busctl --timeout` is given, under [`BUSCTL`].
+    pub const BUSCTL_CALL: Duration = Duration::from_secs(10);
+    /// `playpen probe overlay-idmap`: one idmapped mount in a fresh
+    /// namespace.
+    pub const OVERLAY_PROBE: Duration = Duration::from_secs(10);
+    /// The HTTP fixture's launcher, which forks the server and exits.
+    pub const FIXTURE: Duration = Duration::from_secs(5);
+}
+
+/// Runs `cmd`, a program other than `nft`, as [`run_bounded`] does, within
+/// `limit` (bn-3cwg): past it the group is killed, and what `SIGKILL` did
+/// not end is said in the error, which the caller leads with the
+/// program's name. What it leaves does not stop later `nft` listings.
+///
+/// # Errors
+/// When `cmd` cannot be started or waited for, does not end in time, or
+/// left something running.
+pub(crate) fn run_tool(cmd: Command, limit: Duration) -> Result<Ran, String> {
+    let tool = Opts {
+        cap: CAPTURE_MAX,
+        nft: false,
+        detach: false,
+    };
+    run_bounded_with(cmd, Instant::now() + limit, None, tool)
+}
+
+/// [`run_tool`] for a program that forks a daemon of its own session and
+/// exits (pasta): once it has exited, this reads on until its pipes close
+/// or `limit`, and kills nothing it left; past `limit` its group is killed
+/// as [`run_tool`]'s is, which the daemon, in a session of its own, is not
+/// in.
+///
+/// # Errors
+/// As [`run_tool`].
+pub(crate) fn run_tool_detached(cmd: Command, limit: Duration) -> Result<Ran, String> {
+    let detached = Opts {
+        cap: CAPTURE_MAX,
+        nft: false,
+        detach: true,
+    };
+    run_bounded_with(cmd, Instant::now() + limit, None, detached)
+}
+
+/// Waits for `child`, a program started with descriptors of its own (no
+/// pipes for [`run_tool`] to read), at most `limit`, then sends it
+/// `SIGKILL` and reaps it within [`REAP_WAIT`] (bn-3cwg). `group`: it leads
+/// a process group of its own, which is killed with it, and what is left of
+/// the group by the end of that wait is named too (review th-yo7ojv of
+/// cr-cicu15: `reap_at_launch`'s cleanup can be killed while its mapping
+/// tool sits in uninterruptible sleep).
+///
+/// # Errors
+/// When it did not end within `limit` (and whether `SIGKILL` ended it), or
+/// cannot be waited for.
+pub(crate) fn wait_within(
+    child: &mut std::process::Child,
+    limit: Duration,
+    group: bool,
+) -> Result<std::process::ExitStatus, String> {
+    let end = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(e) => return Err(format!("cannot be waited for: {e}")),
+        }
+        if Instant::now() >= end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pid = Pid::from_raw(i32::try_from(child.id()).map_err(|e| e.to_string())?);
+    let reap_end = Instant::now() + REAP_WAIT;
+    if group {
+        let _ = nix::sys::signal::killpg(pid, Signal::SIGKILL);
+    } else {
+        let _ = kill(pid, Signal::SIGKILL);
+    }
+    let mut left: Vec<String> = reap_within(pid, REAP_WAIT).err().into_iter().collect();
+    if group {
+        left.extend(group_left(pid, reap_end));
+    }
+    Err(format!(
+        "did not end within {} ms and was killed{}",
+        limit.as_millis(),
+        left_note(&left, false)
+    ))
+}
+
+/// Sets `cmd`'s streams for [`run_bounded_with`] (`input` as its stdin,
+/// else `/dev/null`) and, for nft, a process group of its own, which is
+/// killed with it. Another program stays in its caller's group, so that a
+/// kill of that group (`reap_at_launch`'s, a terminal's) reaches it, as at
+/// b7bfac96, and is killed alone (bn-3cwg). Returns how a deadline kill is
+/// said.
+fn prepare(cmd: &mut Command, input: Option<OwnedFd>, nft: bool) -> &'static str {
     cmd.stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    if nft {
+        cmd.process_group(0);
+        "was killed with its process group"
+    } else {
+        "was killed"
+    }
+}
+
+/// How [`run_bounded_with`] runs a program.
+#[derive(Clone, Copy)]
+struct Opts {
+    /// The most bytes of each stream kept.
+    cap: usize,
+    /// It is an `nft`: what it leaves is kept for [`take_left_running`] and
+    /// stops later listings ([`LEFT_ANY`]).
+    nft: bool,
+    /// It leaves a daemon: after its exit, read on until its pipes close
+    /// and kill nothing.
+    detach: bool,
+}
+
+/// The bounded runner: every wait on a program a run starts goes through
+/// it once the program has started (bn-3cwg; `clippy.toml` refuses the
+/// unbounded waits of `std::process` everywhere else, but for the tooling
+/// marked bn-ryp6). `spawn` itself is not bounded: it returns once the
+/// child has exec'd, and an exec that stalls on a mount that stops
+/// answering reads holds it (bn-1nil).
+fn run_bounded_with(
+    mut cmd: Command,
+    deadline: Instant,
+    input: Option<OwnedFd>,
+    o: Opts,
+) -> Result<Ran, String> {
+    use nix::sys::wait::{Id, waitid};
+    let cap = o.cap;
+    let killed = prepare(&mut cmd, input, o.nft);
     let mut child = cmd.spawn().map_err(|e| format!("cannot be run: {e}"))?;
     let pid = Pid::from_raw(i32::try_from(child.id()).map_err(|e| e.to_string())?);
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
+    // Kills it (with its group for nft), reaps it within REAP_WAIT, and
+    // says what was left.
+    let end = |out: Option<&ChildStdout>, err: Option<&ChildStderr>| {
+        left_note(&kill_and_reap(pid, &open_pipes(out, err), o.nft), o.nft)
+    };
     if let Err(e) = [
         out_pipe.as_ref().map(AsFd::as_fd),
         err_pipe.as_ref().map(AsFd::as_fd),
@@ -4010,10 +4252,9 @@ fn run_bounded_input(
     .flatten()
     .try_for_each(nonblocking)
     {
-        let left = kill_group(pid, &open_pipes(out_pipe.as_ref(), err_pipe.as_ref()));
         return Err(format!(
             "cannot read its output without blocking: {e}{}",
-            left_note(&left)
+            end(out_pipe.as_ref(), err_pipe.as_ref())
         ));
     }
     let (mut stdout, mut stderr, mut truncated) = (Vec::new(), Vec::new(), false);
@@ -4024,15 +4265,14 @@ fn run_bounded_input(
     loop {
         if Instant::now() >= deadline {
             // The leader is not reaped yet, so its ID still names the group.
-            let left = kill_group(pid, &open_pipes(out_pipe.as_ref(), err_pipe.as_ref()));
             return Err(format!(
-                "did not finish in time and was killed with its process group{}{}",
+                "did not finish in time and {killed}{}{}",
                 if exited.is_some() {
                     " (it had exited, a descendant held its output)"
                 } else {
                     ""
                 },
-                left_note(&left)
+                end(out_pipe.as_ref(), err_pipe.as_ref())
             ));
         }
         let wait_ms = deadline
@@ -4046,8 +4286,10 @@ fn run_bounded_input(
         ) {
             Ok(ready) => ready,
             Err(e) => {
-                let left = kill_group(pid, &open_pipes(out_pipe.as_ref(), err_pipe.as_ref()));
-                return Err(format!("cannot poll its output: {e}{}", left_note(&left)));
+                return Err(format!(
+                    "cannot poll its output: {e}{}",
+                    end(out_pipe.as_ref(), err_pipe.as_ref())
+                ));
             }
         };
         if out_ready
@@ -4074,12 +4316,34 @@ fn run_bounded_input(
             exited = Some(Instant::now());
         }
         let closed = out_pipe.is_none() && err_pipe.is_none();
+        // A detached program's daemon closes its copy of the pipes as it
+        // leaves the group; until then this reads on, to the deadline.
         if let Some(at) = exited
-            && (closed || at.elapsed() >= DRAIN_AFTER_EXIT)
+            && (closed || (!o.detach && at.elapsed() >= DRAIN_AFTER_EXIT))
         {
             break;
         }
     }
+    finish_exited(
+        &mut child,
+        pid,
+        (out_pipe, err_pipe),
+        (stdout, stderr, truncated),
+        o,
+    )
+}
+
+/// For [`run_bounded_with`], once the leader `pid` has exited (unreaped):
+/// ends what is left of its group (but for a detached program), says
+/// what was left, and reaps the leader.
+fn finish_exited(
+    child: &mut std::process::Child,
+    pid: Pid,
+    (mut out_pipe, mut err_pipe): (Option<ChildStdout>, Option<ChildStderr>),
+    (mut stdout, mut stderr, mut truncated): (Vec<u8>, Vec<u8>, bool),
+    o: Opts,
+) -> Result<Ran, String> {
+    let cap = o.cap;
     // The leader has exited but is not reaped: its group's ID is still its
     // own. Anything left in the group is a descendant of nft's: it is
     // killed. When something still holds the output, what `SIGKILL` does
@@ -4091,12 +4355,29 @@ fn run_bounded_input(
     // closed its output and outlives the kill is then not said: nft does
     // not fork, and one that does is outside what playpen defends against
     // (plan §14.35).
-    keep_left(&end_group(
-        pid,
-        (&mut out_pipe, &mut err_pipe),
-        (&mut stdout, &mut stderr, &mut truncated),
-        cap,
-    ));
+    if !o.detach {
+        let left = end_group(
+            pid,
+            (&mut out_pipe, &mut err_pipe),
+            (&mut stdout, &mut stderr, &mut truncated),
+            cap,
+        );
+        if o.nft {
+            keep_left(&left);
+        } else if !left.is_empty() {
+            // Not kept anywhere: the caller's error is where it is said.
+            let _ = reap_within(pid, Duration::ZERO);
+            return Err(format!(
+                "exited, but what it started outlived it{}",
+                left_note(&left, false)
+            ));
+        }
+    }
+    // The leader has exited (above): this returns at once.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the bounded runner's own reap of a leader that has exited (bn-3cwg)"
+    )]
     let status = child
         .wait()
         .map_err(|e| format!("cannot be waited for: {e}"))?;
@@ -6570,7 +6851,7 @@ pub fn private_dir() -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// X stacks playpen//command under the profile playpen, in either
@@ -7493,7 +7774,7 @@ mod tests {
     /// process (bn-dhm8): a descriptor this process opened for writing would
     /// be inherited by a fork in another test's thread until that child's
     /// exec, and running the script meanwhile fails with ETXTBSY.
-    fn write_script(path: &Path, body: &str) {
+    pub fn write_script(path: &Path, body: &str) {
         let made = Command::new("sh")
             .args([
                 "-c",
@@ -7698,6 +7979,157 @@ mod tests {
         let _ = on.wait();
     }
 
+    /// bn-3cwg: a program other than nft that does not answer is killed at
+    /// its limit and said in the error; one that answers is read whole.
+    #[test]
+    fn run_tool_bounds_a_program_and_reads_one_that_answers() {
+        let mut hung = Command::new("sleep");
+        hung.arg("30.71");
+        let started = Instant::now();
+        let e = run_tool(hung, Duration::from_millis(300))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            e.starts_with("did not finish in time and was killed"),
+            "{e}"
+        );
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let ran = run_tool(ok, Duration::from_secs(5)).expect("ran");
+        assert_eq!(ran.status.code(), Some(3));
+        assert_eq!(ran.stdout, b"out\n");
+        assert_eq!(ran.stderr_text(), "err");
+    }
+
+    /// bn-3cwg: a detached program's daemon (a session of its own, its
+    /// streams on /dev/null) outlives it and is not killed; one that keeps
+    /// the output open costs the limit, and its group is killed.
+    #[test]
+    fn run_tool_detached_leaves_a_daemon_and_bounds_a_held_pipe() {
+        let dir = std::env::temp_dir().join(format!("bn3cwg-detach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pid_file = dir.join("daemon.pid");
+        let mut daemon = Command::new("sh");
+        daemon.args([
+            "-c",
+            "setsid sh -c 'echo $$ >\"$0\"; exec sleep 30.72' \"$0\" </dev/null >/dev/null 2>&1 & exit 0",
+            pid_file.to_str().expect("path"),
+        ]);
+        let started = Instant::now();
+        let ran = run_tool_detached(daemon, Duration::from_secs(5)).expect("ran");
+        assert!(ran.status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        let end = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Some(p) = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse::<i32>().ok())
+            {
+                break Pid::from_raw(p);
+            }
+            assert!(Instant::now() < end, "the daemon did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(kill(pid, None).is_ok(), "the daemon was killed");
+        let _ = kill(pid, Signal::SIGKILL);
+        let mut held = Command::new("sh");
+        held.args(["-c", "sleep 30.73 & exit 0"]);
+        let started = Instant::now();
+        let e = run_tool_detached(held, Duration::from_millis(400))
+            .err()
+            .unwrap_or_default();
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            e.starts_with("did not finish in time and was killed (it had exited, a descendant held its output); it was left running: outside its process group, PID "),
+            "{e}"
+        );
+        // The holder, in this test's own group, is named, not signalled.
+        if let Some(p) = e
+            .split("PID ")
+            .nth(1)
+            .and_then(|t| t.split(' ').next())
+            .and_then(|n| n.parse::<i32>().ok())
+        {
+            let _ = kill(Pid::from_raw(p), Signal::SIGKILL);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// bn-3cwg: a child with descriptors of its own is waited for at most
+    /// the limit, then killed and reaped.
+    #[test]
+    fn wait_within_kills_and_reaps_at_the_limit() {
+        let mut done = Command::new("true").spawn().expect("true");
+        let st = wait_within(&mut done, Duration::from_secs(5), false).expect("ended");
+        assert!(st.success());
+        let mut on = Command::new("sleep").arg("30.74").spawn().expect("sleep");
+        let started = Instant::now();
+        let e = wait_within(&mut on, Duration::from_millis(200), false)
+            .err()
+            .unwrap_or_default();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(e, "did not end within 200 ms and was killed");
+        // Reaped by wait_within: nothing is left to wait for (ECHILD).
+        assert!(on.try_wait().is_err(), "not reaped");
+    }
+
+    /// Review th-yo7ojv of cr-cicu15: with `group`, a member of the group
+    /// that outlives the group's `SIGKILL` is named, not only the leader.
+    /// The member here is this test's own child, unreaped until the end, so
+    /// it outlives the kill as a zombie, as a member in uninterruptible
+    /// sleep outlives it in `reap_at_launch`'s cleanup.
+    #[test]
+    fn wait_within_names_what_is_left_of_the_group() {
+        let mut leader = Command::new("sleep")
+            .arg("30.75")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        let pgid = i32::try_from(leader.id()).expect("pid");
+        let mut member = Command::new("sleep")
+            .arg("30.76")
+            .process_group(pgid)
+            .spawn()
+            .expect("sleep");
+        let started = Instant::now();
+        let e = wait_within(&mut leader, Duration::from_millis(200), true)
+            .err()
+            .unwrap_or_default();
+        let took = started.elapsed();
+        // Now reaped: the zombie goes.
+        let _ = member.wait();
+        assert!(
+            e.starts_with(&format!(
+                "did not end within 200 ms and was killed; it was left running: in its process group, PID {} ",
+                member.id()
+            )),
+            "{e}"
+        );
+        assert!(
+            took >= REAP_WAIT && took < REAP_WAIT + Duration::from_secs(2),
+            "{took:?}"
+        );
+    }
+
     /// A `left` line keeps the PID and the state whatever the length of
     /// what leads it: a long `PLAYPEN_NFT` path loses its middle, not the
     /// PID (review th-1fsrow of cr-1cf1an).
@@ -7717,8 +8149,8 @@ mod tests {
         assert!(line.starts_with("the cut's nft (/run/aaa"), "{line}");
         assert!(line.ends_with(&format!("a/nft): {why}")), "{line}");
         assert_eq!(line.matches('…').count(), 1, "{line}");
-        let lines = left_line("x\ny: ", "PID 1\nleft");
-        assert_eq!(lines, "x y: PID 1 left");
+        let lines = left_line("x\ny\r\u{1b}[2J: ", "PID 1\nleft\t\u{7f}");
+        assert_eq!(lines, "x y  [2J: PID 1 left  ");
         let huge = "W".repeat(5000);
         let only = left_line("what: ", &huge);
         assert_eq!(only, "W".repeat(LEFT_LINE_MAX));

@@ -13,6 +13,10 @@
 //! subordinate ID can be mapped.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]
@@ -3126,9 +3130,15 @@ fn native_launch_stops_a_stalled_removal_of_what_a_killed_run_left() {
     let (tree, cache) = workspace_tree("stalled");
     let base = tree.parent().unwrap_or(&tree).to_path_buf();
     let dead = killed_run(&tree, &cache, None);
-    // A mapping tool that never returns, recording its PID.
-    let tool = base.join("stall-newuidmap");
+    // A mapping tool that never returns, recording its PID. It is
+    // newgidmap, after a newuidmap that takes 2 s: the tool's own bound
+    // (5 s from its start, bn-3cwg) then falls after the launch's 5 s, so
+    // only the kill of the sweep's process group ends it in time. Stalling
+    // newuidmap instead, the two 5 s bounds race.
+    let slow = base.join("slow-newuidmap");
+    let tool = base.join("stall-newgidmap");
     let pid_file = base.join("stall.pid");
+    std::fs::write(&slow, "#!/bin/sh\nsleep 2\nexit 0\n").unwrap_or_else(|e| panic!("{e}"));
     std::fs::write(
         &tool,
         format!(
@@ -3137,8 +3147,10 @@ fn native_launch_stops_a_stalled_removal_of_what_a_killed_run_left() {
         ),
     )
     .unwrap_or_else(|e| panic!("{e}"));
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| panic!("{e}"));
+    for t in [&slow, &tool] {
+        std::fs::set_permissions(t, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
     let started = std::time::Instant::now();
     let out = Command::new(bin())
         .args([
@@ -3152,7 +3164,8 @@ fn native_launch_stops_a_stalled_removal_of_what_a_killed_run_left() {
             "true",
         ])
         .env("XDG_CACHE_HOME", &cache)
-        .env("PLAYPEN_NEWUIDMAP", &tool)
+        .env("PLAYPEN_NEWUIDMAP", &slow)
+        .env("PLAYPEN_NEWGIDMAP", &tool)
         .stdin(Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));

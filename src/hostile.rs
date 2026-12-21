@@ -64,7 +64,7 @@ use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::errno::Errno;
@@ -1226,24 +1226,41 @@ fn make_input_image(dir: &Path, image: &Path) -> Result<(), String> {
         "--workspace-copy under the hostile preview needs mke2fs (from e2fsprogs) to build the input image; install it or set PLAYPEN_MKE2FS",
     )?;
     let bytes = tree_bytes(dir)?;
+    make_image_with(&mke2fs, dir, image, bytes, mke2fs_wait(bytes))
+}
+
+/// [`make_input_image`] with mke2fs at `mke2fs`, for a tree of `bytes`,
+/// within `limit` (bn-3cwg).
+fn make_image_with(
+    mke2fs: &Path,
+    dir: &Path,
+    image: &Path,
+    bytes: u64,
+    limit: Duration,
+) -> Result<(), String> {
     let kib = (bytes / 4 * 5 + (16 << 20)) / 1024;
-    let out = Command::new(&mke2fs)
-        .args([
-            "-q",
-            "-t",
-            "ext4",
-            "-O",
-            "^has_journal",
-            "-E",
-            "root_owner=0:0",
-            "-d",
-        ])
-        .arg(dir)
-        .arg(image)
-        .arg(format!("{kib}k"))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", mke2fs.display()))?;
+    let mut cmd = Command::new(mke2fs);
+    cmd.args([
+        "-q",
+        "-t",
+        "ext4",
+        "-O",
+        "^has_journal",
+        "-E",
+        "root_owner=0:0",
+        "-d",
+    ])
+    .arg(dir)
+    .arg(image)
+    .arg(format!("{kib}k"));
+    // Bounded (bn-3cwg): it copies the tree, so its bound grows with it.
+    let out = crate::sandbox::run_tool(cmd, limit).map_err(|e| {
+        format!(
+            "mke2fs could not make the input image from {}: {} {e}",
+            dir.display(),
+            mke2fs.display()
+        )
+    })?;
     if !out.status.success() {
         return Err(format!(
             "mke2fs could not make the input image from {}: {}",
@@ -1253,6 +1270,13 @@ fn make_input_image(dir: &Path, image: &Path) -> Result<(), String> {
     }
     fs::set_permissions(image, std::os::unix::fs::PermissionsExt::from_mode(0o444))
         .map_err(|e| format!("chmod {}: {e}", image.display()))
+}
+
+/// How long mke2fs may take to copy `bytes` into the input image: 60 s,
+/// and a second more for each 16 MiB (bn-3cwg). A copy runs at hundreds of
+/// MiB a second, so this is far above a healthy one.
+const fn mke2fs_wait(bytes: u64) -> Duration {
+    Duration::from_secs(60 + (bytes >> 24))
 }
 
 /// The value of `populated` in a leaf's `cgroup.events`.
@@ -3065,6 +3089,45 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+
+    /// bn-3cwg: an mke2fs that does not answer is killed at its bound and
+    /// named. Its own bound is 60 s and more ([`mke2fs_wait`], checked
+    /// below), so this gives it 300 ms.
+    #[test]
+    fn an_mke2fs_that_does_not_answer_is_killed_at_its_bound_and_named() {
+        let dir = std::env::temp_dir().join(format!("bn3cwg-mke2fs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tree")).expect("mkdir");
+        let mke2fs = dir.join("mke2fs");
+        crate::sandbox::tests::write_script(&mke2fs, "exec sleep 600");
+        let started = std::time::Instant::now();
+        let e = make_image_with(
+            &mke2fs,
+            &dir.join("tree"),
+            &dir.join("image"),
+            0,
+            Duration::from_millis(300),
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            e,
+            format!(
+                "mke2fs could not make the input image from {}: {} did not finish in time and was killed",
+                dir.join("tree").display(),
+                mke2fs.display()
+            )
+        );
+        assert_eq!(mke2fs_wait(0), Duration::from_secs(60));
+        assert_eq!(mke2fs_wait(1 << 30), Duration::from_secs(124));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Every plant value, with the plant it names in a test build.
     const PLANTS: [(&str, Plant); 12] = [

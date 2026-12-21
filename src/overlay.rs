@@ -459,11 +459,17 @@ fn probe() -> Result<(), Result<Errno, String>> {
 /// The refusal naming `--workspace-copy` when it cannot, or why it could
 /// not be asked.
 pub fn check_idmap() -> Result<(), String> {
-    let out = std::process::Command::new("/proc/self/exe")
-        .args(["probe", "overlay-idmap"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| unknown(&e.to_string()))?;
+    check_idmap_with(std::path::Path::new("/proc/self/exe"))
+}
+
+/// [`check_idmap`], asking `exe` (this playpen but in tests), within
+/// [`crate::sandbox::tool_wait::OVERLAY_PROBE`] (bn-3cwg).
+fn check_idmap_with(exe: &std::path::Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["probe", "overlay-idmap"]);
+    // Bounded (bn-3cwg): the probe mounts, and can block on a filesystem.
+    let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::OVERLAY_PROBE)
+        .map_err(|e| unknown(&format!("the check (playpen probe overlay-idmap) {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.trim();
     match line.split_once(' ').unwrap_or((line, "")) {
@@ -487,6 +493,33 @@ fn unknown(why: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bn-3cwg: a check that does not answer (it mounts, and can block on
+    /// a filesystem) costs [`crate::sandbox::tool_wait::OVERLAY_PROBE`], is
+    /// killed, and is named in the refusal.
+    #[test]
+    fn an_idmap_check_that_does_not_answer_is_killed_at_its_bound_and_named() {
+        let dir = std::env::temp_dir().join(format!("bn3cwg-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let exe = dir.join("playpen");
+        crate::sandbox::tests::write_script(&exe, "exec sleep 600");
+        let started = std::time::Instant::now();
+        let e = check_idmap_with(&exe).err().unwrap_or_default();
+        let took = started.elapsed();
+        let bound = crate::sandbox::tool_wait::OVERLAY_PROBE;
+        assert!(
+            took >= bound && took < bound + std::time::Duration::from_secs(3),
+            "{took:?}"
+        );
+        assert!(
+            e.contains(
+                "(the check (playpen probe overlay-idmap) did not finish in time and was killed)"
+            ),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_upper_bound_gives_an_inode_per_page_with_a_floor_and_refuses_zero() {

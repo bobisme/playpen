@@ -21,7 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 use nix::errno::Errno;
@@ -371,11 +371,11 @@ fn map_child(
             "group",
         ),
     ] {
-        let out = Command::new(tool)
-            .args(crate::identity::map_args(child.as_raw(), own, id))
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+        let mut cmd = Command::new(tool);
+        cmd.args(crate::identity::map_args(child.as_raw(), own, id));
+        // Bounded (bn-3cwg).
+        let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::MAP)
+            .map_err(|e| format!("cannot map {what} ID {id}: {} {e}", tool.display()))?;
         if !out.status.success() {
             return Err(format!(
                 "cannot map {what} ID {id}: {} {}: {}",

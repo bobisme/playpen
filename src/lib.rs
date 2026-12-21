@@ -10,6 +10,13 @@
         reason = "unit tests may print with the std macros"
     )
 )]
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "unit tests wait on the programs they start themselves (bn-3cwg)"
+    )
+)]
 
 #[macro_use]
 mod say;

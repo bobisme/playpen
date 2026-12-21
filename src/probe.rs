@@ -177,6 +177,10 @@ fn try_socket(family: AddressFamily, proto: Option<SockProtocol>) -> Result<(), 
 
 /// `probe privs`: tries everything the command must not be able to do.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen probe privs, which doctor and qualify run, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 pub fn privs(nft: &str) -> Value {
     let nft_flush = match Command::new(nft).args(["flush", "ruleset"]).output() {
         Ok(o) if o.status.success() => Ok(()),

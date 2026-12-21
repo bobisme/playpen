@@ -8,6 +8,11 @@
 //! lists them as ignored. Green proves only that guest results reach the
 //! host faithfully, nothing about the observer.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::FileExt as _;

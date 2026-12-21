@@ -980,6 +980,10 @@ fn run_suite(
 /// One `cargo test` of `cases` of `suite`, as [`run_suite`] says. Under
 /// [`TestLabel::TestProfile`] it starts under the test-only `AppArmor`
 /// profile [`TEST_PROFILE`], and so does everything it starts.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn cargo_test(
     export: &Export,
     exe: &Path,
@@ -1211,6 +1215,10 @@ const PROFILES: &str = "/sys/kernel/security/apparmor/profiles";
 /// Runs `playpen version` (this executable) under the request for
 /// [`TEST_PROFILE`], its output discarded: `Ok` when `AppArmor` granted
 /// the request.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn probe_test_profile() -> std::io::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let mut cmd = Command::new("/proc/self/exe");
@@ -1824,6 +1832,10 @@ fn git() -> Command {
 }
 
 /// Output of a hardened `cmd`; a failure is an `export-failed` refusal.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn git_output(cmd: &mut Command, what: &str) -> Result<Vec<u8>, Refusal> {
     let out = cmd
         .output()
@@ -1841,6 +1853,10 @@ fn git_output(cmd: &mut Command, what: &str) -> Result<Vec<u8>, Refusal> {
 }
 
 /// Runs git in `source`; a failure is an `export-failed` refusal.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn git_in(source: &Path, args: &[&str]) -> Result<Vec<u8>, Refusal> {
     let out = git()
         .arg("-C")
@@ -1998,6 +2014,10 @@ impl Mirror {
     }
 
     /// C's tree, from C's object, once that object hashes to C.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+    )]
     fn verify_commit(&self, source: &Path) -> Result<String, Refusal> {
         let object = git_output(
             self.git(None, "index")
@@ -2039,6 +2059,10 @@ impl Mirror {
     /// The listing of C's tree is C's tree: built into an index from the
     /// listing alone (no file content), it writes C's tree ID, and every
     /// path is safe to write.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+    )]
     fn check_listing(&self, files: &[TreeFile]) -> Result<(), Refusal> {
         let unsafe_paths: Vec<String> = files
             .iter()
@@ -2109,6 +2133,10 @@ impl Mirror {
 
     /// `git status` of the source's working tree against C, from a copy
     /// of its index, so nothing in the source's `.git` is run.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+    )]
     fn status(&self, source: &Path) -> Option<String> {
         let copy = self.dir.join("status-index");
         if self.source_index.is_file() {
@@ -2177,6 +2205,10 @@ impl Export {
 
     /// Writes each file's raw blob bytes (`git cat-file --batch`), mode
     /// 0755 for 100755 and 0644 otherwise.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+    )]
     fn extract(&self, mirror: &Mirror, files: &[TreeFile]) -> Result<(), Refusal> {
         let failed = |what: String| refuse("export-failed", what);
         let mut child = mirror
@@ -2267,6 +2299,10 @@ impl Export {
     /// The export holds regular files and directories only, exactly the
     /// files of C's tree, each with its mode's exec bits and, hashed with
     /// no filters, its blob ID.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+    )]
     fn check(&self, mirror: &Mirror, files: &[TreeFile]) -> Result<(), Refusal> {
         use std::os::unix::fs::PermissionsExt as _;
         let mut found = Vec::new();
@@ -2341,6 +2377,10 @@ impl Export {
     }
 
     /// Path dependencies must stay inside the export.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "playpen qualify (cargo test, git), never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+    )]
     fn check_path_dependencies(&self) -> Result<(), Refusal> {
         let out = cargo()
             .env("CARGO_TARGET_DIR", &self.build)

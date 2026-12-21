@@ -780,7 +780,13 @@ set-user-ID and set-group-ID bits are dropped. The tree is read file by file
 while it may be changing, so the input is captured bytes, not a version of
 DIR. When the run ends, what the run made is removed: a run whose removal
 fails exits non-zero. What a killed run left is removed by the next native
-run as it starts, or by `playpen cleanup`.
+run as it starts, or by `playpen cleanup`. A native run spends at most
+5 s on that removal: then it kills the removal with its process group
+and goes on, saying `stopped removing what killed runs left after 5 s`;
+a process of that group that `SIGKILL` does not end within 2 s (a mapping
+tool in uninterruptible sleep) is left running and named with its PID
+and state (`it was left running: in its process group, PID N had not
+ended 2000 ms after SIGKILL: ...`).
 
 **Memory and tasks under `--profile native`.** The command's processes run
 in a cgroup that the user's systemd manager delegates to playpen: playpen
@@ -1198,12 +1204,17 @@ The supervisor’s human-readable diagnostics on stderr include the following me
   at TIME; egress could not be closed in the firewall (WHY), so the
   command is killed now with SIGKILL, without the grace`. WHY is the
   `nft` error, `nft add element did not finish in time and was killed with
-  its process group` when it did not answer within 1.5 s, or `the sandbox
-  did not confirm the cut within 2 s`; an `nft` that `SIGKILL` did not end
+  its process group` when it did not answer within 1.5 s, `the cut could
+  not be confirmed: nft add element left less than 250 ms of the 1500 ms
+  to read it back` when the add took nearly all of that, or `the sandbox
+  did not confirm the cut within 2 s` (as when the cut is asked while a
+  slow reading of the counters is under way: the cut waits for it, and
+  so loses the grace; it never goes unenforced); an `nft` that `SIGKILL` did not end
   within 2 s is then named as left running (`the cut's nft (PATH): PID N
   had not ended ...`, on stderr and in the report's `message`; the line
-  is at most 1024 characters, and a PATH too long for it loses its
-  middle to `…`, never the PID or the state), and playpen exits 1 when
+  is at most 1024 characters, every control character in it is a space,
+  and a PATH too long for it loses its middle to `…`, never the PID or
+  the state), and playpen exits 1 when
   the command exited 0;
 - with `--pass`, when a re-read finds a harmless edit: `the pass was edited
   (now sha256:...); nothing this run uses changed, so the command continues
@@ -3221,6 +3232,35 @@ Not part of the stable interface, hidden from `--help`:
 
 Each step either succeeds or stops the run with a message that ends
 `nothing was run`; the command is never started after a failed step.
+
+Once the program has started, every program a step runs has a bound
+from what it does (bn-3cwg):
+`newuidmap` and `newgidmap` 5 s each, `pasta` 10 s, `busctl` 15 s (its
+own D-Bus timeout 10 s), the overlay check 10 s, the HTTP fixture's
+launcher 5 s, `mke2fs` for the hostile preview's input image 60 s and
+1 s more per 16 MiB of the tree. Each runs in playpen's own process
+group, so a kill of that group reaches it too. Past its bound the
+program is killed, and the message names it, as in `pasta did not come
+up: PATH did not finish in time and was killed`; one that `SIGKILL` does
+not end within 2 s (in uninterruptible
+sleep) is left running and named with its PID and what it waits in (`it
+was left running: PID N had not ended 2000 ms after SIGKILL: it is in
+uninterruptible sleep (state D, waiting in WCHAN) ...`). So a tool that
+sticks once started costs the operator its bound and a refusal that says
+which.
+
+Starting a program is not yet bounded. A program whose start stalls on a
+filesystem that stops answering reads (a hung FUSE or NFS mount holding
+the program, its interpreter, or the path playpen checks before running
+it) can hang setup with nothing named; bn-1nil covers it.
+
+pasta leaves a daemon in a session of its own, which killing pasta
+does not reach. When pasta's start fails (past its bound, as when the
+daemon keeps one of its output pipes, or with an error), playpen reads
+pasta's PID file before removing it, and when that PID is still a live
+pasta it sends SIGTERM, then SIGKILL, 1 s each. The refusal says `its
+daemon (PID N) was stopped` (or `was killed`), or `its daemon was left
+running: PID N ...` for one that outlives both.
 
 1. **Check the request** (CLI): load and check the pass (with `--pass`),
    parse every spec, `--host` and `--until`, check every `--expose` path

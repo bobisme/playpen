@@ -8,6 +8,11 @@
 //! them the cases that need them fail, unless `PLAYPEN_HOSTILE_NO_IMAGES`
 //! is set, which skips them. Each case installs into a cache home of its
 //! own under `/var/tmp`. `PLAYPEN_BIN` names the executable under test.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
 #![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"

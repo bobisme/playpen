@@ -16,6 +16,10 @@
 //! own, and a test's counts are read while no other workload runs.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]

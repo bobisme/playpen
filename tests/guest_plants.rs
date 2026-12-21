@@ -3,6 +3,11 @@
 //! may ever pass. Each refuses to act outside the guest, so a host run with
 //! `--include-ignored` fails them instead of exiting or powering off.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 fn in_guest() {
     assert!(
         nix::unistd::geteuid().is_root() && std::env::var("PLAYPEN_GUEST").as_deref() == Ok("1"),

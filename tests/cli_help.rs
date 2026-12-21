@@ -1,4 +1,10 @@
 //! CLI discovery and stream contracts used by machine callers.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 use std::process::{Command, Output};
 
 use serde_json::Value;

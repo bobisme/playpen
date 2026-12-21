@@ -7,6 +7,10 @@
 //! sandbox's `lo` never reach pasta.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]
@@ -804,7 +808,8 @@ fn a_failed_cut_kills_the_command_at_once() {
         (
             "nft-cut-hangs",
             "sleep 3",
-            "the sandbox did not confirm the cut within 2 s",
+            // C's own bound (1.5 s, bn-j5kv) ends the add before P's 2 s.
+            "nft add element did not finish in time and was killed with its process group",
         ),
     ] {
         let adapter = nft_without_cut(name, action);

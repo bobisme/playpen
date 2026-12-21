@@ -14,6 +14,10 @@
 //! session, and the test fails saying so.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]
@@ -71,7 +75,9 @@ fn tmpdir(name: &str) -> PathBuf {
 ///   verification) fails;
 /// - `counter-sleep-once`: the first listing of the `dropped` counter
 ///   sleeps (and is killed at its deadline), the rest are real (bn-j5kv);
-/// - `cut-sleep`: the cut (`add element`) sleeps (bn-j5kv).
+/// - `cut-sleep`: the cut (`add element`) sleeps (bn-j5kv);
+/// - `cut-slow`: the cut takes 1.35 s of its 1.5 s and succeeds; each
+///   read-back (`list set`) is counted in `dir/readbacks` (bn-3cwg).
 ///
 /// Each process that sleeps writes its PID to `dir/sleepers`.
 fn wrapper(dir: &Path, mode: &str) -> PathBuf {
@@ -91,7 +97,10 @@ case " $* " in
         if mkdir "$D/slept" 2>/dev/null; then echo $$ >>"$D/sleepers"; exec sleep 600; fi ;;
     esac ;;
 *" add element "*)
-    if [ "$MODE" = cut-sleep ]; then echo $$ >>"$D/sleepers"; exec sleep 600; fi ;;
+    if [ "$MODE" = cut-sleep ]; then echo $$ >>"$D/sleepers"; exec sleep 600; fi
+    if [ "$MODE" = cut-slow ]; then sleep 1.35; fi ;;
+*" list set "*)
+    echo $$ >>"$D/readbacks" ;;
 *" list table "*)
     n=$(cat "$D/tables" 2>/dev/null || echo 0); n=$((n + 1)); echo $n >"$D/tables"
     if [ "$MODE" = final-error ] && [ $n -gt 1 ]; then echo 'simulated: the table listing failed' >&2; exit 1; fi ;;
@@ -487,6 +496,44 @@ fn a_cut_whose_nft_does_not_answer_is_killed_and_said() {
         r.sleepers_left
     );
     assert!(r.took < Duration::from_secs(20), "{:?}", r.took);
+    assert_ne!(r.code, Some(0), "{}", r.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// NIT 2 of bn-j5kv's independent review (bn-3cwg): a cut whose add takes
+/// nearly all of C's 1.5 s is not read back by an nft started only to be
+/// killed; it fails closed at once, and says why.
+#[test]
+fn a_cut_left_no_time_to_read_back_starts_no_read_back() {
+    require!();
+    let dir = tmpdir("cut-slow");
+    let nft = wrapper(&dir, "cut-slow");
+    let r = run(
+        &dir,
+        &nft,
+        &[
+            "--no-network",
+            "--lo-addr",
+            "192.0.2.2",
+            "--on-drop",
+            "stop",
+            "--",
+            "sh",
+            "-c",
+            "\"$0\" probe send 192.0.2.2:9581/udp --every-ms 60000 >/dev/null & sleep 30",
+            BIN,
+        ],
+        Duration::from_secs(60),
+    );
+    let readbacks = std::fs::read_to_string(dir.join("readbacks")).unwrap_or_default();
+    println!(
+        "cut-slow: exit {:?} in {:?}; readbacks {readbacks:?}; stderr:\n{}",
+        r.code, r.took, r.stderr
+    );
+    assert!(r.code.is_some(), "playpen did not exit within 60 s");
+    assert_eq!(readbacks, "", "a read-back was started");
+    let want = "egress could not be closed in the firewall (the cut could not be confirmed: nft add element left less than 250 ms of the 1500 ms to read it back), so the command is killed now with SIGKILL, without the grace";
+    assert!(r.stderr.contains(want), "{want:?} not in: {}", r.stderr);
     assert_ne!(r.code, Some(0), "{}", r.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }

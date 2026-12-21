@@ -36,7 +36,7 @@ use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
@@ -612,11 +612,15 @@ fn map_probe(
             "group",
         ),
     ] {
-        let out = Command::new(tool)
-            .args(crate::identity::map_args(child.as_raw(), own, id))
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+        let mut cmd = Command::new(tool);
+        cmd.args(crate::identity::map_args(child.as_raw(), own, id));
+        // Bounded (bn-3cwg).
+        let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::MAP).map_err(|e| {
+            format!(
+                "cannot try the VMM's open: cannot map {what} ID {id}: {} {e}",
+                tool.display()
+            )
+        })?;
         if !out.status.success() {
             return Err(format!(
                 "cannot try the VMM's open: cannot map {what} ID {id}: {} {}: {}",

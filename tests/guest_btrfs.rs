@@ -23,6 +23,11 @@
 //! loop module staged (`tests/guest/stage/guest_btrfs.sh`): run it with
 //! `tests/guest/run.sh guest_btrfs`.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 use std::ffi::CString;
 use std::io::BufRead as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};

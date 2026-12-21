@@ -1694,6 +1694,10 @@ fn root_only(dir: &Path) -> Result<(), String> {
 
 /// Runs `tool` with `args`, with an empty environment but `PATH`; its
 /// standard output, or why it failed with its standard error.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the observer's install, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn run_tool(tool: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(tool)
         .args(args)

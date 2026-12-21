@@ -127,6 +127,10 @@
 //! this target has no libtest harness, as `guest_admission`.
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]
@@ -198,11 +202,13 @@ type Case = fn();
 
 #[path = "guest_observed/run_stuck.rs"]
 mod run_stuck;
+#[path = "guest_observed/setup_stuck.rs"]
+mod setup_stuck;
 /// The cases, by name.
 #[path = "guest_observed/teardown.rs"]
 mod teardown;
 
-const CASES: [(&str, Case); 93] = [
+const CASES: [(&str, Case); 96] = [
     (
         "a_launcher_s_exited_threads_and_processes_never_block_its_run_s_controllers",
         vacated_setup,
@@ -553,6 +559,18 @@ const CASES: [(&str, Case); 93] = [
         teardown::nft_cut_frozen_case,
     ),
     (
+        "setup_stuck_a_newuidmap_in_d_refuses_the_run_in_a_bounded_time_and_is_named",
+        setup_stuck::mapper_case,
+    ),
+    (
+        "setup_stuck_a_pasta_in_d_refuses_the_run_in_a_bounded_time_and_is_named",
+        setup_stuck::pasta_case,
+    ),
+    (
+        "setup_stuck_a_cleanup_newgidmap_in_d_is_named_when_the_launch_stops_it",
+        setup_stuck::cleanup_mapper_case,
+    ),
+    (
         "run_stuck_a_default_command_in_d_costs_a_bounded_wait_and_a_report",
         run_stuck::default_command_case,
     ),
@@ -769,6 +787,7 @@ fn planted_service(args: &[String]) -> ! {
 fn main() {
     teardown::modes();
     run_stuck::modes();
+    setup_stuck::modes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--planted-service") {
         planted_service(&args);

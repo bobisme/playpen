@@ -2,6 +2,11 @@
 //!
 //! The reports are written by hand; no sandbox runs.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 use std::process::Command;
 
 use serde_json::{Value, json};

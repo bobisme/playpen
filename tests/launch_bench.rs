@@ -16,6 +16,10 @@
 //! read (bn-njc9: did the group-only install's own-copy path run?).
 
 #![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+#![allow(
     clippy::disallowed_macros,
     reason = "test code may print with the std macros"
 )]

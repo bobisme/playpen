@@ -3,7 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
@@ -90,38 +90,34 @@ pub fn start(pasta: &Path, target: Pid, capture: Option<&Capture>) -> Result<Pas
     let pid_file =
         std::path::absolute(dir.join("pasta.pid")).unwrap_or_else(|_| dir.join("pasta.pid"));
     let mut command = Command::new(pasta);
-    command
-        .args(args(&pid_file, target, capture.map(Capture::name)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    command.args(args(&pid_file, target, capture.map(Capture::name)));
     if let Some(c) = capture {
         command.current_dir(c.pasta_dir());
     }
-    let out = command.output();
-    let cleanup = |dir: &Path| {
-        let _ = fs::remove_file(dir.join("pasta.pid"));
-        let _ = fs::remove_dir(dir);
-    };
+    // Bounded (bn-3cwg): at b7bfac96 a pasta in uninterruptible sleep held
+    // its stderr open and the launcher never returned. pasta's daemon
+    // starts a session of its own and points its standard streams at
+    // /dev/null, so the pipes close once it is up; nothing is killed then.
+    let out = crate::sandbox::run_tool_detached(command, crate::sandbox::tool_wait::PASTA);
     let out = match out {
         Ok(o) => o,
         Err(e) => {
-            cleanup(&dir);
-            return Err(format!("cannot run {}: {e}", pasta.display()));
+            let left = abandon(&pid_file, &dir);
+            return Err(format!(
+                "pasta did not come up: {} {e}{left}",
+                pasta.display()
+            ));
         }
     };
     if !out.status.success() {
-        cleanup(&dir);
+        let left = abandon(&pid_file, &dir);
         return Err(format!(
-            "pasta did not come up ({}): {}",
+            "pasta did not come up ({}): {}{left}",
             out.status,
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let pid = fs::read_to_string(&pid_file)
-        .ok()
-        .and_then(|t| t.trim().parse::<i32>().ok())
-        .map(Pid::from_raw);
+    let pid = read_pid(&pid_file);
     let running = Pasta {
         pid,
         dir,
@@ -184,6 +180,46 @@ impl Drop for Pasta {
     }
 }
 
+/// The PID in pasta's PID file, if it holds one.
+fn read_pid(pid_file: &Path) -> Option<Pid> {
+    fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .map(Pid::from_raw)
+}
+
+/// When [`start`] fails: stops the daemon pasta's PID file names, if that
+/// PID is still a live pasta (as [`Pasta`]'s drop checks), then removes
+/// pasta's files; says what it stopped or left. A daemon can be up when
+/// the start fails: one that forked but kept a pipe makes the bounded
+/// start fail at its deadline, and its PID file is the only handle on it
+/// (review th-39iw3s of cr-cicu15, bn-3cwg). `SIGTERM`, then `SIGKILL`,
+/// [`TERM_WAIT`] each; one that outlives both is named and left.
+fn abandon(pid_file: &Path, dir: &Path) -> String {
+    let said = match read_pid(pid_file) {
+        Some(pid) if is_pasta(pid) => {
+            let _ = kill(pid, Signal::SIGTERM);
+            if wait_gone(pid, TERM_WAIT) {
+                format!("; its daemon (PID {pid}) was stopped")
+            } else {
+                let _ = kill(pid, Signal::SIGKILL);
+                if wait_gone(pid, TERM_WAIT) {
+                    format!("; its daemon (PID {pid}) was killed")
+                } else {
+                    format!(
+                        "; its daemon was left running: {}",
+                        crate::sandbox::stuck(pid, TERM_WAIT)
+                    )
+                }
+            }
+        }
+        _ => String::new(),
+    };
+    let _ = fs::remove_file(pid_file);
+    let _ = fs::remove_dir(dir);
+    said
+}
+
 /// Whether `pid` is a live (not zombie) pasta process.
 fn is_pasta(pid: Pid) -> bool {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
@@ -221,6 +257,47 @@ fn wait_gone(pid: Pid, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review th-39iw3s of cr-cicu15: a pasta whose daemon writes its PID
+    /// file but keeps stderr open fails the bounded start at its deadline;
+    /// the daemon is stopped, said, and its files removed.
+    #[test]
+    fn a_daemon_that_keeps_a_pipe_is_stopped_when_the_start_fails() {
+        // The name starts with "pasta", as is_pasta requires.
+        let dir = std::env::temp_dir().join(format!("bn3cwg-pasta-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let pasta = dir.join("pasta-held");
+        crate::sandbox::tests::write_script(
+            &pasta,
+            "while [ $# -gt 0 ]; do [ \"$1\" = --pid ] && p=$2; shift; done\n\
+             ( while :; do sleep 1; done ) &\n\
+             echo $! > \"$p\"\n\
+             exit 0",
+        );
+        let started = Instant::now();
+        let e = start(&pasta, Pid::this(), None).err().unwrap_or_default();
+        let took = started.elapsed();
+        let bound = crate::sandbox::tool_wait::PASTA;
+        assert!(
+            took >= bound && took < bound + Duration::from_secs(5),
+            "{took:?}"
+        );
+        let pid = e
+            .split("its daemon (PID ")
+            .nth(1)
+            .and_then(|t| t.split(')').next())
+            .and_then(|n| n.parse::<i32>().ok())
+            .map(Pid::from_raw);
+        assert!(
+            e.starts_with(&format!("pasta did not come up: {} ", pasta.display()))
+                && e.ends_with(") was stopped"),
+            "{e}"
+        );
+        let pid = pid.unwrap_or_else(|| panic!("no PID in: {e}"));
+        assert!(!is_pasta(pid), "the daemon {pid} still runs");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn host_loopback_and_dns_are_off() {

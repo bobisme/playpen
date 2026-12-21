@@ -191,6 +191,10 @@ fn userns_checks(out: &mut Vec<Check>) {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen doctor, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn tool_check(name: &'static str, found: Option<&Path>, hint: &str) -> Check {
     let Some(path) = found else {
         return Check {
@@ -227,6 +231,10 @@ fn tool_check(name: &'static str, found: Option<&Path>, hint: &str) -> Check {
 }
 
 /// Runs `playpen run ARGS -- playpen probe PROBE...` and returns stdout.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen doctor, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn self_run(run_args: &[&str], probe: &[&str]) -> Result<String, String> {
     let me = std::env::current_exe().map_err(|e| format!("cannot find own binary: {e}"))?;
     let out = Command::new(&me)
@@ -250,6 +258,10 @@ fn self_run(run_args: &[&str], probe: &[&str]) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|e| format!("invalid probe stdout: {e}"))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen doctor, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn self_command(run_args: &[&str], command: &[&str]) -> Check {
     let name = "offline command";
     let Some((executable, arguments)) = command.split_first() else {
@@ -303,6 +315,10 @@ fn self_command(run_args: &[&str], command: &[&str]) -> Check {
 
 /// Runs `playpen run --format json ARGS -- playpen probe PROBE...` and
 /// returns the run's report, which JSON mode prints on stdout.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen doctor, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn self_report(run_args: &[&str], probe: &[&str]) -> Result<serde_json::Value, String> {
     let me = std::env::current_exe().map_err(|e| format!("cannot find own binary: {e}"))?;
     let out = Command::new(&me)

@@ -7,6 +7,11 @@
 //! (paths rewritten, grant counts set); the positive case of
 //! `tests/hostile.rs` runs both commands on a fresh one.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code waits on the programs it starts itself (bn-3cwg)"
+)]
+
 use std::path::Path;
 use std::process::Command;
 

@@ -939,6 +939,10 @@ fn parse_show(ok: bool, text: &str) -> Option<UnitRead> {
 }
 
 /// The unit now, if `systemctl show` could say.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn unit_read() -> Option<UnitRead> {
     let out = Command::new(SYSTEMCTL)
         .args([
@@ -1885,6 +1889,10 @@ fn remove_intended(list: &Path, before: Option<&UnitRead>, done: &mut Vec<String
 /// `done`. Whether systemd ran or answered a start of it ([`systemd_answered`]): a
 /// `systemctl start` that failed to run or to reach systemd is not one
 /// (review cr-1qsxld th-13smje).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "playpen qualify, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
+)]
 fn start_if_down(was: &Found, done: &mut Vec<String>) -> bool {
     if was.unit != "active" {
         return false;
