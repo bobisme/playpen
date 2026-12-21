@@ -98,7 +98,7 @@ const NOT_ASSESSED: &[(&str, &str)] = &[
 
 type Case = fn();
 
-const CASES: [(&str, Case); 45] = [
+const CASES: [(&str, Case); 46] = [
     (
         "plant_no_qualification_begins_while_an_install_changes_the_host",
         install_holds_the_lock,
@@ -256,6 +256,10 @@ const CASES: [(&str, Case); 45] = [
     (
         "plant_a_restore_leaves_the_socket_of_a_unit_not_settled",
         a_restore_leaves_the_socket_of_a_unit_not_settled,
+    ),
+    (
+        "plant_an_entry_at_the_record_that_is_not_root_s_file_is_refused",
+        record_not_a_file,
     ),
     (
         "plant_a_list_of_a_newer_format_is_not_acted_on",
@@ -4230,13 +4234,19 @@ fn entries(dir: &std::path::Path) -> Vec<String> {
 enum AtList {
     Bytes(Vec<u8>),
     Directory,
+    /// A link to this path, which is not there (bn-3jo1).
+    Link(&'static str),
+    /// These bytes in a file of UID 65534's (review cr-1uyjza th-17shne).
+    Foreign(Vec<u8>),
+    /// A FIFO (th-17shne).
+    Fifo,
     Nothing,
 }
 
 /// The lists of [`a_list_of_a_newer_format_is_not_acted_on`], made from
 /// the list `list` (of format 2): a name, what is put at the list, and
 /// what the restore must say.
-fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 6] {
+fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 9] {
     let newer = list.replacen("format 2\n", "format 3\n", 1).into_bytes();
     let mut newer_bad = newer.clone();
     newer_bad.extend_from_slice(b"1 2 /x\xff\n");
@@ -4268,7 +4278,25 @@ fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 6] {
         (
             "a directory at the list",
             AtList::Directory,
-            "cannot be read",
+            "is not a list qualify made: it is a directory",
+        ),
+        (
+            // bn-3jo1: read through the link, it was an empty list.
+            "a link at the list to a path not there",
+            AtList::Link("/var/lib/playpen-qualify/created.gone"),
+            "is not a list qualify made: it is a link to",
+        ),
+        (
+            // Read as it is, the list itself, whoever's.
+            "the list in a file of another user's",
+            AtList::Foreign(list.as_bytes().to_vec()),
+            "is not a list qualify made: it is a file of UID 65534",
+        ),
+        (
+            // Read without a writer, an empty list.
+            "a FIFO at the list",
+            AtList::Fifo,
+            "is not a list qualify made: it is not a regular file",
         ),
         (
             "no list",
@@ -4277,6 +4305,43 @@ fn lists_not_read(list: &str) -> [(&'static str, AtList, &'static str); 6] {
         ),
     ]
 }
+/// Puts `at` at the list `list`, for [`a_list_of_a_newer_format_is_not_acted_on`].
+fn put_at_list(list: &str, at: AtList) {
+    match at {
+        AtList::Bytes(b) => std::fs::write(list, b).expect("rewrite the list"),
+        AtList::Directory => {
+            std::fs::remove_file(list).expect("remove the list");
+            std::fs::create_dir(list).expect("a directory at the list");
+        }
+        AtList::Link(to) => {
+            match std::fs::remove_file(list) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    panic!("remove the list: {e}")
+                }
+                _ => {}
+            }
+            std::os::unix::fs::symlink(to, list).expect("a link at the list");
+        }
+        AtList::Foreign(b) => {
+            std::fs::write(list, b).expect("rewrite the list");
+            std::os::unix::fs::chown(list, Some(65534), Some(65534)).expect("chown the list");
+        }
+        AtList::Fifo => {
+            let _ = std::fs::remove_file(list);
+            nix::unistd::mkfifo(list, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                .expect("a FIFO at the list");
+        }
+        // The variant before may have left nothing there (a
+        // directory, removed after it).
+        AtList::Nothing => match std::fs::remove_file(list) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                panic!("remove the list: {e}")
+            }
+            _ => {}
+        },
+    }
+}
+
 /// Review cr-2094eo th-xxwsn0 and th-15363o: a restore that finds a list it
 /// does not read changes nothing. qualify and its suite killed mid-case
 /// (the unit stopped, the configuration rewritten, the suite's cgroups and
@@ -4328,21 +4393,7 @@ fn a_list_of_a_newer_format_is_not_acted_on() {
         .collect();
     let mut wrong = Vec::new();
     for (name, bytes, why) in lists_not_read(&list) {
-        match bytes {
-            AtList::Bytes(b) => std::fs::write(CREATED, b).expect("rewrite the list"),
-            AtList::Directory => {
-                std::fs::remove_file(CREATED).expect("remove the list");
-                std::fs::create_dir(CREATED).expect("a directory at the list");
-            }
-            // The variant before may have left nothing there (a
-            // directory, removed after it).
-            AtList::Nothing => match std::fs::remove_file(CREATED) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    panic!("remove the list: {e}")
-                }
-                _ => {}
-            },
-        }
+        put_at_list(CREATED, bytes);
         let (code, said, record) = restore_json();
         let alive = child.try_wait().expect("try_wait").is_none();
         let still = cgroup.is_dir();
@@ -4369,6 +4420,11 @@ fn a_list_of_a_newer_format_is_not_acted_on() {
         if std::path::Path::new(CREATED).is_dir() {
             std::fs::remove_dir(CREATED).expect("remove the directory");
         }
+        if std::fs::symlink_metadata(CREATED).is_ok_and(|m| {
+            !m.is_dir() && (!m.is_file() || std::os::unix::fs::MetadataExt::uid(&m) != 0)
+        }) {
+            std::fs::remove_file(CREATED).expect("remove what was put at the list");
+        }
         if !active && alive && still && gone.is_empty() && config_left {
             continue;
         }
@@ -4390,6 +4446,261 @@ fn a_list_of_a_newer_format_is_not_acted_on() {
         wrong.is_empty(),
         "a restore acted on a list it does not read, or did not say why: {wrong:#?}"
     );
+    assert_eq!((c2, r2.as_str()), (0, "removed"), "{s2}");
+    as_found(&config);
+}
+
+/// The type of what is at `path`, by lstat: "link to …", "directory",
+/// "file", "absent" or another type.
+fn entry_kind(path: &str) -> String {
+    match std::fs::symlink_metadata(path) {
+        Err(e) => format!("absent ({})", e.kind()),
+        Ok(m) if m.file_type().is_symlink() => format!(
+            "link to {:?}",
+            std::fs::read_link(path).map(|l| l.display().to_string())
+        ),
+        Ok(m) if m.is_dir() => "directory".to_owned(),
+        Ok(m) if m.is_file() => "file".to_owned(),
+        Ok(m) => format!("{:?}", m.file_type()),
+    }
+}
+
+/// Review cr-1uyjza th-1xr845, for [`record_not_a_file`] with its record
+/// and list in place and the unit stopped: the state directory moved
+/// aside, and at its path in turn a link to it and a link to a path not
+/// there. Each time the restore, status and qualify must refuse, naming
+/// it, and nothing may change (the record kept where it is, the unit not
+/// started). Then the directory put back. What was wrong, one line each.
+fn state_dir_not_a_dir() -> Vec<String> {
+    use playpen::qualification::pending::DIR;
+    let moved = format!("{DIR}.aside");
+    std::fs::rename(DIR, &moved).expect("move the state directory aside");
+    let mut wrong = Vec::new();
+    for (name, to) in [
+        ("a link to the state directory moved aside", moved.clone()),
+        ("a link to a path not there", format!("{DIR}.gone")),
+    ] {
+        std::os::unix::fs::symlink(&to, DIR).expect("the link");
+        let (code, said, record) = restore_json();
+        let (status_code, status_said) = playpen(&["observer", "status"]);
+        let (begin_code, begin_said) = playpen(&[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--tests",
+            TESTS,
+        ]);
+        let kept = std::fs::symlink_metadata(format!("{moved}/pending.json")).is_ok();
+        let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+        show(&format!(
+            "{name}: restore {code} {record}: {said}; status {status_code}; qualify {begin_code}; the record kept {kept}, the unit active {active}"
+        ));
+        let named = "is not qualify's state directory";
+        if code == 0
+            || record != "kept"
+            || !said.contains(named)
+            || status_code == 0
+            || !status_said.contains(named)
+            || begin_code != 1
+            || !begin_said.contains(named)
+            || !kept
+            || active
+        {
+            wrong.push(format!(
+                "{name}: restore {code} {record} [{said}]; status {status_code}; qualify {begin_code}; record kept {kept}; active {active}"
+            ));
+        }
+        // Independent review F1: its way out says to check the host first,
+        // for once it is removed the restore finds no record.
+        let warned = said.contains("check by hand that the host is as before qualify")
+            && said.contains("the restore finds no record");
+        std::fs::remove_file(DIR).expect("remove the link");
+        if to != moved {
+            if !warned {
+                wrong.push(format!(
+                    "{name}: no warning to check the host first: {said}"
+                ));
+            }
+            // Followed: the link removed, the restore says no record, exit
+            // 0, the host as the suite left it (the record moved aside).
+            let (code, said, record) = restore_json();
+            let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+            show(&format!(
+                "{name}, removed: restore {code} {record}: {said}; the unit active {active}"
+            ));
+            if code != 0 || record != "none" || !said.contains("no pending-restore record") {
+                wrong.push(format!(
+                    "{name}, removed: restore {code} {record} [{said}]; active {active}"
+                ));
+            }
+        }
+    }
+    std::fs::rename(&moved, DIR).expect("put the state directory back");
+    wrong
+}
+
+/// What is at `path` removed: a directory (empty), or a link itself,
+/// never what it leads to.
+fn remove_entry(path: &str) {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir(path).expect("remove the directory"),
+        Ok(_) => std::fs::remove_file(path).expect("remove the entry"),
+        Err(_) => {}
+    }
+}
+
+/// [`record_not_a_file`]'s begin over a link that leads nowhere at the
+/// record, with a list left: qualify's exit, whether it said the entry is
+/// not a record, and what is at the list and the record after.
+fn begin_over_a_link() -> (i32, bool, String, String) {
+    use playpen::qualification::pending::{CREATED, DIR, RECORD};
+    std::fs::write(CREATED, b"format 2\n").expect("a list left");
+    std::os::unix::fs::symlink(format!("{DIR}/pending.json.gone"), RECORD).expect("the link");
+    let (code, said) = playpen(&[
+        "--format",
+        "json",
+        "qualify",
+        "--profile",
+        "observed-native",
+        "--tests",
+        TESTS,
+    ]);
+    let (list_then, record_then) = (entry_kind(CREATED), entry_kind(RECORD));
+    show(&format!(
+        "begin over a link at the record: qualify {code}: {said}; then the list {list_then}, the record {record_then}"
+    ));
+    let _ = std::fs::remove_file(RECORD);
+    let _ = std::fs::remove_file(CREATED);
+    (
+        code,
+        said.contains("is not a record qualify made"),
+        list_then,
+        record_then,
+    )
+}
+
+/// bn-3jo1 (found by bn-29eg's plant, review cr-1sa7l7 th-o0krl8): an
+/// entry at the record's path that is not a regular file of root's is not
+/// taken for a record, nor for no record. qualify and its suite killed
+/// mid-case (the unit stopped, the configuration rewritten, the list
+/// there); the record moved aside; then, in turn, at its path: a link to a
+/// path that is not there, a directory, and a link to the record moved
+/// aside, and a copy of the record of another user's. Each time the restore must keep what is there and say so with a
+/// way out by hand, change nothing (the configuration left, the unit not
+/// started, the list as it was); qualify must refuse to begin, leaving the
+/// list and what is there; and `playpen observer status` must not say
+/// there is no record. With the record put back as it was, the restore
+/// ends it and the host is as found. First, with the unit running, a list
+/// left and a link that leads nowhere at the record: qualify must refuse
+/// to begin, the list and the link left (at d2a8b6e4 begin removed the
+/// list and then failed to make the record over the link).
+fn record_not_a_file() {
+    use playpen::qualification::pending::{CREATED, DIR, LAST_START, RECORD};
+    // First, on the host as found with the unit running.
+    let begin_over_link = begin_over_a_link();
+    let (config, _) = killed_mid_case("record-not-a-file", true);
+    let cfg = playpen::observer::service::CONFIG;
+    let rewritten = std::fs::read(cfg).expect("the configuration");
+    let list = std::fs::read(CREATED).expect("the list");
+    let last_start = entry_kind(LAST_START);
+    let aside = format!("{DIR}/pending.json.aside");
+    std::fs::rename(RECORD, &aside).expect("move the record aside");
+    let variants: [(&str, &dyn Fn()); 4] = [
+        ("a link to a path not there", &|| {
+            std::os::unix::fs::symlink(format!("{DIR}/pending.json.gone"), RECORD)
+                .expect("the link");
+        }),
+        ("a directory", &|| {
+            std::fs::create_dir(RECORD).expect("the directory");
+        }),
+        ("a copy of the record of another user's", &|| {
+            std::fs::copy(&aside, RECORD).expect("the copy");
+            std::os::unix::fs::chown(RECORD, Some(65534), Some(65534)).expect("chown the copy");
+        }),
+        // Last: read through it, the record is a record (main followed it).
+        ("a link to the record moved aside", &|| {
+            std::os::unix::fs::symlink(&aside, RECORD).expect("the link");
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for (name, make) in variants {
+        make();
+        let at = entry_kind(RECORD);
+        let (code, said, record) = restore_json();
+        let after_restore = entry_kind(RECORD);
+        let (begin_code, begin_said) = playpen(&[
+            "--format",
+            "json",
+            "qualify",
+            "--profile",
+            "observed-native",
+            "--tests",
+            TESTS,
+        ]);
+        let after_begin = entry_kind(RECORD);
+        let (status_code, status_said) = playpen(&["observer", "status"]);
+        let created_kept = std::fs::read(CREATED).ok().as_ref() == Some(&list);
+        let start_kept = entry_kind(LAST_START) == last_start;
+        let config_left = std::fs::read(cfg).ok().as_ref() == Some(&rewritten);
+        let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
+        show(&format!(
+            "{name} ({at}): restore {code} {record}: {said}; then {after_restore}; qualify {begin_code}: {begin_said}; then {after_begin}; status {status_code}: {status_said}; the list kept {created_kept}, last-start kept {start_kept}, the configuration left {config_left}, the unit active {active}"
+        ));
+        if code == 0
+            || record != "kept"
+            || !said.contains("is not a record qualify made")
+            || !said.contains("by hand")
+            || after_restore != at
+            || begin_code != 1
+            || !begin_said.contains("is not a record qualify made")
+            || after_begin != at
+            || status_code == 0
+            || status_said.contains("no pending-restore record")
+            || status_said.contains("run as root")
+            || !created_kept
+            || !start_kept
+            || !config_left
+            || active
+        {
+            wrong.push(format!(
+                "{name}: restore {code} {record} [{said}] then {after_restore}; qualify {begin_code} then {after_begin}; status {status_code}; list kept {created_kept}, last-start kept {start_kept}, configuration left {config_left}, active {active}"
+            ));
+        }
+        remove_entry(RECORD);
+        if !std::path::Path::new(&aside).is_file() || !created_kept {
+            break;
+        }
+    }
+    // The way out: the record put back as it was.
+    let way_out = std::fs::rename(&aside, RECORD);
+    wrong.extend(state_dir_not_a_dir());
+    let (c2, s2, r2) = restore_json();
+    show(&format!(
+        "the record put back ({way_out:?}): restore {c2} {r2}: {s2}"
+    ));
+    // Then with the unit running and the host as found: a list an ended
+    // qualification left, and a link that leads nowhere at the record. A
+    // begin that reads it as no record removes the list (begun afresh)
+    // and then cannot make the record over the link; it must refuse first.
+    if std::fs::symlink_metadata(RECORD).is_ok() {
+        let (c, s, r) = restore_json();
+        show(&format!("cleanup restore {c} {r}: {s}"));
+    }
+    if !systemctl(&["is-active", "--quiet", UNIT]).status.success() {
+        start_by_hand();
+    }
+    assert!(
+        wrong.is_empty(),
+        "an entry at the record that is not root's file was taken for a record or for none: {wrong:#?}"
+    );
+    match &begin_over_link {
+        (1, true, list, record) if list == "file" && record.starts_with("link to") => {}
+        other => panic!(
+            "a begin over a link at the record did not refuse, keeping the list and the link: {other:?}"
+        ),
+    }
     assert_eq!((c2, r2.as_str()), (0, "removed"), "{s2}");
     as_found(&config);
 }

@@ -29,6 +29,20 @@
 //! entries with the suite's names that were there before ([`Record::preexisting`])
 //! are never touched, and any other is reported and left alone, which
 //! keeps the record.
+//!
+//! What is at qualify's state paths ([`DIR`], [`RECORD`], [`CREATED`]) is
+//! read by lstat and opened without following a link: only nothing there
+//! is no record or no list, and only root's own regular file is either
+//! (bn-3jo1). Scope: qualify's state directory is root's own, mode 0700,
+//! so only root can put anything at or in it. These checks defend against
+//! wrong, stale or leftover entries (a link left by a mistake, a moved
+//! directory, another user's file, a restored backup), and catch a single
+//! change made while qualify reads ([`record_entry_in`]'s second look at
+//! the directory, the list's lstat and fstat compared). They do not defend
+//! against a concurrent root process racing qualify on purpose, which
+//! could equally edit the configuration or the unit directly; nor, so, do
+//! they hold the directory open and reach the record and list through it
+//! (review cr-1uyjza th-2x40lm, decided with the lead).
 
 use crate::observer::install::UNIT;
 use crate::observer::service::{CONFIG, Config};
@@ -184,7 +198,104 @@ pub fn exclude() -> Result<Lock, String> {
 /// now.
 #[must_use]
 pub fn running() -> bool {
-    Path::new(DIR).is_dir() && lock_in(Path::new(DIR)).is_err()
+    running_in(Path::new(DIR))
+}
+
+/// Whether `dir`'s lock is held, `dir` read by lstat: nothing there is no
+/// run, a directory is tried; anything else there (a link, one that leads
+/// nowhere too, a file) is not qualify's, and reads as held, so that its
+/// callers refuse rather than go on through it (bn-3jo1).
+/// What is at `dir` when it is there and not a directory (by lstat), and
+/// how to clear it by hand: [`running_in`] reads it as held, and a
+/// refusal must not send the operator after a qualification that is not
+/// running (bn-3jo1).
+fn dir_not_ours_in(dir: &Path) -> Option<String> {
+    let m = std::fs::symlink_metadata(dir)
+        .ok()
+        .filter(|m| !m.is_dir())?;
+    let shown = dir.display();
+    let what = if m.file_type().is_symlink() {
+        match std::fs::read_link(dir) {
+            Ok(to) if std::fs::metadata(dir).is_err() => {
+                format!("a link to {}, which is not there", to.display())
+            }
+            Ok(to) => format!("a link to {}", to.display()),
+            Err(e) => format!("a link that cannot be read ({e})"),
+        }
+    } else if m.is_file() {
+        format!("a file of UID {}", m.uid())
+    } else {
+        format!("of type {:o}", m.mode() & 0o170_000)
+    };
+    Some(format!(
+        "{shown} is not qualify's state directory: it is {what}; no qualification is known to run, and qualify, its restore and observer install refuse while it is there. Check by hand what it is: if it leads to qualify's state directory moved elsewhere, move that directory back to {shown} and run `{RESTORE_COMMAND}`; otherwise the record and the list are lost with that directory, and once this is removed the restore finds no record and says so, whatever the host is: so first check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names), then remove it (rm removes a link itself, not what it leads to), and qualify makes the directory afresh, root's with mode 0700"
+    ))
+}
+
+/// [`DIR`] (here `dir`) by lstat, before anything in it is read: nothing
+/// there is `None` (no record either); a directory of `uid`'s with mode
+/// 0700 is its device and inode, which later steps compare to stay bound
+/// to it; anything else is refused with what it is and a way out by hand,
+/// so that no record is read, and nothing removed, through a link at it
+/// (bn-3jo1, review cr-1uyjza th-1xr845).
+fn state_dir_in(dir: &Path, uid: u32) -> Result<Option<(u64, u64)>, String> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+        Ok(m) if m.is_dir() && m.uid() == uid && m.mode() & 0o7777 == 0o700 => {
+            Ok(Some((m.dev(), m.ino())))
+        }
+        Ok(m) if m.is_dir() => Err(format!(
+            "{} is not a directory of root's with mode 0700 (UID {}, mode {:04o}): nothing was changed; check by hand who changed it and what it holds, then make it root's with mode 0700",
+            dir.display(),
+            m.uid(),
+            m.mode() & 0o7777
+        )),
+        Ok(_) => Err(dir_not_ours_in(dir)
+            .unwrap_or_else(|| format!("{} is not qualify's state directory", dir.display()))),
+    }
+}
+
+/// What is at the record's path in the state directory `dir` (of `uid`'s),
+/// by lstat, bound to that directory: `dir` checked first
+/// ([`state_dir_in`]; not there is no record), then (after `between`) the
+/// record's entry; and before nothing there is taken for no record, `dir`
+/// checked again, the same device and inode, so that a directory put in
+/// its place meanwhile is refused, not read as empty (review cr-1uyjza
+/// th-2x40lm, th-21h96v).
+fn record_entry_in(
+    dir: &Path,
+    uid: u32,
+    between: &mut dyn FnMut(),
+) -> Result<Option<std::fs::Metadata>, String> {
+    let Some(id) = state_dir_in(dir, uid)? else {
+        return Ok(None);
+    };
+    between();
+    let record = dir.join("pending.json");
+    match std::fs::symlink_metadata(&record) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if state_dir_in(dir, uid)? == Some(id) {
+                Ok(None)
+            } else {
+                Err(format!(
+                    "{} changed while {} was looked for: nothing was changed; run `{RESTORE_COMMAND}` again",
+                    dir.display(),
+                    record.display()
+                ))
+            }
+        }
+        Err(e) => Err(format!("{}: {e}", record.display())),
+        Ok(m) => Ok(Some(m)),
+    }
+}
+
+fn running_in(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Ok(m) if m.is_dir() => lock_in(dir).is_err(),
+        _ => true,
+    }
 }
 
 /// Makes the record `text` in `dir` with `O_EXCL`, synced: never over one
@@ -220,19 +331,41 @@ fn write_line(f: &mut std::fs::File, line: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// The list `list` opened to append to, for its writer `uid`, or `None`
+/// when it is not there and need not be (`must` false): opened without
+/// following a link and without waiting, then the open file checked by
+/// fstat as its reader checks it ([`list_kind`]: a regular file of
+/// `uid`'s that no other can write), so that nothing is written to a FIFO,
+/// a directory or another's file there (independent review F3 of bn-3jo1).
+fn open_list_append(list: &Path, uid: u32, must: bool) -> Result<Option<std::fs::File>, String> {
+    let open = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(list);
+    let f = match open {
+        Ok(f) => f,
+        Err(e) if !must && e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", list.display())),
+    };
+    let m = f
+        .metadata()
+        .map_err(|e| format!("{}: {e}", list.display()))?;
+    if let Some(what) = list_kind(list, &m, uid) {
+        return Err(format!(
+            "{} is not a list qualify made: it is {what}; nothing was written to it",
+            list.display()
+        ));
+    }
+    Ok(Some(f))
+}
+
 /// Appends `path`'s identity to the list `list`, synced, if the list is
 /// there (it is while a qualification owns the record).
 fn note_in(list: &Path, path: &Path) -> Result<(), String> {
     let m = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let open = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(list);
-    let mut f = match open {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", list.display())),
+    let Some(mut f) = open_list_append(list, nix::unistd::geteuid().as_raw(), false)? else {
+        return Ok(());
     };
     let line = format!("{} {} {}\n", m.dev(), m.ino(), path.display());
     write_line(&mut f, &line).map_err(|e| format!("{}: {e}", list.display()))
@@ -250,27 +383,17 @@ pub fn note_created(path: &Path) -> Result<(), String> {
 
 /// Appends `line` to the list `list`, synced, if the list is there.
 fn append_in(list: &Path, line: &str) -> Result<(), String> {
-    let open = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(list);
-    let mut f = match open {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("{}: {e}", list.display())),
+    let Some(mut f) = open_list_append(list, nix::unistd::geteuid().as_raw(), false)? else {
+        return Ok(());
     };
     write_line(&mut f, line).map_err(|e| format!("{}: {e}", list.display()))
 }
 
 /// Appends `line` to the list `list`, synced; the list must be there.
 fn append_strict(list: &Path, line: &str) -> Result<(), String> {
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(list)
-        .map_err(|e| format!("{}: {e}", list.display()))?;
+    let Some(mut f) = open_list_append(list, nix::unistd::geteuid().as_raw(), true)? else {
+        return Err(format!("{} is not there", list.display()));
+    };
     write_line(&mut f, line).map_err(|e| format!("{}: {e}", list.display()))
 }
 
@@ -304,6 +427,26 @@ fn begin_removal(
     }
 }
 
+/// Whether a record is in the state directory `dir` (of `uid`'s), for a
+/// removal to be noted first ([`record_entry_in`]: `dir` checked by lstat
+/// first, a link or file there refused; review cr-1uyjza th-21h96v):
+/// nothing there is none; a regular file of `uid`'s is one; anything else
+/// (a link, one that leads nowhere too, a directory, another's file) is
+/// refused, so that nothing is removed unnoted beside it (bn-3jo1).
+fn record_noted_in(dir: &Path, uid: u32) -> Result<bool, String> {
+    let record = dir.join("pending.json");
+    match record_entry_in(dir, uid, &mut || {})? {
+        None => Ok(false),
+        Some(m) if m.is_file() && m.uid() == uid => Ok(true),
+        Some(m) => Err(format!(
+            "{} is there but is not a record qualify made (type {:o}, UID {}): nothing is removed beside it",
+            record.display(),
+            m.mode() & 0o170_000,
+            m.uid()
+        )),
+    }
+}
+
 /// Removes `path` at one of the service's paths, for the suite.
 ///
 /// For the suite's cleanup and its stand-ins (a socket, or with `dir` an
@@ -319,10 +462,23 @@ fn begin_removal(
 /// When the unit is not read stopped, or the removal cannot be noted: then
 /// nothing is removed.
 pub fn remove_service_path(path: &Path, dir: bool) -> Result<Vec<String>, String> {
+    remove_service_path_in(Path::new(DIR), 0, path, dir, &mut unit_read)
+}
+
+/// [`remove_service_path`], with the state directory `state` (of `uid`'s;
+/// its list in it) and the unit read by `read` (independent review F5 of
+/// bn-3jo1: its refusal is tested here, where it is acted on).
+fn remove_service_path_in(
+    state: &Path,
+    uid: u32,
+    path: &Path,
+    dir: bool,
+    read: &mut dyn FnMut() -> Option<UnitRead>,
+) -> Result<Vec<String>, String> {
     if std::fs::symlink_metadata(path).is_err() {
         return Ok(Vec::new());
     }
-    let before = unit_read()
+    let before = read()
         .filter(|u| matches!(u.state.as_str(), "inactive" | "failed"))
         .ok_or_else(|| {
             format!(
@@ -331,8 +487,8 @@ pub fn remove_service_path(path: &Path, dir: bool) -> Result<Vec<String>, String
             )
         })?;
     let mut done = Vec::new();
-    let list = Path::new(CREATED);
-    let noted = Path::new(RECORD).exists();
+    let list = &state.join("created");
+    let noted = record_noted_in(state, uid).map_err(|e| format!("left {}: {e}", path.display()))?;
     if noted && !begin_removal(list, path, Some(&before), &mut done) {
         return Err(done.join("; "));
     }
@@ -349,11 +505,11 @@ pub fn remove_service_path(path: &Path, dir: bool) -> Result<Vec<String>, String
         check_no_start_between(
             list,
             Some(&before),
-            unit_read().as_ref(),
+            read().as_ref(),
             &[path.to_path_buf()],
             &mut done,
         );
-    } else if !no_start_between(Some(&before), unit_read().as_ref()) {
+    } else if !no_start_between(Some(&before), read().as_ref()) {
         done.push(format!(
             "{UNIT} may have been started while {} was removed: restart it (`systemctl restart {UNIT}`)",
             path.display()
@@ -399,10 +555,91 @@ pub fn note_intent(path: &Path) -> Result<(), String> {
 /// another playpen reads: its refusal says how to go on by hand
 /// ([`by_hand`]; review R2-1).
 fn list_text(list: &Path) -> Result<String, String> {
+    list_text_as(list, nix::unistd::geteuid().as_raw())
+}
+
+/// Why `m`, found at the list `list`, is not a list qualify made (a
+/// regular file of `uid`'s that no other can write), with a way out by
+/// hand; `None` when it is one.
+fn not_a_list(list: &Path, m: &std::fs::Metadata, uid: u32) -> Option<String> {
+    let what = list_kind(list, m, uid)?;
+    Some(format!(
+        "{} is not a list qualify made: it is {what}; nothing was restored; {}",
+        list.display(),
+        by_hand(
+            list,
+            "put the list back as root's regular file, or write the line `format 2` alone in a new one,"
+        )
+    ))
+}
+
+/// What `m`, found at the list `list`, is when it is not a list qualify
+/// made (a regular file of `uid`'s that no other can write); `None` when
+/// it is one. Its readers and its writers both check by it.
+fn list_kind(list: &Path, m: &std::fs::Metadata, uid: u32) -> Option<String> {
+    let t = m.file_type();
+    let what = if t.is_symlink() {
+        format!(
+            "a link to {}",
+            std::fs::read_link(list).map_or_else(|e| e.to_string(), |l| l.display().to_string())
+        )
+    } else if t.is_dir() {
+        "a directory".to_owned()
+    } else if !t.is_file() {
+        format!("not a regular file (type {:o})", m.mode() & 0o170_000)
+    } else if m.uid() != uid {
+        format!("a file of UID {}", m.uid())
+    } else if m.mode() & 0o022 != 0 {
+        format!("a file others can write (mode {:04o})", m.mode() & 0o7777)
+    } else {
+        return None;
+    };
+    Some(what)
+}
+
+/// [`list_text`], with the list's owner `uid`: by lstat before it is
+/// opened (a link, a FIFO or another's file there is refused, not read),
+/// opened without following a link and without waiting, and the open file
+/// the same one, of the same kind and owner (review cr-1uyjza th-17shne).
+fn list_text_as(list: &Path, uid: u32) -> Result<String, String> {
     let shown = list.display();
-    let bytes = match std::fs::read(list) {
-        Ok(b) => b,
+    // By lstat, and opened without following a link: a link at the list,
+    // one that leads nowhere too, is not an empty list (bn-3jo1).
+    let seen = match std::fs::symlink_metadata(list) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => {
+            return Err(format!(
+                "{shown} cannot be read ({e}): nothing was restored; run `{RESTORE_COMMAND}` again once it can be"
+            ));
+        }
+        Ok(m) => m,
+    };
+    if let Some(why) = not_a_list(list, &seen, uid) {
+        return Err(why);
+    }
+    let read = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(list)
+        .and_then(|mut f| {
+            let opened = f.metadata()?;
+            let mut b = Vec::new();
+            if (opened.dev(), opened.ino()) == (seen.dev(), seen.ino())
+                && not_a_list(list, &opened, uid).is_none()
+            {
+                std::io::Read::read_to_end(&mut f, &mut b)?;
+                Ok(Some(b))
+            } else {
+                Ok(None)
+            }
+        });
+    let bytes = match read {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(format!(
+                "{shown} changed between its check and its read: nothing was restored; run `{RESTORE_COMMAND}` again"
+            ));
+        }
         Err(e) => {
             return Err(format!(
                 "{shown} cannot be read ({e}): nothing was restored; run `{RESTORE_COMMAND}` again once it can be"
@@ -672,22 +909,88 @@ fn found_with(unit: Option<&UnitRead>) -> Found {
 
 /// The record, if there is one.
 ///
+/// Only nothing at [`RECORD`] (by lstat) is no record, and only a regular
+/// file of root's, opened without following a link, is one: anything else
+/// there (a link, one that leads nowhere too, a directory, another's file)
+/// is refused with a way out by hand, never taken for no record, which
+/// let [`begin`] remove the list, or for the record it may lead to
+/// (bn-3jo1, found by review cr-1sa7l7 th-o0krl8).
+///
 /// # Errors
-/// When it is there but cannot be read or parsed (as a user other than
-/// root, it cannot be read).
+/// When something is there that is not a record, or it cannot be read or
+/// parsed (as a user other than root, it cannot be read).
 pub fn pending() -> Result<Option<Record>, String> {
-    match std::fs::read(RECORD) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| format!("{RECORD}: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{RECORD}: {e}")),
+    pending_in(Path::new(DIR), 0, &mut || {})
+}
+
+/// [`pending`], in the state directory `dir` of `uid`'s, `between` run
+/// after the record's lstat and before its open: the record opened must
+/// be the file looked at, the same device and inode, as the list's reader
+/// requires (independent review F6 of bn-3jo1).
+fn pending_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> Result<Option<Record>, String> {
+    // Its directory first: through a link there, the record's own lstat
+    // would follow it (review cr-1uyjza th-1xr845); and the same directory
+    // before none is said (th-2x40lm).
+    let Some(m) = record_entry_in(dir, uid, &mut || {})? else {
+        return Ok(None);
+    };
+    if !m.is_file() || m.uid() != uid {
+        return Err(not_a_record(&m));
     }
+    between();
+    let record = dir.join("pending.json");
+    let shown = record.display();
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&record)
+        .map_err(|e| format!("{shown}: {e}"))?;
+    let opened = f.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !opened.is_file() || opened.uid() != uid {
+        return Err(not_a_record(&opened));
+    }
+    if (opened.dev(), opened.ino()) != (m.dev(), m.ino()) {
+        return Err(format!(
+            "{shown} changed between its check and its read: nothing was changed; try again"
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut f, &mut bytes).map_err(|e| format!("{shown}: {e}"))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| format!("{shown}: {e}"))
+}
+
+/// Why `m`, found at [`RECORD`], is not taken for a record, and the way
+/// out by hand.
+fn not_a_record(m: &std::fs::Metadata) -> String {
+    let t = m.file_type();
+    let what = if t.is_symlink() {
+        match std::fs::read_link(RECORD) {
+            Ok(to) if std::fs::metadata(RECORD).is_err() => {
+                format!("a link to {}, which is not there", to.display())
+            }
+            Ok(to) => format!("a link to {}", to.display()),
+            Err(e) => format!("a link that cannot be read ({e})"),
+        }
+    } else if t.is_dir() {
+        "a directory".to_owned()
+    } else if t.is_file() {
+        format!("a file of UID {}", m.uid())
+    } else {
+        format!("of type {:o}", m.mode() & 0o170_000)
+    };
+    format!(
+        "{RECORD} is there but is not a record qualify made (a regular file of root's): it is {what}. Nothing was changed, and qualify, its restore and observer install refuse while it is there. Check by hand what it is: if it is the record moved elsewhere, put it back at {RECORD} as root's regular file and run `{RESTORE_COMMAND}`; otherwise check by hand that the host is as before qualify ({UNIT} running and not frozen, {CONFIG} and its directory, entries with the suite's names; {CREATED} lists what qualify made), then remove it (rm removes a link itself, not what it leads to)"
+    )
 }
 
 /// Why a command refuses while `record` is there.
 #[must_use]
 pub fn refusal(record: &Record) -> String {
+    if let Some(why) = dir_not_ours_in(Path::new(DIR)) {
+        return why;
+    }
     if running() {
         return format!(
             "another observed-native qualification is running (process {}, which holds {LOCK} and owns {RECORD}): wait for it to end",
@@ -798,16 +1101,12 @@ fn make_dir() -> Result<(), String> {
         Err(e) => return Err(format!("{DIR}: {e}")),
         Ok(_) => {}
     }
-    let m = std::fs::symlink_metadata(DIR).map_err(|e| format!("{DIR}: {e}"))?;
-    if !m.is_dir() || m.uid() != 0 || m.mode() & 0o7777 != 0o700 {
-        return Err(format!(
-            "{DIR} is not a directory of root's with mode 0700 (type {:o}, UID {}, mode {:04o})",
-            m.mode() & 0o170_000,
-            m.uid(),
-            m.mode() & 0o7777
-        ));
+    // As the restore reads it: a link or file there named for what it is
+    // (review cr-1uyjza th-1xr845).
+    match state_dir_in(Path::new(DIR), 0)? {
+        Some(_) => Ok(()),
+        None => Err(format!("{DIR}: gone after it was made")),
     }
-    Ok(())
 }
 
 /// Removes the record, once [`differs`] found nothing, and then the list
@@ -1842,14 +2141,35 @@ pub fn restore_command() -> (i32, String, Outcome) {
             Outcome::None,
         )
     };
-    if !Path::new(RECORD).exists() {
-        return none();
+    // The state directory by lstat before the record in it, and the same
+    // directory once the lock is taken (review cr-1uyjza th-1xr845).
+    let dir = match state_dir_in(Path::new(DIR), 0) {
+        Ok(None) => return none(),
+        Ok(Some(id)) => id,
+        Err(e) => return (2, e, Outcome::Kept),
+    };
+    // By lstat (a link that leads nowhere is not no record; bn-3jo1), in
+    // the directory checked, the same one before none is said
+    // (th-2x40lm).
+    match record_entry_in(Path::new(DIR), 0, &mut || {}) {
+        Ok(None) => return none(),
+        Ok(Some(_)) => {}
+        Err(e) => return (2, e, Outcome::Kept),
     }
     // Never while the qualification that owns the record still runs.
     let lock = match lock_in(Path::new(DIR)) {
         Ok(l) => l,
         Err(e) => return (1, e, Outcome::Kept),
     };
+    if state_dir_in(Path::new(DIR), 0) != Ok(Some(dir)) {
+        return (
+            2,
+            format!(
+                "{DIR} changed while the restore took its lock: nothing was changed; run `{RESTORE_COMMAND}` again"
+            ),
+            Outcome::Kept,
+        );
+    }
     match pending() {
         Err(e) => (
             2,
@@ -1875,7 +2195,11 @@ pub fn status() -> (i32, String) {
     match pending() {
         Err(e) => (
             2,
-            format!("cannot read the pending-restore record (run as root): {e}"),
+            if nix::unistd::geteuid().is_root() {
+                format!("cannot read the pending-restore record: {e}")
+            } else {
+                format!("cannot read the pending-restore record (run as root): {e}")
+            },
         ),
         Ok(None) if running() => (
             0,
@@ -1909,6 +2233,178 @@ mod tests {
 
     fn open_races_in(list: &Path, unit: Option<&UnitRead>) -> Vec<(PathBuf, Race)> {
         super::open_races_in(list, unit).expect("the list is read")
+    }
+
+    /// A state directory of the test's own, 0700, under `d`.
+    fn state_in(d: &Path, name: &str) -> PathBuf {
+        let s = d.join(name);
+        std::fs::create_dir(&s).expect("a state directory");
+        std::fs::set_permissions(&s, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        s
+    }
+
+    fn a_record(pid: u32) -> Record {
+        Record {
+            started: 7,
+            pid,
+            nonce: 1,
+            found: Found {
+                unit: "active".into(),
+                config: None,
+                config_mode: None,
+                config_owner: None,
+                dir_mode: None,
+                freeze: None,
+            },
+            preexisting: Vec::new(),
+        }
+    }
+
+    /// Independent review F1 of bn-3jo1: the way out from a link at the
+    /// state directory that leads nowhere says to check the host first,
+    /// and that the restore then finds no record.
+    #[test]
+    fn a_dangling_link_at_the_state_directory_says_to_check_the_host_first() {
+        let d = scratch("dir-gone");
+        let at = d.join("state");
+        std::os::unix::fs::symlink(d.join("not-there"), &at).expect("the link");
+        let said = dir_not_ours_in(&at).expect("named");
+        let check = said.find("check by hand that the host is as before qualify");
+        let remove = said.find("then remove it");
+        assert!(
+            said.contains("the restore finds no record")
+                && said.contains(UNIT)
+                && said.contains(CONFIG)
+                && check.is_some()
+                && check < remove,
+            "{said}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Independent review F5 of bn-3jo1: with a link at the state
+    /// directory (to one with a record, or leading nowhere), or something
+    /// that is not a record in it, `remove_service_path` refuses and the
+    /// path is kept; with none, it is removed.
+    #[test]
+    fn a_service_path_is_not_removed_beside_a_state_directory_refused() {
+        let d = scratch("remove-in");
+        let uid = nix::unistd::geteuid().as_raw();
+        let real = state_in(&d, "real");
+        std::fs::write(real.join("pending.json"), b"{}").expect("the record");
+        std::fs::write(real.join("created"), b"format 2\n").expect("the list");
+        let odd = state_in(&d, "odd");
+        std::os::unix::fs::symlink(d.join("elsewhere"), odd.join("pending.json")).expect("link");
+        let linked = d.join("linked");
+        std::os::unix::fs::symlink(&real, &linked).expect("the link");
+        let gone = d.join("gone");
+        std::os::unix::fs::symlink(d.join("not-there"), &gone).expect("the link");
+        let path = d.join("stand-in");
+        let mut stopped = || {
+            Some(UnitRead {
+                inactive_exit: Some(5),
+                ..read("inactive", false)
+            })
+        };
+        for (state, named) in [
+            (&linked, "is not qualify's state directory"),
+            (&gone, "is not qualify's state directory"),
+            (&odd, "is not a record qualify made"),
+        ] {
+            std::fs::write(&path, b"").expect("the stand-in");
+            let r = remove_service_path_in(state, uid, &path, false, &mut stopped);
+            assert!(
+                r.as_ref().is_err_and(|e| e.contains(named)) && path.exists(),
+                "{}: {r:?}, the stand-in there {}",
+                state.display(),
+                path.exists()
+            );
+        }
+        let absent = d.join("absent");
+        let r = remove_service_path_in(&absent, uid, &path, false, &mut stopped);
+        assert!(r.is_ok() && !path.exists(), "no state directory: {r:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Independent review F3 of bn-3jo1: the list's writers check the open
+    /// file as its reader does: a FIFO, a directory, another's file or one
+    /// others can write is refused and not written to.
+    #[test]
+    fn the_list_s_writers_write_only_to_a_list_qualify_made() {
+        let d = scratch("writers");
+        let uid = nix::unistd::geteuid().as_raw();
+        let list = d.join("created");
+        std::fs::write(&list, b"format 2\n").expect("the list");
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert!(
+            open_list_append(&list, uid, true).is_ok_and(|f| f.is_some()),
+            "its own"
+        );
+        let e = open_list_append(&list, uid + 1, true).expect_err("another's file");
+        assert!(e.contains("a file of UID"), "{e}");
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o622)).expect("chmod");
+        for w in [
+            append_in(&list, "intent /x\n"),
+            append_strict(&list, "settled\n"),
+            note_in(&list, &d),
+        ] {
+            assert!(
+                w.is_err_and(|e| e.contains("others can write")),
+                "group-writable"
+            );
+        }
+        std::fs::remove_file(&list).expect("rm");
+        nix::unistd::mkfifo(&list, nix::sys::stat::Mode::from_bits_truncate(0o600)).expect("fifo");
+        for w in [
+            append_in(&list, "intent /x\n"),
+            append_strict(&list, "settled\n"),
+            note_in(&list, &d),
+        ] {
+            assert!(w.is_err_and(|e| e.contains("not a regular file")), "a FIFO");
+        }
+        std::fs::remove_file(&list).expect("rm");
+        std::fs::create_dir(&list).expect("a directory");
+        assert!(append_strict(&list, "settled\n").is_err(), "a directory");
+        std::fs::remove_dir(&list).expect("rm");
+        assert_eq!(
+            append_in(&list, "intent /x\n"),
+            Ok(()),
+            "none: nothing to write"
+        );
+        assert!(
+            append_strict(&list, "settled\n").is_err(),
+            "none, when it must be there"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Independent review F6 of bn-3jo1: the record read is the one looked
+    /// at: another put in its place between is refused.
+    #[test]
+    fn the_record_read_is_the_one_looked_at() {
+        let d = scratch("record-same");
+        let uid = nix::unistd::geteuid().as_raw();
+        let state = state_in(&d, "state");
+        let record = state.join("pending.json");
+        std::fs::write(&record, serde_json::to_vec(&a_record(1)).expect("json")).expect("write");
+        let r = pending_in(&state, uid, &mut || {});
+        assert!(
+            r.as_ref()
+                .is_ok_and(|r| r.as_ref().is_some_and(|r| r.pid == 1)),
+            "{r:?}"
+        );
+        let other = state.join("other");
+        std::fs::write(&other, serde_json::to_vec(&a_record(2)).expect("json")).expect("write");
+        let r = pending_in(&state, uid, &mut || {
+            std::fs::rename(&other, &record).expect("another put in its place");
+        });
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.contains("changed between its check and its read")),
+            "{:?}",
+            r.map(|r| r.map(|r| r.pid))
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2351,6 +2847,271 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// bn-3jo1: the state directory by lstat. Nothing there is no run; a
+    /// directory is free until its lock is held; a link to one, a link that
+    /// leads nowhere and a file read as held, so that callers refuse.
+    #[test]
+    fn running_reads_the_directory_by_lstat() {
+        let d = std::env::temp_dir().join(format!("playpen-running-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let dir = d.join("state");
+        assert!(!running_in(&dir), "nothing there");
+        std::fs::create_dir(&dir).expect("the directory");
+        assert!(!running_in(&dir), "a directory, its lock free");
+        let held = lock_in(&dir).expect("the lock");
+        assert!(running_in(&dir), "a directory, its lock held");
+        drop(held);
+        let link = d.join("state-link");
+        std::os::unix::fs::symlink(&dir, &link).expect("the link");
+        assert!(running_in(&link), "a link to a directory, its lock free");
+        let gone = d.join("state-gone");
+        std::os::unix::fs::symlink(d.join("not-there"), &gone).expect("the link");
+        assert!(running_in(&gone), "a link that leads nowhere");
+        let file = d.join("state-file");
+        std::fs::write(&file, b"").expect("the file");
+        assert!(running_in(&file), "a file");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1uyjza th-17shne: only a regular file of the reader's that
+    /// no other can write is a list: another's file, one others can write,
+    /// a FIFO (read without waiting for a writer) and a directory are
+    /// refused, each named, with a way out by hand.
+    #[test]
+    fn only_the_reader_s_own_regular_file_is_a_list() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-list-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let uid = nix::unistd::geteuid().as_raw();
+        let list = d.join("created");
+        std::fs::write(&list, b"format 2\n").expect("the list");
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        assert_eq!(
+            list_text_as(&list, uid).as_deref(),
+            Ok("format 2\n"),
+            "the reader's own"
+        );
+        let e = list_text_as(&list, uid + 1).expect_err("another's file");
+        assert!(
+            e.contains("is not a list qualify made: it is a file of UID"),
+            "{e}"
+        );
+        std::fs::set_permissions(&list, std::fs::Permissions::from_mode(0o620)).expect("chmod");
+        let e = list_text_as(&list, uid).expect_err("one others can write");
+        assert!(e.contains("a file others can write"), "{e}");
+        std::fs::remove_file(&list).expect("rm");
+        nix::unistd::mkfifo(&list, nix::sys::stat::Mode::from_bits_truncate(0o600))
+            .expect("mkfifo");
+        let e = list_text_as(&list, uid).expect_err("a FIFO");
+        assert!(
+            e.contains("not a regular file (type 10000)") && e.contains(RESTORE_COMMAND),
+            "{e}"
+        );
+        std::fs::remove_file(&list).expect("rm");
+        std::fs::create_dir(&list).expect("a directory");
+        let e = list_text_as(&list, uid).expect_err("a directory");
+        assert!(e.contains("it is a directory"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1uyjza th-1xr845: the state directory by lstat. Nothing
+    /// there is none; the owner's directory with mode 0700 is its identity;
+    /// a link to one, a link that leads nowhere, a file, and a directory of
+    /// another mode or owner are refused, each named.
+    #[test]
+    fn the_state_directory_is_read_by_lstat() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-state-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let uid = nix::unistd::geteuid().as_raw();
+        let dir = d.join("state");
+        assert_eq!(state_dir_in(&dir, uid), Ok(None), "nothing there");
+        std::fs::create_dir(&dir).expect("the directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let m = std::fs::symlink_metadata(&dir).expect("lstat");
+        assert_eq!(
+            state_dir_in(&dir, uid),
+            Ok(Some((m.dev(), m.ino()))),
+            "the directory"
+        );
+        let e = state_dir_in(&dir, uid + 1).expect_err("another's");
+        assert!(
+            e.contains("is not a directory of root's with mode 0700"),
+            "{e}"
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let e = state_dir_in(&dir, uid).expect_err("mode 0755");
+        assert!(e.contains("mode 0755"), "{e}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let link = d.join("state-link");
+        std::os::unix::fs::symlink(&dir, &link).expect("the link");
+        let gone = d.join("state-gone");
+        std::os::unix::fs::symlink(d.join("not-there"), &gone).expect("the link");
+        let file = d.join("state-file");
+        std::fs::write(&file, b"").expect("the file");
+        for p in [&link, &gone, &file] {
+            let e = state_dir_in(p, uid).expect_err("not the directory");
+            assert!(e.contains("is not qualify's state directory"), "{e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-3jo1: a state directory that is not one is named for what it is,
+    /// with a way out by hand, not taken for a qualification running.
+    #[test]
+    fn a_state_directory_that_is_not_one_is_named() {
+        let d = std::env::temp_dir().join(format!("playpen-not-ours-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let dir = d.join("state");
+        assert_eq!(dir_not_ours_in(&dir), None, "nothing there");
+        std::fs::create_dir(&dir).expect("the directory");
+        assert_eq!(dir_not_ours_in(&dir), None, "a directory");
+        let link = d.join("state-link");
+        std::os::unix::fs::symlink(&dir, &link).expect("the link");
+        let gone = d.join("state-gone");
+        std::os::unix::fs::symlink(d.join("not-there"), &gone).expect("the link");
+        let file = d.join("state-file");
+        std::fs::write(&file, b"").expect("the file");
+        for (p, what) in [
+            (&link, format!("a link to {};", dir.display())),
+            (&gone, "which is not there".to_owned()),
+            (&file, "a file of UID".to_owned()),
+        ] {
+            let why = dir_not_ours_in(p).unwrap_or_else(|| panic!("{} not named", p.display()));
+            assert!(
+                why.contains(&what)
+                    && why.contains("is not qualify's state directory")
+                    && why.contains("by hand")
+                    && why.contains("no qualification is known to run")
+                    && !why.contains("is running"),
+                "{why}"
+            );
+            assert!(running_in(p), "{} reads as held", p.display());
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-3jo1: whether a removal is noted reads the record by lstat: none
+    /// when nothing is there, noted for a regular file of the owner's, and
+    /// refused for a link (to a record or leading nowhere) or a directory.
+    #[test]
+    fn a_removal_is_noted_only_beside_a_record() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-noted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let uid = nix::unistd::geteuid().as_raw();
+        let dir = d.join("state");
+        assert_eq!(record_noted_in(&dir, uid), Ok(false), "no state directory");
+        std::fs::create_dir(&dir).expect("the state directory");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let record = dir.join("pending.json");
+        assert_eq!(record_noted_in(&dir, uid), Ok(false), "nothing there");
+        std::fs::write(&record, b"{}").expect("the record");
+        assert_eq!(record_noted_in(&dir, uid), Ok(true), "a record");
+        // Review cr-1uyjza th-21h96v: the state directory behind a link.
+        let link_dir = d.join("state-link");
+        std::os::unix::fs::symlink(&dir, &link_dir).expect("the link");
+        let gone_dir = d.join("state-gone");
+        std::os::unix::fs::symlink(d.join("not-there"), &gone_dir).expect("the link");
+        for p in [&link_dir, &gone_dir] {
+            let e = record_noted_in(p, uid).expect_err("a link at the state directory");
+            assert!(e.contains("is not qualify's state directory"), "{e}");
+        }
+        std::fs::remove_file(&record).expect("rm");
+        let elsewhere = d.join("elsewhere.json");
+        std::fs::write(&elsewhere, b"{}").expect("a record elsewhere");
+        let at_record: [(&str, &dyn Fn()); 3] = [
+            ("a link to a record", &|| {
+                std::os::unix::fs::symlink(&elsewhere, &record).expect("the link");
+            }),
+            ("a link that leads nowhere", &|| {
+                std::os::unix::fs::symlink(d.join("not-there"), &record).expect("the link");
+            }),
+            ("a directory", &|| {
+                std::fs::create_dir(&record).expect("the directory");
+            }),
+        ];
+        for (name, make) in at_record {
+            make();
+            let e = record_noted_in(&dir, uid).expect_err(name);
+            assert!(e.contains("is not a record qualify made"), "{name}: {e}");
+            let _ = std::fs::remove_file(&record).or_else(|_| std::fs::remove_dir(&record));
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-1uyjza th-2x40lm: the record is looked for in the state
+    /// directory checked, and before none is said that directory is checked
+    /// again: one put in its place meanwhile is refused, not read as empty.
+    #[test]
+    fn no_record_is_said_only_of_the_directory_checked() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("playpen-bound-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let uid = nix::unistd::geteuid().as_raw();
+        let dir = d.join("state");
+        let make = |p: &Path| {
+            std::fs::create_dir(p).expect("a state directory");
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        };
+        make(&dir);
+        std::fs::write(dir.join("pending.json"), b"{}").expect("the record");
+        assert!(
+            record_entry_in(&dir, uid, &mut || {}).is_ok_and(|m| m.is_some()),
+            "the record"
+        );
+        // Between the check and the look: the directory with its record moved
+        // aside, an empty one of the same owner and mode in its place.
+        let moved = d.join("state.moved");
+        let e = record_entry_in(&dir, uid, &mut || {
+            std::fs::rename(&dir, &moved).expect("move the directory aside");
+            make(&dir);
+        })
+        .expect_err("a directory put in its place");
+        assert!(
+            e.contains("changed while") && e.contains(RESTORE_COMMAND),
+            "{e}"
+        );
+        assert_eq!(
+            record_entry_in(&dir, uid, &mut || {}).map(|m| m.is_some()),
+            Ok(false),
+            "empty"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-3jo1: a link at the list, one that leads nowhere or one to a list
+    /// of this format, is neither an empty list nor the list it leads to:
+    /// refused by every reader, with a way out by hand.
+    #[test]
+    fn a_link_at_the_list_is_refused() {
+        let d = std::env::temp_dir().join(format!("playpen-list-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).expect("mkdir");
+        let list = d.join("created");
+        let target = d.join("created.real");
+        std::fs::write(&target, b"format 2\n").expect("the list it leads to");
+        for to in [d.join("created.gone"), target.clone()] {
+            std::os::unix::fs::symlink(&to, &list).expect("the link");
+            let e = list_text(&list).expect_err("a link at the list is refused");
+            assert!(
+                e.contains("is not a list qualify made") && e.contains(RESTORE_COMMAND),
+                "{e}"
+            );
+            assert_eq!(list_refused(&list).as_deref(), Some(e.as_str()));
+            assert!(super::listed_in(&list).is_err() && super::open_intents_in(&list).is_err());
+            std::fs::remove_file(&list).expect("remove the link");
+        }
+        std::fs::remove_file(&target).expect("remove the list it leads to");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// bn-2mtc independent review V4 and review cr-2094eo th-15363o: a list
     /// whose first line names a format newer than this playpen reads, one
     /// whose format line it cannot read, one that is not UTF-8 (after a
@@ -2444,8 +3205,11 @@ mod tests {
         }
         std::fs::remove_file(&list).expect("rm");
         std::fs::create_dir(&list).expect("a directory at the list");
-        let line = list_refused(&list).expect("a list that cannot be read");
-        assert!(line.contains("cannot be read"), "{line}");
+        let line = list_refused(&list).expect("a directory at the list");
+        assert!(
+            line.contains("is not a list qualify made: it is a directory"),
+            "{line}"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
