@@ -70,12 +70,13 @@ if [ "$(ps -o sid= -p $$ | tr -d ' ')" != "$$" ]; then
 fi
 RUNNER=$HERE/runner.sh
 MARK_LINE='tests/guest run directory; images here are deleted at exit'
-for t in mkfs.ext4 debugfs flock timeout pkill pgrep; do
+for t in mkfs.ext4 debugfs flock timeout ps pgrep; do
 	command -v "$t" > /dev/null || { echo "runner-images: $t is not installed" >&2; exit 2; }
 done
 [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ] || { echo "runner-images: runner.sh needs a readable and writable /dev/kvm (it only checks it)" >&2; exit 2; }
 REAL_DEBUGFS=$(command -v debugfs)
 T=$(mktemp -d /tmp/runner-images.XXXXXX) || exit 2
+[[ $T =~ ^/tmp/runner-images\.[A-Za-z0-9]{6}$ ]] && [ -d "$T" ] || { echo "runner-images: mktemp made no directory: '$T'" >&2; exit 2; }
 base=$T/base
 F=$T/fake
 mkdir "$F" "$T/bin" "$T/outside"
@@ -119,7 +120,8 @@ reboot-noise)
 corrupt) dd if=/dev/zero of="$out" bs=1024 seek=1 count=1 conv=notrunc status=none ;;
 hold)
 	: > "$D/fake-qemu.ready"
-	while [ ! -e "$D/fake-qemu.release" ]; do sleep 0.1; done
+	# $D/../../ended: the script has given up (die), maybe before it knew this directory.
+	while [ ! -e "$D/fake-qemu.release" ] && [ ! -e "$D/../../ended" ]; do sleep 0.1; done
 	;;
 esac
 echo "=== playpen-guest done $token"
@@ -202,7 +204,25 @@ runner() {
 	renv PLAYPEN_GUEST_WAIT=60 "$@" bash "$RUNNER" "$BIN" > "$T/$n.log" 2>&1 || st=$?
 	grep -E '^guest: ' "$T/$n.log" | sed "s|^|  $n: |"
 }
-rundir() { sed -n 's/^guest: booting .* in \(.*\) (boot 1 of .*/\1/p' "$T/$1.log"; } # NAME: the run's directory
+# die WHY: ends this script at once, for what no later step can do without. It signals nothing: a
+# held fake QEMU ends by itself on $T/ended, a tail with this script, a sleep after its 600 s.
+die() {
+	echo "runner-images: $1; stopped after $checks checks, $fails failed; logs in $T" >&2
+	touch -- "$T/ended"
+	exit 1
+}
+# A run directory's name goes into rm, pgrep and the check before a kill, and an empty one makes each
+# of them reach too far (bn-2ntg: a pkill -f here had "$D3/" as its pattern, "/" on a slow host). So
+# newdir and rundir fail unless they have a run directory of this script, and each caller dies then:
+# they run in $(...), where an exit ends only the subshell.
+is_run() { # DIR: a run directory under this script's bases
+	[[ $1 =~ ^"$T"/(base|base11)/run\.[A-Za-z0-9]{6}$ ]] && [ -d "$1" ] && [ ! -L "$1" ]
+}
+rundir() { # NAME: the run's directory
+	local d
+	d=$(sed -n 's/^guest: booting .* in \(.*\) (boot 1 of .*/\1/p' "$T/$1.log")
+	is_run "$d" && printf '%s\n' "$d"
+}
 # wait_for FILE: until FILE exists, for up to 60 s.
 wait_for() {
 	local _
@@ -213,14 +233,50 @@ wait_for() {
 	echo "timed out waiting for $1" >&2
 	return 1
 }
-newdir() { # the run directory that is not in $before
-	comm -13 <(printf '%s\n' "$before") <(ls -d "$base"/run.?????? | sort) | head -1
+newdir() { # [BASE]: the run directory that is not in $before, waited for up to 60 s
+	local d _
+	for _ in $(seq 600); do
+		d=$(comm -13 <(printf '%s\n' "$before") <(ls -d "${1:-$base}"/run.?????? 2> /dev/null | sort) | head -1)
+		is_run "$d" && printf '%s\n' "$d" && return 0
+		sleep 0.1
+	done
+	return 1
+}
+# is_pid PID: a number that names one process: not 0, 1, empty or negative.
+is_pid() { [[ $1 =~ ^[1-9][0-9]*$ ]] && [ "$1" -gt 1 ]; }
+# kill_child SIGNAL PID [group]: signals a background process of this script, or the process group it
+# leads: PID must be a number over 1, and still a child of this shell.
+kill_child() {
+	local ppid pgid
+	is_pid "$2" || die "not a PID to signal: '$2'"
+	read -r ppid pgid < <(ps -o ppid=,pgid= -p "$2")
+	[ "${ppid:-}" = "$$" ] || die "PID $2 is not a child of this script"
+	if [ "${3:-}" = group ]; then
+		[ "$pgid" = "$2" ] || die "PID $2 leads no process group"
+		kill -"$1" -- "-$2"
+	else
+		kill -"$1" "$2"
+	fi
+}
+# kill_qemu DIR: SIGKILLs the held fake QEMU of the run in DIR, by the PID it wrote to DIR/qemu.pid;
+# only if that process is in this script's session and names DIR in its command line. The fake does
+# not end by itself while it is held, so its PID is still its own; only if something else killed it
+# between the check and the signal could the PID have passed to another process.
+kill_qemu() {
+	local pid sid
+	is_run "$1" || die "not a run directory of this script: '$1'"
+	pid=$(cat -- "$1/qemu.pid") || die "no PID of the QEMU in $1"
+	is_pid "$pid" || die "$1/qemu.pid holds no PID: '$pid'"
+	sid=$(ps -o sid= -p "$pid" | tr -d ' ')
+	[ "$sid" = "$$" ] || die "PID $pid is not in this script's session"
+	tr '\0' '\n' < "/proc/$pid/cmdline" | grep -F -- "$1/" > /dev/null || die "PID $pid does not name $1/"
+	kill -KILL "$pid"
 }
 set -m # each background runner in its own process group
 
 echo "--- 1. a passing run"
 runner pass
-D1=$(rundir pass)
+D1=$(rundir pass) || die "the run pass has no run directory"
 check "1. the passing run exits 0" status_is "$st" 0
 check "1. it leaves no image or staging tree" no_images "$D1"
 check "1. it keeps its logs, mark and lock" logs_kept "$D1"
@@ -230,7 +286,7 @@ check "1. it marks its root read-only" has "$D1/root.ro"
 
 echo "--- 2. a read-back that fails"
 runner corrupt FAKE_QEMU=corrupt
-D2=$(rundir corrupt)
+D2=$(rundir corrupt) || die "the run corrupt has no run directory"
 check "2. the run fails" eval '[ "$st" != 0 ]'
 check "2. it keeps out.img" has "$D2/out.img"
 check "2. it records the failed read-back" has "$D2/readback.failed"
@@ -239,11 +295,11 @@ check "2. it deletes root.img and the staging trees" staging_cleared "$D2"
 check "2. it keeps its logs" logs_kept "$D2"
 check "2. it says the disks are kept" grep -q "out.img and the other disks are kept" "$T/corrupt.log"
 runner short FAKE_DEBUGFS=short
-D2s=$(rundir short)
+D2s=$(rundir short) || die "the run short has no run directory"
 check "2. a read-back that gives a short test.log fails the run" eval '[ "$st" != 0 ] && grep -q "gave 10 bytes" "$T/short.log"'
 check "2. that run keeps out.img" has "$D2s/out.img"
 runner testfail FAKE_STATUS=1
-D2f=$(rundir testfail)
+D2f=$(rundir testfail) || die "the run testfail has no run directory"
 check "2. a run whose test fails fails" eval '[ "$st" != 0 ]'
 check "2. it read its results back" eval '[ "$(cat "$D2f/result/status")" = 1 ]'
 check "2. it keeps out.img, and says why in out.kept" eval '[ -e "$D2f/out.img" ] && grep -qx "the run failed" "$D2f/out.kept"'
@@ -255,17 +311,17 @@ echo "--- 3. a run SIGKILLed in its guest"
 before=$(ls -d "$base"/run.?????? | sort)
 renv FAKE_QEMU=hold bash "$RUNNER" "$BIN" > "$T/killed.log" 2>&1 &
 kpid=$!
-sleep 0.5
-D3=$(newdir)
-wait_for "$D3/fake-qemu.ready"
-kill -KILL -- "-$kpid"
+D3=$(newdir) || die "the runner of killed.log made no run directory"
+wait_for "$D3/fake-qemu.ready" || die "the QEMU of killed.log did not start"
+kill_child KILL "$kpid" group
 wait "$kpid" 2> /dev/null
 check "3. the runner is gone" eval '! kill -0 "$kpid" 2> /dev/null'
 check "3. its QEMU still runs (timeout keeps a process group of its own)" pgrep -f -- "$D3/out.img" > /dev/null
 check "3. the killed run's images are all there" all_images "$D3"
 runner afterkill PLAYPEN_GUEST_WAIT=1
 check "3. a start while the killed run's QEMU lives leaves its images" all_images "$D3"
-pkill -KILL -f -- "$D3/"
+# Its timeout, whose command line names the directory too, ends with it.
+kill_qemu "$D3"
 for _ in $(seq 100); do pgrep -f -- "$D3/" > /dev/null || break; sleep 0.1; done
 # The fake QEMU's last sleep, which names no run directory, may hold the run's lock a moment longer.
 check "3. its QEMU is gone and its lock free" eval '! pgrep -f -- "$D3/" > /dev/null && flock -w 30 "$D3/.run.lock" true'
@@ -281,8 +337,7 @@ echo "--- 4. a run in its guest during another start"
 before=$(ls -d "$base"/run.?????? | sort)
 renv FAKE_QEMU=hold bash "$RUNNER" "$BIN" > "$T/live.log" 2>&1 &
 lpid=$!
-sleep 0.5
-D4=$(newdir)
+D4=$(newdir) || die "the runner of live.log made no run directory"
 wait_for "$D4/fake-qemu.ready"
 runner duringlive PLAYPEN_GUEST_WAIT=1
 check "4. the other start refuses to boot while the live run holds the boot lock" eval '[ "$st" = 1 ] && grep -q "refusing to boot" "$T/duringlive.log"'
@@ -305,14 +360,13 @@ wait_for "$T/held"
 before=$(ls -d "$base"/run.?????? | sort)
 renv PLAYPEN_GUEST_WAIT=120 bash "$RUNNER" "$BIN" > "$T/waiting.log" 2>&1 &
 wpid=$!
-sleep 0.5
-D5=$(newdir)
+D5=$(newdir) || die "the runner of waiting.log made no run directory"
 wait_for "$D5/tiny.img"
 sleep 1
 check "5. the waiting run names its directory in no process" eval '! pgrep -f -- "$D5/" > /dev/null'
 runner duringwait PLAYPEN_GUEST_WAIT=1
 check "5. the waiting run's images are all there" all_images "$D5"
-kill "$hpid"
+kill_child TERM "$hpid"
 wst=0
 wait "$wpid" || wst=$?
 check "5. the waiting run then passes" status_is "$wst" 0
@@ -359,13 +413,13 @@ mkd run.LnkMrk && rm "$base/run.LnkMrk/.playpen-guest-run" && printf '%s\n0\n' "
 	ln -s "$T/outside/mark" "$base/run.LnkMrk/.playpen-guest-run"
 mkd run.LnkLck && rm "$base/run.LnkLck/.run.lock" && : > "$T/outside/lock" && ln -s "$T/outside/lock" "$base/run.LnkLck/.run.lock"
 mkd run.Named1
-tail -f "$base/run.Named1/serial.log" > /dev/null &
+tail --pid=$$ -f "$base/run.Named1/serial.log" > /dev/null &
 tail1=$!
 mkdir -m 700 "$base/other" && fill "$base/other"
 mkd run.Legcy1 nolock && touch -d '2 days ago' "$base/run.Legcy1/.playpen-guest-run"
 mkd run.Legcy2 nolock && touch -d '20 hours ago' "$base/run.Legcy2/.playpen-guest-run"
 mkd run.Legcy3 nolock && touch -d '2 days ago' "$base/run.Legcy3/.playpen-guest-run"
-tail -f "$base/run.Legcy3/serial.log" > /dev/null &
+tail --pid=$$ -f "$base/run.Legcy3/serial.log" > /dev/null &
 tail3=$!
 mkd run.Dead01
 mkd run.Fail01 && dd if=/dev/zero of="$base/run.Fail01/out.img" bs=1024 seek=1 count=1 conv=notrunc status=none
@@ -415,7 +469,8 @@ check "6. a run killed before its guest booted: out.img cleared unread" eval '[ 
 check "6. a run killed before its guest booted: its other images cleared" no_images "$base/run.Stage1"
 check "6. a run from before bn-1o5f whose out.img cannot be read: out.img kept" has "$base/run.Legcy4/out.img"
 check "6. a run from before bn-1o5f whose out.img cannot be read: its earlier result/ copy intact" grep -qx 'read back by the old runner' "$base/run.Legcy4/result/test.log"
-kill "$tail1" "$tail3" 2> /dev/null
+kill_child TERM "$tail1"
+kill_child TERM "$tail3"
 wait "$tail1" "$tail3" 2> /dev/null
 
 echo "--- 7. a read-back by a start that gives a short file"
@@ -441,7 +496,7 @@ runner duringsweep
 check "8. the start passes" status_is "$st" 0
 check "8. it leaves the ended run to the other sweep" all_images "$base/run.Legcy6"
 check "8. it says so" grep -q 'another start is clearing the images' "$T/duringsweep.log"
-kill "$spid"
+kill_child TERM "$spid"
 wait "$spid" 2> /dev/null
 runner aftersweep
 check "8. the next start clears it" trees_cleared "$base/run.Legcy6"
@@ -462,12 +517,12 @@ rw() { # NAME [VAR=VALUE...]: runner.sh of the copy on the writable-root target
 	grep -E '^guest: ' "$T/$n.log" | sed "s|^|  $n: |"
 }
 rw rwpass
-D9p=$(rundir rwpass)
+D9p=$(rundir rwpass) || die "the run rwpass has no run directory"
 check "9. a passing run of a writable root passes, booted writable" eval '[ "$st" = 0 ] && grep -q "root rw" "$T/rwpass.log"'
 check "9. it marks no read-only root" hasnt "$D9p/root.ro"
 check "9. it leaves no image" no_images "$D9p"
 rw rwfail FAKE_STATUS=1
-D9f=$(rundir rwfail)
+D9f=$(rundir rwfail) || die "the run rwfail has no run directory"
 check "9. a failing run of a writable root fails" eval '[ "$st" != 0 ]'
 check "9. it says why in out.kept" has "$D9f/out.kept"
 check "9. it keeps its writable root.img with its disks" eval 'disks_kept "$D9f" && [ -e "$D9f/root.img" ] && trees_cleared "$D9f"'
@@ -512,7 +567,7 @@ touch -d '8 days ago' "$D2/readback.failed" "$D2f/out.kept"
 ) &
 lvpid=$!
 wait_for "$T/liveheld"
-tail -f "$base/run.Name30/serial.log" > /dev/null &
+tail --pid=$$ -f "$base/run.Name30/serial.log" > /dev/null &
 tail10=$!
 runner keepdays
 check "10. the start passes" status_is "$st" 0
@@ -534,9 +589,9 @@ check "10. and counts it" grep -q 'had kept their disks over 7 days' "$T/keepday
 check "10. kept 8 days in a directory it cannot write: disks kept, and it says they could not be removed" eval 'disks_kept "$base/run.RoDr8d" &&
 	grep -q "run.RoDr8d: kept over 7 days, but they could not all be removed" "$T/keepdays.log" && ! grep -q "cleared the disk images in .*/run.RoDr8d" "$T/keepdays.log"'
 chmod 700 "$base/run.RoDr8d"
-kill "$tail10" 2> /dev/null
+kill_child TERM "$tail10"
 wait "$tail10" 2> /dev/null
-kill "$lvpid"
+kill_child TERM "$lvpid"
 wait "$lvpid" 2> /dev/null
 runner afterlive
 check "10. once the run of the held lock is gone, the next start clears its disks" kept_cleared "$base/run.Live30"
@@ -603,7 +658,7 @@ check "11. two qemu running, PLAYPEN_GUEST_MAX=3, 56 GiB: refuses (40 + 2 x 8)" 
 avail 57
 r11 two-mem57 PLAYPEN_GUEST_MAX=3
 check "11. two qemu running, PLAYPEN_GUEST_MAX=3, 57 GiB: boots" eval '[ "$st" = 0 ] && grep -q "^guest: booting .*, 57 GiB available, 2 other qemu running, PLAYPEN_GUEST_MAX=3)" "$T/two-mem57.log"'
-kill "$q2"
+kill_child TERM "$q2"
 wait "$q2" 2> /dev/null
 # PLAYPEN_GUEST_MAX unset: waits while the qemu runs, boots once it ends.
 avail 60
@@ -611,7 +666,7 @@ renv PLAYPEN_GUEST_WAIT=60 PATH="$F11:$F:$PATH" bash "$RUNNER" "$BIN" > "$T/wait
 wpid=$!
 for _ in $(seq 300); do grep -q '^guest: waiting: 1 qemu running' "$T/wait-then-boot.log" && break; sleep 0.1; done
 check "11. PLAYPEN_GUEST_MAX unset, one qemu running: the runner waits" eval 'grep -q "^guest: waiting: 1 qemu running, PLAYPEN_GUEST_MAX=1" "$T/wait-then-boot.log" && ! booted wait-then-boot'
-kill "$q1"
+kill_child TERM "$q1"
 wait "$q1" 2> /dev/null
 st=0
 wait "$wpid" || st=$?
@@ -625,9 +680,10 @@ check "11. no qemu running, 41 GiB: boots" eval '[ "$st" = 0 ] && booted none-me
 # A run held in its guest (the runner's own fake QEMU) under another scratch base.
 avail 60
 mkdir -m 700 "$T/base11"
+before=
 renv PLAYPEN_GUEST_MAX=2 PLAYPEN_GUEST_SCRATCH="$T/base11" PATH="$F11:$F:$PATH" FAKE_QEMU=hold bash "$RUNNER" "$BIN" > "$T/held11.log" 2>&1 &
 hpid=$!
-for _ in $(seq 300); do D11=$(ls -d "$T/base11"/run.?????? 2> /dev/null | head -1); [ -n "$D11" ] && break; sleep 0.1; done
+D11=$(newdir "$T/base11") || die "the runner of held11.log made no run directory"
 wait_for "$D11/fake-qemu.ready"
 check "11. the held run's QEMU runs, and pgrep counts it" status_is "$(qemus)" 1
 r11 beside-held PLAYPEN_GUEST_MAX=2

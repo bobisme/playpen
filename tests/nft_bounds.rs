@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+use nix::unistd::Pid;
 use serde_json::Value;
 
 const BIN: &str = env!("CARGO_BIN_EXE_playpen");
@@ -153,12 +155,20 @@ fn run(dir: &Path, nft: &Path, args: &[&str], limit: Duration) -> Ran {
     let start = Instant::now();
     let mut child = cmd.spawn().unwrap_or_else(|e| panic!("{e}"));
     let sid = child.id().to_string();
-    let code = loop {
-        if let Some(st) = child.try_wait().unwrap_or_else(|e| panic!("{e}")) {
-            break Some(st.code().unwrap_or(-1));
+    let leader = i32::try_from(child.id()).unwrap_or_else(|e| panic!("{e}"));
+    // Seen to end but not reaped (WNOWAIT): until then nobody else can get
+    // its PID, which is the session's number for the pkill below.
+    let ended = loop {
+        let st = waitid(
+            Id::Pid(Pid::from_raw(leader)),
+            WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT,
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        if st != WaitStatus::StillAlive {
+            break true;
         }
         if start.elapsed() > limit {
-            break None;
+            break false;
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -169,12 +179,12 @@ fn run(dir: &Path, nft: &Path, args: &[&str], limit: Duration) -> Ran {
         .filter(|p| Path::new(&format!("/proc/{p}")).exists())
         .map(str::to_owned)
         .collect();
-    // Whatever is left of the session, playpen itself when it hung.
+    // Whatever is left of the session, playpen itself when it hung. A
+    // sleeper outside it is only named, in `sleepers_left`: its PID alone
+    // does not show that it is this test's.
     let _ = Command::new("pkill").args(["-KILL", "-s", &sid]).status();
-    for p in &sleepers_left {
-        let _ = Command::new("kill").args(["-KILL", p]).status();
-    }
-    let _ = child.wait();
+    let st = child.wait().unwrap_or_else(|e| panic!("{e}"));
+    let code = ended.then(|| st.code().unwrap_or(-1));
     let mut stderr = String::new();
     let _ = std::fs::File::open(&err_path).and_then(|mut f| f.read_to_string(&mut stderr));
     let report = std::fs::read_to_string(dir.join("report.json"))
