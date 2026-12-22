@@ -1764,12 +1764,17 @@ the command, from other runs and from host tools all count against one
 ceiling, in one order. `lock_timeout_ms` limits the wait (default 10000, at
 most 60000). A timeout is the `lock-timeout` error, `not-recorded`. A
 request line is at most 1 MiB, newline included. A longer one gets
-`line-too-long`, and the broker closes the connection. The broker serves at
-most 64 connections at once. One more gets `too-many-connections` and is
-closed. A client that connects and sends nothing, or waits for a lock, holds
-only its own connection. A peer with another uid (`SO_PEERCRED`) gets
-`peer-refused`: on the host-side socket any uid but the caller's, on a
-native run's own socket any uid but the command's.
+`line-too-long`, and the broker closes the connection. It first reads on to
+that line's end, and drops that and whatever the client has already sent
+after it, so that the client gets the reply and then an end of file. It
+reads at most 1 MiB more and for at most 1 s in all, and does not wait for
+the client to stop or to close: one still sending then can get a connection
+reset after the reply. The broker serves at most 64 connections at once. One
+more gets `too-many-connections` and is closed. A client that connects and
+sends nothing, or waits for a lock, holds only its own connection. A peer
+with another uid (`SO_PEERCRED`) gets `peer-refused`: on the host-side
+socket any uid but the caller's, on a native run's own socket any uid but
+the command's.
 
 **Example session** (`socat - UNIX-CONNECT:"$PLAYPEN_PASS_BROKER"`, replies
 shortened):

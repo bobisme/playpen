@@ -521,6 +521,62 @@ r = ask(f, {"op": "hello"}); r["tag"] = "still"; say(r)
     assert_eq!(fx.verified().tally.spent("calls"), 0);
 }
 
+/// bn-1s6n: after a line that is too long the client gets the refusal and
+/// then an end of file, each time; before, it could be a reset. A
+/// client that does not end the line is cut off all the same, soon and
+/// after little more, whether it sends fast or slowly.
+#[test]
+fn a_line_too_long_ends_in_an_end_of_file_and_holds_no_connection() {
+    require_sandbox!();
+    let fx = Fixture::new("too-long", 10);
+    let body = r#"
+ends = {}
+for i in range(100):
+    c, f = conn()
+    end = ""
+    try:
+        # More past the limit than the broker's buffer holds, so that
+        # some is unread when it refuses the line.
+        c.sendall(b"x" * ((1 << 20) + 200000) + b"\n")
+    except OSError as e:
+        end = type(e).__name__ + " "
+    end += json.loads(f.readline())["error"]["code"]
+    try:
+        end += " " + repr(f.readline())
+    except OSError as e:
+        end += " " + type(e).__name__
+    ends[end] = ends.get(end, 0) + 1
+    c.close()
+say({"tag": "ends", "ends": ends})
+for tag, chunk, pause in [("fast", b"x" * 65536, 0), ("slow", b"x", 0.05)]:
+    c, f = conn()
+    c.settimeout(10)
+    c.sendall(b"x" * (1 << 20))
+    code = json.loads(f.readline())["error"]["code"]
+    t, sent, end = time.time(), 0, None
+    while time.time() - t < 10 and end is None:
+        try:
+            sent += c.send(chunk)
+        except OSError as e:
+            end = type(e).__name__
+        time.sleep(pause)
+    say({"tag": tag, "code": code, "end": end, "sent": sent, "took": time.time() - t})
+"#;
+    let out = fx.run(&[], &script(body), &[]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let r = lines(&out);
+    let ends = &by_tag(&r, "ends")["ends"];
+    assert_eq!(ends, &serde_json::json!({"line-too-long ''": 100}));
+    for tag in ["fast", "slow"] {
+        let v = by_tag(&r, tag);
+        assert_eq!(v["code"], "line-too-long", "{v}");
+        assert!(v["end"].is_string(), "still connected: {v}");
+        assert!(v["took"].as_f64().is_some_and(|t| t < 4.0), "{v}");
+        // 1 MiB, and what the socket's buffers hold.
+        assert!(v["sent"].as_u64().is_some_and(|n| n < 4 << 20), "{v}");
+    }
+}
+
 /// The guest of the tamper test: every way to change the pass, the ledger
 /// and the witness, then a spend, then a move of the state directory.
 const TAMPER_PY: &str = r#"

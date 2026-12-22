@@ -71,6 +71,11 @@ pub const OPS: [&str; 8] = [
 /// The longest request line, newline included.
 pub const MAX_LINE: usize = 1 << 20;
 
+/// How much more of a line past [`MAX_LINE`] is read, and for how long,
+/// before its connection is closed ([`read_on`]).
+const READ_ON_BYTES: usize = 1 << 20;
+const READ_ON_FOR: Duration = Duration::from_secs(1);
+
 /// Under `observed-native`, the longest ledger line the broker lets
 /// hallpass write, newline included (bn-285i).
 ///
@@ -1147,6 +1152,9 @@ fn connection(shared: &Arc<Shared>, stream: UnixStream) {
                 ),
             );
             let _ = writeln!(out, "{reply}");
+            // The client sees the end of the replies now, whatever it does.
+            let _ = out.shutdown(std::net::Shutdown::Write);
+            read_on(&mut reader);
             return;
         }
         bump(&shared.counts.requests);
@@ -1159,6 +1167,35 @@ fn connection(shared: &Arc<Shared>, stream: UnixStream) {
             serve_watch(&out, &rx);
             return;
         }
+    }
+}
+
+/// Reads the rest of a line that is too long, and what the client has
+/// already sent after it, and drops both. A socket closed with bytes unread
+/// gives its client a connection reset after the reply, in place of the end
+/// of file (bn-1s6n). At most [`READ_ON_BYTES`] more and [`READ_ON_FOR`] in
+/// all, so a client that goes on sending, fast or slowly, does not keep its
+/// place among [`MAX_CONNECTIONS`]. Past the line's end it waits for
+/// nothing: a client that stays connected would keep its place too.
+fn read_on(reader: &mut BufReader<UnixStream>) {
+    let end = Instant::now() + READ_ON_FOR;
+    let mut left = READ_ON_BYTES;
+    while left > 0 {
+        let wait = end.saturating_duration_since(Instant::now());
+        if wait.is_zero() || reader.get_ref().set_read_timeout(Some(wait)).is_err() {
+            return;
+        }
+        let (n, line_ended) = match reader.fill_buf() {
+            Ok([]) => return,
+            Ok(b) => (b.len(), b.contains(&b'\n')),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        reader.consume(n);
+        if line_ended && reader.get_ref().set_nonblocking(true).is_err() {
+            return;
+        }
+        left = left.saturating_sub(n);
     }
 }
 
@@ -2541,6 +2578,34 @@ mod tests {
         let _ = std::fs::rename(root.join("held"), root.join("held.moved"));
         assert!(held.moved().is_some_and(|m| m.contains("moved or removed")));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// bn-1s6n: requests queued behind the line are read too, more of them
+    /// than the reader's buffer holds, so the client gets an end of file;
+    /// and a client that stays connected is not waited for.
+    #[test]
+    fn requests_queued_behind_a_line_too_long_do_not_reset_the_connection() {
+        use std::io::Write as _;
+        let (mut client, ours) = UnixStream::pair().unwrap_or_else(|e| panic!("{e}"));
+        // All of it is queued before the first read, or this fails.
+        client
+            .set_nonblocking(true)
+            .unwrap_or_else(|e| panic!("{e}"));
+        client
+            .write_all(b"the rest\n")
+            .unwrap_or_else(|e| panic!("{e}"));
+        for _ in 0..4 {
+            let mut request = vec![b'x'; 32 * 1024];
+            request.push(b'\n');
+            client.write_all(&request).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let mut reader = BufReader::with_capacity(64 * 1024, ours);
+        let began = Instant::now();
+        read_on(&mut reader);
+        assert!(began.elapsed() < READ_ON_FOR / 2, "it waited");
+        drop(reader);
+        let got = client.read(&mut [0u8; 16]).map_err(|e| e.kind());
+        assert_eq!(got, Ok(0));
     }
 
     #[test]
