@@ -35,7 +35,10 @@
 //!   (or misses that cannot be read), except the socket release's
 //!   ([`super::load::RELEASE_PROGRAM`], below), records that do not decode (a wrong
 //!   magic, size or kind, or a partial record), and queue drops of records
-//!   whose run is unknown;
+//!   whose run is unknown. The gap's count is every program's misses
+//!   summed; which programs they were is said in the status log, each the
+//!   first time it is charged to a run
+//!   (`RECURSION programs=x_vfs_write:+4 runs=…`, bn-1rik);
 //! - to every run open while the guard's lost file-owner records
 //!   ([`Source::fown_lost`]) are above 0, or while they cannot be read: a
 //!   lost record can let a signal through a file's owner leave its run
@@ -1434,6 +1437,9 @@ struct Slot {
     /// The slot's `helper_writes` counter at enrollment: the slot's
     /// counters are totals across its runs.
     helper_start: u64,
+    /// The programs a `RECURSION` status line has named for the run
+    /// ([`Collector::name_skipped`]).
+    skips_named: BTreeSet<String>,
 }
 
 /// A run whose response recovery tries again ([`Collector::recover_bounded`]).
@@ -2003,6 +2009,7 @@ impl Collector {
                 helper_lines: 0,
                 broker_end: None,
                 helper_start: enrolled.helper_writes,
+                skips_named: BTreeSet::new(),
             },
         );
         // The enrollment is a run's now, not a stray.
@@ -2702,17 +2709,58 @@ impl Collector {
     fn check_misses(&mut self, now: &[Misses]) {
         let mut rose = 0_u64;
         let mut fell = false;
+        let mut moved = Vec::new();
         for m in now.iter().filter(|m| m.is_loss()) {
             let before = self.misses.insert(m.name.clone(), m.misses).unwrap_or(0);
             if m.misses > before {
                 rose = rose.saturating_add(m.misses - before);
+                moved.push((
+                    m.name.as_str(),
+                    format!("{}:+{}", m.name, m.misses - before),
+                ));
             } else if m.misses < before {
                 fell = true;
+                moved.push((
+                    m.name.as_str(),
+                    format!("{}:-{}", m.name, before - m.misses),
+                ));
             }
         }
         if rose > 0 || fell {
             self.gap_all(gap::RECURSION, rose.max(1));
+            self.name_skipped(&moved);
         }
+    }
+
+    /// Says in the status log which programs' misses moved, and by how
+    /// much, beside the [`gap::RECURSION`] every open run got for them,
+    /// whose count is their sum (bn-1rik).
+    ///
+    /// A program is named the first time it is charged to an open run and
+    /// not again, so a storm of misses writes at most one line for each
+    /// program and run. The runs are in one `runs=` word, which the
+    /// evaluator does not read: a `run=` word would add a reason to the
+    /// verdict of a run the gap has made incomplete already.
+    fn name_skipped(&mut self, moved: &[(&str, String)]) {
+        let mut programs = Vec::new();
+        for (name, by) in moved {
+            let mut first = false;
+            for r in self.open.values_mut() {
+                first |= r.skips_named.insert((*name).to_owned());
+            }
+            if first {
+                programs.push(by.as_str());
+            }
+        }
+        if programs.is_empty() {
+            return;
+        }
+        let runs: Vec<String> = self.open.values().map(|r| r.id.to_string()).collect();
+        self.journals.status_line(&format!(
+            "RECURSION programs={} runs={}",
+            programs.join(","),
+            runs.join(",")
+        ));
     }
 
     fn check_counters(&mut self, slot: u64, now: &RunCounters) {
@@ -3623,6 +3671,7 @@ impl Collector {
                 helper_lines: 0,
                 broker_end: None,
                 helper_start: 0,
+                skips_named: BTreeSet::new(),
             },
         );
     }

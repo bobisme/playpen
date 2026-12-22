@@ -737,6 +737,92 @@ fn recursion_misses_go_to_every_open_run() {
     assert_clean(&c, 33, &later);
 }
 
+/// bn-1rik: a recursion gap's count is every program's misses summed, so
+/// the status log names the programs that moved, and by how much, with the
+/// runs charged: each program once for a run, however often it is skipped.
+/// The release program's misses are no loss and are not named; nor is any
+/// program while no run is open. The line gives no run's verdict a reason.
+#[test]
+fn a_recursion_gap_s_programs_are_named_in_the_status_log() {
+    let count = |name: &str, misses: u64| Misses {
+        name: name.to_owned(),
+        id: 7,
+        misses,
+    };
+    let now = |newtask: u64, write: u64, release: u64| {
+        vec![
+            count("task_newtask", newtask),
+            count("x_vfs_write", write),
+            count(crate::observer::load::RELEASE_PROGRAM, release),
+        ]
+    };
+    let dir = tmpdir("misses-named");
+    let named = || -> Vec<String> {
+        status_log(&dir)
+            .lines()
+            .filter(|l| l.starts_with("RECURSION"))
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut src = Fake {
+        misses: now(10, 0, 0),
+        ..Fake::default()
+    };
+    let mut c =
+        Collector::new(EPOCH, journals(&dir), Config::default(), &src.misses).expect("collector");
+    let t = Instant::now();
+    // No run is open: no gap, and no line.
+    src.misses = now(12, 0, 0);
+    c.poll(&mut src, t);
+    register(&mut c, &mut src, 1, 11, 0);
+    // The release program alone: no loss.
+    src.misses = now(12, 0, 9);
+    c.poll(&mut src, t);
+    assert_eq!(named(), Vec::<String>::new());
+    // One program, then again: named once.
+    src.misses = now(12, 4, 9);
+    c.poll(&mut src, t);
+    src.misses = now(12, 7, 9);
+    c.poll(&mut src, t);
+    let mut want = vec![format!(
+        "RECURSION programs=x_vfs_write:+4 runs={}",
+        RunId(11)
+    )];
+    assert_eq!(named(), want);
+    // A second run: both programs are new to it.
+    register(&mut c, &mut src, 2, 22, 0);
+    src.misses = now(15, 9, 9);
+    c.poll(&mut src, t);
+    want.push(format!(
+        "RECURSION programs=task_newtask:+3,x_vfs_write:+2 runs={},{}",
+        RunId(11),
+        RunId(22)
+    ));
+    assert_eq!(named(), want);
+    closed(&mut c, &mut src, 1, t);
+    closed(&mut c, &mut src, 2, t);
+    // A count lower than before is a gap too, and named as a fall.
+    register(&mut c, &mut src, 3, 33, 0);
+    src.misses = now(14, 9, 9);
+    c.poll(&mut src, t);
+    want.push(format!(
+        "RECURSION programs=task_newtask:-1 runs={}",
+        RunId(33)
+    ));
+    assert_eq!(named(), want);
+    closed(&mut c, &mut src, 3, t);
+    // The gaps are as before, and no line names a run to the evaluator.
+    let recursion = gap::RECURSION.0;
+    assert_eq!(
+        gaps(&read(&c, 11)),
+        [(recursion, 4), (recursion, 3), (recursion, 5)]
+    );
+    assert_eq!(gaps(&read(&c, 22)), [(recursion, 5)]);
+    assert_eq!(gaps(&read(&c, 33)), [(recursion, 1)]);
+    let status = crate::observer::evaluate::Status::parse(status_log(&dir).as_bytes());
+    assert_eq!(status.runs().collect::<Vec<_>>(), Vec::<RunId>::new());
+}
+
 /// A record that does not decode, or a partial one, is loss for every open
 /// run; a later run is clean.
 #[test]

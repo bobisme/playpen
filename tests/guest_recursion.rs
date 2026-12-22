@@ -413,6 +413,8 @@ struct Observed {
     read_here: u64,
     /// Of those, the kprobe programs' (a program with a kprobe.multi link).
     kprobe_skips: u64,
+    /// The programs the status log's `RECURSION` lines name (bn-1rik).
+    named: Vec<String>,
     /// The sensor's records in the run's journal.
     records: Vec<SensorRecord>,
 }
@@ -431,6 +433,24 @@ fn collector_config() -> Config {
         close_drain: Duration::from_secs(20),
         ..Config::default()
     }
+}
+
+/// The programs the `RECURSION` lines of the status log at `status` name for
+/// the run `id` alone (bn-1rik), sorted, each as often as it is named.
+fn named_in(status: &Path, id: RunId, name: &str) -> Vec<String> {
+    let log = std::fs::read_to_string(status).expect("the status log");
+    let mut named: Vec<String> = log
+        .lines()
+        .filter_map(|l| l.strip_prefix("RECURSION programs="))
+        .filter_map(|l| l.strip_suffix(&format!(" runs={id}")))
+        .flat_map(|l| l.split(','))
+        .map(|p| p.split_once(":+").expect("a rise").0.to_owned())
+        .collect();
+    named.sort();
+    if !named.is_empty() {
+        show(&format!("{name}: the status log names {named:?}"));
+    }
+    named
 }
 
 fn observe(name: &str, work: Work, object: &[u8], arm: Arm<'_>) -> Observed {
@@ -512,6 +532,7 @@ fn observe(name: &str, work: Work, object: &[u8], arm: Arm<'_>) -> Observed {
         .into_iter()
         .find(|v| v.run == id)
         .unwrap_or_else(|| panic!("{name}: no verdict"));
+    let named = named_in(&status, id, name);
     let missed = after
         .iter()
         .zip(&before)
@@ -524,6 +545,7 @@ fn observe(name: &str, work: Work, object: &[u8], arm: Arm<'_>) -> Observed {
         missed,
         read_here: here_after - here_before,
         kprobe_skips: kp_after - kp_before,
+        named,
         records,
     }
 }
@@ -1199,7 +1221,8 @@ fn enrolled_builds_under_contention_skip_no_kprobe_program() {
 /// The plant: threads that hold `bpf_prog_active` preemptibly on every
 /// vCPU, so the sensor's kprobe programs are skipped for the run's tasks.
 /// Every run in which a kprobe program was skipped, as read here apart
-/// from the sensor, reads incomplete with the reason recursion-misses; at
+/// from the sensor, reads incomplete with the reason recursion-misses, and
+/// the status log names programs the kernel skipped, each once (bn-1rik); at
 /// least one run must have been skipped, or the plant planted nothing.
 #[test]
 #[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_recursion"]
@@ -1211,6 +1234,7 @@ fn a_skipped_kprobe_program_leaves_the_run_incomplete() {
     let bench = Bench::start(HOGS, cpus);
     let mut skipped = 0;
     let mut clean_with_skips = Vec::new();
+    let mut misnamed = Vec::new();
     for i in 0..10 {
         let name = format!("plant-{i}");
         let (o, _) = run("go", &name);
@@ -1218,6 +1242,16 @@ fn a_skipped_kprobe_program_leaves_the_run_incomplete() {
             continue;
         }
         skipped += 1;
+        // Skips after the run closed are in `missed` and not named, so the
+        // names are some of `missed`'s, not all.
+        let mut once = o.named.clone();
+        once.dedup();
+        if o.named.is_empty()
+            || once != o.named
+            || !o.named.iter().all(|n| o.missed.iter().any(|(m, _)| m == n))
+        {
+            misnamed.push((name.clone(), o.named.clone(), o.missed.clone()));
+        }
         if o.verdict.class != Class::Incomplete
             || !o.verdict.reasons.contains(&Reason::RecursionMisses)
             || o.missed.is_empty()
@@ -1233,6 +1267,10 @@ fn a_skipped_kprobe_program_leaves_the_run_incomplete() {
     assert!(
         clean_with_skips.is_empty(),
         "runs with skips that did not read incomplete for recursion misses: {clean_with_skips:?}"
+    );
+    assert!(
+        misnamed.is_empty(),
+        "runs whose skipped programs the status log does not name: {misnamed:?}"
     );
     assert!(
         skipped > 0,
