@@ -1608,7 +1608,8 @@ fn a_cut_nft_did_not_apply_is_not_taken_for_one() {
 /// stderr: the supervisor does not block on the pipe (it reads it without
 /// blocking and stops 50 ms after nft's exit), kills nft's process group,
 /// and kills the VMM. Bounds: the VMM gone within 0.4 s of the stop,
-/// playpen exited within 8 s of it, and no sleep left.
+/// playpen exited within 8 s of it, and no sleep left. The killed child is
+/// not called left running, and the final listing is made (bn-2rw2).
 #[test]
 fn a_cut_whose_nft_leaves_its_pipe_held_does_not_block_the_run() {
     if !images_or_skip() {
@@ -1626,6 +1627,10 @@ fn a_cut_whose_nft_leaves_its_pipe_held_does_not_block_the_run() {
     let h = &r["hostile"];
     let err = h["cut_error"].as_str().unwrap_or_default();
     assert!(err.contains("planted: refused, pipe held"), "{h}");
+    assert_eq!(h["cut_timed_out"], false, "{h}");
+    let failures = h["failures"].to_string();
+    assert!(!failures.contains("left running"), "{h}");
+    assert!(!r["dropped"].is_null(), "no final listing: {r}");
     assert_eq!(
         running(&["sleep", "30.61"]),
         0,

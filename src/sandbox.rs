@@ -3863,13 +3863,37 @@ thread_local! {
     static GROUP_SCANS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+/// Reaps `member` if it is a child of this process that has ended, and says
+/// whether it did. By its own PID, so no other child's status is taken; and
+/// by `waitpid`, not by its state in `/proc`: a process whose main thread
+/// has exited is a zombie there while another of its threads lives, and is
+/// not reaped until that one has ended.
+fn reaped_member(member: Pid) -> bool {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "WNOHANG: never waits; PID 1's reap of a group member it adopted (bn-2rw2)"
+    )]
+    // SAFETY: waitpid(2) with no status asked for.
+    let r = unsafe { libc::waitpid(member.as_raw(), std::ptr::null_mut(), libc::WNOHANG) };
+    r == member.as_raw()
+}
+
 /// Waits until `end` for the process group `pgid`, already sent `SIGKILL`,
 /// to hold nothing but its leader; says what is left of it then ([`stuck`],
 /// review th-3j3al0 of cr-1m4dwt: a listing can fork a child that blocks in
 /// uninterruptible sleep and exit, and that child outlives the kill).
+///
+/// PID 1 of a PID namespace (S of a hostile run) adopts a member whose
+/// parent has ended, and nothing else reaps it: it reaps each here, or one
+/// that `SIGKILL` ended would be waited for until `end`, then named as left
+/// running (bn-2rw2: a cut past its 0.5 s, and the final listing refused).
 fn group_left(pgid: Pid, end: Instant) -> Vec<String> {
+    let init = nix::unistd::getpid().as_raw() == 1;
     loop {
-        let members = group_members(pgid);
+        let mut members = group_members(pgid);
+        if init {
+            members.retain(|&m| !reaped_member(m));
+        }
         if members.is_empty() {
             return Vec::new();
         }
@@ -8639,25 +8663,13 @@ pub(crate) mod tests {
         assert!(!gone.stuck);
     }
 
-    /// Review th-padv33 of cr-2tm4la: for a process whose main thread has
-    /// exited while another thread lives, [`stuck`] says what that thread
-    /// does, not only that the leader is a zombie. Run alone, so that the
-    /// forked child can make a thread.
-    #[test]
-    fn a_stuck_process_whose_main_thread_exited_names_its_live_thread() {
-        let out = crate::forked_tests::run_alone(
-            "sandbox::tests::stuck_main_thread_exited_alone",
-            Duration::from_secs(30),
-        );
-        assert!(out.contains("STUCK-OK"), "{out}");
-    }
-
-    #[test]
-    #[ignore = "run alone by a_stuck_process_whose_main_thread_exited_names_its_live_thread"]
-    fn stuck_main_thread_exited_alone() {
+    /// A child whose main thread exits 50 ms after it starts and whose
+    /// other thread sleeps 30 s. For a test run alone.
+    fn child_without_its_main_thread() -> i32 {
         // SAFETY: the child makes system calls only: a thread, and the end
         // of its main thread.
         let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
         if pid == 0 {
             // Raw: std's thread spawn may take a lock another thread held
             // at the fork.
@@ -8682,6 +8694,180 @@ pub(crate) mod tests {
                 libc::_exit(2);
             }
         }
+        pid
+    }
+
+    /// A child that sleeps until it is killed.
+    fn sleeping_child() -> i32 {
+        // SAFETY: the child calls pause(2) and _exit(2) only.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork");
+        if pid == 0 {
+            // SAFETY: as above.
+            unsafe {
+                libc::pause();
+                libc::_exit(0);
+            }
+        }
+        pid
+    }
+
+    /// Waits, at most 10 s, until `/proc` gives the process `pid` the state
+    /// `want`.
+    fn until_state(pid: i32, want: char) {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+            if stat.contains(&format!(") {want} ")) {
+                return;
+            }
+            assert!(Instant::now() < end, "PID {pid} is not in {want}: {stat}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// As PID 1: a group with a member that has ended and `survivor`, which
+    /// stands for what `SIGKILL` does not end. The first is reaped and the
+    /// second named, as `says`, and left; `ended_first`: the first has the
+    /// lower PID, so is looked at first.
+    fn a_survivor_beside_an_ended_member(survivor: fn() -> i32, says: &str, ended_first: bool) {
+        let mut leader = Command::new("sleep")
+            .arg("32.80")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        let led = Pid::from_raw(i32::try_from(leader.id()).expect("pid"));
+        let ended = || {
+            // SAFETY: the child calls setpgid(2) and _exit(2) only.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork");
+            if pid == 0 {
+                // SAFETY: as above.
+                unsafe { libc::_exit(libc::setpgid(0, led.as_raw())) };
+            }
+            pid
+        };
+        let (gone, member) = if ended_first {
+            let gone = ended();
+            (gone, survivor())
+        } else {
+            let member = survivor();
+            (ended(), member)
+        };
+        assert_eq!(gone < member, ended_first, "PIDs {gone} and {member}");
+        // The survivor runs no program, so this can put it in the group.
+        nix::unistd::setpgid(Pid::from_raw(member), led).expect("join the group");
+        until_state(gone, 'Z');
+        until_state(
+            member,
+            if says.contains("main thread") {
+                'Z'
+            } else {
+                'S'
+            },
+        );
+        let mut both = [Pid::from_raw(gone), Pid::from_raw(member)];
+        both.sort_unstable();
+        assert_eq!(group_members(led), both, "the group");
+
+        let left = group_left(led, Instant::now() + Duration::from_millis(100));
+        assert!(
+            left.len() == 1
+                && left[0].starts_with(&format!("in its process group, PID {member} "))
+                && left[0].contains(says),
+            "ended first: {ended_first}: {left:?}"
+        );
+        assert_eq!(
+            waitpid(Pid::from_raw(gone), Some(WaitPidFlag::WNOHANG)),
+            Err(Errno::ECHILD),
+            "the ended member was not reaped"
+        );
+        let _ = kill(led, Signal::SIGKILL);
+        let _ = leader.wait();
+        let member = Pid::from_raw(member);
+        let _ = kill(member, Signal::SIGKILL);
+        assert_eq!(
+            waitpid(member, None),
+            Ok(WaitStatus::Signaled(member, Signal::SIGKILL, false)),
+            "the survivor was reaped"
+        );
+    }
+
+    /// bn-2rw2: as PID 1, the runner reaps a group member it adopted, so a
+    /// killed helper is neither waited for nor named; it takes no other
+    /// child's status; and what still lives is named and not reaped.
+    #[test]
+    fn as_pid_1_the_runner_reaps_the_members_it_adopted_and_no_other() {
+        let out = crate::forked_tests::run_alone_under(
+            &["unshare", "-Urpf", "--mount-proc", "--kill-child"],
+            "sandbox::tests::pid_1_reaps_adopted_members_alone",
+            Duration::from_secs(30),
+        );
+        assert!(out.contains("PID1-OK"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "run alone by as_pid_1_the_runner_reaps_the_members_it_adopted_and_no_other"]
+    fn pid_1_reaps_adopted_members_alone() {
+        assert_eq!(std::process::id(), 1, "the case tests nothing");
+        // Another child, ended and not yet waited for.
+        let mut other = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .expect("sh");
+        until_state(i32::try_from(other.id()).expect("pid"), 'Z');
+
+        let started = Instant::now();
+        let mut held = ToolCommand::new("sh");
+        held.args(["-c", "sleep 32.78 & echo refused >&2; exit 1"]);
+        let ran = run_bounded(&held, Instant::now() + Duration::from_secs(10));
+        let took = started.elapsed();
+        assert_eq!(
+            other.wait().map(|s| s.code()).map_err(|e| e.to_string()),
+            Ok(Some(7)),
+            "another child's status was taken"
+        );
+        let ran = ran.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ran.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&ran.stderr).trim(), "refused");
+        assert_eq!(take_left_running(), Vec::<String>::new(), "named as left");
+        assert!(
+            !LEFT_ANY.load(std::sync::atomic::Ordering::Relaxed),
+            "LEFT_ANY was set"
+        );
+        assert!(took < Duration::from_secs(1), "{took:?}");
+
+        for (survivor, says) in [
+            (sleeping_child as fn() -> i32, "it is in state S"),
+            (
+                child_without_its_main_thread,
+                "its main thread has exited; its thread ",
+            ),
+        ] {
+            for ended_first in [true, false] {
+                a_survivor_beside_an_ended_member(survivor, says, ended_first);
+            }
+        }
+        eprintln!("PID1-OK");
+    }
+
+    /// Review th-padv33 of cr-2tm4la: for a process whose main thread has
+    /// exited while another thread lives, [`stuck`] says what that thread
+    /// does, not only that the leader is a zombie. Run alone, so that the
+    /// forked child can make a thread.
+    #[test]
+    fn a_stuck_process_whose_main_thread_exited_names_its_live_thread() {
+        let out = crate::forked_tests::run_alone(
+            "sandbox::tests::stuck_main_thread_exited_alone",
+            Duration::from_secs(30),
+        );
+        assert!(out.contains("STUCK-OK"), "{out}");
+    }
+
+    #[test]
+    #[ignore = "run alone by a_stuck_process_whose_main_thread_exited_names_its_live_thread"]
+    fn stuck_main_thread_exited_alone() {
+        let pid = child_without_its_main_thread();
         let p = Pid::from_raw(pid);
         let worker = || -> Option<String> {
             fs::read_dir(format!("/proc/{pid}/task"))
