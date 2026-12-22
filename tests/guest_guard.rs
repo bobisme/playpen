@@ -2252,6 +2252,7 @@ fn pass_with(mut sensor: Sensor, tag: &str, full: bool) -> Pass {
     let observer = Task::parked(observer_setup);
     cg.observer.take(observer.pid);
     let outsider = Task::parked(outsider_setup);
+    let mut held = Vec::new();
     for p in guard::service_paths(&t.cfg, &t.config, &cg.observer.0)
         .iter()
         .chain([&cg.run.0])
@@ -2264,6 +2265,7 @@ fn pass_with(mut sensor: Sensor, tag: &str, full: bool) -> Pass {
             reg.ino,
             reg.what
         ));
+        held.push(reg);
     }
     let origins = Origins::of(&sensor).expect("the enrollment handle");
     let agent = Task::agent(SHARED_UID);
@@ -2314,6 +2316,7 @@ fn pass_with(mut sensor: Sensor, tag: &str, full: bool) -> Pass {
         control.pid
     ));
     p.control = attempt(&control, &cases, &repair);
+    drop(held);
     p
 }
 
@@ -2990,9 +2993,8 @@ fn inherited_descriptor(sensor: &mut Sensor, tag: &str) -> Vec<String> {
     let t = Tree::new(tag);
     let cg = Cgroups::new(tag);
     chown_tree(Path::new(PIN_DIR));
-    for p in [&t.config, &t.cfg.journal_dir()] {
-        guard::protect(sensor, p).unwrap_or_else(|e| panic!("{e}"));
-    }
+    let _held = [&t.config, &t.cfg.journal_dir()]
+        .map(|p| guard::protect(sensor, p).unwrap_or_else(|e| panic!("{e}")));
     let journal = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

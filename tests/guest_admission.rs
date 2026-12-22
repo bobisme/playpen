@@ -2546,10 +2546,13 @@ fn nothing_left(limit: u64, idle: u64) -> Option<String> {
 }
 
 /// Whether the service starts (says its ready line) with `RLIMIT_NOFILE`
-/// `limit`: the ready line, or its stderr; and, when its sensor's load
-/// failed, what that left ([`nothing_left`], against `idle` programs). A
-/// start that fails after the privilege drop leaves the sensor pinned for
-/// the next start to remove (`lock_and_unpin`), so is not checked.
+/// `limit`: the ready line, or its stderr; and, whatever refused it, what
+/// it left ([`nothing_left`], against `idle` programs). A start that fails
+/// after the privilege drop cannot remove its pins: the unit's
+/// `ExecStopPost` does, so that command is run here first, for the
+/// failures that say they came after the drop and no other. A new message
+/// is so checked without it (independent review F1 of bn-axz3: the check
+/// was made for one message only, and pins left by another passed).
 fn starts_at(limit: u64, idle: u64) -> (Result<String, String>, Option<String>) {
     static TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let k = TRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2564,12 +2567,17 @@ fn starts_at(limit: u64, idle: u64) -> (Result<String, String>, Option<String>) 
         }
         if let Some(st) = svc.exit_within(Duration::from_millis(20)) {
             let err = svc.stderr();
-            let left = if err.contains("did not load and attach") {
-                nothing_left(limit, idle)
-            } else {
-                None
-            };
-            return (Err(format!("exited {st}: {err}")), left);
+            if err.contains("after the drop: ") {
+                let unpin = Command::new(PLAYPEN)
+                    .args(["observer", "unpin"])
+                    .output()
+                    .expect("run playpen observer unpin");
+                assert!(unpin.status.success(), "observer unpin: {unpin:?}");
+            }
+            return (
+                Err(format!("exited {st}: {err}")),
+                nothing_left(limit, idle),
+            );
         }
         assert!(
             Instant::now() < end,
@@ -2592,6 +2600,10 @@ fn starts_at(limit: u64, idle: u64) -> (Result<String, String>, Option<String>) 
 /// made and the maps are not copied.
 const START_TRANSIENT_MAX: u64 = 32;
 
+/// The protected paths the service holds open from after the sensor's
+/// attach on (`guard::service_paths`; bn-axz3).
+const PROTECTED_PATHS: u64 = 9;
+
 /// The lowest `RLIMIT_NOFILE` the service starts at, searched between
 /// `held` (what it holds once ready) and `limit`, or above `limit` past
 /// `open` when it does not start there; and what was wrong.
@@ -2611,14 +2623,21 @@ fn lowest_start(held: u64, limit: u64, open: u64) -> (u64, Vec<String>) {
         r
     };
     // Starts that fail in the sensor's attach, after links are pinned: 20
-    // under what the service holds, among the kprobe programs, which keep
-    // two descriptors each and are attached last; and 60 under, among the
-    // others (review cr-uhgg0h).
-    for l in [held - 20, held - 60] {
+    // under what the service holds without its protected paths, which it
+    // opens later, among the kprobe programs, which keep two descriptors
+    // each and are attached last; and 60 under, among the others (review
+    // cr-uhgg0h). And one that fails among the protected paths, with every
+    // program attached and some paths registered (bn-axz3).
+    let attached = held - PROTECTED_PATHS;
+    for (l, at) in [
+        (attached - 20, "did not load and attach"),
+        (attached - 60, "did not load and attach"),
+        (held - 18, "the guard's protected inodes: "),
+    ] {
         match start(l, &mut bad) {
-            Err(e) if e.contains("did not load and attach") => {}
+            Err(e) if e.contains(at) => {}
             other => bad.push(format!(
-                "the start at {l} did not fail in the sensor's attach: {other:?}"
+                "the start at {l} did not fail with {at:?}: {other:?}"
             )),
         }
     }

@@ -1218,7 +1218,8 @@ pub struct SensorName {
     pub dev: u64,
     /// The btrfs subvolume's ID (`stx_subvol`), when the name carries it.
     pub subvol: Option<u64>,
-    /// The inode number.
+    /// The number of the kernel's inode ([`kernel_ino`]), which on an
+    /// overlay may not be `stat(2)`'s (bn-axz3).
     pub ino: u64,
     /// The device `stat(2)` gives.
     pub st_dev: u64,
@@ -1348,7 +1349,104 @@ pub const fn named_by_st_dev(magic: u64, subvolumes: bool) -> bool {
     magic == BTRFS_SUPER_MAGIC && subvolumes
 }
 
+/// The inode number the kernel's own inode of an open file has (`i_ino`),
+/// which is what the sensor reads: the `ino:` line of `info`, the
+/// descriptor's `fdinfo` ([`fdinfo_in`]).
+///
+/// `stat(2)` may give another (bn-axz3): on an overlay without an inode
+/// index, a lower file with more than one link that is copied up while its
+/// inode is cached keeps the lower file's number there, and `stat(2)` gives
+/// the upper file's. A name with `stat(2)`'s number then matches nothing in
+/// the sensor, and the guard let a run change the service's configuration.
+///
+/// The number is the cached inode's. Once nothing holds the file the kernel
+/// may let the inode go, and it can come back with the other number: a name
+/// is good only while its file is held open.
+///
+/// # Errors
+///
+/// When there is no such line. Never `stat(2)`'s number instead.
+fn kernel_ino(info: &str) -> io::Result<u64> {
+    info.lines()
+        .find_map(|l| l.strip_prefix("ino:"))
+        .and_then(|v| v.trim().parse().ok())
+        .ok_or_else(|| {
+            io::Error::other(
+                "the kernel does not give the inode number the observer names a file by (its fdinfo has no ino: line, which needs Linux 5.14 or later)",
+            )
+        })
+}
+
+/// The `fdinfo` of this thread's descriptor `fd`, through the procfs at
+/// `proc`.
+///
+/// `proc` must be a procfs root (its filesystem's magic, inode 1), and the
+/// entry is opened beneath it with no mount crossed and no magic link
+/// followed, as [`crate::packet_device::read_proc_table`] opens its own. It
+/// is reached by `thread-self`, which names the calling thread in the PID
+/// namespace that procfs is of: in one this process is not in, it names
+/// nothing, so another process's descriptor is never read for this one's.
+///
+/// # Errors
+///
+/// When `proc` is not that, does not show this process, or cannot be read.
+fn fdinfo_in(proc: &Path, fd: std::os::fd::BorrowedFd<'_>) -> io::Result<String> {
+    use nix::fcntl::{OFlag, OpenHow, ResolveFlag, openat2};
+    use nix::sys::statfs::{PROC_SUPER_MAGIC, fstatfs};
+    use std::os::fd::AsRawFd as _;
+    /// procfs's root directory's inode number (`PROC_ROOT_INO`).
+    const PROC_ROOT_INO: u64 = 1;
+    let entry = format!("thread-self/fdinfo/{}", fd.as_raw_fd());
+    let fail = |why: &dyn std::fmt::Display| {
+        io::Error::other(format!(
+            "the inode number the observer names a file by cannot be read from {}: {why}",
+            proc.join(&entry).display()
+        ))
+    };
+    let root = nix::fcntl::open(
+        proc,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(|e| fail(&e))?;
+    let magic = fstatfs(&root).map_err(|e| fail(&e))?.filesystem_type();
+    let st = nix::sys::stat::fstat(&root).map_err(|e| fail(&e))?;
+    if magic != PROC_SUPER_MAGIC || st.st_ino != PROC_ROOT_INO {
+        return Err(fail(&format!(
+            "{} is not the root of a procfs",
+            proc.display()
+        )));
+    }
+    let info = openat2(
+        &root,
+        entry.as_str(),
+        OpenHow::new()
+            .flags(OFlag::O_RDONLY | OFlag::O_CLOEXEC)
+            .resolve(
+                ResolveFlag::RESOLVE_BENEATH
+                    | ResolveFlag::RESOLVE_NO_XDEV
+                    | ResolveFlag::RESOLVE_NO_MAGICLINKS,
+            ),
+    )
+    .map_err(|e| match e {
+        nix::errno::Errno::ENOENT => {
+            fail(&"this process is not in it: it is the procfs of another PID namespace")
+        }
+        nix::errno::Errno::EXDEV => fail(&"something is mounted over it"),
+        e => fail(&e),
+    })?;
+    let mut text = String::new();
+    File::from(info)
+        .read_to_string(&mut text)
+        .map_err(|e| fail(&e))?;
+    Ok(text)
+}
+
 /// The sensor's name of the file open at `fd` ([`SensorName`]).
+///
+/// Its inode number is the kernel's ([`kernel_ino`]), so the name is good
+/// only while the file is held open: whoever hands it to the sensor or the
+/// judge keeps a descriptor of the file for as long as it is used.
 ///
 /// A file whose mount is not in this process's mountinfo is named by its
 /// `st_dev` when its filesystem is one whose `st_dev` is the superblock's
@@ -1372,14 +1470,24 @@ pub const fn named_by_st_dev(magic: u64, subvolumes: bool) -> bool {
 ///
 /// # Errors
 ///
-/// As [`filesystem_of`], or when `fd` cannot be read.
+/// As [`filesystem_of`], when `fd` cannot be read, or when the kernel's
+/// inode number cannot be: `/proc` is not a procfs that shows this process
+/// ([`fdinfo_in`]), or gives none ([`kernel_ino`]).
 pub fn sensor_name(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<SensorName> {
+    sensor_name_by(fd, || fdinfo_in(Path::new("/proc"), fd))
+}
+
+/// [`sensor_name`], with the descriptor's `fdinfo` given by `fdinfo`.
+fn sensor_name_by(
+    fd: std::os::fd::BorrowedFd<'_>,
+    fdinfo: impl FnOnce() -> io::Result<String>,
+) -> io::Result<SensorName> {
     let st = nix::sys::stat::fstat(fd).map_err(io::Error::from)?;
     let magic = nix::sys::statfs::fstatfs(fd)
         .map(|fs| u64::try_from(fs.filesystem_type().0).unwrap_or(0))
         .map_err(io::Error::from)?;
     name_from(
-        (st.st_dev, st.st_ino),
+        (st.st_dev, kernel_ino(&fdinfo()?)?),
         magic,
         sensor_reads_subvolumes,
         || subvolume_of(fd),
@@ -1429,7 +1537,7 @@ fn subvolume_given(mask: u32, subvol: u64) -> io::Result<u64> {
 
 /// [`sensor_name`]'s decision, without system calls.
 ///
-/// For a file of `stat` device and inode `(st_dev, ino)` on the filesystem
+/// For a file of `stat` device `st_dev` and kernel inode number `ino` on the filesystem
 /// of `statfs` magic `magic`: `subvolumes`
 /// answers [`sensor_reads_subvolumes`], asked only for btrfs, `subvol` the
 /// btrfs subvolume's ID, asked only when the sensor reads subvolumes, and

@@ -18,7 +18,8 @@
 //!    root can enter ([`Sensor::load`]), registers the inodes the sensor's
 //!    guard protects from enrolled tasks ([`super::guard::protect_service`]:
 //!    its configuration, its state directories, the pins and its own
-//!    cgroup), and takes the descriptors it keeps: the enrollment handle
+//!    cgroup), each of which it holds open until it exits (bn-axz3), and
+//!    takes the descriptors it keeps: the enrollment handle
 //!    ([`Origins::of`]) and the ring ([`Live::open`]).
 //! 5. It drops: the bounding set and the ambient set emptied, supplementary
 //!    groups cleared, `setresgid` and `setresuid` to the service IDs, the
@@ -1239,12 +1240,16 @@ fn probe(
 /// ([`super::guard::protect_service`]) and says which of them are on a
 /// filesystem whose inode numbers repeat under one superblock: the guard
 /// then also refuses runs what has the same number there (fail closed,
-/// but said; bn-1q17, review th-fhwzk1 of cr-3okm7o; bn-3ckf).
+/// but said; bn-1q17, review th-fhwzk1 of cr-3okm7o; bn-3ckf). The caller
+/// keeps what it returns until the service exits: the guard protects each
+/// path only while it is held ([`super::guard::Protected`]; bn-axz3). The
+/// probe's child inherits the descriptors, as it does every other: they are
+/// `O_PATH`, and what it opened through one the guard would refuse it.
 fn protect(
     sensor: &mut Sensor,
     cfg: &Config,
     config: &Path,
-) -> Result<(), super::guard::GuardError> {
+) -> Result<Vec<super::guard::Protected>, super::guard::GuardError> {
     let protected = super::guard::protect_service(sensor, cfg, config)?;
     for p in protected.iter().filter(|p| p.repeats) {
         sayln!(
@@ -1254,7 +1259,26 @@ fn protect(
             p.ino
         );
     }
-    Ok(())
+    Ok(protected)
+}
+
+/// Loads the sensor `object` and registers the service's paths with its
+/// guard ([`protect`]); the pins are removed again when that fails.
+fn load_guarded(
+    object: &[u8],
+    cfg: &Config,
+    config: &Path,
+) -> Result<(Sensor, Vec<super::guard::Protected>), ServeError> {
+    let mut sensor =
+        Sensor::load_object(object, Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
+    match protect(&mut sensor, cfg, config) {
+        Ok(held) => Ok((sensor, held)),
+        Err(e) => {
+            drop(sensor);
+            super::load::remove_pins(Path::new(PIN_DIR));
+            Err(failed(format!("the guard's protected inodes: {e}")))
+        }
+    }
 }
 
 /// Polls the collector until `child` exits, within `limit`; its exit
@@ -1816,13 +1840,8 @@ fn run(
     // Nothing is accepted before READY=1 (review cr-3qyvmx, th-38nm3d).
     let listeners =
         Listeners::bind(&cfg, rules).map_err(|e| failed(format!("the admission sockets: {e}")))?;
-    let mut sensor =
-        Sensor::load_object(object, Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
-    if let Err(e) = protect(&mut sensor, &cfg, config) {
-        drop(sensor);
-        super::load::remove_pins(Path::new(PIN_DIR));
-        return Err(failed(format!("the guard's protected inodes: {e}")));
-    }
+    // `_held`: the protected files, open until the service exits (bn-axz3).
+    let (mut sensor, _held) = load_guarded(object, &cfg, config)?;
     let (guard, origins, mut walker) = match handles(&mut sensor, hook) {
         Ok(t) => t,
         Err(e) => {

@@ -303,6 +303,8 @@ fn c(p: &Path) -> CString {
 
 /// One attempt of an enrolled agent on a protected path.
 enum Op {
+    /// Open to read, and read a byte.
+    Read(CString),
     /// Open to write, appending, and write 7 bytes.
     Append(CString),
     /// `truncate(2)` to 0.
@@ -319,6 +321,7 @@ enum Op {
 /// What an attempt names, for the log.
 fn op_name(op: &Op) -> String {
     match op {
+        Op::Read(p) => format!("read {}", p.to_string_lossy()),
         Op::Append(p) => format!("append to {}", p.to_string_lossy()),
         Op::Truncate(p) => format!("truncate {}", p.to_string_lossy()),
         Op::Create(p) => format!("create {}", p.to_string_lossy()),
@@ -341,6 +344,17 @@ fn perform(op: &Op) -> i64 {
     // SAFETY: system calls on NUL-terminated paths and a static buffer.
     unsafe {
         match op {
+            Op::Read(p) => {
+                let fd = libc::open(p.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    return errno();
+                }
+                let mut b = [0_u8; 1];
+                let n = libc::read(fd, b.as_mut_ptr().cast(), 1);
+                let r = if n < 0 { errno() } else { n as i64 };
+                libc::close(fd);
+                r
+            }
             Op::Append(p) => {
                 let fd = libc::open(
                     p.as_ptr(),
@@ -739,12 +753,8 @@ fn the_services_files_on_btrfs_subvolumes_are_refused_to_an_enrolled_task() {
 
 const OVERLAY_KO: &str = "/etc/guest/overlay.ko";
 
-/// Mounts at `/run/ovl` an overlay whose lower layer is a new btrfs
-/// subvolume holding `conf`, `state/j` and `copied`, and whose upper and
-/// work directories are on the guest's tmpfs, without `xino`; then copies
-/// `copied` up (a chmod through the overlay) and makes `fresh` through it,
-/// only in the upper layer.
-fn overlay_of_btrfs() -> PathBuf {
+/// Loads the overlay module the runner staged.
+fn load_overlay() {
     let ko = std::fs::File::open(OVERLAY_KO).unwrap_or_else(|e| {
         panic!("{OVERLAY_KO}: {e}; the runner stages it from the host's modules")
     });
@@ -755,6 +765,15 @@ fn overlay_of_btrfs() -> PathBuf {
         r == 0 || e.raw_os_error() == Some(libc::EEXIST),
         "load the overlay module: {e}"
     );
+}
+
+/// Mounts at `/run/ovl` an overlay whose lower layer is a new btrfs
+/// subvolume holding `conf`, `state/j` and `copied`, and whose upper and
+/// work directories are on the guest's tmpfs, without `xino`; then copies
+/// `copied` up (a chmod through the overlay) and makes `fresh` through it,
+/// only in the upper layer.
+fn overlay_of_btrfs() -> PathBuf {
+    load_overlay();
     let lower = subvolume(&btrfs("ovl"), "lower");
     std::fs::write(lower.join("conf"), "CONF\n").expect("conf");
     std::fs::create_dir(lower.join("state")).expect("mkdir state");
@@ -814,6 +833,7 @@ fn files_on_an_overlay_of_a_btrfs_subvolume_are_refused_to_an_enrolled_task() {
     let mut sensor =
         Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
     let _pins = Pins;
+    let mut held = Vec::new();
     let mut differ = 0;
     for p in [
         at.join("conf"),
@@ -839,6 +859,7 @@ fn files_on_an_overlay_of_a_btrfs_subvolume_are_refused_to_an_enrolled_task() {
             "{}: repeats is not whether st_dev differs from the superblock's",
             p.display()
         );
+        held.push(reg);
     }
     assert!(
         differ > 0,
@@ -876,6 +897,7 @@ fn files_on_an_overlay_of_a_btrfs_subvolume_are_refused_to_an_enrolled_task() {
     if at.join("state").join("planted").exists() {
         failures.push("state/planted was made".to_owned());
     }
+    drop(held);
     drop(sensor);
     run("/usr/bin/umount", &["/run/ovl"]);
     assert!(failures.is_empty(), "{failures:#?}");
@@ -1051,7 +1073,7 @@ fn an_allowance_on_one_subvolume_lets_no_same_numbered_protected_file_in_another
     let mut sensor =
         Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
     let _pins = Pins;
-    guard::protect(&mut sensor, &bx).unwrap_or_else(|e| panic!("{e}"));
+    let _held = guard::protect(&mut sensor, &bx).unwrap_or_else(|e| panic!("{e}"));
     let held = std::fs::OpenOptions::new()
         .append(true)
         .open(&bx)
@@ -1511,4 +1533,605 @@ fn a_held_grant_names_no_file_of_a_subvolume_made_after_its_own_was_deleted() {
         "the held a/out's deletion is not said: {renamed:?}"
     );
     drop(fo);
+}
+
+// ---- the configuration on an overlay, hard-linked below (bn-110p) ----
+
+/// The inode number the kernel's own inode has (`i_ino`), which the sensor
+/// reads: `/proc/self/fdinfo`'s `ino:` line, of the file at `p` (not
+/// followed).
+fn kernel_ino(p: &Path) -> u64 {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(p)
+        .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))
+        .expect("fdinfo")
+        .lines()
+        .find_map(|l| l.strip_prefix("ino:"))
+        .expect("an ino: line")
+        .trim()
+        .parse()
+        .expect("a number")
+}
+
+/// Whether the kernel let go of its cached inode of `p`: its number
+/// changed within ten rounds of dropping the caches.
+fn evicted(p: &Path) -> bool {
+    let before = kernel_ino(p);
+    (0..10).any(|_| {
+        std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches");
+        kernel_ino(p) != before
+    })
+}
+
+/// A service on the configuration `config`, in the cgroup
+/// `/sys/fs/cgroup/pg-ovl`, ready.
+struct Serving {
+    child: std::process::Child,
+    _pins: Pins,
+}
+
+impl Serving {
+    fn start(config: &Path) -> Self {
+        let cg = PathBuf::from("/sys/fs/cgroup/pg-ovl");
+        std::fs::create_dir_all(&cg).expect("mkdir the service's cgroup");
+        let procs = c(&cg.join("cgroup.procs"));
+        let mut cmd = Command::new(PLAYPEN);
+        cmd.args(["observer", "serve", "--config"])
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        // SAFETY: the hook makes system calls only: it moves the service
+        // into its cgroup before it starts.
+        unsafe {
+            cmd.pre_exec(move || {
+                let fd = libc::open(procs.as_ptr(), libc::O_WRONLY);
+                if fd < 0 || libc::write(fd, b"0".as_ptr().cast(), 1) != 1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::close(fd);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().expect("spawn the service");
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().expect("stdout"))
+            .read_line(&mut ready)
+            .expect("the ready line");
+        let s = Self { child, _pins: Pins };
+        assert!(
+            ready.starts_with("playpen observer: ready "),
+            "the service did not start: {ready:?}"
+        );
+        s
+    }
+
+    fn stop(mut self) {
+        // SAFETY: a signal to our own child, not yet reaped.
+        unsafe {
+            libc::kill(
+                i32::try_from(self.child.id()).expect("a PID"),
+                libc::SIGTERM,
+            )
+        };
+        let st = self.child.wait().expect("wait");
+        assert_eq!(st.code(), Some(0), "the service's exit");
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The pinned `guard_inodes` of the running service.
+fn guard_inodes() -> HashMap<MapData, [u64; 2], u32> {
+    let data = MapData::from_pin(Path::new(PIN_DIR).join("map-guard_inodes"))
+        .expect("the guard_inodes pin");
+    HashMap::try_from(Map::from_map_data(data).expect("a map")).expect("a hash map")
+}
+
+/// One arrangement of the configuration's overlay.
+struct Layers<'a> {
+    name: &'a str,
+    /// The directory the lower layer is made in.
+    lower_in: &'a Path,
+    options: &'a str,
+    /// The lower configuration has a second hard link.
+    linked: bool,
+}
+
+/// Mounts the overlay of `l` with the configuration `text` in its lower
+/// layer. The overlay's configuration, looked up.
+fn mounted(l: &Layers<'_>, text: &str) -> PathBuf {
+    let lower = l.lower_in.join(format!("lower-{}", l.name));
+    let upper = PathBuf::from(format!("/tmp/up-{}/upper", l.name));
+    let work = PathBuf::from(format!("/tmp/up-{}/work", l.name));
+    let at = PathBuf::from(format!("/run/etc-{}", l.name));
+    for d in [&lower, &upper, &work, &at] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    // Numbers of their own on each filesystem, so that a lower and an upper
+    // number are not equal by chance.
+    for i in 0..7 {
+        std::fs::write(lower.join(format!("pad{i}")), "").expect("pad");
+    }
+    std::fs::write(lower.join("observer.conf"), text).expect("the lower configuration");
+    if l.linked {
+        std::fs::hard_link(lower.join("observer.conf"), lower.join("second-link")).expect("link");
+    }
+    let options = format!(
+        "lowerdir={},upperdir={},workdir={}{}",
+        lower.display(),
+        upper.display(),
+        work.display(),
+        l.options
+    );
+    run(
+        "/usr/bin/mount",
+        &[
+            "-t",
+            "overlay",
+            "overlay",
+            "-o",
+            &options,
+            &at.display().to_string(),
+        ],
+    );
+    let conf = at.join("observer.conf");
+    let mounted = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let line = mounted
+        .lines()
+        .find(|m| m.contains(&format!(" {} ", at.display())))
+        .unwrap_or_default();
+    let number = |p: &Path| std::fs::symlink_metadata(p).expect("stat").ino();
+    show(&format!("[{}] mountinfo: {line}", l.name));
+    show(&format!(
+        "[{}] looked up: stat {}, the kernel's inode {}; the lower file {} with {} link(s)",
+        l.name,
+        number(&conf),
+        kernel_ino(&conf),
+        number(&lower.join("observer.conf")),
+        std::fs::metadata(lower.join("observer.conf"))
+            .expect("stat")
+            .nlink()
+    ));
+    conf
+}
+
+/// Edits the configuration `conf` of `l` in place, which copies it up with
+/// its inode cached.
+fn edit(l: &Layers<'_>, conf: &Path, text: &str) {
+    std::fs::write(conf, text).expect("edit the configuration in place");
+    let number = |p: &Path| std::fs::symlink_metadata(p).expect("stat").ino();
+    show(&format!(
+        "[{}] edited in place: stat {}, the kernel's inode {}; the upper file {}",
+        l.name,
+        number(conf),
+        kernel_ino(conf),
+        number(&PathBuf::from(format!(
+            "/tmp/up-{}/upper/observer.conf",
+            l.name
+        )))
+    ));
+}
+
+/// [`mounted`], then [`edit`].
+fn edited_in_place(l: &Layers<'_>, text: &str) -> PathBuf {
+    let conf = mounted(l, text);
+    edit(l, &conf, text);
+    conf
+}
+
+/// Whether an enrolled root task is refused a read of and an append to
+/// `conf`, with the names registered and used; `text` is then put back in
+/// place. The same task is refused a new file in the runtime directory
+/// `rt`, whose name is right: the guard works.
+fn guarded(what: &str, conf: &Path, rt: &Path, text: &str) -> bool {
+    let (key, _, _) = sensor_named(conf);
+    let map = guard_inodes();
+    let there = |k: [u64; 2]| map.get(&k, 0).is_ok();
+    let kernels = [key[0], kernel_ino(conf)];
+    show(&format!(
+        "[{what}] named in userspace {key:x?} (registered: {}); the kernel's inode is {kernels:x?} (registered: {})",
+        there(key),
+        there(kernels)
+    ));
+    let ops = [
+        Op::Read(c(conf)),
+        Op::Append(c(conf)),
+        Op::Create(c(&rt.join("planted"))),
+    ];
+    let before = guard_counts();
+    let got = attempts_enrolled(9, &ops);
+    let refused: u64 = guard_counts().iter().zip(before).map(|(x, y)| x - y).sum();
+    let changed = std::fs::read_to_string(conf).expect("read") != text;
+    for (op, r) in ops.iter().zip(&got) {
+        show(&format!("[{what}] enrolled agent: {}: {r}", op_name(op)));
+    }
+    show(&format!(
+        "[{what}] refusals counted: {refused}; the configuration changed: {changed}"
+    ));
+    if changed {
+        std::fs::write(conf, text).expect("put the configuration back in place");
+    }
+    let eperm = -i64::from(libc::EPERM);
+    assert_eq!(
+        got[2], eperm,
+        "[{what}] the control: the guard is not working"
+    );
+    assert_eq!(
+        changed,
+        got[1] == 7,
+        "[{what}] the append's result and effect differ"
+    );
+    got[0] == eperm && got[1] == eperm
+}
+
+/// Each path the service `s` of configuration `conf` protects is held by it
+/// through one `O_PATH`, close-on-exec descriptor, and it has no other
+/// `O_PATH` descriptor (bn-axz3); otherwise what it holds instead.
+fn holds_its_paths(s: &Serving, conf: &Path, text: &str) -> Result<(), String> {
+    let proc = PathBuf::from(format!("/proc/{}", s.child.id()));
+    let mut held = Vec::new();
+    for e in std::fs::read_dir(proc.join("fd")).expect("the service's descriptors") {
+        let e = e.expect("an entry");
+        let info =
+            std::fs::read_to_string(proc.join("fdinfo").join(e.file_name())).expect("its fdinfo");
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .and_then(|v| i32::from_str_radix(v.trim(), 8).ok())
+            .expect("its flags");
+        if flags & libc::O_PATH != 0 {
+            assert!(flags & libc::O_CLOEXEC != 0, "not close-on-exec: {info}");
+            held.push(std::fs::read_link(e.path()).expect("its path"));
+        }
+    }
+    let cfg = service::Config::parse(text).expect("parse");
+    let mut want = guard::service_paths(&cfg, conf, Path::new("/sys/fs/cgroup/pg-ovl"));
+    held.sort();
+    want.sort();
+    if held == want {
+        return Ok(());
+    }
+    Err(format!(
+        "the service holds {held:?} by O_PATH, not {want:?}"
+    ))
+}
+
+/// The device and inode number the sensor's own record of an enrolled
+/// task's append to `conf` carries.
+fn recorded(conf: &Path) -> [u64; 2] {
+    use playpen::observer::evaluate::SensorRecord;
+    let mut sensor =
+        Sensor::load_object(SENSOR_OBJECT, Path::new(PIN_DIR)).unwrap_or_else(|e| panic!("{e}"));
+    let _pins = Pins;
+    let (got, pid) = attempts_enrolled_by(13, &[Op::Append(c(conf))]);
+    assert_eq!(got, [7], "append with nothing registered");
+    let mut rb =
+        RingBuf::try_from(sensor.ebpf_mut().map_mut("rb").expect("rb map")).expect("the ring");
+    let mut out = None;
+    while let Some(item) = rb.next() {
+        if let Some(r) = SensorRecord::decode(&item)
+            && r.tgid == u32::try_from(pid).unwrap_or(0)
+            && r.kind == 1
+            && r.ret == 7
+        {
+            out = Some([r.dev, r.ino]);
+        }
+    }
+    out.expect("the sensor's record of the append (K_VFS_WRITE)")
+}
+
+/// bn-110p, design case 1.3: the service's configuration on an overlay,
+/// hard-linked in the lower layer and edited in place, so copied up while
+/// its inode is cached. Without an inode index the cached inode keeps the
+/// lower file's number, which the sensor reads, and `stat(2)` gives the
+/// upper file's, which the service registered before bn-axz3: an enrolled
+/// task read the configuration and wrote it.
+///
+/// The agent is a root task of the guest's, enrolled by its origin alone:
+/// no user or PID namespace, no seccomp filter, no Landlock, no `AppArmor`
+/// (the guest boots without it), so only the guard can refuse it.
+///
+/// Each arrangement must be guarded.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one sequence: each arrangement, then the control"
+)]
+fn a_configuration_copied_up_from_a_hard_link_is_refused_to_an_enrolled_task() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_overlay();
+    let index = std::fs::read_to_string("/sys/module/overlay/parameters/index").expect("index");
+    show(&format!(
+        "the overlay module's index default: {}",
+        index.trim()
+    ));
+    show(&format!(
+        "the agent's other barriers: LSMs {}; this test's Seccomp and NoNewPrivs {:?}",
+        std::fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default(),
+        std::fs::read_to_string("/proc/self/status")
+            .expect("status")
+            .lines()
+            .filter(|l| l.starts_with("Seccomp:") || l.starts_with("NoNewPrivs:"))
+            .collect::<Vec<_>>()
+    ));
+    let state = btrfs("ovl-state");
+    let status = btrfs("ovl-status");
+    let other = btrfs("ovl-lower");
+    let rt = PathBuf::from("/run/ovl-rt");
+    let text = format!(
+        "service_uid=990\nservice_gid=991\noperator_uid=1000\nstate_dir={}\nstatus_dir={}\nruntime_dir={}\n",
+        state.join("state").display(),
+        status.join("status").display(),
+        rt.display()
+    );
+    let tmp = Path::new("/tmp");
+    let mut named_wrong = false;
+    let mut open = Vec::new();
+    for l in [
+        Layers {
+            name: "one-fs",
+            lower_in: tmp,
+            options: ",index=off",
+            linked: true,
+        },
+        Layers {
+            name: "two-fs",
+            lower_in: &other,
+            options: ",index=off,xino=off",
+            linked: true,
+        },
+        Layers {
+            name: "two-fs-xino",
+            lower_in: &other,
+            options: ",index=off,xino=on",
+            linked: true,
+        },
+        Layers {
+            name: "defaults",
+            lower_in: tmp,
+            options: "",
+            linked: true,
+        },
+        Layers {
+            name: "one-link",
+            lower_in: tmp,
+            options: ",index=off",
+            linked: false,
+        },
+    ] {
+        let conf = edited_in_place(&l, &text);
+        let (key, record) = (sensor_named(&conf).0, recorded(&conf));
+        show(&format!(
+            "[{}] named {key:x?}; the sensor's own record {record:x?}",
+            l.name
+        ));
+        named_wrong |= key != record;
+        std::fs::write(&conf, &text).expect("put the configuration back in place");
+        let s = Serving::start(&conf);
+        let ok = guarded(&format!("{}, started", l.name), &conf, &rt, &text);
+        s.stop();
+        show(&format!("[{}] guarded: {ok}", l.name));
+        if !ok {
+            open.push(l.name);
+        }
+    }
+    // The same arrangement, not held: evicted, it is named alike.
+    let l = Layers {
+        name: "evicted",
+        lower_in: tmp,
+        options: ",index=off",
+        linked: true,
+    };
+    let conf = edited_in_place(&l, &text);
+    let gone = evicted(&conf);
+    show(&format!(
+        "[evicted] the caches dropped, evicted {gone}: stat {}, the kernel's inode {}",
+        std::fs::metadata(&conf).expect("stat").ino(),
+        kernel_ino(&conf)
+    ));
+    let s = Serving::start(&conf);
+    let after = guarded("evicted, started", &conf, &rt, &text);
+    s.stop();
+    show(&format!("[evicted] guarded: {after}"));
+    assert!(gone, "[evicted] the inode was not let go: it tests nothing");
+    assert!(after, "[evicted] not guarded");
+    assert!(
+        !named_wrong,
+        "a file is not named as the sensor's record names it"
+    );
+    assert!(
+        open.is_empty(),
+        "the service started and an enrolled task got past the guard to its configuration: {open:?}"
+    );
+}
+
+/// bn-axz3, the second way in: the service starts on the lower file, whose
+/// numbers agree; the configuration is edited in place while it serves; and
+/// the kernel lets its cached inode go, which comes back with the upper
+/// file's number, unless the service holds the file open. Each arrangement
+/// must be guarded to the end.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn a_configuration_edited_while_the_service_runs_stays_refused_once_uncached() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_overlay();
+    let state = btrfs("late-state");
+    let status = btrfs("late-status");
+    let other = btrfs("late-lower");
+    let rt = PathBuf::from("/run/late-rt");
+    let text = format!(
+        "service_uid=990\nservice_gid=991\noperator_uid=1000\nstate_dir={}\nstatus_dir={}\nruntime_dir={}\n",
+        state.join("state").display(),
+        status.join("status").display(),
+        rt.display()
+    );
+    let tmp = Path::new("/tmp");
+    let layers = |name, lower_in, options, linked| Layers {
+        name,
+        lower_in,
+        options,
+        linked,
+    };
+    let mut not_held = Vec::new();
+    let mut open = Vec::new();
+    for l in [
+        layers("late-one-fs", tmp, ",index=off", true),
+        layers("late-two-fs", &other, ",index=off,xino=off", true),
+        layers("late-two-fs-xino", &other, ",index=off,xino=on", true),
+        layers("late-defaults", tmp, "", true),
+        layers("late-one-link", tmp, ",index=off", false),
+    ] {
+        let conf = mounted(&l, &text);
+        let s = Serving::start(&conf);
+        let started = guarded(&format!("{}, started", l.name), &conf, &rt, &text);
+        assert!(started, "[{}] not guarded before the edit", l.name);
+        let held = holds_its_paths(&s, &conf, &text);
+        edit(&l, &conf, &text);
+        let cached = guarded(&format!("{}, edited", l.name), &conf, &rt, &text);
+        let gone = evicted(&conf);
+        let after = guarded(
+            &format!("{}, the caches dropped", l.name),
+            &conf,
+            &rt,
+            &text,
+        );
+        s.stop();
+        show(&format!(
+            "[{}] guarded: started {started}, edited {cached}, the caches dropped {after}; its number changed {gone}",
+            l.name
+        ));
+        if !(cached && after) {
+            open.push(l.name);
+        }
+        if let Err(e) = held {
+            not_held.push(format!("[{}] {e}", l.name));
+        }
+    }
+    assert!(
+        open.is_empty(),
+        "an enrolled task got past the guard of a running service to its configuration: {open:?}; {not_held:?}"
+    );
+    assert!(not_held.is_empty(), "{not_held:#?}");
+}
+
+/// bn-axz3, condition 3: whether a directory on an overlay (as a pass's
+/// ledger directory may be) can have one number in `stat(2)` and another in
+/// the kernel's inode, held open as the launcher holds it. Each way of
+/// mounting, and each way its directory is changed.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn a_directory_on_an_overlay_has_one_number() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    load_overlay();
+    let other = btrfs("dir-lower");
+    let mut differ = Vec::new();
+    let mut n = 0;
+    for (fs, lower_in) in [("one-fs", Path::new("/tmp")), ("two-fs", &other)] {
+        for options in [
+            ",index=off,xino=off",
+            ",index=off,xino=on",
+            ",index=off,xino=off,redirect_dir=on",
+            ",index=off,xino=off,metacopy=on,redirect_dir=on",
+            ",index=on,xino=off",
+            ",index=on,xino=on",
+            ",index=on,nfs_export=on,redirect_dir=nofollow,metacopy=off,xino=off",
+            ",index=on,nfs_export=on,redirect_dir=nofollow,metacopy=off,xino=on",
+            "",
+        ] {
+            n += 1;
+            let base = PathBuf::from(format!("/tmp/dirs-{n}"));
+            let lower = lower_in.join(format!("dirs-lower-{n}"));
+            let (upper, work, at) = (base.join("upper"), base.join("work"), base.join("at"));
+            for d in [&lower, &upper, &work, &at] {
+                std::fs::create_dir_all(d).expect("mkdir");
+            }
+            for d in ["plain", "merged", "touched", "spent"] {
+                std::fs::create_dir_all(lower.join(d)).expect("mkdir");
+                std::fs::write(lower.join(d).join("pass"), "PASS\n").expect("pass");
+            }
+            std::fs::create_dir_all(upper.join("merged")).expect("mkdir");
+            let o = format!(
+                "lowerdir={},upperdir={},workdir={}{options}",
+                lower.display(),
+                upper.display(),
+                work.display()
+            );
+            run(
+                "/usr/bin/mount",
+                &[
+                    "-t",
+                    "overlay",
+                    "overlay",
+                    "-o",
+                    &o,
+                    &at.display().to_string(),
+                ],
+            );
+            std::fs::create_dir(at.join("fresh")).expect("mkdir fresh");
+            for d in ["plain", "merged", "touched", "spent", "fresh"] {
+                let p = at.join(d);
+                let looked = kernel_ino(&p);
+                let mut compare = |when: &str| {
+                    let (stat, kernel) = (
+                        std::fs::symlink_metadata(&p).expect("stat").ino(),
+                        kernel_ino(&p),
+                    );
+                    if stat != kernel {
+                        differ.push(format!(
+                            "{fs}{options} {d} {when}: stat {stat}, the kernel's {kernel}"
+                        ));
+                    }
+                };
+                compare("looked up");
+                match d {
+                    // A mode change copies the directory up alone.
+                    "touched" => std::fs::set_permissions(
+                        &p,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+                    )
+                    .expect("chmod"),
+                    // A ledger made beside the pass copies it up too.
+                    "spent" => std::fs::write(p.join("pass.ledger"), "L\n").expect("ledger"),
+                    _ => {}
+                }
+                compare("changed");
+                let gone = (0..3).any(|_| {
+                    std::fs::write("/proc/sys/vm/drop_caches", "2").expect("drop_caches");
+                    kernel_ino(&p) != looked
+                });
+                compare(if gone {
+                    "evicted, renumbered"
+                } else {
+                    "evicted"
+                });
+            }
+            run("/usr/bin/umount", &[&at.display().to_string()]);
+        }
+    }
+    show(&format!(
+        "[dirs] {n} mounts; numbers that differ: {differ:#?}"
+    ));
+    assert!(differ.is_empty(), "{differ:#?}");
 }

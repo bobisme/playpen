@@ -3461,6 +3461,136 @@ fn a_memfd_is_named_by_its_st_dev_and_a_pipe_is_refused() {
     assert!(e.to_string().contains("mountinfo"), "{e}");
 }
 
+/// bn-axz3: the inode number of a name is `fdinfo`'s `ino:` line, and an
+/// `fdinfo` without one (before Linux 5.14) gives none.
+#[test]
+fn the_kernels_inode_number_is_fdinfos_and_nothing_stands_in_for_it() {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let info = "pos:\t0\nflags:\t012100000\nmnt_id:\t31\nino:\t9223372036854776082\n";
+    assert_eq!(kernel_ino(info).expect("a line"), 9_223_372_036_854_776_082);
+    let before = "pos:\t0\nflags:\t012100000\nmnt_id:\t31\n";
+    let dir = tmpdir("kernel-ino");
+    let path = dir.join("f");
+    std::fs::write(&path, "").expect("write");
+    let f = File::open(&path).expect("open");
+    let m = f.metadata().expect("fstat");
+    // The test's filesystem gives one number for both.
+    assert_eq!(sensor_name(f.as_fd()).expect("the name").ino, m.ino());
+    // The name takes the line's number, and without the line there is none.
+    let by = |text: &str| sensor_name_by(f.as_fd(), || Ok(text.to_owned()));
+    assert_eq!(by(info).expect("the name").ino, 9_223_372_036_854_776_082);
+    for none in [before, "ino:\t\n", ""] {
+        let e = by(none).expect_err("a name without the kernel's number");
+        assert!(e.to_string().contains("needs Linux 5.14 or later"), "{e}");
+    }
+    // A directory that is no procfs, though it answers with a line; and a
+    // directory of procfs that is not its root.
+    let fake = dir.join("proc");
+    let at = fake.join("thread-self/fdinfo");
+    std::fs::create_dir_all(&at).expect("mkdir");
+    let n = std::os::fd::AsRawFd::as_raw_fd(&f);
+    std::fs::write(at.join(n.to_string()), "ino:\t7\n").expect("the fake fdinfo");
+    for not in [fake.as_path(), Path::new("/proc/sys")] {
+        let e = fdinfo_in(not, f.as_fd()).expect_err("no procfs root");
+        assert!(e.to_string().contains("is not the root of a procfs"), "{e}");
+    }
+    let e = fdinfo_in(&dir.join("none"), f.as_fd()).expect_err("no /proc");
+    assert!(e.to_string().contains("cannot be read from"), "{e}");
+}
+
+/// bn-axz3: with the procfs of a PID namespace this process is not in at
+/// `/proc`, a file is not named: its number is not read from another
+/// process's descriptor of that number, nor taken from `stat(2)`. The
+/// process that is in it names the same file there; and, once a directory
+/// is mounted over its `fdinfo`, no longer: a number written there is not
+/// taken (independent review F5).
+#[test]
+fn a_procfs_of_another_pid_namespace_names_no_file() {
+    use std::os::fd::AsFd as _;
+    let dir = File::open("/sys/fs/cgroup").expect("open /sys/fs/cgroup");
+    let here = sensor_name(dir.as_fd()).expect("named here");
+    // What is mounted over the inner process's fdinfo: a number for `dir`.
+    let fake = tmpdir("over-fdinfo");
+    let n = std::os::fd::AsRawFd::as_raw_fd(&dir);
+    std::fs::write(fake.join(n.to_string()), "ino:\t7\n").expect("the false fdinfo");
+    let over = std::ffi::CString::new(fake.as_os_str().as_encoded_bytes()).expect("a path");
+    let (r, w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC).expect("pipe");
+    let said = |who: &str, dir: &File| match sensor_name(dir.as_fd()) {
+        Ok(n) => format!("{who} ok {} {}\n", n.dev, n.ino),
+        Err(e) => format!("{who} err {e}\n"),
+    };
+    // SAFETY: the child and its child make system calls, write their lines
+    // and _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        drop(r);
+        let mut w = File::from(w);
+        let mut say = |l: &str| {
+            let _ = io::Write::write_all(&mut w, l.as_bytes());
+        };
+        // SAFETY: unshare, fork, mount and waitpid with live arguments; each
+        // process ends with _exit.
+        unsafe {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID) != 0 {
+                say(&format!("unshare {}\n", io::Error::last_os_error()));
+                libc::_exit(0);
+            }
+            let inner = libc::fork();
+            if inner == 0 {
+                let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+                if libc::mount(
+                    c"proc".as_ptr(),
+                    c"/proc".as_ptr(),
+                    c"proc".as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    say(&format!("mount {}\n", io::Error::last_os_error()));
+                } else {
+                    say(&said("inside", &dir));
+                    if libc::mount(
+                        over.as_ptr(),
+                        c"/proc/thread-self/fdinfo".as_ptr(),
+                        std::ptr::null(),
+                        libc::MS_BIND,
+                        std::ptr::null(),
+                    ) != 0
+                    {
+                        say(&format!("bind {}\n", io::Error::last_os_error()));
+                    } else {
+                        say(&said("covered", &dir));
+                    }
+                }
+                libc::_exit(0);
+            }
+            libc::waitpid(inner, std::ptr::null_mut(), 0);
+        }
+        say(&said("outside", &dir));
+        // SAFETY: end the forked child without running the parent's exits.
+        unsafe { libc::_exit(0) };
+    }
+    drop(w);
+    let mut text = String::new();
+    let _ = io::Read::read_to_string(&mut File::from(r), &mut text);
+    // SAFETY: our own child.
+    unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "the case tests nothing: {text}");
+    assert_eq!(lines[0], format!("inside ok {} {}", here.dev, here.ino));
+    assert!(
+        lines[1].starts_with("covered err ") && lines[1].contains("something is mounted over it"),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with("outside err ")
+            && lines[2].contains("it is the procfs of another PID namespace"),
+        "{text}"
+    );
+}
+
 /// bn-1q17, independent review F2: the filesystems whose `st_dev` a file
 /// missing from mountinfo is named by. btrfs and overlayfs give `stat(2)` a
 /// device that is not the superblock's, so naming by it fails open in

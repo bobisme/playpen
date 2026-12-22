@@ -24,7 +24,11 @@
 //! The protected inodes are in the `guard_inodes` map, keyed by the
 //! device of the filesystem's superblock, as the sensor names it, and the
 //! inode number ([`sensor_name`]; not `st_dev`, which on btrfs is the
-//! subvolume's own device, bn-1q17). The service
+//! subvolume's own device, bn-1q17), and the number is the kernel's
+//! inode's, which may not be `stat(2)`'s and can change once the inode is
+//! let go, so each registered file is held open ([`Protected`]; bn-axz3).
+//! A file put in a registered one's place (by a rename) is not protected
+//! until the service starts again. The service
 //! registers its own at start, before any run is enrolled
 //! ([`protect_service`]): its configuration file, its state, journal,
 //! probe, reports, status and runtime directories, the pin directory and
@@ -306,9 +310,19 @@ pub enum What {
     Dir = 2,
 }
 
-/// One registered inode.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One registered inode, held open: the entry names it only while this
+/// value lives (bn-axz3).
+///
+/// On an overlay the kernel may let an inode nothing holds go, and give
+/// the file another number when it is next looked up; the entry would then
+/// match nothing, and the guard refuse nothing. Held, its number is also
+/// given to no other file.
+#[derive(Debug)]
+#[must_use = "the guard protects the file only while this holds it open"]
 pub struct Protected {
+    /// The inode, open with `O_PATH`: it can be neither read nor written
+    /// through this. Close-on-exec.
+    _held: std::os::fd::OwnedFd,
     /// The path it was registered by.
     pub path: PathBuf,
     /// Its superblock's device, as the sensor names it ([`sensor_name`]).
@@ -358,6 +372,9 @@ fn guard_inodes(sensor: &mut Sensor) -> Result<HashMap<&mut MapData, [u64; 2], u
 /// closed; plan 14.30, 14.36). Otherwise a btrfs file is named by its
 /// subvolume's device, and the key names that one inode (bn-3ckf).
 ///
+/// What it returns holds the file: keep it for as long as the file is to be
+/// protected.
+///
 /// # Errors
 ///
 /// When `path` cannot be read, is neither a regular file nor a directory,
@@ -385,6 +402,7 @@ pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError
     };
     let name = sensor_name(f.as_fd()).map_err(|e| fail(&e))?;
     let p = Protected {
+        _held: f.into(),
         path: path.to_owned(),
         dev: name.dev,
         ino: name.ino,
@@ -433,7 +451,9 @@ impl Registry {
     }
 
     /// Registers the directory open at `dir` ([`What::Dir`]): itself and
-    /// everything below it. Returns its device and inode.
+    /// everything below it. Returns its device and inode, which name it
+    /// while the caller keeps `dir` open: the service does until it removes
+    /// the entry (bn-axz3).
     ///
     /// # Errors
     ///
@@ -443,7 +463,7 @@ impl Registry {
         if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
             return Err(GuardError("not a directory".to_owned()));
         }
-        let name = sensor_name(dir).map_err(|e| GuardError(format!("its device: {e}")))?;
+        let name = sensor_name(dir).map_err(|e| GuardError(format!("its name: {e}")))?;
         self.map
             .insert(&[name.dev, name.ino], &(What::Dir as u32), 0)
             .map_err(|e| GuardError(format!("register: {e}")))?;
@@ -525,7 +545,7 @@ pub fn service_paths(cfg: &Config, config: &Path, cgroup: &Path) -> Vec<PathBuf>
 
 /// Registers the service's own inodes ([`service_paths`], in the cgroup
 /// [`own_cgroup`] names). The service calls it after the sensor's load,
-/// before any run is enrolled.
+/// before any run is enrolled, and keeps what it returns until it exits.
 ///
 /// # Errors
 ///

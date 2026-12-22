@@ -1253,6 +1253,43 @@ sudo systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/playpen-observer.conf
 A damaged record is written again from the state directory with the
 first command.
 
+Restart the service after any change of `/etc/playpen/observer.conf`. Its
+guard, which keeps a run's command from the service's files, protects the
+file that was there when the service started. An editor that saves by
+renaming a new file over the old one, as many do, leaves the new file
+unguarded until the restart. A restart ends every observed run.
+
+No release has the following fault: v0.2.1 and every earlier release have
+no observer service, and the first release that has one has the fix. A
+service built from a commit before this fix may not guard `observer.conf`
+when the file is on an overlay mounted with the inode index off, came with
+the image and was edited in place. Such a build also reports 0.2.1, so
+`--version` does not tell them apart. In the checkout, at the commit it was
+built from, this prints the fix if the build has it, and nothing if not:
+
+```sh
+git log --oneline --grep='(bn-axz3)'
+```
+
+This shows the mount that holds the file, which may be the root filesystem
+(`-u` because findmnt otherwise cuts long options short without saying so,
+and `index=` comes late in them):
+
+```sh
+findmnt -u -T /etc/playpen/observer.conf
+```
+
+If its type is `overlay`, look for `index=` in its options. With none, the
+overlay module's default applies: `N` in
+`/sys/module/overlay/parameters/index` is off. A restart alone does not
+help. Until you upgrade, write the file anew, then restart:
+
+```sh
+sudo cp /etc/playpen/observer.conf /etc/playpen/observer.conf.new
+sudo mv /etc/playpen/observer.conf.new /etc/playpen/observer.conf
+sudo systemctl restart playpen-observer
+```
+
 To upgrade it, install the new binary, then run the same `observer install`
 again. The running service stops admitting runs at once and ends its
 open runs, as it ends a run at a violation; the new binary then starts.
