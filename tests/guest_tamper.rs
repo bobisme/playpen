@@ -344,11 +344,19 @@ fn planted_service(args: &[String]) -> ! {
         ),
         _ => usage(),
     };
+    // The service's start checks that its guard refuses (bn-110p); this
+    // one's refuses nothing on purpose.
+    let check = if args[1] == "noguard" {
+        guard::RefusalCheck::Skipped
+    } else {
+        guard::RefusalCheck::Made
+    };
     std::process::exit(playpen::observer::service::serve_planted_sensor(
         Path::new(config),
         &rules,
         Procedure::SERVICE,
         object,
+        check,
     ));
 }
 

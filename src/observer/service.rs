@@ -55,18 +55,25 @@
 //! The probe directory is emptied at each start, so it holds the last
 //! start's probe only, apart from the run journals.
 //!
+//! Before its writes the same child attempts a use of each of the service's
+//! protected paths, through descriptors root opened before the drop, and
+//! the service becomes ready only when the guard refused every one
+//! ([`super::guard::RefusalCheck`]; bn-110p): an entry the sensor does not
+//! match would otherwise leave a path open to a run with nothing said.
+//!
 //! Admission follows [`super::admission::Rules::SERVICE`]; neither the
 //! configuration nor the command line nor the environment changes it.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::admission::{Admission, Listeners, Observing, Rules, Turn};
 use super::collect::{self, CollectError, Collector, Live, Role, SensorRecord};
+use super::guard::RefusalCheck;
 use super::journal::{self, Journals, Kind, RunId};
 use super::load::{PIN_DIR, Sensor};
 use super::origin::Origins;
@@ -1036,14 +1043,84 @@ fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     Ok(unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) })
 }
 
+/// What the probe's workload found of the service's protected paths, one
+/// slot an attempt, in memory it shares with the service: an enrolled task's
+/// write to a pipe or a file would itself be the guard's to judge.
+struct Outcomes {
+    at: std::ptr::NonNull<std::sync::atomic::AtomicI32>,
+    slots: usize,
+    bytes: std::num::NonZeroUsize,
+}
+
+impl Outcomes {
+    /// `slots` outcomes, none made.
+    fn new(slots: usize) -> Result<Self, String> {
+        use nix::sys::mman::{MapFlags, ProtFlags, mmap_anonymous};
+        let bytes = std::num::NonZeroUsize::new(slots.max(1) * size_of::<i32>())
+            .ok_or("no outcomes to map")?;
+        // SAFETY: a new anonymous mapping, at an address the kernel picks.
+        let at = unsafe {
+            mmap_anonymous(
+                None,
+                bytes,
+                ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+                MapFlags::MAP_SHARED,
+            )
+        }
+        .map_err(|e| format!("map the probe's outcomes: {e}"))?;
+        let o = Self {
+            at: at.cast(),
+            slots,
+            bytes,
+        };
+        for s in o.all() {
+            s.store(super::guard::NOT_MADE, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(o)
+    }
+
+    const fn all(&self) -> &[std::sync::atomic::AtomicI32] {
+        // SAFETY: the mapping is page-aligned, at least `slots` zeroed
+        // integers long, lives as long as `self`, and is only ever used
+        // through atomics, by this process and its child.
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.slots) }
+    }
+
+    fn read(&self) -> Vec<i32> {
+        self.all()
+            .iter()
+            .map(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+            .collect()
+    }
+}
+
+impl Drop for Outcomes {
+    fn drop(&mut self) {
+        // SAFETY: the mapping made in `new`, unmapped once.
+        let _ = unsafe { nix::sys::mman::munmap(self.at.cast(), self.bytes.get()) };
+    }
+}
+
 /// Forks the probe's workload: it waits, without reading, until its go
-/// pipe is readable, makes [`PROBE_WRITES`] one-byte writes to `file` and
-/// exits 0 (1 when a write fails, 2 when the go pipe closed without a
-/// byte).
-fn fork_probe(file: &File) -> Result<Child, String> {
+/// pipe is readable, attempts each of `attempts`
+/// ([`super::guard::attempt`]) and stores its outcome in `out`, makes
+/// [`PROBE_WRITES`] one-byte writes to `file` and exits 0 (1 when a write
+/// fails, 2 when the go pipe closed without a byte).
+///
+/// First of all it closes its copies of the go pipe's write end, without
+/// which it would wait for ever when the service ended before the go byte,
+/// and of `held`, the service's protected files (bn-axz3), which would keep
+/// their filesystems busy.
+fn fork_probe(
+    file: &File,
+    held: &[RawFd],
+    attempts: &[(RawFd, super::guard::What)],
+    out: &Outcomes,
+) -> Result<Child, String> {
     let (go_r, go_w) = pipe()?;
     let fd = file.as_raw_fd();
     let r = go_r.as_raw_fd();
+    let w = go_w.as_raw_fd();
     // SAFETY: the process has one thread (the drop checked), so the child
     // may run ordinary code; it ends with _exit.
     let pid = unsafe { libc::fork() };
@@ -1051,6 +1128,11 @@ fn fork_probe(file: &File) -> Result<Child, String> {
         return Err(format!("fork: {}", io::Error::last_os_error()));
     }
     if pid == 0 {
+        for &fd in std::iter::once(&w).chain(held) {
+            // SAFETY: the child's own copies, which it uses no more; it
+            // ends with _exit, so nothing closes them again.
+            unsafe { libc::close(fd) };
+        }
         let mut p = libc::pollfd {
             fd: r,
             events: libc::POLLIN,
@@ -1061,6 +1143,12 @@ fn fork_probe(file: &File) -> Result<Child, String> {
         if n != 1 || p.revents & libc::POLLIN == 0 {
             // SAFETY: ends the child.
             unsafe { libc::_exit(2) };
+        }
+        for (&(fd, what), slot) in attempts.iter().zip(out.all()) {
+            slot.store(
+                super::guard::attempt(fd, what),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
         for _ in 0..PROBE_WRITES {
             // SAFETY: writing one byte from a live array.
@@ -1125,13 +1213,48 @@ pub struct Probe {
     pub writes: u64,
 }
 
+/// Releases the probe's workload `child`, waits for it to exit, and says
+/// whether the guard refused it each of `checks`, whose outcomes are `out`.
+///
+/// The guard's count is read just before and after: admission has not
+/// opened, so no other task is enrolled, and only the workload moves it.
+fn release(
+    c: &mut Collector,
+    src: &mut Live<'_>,
+    sensor: &Sensor,
+    child: &mut Child,
+    (checks, out): (&super::guard::Checks, &Outcomes),
+) -> Result<(), String> {
+    let count = || {
+        super::guard::file_permission_refusals(sensor)
+            .map_err(|e| format!("cannot check that the guard refuses a run the service's own files: its count: {e}. The service does not start"))
+    };
+    let before = if checks.len() > 0 { count()? } else { 0 };
+    if nix::unistd::write(&child.go, b"g") != Ok(1) {
+        return Err("cannot release the probe's workload".to_owned());
+    }
+    let status = wait_exit(c, src, child, Duration::from_secs(10))?;
+    // Status 1, a write failed, comes after the attempts: they are judged
+    // first, since an entry that is wrong can be why.
+    if checks.len() > 0 && matches!(status, 0 | 1) {
+        checks.verdict(&out.read(), count()?.saturating_sub(before))?;
+    }
+    if status != 0 {
+        return Err(format!("the probe's workload exited with status {status}"));
+    }
+    Ok(())
+}
+
 /// Runs the probe (see the module documentation) through `origins` and
-/// `src`, as the service UID.
+/// `src`, as the service UID: its workload holds none of `held` and is
+/// refused each of `checks`.
 fn probe(
     cfg: &Config,
     sensor: &Sensor,
     origins: &Origins,
     src: &mut Live<'_>,
+    held: &[super::guard::Protected],
+    mut checks: super::guard::Checks,
 ) -> Result<Probe, String> {
     let dir = cfg.probe_dir();
     clear_probe(&dir)?;
@@ -1167,8 +1290,11 @@ fn probe(
     // inherits, inside the guard's protected probe directory.
     let _allowed = super::guard::allow(sensor, &target, PROBE_SLOT)
         .map_err(|e| format!("allow the probe its target: {e}"))?;
-    let mut child = fork_probe(&target)?;
+    let held: Vec<RawFd> = held.iter().map(super::guard::Protected::raw).collect();
+    let out = Outcomes::new(checks.len())?;
+    let mut child = fork_probe(&target, &held, &checks.raw(), &out)?;
     drop(target);
+    checks.close();
     let enrolled = origins
         .enroll(PROBE_SLOT, child.pidfd.as_fd())
         .map_err(|e| format!("enroll the probe: {e}"))?;
@@ -1182,13 +1308,7 @@ fn probe(
         Instant::now(),
     )
     .map_err(|e| format!("register the probe: {e}"))?;
-    if nix::unistd::write(&child.go, b"g") != Ok(1) {
-        return Err("cannot release the probe's workload".to_owned());
-    }
-    let status = wait_exit(&mut c, src, &mut child, Duration::from_secs(10))?;
-    if status != 0 {
-        return Err(format!("the probe's workload exited with status {status}"));
-    }
+    release(&mut c, src, sensor, &mut child, (&checks, &out))?;
     drop(child);
     c.end(PROBE_SLOT)
         .map_err(|e| format!("end the probe: {e}"))?;
@@ -1243,8 +1363,7 @@ fn probe(
 /// but said; bn-1q17, review th-fhwzk1 of cr-3okm7o; bn-3ckf). The caller
 /// keeps what it returns until the service exits: the guard protects each
 /// path only while it is held ([`super::guard::Protected`]; bn-axz3). The
-/// probe's child inherits the descriptors, as it does every other: they are
-/// `O_PATH`, and what it opened through one the guard would refuse it.
+/// probe's child closes its copies ([`fork_probe`]).
 fn protect(
     sensor: &mut Sensor,
     cfg: &Config,
@@ -1262,17 +1381,31 @@ fn protect(
     Ok(protected)
 }
 
-/// Loads the sensor `object` and registers the service's paths with its
-/// guard ([`protect`]); the pins are removed again when that fails.
+/// The loaded sensor, the protected files the service holds, and what the
+/// probe checks of them.
+type Guarded = (Sensor, Vec<super::guard::Protected>, super::guard::Checks);
+
+/// Loads the sensor `object`, registers the service's paths with its guard
+/// ([`protect`]) and opens each for the probe's `check`, while root can; the
+/// pins are removed again when that fails.
 fn load_guarded(
     object: &[u8],
     cfg: &Config,
     config: &Path,
-) -> Result<(Sensor, Vec<super::guard::Protected>), ServeError> {
+    check: RefusalCheck,
+) -> Result<Guarded, ServeError> {
+    use super::guard::Checks;
     let mut sensor =
         Sensor::load_object(object, Path::new(PIN_DIR)).map_err(|e| failed(e.to_string()))?;
-    match protect(&mut sensor, cfg, config) {
-        Ok(held) => Ok((sensor, held)),
+    let guarded = protect(&mut sensor, cfg, config).and_then(|held| {
+        let checks = match check {
+            RefusalCheck::Made => Checks::open(&held)?,
+            RefusalCheck::Skipped => Checks::none(),
+        };
+        Ok((held, checks))
+    });
+    match guarded {
+        Ok((held, checks)) => Ok((sensor, held, checks)),
         Err(e) => {
             drop(sensor);
             super::load::remove_pins(Path::new(PIN_DIR));
@@ -1627,7 +1760,13 @@ pub fn serve_with(config: &Path, rules: &Rules) -> i32 {
 /// services (S09's, and bn-3aka's stop that does not respond).
 #[must_use]
 pub fn serve_planted(config: &Path, rules: &Rules, procedure: Procedure) -> i32 {
-    serve_planted_sensor(config, rules, procedure, super::load::SENSOR_OBJECT)
+    serve_planted_sensor(
+        config,
+        rules,
+        procedure,
+        super::load::SENSOR_OBJECT,
+        RefusalCheck::Made,
+    )
 }
 
 /// [`serve_planted`] with the sensor object `object`.
@@ -1635,15 +1774,18 @@ pub fn serve_planted(config: &Path, rules: &Rules, procedure: Procedure) -> i32 
 /// It loads `object` in place of [`super::load::SENSOR_OBJECT`], for tests
 /// whose planted service runs a test build of the sensor (bn-1wy5's, which
 /// writes no socket release). The service itself loads the released object
-/// only ([`serve`]).
+/// only ([`serve`]). `check` is [`RefusalCheck::Skipped`] only for an
+/// `object` whose guard refuses nothing (bn-110p).
+#[doc(hidden)]
 #[must_use]
 pub fn serve_planted_sensor(
     config: &Path,
     rules: &Rules,
     procedure: Procedure,
     object: &[u8],
+    check: RefusalCheck,
 ) -> i32 {
-    match run(config, rules, procedure, object, None) {
+    match run(config, rules, procedure, (object, check), None) {
         Ok(status) => status,
         Err(e) => {
             sayln!("playpen observer: {}", e.message);
@@ -1668,9 +1810,10 @@ pub fn serve_planted_hooked(
     rules: &Rules,
     procedure: Procedure,
     object: &[u8],
+    check: RefusalCheck,
     hook: HandleHook<'_>,
 ) -> i32 {
-    match run(config, rules, procedure, object, Some(hook)) {
+    match run(config, rules, procedure, (object, check), Some(hook)) {
         Ok(status) => status,
         Err(e) => {
             sayln!("playpen observer: {}", e.message);
@@ -1811,7 +1954,7 @@ fn run(
     config: &Path,
     rules: &Rules,
     procedure: Procedure,
-    object: &[u8],
+    (object, check): (&[u8], RefusalCheck),
     hook: Option<HandleHook<'_>>,
 ) -> Result<i32, ServeError> {
     if !nix::unistd::getuid().is_root() || !nix::unistd::geteuid().is_root() {
@@ -1840,8 +1983,8 @@ fn run(
     // Nothing is accepted before READY=1 (review cr-3qyvmx, th-38nm3d).
     let listeners =
         Listeners::bind(&cfg, rules).map_err(|e| failed(format!("the admission sockets: {e}")))?;
-    // `_held`: the protected files, open until the service exits (bn-axz3).
-    let (mut sensor, _held) = load_guarded(object, &cfg, config)?;
+    // `held`: the protected files, open until the service exits (bn-axz3).
+    let (mut sensor, held, checks) = load_guarded(object, &cfg, config, check)?;
     let (guard, origins, mut walker) = match handles(&mut sensor, hook) {
         Ok(t) => t,
         Err(e) => {
@@ -1874,7 +2017,7 @@ fn run(
     if !defects.is_empty() {
         return Err(failed(format!("after the drop: {}", defects.join("; "))));
     }
-    let probe = probe(&cfg, &sensor, &origins, &mut src)
+    let probe = probe(&cfg, &sensor, &origins, &mut src, &held, checks)
         .map_err(|e| failed(format!("the probe run after the drop: {e}")))?;
     let journals = Journals::start(journal::Config::new(
         cfg.journal_dir(),

@@ -416,7 +416,7 @@ fn scratch_file(name: &str) -> (std::fs::File, PathBuf) {
 #[test]
 fn a_reaped_child_is_not_signalled() {
     let (f, path) = scratch_file("reaped");
-    let mut child = fork_probe(&f).expect("fork");
+    let mut child = fork_probe(&f, &[], &[], &Outcomes::new(0).expect("map")).expect("fork");
     assert_eq!(nix::unistd::write(&child.go, b"g"), Ok(1));
     let end = Instant::now() + Duration::from_secs(10);
     let st = loop {
@@ -437,7 +437,7 @@ fn a_reaped_child_is_not_signalled() {
 #[test]
 fn a_running_child_is_killed_through_its_pidfd() {
     let (f, path) = scratch_file("running");
-    let mut child = fork_probe(&f).expect("fork");
+    let mut child = fork_probe(&f, &[], &[], &Outcomes::new(0).expect("map")).expect("fork");
     let pid = child.pid;
     assert!(child.kill(), "no signal was sent to the running child");
     assert_eq!(child.reaped, Some(128 + libc::SIGKILL));
@@ -447,6 +447,139 @@ fn a_running_child_is_killed_through_its_pidfd() {
     assert_eq!(r, -1);
     drop(child);
     assert_eq!(std::fs::read(&path).expect("read").len(), 0);
+    std::fs::remove_file(&path).expect("rm");
+}
+
+/// The descriptors of process `pid` that are open on `target`, a link of
+/// `/proc/PID/fd`, each with its flags.
+fn open_on(pid: i32, target: &Path) -> Vec<i32> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("its descriptors")
+        .flatten()
+        .filter(|e| std::fs::read_link(e.path()).is_ok_and(|l| l == target))
+        .map(|e| {
+            let at = format!("/proc/{pid}/fdinfo/{}", e.file_name().display());
+            std::fs::read_to_string(at)
+                .expect("fdinfo")
+                .lines()
+                .find_map(|l| l.strip_prefix("flags:"))
+                .and_then(|v| i32::from_str_radix(v.trim(), 8).ok())
+                .expect("its flags")
+        })
+        .collect()
+}
+
+/// bn-110p: the parked child has closed its copies of the protected files
+/// the service holds and of its own go pipe's write end.
+#[test]
+fn a_parked_probe_child_holds_no_protected_file_and_no_write_end_of_its_pipe() {
+    let (f, path) = scratch_file("parked");
+    let (_h, held_path) = scratch_file("held");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&held_path)
+        .expect("open");
+    let mut child = fork_probe(
+        &f,
+        &[held.as_raw_fd()],
+        &[],
+        &Outcomes::new(0).expect("map"),
+    )
+    .expect("fork");
+    let go = std::fs::read_link(format!("/proc/self/fd/{}", child.go.as_raw_fd())).expect("go");
+    let o_path = |fds: Vec<i32>| fds.iter().filter(|f| *f & libc::O_PATH != 0).count();
+    let end = Instant::now() + Duration::from_secs(10);
+    let (mut held_open, mut pipe);
+    loop {
+        held_open = o_path(open_on(child.pid, &held_path));
+        pipe = open_on(child.pid, &go);
+        if (held_open, pipe.len()) == (0, 1) || Instant::now() > end {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.kill();
+    let ours = o_path(open_on(
+        i32::try_from(std::process::id()).expect("pid"),
+        &held_path,
+    ));
+    std::fs::remove_file(&path).expect("rm");
+    std::fs::remove_file(&held_path).expect("rm");
+    assert_eq!(held_open, 0, "the child holds the protected file");
+    assert_eq!(pipe.len(), 1, "the child's ends of its go pipe: {pipe:?}");
+    assert_eq!(pipe[0] & libc::O_ACCMODE, libc::O_RDONLY);
+    assert_eq!(ours, 1, "the service's own copy");
+}
+
+/// bn-110p: a service that ends before the go byte leaves no child waiting:
+/// it exits, having made no attempt and no write. Alone: another test's
+/// fork would hold a copy of the pipe.
+#[test]
+fn a_probe_child_ends_with_a_service_that_dies_before_the_go_byte() {
+    let out = crate::forked_tests::run_alone(
+        "observer::service::tests::probe_child_without_a_service_alone",
+        Duration::from_secs(60),
+    );
+    assert!(out.contains("PROBE-CHILD-ENDED"), "{out}");
+}
+
+#[test]
+#[ignore = "run alone by a_probe_child_ends_with_a_service_that_dies_before_the_go_byte"]
+fn probe_child_without_a_service_alone() {
+    let (f, path) = scratch_file("orphan");
+    let root = File::open("/").expect("open");
+    let out = Outcomes::new(1).expect("map");
+    let mut child = fork_probe(
+        &f,
+        &[],
+        &[(root.as_raw_fd(), super::super::guard::What::Dir)],
+        &out,
+    )
+    .expect("fork");
+    // As the service's end does.
+    child.go = File::open("/dev/null").expect("open").into();
+    let end = Instant::now() + Duration::from_secs(10);
+    let st = loop {
+        if let Some(st) = child.try_reap().expect("waitpid") {
+            break st;
+        }
+        assert!(Instant::now() < end, "the child still waits");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(st, 2);
+    assert_eq!(out.read(), [super::super::guard::NOT_MADE]);
+    assert_eq!(std::fs::read(&path).expect("read").len(), 0);
+    std::fs::remove_file(&path).expect("rm");
+    eprintln!("PROBE-CHILD-ENDED");
+}
+
+/// The child's attempts reach the service, each in its own slot, before
+/// its writes.
+#[test]
+fn the_probe_childs_attempts_reach_the_service_in_order() {
+    use super::super::guard::What;
+    let (f, path) = scratch_file("attempts");
+    let root = File::open("/").expect("open");
+    let exe = File::open("/proc/self/exe").expect("open");
+    let out = Outcomes::new(3).expect("map");
+    let attempts = [
+        (root.as_raw_fd(), What::Dir),
+        // A file is no directory: ENOTDIR.
+        (exe.as_raw_fd(), What::Dir),
+        (exe.as_raw_fd(), What::File),
+    ];
+    let mut child = fork_probe(&f, &[], &attempts, &out).expect("fork");
+    assert_eq!(out.read(), [super::super::guard::NOT_MADE; 3]);
+    assert_eq!(nix::unistd::write(&child.go, b"g"), Ok(1));
+    let end = Instant::now() + Duration::from_secs(10);
+    while child.try_reap().expect("waitpid").is_none() {
+        assert!(Instant::now() < end, "the child did not exit");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(child.reaped, Some(0));
+    assert_eq!(out.read(), [0, libc::ENOTDIR, 0]);
+    assert_eq!(std::fs::read(&path).expect("read").len(), 16);
     std::fs::remove_file(&path).expect("rm");
 }
 

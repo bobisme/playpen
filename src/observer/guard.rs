@@ -139,7 +139,7 @@
 
 use std::fmt;
 use std::io;
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -287,14 +287,34 @@ pub fn release_lost(sensor: &Sensor) -> io::Result<u64> {
 
 /// The sensor's `gc` counter `slot`, through its own map descriptor.
 fn gc_slot(sensor: &Sensor, slot: u32) -> io::Result<u64> {
+    slot_of(sensor, "gc", slot)
+}
+
+/// Slot `slot` of the sensor's array `name`, through its own map
+/// descriptor: so after the service's privilege drop too.
+fn slot_of(sensor: &Sensor, name: &str, slot: u32) -> io::Result<u64> {
     let map = sensor
         .ebpf()
-        .map("gc")
-        .ok_or_else(|| io::Error::other("the sensor has no gc map"))?;
+        .map(name)
+        .ok_or_else(|| io::Error::other(format!("the sensor has no {name} map")))?;
     let a: Array<&MapData, u64> =
-        Array::try_from(map).map_err(|e| io::Error::other(format!("the gc map: {e}")))?;
+        Array::try_from(map).map_err(|e| io::Error::other(format!("the {name} map: {e}")))?;
     a.get(&slot, 0)
-        .map_err(|e| io::Error::other(format!("gc slot {slot}: {e}")))
+        .map_err(|e| io::Error::other(format!("{name} slot {slot}: {e}")))
+}
+
+/// How often `guard_file_permission` has refused, read as [`fown_lost`] is.
+///
+/// # Errors
+///
+/// When the sensor has no `guard_counts` map or the slot cannot be read.
+pub(crate) fn file_permission_refusals(sensor: &Sensor) -> io::Result<u64> {
+    let slot = (0_u32..)
+        .zip(COUNTERS)
+        .find(|(_, n)| *n == "guard_file_permission")
+        .ok_or_else(|| io::Error::other("no counter of guard_file_permission"))?
+        .0;
+    slot_of(sensor, "guard_counts", slot)
 }
 
 /// The cgroup2 mount the service finds its own cgroup under.
@@ -322,7 +342,7 @@ pub enum What {
 pub struct Protected {
     /// The inode, open with `O_PATH`: it can be neither read nor written
     /// through this. Close-on-exec.
-    _held: std::os::fd::OwnedFd,
+    held: std::os::fd::OwnedFd,
     /// The path it was registered by.
     pub path: PathBuf,
     /// Its superblock's device, as the sensor names it ([`sensor_name`]).
@@ -338,6 +358,13 @@ pub struct Protected {
     /// Why its name repeats, when it does ([`SensorName::why_repeats`]);
     /// empty when it does not.
     pub why_repeats: &'static str,
+}
+
+impl Protected {
+    /// Its descriptor's number, for the probe's child to close its copy.
+    pub(crate) fn raw(&self) -> RawFd {
+        self.held.as_raw_fd()
+    }
 }
 
 /// A registration that failed.
@@ -402,7 +429,7 @@ pub fn protect(sensor: &mut Sensor, path: &Path) -> Result<Protected, GuardError
     };
     let name = sensor_name(f.as_fd()).map_err(|e| fail(&e))?;
     let p = Protected {
-        _held: f.into(),
+        held: f.into(),
         path: path.to_owned(),
         dev: name.dev,
         ino: name.ino,
@@ -562,6 +589,231 @@ pub fn protect_service(
         .collect()
 }
 
+/// Whether a service's start checks that its guard refuses a run each
+/// protected path ([`Checks`]; bn-110p). A value of the code only: no flag,
+/// configuration or environment sets it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalCheck {
+    /// The service's own start: always.
+    Made,
+    /// For a test's planted service whose sensor's guard refuses nothing on
+    /// purpose; the check would refuse its start.
+    Skipped,
+}
+
+/// The start's check that the guard refuses a run each protected path
+/// (bn-110p).
+///
+/// The guard's entries are worked out in userspace ([`sensor_name`]); one
+/// the sensor never matches refuses nothing, and nothing says so. So the
+/// probe's workload, an enrolled task, attempts a use of each path, and the
+/// service starts only when each attempt was refused by the guard.
+///
+/// Each path is opened for reading as root, before the drop, and the
+/// attempt is made through that descriptor: by path, the service UID would
+/// be stopped by the pin directory's mode, before the guard. The attempts
+/// ([`attempt`]) read no byte of a file and change nothing.
+///
+/// It shows that each path is refused, by its own entry or by that of a
+/// directory above it: the state directory's covers the journal, probe and
+/// reports directories, so a wrong entry of one of those does not show.
+#[derive(Debug)]
+pub(crate) struct Checks {
+    files: Vec<OwnedFd>,
+    of: Vec<Checked>,
+}
+
+/// One path of a [`Checks`], as it was registered.
+#[derive(Debug)]
+struct Checked {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    what: What,
+}
+
+/// An attempt's outcome before it is made; otherwise 0 (it was let through)
+/// or its errno.
+pub(crate) const NOT_MADE: i32 = -1;
+
+impl Checks {
+    /// No path to check ([`RefusalCheck::Skipped`]).
+    pub(crate) const fn none() -> Self {
+        Self {
+            files: Vec::new(),
+            of: Vec::new(),
+        }
+    }
+
+    /// Opens each of `held` for reading, by its path: what the path names
+    /// now, not what was registered.
+    ///
+    /// # Errors
+    ///
+    /// The first that cannot be opened: it cannot be checked.
+    pub(crate) fn open(held: &[Protected]) -> Result<Self, GuardError> {
+        let mut c = Self::none();
+        for p in held {
+            // O_NONBLOCK: a pipe put in its place does not hold the start.
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOATIME | libc::O_CLOEXEC,
+                )
+                .open(&p.path)
+                .map_err(|e| {
+                    GuardError(format!(
+                        "cannot check that the guard refuses a run {}: open it for reading: {e}. The service does not start",
+                        p.path.display()
+                    ))
+                })?;
+            c.files.push(f.into());
+            c.of.push(Checked {
+                path: p.path.clone(),
+                dev: p.dev,
+                ino: p.ino,
+                what: p.what,
+            });
+        }
+        Ok(c)
+    }
+
+    /// How many paths are checked.
+    pub(crate) const fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    /// The descriptors, each with what it was registered as, for
+    /// [`attempt`]; none once [closed](Self::close).
+    pub(crate) fn raw(&self) -> Vec<(RawFd, What)> {
+        self.files
+            .iter()
+            .zip(&self.of)
+            .map(|(f, c)| (f.as_raw_fd(), c.what))
+            .collect()
+    }
+
+    /// Closes the descriptors: the probe's workload has its own.
+    pub(crate) fn close(&mut self) {
+        self.files = Vec::new();
+    }
+
+    /// Whether the guard refused every attempt: `got` their outcomes, in
+    /// order, and `counted` how much the guard's count of
+    /// `guard_file_permission` rose meanwhile. The guard counts only what
+    /// it refuses itself, so a refusal it did not count is another security
+    /// module's, and says nothing of the guard.
+    ///
+    /// # Errors
+    ///
+    /// Every path that is not refused, and apart from them every one of
+    /// which it cannot be told.
+    pub(crate) fn verdict(&self, got: &[i32], counted: u64) -> Result<(), String> {
+        let named = |c: &Checked| {
+            format!(
+                "{} (registered as device {:#x}, inode {})",
+                c.path.display(),
+                c.dev,
+                c.ino
+            )
+        };
+        let outcome = |i: usize| got.get(i).copied().unwrap_or(NOT_MADE);
+        let mut through = Vec::new();
+        let mut unknown = Vec::new();
+        let mut refused = 0_u64;
+        for (i, c) in self.of.iter().enumerate() {
+            match outcome(i) {
+                0 => through.push(c),
+                libc::EPERM => refused += 1,
+                NOT_MADE => unknown.push(format!("{}: no attempt was made", named(c))),
+                e => unknown.push(format!(
+                    "{}: the attempt gave \"{}\", not the guard's refusal, so another security module may have refused it first",
+                    named(c),
+                    io::Error::from_raw_os_error(e)
+                )),
+            }
+        }
+        let mut said = Vec::new();
+        if !through.is_empty() {
+            let all: Vec<String> = through.iter().map(|c| named(c)).collect();
+            said.push(format!(
+                "the guard does not refuse a run {}: what was registered is not what the sensor sees there, so a run would not be kept from it. The service does not start. {}.",
+                all.join(", "),
+                remedy(&through)
+            ));
+        }
+        if counted < refused {
+            unknown.push(format!(
+                "{refused} attempts were refused and the guard counted {counted}, so another security module may have refused them first"
+            ));
+        }
+        if !unknown.is_empty() {
+            said.push(format!(
+                "cannot check that the guard refuses a run the service's own files: {}. The service does not start.",
+                unknown.join("; ")
+            ));
+        }
+        if said.is_empty() {
+            Ok(())
+        } else {
+            Err(said.join(" "))
+        }
+    }
+}
+
+/// What an operator can do about the paths `through`, which the guard does
+/// not refuse.
+fn remedy(through: &[&Checked]) -> String {
+    let fixed = |c: &Checked| c.path == Path::new(PIN_DIR) || c.path.starts_with(CGROUP_ROOT);
+    let mut say = Vec::new();
+    if through.iter().any(|c| c.what == What::File) {
+        say.push(
+            "Write the configuration anew (cp it to a new file, mv that over it) and start again",
+        );
+    }
+    if through.iter().any(|c| c.what == What::Dir && !fixed(c)) {
+        say.push("Put the directory on another filesystem (state_dir, status_dir and runtime_dir in the configuration)");
+    }
+    if through.iter().any(|c| fixed(c)) {
+        say.push("Report this, with the kernel's version: the pins' and the cgroup's place cannot be changed");
+    }
+    say.join(". ")
+}
+
+/// Attempts to use the protected file open for reading at `fd`: 0 when it
+/// was let through, else the errno. A file is read for no byte, a directory
+/// listed into a buffer that is dropped: the kernel asks `file_permission`
+/// before either reaches the filesystem. A directory is not `read(2)`: some
+/// filesystems' directories have no such operation, and the kernel then
+/// refuses before it asks.
+///
+/// Makes one system call and allocates nothing: for a forked child.
+pub(crate) fn attempt(fd: RawFd, what: What) -> i32 {
+    // Room for the longest name, so that a listing let through is no error.
+    let mut buf = [0_u64; 64];
+    // SAFETY: a read of no byte, or a listing into a live buffer of the
+    // size given; a bad descriptor gives EBADF.
+    let r = unsafe {
+        match what {
+            What::File => libc::syscall(libc::SYS_read, fd, buf.as_mut_ptr(), 0_usize),
+            What::Dir => libc::syscall(
+                libc::SYS_getdents64,
+                fd,
+                buf.as_mut_ptr(),
+                std::mem::size_of_val(&buf),
+            ),
+        }
+    };
+    if r >= 0 {
+        0
+    } else {
+        io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(NOT_MADE)
+    }
+}
+
 /// The guard's refusal counts, in [`COUNTERS`] order, read from the
 /// `guard_counts` map pinned in `pin_dir`.
 ///
@@ -584,3 +836,7 @@ pub fn counts(pin_dir: &Path) -> io::Result<[u64; COUNTERS.len()]> {
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "guard_tests.rs"]
+mod tests;

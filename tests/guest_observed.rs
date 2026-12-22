@@ -795,6 +795,7 @@ fn planted_service(args: &[String]) -> ! {
         &admission::Rules::SERVICE,
         procedure,
         object,
+        playpen::observer::guard::RefusalCheck::Made,
     ));
 }
 

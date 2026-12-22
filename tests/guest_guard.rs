@@ -2481,6 +2481,14 @@ fn the_service_registers_what_it_owns_and_the_guard_refuses_it_to_a_run() {
         load::remove_pins(Path::new(PIN_DIR));
         panic!("the service did not start: {ready:?}");
     }
+    // Its start's check (bn-110p): one refusal for each protected path, and
+    // no other since the load.
+    let mut want = [0; N];
+    want[COUNTERS
+        .iter()
+        .position(|c| *c == "guard_file_permission")
+        .expect("its counter")] = 9;
+    let at_start = counts();
 
     // What the service registered, read from its pinned map.
     let mut failures = Vec::new();
@@ -2496,6 +2504,11 @@ fn the_service_registers_what_it_owns_and_the_guard_refuses_it_to_a_run() {
         if !ok {
             failures.push(format!("{} is not in guard_inodes", p.display()));
         }
+    }
+    if at_start != want {
+        failures.push(format!(
+            "the guard's refusals at the start: {at_start:?}, not {want:?}"
+        ));
     }
     if registered.len() != 9 {
         failures.push(format!("guard_inodes holds {registered:?}, not 9 entries"));

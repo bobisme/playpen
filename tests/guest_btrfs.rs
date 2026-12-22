@@ -548,6 +548,18 @@ fn guard_counts() -> [u64; COUNTERS.len()] {
     guard::counts(Path::new(PIN_DIR)).expect("the guard's counts")
 }
 
+/// The start's own check (bn-110p): the guard refused the probe one use of
+/// each of the nine protected paths, and has refused nothing else since the
+/// load. Called on a service just ready.
+fn checked_at_start() {
+    let mut want = [0; COUNTERS.len()];
+    want[COUNTERS
+        .iter()
+        .position(|c| *c == "guard_file_permission")
+        .expect("its counter")] = 9;
+    assert_eq!(guard_counts(), want, "the refusals of the service's start");
+}
+
 /// Each result that is not `-EPERM`, as a failure.
 fn not_refused(ops: &[Op], got: &[i64]) -> Vec<String> {
     ops.iter()
@@ -637,6 +649,7 @@ fn the_services_files_on_btrfs_subvolumes_are_refused_to_an_enrolled_task() {
         let _ = std::io::Read::read_to_string(&mut child.stderr.take().expect("stderr"), &mut err);
         panic!("the service did not start on btrfs ({st:?}): {ready:?}\n{err}");
     }
+    checked_at_start();
 
     let mut failures = Vec::new();
     let data = MapData::from_pin(Path::new(PIN_DIR).join("map-guard_inodes"))
@@ -1542,6 +1555,149 @@ fn a_held_grant_names_no_file_of_a_subvolume_made_after_its_own_was_deleted() {
 
 // ---- the configuration on an overlay, hard-linked below (bn-110p) ----
 
+/// The service on `config`, with the entry of `misnamed` in `guard_inodes`
+/// replaced by the key `wrong` before its drop, until it exits: its status,
+/// and all it said. Forked from the test, so it has the one thread the drop
+/// needs.
+fn served_misnamed(config: &Path, misnamed: &Path, wrong: [u64; 2]) -> (i32, String) {
+    let said = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open("/run/misnamed.log")
+        .expect("the service's log");
+    let hook = |_: &Sensor, _: &playpen::observer::origin::Origins| {
+        let mut map = guard_inodes();
+        let (right, _, _) = sensor_named(misnamed);
+        let what = map.get(&right, 0).expect("registered by its right name");
+        map.remove(&right).expect("remove the right name");
+        map.insert(&wrong, &what, 0)
+            .expect("register the wrong name");
+    };
+    // SAFETY: the child is this thread alone; the test's other threads only
+    // wait. It ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork");
+    if pid == 0 {
+        // SAFETY: the child's own standard streams.
+        unsafe {
+            libc::dup2(said.as_raw_fd(), 1);
+            libc::dup2(said.as_raw_fd(), 2);
+        }
+        let cg = "/sys/fs/cgroup/pg-ovl";
+        let _ = std::fs::create_dir_all(cg);
+        let moved = std::fs::write(format!("{cg}/cgroup.procs"), "0");
+        let st = if moved.is_ok() {
+            service::serve_planted_hooked(
+                config,
+                &playpen::observer::admission::Rules::SERVICE,
+                playpen::observer::respond::Procedure::SERVICE,
+                SENSOR_OBJECT,
+                guard::RefusalCheck::Made,
+                &hook,
+            )
+        } else {
+            99
+        };
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(st) };
+    }
+    let _pins = Pins;
+    let end = Instant::now() + Duration::from_secs(120);
+    let mut st = 0;
+    loop {
+        // SAFETY: our own child, not yet reaped.
+        let r = unsafe { libc::waitpid(pid, &raw mut st, libc::WNOHANG) };
+        if r == pid {
+            break;
+        }
+        let ready = std::fs::read_to_string("/run/misnamed.log")
+            .is_ok_and(|t| t.contains("playpen observer: ready "));
+        if ready || Instant::now() > end {
+            // SAFETY: as above.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &raw mut st, 0);
+            }
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let code = if libc::WIFEXITED(st) {
+        libc::WEXITSTATUS(st)
+    } else {
+        -1
+    };
+    let text = std::fs::read_to_string("/run/misnamed.log").expect("the log");
+    (code, text)
+}
+
+/// bn-110p: a protected path registered by a name the sensor does not give
+/// it refuses the start, which names that path and no other. The
+/// configuration by the other of btrfs's two devices, bn-1q17's defect, and
+/// the state directory by another inode number, bn-axz3's: the journal,
+/// probe and reports directories below it still pass, by their own entries.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn a_service_with_a_misnamed_path_does_not_start_and_names_it() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let a = subvolume(&btrfs("mis-a"), "svc");
+    let b = subvolume(&btrfs("mis-b"), "log");
+    let etc = a.join("etc");
+    std::fs::create_dir(&etc).expect("mkdir etc");
+    let config = etc.join("observer.conf");
+    let text = format!(
+        "service_uid=990\nservice_gid=991\noperator_uid=1000\nstate_dir={}\nstatus_dir={}\nruntime_dir={}\n",
+        a.join("state").display(),
+        b.join("status").display(),
+        a.join("rt").display()
+    );
+    std::fs::write(&config, &text).expect("write the configuration");
+    let cfg = service::Config::parse(&text).expect("parse");
+    let paths = guard::service_paths(&cfg, &config, Path::new("/sys/fs/cgroup/pg-ovl"));
+
+    // The control: rightly named, the service starts, and makes its tree.
+    Serving::start(&config).stop();
+
+    let (key, st_dev, sb) = sensor_named(&config);
+    let other = if key[0] == sb { st_dev } else { sb };
+    assert_ne!(
+        other, key[0],
+        "btrfs gave one device: the case tests nothing"
+    );
+    let (state, _, _) = sensor_named(&cfg.state_dir);
+    for (path, wrong) in [
+        (&config, [other, key[1]]),
+        (&cfg.state_dir, [state[0], state[1] + (1 << 20)]),
+    ] {
+        let (code, said) = served_misnamed(&config, path, wrong);
+        show(&format!(
+            "{} registered as {wrong:x?}: exit {code}: {said}",
+            path.display()
+        ));
+        assert_eq!(code, 1, "{said}");
+        assert!(!said.contains("playpen observer: ready "), "{said}");
+        let line = said
+            .lines()
+            .find(|l| l.contains("the guard does not refuse a run "))
+            .unwrap_or_else(|| panic!("no refusal: {said}"));
+        for p in &paths {
+            assert_eq!(
+                line.contains(&format!("{} (registered as device ", p.display())),
+                p == path,
+                "{}: {line}",
+                p.display()
+            );
+        }
+        assert!(!line.contains("cannot check"), "{line}");
+    }
+}
+
 /// The inode number the kernel's own inode has (`i_ino`), which the sensor
 /// reads: `/proc/self/fdinfo`'s `ino:` line, of the file at `p` (not
 /// followed).
@@ -1611,6 +1767,7 @@ impl Serving {
             ready.starts_with("playpen observer: ready "),
             "the service did not start: {ready:?}"
         );
+        checked_at_start();
         s
     }
 

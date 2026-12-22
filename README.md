@@ -1295,6 +1295,17 @@ file that was there when the service started. An editor that saves by
 renaming a new file over the old one, as many do, leaves the new file
 unguarded until the restart. A restart ends every observed run.
 
+At each start the service checks that its guard refuses a run each of its
+own files and directories, and does not start otherwise. Its log
+(`journalctl -u playpen-observer`) then says "the guard does not refuse a
+run" with each path and what to do about it, or "cannot check that the
+guard refuses a run" with the reason, for example that another security
+module refused first. No setting turns the check off. An `observer install`
+that upgrades a running service does not wait for the new start, so it can
+exit 0 although the check then refuses it: once the old service has stopped,
+`systemctl is-active playpen-observer` says `active` only if the new one
+started.
+
 No release has the following fault: v0.2.1 and every earlier release have
 no observer service, and the first release that has one has the fix. A
 service built from a commit before this fix may not guard `observer.conf`

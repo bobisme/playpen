@@ -278,12 +278,14 @@ fn spawn(
 fn start(bin: &str, config: &Path, notify: &Listener) -> (Service, String) {
     let (mut child, lines, stderr) = spawn(bin, config, notify);
     let pid = child.id();
-    let end = Instant::now() + Duration::from_secs(120);
+    let began = Instant::now();
+    let end = began + Duration::from_secs(120);
     loop {
         match lines.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 show(&format!("service: {line}"));
                 if line.starts_with("playpen observer: ready ") {
+                    show(&format!("ready after {} ms", began.elapsed().as_millis()));
                     return (
                         Service {
                             child: Some(child),

@@ -100,6 +100,7 @@ use aya::{Btf, Ebpf, EbpfLoader};
 use playpen::approval::{AllowRule, Approval, Net, Ports, Proto};
 use playpen::observer::admission::{self, EnrollFds, Reply};
 use playpen::observer::collect::{self, Reject, SensorRecord, decode_reject};
+use playpen::observer::guard::{self, RefusalCheck};
 use playpen::observer::journal::{self, Kind, RunId};
 use playpen::observer::judge::{Access, Identity, ObjectId, PlaceKind, Spend, SpendRule};
 use playpen::observer::load::PIN_DIR;
@@ -138,7 +139,11 @@ const EPERM: i32 = libc::EPERM;
 
 type Case = fn();
 
-const CASES: [(&str, Case); 29] = [
+const CASES: [(&str, Case); 30] = [
+    (
+        "a_service_whose_guard_refuses_nothing_does_not_start",
+        no_guard_no_start,
+    ),
     ("clean_only_permitted_effects_read_clean", clean_case),
     (
         "file_write_widened_is_violated_responded_and_killed",
@@ -285,25 +290,33 @@ fn main() {
 }
 
 /// `--planted-service noguard CONFIG`: the service with the test sensor
-/// whose guard refuses nothing (the cgroup widening); never returns.
+/// whose guard refuses nothing (the cgroup widening), its start's check of
+/// the guard skipped (bn-110p); never returns.
+/// `--planted-service noguard-checked CONFIG`: the same, checked as the
+/// service checks itself.
 /// `--planted-service hooked CONFIG`: the same, whose enrollment handle's
 /// waits for a disarm fail while bit 0 of the test sensor's
 /// `tcfg[T_DISARM_FAULT]` is set (bn-36lh; `Origins::fault_disarm_waits`),
 /// and whose waiter's thread is not made while bit 1 is (bn-1614;
 /// `Origins::fault_waiter_spawns`).
 fn planted_service(args: &[String]) -> ! {
-    let (Some(mode @ ("noguard" | "hooked")), Some(config)) =
+    let (Some(mode @ ("noguard" | "noguard-checked" | "hooked")), Some(config)) =
         (args.get(1).map(String::as_str), args.get(2))
     else {
-        eprintln!("usage: --planted-service noguard|hooked CONFIG");
+        eprintln!("usage: --planted-service noguard|noguard-checked|hooked CONFIG");
         std::process::exit(2);
     };
-    if mode == "noguard" {
+    if mode != "hooked" {
         std::process::exit(playpen::observer::service::serve_planted_sensor(
             Path::new(config),
             &admission::Rules::SERVICE,
             Procedure::SERVICE,
             NO_GUARD_OBJECT,
+            if mode == "noguard" {
+                RefusalCheck::Skipped
+            } else {
+                RefusalCheck::Made
+            },
         ));
     }
     let hook = |sensor: &playpen::observer::load::Sensor,
@@ -336,6 +349,7 @@ fn planted_service(args: &[String]) -> ! {
         &admission::Rules::SERVICE,
         Procedure::SERVICE,
         NO_GUARD_OBJECT,
+        RefusalCheck::Skipped,
         &hook,
     ));
 }
@@ -693,6 +707,13 @@ fn start(s: &Setup, noguard: bool) -> Svc {
 /// The service, or with `planted` the planted service of that mode
 /// (`--planted-service`).
 fn start_as(s: &Setup, planted: Option<&str>) -> Svc {
+    started(s, planted).unwrap_or_else(|(st, svc)| {
+        panic!("the service exited ({st}) before ready: {}", svc.stderr())
+    })
+}
+
+/// [`start_as`], or how the service exited before it was ready.
+fn started(s: &Setup, planted: Option<&str>) -> Result<Svc, (std::process::ExitStatus, Svc)> {
     let out = s.dir.join("stdout");
     let err = s.dir.join("stderr");
     let procs = format!("{SVC_CGROUP}/cgroup.procs");
@@ -730,7 +751,7 @@ fn start_as(s: &Setup, planted: Option<&str>) -> Svc {
         if std::fs::read_to_string(&svc.out)
             .is_ok_and(|o| o.lines().any(|l| l.starts_with("playpen observer: ready ")))
         {
-            return svc;
+            return Ok(svc);
         }
         if let Some(st) = svc
             .child
@@ -739,11 +760,42 @@ fn start_as(s: &Setup, planted: Option<&str>) -> Svc {
             .try_wait()
             .expect("try_wait")
         {
-            panic!("the service exited ({st}) before ready: {}", svc.stderr());
+            return Err((st, svc));
         }
         assert!(Instant::now() < end, "the service was not ready in 120 s");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// bn-110p: a service whose guard refuses nothing, its start checked as the
+/// released service's is, does not start and names each of its nine
+/// protected paths. With the check skipped the same service starts, as the
+/// widened cases need.
+fn no_guard_no_start() {
+    let s = Setup::new("noguard-checked");
+    let (st, svc) = started(&s, Some("noguard-checked"))
+        .err()
+        .expect("a service whose guard refuses nothing started");
+    let err = svc.stderr();
+    println!("the service: {st}: {err}");
+    assert_eq!(st.code(), Some(1), "{err}");
+    let text = std::fs::read_to_string(&s.config).expect("the configuration");
+    let cfg = playpen::observer::service::Config::parse(&text).expect("parse");
+    let line = err
+        .lines()
+        .find(|l| l.contains("the guard does not refuse a run "))
+        .unwrap_or_else(|| panic!("no refusal: {err}"));
+    let paths = guard::service_paths(&cfg, &s.config, Path::new(SVC_CGROUP));
+    assert_eq!(paths.len(), 9);
+    for p in paths {
+        assert!(
+            line.contains(&format!("{} (registered as device ", p.display())),
+            "{} is not named: {line}",
+            p.display()
+        );
+    }
+    drop(svc);
+    drop(start(&Setup::new("noguard-skipped"), true));
 }
 
 // ---- the fixture ----
