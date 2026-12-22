@@ -164,6 +164,57 @@ fn no_pending_qualification() -> Result<crate::qualification::pending::Lock, Fai
     crate::qualification::pending::exclude().map_err(refused)
 }
 
+/// Runs `change`, install or uninstall, as root under the qualification
+/// lock ([`no_pending_qualification`]), then removes the lock's directory,
+/// which is qualify's and was only borrowed, whether `change` succeeded,
+/// refused or failed: neither leaves it (bn-1nvn). What came of that is
+/// [`ended`]'s to judge.
+fn with_qualify_lock(change: impl FnOnce() -> Result<(), Failed>) -> Result<(), Failed> {
+    need_root()?;
+    let lock = no_pending_qualification()?;
+    let done = change();
+    let (done, said) = ended(done, lock.remove_unused());
+    if let Some(said) = said {
+        sayln!("playpen observer: {said}");
+    }
+    done
+}
+
+/// The command's result and what else to say on stderr, from `done`, what
+/// its change came to, and `removed`, what came of removing qualify's state
+/// directory. A directory that stays, for what else it holds or because it
+/// could not be removed (a filesystem mounted at it, for one), is said and
+/// changes nothing. A lock that was lost is no such thing: others were not
+/// excluded to the end, so a success becomes a failure; `done`'s own
+/// failure or refusal stands.
+fn ended(
+    done: Result<(), Failed>,
+    removed: Result<Vec<String>, crate::qualification::pending::Unremoved>,
+) -> (Result<(), Failed>, Option<String>) {
+    use crate::qualification::pending::{DIR, Unremoved};
+    let why = match removed {
+        Ok(others) if others.is_empty() => return (done, None),
+        Ok(others) => format!("it holds {}", others.join(", ")),
+        Err(Unremoved::Stays(e)) => e,
+        Err(Unremoved::Lost(e)) => {
+            let lost = format!(
+                "the qualification lock went while this ran ({e}): another qualification, install or uninstall may have changed the host meanwhile"
+            );
+            return match done {
+                Ok(()) => (
+                    Err(failed(format!(
+                        "{lost}. This command made its own changes; once nothing else runs, run it again"
+                    ))),
+                    None,
+                ),
+                Err(f) => (Err(f), Some(lost)),
+            };
+        }
+    };
+    let said = format!("kept {DIR}, qualify's state directory: {why}");
+    (done, Some(said))
+}
+
 fn need_root() -> Result<(), Failed> {
     if nix::unistd::getuid().is_root() && nix::unistd::geteuid().is_root() {
         Ok(())
@@ -2829,7 +2880,7 @@ fn evidence_stays_reconciled(
 /// `playpen observer install`: see the module documentation.
 #[must_use]
 pub fn install(opts: &InstallOptions) -> i32 {
-    exit(install_inner(opts))
+    exit(with_qualify_lock(|| install_inner(opts)))
 }
 
 /// Writes [`SYSUSERS_FILE`] and runs `systemd-sysusers` on it; the UID and
@@ -2917,8 +2968,6 @@ fn not_named_by(kept: Vec<Kept>, cfg: &Config) -> Vec<Kept> {
 }
 
 fn install_inner(opts: &InstallOptions) -> Result<(), Failed> {
-    need_root()?;
-    let _qualify_lock = no_pending_qualification()?;
     this_is_the_installed_binary()?;
     let operators = operator_uids(&opts.operators)?;
     for (what, p) in [
@@ -3219,7 +3268,7 @@ fn kept_refusal(k: &Kept) -> Option<String> {
 /// `playpen observer uninstall`: see the module documentation.
 #[must_use]
 pub fn uninstall(purge: bool) -> i32 {
-    exit(uninstall_inner(purge))
+    exit(with_qualify_lock(|| uninstall_inner(purge)))
 }
 
 /// Refuses uninstall while a run of `journal_dir`, whose files are UID
@@ -3986,8 +4035,6 @@ fn uninstall_roots(cfg: Option<&Config>, purge: bool) -> Result<(Vec<Kept>, bool
 }
 
 fn uninstall_inner(purge: bool) -> Result<(), Failed> {
-    need_root()?;
-    let _qualify_lock = no_pending_qualification()?;
     let config = Path::new(CONFIG);
     let cfg = match std::fs::symlink_metadata(config) {
         Ok(_) => Some(read_config(config).map_err(|e| refused(e.message))?),

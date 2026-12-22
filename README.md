@@ -1377,7 +1377,15 @@ directories too when they are there beside the configured or recorded
 ones (left by a plain uninstall of an install at them), or refuses,
 changing nothing, and names them; uninstall names every one of these
 directories that is still there, and never says no file of the service's
-is left while one is. A `--purge` refuses, changing nothing, when a
+is left while one is. Install and uninstall leave no
+`/var/lib/playpen-qualify`, which holds the lock they share with
+`qualify --profile observed-native`, unless it holds anything else or
+cannot be removed (a filesystem is mounted there, say); then they name it
+on stderr with the reason, and their exit status is what it would have
+been. If that lock is removed or replaced while one of them runs, another
+of these commands may have run at the same time: it says so, and exits 1
+if it would have succeeded. While it holds the record of a qualification that did not finish,
+both refuse, `--purge` too. A `--purge` refuses, changing nothing, when a
 journal or status directory that the configuration or that record names
 is not there: its filesystem may not be mounted. Mount it and try again,
 or, if it was removed, delete its line from the record. A `--purge`

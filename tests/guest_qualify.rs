@@ -1016,6 +1016,7 @@ fn cgroup_view_below_root() {
 fn clean_host_restore() {
     use playpen::qualification::pending::{DIR, RECORD, prefixed};
     start_by_hand();
+    state_dir_there();
     let mut wrong = Vec::new();
     let entries = prefixed();
     let active = systemctl(&["is-active", "--quiet", UNIT]).status.success();
@@ -1195,7 +1196,7 @@ fn only_etc_in_child_views(etc: &[std::path::PathBuf]) -> Vec<String> {
     // view: never exit 0 over a scan cut short; the holders, the error and
     // the /etc entry it saw are said, exit 2.
     {
-        use std::os::unix::fs::DirBuilderExt as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(DIR)
@@ -1203,6 +1204,7 @@ fn only_etc_in_child_views(etc: &[std::path::PathBuf]) -> Vec<String> {
         let lock = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(playpen::qualification::pending::LOCK)
             .expect("the lock");
         let held = lock.try_lock().is_ok();
@@ -2529,7 +2531,7 @@ fn install_holds_the_lock() {
         .expect("playpen observer install");
     let parent = install.id().to_string();
     let pid = i32::try_from(install.id()).expect("a PID");
-    let (in_systemctl, during) = in_its_systemctl(&mut install);
+    let (in_systemctl, lock, during) = in_its_systemctl(&mut install);
     let out = Command::new(BIN)
         .args([
             "--format",
@@ -2563,8 +2565,9 @@ fn install_holds_the_lock() {
     ));
     // Once install has returned no process holds the lock file open: the
     // lock is not inherited by systemctl or by the service it started
-    // (`/proc/locks` names only the process that took it).
-    let holders = holding(std::path::Path::new(playpen::qualification::pending::LOCK));
+    // (`/proc/locks` names only the process that took it). Install removed
+    // the file (bn-1nvn), so it is looked for by its device and inode.
+    let holders = lock.map_or_else(Vec::new, holding);
     show(&format!(
         "after install returned, the lock file is open in: {holders:?}"
     ));
@@ -2643,8 +2646,10 @@ fn settle_unit() {
 
 /// Waits until `install` has a child `systemctl` (it is changing the
 /// host) and stops `install` there (`SIGSTOP`; the caller continues it);
-/// whether it got one, and the processes with the lock file open then.
-fn in_its_systemctl(install: &mut std::process::Child) -> (bool, Vec<String>) {
+/// whether it got one, the lock file's device and inode, and the processes
+/// with it open then.
+fn in_its_systemctl(install: &mut std::process::Child) -> (bool, Option<(u64, u64)>, Vec<String>) {
+    use std::os::unix::fs::MetadataExt as _;
     let parent = install.id().to_string();
     let pid = i32::try_from(install.id()).expect("a PID");
     for _ in 0..15_000 {
@@ -2660,27 +2665,29 @@ fn in_its_systemctl(install: &mut std::process::Child) -> (bool, Vec<String>) {
             // SAFETY: a signal to this process's own child.
             unsafe { libc::kill(pid, libc::SIGSTOP) };
             let cmd = std::fs::read(c.path().join("cmdline")).unwrap_or_default();
-            let during = holding(std::path::Path::new(playpen::qualification::pending::LOCK));
+            let m =
+                std::fs::metadata(playpen::qualification::pending::LOCK).expect("the lock file");
+            let lock = (m.dev(), m.ino());
+            let during = holding(lock);
             show(&format!(
                 "install {parent} stopped in its child {:?}; the lock file is open in: {during:?}; /proc/locks:\n{}",
                 String::from_utf8_lossy(&cmd).replace('\0', " "),
                 std::fs::read_to_string("/proc/locks").unwrap_or_default()
             ));
-            return (true, during);
+            return (true, Some(lock), during);
         }
         if install.try_wait().expect("try_wait").is_some() {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    (false, Vec::new())
+    (false, None, Vec::new())
 }
 
-/// Every `/proc/PID/fd/N` that refers to `path`'s file (same device and
-/// inode), as `PID (comm) fd N`; panics if `path` cannot be read.
-fn holding(path: &std::path::Path) -> Vec<String> {
+/// Every `/proc/PID/fd/N` that refers to the file of this device and
+/// inode, as `PID (comm) fd N`.
+fn holding(want: (u64, u64)) -> Vec<String> {
     use std::os::unix::fs::MetadataExt as _;
-    let want = std::fs::metadata(path).expect("the lock file");
     let mut out = Vec::new();
     for p in std::fs::read_dir("/proc").expect("/proc").flatten() {
         let pid = p.file_name().to_string_lossy().into_owned();
@@ -2692,9 +2699,7 @@ fn holding(path: &std::path::Path) -> Vec<String> {
             .flatten()
             .flatten()
         {
-            if std::fs::metadata(fd.path())
-                .is_ok_and(|m| m.dev() == want.dev() && m.ino() == want.ino())
-            {
+            if std::fs::metadata(fd.path()).is_ok_and(|m| (m.dev(), m.ino()) == want) {
                 let comm = std::fs::read_to_string(p.path().join("comm")).unwrap_or_default();
                 out.push(format!(
                     "{pid} ({}) fd {}",
@@ -3545,6 +3550,25 @@ fn restore_json() -> (i32, String, String) {
         v["said"].as_str().unwrap_or_default().to_owned(),
         v["record"].as_str().unwrap_or_default().to_owned(),
     )
+}
+
+/// Qualify's state directory and its lock file, made as qualify makes them
+/// when they are not there: an install no longer leaves them (bn-1nvn).
+fn state_dir_there() {
+    use playpen::qualification::pending::{DIR, LOCK};
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    if !std::path::Path::new(DIR).exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(DIR)
+            .expect("the state directory");
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(LOCK)
+        .expect("the lock");
 }
 
 /// The unit started again by hand, and active within 60 s.
@@ -5187,6 +5211,7 @@ fn remove_entry(path: &str) {
 /// not a record, and what is at the list and the record after.
 fn begin_over_a_link() -> (i32, bool, String, String) {
     use playpen::qualification::pending::{CREATED, DIR, RECORD};
+    state_dir_there();
     std::fs::write(CREATED, b"format 2\n").expect("a list left");
     std::os::unix::fs::symlink(format!("{DIR}/pending.json.gone"), RECORD).expect("the link");
     let (code, said) = playpen(&[

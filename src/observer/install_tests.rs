@@ -2431,3 +2431,64 @@ fn an_entry_made_after_the_last_listing_is_removed_too() {
     );
     std::fs::remove_dir_all(&d).expect("clean up");
 }
+
+/// [`ended`] for a change that succeeded, failed or refused: each exit
+/// status, with what is said besides.
+fn endings(
+    removed: impl Fn() -> Result<Vec<String>, crate::qualification::pending::Unremoved>,
+) -> [(i32, Option<String>); 3] {
+    [Ok(()), Err(failed("own")), Err(refused("own"))].map(|done| {
+        let own = done.is_err();
+        let (done, said) = ended(done, removed());
+        match done {
+            Ok(()) => (0, said),
+            Err(f) if own => {
+                assert_eq!(f.message, "own", "its own message stands");
+                (f.status, said)
+            }
+            Err(f) => (f.status, Some(f.message)),
+        }
+    })
+}
+
+/// bn-1nvn: qualify's state directory that stays is said the same way
+/// whether it holds more than the lock or cannot be removed, and the
+/// command's own result stands.
+#[test]
+fn a_state_directory_of_qualify_s_that_stays_is_said_with_why() {
+    use crate::qualification::pending::{DIR, Unremoved};
+    assert_eq!(
+        endings(|| Ok(Vec::new())),
+        [(0, None), (1, None), (2, None)]
+    );
+    let kept = |why: &str| Some(format!("kept {DIR}, qualify's state directory: {why}"));
+    let holds = kept("it holds created, notes");
+    assert_eq!(
+        endings(|| Ok(vec!["created".to_owned(), "notes".to_owned()])),
+        [(0, holds.clone()), (1, holds.clone()), (2, holds)]
+    );
+    let busy = kept("cannot remove it: busy");
+    assert_eq!(
+        endings(|| Err(Unremoved::Stays("cannot remove it: busy".to_owned()))),
+        [(0, busy.clone()), (1, busy.clone()), (2, busy)]
+    );
+}
+
+/// bn-1nvn, independent review finding 1: a lock lost while the command ran
+/// is no tidying error. A success becomes exit 1, a failure or refusal
+/// keeps its own exit, and each says what may have happened, never "kept".
+#[test]
+fn a_qualification_lock_lost_during_the_command_fails_it() {
+    use crate::qualification::pending::Unremoved;
+    let ends = endings(|| Err(Unremoved::Lost("the path is another's".to_owned())));
+    assert_eq!(ends.each_ref().map(|(status, _)| *status), [1, 1, 2]);
+    for (_, said) in ends {
+        let said = said.expect("it is said");
+        assert!(
+            said.contains("the qualification lock went while this ran (the path is another's)")
+                && said.contains("may have changed the host meanwhile")
+                && !said.contains("kept"),
+            "{said}"
+        );
+    }
+}

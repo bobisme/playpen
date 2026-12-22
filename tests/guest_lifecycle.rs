@@ -230,7 +230,7 @@ const RELEASE: &str = "/etc/guest/playpen-release";
 
 type Case = fn();
 
-const CASES: [(&str, Case); 39] = [
+const CASES: [(&str, Case); 41] = [
     (
         "a_real_service_marks_unmarked_closed_journals_after_its_start",
         a_real_service_marks_unmarked_closed_journals_after_its_start,
@@ -386,6 +386,14 @@ const CASES: [(&str, Case); 39] = [
     (
         "a_directory_install_cannot_mark_is_made_said_and_kept",
         a_directory_install_cannot_mark_is_made_said_and_kept,
+    ),
+    (
+        "qualifys_state_directory_goes_unless_it_holds_more_than_the_lock",
+        qualifys_state_directory_goes_unless_it_holds_more_than_the_lock,
+    ),
+    (
+        "commands_that_remove_the_lock_never_let_two_run",
+        commands_that_remove_the_lock_never_let_two_run,
     ),
 ];
 
@@ -1651,6 +1659,191 @@ fn moving_the_evidence_needs_a_stopped_service() {
         "the old journals went"
     );
     std::fs::remove_dir_all("/var/lib/playpen").expect("remove the old evidence");
+}
+
+/// bn-1nvn: install and uninstall borrow qualify's state directory for its
+/// lock and leave none: not a refused install, nor an uninstall where an
+/// earlier playpen left one. (A failed install, plain uninstall and
+/// `--purge`: every other case, by [`left_nothing`].) Where it holds more
+/// it is kept: a list with no record is named; with a pending-restore
+/// record, install and uninstall, `--purge` too, refuse and change nothing.
+fn qualifys_state_directory_goes_unless_it_holds_more_than_the_lock() {
+    use playpen::qualification::pending::{self, CREATED, DIR, LOCK, RECORD, RESTORE_COMMAND};
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+    put_binary(PLAYPEN);
+    assert!(!exists(DIR), "{DIR} is there before the case");
+    refused(&["install", "--operator", "no-such-user"], "no-such-user");
+    assert!(!exists(DIR), "a refused install left {DIR}");
+
+    let earlier = || {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(DIR)
+            .expect("mkdir");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(LOCK)
+            .expect("the lock");
+    };
+    for args in [&[][..], &["--purge"][..]] {
+        earlier();
+        uninstall(args);
+        assert!(!exists(DIR), "uninstall {args:?} left {DIR}");
+        earlier();
+        std::fs::write(CREATED, b"format 2\n").expect("a list");
+        let mut a = vec!["uninstall"];
+        a.extend_from_slice(args);
+        let out = observer(&a);
+        show(&format!("{a:?}, a list with no record: {}", said(&out)));
+        assert!(out.status.success(), "{}", said(&out));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!(
+                "kept {DIR}, qualify's state directory: it holds created"
+            )),
+            "{}",
+            said(&out)
+        );
+        assert_eq!(
+            std::fs::read(CREATED).ok().as_deref(),
+            Some(&b"format 2\n"[..])
+        );
+        std::fs::remove_dir_all(DIR).expect("rm");
+    }
+
+    // A filesystem mounted at the directory, which cannot be removed: each
+    // command's own result stands, and the directory is said on stderr.
+    std::fs::create_dir(DIR).expect("mkdir");
+    let out = lifecycle::run(
+        "/usr/bin/mount",
+        &["-t", "tmpfs", "-o", "mode=0700", "tmpfs", DIR],
+    );
+    assert!(out.status.success(), "mount a tmpfs: {}", said(&out));
+    for (args, want) in [
+        (&["install", "--operator", "no-such-user"][..], 2),
+        (&["install", "--operator", "op"][..], 0),
+        (&["uninstall"][..], 0),
+        (&["uninstall", "--purge"][..], 0),
+    ] {
+        let out = observer(args);
+        show(&format!("{args:?}, a tmpfs at {DIR}: {}", said(&out)));
+        assert_eq!(out.status.code(), Some(want), "{args:?}: {}", said(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!(
+                "kept {DIR}, qualify's state directory: cannot remove {DIR}: "
+            )) && stderr.contains("(os error 16)"),
+            "{args:?}: {}",
+            said(&out)
+        );
+        assert!(!exists(LOCK), "{args:?} left the lock");
+    }
+    unmount(DIR);
+    std::fs::remove_dir(DIR).expect("rmdir");
+
+    // A qualification that began and was killed: its record, the lock free.
+    let pid = install();
+    let (_, lock) = pending::begin(pending::exclude().expect("the lock")).expect("a record");
+    drop(lock);
+    let record = std::fs::read(RECORD).expect("the record");
+    let before = footprint();
+    for args in [
+        &["install", "--operator", "op"][..],
+        &["uninstall"][..],
+        &["uninstall", "--purge"][..],
+    ] {
+        refused(args, RESTORE_COMMAND);
+        assert_eq!(
+            std::fs::read(RECORD).ok().as_ref(),
+            Some(&record),
+            "{args:?}"
+        );
+        assert!(exists(CREATED), "{args:?}: the list went");
+        assert_eq!(footprint(), before, "{args:?} changed the host");
+    }
+    assert_eq!(lifecycle::wait_active(0, Duration::from_secs(5)), pid);
+    std::fs::remove_dir_all(DIR).expect("rm");
+    uninstall(&["--purge"]);
+}
+
+/// bn-1nvn: while four processes take the lock and remove it over and over
+/// (installs refused for an operator that is not there), this one takes it
+/// as a starting qualify does; each time it holds it, no other command gets
+/// past it, and the lock it holds is the one at the path. After each time
+/// it waits until another command got the lock, then competes again, so
+/// that both sides take and remove it.
+///
+/// It does not show that a taker looks at the path again after its `flock`:
+/// without that look it passed four times of four, the window being short.
+/// `a_lock_removed_before_it_is_locked_is_not_taken` in `pending.rs` does.
+fn commands_that_remove_the_lock_never_let_two_run() {
+    use playpen::qualification::pending::{self, DIR, LOCK};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    const HELD: u32 = 200;
+    put_binary(PLAYPEN);
+    let install = || observer(&["install", "--operator", "no-such-user"]);
+    let (stop, passed) = (AtomicBool::new(false), AtomicU32::new(0));
+    let odd = std::sync::Mutex::new(Vec::new());
+    let (mut held, mut busy, mut wrong) = (0, 0, Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let out = said(&install());
+                    // One that held a lock with no name says so at its end.
+                    if out.contains("no-such-user") && !out.contains("the qualification lock went")
+                    {
+                        passed.fetch_add(1, Ordering::Relaxed);
+                    } else if !out.contains("is running") {
+                        odd.lock().expect("odd").push(out);
+                    }
+                }
+            });
+        }
+        let end = Instant::now() + Duration::from_secs(120);
+        while held < HELD && Instant::now() < end {
+            let lock = match pending::exclude() {
+                Ok(l) => l,
+                Err(e) if e.contains("is running") => {
+                    busy += 1;
+                    continue;
+                }
+                Err(e) => {
+                    wrong.push(format!("the lock: {e}"));
+                    break;
+                }
+            };
+            held += 1;
+            let out = said(&install());
+            if !out.contains("is running") || !exists(LOCK) {
+                wrong.push(format!("held {held}: another command said: {out}"));
+            }
+            match lock.remove_unused() {
+                Ok(others) if others.is_empty() => {}
+                other => wrong.push(format!("held {held}: removed: {other:?}")),
+            }
+            let before = passed.load(Ordering::Relaxed);
+            while passed.load(Ordering::Relaxed) == before && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    let passed = passed.load(Ordering::Relaxed);
+    wrong.extend(odd.into_inner().expect("odd"));
+    show(&format!(
+        "held {held} times, found held {busy} times; the others passed the lock {passed} times"
+    ));
+    assert!(
+        wrong.is_empty(),
+        "{} wrong: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(3)]
+    );
+    assert_eq!(held, HELD, "the lock was held too seldom in 120 s");
+    assert!(passed >= 100, "too few others took the lock: {passed}");
+    assert!(!exists(DIR), "{DIR} is left");
 }
 
 /// `playpen observer ARGS` refuses (exit 2), saying `want`.

@@ -161,28 +161,69 @@ pub struct Record {
 }
 
 /// The lock of [`LOCK`], held while this process owns the record: the
-/// open file holds the `flock` until it is dropped.
+/// open file holds the `flock` until it is dropped, and it was the file at
+/// the lock's path once locked ([`try_lock_in`]).
 #[derive(Debug)]
 pub struct Lock {
-    _held: std::fs::File,
+    held: std::fs::File,
+    /// The state directory it is in, and whose that is.
+    dir: PathBuf,
+    uid: u32,
 }
 
 /// Who may hold [`LOCK`], after "an" or "another": every one of them takes
 /// it before it reads or changes the host (bn-1uni).
 const LOCK_HOLDERS: &str = "observed-native qualification, its restore (`playpen qualify --profile observed-native --restore`), or `playpen observer install` or `uninstall`";
 
-/// Takes [`LOCK`] in `dir` without waiting.
-fn lock_in(dir: &Path) -> Result<Lock, String> {
+/// How often a lock, or its directory, that another removed meanwhile is
+/// looked for again before the command refuses.
+const LOCK_TRIES: u32 = 100;
+
+/// Whether `path` names the open file `m` now, by lstat.
+fn still_at(path: &Path, m: &std::fs::Metadata) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|at| (at.dev(), at.ino()) == (m.dev(), m.ino()))
+}
+
+/// Refuses an open lock file that is not a regular file of `uid`'s, or that
+/// others may open (bn-3jo1's rules, here for the lock).
+fn lock_file_ours(path: &Path, m: &std::fs::Metadata, uid: u32) -> Result<(), String> {
+    if !m.is_file() || m.uid() != uid || m.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{} is not qualify's lock (type {:o}, UID {}, mode {:04o}): check by hand what it is and remove it",
+            path.display(),
+            m.mode() & 0o170_000,
+            m.uid(),
+            m.mode() & 0o7777
+        ));
+    }
+    Ok(())
+}
+
+/// Takes [`LOCK`] in `dir` (of `uid`'s) without waiting; `None` when the
+/// directory, or the file it locked, is no longer there: its holder removed
+/// it ([`Lock::remove_unused`]), and a lock on a file with no name excludes
+/// nobody, so the caller looks again (bn-1nvn). `between` runs after the
+/// open and before the `flock`.
+fn try_lock_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> Result<Option<Lock>, String> {
     use std::os::fd::AsRawFd as _;
     let path = dir.join("lock");
-    let f = std::fs::OpenOptions::new()
+    let f = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NOCTTY | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC)
         .mode(0o600)
         .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let m = f
+        .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    lock_file_ours(&path, &m, uid)?;
+    between();
     // SAFETY: flock of a descriptor this process holds.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         let e = std::io::Error::last_os_error();
@@ -195,7 +236,128 @@ fn lock_in(dir: &Path) -> Result<Lock, String> {
             format!("lock {}: {e}", path.display())
         });
     }
-    Ok(Lock { _held: f })
+    Ok(still_at(&path, &m).then(|| Lock {
+        held: f,
+        dir: dir.to_owned(),
+        uid,
+    }))
+}
+
+/// [`try_lock_in`], again while the lock goes meanwhile, each time after
+/// `make`.
+fn lock_after(
+    dir: &Path,
+    uid: u32,
+    make: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<Lock, String> {
+    for _ in 0..LOCK_TRIES {
+        make()?;
+        if let Some(lock) = try_lock_in(dir, uid, &mut || {})? {
+            return Ok(lock);
+        }
+    }
+    Err(format!(
+        "{} went each of the {LOCK_TRIES} times it was locked: nothing was changed; run the command again",
+        dir.join("lock").display()
+    ))
+}
+
+/// Takes [`LOCK`] in `dir`, which is there, without waiting.
+fn lock_in(dir: &Path, uid: u32) -> Result<Lock, String> {
+    lock_after(dir, uid, &mut || Ok(()))
+}
+
+/// Why [`Lock::remove_unused`] did not leave the state directory gone or
+/// named with what else it holds.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unremoved {
+    /// The lock at the path is not the one taken, so it did not exclude
+    /// others to the end: another holder may have run meanwhile.
+    Lost(String),
+    /// It was held throughout, and the directory could not be read or
+    /// removed.
+    Stays(String),
+}
+
+impl Lock {
+    /// Removes the state directory, and gives the lock back, when it holds
+    /// nothing but the lock; what else it holds otherwise, all of it left.
+    ///
+    /// For install and uninstall, which only borrow the directory for its
+    /// lock (bn-1nvn). The lock's file goes first, while it is held, so
+    /// that whoever opened it before sees that it went ([`try_lock_in`]);
+    /// then the directory, only if it is empty: another command may have
+    /// made its own lock there by then, and keeps it. A record, or anything
+    /// else in the directory, is never removed.
+    ///
+    /// # Errors
+    /// [`Unremoved`]: the lock is no longer the one taken, or the directory
+    /// cannot be read or removed.
+    pub fn remove_unused(self) -> Result<Vec<String>, Unremoved> {
+        self.remove_unused_with(&mut || {})
+    }
+
+    /// [`Lock::remove_unused`], with `between` run after the lock's file
+    /// went and before the directory does.
+    fn remove_unused_with(self, between: &mut dyn FnMut()) -> Result<Vec<String>, Unremoved> {
+        use std::os::fd::AsRawFd as _;
+        let done = self.remove_if_unused(between);
+        // Given back whatever came of it, not only closed: a child another
+        // thread forked shares the open file, and the `flock` with it, until
+        // its exec (bn-2l0h).
+        // SAFETY: flock of a descriptor this process holds.
+        unsafe { libc::flock(self.held.as_raw_fd(), libc::LOCK_UN) };
+        done
+    }
+
+    /// [`Lock::remove_unused_with`]'s steps, the lock held throughout.
+    fn remove_if_unused(&self, between: &mut dyn FnMut()) -> Result<Vec<String>, Unremoved> {
+        use Unremoved::{Lost, Stays};
+        let shown = self.dir.display();
+        let path = self.dir.join("lock");
+        let m = self
+            .held
+            .metadata()
+            .map_err(|e| Stays(format!("{}: {e}", path.display())))?;
+        let lost = || {
+            Lost(format!(
+                "{} is no longer the lock this command took",
+                path.display()
+            ))
+        };
+        if !still_at(&path, &m) {
+            return Err(lost());
+        }
+        state_dir_in(&self.dir, self.uid)
+            .map_err(|_| Stays("it is no longer a directory of root's with mode 0700".to_owned()))?
+            .ok_or_else(lost)?;
+        let mut others = Vec::new();
+        let unread = |e| Stays(format!("cannot read {shown}: {e}"));
+        for e in std::fs::read_dir(&self.dir).map_err(unread)? {
+            let name = e.map_err(unread)?.file_name();
+            if name != "lock" {
+                others.push(name.to_string_lossy().into_owned());
+            }
+        }
+        if !others.is_empty() {
+            others.sort();
+            return Ok(others);
+        }
+        std::fs::remove_file(&path)
+            .map_err(|e| Stays(format!("cannot remove {}: {e}", path.display())))?;
+        between();
+        match std::fs::remove_dir(&self.dir) {
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                Err(Stays(format!("cannot remove {shown}: {e}")))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
 }
 
 /// Takes [`LOCK`], for qualify, `playpen observer install` or `uninstall`.
@@ -203,14 +365,14 @@ fn lock_in(dir: &Path) -> Result<Lock, String> {
 /// Each takes it before it reads or changes the host and holds it until it
 /// returns, so that none of them begins while another runs (review
 /// cr-cfym68, round 8): refused while another holds it or a record is
-/// there.
+/// there. Install and uninstall end with [`Lock::remove_unused`].
 ///
 /// # Errors
 /// When the lock is held, a record is there, or [`DIR`] is not root's
 /// with mode 0700.
 pub fn exclude() -> Result<Lock, String> {
-    make_dir()?;
-    let lock = lock_in(Path::new(DIR))?;
+    let dir = Path::new(DIR);
+    let lock = lock_after(dir, 0, &mut || make_dir_in(dir, 0))?;
     pending()?.map_or_else(|| Ok(lock), |r| Err(unfinished(&r)))
 }
 
@@ -269,7 +431,7 @@ fn state_dir_in(dir: &Path, uid: u32) -> Result<Option<(u64, u64)>, String> {
             Ok(Some((m.dev(), m.ino())))
         }
         Ok(m) if m.is_dir() => Err(format!(
-            "{} is not a directory of root's with mode 0700 (UID {}, mode {:04o}): nothing was changed; check by hand who changed it and what it holds, then make it root's with mode 0700",
+            "{} is not a directory of root's with mode 0700 (UID {}, mode {:04o}): nothing was changed; check by hand what it holds, then make it root's with mode 0700",
             dir.display(),
             m.uid(),
             m.mode() & 0o7777
@@ -344,14 +506,7 @@ fn running_in(dir: &Path, uid: u32) -> Result<bool, String> {
     let m = f
         .metadata()
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if !m.is_file() || m.uid() != uid {
-        return Err(format!(
-            "{} is not qualify's lock (type {:o}, UID {}): check by hand what it is and remove it",
-            path.display(),
-            m.mode() & 0o170_000,
-            m.uid()
-        ));
-    }
+    lock_file_ours(&path, &m, uid)?;
     // SAFETY: flock of a descriptor this process holds; released with it.
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(false);
@@ -1190,24 +1345,31 @@ fn record_then_list(
     std::fs::File::open(dir).and_then(|d| d.sync_all())
 }
 
-/// [`DIR`], made root's with mode 0700 if it is not there; refused if it
-/// is there and is anything else.
-fn make_dir() -> Result<(), String> {
-    match std::fs::symlink_metadata(DIR) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(DIR).map_err(|e| format!("cannot make {DIR}: {e}"))?;
-            std::fs::set_permissions(DIR, std::fs::Permissions::from_mode(0o700))
-                .map_err(|e| format!("cannot chmod {DIR}: {e}"))?;
-        }
-        Err(e) => return Err(format!("{DIR}: {e}")),
-        Ok(_) => {}
+/// The state directory `dir`, made `uid`'s (this process's) with mode 0700
+/// if it is not there; refused if it is there and is anything else. It is
+/// never open to others: made with 0700, which a umask can only narrow,
+/// and then given all of 0700 (review cr-22tihb th-1vvhrv: a umask of 0177
+/// left one that every later command refused). That is by path: if another
+/// command removed it and made its own between the two, that one gets the
+/// mode it should have anyway, and only root can put anything else there.
+/// Another command that looks between the two, under such a umask, refuses
+/// and changes nothing. One that went meanwhile is no error: [`lock_after`]
+/// looks again.
+fn make_dir_in(dir: &Path, uid: u32) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => match std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("cannot chmod {}: {e}", dir.display()));
+            }
+            _ => {}
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("cannot make {}: {e}", dir.display())),
     }
     // As the restore reads it: a link or file there named for what it is
     // (review cr-1uyjza th-1xr845).
-    match state_dir_in(Path::new(DIR), 0)? {
-        Some(_) => Ok(()),
-        None => Err(format!("{DIR}: gone after it was made")),
-    }
+    state_dir_in(dir, uid).map(|_| ())
 }
 
 /// Removes the record, once [`differs`] found nothing, and then the list
@@ -2507,7 +2669,7 @@ fn restore_command_in(dir: &Path, uid: u32, between: &mut dyn FnMut()) -> (i32, 
         Err(e) => return (2, e, Outcome::Kept),
     }
     // Never while the qualification that owns the record still runs.
-    let lock = match lock_in(dir) {
+    let lock = match lock_in(dir, uid) {
         Ok(l) => l,
         Err(e) => return (1, e, Outcome::Kept),
     };
@@ -3896,8 +4058,10 @@ mod tests {
     #[test]
     fn a_second_qualification_neither_takes_the_lock_nor_overwrites_the_record() {
         let d = scratch("lock");
-        let first = lock_in(&d).unwrap_or_else(|e| panic!("{e}"));
-        let second = lock_in(&d).map(|_| ()).expect_err("a second lock");
+        let first = lock_in(&d, nix::unistd::geteuid().as_raw()).unwrap_or_else(|e| panic!("{e}"));
+        let second = lock_in(&d, nix::unistd::geteuid().as_raw())
+            .map(|_| ())
+            .expect_err("a second lock");
         assert!(
             second.contains("another observed-native qualification")
                 && second.contains("`playpen observer install` or `uninstall`"),
@@ -3906,15 +4070,200 @@ mod tests {
         // Given back, not only closed: a child another test thread forks
         // shares the open file description, and the flock with it, until
         // its exec closes it (bn-2l0h, as bn-kmq3).
-        let Lock { _held: file } = first;
+        let Lock { held: file, .. } = first;
         crate::forked_tests::unlock(file);
-        assert!(lock_in(&d).is_ok());
+        assert!(lock_in(&d, nix::unistd::geteuid().as_raw()).is_ok());
         create_record_in(&d, b"one").unwrap_or_else(|e| panic!("{e}"));
         assert!(create_record_in(&d, b"two").is_err());
         assert_eq!(
             std::fs::read(d.join("pending.json")).ok().as_deref(),
             Some(&b"one"[..])
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A state directory's path in a scratch directory, not made, and this
+    /// process's UID.
+    fn no_state_dir(name: &str) -> (PathBuf, PathBuf, u32) {
+        let d = scratch(name);
+        let dir = d.join("state");
+        (d, dir, nix::unistd::geteuid().as_raw())
+    }
+
+    /// Takes the lock as [`exclude`] does, in `dir`.
+    fn taken(dir: &Path, uid: u32) -> Result<Lock, String> {
+        lock_after(dir, uid, &mut || make_dir_in(dir, uid))
+    }
+
+    /// bn-1nvn: the directory a command borrowed for its lock goes with it,
+    /// and only when it holds nothing else: a record, a list with no
+    /// record and any other entry are kept, untouched and named, the lock
+    /// with them.
+    #[test]
+    fn the_state_directory_goes_only_when_it_holds_nothing_but_the_lock() {
+        let (d, dir, uid) = no_state_dir("borrowed");
+        let lock = taken(&dir, uid).expect("the lock");
+        assert_eq!(
+            std::fs::metadata(&dir).expect("the directory").mode() & 0o7777,
+            0o700
+        );
+        assert_eq!(lock.remove_unused(), Ok(Vec::new()));
+        assert!(std::fs::symlink_metadata(&dir).is_err(), "it is left");
+        for name in ["pending.json", "created", "notes"] {
+            let lock = taken(&dir, uid).expect("the lock");
+            std::fs::write(dir.join(name), b"kept").expect("write");
+            assert_eq!(lock.remove_unused(), Ok(vec![name.to_owned()]));
+            assert_eq!(
+                std::fs::read(dir.join(name)).ok().as_deref(),
+                Some(&b"kept"[..]),
+                "{name}"
+            );
+            assert!(dir.join("lock").exists(), "{name}: the lock went");
+            std::fs::remove_file(dir.join(name)).expect("rm");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Review cr-22tihb th-1vvhrv: under a umask that takes the owner's own
+    /// bits the state directory still gets mode 0700, so the command that
+    /// made it, and the next, take the lock. In a process of its own: the
+    /// umask is every thread's.
+    #[test]
+    fn a_restrictive_umask_leaves_a_state_directory_that_is_taken() {
+        crate::forked_tests::run_alone(
+            "qualification::pending::tests::state_directory_under_a_umask_alone",
+            Duration::from_secs(30),
+        );
+    }
+
+    #[test]
+    #[ignore = "run alone by a_restrictive_umask_leaves_a_state_directory_that_is_taken"]
+    fn state_directory_under_a_umask_alone() {
+        let (d, dir, uid) = no_state_dir("umask");
+        for mask in [0o177, 0o777] {
+            // SAFETY: umask(2) only sets this process's mask.
+            let before = unsafe { libc::umask(mask) };
+            let first = taken(&dir, uid);
+            // SAFETY: as above.
+            unsafe { libc::umask(before) };
+            let first = first.unwrap_or_else(|e| panic!("umask {mask:04o}: {e}"));
+            let mode = std::fs::metadata(&dir).expect("the directory").mode() & 0o7777;
+            assert_eq!(mode, 0o700, "umask {mask:04o}");
+            assert_eq!(first.remove_unused(), Ok(Vec::new()));
+            assert!(std::fs::symlink_metadata(&dir).is_err(), "it is left");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-1nvn: a command that opened the lock's file before its holder
+    /// removed it holds nothing by locking it: it is told to look again,
+    /// whether or not another command's lock is at the path by then.
+    #[test]
+    fn a_lock_removed_before_it_is_locked_is_not_taken() {
+        let (d, dir, uid) = no_state_dir("went");
+        for again in [false, true] {
+            let mut first = Some(taken(&dir, uid).expect("the first lock"));
+            let mut second = None;
+            let got = try_lock_in(&dir, uid, &mut || {
+                let first = first.take().expect("once");
+                assert_eq!(first.remove_unused(), Ok(Vec::new()));
+                if again {
+                    second = Some(taken(&dir, uid).expect("another command's lock"));
+                }
+            });
+            assert!(matches!(got, Ok(None)), "again {again}: {got:?}");
+            if let Some(second) = second {
+                let e = taken(&dir, uid).expect_err("while the other holds it");
+                assert!(e.contains("is running"), "{e}");
+                assert_eq!(second.remove_unused(), Ok(Vec::new()));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-1nvn: a command that takes the lock after its file went and before
+    /// the directory does makes its own there, and keeps both.
+    #[test]
+    fn a_lock_taken_while_the_directory_is_removed_is_kept() {
+        let (d, dir, uid) = no_state_dir("between");
+        let first = taken(&dir, uid).expect("the first lock");
+        let mut second = None;
+        assert_eq!(
+            first.remove_unused_with(&mut || second = Some(taken(&dir, uid).expect("the second"))),
+            Ok(Vec::new())
+        );
+        assert_eq!(running_in(&dir, uid), Ok(true), "the second's lock went");
+        let e = taken(&dir, uid).expect_err("a third");
+        assert!(e.contains("is running"), "{e}");
+        assert_eq!(second.expect("the second").remove_unused(), Ok(Vec::new()));
+        assert!(std::fs::symlink_metadata(&dir).is_err(), "it is left");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-1nvn: a holder whose lock is no longer the file at the path
+    /// removes nothing.
+    #[test]
+    fn a_holder_whose_lock_is_not_at_the_path_removes_nothing() {
+        let (d, dir, uid) = no_state_dir("swapped");
+        let lock = taken(&dir, uid).expect("the lock");
+        std::fs::rename(dir.join("lock"), d.join("aside")).expect("mv");
+        std::fs::write(dir.join("lock"), b"another").expect("write");
+        let e = lock.remove_unused().expect_err("another's lock");
+        assert!(
+            matches!(&e, Unremoved::Lost(w) if w.contains("no longer the lock")),
+            "{e:?}"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("lock")).ok().as_deref(),
+            Some(&b"another"[..])
+        );
+        // The whole directory gone is the lock lost too; one whose mode was
+        // changed, the lock still in it, only stays.
+        std::fs::remove_dir_all(&dir).expect("rm");
+        let lock = taken(&dir, uid).expect("the lock");
+        std::fs::remove_dir_all(&dir).expect("rm");
+        let e = lock.remove_unused().expect_err("no directory");
+        assert!(matches!(e, Unremoved::Lost(_)), "{e:?}");
+        let lock = taken(&dir, uid).expect("the lock");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let e = lock.remove_unused().expect_err("another mode");
+        assert!(matches!(e, Unremoved::Stays(_)), "{e:?}");
+        assert!(dir.join("lock").exists(), "the lock went");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// bn-1nvn, bn-3jo1's rules: a link, a FIFO, or a file others may open
+    /// at the lock's path is refused, named and left, never locked.
+    #[test]
+    fn only_a_private_regular_file_is_the_lock() {
+        let (d, dir, uid) = no_state_dir("notalock");
+        make_dir_in(&dir, uid).expect("the directory");
+        let path = dir.join("lock");
+        let target = d.join("target");
+        std::fs::write(&target, b"").expect("write");
+        let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+        let puts: [(&str, &dyn Fn()); 3] = [
+            ("a link", &|| {
+                std::os::unix::fs::symlink(&target, &path).expect("ln");
+            }),
+            ("a FIFO", &|| {
+                // SAFETY: a NUL-terminated path.
+                assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            }),
+            ("mode 0644", &|| {
+                std::fs::write(&path, b"").expect("write");
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
+                    .expect("chmod");
+            }),
+        ];
+        for (what, put) in puts {
+            put();
+            let e = taken(&dir, uid).expect_err(what);
+            assert!(e.contains(&path.display().to_string()), "{what}: {e}");
+            assert!(!e.contains("is running"), "{what}: {e}");
+            assert!(std::fs::symlink_metadata(&path).is_ok(), "{what}: it went");
+            std::fs::remove_file(&path).expect("rm");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -4327,14 +4676,14 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
         assert_eq!(running_in(&dir, uid), Ok(false), "a directory, no lock");
         assert!(!dir.join("lock").exists(), "running_in made the lock");
-        let held = lock_in(&dir).expect("the lock");
+        let held = lock_in(&dir, uid).expect("the lock");
         assert_eq!(
             running_in(&dir, uid),
             Ok(true),
             "a directory, its lock held"
         );
         // Given back, not only closed (bn-2l0h, as bn-kmq3).
-        let Lock { _held: file } = held;
+        let Lock { held: file, .. } = held;
         crate::forked_tests::unlock(file);
         assert_eq!(
             running_in(&dir, uid),
