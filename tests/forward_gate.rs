@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use playpen::approval::{AllowRule, Approval, EndsAt, Net, Ports, Proto, parse_allow};
+use playpen::lease::{Lease, Renewal, monotonic};
+use playpen::netlink::put_lease;
 use playpen::observer::judge::{
     Authorized, Effect, Files, Judge, Network, Outcome, Record, StreamPeer,
 };
@@ -221,8 +223,8 @@ fn readback_of_the_rendered_gate_passes() {
         ),
     ] {
         let approval = approval(specs, end);
-        let json = load(&render_forward(&approval, &links()));
-        let found = verify_forward(&json, &approval, &links())
+        let json = load(&render_forward(&approval, &links(), false));
+        let found = verify_forward(&json, &approval, &links(), false)
             .unwrap_or_else(|e| panic!("{specs:?} {end:?}: {e}"));
         assert_eq!(found.ipv4, Coverage::Assessed);
         assert_eq!(found.ipv6, Coverage::NotAssessed);
@@ -287,6 +289,45 @@ fn generated_links() -> impl Strategy<Value = ForwardLinks> {
         })
 }
 
+/// The leased gate as nft loaded it reads back, with its set empty; and a
+/// gate with a lease and one without are not taken for each other, nor one
+/// whose lease is held already, or comes after an accept.
+#[test]
+fn readback_of_a_leased_gate() {
+    require_nft!();
+    let approval = approval(
+        &["198.51.100.7:8000/tcp", "192.0.2.0/30:8000-8002/udp"],
+        Some("2026-12-01T12:34:56Z"),
+    );
+    let text = render_forward(&approval, &links(), true);
+    let json = load(&text);
+    let found = verify_forward(&json, &approval, &links(), true).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(found.grants, [0, 1]);
+    check_accepts(&json, &approval).unwrap_or_else(|e| panic!("{e}"));
+    let why = |json: &str, leased| {
+        verify_forward(json, &approval, &links(), leased).expect_err("not the gate asked for")
+    };
+    assert!(why(&json, false).contains("lapsed") || why(&json, false).contains("differ"));
+    let plain = load(&render_forward(&approval, &links(), false));
+    assert!(why(&plain, true).contains("no lease rule"));
+    let held = load(&text.replace(
+        "\t\tflags timeout\n",
+        "\t\tflags timeout\n\t\telements = { 0 timeout 1h }\n",
+    ));
+    assert!(why(&held, true).contains("the lease set is not empty"));
+    // Each direction's rule, moved behind the accepts.
+    for rule in [
+        "\t\tiifname \"tap0\" meta mark != @lease counter name \"lapsed\" drop\n",
+        "\t\toifname \"tap0\" meta mark != @lease drop\n",
+    ] {
+        let end = "\t}\n\tchain input {\n";
+        assert!(text.contains(rule) && text.contains(end));
+        let late = text.replace(rule, "").replace(end, &format!("{rule}{end}"));
+        let e = why(&load(&late), true);
+        assert!(e.contains("comes before the lease rule"), "{e}");
+    }
+}
+
 /// For random valid approvals and interface names, the readback of the
 /// rendered gate as nft loaded it passes, and every accept maps to a grant.
 #[test]
@@ -300,8 +341,8 @@ fn readback_of_any_rendered_gate_passes() {
         .run(
             &(generated_approval(), generated_links()),
             |(approval, links)| {
-                let json = load(&render_forward(&approval, &links));
-                let found = verify_forward(&json, &approval, &links)
+                let json = load(&render_forward(&approval, &links, false));
+                let found = verify_forward(&json, &approval, &links, false)
                     .map_err(|e| TestCaseError::fail(format!("readback: {e}")))?;
                 prop_assert_eq!(&found.grants, &indices(&approval, true));
                 prop_assert_eq!(&found.withheld, &indices(&approval, false));
@@ -571,7 +612,8 @@ fn approved_traffic_passes_and_refused_traffic_is_counted() {
     assert!(drops.packets > 0);
     // The gate read back as loaded, before the traffic.
     let before = std::fs::read_to_string(dir.join("before.json")).unwrap_or_else(|e| panic!("{e}"));
-    let found = verify_forward(&before, &approval, &links()).unwrap_or_else(|e| panic!("{e}"));
+    let found =
+        verify_forward(&before, &approval, &links(), false).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(found.grants, [0]);
     assert_eq!(found.withheld, [1]);
     assert_eq!(found.ipv6, Coverage::NotAssessed);
@@ -603,7 +645,7 @@ fn run_topology(approval: &Approval, targets: &[&str]) -> PathBuf {
         0o755,
     );
     let rules = dir.join("gate.nft");
-    write(&rules, &render_forward(approval, &links()), 0o644);
+    write(&rules, &render_forward(approval, &links(), false), 0o644);
     let out = Command::new("unshare")
         .args(["--user", "--map-root-user", "--net"])
         .arg(&script)
@@ -707,7 +749,7 @@ fn flows_opened_before_the_gate_pass_only_by_a_grant() {
             0o755,
         );
         let rules = dir.join("gate.nft");
-        write(&rules, &render_forward(&approval, &links()), 0o644);
+        write(&rules, &render_forward(&approval, &links(), false), 0o644);
         let open = dir.join("open.nft");
         write(&open, OPEN, 0o644);
         let out = Command::new("unshare")
@@ -767,4 +809,390 @@ fn flows_opened_before_the_gate_pass_only_by_a_grant() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// After [`SETUP`]: a UDP packet every millisecond from the guest to the
+/// remote end, each with the time it was sent, and one TCP connection on
+/// which both ends send every millisecond, while the gateway drives the
+/// lease. `$T` is this test binary.
+const LEASE: &str = r#"export OUT RULES
+ROLE=receive nsenter -t "$R" -n "$T" --exact lease_roles --ignored >/dev/null 2>&1 &
+A=$!
+ROLE=send nsenter -t "$G" -n "$T" --exact lease_roles --ignored >/dev/null 2>&1 &
+B=$!
+ROLE=accept nsenter -t "$R" -n "$T" --exact lease_roles --ignored >/dev/null 2>&1 &
+C=$!
+ROLE=connect nsenter -t "$G" -n "$T" --exact lease_roles --ignored >/dev/null 2>&1 &
+D=$!
+trap 'kill $G $R $A $B $C $D 2>/dev/null || true' EXIT
+ROLE=drive timeout -s KILL 50 "$T" --exact lease_roles --ignored --nocapture
+"#;
+
+/// nft in the gateway's namespace.
+fn nft(args: &[&str]) -> String {
+    let out = Command::new("nft")
+        .env("TZ", "UTC0")
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("nft: {e}"));
+    assert!(out.status.success(), "nft {args:?}: {}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+fn listing() -> String {
+    nft(&["--json", "list", "table", "inet", "playpen"])
+}
+
+const MS: u64 = 1_000_000;
+
+fn pause(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// Stops this whole process for `ms`, as a signal from outside would.
+fn stop_for(ms: u64) {
+    let me = std::process::id();
+    let mut waker = Command::new("sh")
+        .args([
+            "-c",
+            &format!("sleep {}.{:03}; kill -CONT {me}", ms / 1000, ms % 1000),
+        ])
+        .spawn()
+        .unwrap_or_else(|e| panic!("{e}"));
+    nix::sys::signal::raise(nix::sys::signal::Signal::SIGSTOP).unwrap_or_else(|e| panic!("{e}"));
+    let _ = waker.wait();
+}
+
+/// The gate loaded afresh, and its lease.
+struct Gate {
+    lease: Lease,
+    /// Before each send in turn: stopped for so many milliseconds.
+    stops: Vec<u64>,
+    sends: usize,
+}
+
+impl Gate {
+    fn load(rules: &str) -> Self {
+        nft(&["-f", rules]);
+        Self {
+            lease: Lease::default(),
+            stops: Vec::new(),
+            sends: 0,
+        }
+    }
+
+    fn renew(&mut self, end: u64) -> Renewal {
+        let (stops, sends) = (&self.stops, &mut self.sends);
+        self.lease.renew(end, monotonic, |ms, replace| {
+            if let Some(&ms) = stops.get(*sends) {
+                stop_for(ms);
+            }
+            *sends += 1;
+            put_lease(ms, replace)
+        })
+    }
+}
+
+/// When each packet that arrived from `from` on had been sent.
+fn arrived(out: &str, from: u64) -> Vec<u64> {
+    std::fs::read_to_string(Path::new(out).join("arrived"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .filter(|at| *at >= from)
+        .collect()
+}
+
+/// The last packet that passed, against the lease's `end`: never past the
+/// margin, and not long before it either.
+fn ended_at(out: &str, end: u64, what: &str) {
+    while monotonic() < end + 400 * MS {
+        pause(20);
+    }
+    let last = arrived(out, 0).last().copied().unwrap_or(0);
+    let late = (i128::from(last) - i128::from(end)) / i128::from(MS);
+    println!("OBS {what}: the last packet {late} ms after the lease's end");
+    assert!((-500..=100).contains(&late), "{what}: {late} ms");
+    let last = received(out, UDP_BACK, 0).last().copied().unwrap_or(0);
+    let late = (i128::from(last) - i128::from(end)) / i128::from(MS);
+    println!("OBS {what}: the last to the guest {late} ms after the lease's end");
+    assert!(
+        (-500..=100).contains(&late),
+        "{what}, to the guest: {late} ms"
+    );
+}
+
+/// What reaches the guest of the UDP flow: the remote end sends every
+/// millisecond on its own once it knows the guest, whether or not the
+/// guest's packets still come. So this shows the return direction's rule;
+/// the TCP connection does not, for it stops both ways when either is shut.
+const UDP_BACK: &str = "udp-at-guest";
+
+/// Both directions of the TCP connection, by the file of who received.
+const TCP: [&str; 2] = ["tcp-at-remote", "tcp-at-guest"];
+
+/// When each piece that `who` received from `from` on had come.
+fn received(out: &str, who: &str, from: u64) -> Vec<u64> {
+    std::fs::read_to_string(Path::new(out).join(who))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .filter(|at| *at >= from)
+        .collect()
+}
+
+/// Notes when each packet came.
+fn note(socket: &std::net::UdpSocket, out: &str, who: &str) {
+    let mut log = std::fs::File::create(Path::new(out).join(who)).unwrap_or_else(|e| panic!("{e}"));
+    let mut buf = [0; 64];
+    loop {
+        // An ICMP error to what was sent is not the end of it.
+        if socket.recv(&mut buf).is_ok() {
+            writeln!(log, "{}", monotonic()).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+/// One end of the TCP connection: sends every millisecond, and notes when
+/// anything came.
+fn exchange(stream: std::net::TcpStream, out: &str, who: &str) {
+    stream.set_nodelay(true).unwrap_or_else(|e| panic!("{e}"));
+    let mut sender = stream.try_clone().unwrap_or_else(|e| panic!("{e}"));
+    std::thread::spawn(move || {
+        while sender.write_all(b"x").is_ok() {
+            pause(1);
+        }
+    });
+    let mut stream = stream;
+    let mut log = std::fs::File::create(Path::new(out).join(who)).unwrap_or_else(|e| panic!("{e}"));
+    let mut buf = [0; 4096];
+    while std::io::Read::read(&mut stream, &mut buf).is_ok_and(|n| n > 0) {
+        writeln!(log, "{}", monotonic()).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+fn drive(rules: &str, out: &str) {
+    let lapsed = || counter(&listing(), "lapsed").expect("the lapsed counter");
+    // Closed until the grant, and counted.
+    let mut gate = Gate::load(rules);
+    std::fs::write(Path::new(out).join("gated"), "").unwrap_or_else(|e| panic!("{e}"));
+    let from = monotonic();
+    pause(400);
+    assert!(lapsed() > 0, "no packet was refused: is anything sent?");
+    assert_eq!(arrived(out, from), [0; 0], "before the grant");
+    // Renewed over and over, nothing is dropped.
+    assert_eq!(gate.renew(monotonic() + 1900 * MS), Renewal::Held);
+    // The connection opens, once the lease lets it.
+    let until = monotonic() + 10_000 * MS;
+    while TCP.iter().any(|who| received(out, who, 0).is_empty()) {
+        assert!(monotonic() < until, "no TCP connection");
+        assert_eq!(gate.renew(monotonic() + 1900 * MS), Renewal::Held);
+        pause(5);
+    }
+    let (before, from) = (lapsed(), monotonic());
+    let mut end = 0;
+    for _ in 0..200 {
+        end = monotonic() + 2000 * MS;
+        assert_eq!(gate.renew(end), Renewal::Held);
+        pause(5);
+    }
+    assert_eq!(lapsed(), before, "dropped while the lease was renewed");
+    let passed = arrived(out, from).len();
+    println!("OBS renewals: 200, {passed} packets passed, none refused");
+    assert!(passed > 200, "{passed}");
+    for who in [TCP[0], TCP[1], UDP_BACK] {
+        let n = received(out, who, from).len();
+        println!("OBS renewals: {n} pieces, {who}");
+        assert!(n > 200, "{who}: {n}");
+    }
+    // One element: the run's mark, with the timeout sent.
+    let set = nft(&["--json", "list", "set", "inet", "playpen", "lease"]);
+    let set: Value = serde_json::from_str(&set).unwrap_or_else(|e| panic!("{e}"));
+    let elements = set["nftables"][1]["set"]["elem"].as_array().cloned();
+    let elements = elements.unwrap_or_default();
+    assert_eq!(elements.len(), 1, "{set}");
+    assert_eq!(elements[0]["elem"]["val"], 0, "{set}");
+    // nft lists whole seconds: 2 s less the time to the send.
+    let timeout = elements[0]["elem"]["timeout"].as_u64();
+    assert!(matches!(timeout, Some(1 | 2)), "{set}");
+    ended_at(out, end, "not renewed");
+    // The open connection too, each way: by when a piece came, as TCP sends
+    // again what was lost.
+    for who in TCP {
+        let last = received(out, who, 0).last().copied().unwrap_or(0);
+        let late = (i128::from(last) - i128::from(end)) / i128::from(MS);
+        println!("OBS not renewed, {who}: the last piece {late} ms after the lease's end");
+        assert!((-500..=100).contains(&late), "{who}: {late} ms");
+    }
+    // Gone for good.
+    let from = monotonic();
+    assert_eq!(gate.renew(monotonic() + 1000 * MS), Renewal::Lapsed);
+    pause(300);
+    assert_eq!(arrived(out, from), [0; 0], "after the lapse");
+    for who in [TCP[0], TCP[1], UDP_BACK] {
+        assert_eq!(received(out, who, from), [0; 0], "after the lapse: {who}");
+    }
+
+    // Stopped between the clock and the send: corrected, on time.
+    for (stops, sends) in [(vec![0, 300], 3), (vec![0, 300, 300, 300], 5)] {
+        let mut gate = Gate::load(rules);
+        gate.stops = stops;
+        assert_eq!(gate.renew(monotonic() + 2500 * MS), Renewal::Held);
+        let end = monotonic() + 3000 * MS;
+        let got = gate.renew(end);
+        assert_eq!(got, Renewal::Held, "{:?}", gate.stops);
+        assert_eq!(gate.sends, sends, "{:?}", gate.stops);
+        ended_at(out, end, &format!("stopped {:?}", gate.stops));
+    }
+    // Each time: given up. And past the older end: refused, nothing added.
+    let mut gate = Gate::load(rules);
+    gate.stops = vec![0, 300, 300, 300, 300];
+    assert_eq!(gate.renew(monotonic() + 2500 * MS), Renewal::Held);
+    let got = gate.renew(monotonic() + 3000 * MS);
+    assert!(matches!(got, Renewal::Cut(_)), "{got:?}");
+    let mut gate = Gate::load(rules);
+    gate.stops = vec![0, 1200];
+    let end = monotonic() + 800 * MS;
+    assert_eq!(gate.renew(end), Renewal::Held);
+    assert_eq!(gate.renew(monotonic() + 3000 * MS), Renewal::Lapsed);
+    ended_at(out, end, "stopped past the older end");
+
+    // playpen's own cut beats the lease, in a race too.
+    for round in 0..20 {
+        let mut gate = Gate::load(rules);
+        assert_eq!(gate.renew(monotonic() + 5000 * MS), Renewal::Held);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let cut = std::thread::scope(|s| {
+            let gate = &mut gate;
+            let renewing = s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    assert_eq!(gate.renew(monotonic() + 5000 * MS), Renewal::Held);
+                }
+            });
+            pause(5);
+            let limit = std::time::Duration::from_secs(5);
+            playpen::sandbox::close_egress_within(Path::new("nft"), limit)
+                .unwrap_or_else(|e| panic!("{e}"));
+            let cut = monotonic();
+            pause(60);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            renewing.join().unwrap_or_else(|_| panic!("renewing"));
+            cut
+        });
+        // A packet sent just after may have been stamped before its send.
+        let after = arrived(out, cut);
+        assert_eq!(after, [0; 0], "round {round}: passed after the cut");
+        // By when it came: one on its way as the cut was made may be late.
+        let after = received(out, UDP_BACK, cut + 20 * MS);
+        assert_eq!(after, [0; 0], "round {round}: to the guest after the cut");
+        assert!(counter(&listing(), "cut").is_some_and(|n| n > 0));
+    }
+}
+
+/// One of the processes of [`the_lease_on_a_real_gate`].
+#[test]
+#[ignore = "a helper process of the_lease_on_a_real_gate"]
+fn lease_roles() {
+    let var = |name: &str| std::env::var(name).unwrap_or_default();
+    let out = var("OUT");
+    let role = var("ROLE");
+    // Nothing of the guest's before the gate is loaded: a flow opened with
+    // no table is not masqueraded, and the gate then cuts it off for good.
+    while matches!(role.as_str(), "send" | "connect") && !Path::new(&out).join("gated").exists() {
+        pause(5);
+    }
+    match role.as_str() {
+        "send" => {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap_or_else(|e| panic!("{e}"));
+            let back = socket.try_clone().unwrap_or_else(|e| panic!("{e}"));
+            std::thread::spawn(move || note(&back, &out, UDP_BACK));
+            loop {
+                let _ = socket.send_to(&monotonic().to_ne_bytes(), "198.51.100.7:8000");
+                pause(1);
+            }
+        }
+        "receive" => {
+            let socket =
+                std::net::UdpSocket::bind("198.51.100.7:8000").unwrap_or_else(|e| panic!("{e}"));
+            let mut log = std::fs::File::create(Path::new(&out).join("arrived"))
+                .unwrap_or_else(|e| panic!("{e}"));
+            let mut buf = [0; 8];
+            let mut answering = false;
+            while let Ok((_, guest)) = socket.recv_from(&mut buf) {
+                writeln!(log, "{}", u64::from_ne_bytes(buf)).unwrap_or_else(|e| panic!("{e}"));
+                if !answering {
+                    answering = true;
+                    let back = socket.try_clone().unwrap_or_else(|e| panic!("{e}"));
+                    std::thread::spawn(move || {
+                        loop {
+                            let _ = back.send_to(b"back", guest);
+                            pause(1);
+                        }
+                    });
+                }
+            }
+        }
+        "accept" => {
+            let listener =
+                std::net::TcpListener::bind("198.51.100.7:8001").unwrap_or_else(|e| panic!("{e}"));
+            let (stream, _) = listener.accept().unwrap_or_else(|e| panic!("{e}"));
+            exchange(stream, &out, TCP[0]);
+        }
+        "connect" => {
+            let to = SocketAddr::from(([198, 51, 100, 7], 8001));
+            let patience = std::time::Duration::from_millis(100);
+            loop {
+                match std::net::TcpStream::connect_timeout(&to, patience) {
+                    Ok(stream) => break exchange(stream, &out, TCP[1]),
+                    // Closed until the first grant.
+                    Err(_) => pause(5),
+                }
+            }
+        }
+        "drive" => drive(&var("RULES"), &out),
+        _ => {}
+    }
+}
+
+/// The lease as playpen puts it, on the gate as nft loaded it, with a packet
+/// every millisecond: closed until granted, open without a drop while
+/// renewed, closed at its end and then for good; ending on time when the
+/// renewing process is stopped (SIGSTOP) between its clock and its send; and
+/// never undoing a cut, playpen's own. An open TCP connection ends with the
+/// lease too, and so does what the remote end sends to the guest by itself.
+#[test]
+fn the_lease_on_a_real_gate() {
+    if let Some(why) = topology_skip_reason() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    let dir = tmpdir("lease");
+    let script = dir.join("lease.sh");
+    write(
+        &script,
+        &format!("#!/bin/sh\nset -eu\nT=\"$1\"; RULES=\"$2\"; OUT=\"$3\"\n{SETUP}{LEASE}"),
+        0o755,
+    );
+    let rules = dir.join("gate.nft");
+    let approval = approval(&["198.51.100.7:8000/udp", "198.51.100.7:8001/tcp"], None);
+    write(&rules, &render_forward(&approval, &links(), true), 0o644);
+    let out = Command::new("unshare")
+        .args(["--user", "--map-root-user", "--net"])
+        .arg(&script)
+        .arg(std::env::current_exe().unwrap_or_else(|e| panic!("{e}")))
+        .arg(&rules)
+        .arg(&dir)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run unshare: {e}"));
+    let said = text(&out.stdout);
+    for line in said.lines().filter(|l| l.contains("OBS ")) {
+        println!("{line}");
+    }
+    assert!(
+        out.status.success() && said.contains("1 passed"),
+        "{}: {said}\n{}",
+        out.status,
+        text(&out.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

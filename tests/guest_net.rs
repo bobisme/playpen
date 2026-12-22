@@ -776,7 +776,7 @@ fn full(probe: &Path, nft: &Path) -> Result<(), String> {
     }
     let up = tap.uplink(Duration::from_secs(10))?;
     say(&format!("SUP uplink {}", up.links().uplink().as_str()));
-    let gated = up.load_gate(nft, &approval()?)?;
+    let gated = up.load_gate(nft, &approval()?, false)?;
     say(&format!(
         "SUP readback {}",
         serde_json::to_string(gated.readback()).map_err(|e| e.to_string())?
@@ -870,7 +870,7 @@ fn vmmfirst(probe: &Path, nft: &Path) -> Result<(), String> {
     // The probe writes every 20 ms: time for a good many frames.
     std::thread::sleep(Duration::from_millis(500));
     say(&format!("SUP received_before_gate {}", listeners.drain()));
-    match up.load_gate(nft, &approval()?) {
+    match up.load_gate(nft, &approval()?, false) {
         Ok(gated) => {
             say("SUP load_gate loaded");
             let _ = gated.teardown();

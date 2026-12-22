@@ -1932,12 +1932,114 @@ so a descendant holding its pipes neither blocks the supervisor nor
 outlives the call. A cut that fails kills the VMM at once; if the supervisor has not answered the cut within 0.5 s, playpen
 kills the VMM's leaf itself. Without `--until` nothing else would stop
 the guest reaching its grants. `hostile.stop_asked_at`, `cut_error`,
-`cut_timed_out`, `stop_to_kill_s` and `stop_to_vmm_gone_s` record it, and
+`cut_timed_out`, `stop_to_kill_s` and `stop_to_vmm_gone_s` (left out when no
+VMM had started) record it, and
 such a run fails. If the supervisor stage has not finished 10 s after a
 stop, playpen kills it (and with it the run's PID namespace), reads its
 pipe for at most 2 s more, and reports the run failed and not cleaned. The stop signals are blocked and read from a
 signalfd made before anything of the guest starts; when it cannot be
-made, the run is refused and cleaned up, never run unstoppable. No IPv6: the guest kernel is built without it,
+made, the run is refused and cleaned up, never run unstoppable.
+
+With `--pass` the gate also needs a lease: it forwards nothing, in either
+direction, unless its set `lease` holds the run's mark, whose element has
+a timeout. Those two rules come after the end rules and before every accept,
+open connections' included, and count the guest's packets in `lapsed`. The
+pass is re-read every 2 s, counted from start to start, in a child process,
+so playpen never waits on the pass's filesystem and goes on answering its stop
+signals. A re-read that finds the pass good, complete and with exit
+status 0, renews the lease to 7 s after that re-read's **start**, a time
+taken before the child is made. The supervisor stage sends the renewal to
+the kernel as one netlink transaction, which replaces the element; it
+cannot renew one that has expired. A renewal that reaches the kernel more
+than 0.1 s late is sent again, worked out anew, at most three times, and then
+the stage kills the VMM and cuts. So the network closes at most 7.1 s after
+the start of the last re-read that found the pass good, by the kernel,
+whatever playpen does. The exception needs signals only the user or root can send, with
+playpen stopped and the supervisor stage stopped at exact moments:
+
+- Twice: up to 12.1 s. The first stop, between the stage's clock and its
+  send, can last what the older lease has left, or the kernel refuses the
+  renewal: 5.1 s at most, as re-reads begin 2 s apart and that lease ends at
+  most 7.1 s after its own began. So a timeout of up to 7 s starts up to
+  5.1 s late: 5.1 + 7. The second stop keeps the stage from correcting it. If
+  that stop falls inside the correction instead, the stage runs again before
+  the late lease ends, finds the end it was asked for passed, and kills the
+  VMM at once, before it cuts.
+- Three times: up to 14 s, however long the first stop is. A correction
+  worked out A seconds after the re-read's start has a timeout of 7 - A, and
+  must reach the kernel before the late lease ends, at 7 + A at most:
+  7 + A + 7 - A. The third stop keeps the stage from seeing that this is late
+  too. More stops do not add to it.
+
+A delay of the stage of more than 0.1 s from load counts as a stop here: on
+a loaded host, two stops at exact moments can reach 14 s.
+
+A script that makes the same transactions, not playpen's test suite, measured
+11.9 s and 13.9 s.
+
+The VMM starts only once the first of these re-reads has granted the lease.
+A grant that the kernel refuses is tried again every 0.05 s until 7 s after
+that re-read's start; then the run is refused, with the kernel's answer, and
+nothing is run.
+
+- A re-read that finds the pass against the run ends it at once, as above.
+- One that does not answer within 3 s ends it too, though the pass may still
+  be good: `stopped_by_pass` is true and the reason says so.
+- One that could not be made (no process, or a child that died) is not a
+  verdict: it is tried again every 0.25 s until the lease ends.
+- When the lease ends, the supervisor stage kills the VMM, and the run fails.
+  `hostile.pass_lapse` says why: `pass-unanswered` (`stopped_by_pass` true),
+  `playpen-slow` (playpen was stopped or not run in time; false) or
+  `not-checked` (no re-read could be made; false). So a run on a pass does
+  not survive Ctrl-Z for more than a few seconds.
+- If the supervisor stage alone is stopped and the pass stays good, the
+  kernel closes the network as above, but nothing kills the VMM: it runs on
+  without a network until the stage continues, and the run then ends as
+  `playpen-slow`. A stop of playpen, or a pass found revoked, still kills
+  it, 0.5 s after the cut that the stage does not answer. The VMM also runs on
+  without a network when playpen itself is stopped within the 2 s of grace
+  after it asked for the cut, until playpen continues. If the stage is
+  killed, the VMM dies with it, and the run fails.
+- When the run ends without a stop while a re-read is under way, the network
+  is gone with it, and playpen waits for that re-read, normally for what is
+  left of its 3 s. If it finds the pass good, the run's own result stands. If
+  it finds the pass against the run, or does not answer, the run fails as
+  above, with `the run had already ended, but at its last check` in the
+  reason. One that could not be made is tried again as above. So the longest
+  wait is until 7 s after the start of the last re-read that found the pass
+  good, and up to 2 s more for a re-read that SIGKILL cannot end. A stop
+  signal ends it at once, and the run then fails as stopped. The approval's
+  end does not: a run that was over in time does not fail for it, nor for the
+  pass's expiry, which a re-read begun after the run's end judges at that
+  end. `ended_at` is the run's end, before this wait.
+- Any of these before the VMM has started refuses the run, with nothing run.
+
+A re-read that SIGKILL cannot end (its filesystem holds it) is left after
+2 s, named in `failures`; it holds only its own pipe and the pass's
+directory open, and the run's empty scope stays until it ends. After the
+stop the teardown's look at the mounts is the only other thing that touches
+the pass's filesystem, within its own bound ("Teardown", below). A
+filesystem that answers with old content is not noticed.
+
+Without `--pass` the gate has no lease, and none of the above applies. While
+playpen runs, a stop signal and the approval's end are acted on also when the
+supervisor stage is stopped: 0.5 s after a cut that the stage does not
+answer, playpen kills the VMM, again and again until the stage answers or no
+VMM is left, and 10 s after the stop it kills the stage. One gap is left:
+while playpen waits for pasta to start (10 s at most, and some seconds more to
+clear one that failed), it looks at no signal, and the stage may start the VMM
+meanwhile, with its network. playpen acts on the signal once pasta has
+started or failed.
+
+While playpen itself is stopped, nothing of it acts. Ctrl-Z stops playpen
+alone: the stage and the VMM are in a session of their own, and do not get
+the terminal's signal. The
+guest then runs on and keeps its network until the end second of `--until`,
+from which the gate's own time rule refuses its traffic, and without a limit
+when there is no `--until`. When playpen continues, it acts on what it
+missed. If it is killed, stopped or not, the stage and the VMM die with it.
+
+No IPv6: the guest kernel is built without it,
 the TAP has no IPv6 address, and the gate forwards no IPv6, so there is no
 neighbour discovery or router advertisement to filter; an IPv6 grant is
 withheld.
@@ -2035,7 +2137,9 @@ request images), `channel` (the receiver's counts, the guest's claims in
 `guest`, the streams, exports and serial log's counters as the host
 measured them), `exports`, `exit_claimed` (the guest's claim; the host
 cannot see the command end), `failures`, `vmm_exit`, `cut_at`,
-`cut_packets`, `late_packets` (with an end), `grant_packets` (per grant,
+`cut_packets`, `late_packets` (with an end), `lapsed_packets` (with a
+pass; these three are what `refused_after_end` sums), `pass_lapse` (when the
+lease ended the run), `grant_packets` (per grant,
 in the order of `allowed`; null for a withheld IPv6 grant), `teardown`
 and `timings`. Each entry of `exports` is one export connection, in
 arrival order, then each declared export that had none: `index`,
@@ -2822,7 +2926,7 @@ Written by `run --format json` or `run --report FILE`. Field names are stable.
 | `lookups_error` | string or null | why the record of names could not be read |
 | `contacted` | object or null | present only with `--report-contacts`: `{"destinations": [{"address", "protocol", "port", "packets", "answered", "reset"}], "truncated": bool}`, as shown in "Contacted destinations in private reports"; null when `outcome` is not `"ran"` or the record could not be read |
 | `contacted_error` | string or null | present only with `--report-contacts`: why the record of contacted destinations could not be read |
-| `refused_after_end` | integer or null | packets the command sent that the firewall refused because the approval had ended: by the time rule from the end second on, or by the cut once playpen stopped the command (section 6.1). Not part of `dropped`, not unapproved destinations, and not judged by `--fail-on-drop`. Null when the counters could not be read. With `--on-drop` and a tripped cut, the time rule's packets only, and null also when the `cut` counter could not be read: every packet the cut refused came after the trip and is in `egress_cut.refused` |
+| `refused_after_end` | integer or null | packets the command sent that the firewall refused because the approval had ended: by the time rule from the end second on, or by the cut once playpen stopped the command (section 6.1); for a hostile-preview run with a pass, also those refused because no re-read had confirmed the pass in time. Not part of `dropped`, not unapproved destinations, and not judged by `--fail-on-drop`. Null when the counters could not be read. With `--on-drop` and a tripped cut, the time rule's packets only, and null also when the `cut` counter could not be read: every packet the cut refused came after the trip and is in `egress_cut.refused` |
 | `socket_guard` | `"landlock"` or `"mounts_only"` | how host Unix sockets were kept from the command; `"mounts_only"` with `--without-landlock` |
 | `vsock` | `"local"`, `"unavailable"`, `"not_confined"`, `"global"`, or null | the VM sockets (AF_VSOCK) of the sandbox, as C read `/proc/sys/net/vsock/ns_mode` in the sandbox's network namespace (section 5, step 4): `"local"`, they reach only VM sockets of the sandbox; `"unavailable"`, the kernel cannot create them; `"not_confined"`, the kernel has them and no VSOCK namespace mode (before Linux 7.0); `"global"`, the sandbox did not get mode `local` and nothing was run (`outcome: "not_started"`). Null when no sandbox namespace was made (a refusal before step 4). Not in the shareable report |
 | `launcher_death` | `"pidfd_autokill"`, `"parent_death_signals"`, or absent | under `--profile native`, what ends the run if playpen itself dies: `"pidfd_autokill"`, the kernel (Linux 7.1 and later), because playpen holds the pidfd of the sandbox's first process, created with `CLONE_PIDFD_AUTOKILL` as PID 1 of its own PID namespace; `"parent_death_signals"` on an older kernel, where a chain of parent-death signals and the first process watching playpen's pipe do it. Absent without `--profile native`, and when the run stopped before its command was released. Not in the shareable report |
@@ -3073,7 +3177,8 @@ null, `hosts` and `exposed` empty, `display` false, `network` `pasta`,
 `socket_guard` `landlock`, `pass` null or an object; each of `allowed` a
 grant; `grant_packets` one count per grant (or none, in a run that did not
 run), each null or an unsigned integer, and null for an IPv6 grant;
-`cut_packets` and `late_packets` unsigned integers when present; each
+`cut_packets`, `late_packets` and `lapsed_packets` unsigned integers when
+present; `pass_lapse` one of its three values when present; each
 export's `result` one of the four. In a run that ran: every export
 `match`, `failures` and `teardown.problems` empty, `channel` present,
 `exit_claimed` `exit N` (0 to 255) or `signal N` (1 to 64), and
@@ -3286,7 +3391,14 @@ Not part of the stable interface, hidden from `--help`:
   binds `private/self` of the working directory onto itself, in the run's
   mount namespace, and gives `private` mode 0 (a notice; the run passes);
   `private-run-file` binds the VMM's config, a file of the run's, there
-  instead (reported not cleaned).
+  instead (reported not cleaned). `late-renewals` holds the supervisor stage
+  up before each send of a renewal while `hold-renewals` is in the working
+  directory (it gives the lease up; reported failed and cleaned).
+  `late-start` holds that stage up between the lease's grant and the VMM's
+  start, before its last look at playpen's requests while `hold-check` is in
+  the working directory and after it while `hold-start` is, and before it
+  answers the cut while `hold-cut` is (a stop asked for meanwhile still ends
+  the VMM, or starts none).
   The qualify rows'
   plants (bn-3ngg) remove a defence: `mount-export` bind-mounts the
   guest's output in the run's mount
@@ -3300,7 +3412,7 @@ Not part of the stable interface, hidden from `--help`:
   inherited value can neither weaken a real run nor leave anything behind,
   and `packaging/build-release.sh` checks that its build does. In a test
   build the four that remove a defence record a planted fault, so such a
-  run fails, `private-mount` fails none, and the other nine fail a run only
+  run fails, `private-mount` fails none, and the other eleven fail a run only
   when their effect occurs; those four are refused unless every grant lies in
   198.51.100.0/24 (TEST-NET-2). The `qualify` rows build their planted
   cases' playpen with the feature, from the revision they qualify. No build

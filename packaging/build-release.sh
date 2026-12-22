@@ -116,7 +116,7 @@ said=$("$stage/playpen" version) || die "the built playpen failed to run 'plaype
 # instead: it fails this check and still runs nothing. The old NET-05 plant
 # names and a value that is no plant are refused the same way.
 for plant in writable-input keep-vsock-dir kill-vmm unreadable-proc unreadable-mountinfo \
-    no-netns-link fail-signalfd stall-supervisor private-mount private-run-file mount-export uncapped-channel uncapped-total extra-vm-key \
+    no-netns-link fail-signalfd stall-supervisor private-mount private-run-file late-renewals late-start mount-export uncapped-channel uncapped-total extra-vm-key \
     no-cut no-cut-no-end no-such-plant; do
     if said=$(PLAYPEN_TEST_HOSTILE_PLANT=$plant "$stage/playpen" run --profile hostile-preview \
         --experimental-hostile-preview -- true 2>&1); then

@@ -195,11 +195,22 @@ pub fn check(v: &Value) -> Result<Option<Hostile>, String> {
             })?),
         });
     }
-    for key in ["cut_packets", "late_packets"] {
+    for key in ["cut_packets", "late_packets", "lapsed_packets"] {
         // src/hostile.rs `counter`: an nft counter, or left out.
         if h.get(key).is_some_and(|c| !c.is_u64()) {
             return bad(&format!("hostile.{key}"), "is not a packet count");
         }
+    }
+    // src/reread.rs: one of three, or left out.
+    let lapses = [
+        crate::reread::PLAYPEN_SLOW,
+        crate::reread::PASS_UNANSWERED,
+        crate::reread::NOT_CHECKED,
+    ];
+    if h.get("pass_lapse")
+        .is_some_and(|l| !l.as_str().is_some_and(|l| lapses.contains(&l)))
+    {
+        return bad("hostile.pass_lapse", "is not one the preview writes");
     }
     let Some(Value::Array(exports)) = h.get("exports") else {
         return bad("hostile.exports", "is not a list");

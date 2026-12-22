@@ -864,6 +864,31 @@ impl PassWatch {
         &self.dir
     }
 
+    /// The pass file as the operator gave it.
+    #[must_use]
+    pub fn shown(&self) -> &Path {
+        &self.path
+    }
+
+    /// The digest of the pass last accepted.
+    #[must_use]
+    pub const fn digest(&self) -> Digest {
+        self.digest
+    }
+
+    /// Takes over an edit that a copy of this watch accepted in
+    /// [`PassWatch::recheck`]. That changes `digest` and nothing else.
+    pub(crate) const fn accept(&mut self, digest: Digest) {
+        self.digest = digest;
+    }
+
+    /// The descriptors a re-read uses.
+    pub(crate) fn descriptors(&self) -> Vec<i32> {
+        use std::os::fd::AsRawFd as _;
+        let held = self.held.iter().map(|h| h.fd.as_raw_fd());
+        held.chain([self.dir.fd.as_raw_fd()]).collect()
+    }
+
     /// The pass as it was verified at start (bn-285i): under
     /// `observed-native` the broker spends only on what it allows, and the
     /// observer judges the broker's ledger lines by it.

@@ -33,8 +33,14 @@
 //! gets nothing of the host but these files as read-only drives, a TAP
 //! behind the gate, and vsock.
 //!
-//! P re-reads a pass and watches the approval's end. When either ends the
-//! run, or P gets `SIGINT`, `SIGTERM` or `SIGHUP`, it asks S to cut
+//! P has a pass re-read ([`crate::reread`]: a child does it, so P never
+//! waits on the pass's filesystem) and watches the approval's end. With a
+//! pass, the gate forwards only while a lease holds ([`crate::lease`]),
+//! which each re-read that finds the pass good renews: P sends S the new end
+//! and S tells the kernel. When none does, whatever the reason, the kernel
+//! closes the network by itself and S ends the VMM. S starts the VMM only
+//! once the first re-read has granted the lease. When the pass or the end
+//! ends the run, or P gets `SIGINT`, `SIGTERM` or `SIGHUP`, it asks S to cut
 //! ([`crate::ruleset::CUT_SET`]: from then the gate refuses all the guest's
 //! traffic), and after [`GRACE`] to kill the VMM's leaf. The time rule in
 //! the gate refuses traffic from the approval's end by itself.
@@ -67,7 +73,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::errno::Errno;
-use nix::fcntl::OFlag;
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::mount::{MsFlags, mount};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sched::{CloneFlags, unshare};
@@ -82,11 +88,13 @@ use crate::approval::Approval;
 use crate::guest_channel::{self, Channel, Limits, Listeners, Request};
 use crate::guest_net::{Tap, TapSpec};
 use crate::kvm_access::{self, KvmReport, Mode};
+use crate::lease::{Due, Keeper, monotonic};
 use crate::mount_scan::Table;
-use crate::pass::{PassWatch, Recheck};
+use crate::pass::PassWatch;
+use crate::reread::{Ending, Rereads, Step};
 use crate::ruleset::IfName;
 use crate::sandbox::{fork_checked, limit_core_dumps, write_line};
-use crate::vmm_jail::{Access, Entry, Spec};
+use crate::vmm_jail::{Access, Entry, JailError, Spec};
 
 /// The option that admits the experimental profile.
 pub const OPT_IN: &str = "--experimental-hostile-preview";
@@ -193,6 +201,16 @@ pub enum Plant {
     PrivateMount,
     /// The same with the VMM's config, a file of the run's: the run fails.
     PrivateRunFile,
+    /// While [`HOLD_RENEWALS`] is in the working directory, S is held up
+    /// for 0.3 s before each send of a renewal, so that it gives the lease
+    /// up as one that may end late (bn-2nj6).
+    LateRenewals,
+    /// S is held up between the lease's grant and the VMM's start: before
+    /// its last look at P's requests while [`HOLD_CHECK`] is in the working
+    /// directory, and after it while [`HOLD_START`] is; it makes
+    /// [`START_HELD`] there first. And it does not answer the cut while
+    /// [`HOLD_CUT`] is there (bn-2nj6).
+    LateStart,
     /// S bind-mounts the guest's output directory onto itself in the
     /// run's mount namespace (VM-03's host-mount plant).
     MountExport,
@@ -213,6 +231,28 @@ const UNREADABLE: &str = "/proc/playpen-test-unreadable";
 
 /// When [`Plant::KillVmm`] kills the VMM, after it started.
 const KILL_VMM_AFTER: Duration = Duration::from_secs(2);
+
+/// What [`Plant::LateRenewals`] waits for.
+const HOLD_RENEWALS: &str = "hold-renewals";
+
+/// What [`Plant::LateStart`] waits for, and what it makes.
+const HOLD_CHECK: &str = "hold-check";
+const HOLD_START: &str = "hold-start";
+const HOLD_CUT: &str = "hold-cut";
+const START_HELD: &str = "start-held";
+
+/// Under [`Plant::LateStart`], waits while `file` is there.
+fn held_up(plant: Plant, file: &str) {
+    if plant != Plant::LateStart || !Path::new(file).exists() {
+        return;
+    }
+    if file != HOLD_CUT {
+        let _ = fs::write(START_HELD, "");
+    }
+    while Path::new(file).exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 
 impl Plant {
     /// From [`PLANT_VAR`].
@@ -256,13 +296,15 @@ impl Plant {
             "stall-supervisor" => Self::StallSupervisor,
             "private-mount" => Self::PrivateMount,
             "private-run-file" => Self::PrivateRunFile,
+            "late-renewals" => Self::LateRenewals,
+            "late-start" => Self::LateStart,
             "mount-export" => Self::MountExport,
             "uncapped-channel" => Self::UncappedChannel,
             "uncapped-total" => Self::UncappedTotal,
             "extra-vm-key" => Self::ExtraVmKey,
             _ => {
                 return Err(format!(
-                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, private-mount, private-run-file, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
+                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, private-mount, private-run-file, late-renewals, late-start, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
                 ));
             }
         };
@@ -295,7 +337,9 @@ impl Plant {
             | Self::FailSignalfd
             | Self::StallSupervisor
             | Self::PrivateMount
-            | Self::PrivateRunFile => None,
+            | Self::PrivateRunFile
+            | Self::LateRenewals
+            | Self::LateStart => None,
         }
     }
 
@@ -995,6 +1039,15 @@ pub struct HostileReport {
     pub cut_packets: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub late_packets: Option<u64>,
+    /// With `--pass`: the gate's `lapsed` counter, packets refused because
+    /// no re-read had confirmed the pass in time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lapsed_packets: Option<u64>,
+    /// When the lease ran out and that ended the run, why:
+    /// [`crate::reread::PLAYPEN_SLOW`], [`crate::reread::PASS_UNANSWERED`]
+    /// or [`crate::reread::NOT_CHECKED`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_lapse: Option<&'static str>,
     /// Packets each grant accepted from the guest, in the approval's order
     /// (IPv6 grants are withheld: `None`).
     pub grant_packets: Vec<Option<u64>>,
@@ -1430,6 +1483,9 @@ struct SupReport {
     /// Why the cut failed; S then killed the VMM at once.
     #[serde(default)]
     cut_error: Option<String>,
+    /// The lease ended and S killed the VMM, wall clock.
+    #[serde(default)]
+    lapsed_at: Option<f64>,
     channel: Option<guest_channel::Report>,
     nft_json: Option<String>,
     tap_removed: bool,
@@ -1647,7 +1703,7 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
     write_line(up, "tap");
     let gated = match tap
         .uplink(UPLINK_WAIT)
-        .and_then(|u| u.load_gate(&s.plan.nft, &s.plan.approval))
+        .and_then(|u| u.load_gate(&s.plan.nft, &s.plan.approval, s.plan.watch.is_some()))
     {
         Ok(g) => g,
         Err(e) => {
@@ -1747,9 +1803,10 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
             })
             .and_then(|c| check_before_boot(&c, &s.entries, &args));
         let mut jailed = None;
+        let mut asked = Requests::new(s.plan.watch.is_some(), s.plan.plant);
         if let Err(e) = checked {
             rep.refused_before_boot = Some(e);
-        } else {
+        } else if asked.wanted(s, down, up, &mut rep) {
             let spec = Spec {
                 leaf: &s.vmm_leaf,
                 identity: s.mode.identity(),
@@ -1761,25 +1818,41 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
                 #[cfg(feature = "test-plants")]
                 test_weaken: None,
             };
-            match with_serial(&serial_w, || {
-                gated.start_vmm(&spec, Path::new("/firecracker"), &args)
-            }) {
-                Ok(Ok(j)) => {
+            let started = gated.confirm(&spec).and_then(|confirmed| {
+                // The guest never runs without its network: the lease is
+                // granted when nothing but the start is left.
+                let granted = asked.granted(s, down, up, &mut rep);
+                held_up(s.plan.plant, HOLD_CHECK);
+                // Right before the start, with or without a pass: a stop
+                // asked for by now starts no VMM. One asked for later finds
+                // the VMM: P kills its leaf until S has cut ([`Stop::tick`]).
+                let go = granted && asked.more(PollTimeout::ZERO, s, down, up, &mut rep);
+                held_up(s.plan.plant, HOLD_START);
+                go.then(|| {
+                    with_serial(&serial_w, || {
+                        confirmed.start(Path::new("/firecracker"), &args)
+                    })
+                    .map_err(JailError::Jail)?
+                })
+                .transpose()
+            });
+            match started {
+                Ok(Some(j)) => {
                     rep.vmm_started_at = Some(wall());
                     rep.jail_checked = Some(j.checked.clone());
                     write_line(up, "vmm");
                     jailed = Some(j);
                 }
-                Ok(Err(e)) => rep.errors.push(match kvm_access::at_boot(s.mode, e) {
+                Ok(None) => {}
+                Err(e) => rep.errors.push(match kvm_access::at_boot(s.mode, e) {
                     Ok(refusal) => refusal.to_string(),
                     Err(why) => why,
                 }),
-                Err(e) => rep.errors.push(e),
             }
         }
         drop(serial_w);
         if let Some(j) = jailed {
-            supervise_vmm(s, &j, down, up, &lost_r, &mut rep);
+            supervise_vmm(s, &j, down, up, &lost_r, &mut asked, &mut rep);
             match j.wait() {
                 Ok(code) => rep.vmm_exit = Some(code),
                 Err(e) => rep.errors.push(e),
@@ -1909,14 +1982,243 @@ fn end_on_lost_control(setup: &Setup<'_>, lost: &OwnedFd, rep: &mut SupReport) {
     });
 }
 
-/// While the VMM runs: P's requests on `down` (`c` cut, `k` kill the
-/// VMM's leaf), until K, the jail's keeper, ends.
+/// P's requests on `down`: `c` cut; `k` kill the VMM's leaf; `r` and 8
+/// bytes, little-endian, renew the lease to end then.
+struct Requests {
+    buf: Vec<u8>,
+    /// P's end of the pipe is open.
+    open: bool,
+    cut: bool,
+    kill: bool,
+    /// The lease, with `--pass`.
+    lease: Option<Keeper>,
+    plant: Plant,
+}
+
+impl Requests {
+    fn new(leased: bool, plant: Plant) -> Self {
+        Self {
+            plant,
+            buf: Vec::new(),
+            open: true,
+            cut: false,
+            kill: false,
+            lease: leased.then(Keeper::default),
+        }
+    }
+
+    /// Reads all that P has sent; the caller has seen that there is some.
+    /// All of it, before anything is acted on: a cut behind a renewal is
+    /// seen first.
+    fn read(&mut self, down: &OwnedFd) {
+        // As much as the pipe holds.
+        let mut chunk = vec![0u8; 1 << 16];
+        match read(down, &mut chunk) {
+            Ok(0) => self.open = false,
+            Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+            Err(Errno::EINTR) => {}
+            Err(_) => self.open = false,
+        }
+        let mut at = 0;
+        while let Some(&request) = self.buf.get(at) {
+            at += 1;
+            match request {
+                b'c' => self.cut = true,
+                b'k' => self.kill = true,
+                b'r' => {
+                    let Some(end) = self.buf.get(at..).and_then(<[u8]>::first_chunk) else {
+                        at -= 1;
+                        break;
+                    };
+                    at += end.len();
+                    if let Some(lease) = &mut self.lease {
+                        lease.ask(u64::from_le_bytes(*end));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.buf.drain(..at);
+        if self.cut
+            && let Some(lease) = &mut self.lease
+        {
+            lease.close();
+        }
+    }
+
+    /// How long a poll may last.
+    fn timeout(&self) -> PollTimeout {
+        self.lease
+            .as_ref()
+            .and_then(|l| l.wait(monotonic()))
+            .map_or(PollTimeout::NONE, |d| {
+                // Rounded up, so that it does not wake just before.
+                PollTimeout::try_from(d + Duration::from_millis(1)).unwrap_or(PollTimeout::MAX)
+            })
+    }
+
+    fn act(&mut self) -> Due {
+        let plant = self.plant;
+        self.lease.as_mut().map_or(Due::Nothing, |lease| {
+            lease.act(monotonic, |ms, replace| {
+                if plant == Plant::LateRenewals && replace && Path::new(HOLD_RENEWALS).exists() {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                crate::netlink::put_lease(ms, replace)
+            })
+        })
+    }
+
+    /// With `--pass`, before the VMM: waits until the first re-read has
+    /// found the pass good. False when the VMM must not start: P asked for
+    /// the end, or is gone. The lease is not granted yet.
+    fn wanted(
+        &mut self,
+        setup: &Setup<'_>,
+        down: &OwnedFd,
+        up: &OwnedFd,
+        rep: &mut SupReport,
+    ) -> bool {
+        while self.lease.as_ref().is_some_and(|l| !l.wanted()) {
+            if !self.more(PollTimeout::NONE, setup, down, up, rep) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// After [`Requests::wanted`]: grants the lease. False when the VMM
+    /// must not start, also when the lease could not be granted.
+    fn granted(
+        &mut self,
+        setup: &Setup<'_>,
+        down: &OwnedFd,
+        up: &OwnedFd,
+        rep: &mut SupReport,
+    ) -> bool {
+        while self.lease.as_ref().is_some_and(|l| !l.granted()) {
+            // What P sent meanwhile first: a stop, or a later end.
+            if !self.more(PollTimeout::ZERO, setup, down, up, rep) {
+                return false;
+            }
+            end_lease(self.act(), setup, up, rep);
+            if rep.lapsed_at.is_some()
+                || rep.cut_at.is_some()
+                || rep.cut_error.is_some()
+                || rep.refused_before_boot.is_some()
+            {
+                return false;
+            }
+            if self.lease.as_ref().is_some_and(|l| !l.granted())
+                && !self.more(self.timeout(), setup, down, up, rep)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Before the VMM: waits for P for at most `timeout`; false when P asked
+    /// for the end, or is gone.
+    fn more(
+        &mut self,
+        timeout: PollTimeout,
+        setup: &Setup<'_>,
+        down: &OwnedFd,
+        up: &OwnedFd,
+        rep: &mut SupReport,
+    ) -> bool {
+        let mut fds = [PollFd::new(down.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, timeout) {
+            Ok(0) | Err(Errno::EINTR) => {}
+            Ok(_) => self.read(down),
+            Err(e) => {
+                rep.errors.push(format!("poll: {e}"));
+                return false;
+            }
+        }
+        if self.cut {
+            cut(setup, up, rep);
+        }
+        self.open && !self.kill && !self.cut
+    }
+}
+
+/// Cuts the guest's traffic, once, and tells P; a cut that fails ends the
+/// VMM at once.
+fn cut(setup: &Setup<'_>, up: &OwnedFd, rep: &mut SupReport) {
+    if rep.cut_at.is_some() || rep.cut_error.is_some() {
+        return;
+    }
+    match crate::sandbox::close_egress_within(&setup.plan.nft, CUT_WITHIN) {
+        Ok(()) => {
+            let at = wall();
+            rep.cut_at = Some(at);
+            write_line(up, &format!("cut {at:.6}"));
+        }
+        Err(e) => {
+            // Fail closed: without the cut the guest still reaches its
+            // grants, so it ends now.
+            let killed = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1");
+            let at = wall();
+            rep.errors.push(match killed {
+                Ok(()) => format!("cannot cut: {e}; the VMM was killed at once"),
+                Err(k) => {
+                    format!("cannot cut: {e}; and the VMM's leaf could not be killed: {k}")
+                }
+            });
+            write_line(up, &format!("cutfail {at:.6} {e}"));
+            rep.cut_error = Some(e);
+        }
+    }
+}
+
+/// Kills the VMM because its lease is over.
+fn kill_vmm(setup: &Setup<'_>, rep: &mut SupReport) {
+    if let Err(e) = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1") {
+        rep.errors.push(format!(
+            "the lease ended and the VMM's leaf could not be killed: {e}"
+        ));
+    }
+}
+
+/// The lease has ended, or may end late: the VMM ends, and in the second
+/// case the traffic is cut too; P is told, and says why the run ended.
+fn end_lease(due: Due, setup: &Setup<'_>, up: &OwnedFd, rep: &mut SupReport) {
+    match due {
+        Due::Nothing => {}
+        Due::Lapsed(why) => {
+            rep.lapsed_at = Some(wall());
+            kill_vmm(setup, rep);
+            write_line(up, &format!("lapsed {}", why.unwrap_or_default()));
+        }
+        // Only before the VMM ([`Requests::granted`]): nothing runs.
+        Due::NotGranted(why) => {
+            rep.refused_before_boot = Some(format!(
+                "the lease of the run's network could not be granted within {} s: {why}; nothing was run",
+                crate::lease::LEASE.as_secs()
+            ));
+        }
+        // The VMM first: the kernel's lease may still be open, and nft may
+        // take as long as [`CUT_WITHIN`]. And nobody else would end it
+        // while P is stopped.
+        Due::Cut(why) => {
+            kill_vmm(setup, rep);
+            write_line(up, &format!("late {why}"));
+            cut(setup, up, rep);
+        }
+    }
+}
+
+/// While the VMM runs: P's requests ([`Requests`]) and the lease, until K,
+/// the jail's keeper, ends.
 fn supervise_vmm(
     setup: &Setup<'_>,
     jailed: &crate::vmm_jail::Jailed,
     down: &OwnedFd,
     up: &OwnedFd,
     lost: &OwnedFd,
+    asked: &mut Requests,
     rep: &mut SupReport,
 ) {
     let keeper = match crate::hold::watch(jailed.keeper) {
@@ -1927,18 +2229,17 @@ fn supervise_vmm(
             return;
         }
     };
-    let mut down_open = true;
     let mut lost_open = true;
     loop {
         let mut fds = vec![PollFd::new(keeper.as_fd(), PollFlags::POLLIN)];
-        if down_open {
+        if asked.open {
             fds.push(PollFd::new(down.as_fd(), PollFlags::POLLIN));
         }
         let lost_at = fds.len();
         if lost_open {
             fds.push(PollFd::new(lost.as_fd(), PollFlags::POLLIN));
         }
-        match poll(&mut fds, PollTimeout::NONE) {
+        match poll(&mut fds, asked.timeout()) {
             Ok(_) | Err(Errno::EINTR) => {}
             Err(e) => {
                 rep.errors.push(format!("poll: {e}"));
@@ -1950,7 +2251,7 @@ fn supervise_vmm(
                 .and_then(PollFd::revents)
                 .is_some_and(|r| r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP))
         };
-        let (keeper_ended, asked) = (ready(0), down_open && ready(1));
+        let (keeper_ended, requested) = (ready(0), asked.open && ready(1));
         let lost_now = lost_open && ready(lost_at);
         drop(fds);
         if keeper_ended {
@@ -1960,52 +2261,28 @@ fn supervise_vmm(
             lost_open = false;
             end_on_lost_control(setup, lost, rep);
         }
-        if asked {
-            let mut byte = [0u8; 1];
-            match read(down, &mut byte) {
-                Ok(1) if byte[0] == b'c' => {
-                    if setup.plan.plant == Plant::StallSupervisor {
-                        loop {
-                            std::thread::sleep(Duration::from_secs(1));
-                        }
-                    }
-                    if rep.cut_at.is_none() && rep.cut_error.is_none() {
-                        match crate::sandbox::close_egress_within(&setup.plan.nft, CUT_WITHIN) {
-                            Ok(()) => {
-                                let at = wall();
-                                rep.cut_at = Some(at);
-                                write_line(up, &format!("cut {at:.6}"));
-                            }
-                            Err(e) => {
-                                // Fail closed: without the cut the guest
-                                // still reaches its grants, so it ends now.
-                                let killed = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1");
-                                let at = wall();
-                                rep.errors.push(match killed {
-                                    Ok(()) => format!("cannot cut: {e}; the VMM was killed at once"),
-                                    Err(k) => format!(
-                                        "cannot cut: {e}; and the VMM's leaf could not be killed: {k}"
-                                    ),
-                                });
-                                write_line(up, &format!("cutfail {at:.6} {e}"));
-                                rep.cut_error = Some(e);
-                            }
-                        }
+        if requested {
+            asked.read(down);
+            if asked.cut {
+                if setup.plan.plant == Plant::StallSupervisor {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(1));
                     }
                 }
-                Ok(1) if byte[0] == b'k' => {
-                    if let Err(e) = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1") {
-                        rep.errors.push(format!("cannot kill the VMM's leaf: {e}"));
-                    }
-                }
-                Ok(1) | Err(Errno::EINTR) => {}
+                held_up(setup.plan.plant, HOLD_CUT);
+                cut(setup, up, rep);
+            }
+            if std::mem::take(&mut asked.kill)
+                && let Err(e) = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1")
+            {
+                rep.errors.push(format!("cannot kill the VMM's leaf: {e}"));
+            }
+            if !asked.open {
                 // P is gone: end the VMM.
-                Ok(_) | Err(_) => {
-                    down_open = false;
-                    let _ = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1");
-                }
+                let _ = fs::write(setup.vmm_leaf.join("cgroup.kill"), "1");
             }
         }
+        end_lease(asked.act(), setup, up, rep);
     }
 }
 
@@ -2604,6 +2881,8 @@ struct Launched {
     stop_reason: Option<String>,
     stopped_by_until: bool,
     stopped_by_pass: bool,
+    /// What the re-reads of the pass found, or did not, stopped it.
+    ended_by_re_reads: bool,
     exit_status: i32,
     started_at: Option<time::OffsetDateTime>,
     ended_at: Option<time::OffsetDateTime>,
@@ -2745,9 +3024,12 @@ struct Stop {
     answered: bool,
     /// When S killed the VMM after a failed cut, wall clock.
     failed_kill_at: Option<f64>,
-    /// When P killed the VMM's leaf itself, S not having answered in time.
+    /// When P first killed the VMM's leaf itself, S not having answered in
+    /// time.
     direct_kill_at: Option<f64>,
-    /// When P first saw the VMM's leaf empty after the stop.
+    /// P saw something in the VMM's leaf after the stop.
+    vmm_seen: bool,
+    /// When P saw the VMM's leaf empty after the stop, and empty since.
     gone_at: Option<f64>,
 }
 
@@ -2762,18 +3044,49 @@ impl Stop {
         let _ = nix::unistd::write(down, b"c");
     }
 
+    /// The pass, or the lease, ends the run.
+    fn on_pass(
+        &mut self,
+        down: &OwnedFd,
+        ending: Ending,
+        l: &mut Launched,
+        report: &mut HostileReport,
+    ) {
+        if self.asked.is_some() {
+            return;
+        }
+        l.stopped_by_pass = ending.by_pass;
+        l.ended_by_re_reads = true;
+        report.pass_lapse = ending.lapse;
+        self.cut(down, ending.why, l);
+    }
+
     fn tick(&mut self, down: &OwnedFd, leaf: &Path) {
         let Some(at) = self.asked else {
             return;
         };
-        if !self.answered && self.direct_kill_at.is_none() && at.elapsed() >= CUT_ACK_WITHIN {
+        let vmm = populated(leaf);
+        if !self.answered
+            && at.elapsed() >= CUT_ACK_WITHIN
+            && (self.direct_kill_at.is_none() || vmm != Some(false))
+        {
             // P owns the leaf (the operator's delegated cgroup), whatever
-            // the VMM's IDs, so it can end the VMM without S.
+            // the VMM's IDs, so it can end the VMM without S. Not once
+            // only: a kill does nothing to a VMM that S, held up in its
+            // start, forks after it.
             let _ = fs::write(leaf.join("cgroup.kill"), "1");
-            self.direct_kill_at = Some(wall());
+            self.direct_kill_at.get_or_insert_with(wall);
         }
-        if self.gone_at.is_none() && populated(leaf) == Some(false) {
-            self.gone_at = Some(wall());
+        match vmm {
+            Some(false) => {
+                self.gone_at.get_or_insert_with(wall);
+            }
+            // It was empty because the VMM had not started yet.
+            Some(true) => {
+                self.vmm_seen = true;
+                self.gone_at = None;
+            }
+            None => {}
         }
         if !self.killed && at.elapsed() >= GRACE {
             self.killed = true;
@@ -2801,6 +3114,15 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
             return before_fork(l);
         }
     };
+    // S may be stopped for hours, with the pass good and the renewals
+    // unread: a full pipe must not hold P, which would then answer no
+    // signal. A renewal that does not fit is lost, and the next one or the
+    // lease's end follows. A `c` or `k` that does not fit is not answered:
+    // P kills the VMM's leaf and then C by itself ([`Stop::tick`]).
+    if let Err(e) = fcntl(&down_w, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)) {
+        l.message = Some(format!("fcntl: {e}"));
+        return before_fork(l);
+    }
     // Blocked before the fork; C unblocks them in its own session.
     let mut old = SigSet::empty();
     if let Err(e) = nix::sys::signal::sigprocmask(
@@ -2870,8 +3192,7 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
         open: true,
     };
     let ends_at = s.plan.approval.ends_at.map(crate::approval::EndsAt::at);
-    let mut watch = s.plan.watch.clone();
-    let mut next_recheck = Instant::now() + s.plan.recheck;
+    let mut rereads: Option<Rereads> = None;
     let mut stop = Stop::default();
     let mut pasta: Option<crate::pasta::Pasta> = None;
     let mut pasta_pid = None;
@@ -2880,20 +3201,50 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
     let mut errors: Vec<String> = Vec::new();
     let mut kill_vmm_at: Option<Instant> = None;
     let mut stalled_kill: Option<Instant> = None;
-    while lines.open {
-        let mut fds = vec![PollFd::new(lines.fd.as_fd(), PollFlags::POLLIN)];
+    // When S and C were seen to have ended.
+    let mut run_ended: Option<time::OffsetDateTime> = None;
+    // Once S and C have ended, the guest and its network are gone. When no
+    // stop was asked for and a re-read was under way, its answer still
+    // counts, and is waited for: a pass that nobody could confirm fails the
+    // run. The re-reads' own limits bound that; only a signal ends it
+    // sooner.
+    while lines.open
+        || (stop.asked.is_none()
+            && l.started
+            && sup.is_some()
+            && rereads.as_ref().is_some_and(Rereads::unconfirmed))
+    {
+        let mut fds = Vec::new();
         if let Some(fd) = &sigfd {
             fds.push(PollFd::new(fd.as_fd(), PollFlags::POLLIN));
         }
-        // Finer while a stop is pending: its deadlines and the VMM's end.
-        let wait = if stop.asked.is_some() { 10u16 } else { 100u16 };
+        let line_at = fds.len();
+        // Not once it has ended: it would be ready for ever.
+        if lines.open {
+            fds.push(PollFd::new(lines.fd.as_fd(), PollFlags::POLLIN));
+        }
+        if stop.asked.is_none()
+            && let Some(fd) = rereads.as_ref().and_then(Rereads::pipe)
+        {
+            fds.push(PollFd::new(fd.as_fd(), PollFlags::POLLIN));
+        }
+        // Finer while a stop is pending: its deadlines and the VMM's end;
+        // and while a re-read has answered and is about to exit.
+        let wait = if stop.asked.is_some() {
+            10u16
+        } else if rereads.as_ref().is_some_and(Rereads::ending) {
+            1
+        } else {
+            100
+        };
         let _ = poll(&mut fds, PollTimeout::from(wait));
         let readable = |i: usize| {
             fds.get(i).and_then(PollFd::revents).is_some_and(|r| {
                 r.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR)
             })
         };
-        let (got_line, got_signal) = (readable(0), readable(1));
+        let got_signal = sigfd.is_some() && readable(0);
+        let got_line = lines.open && readable(line_at);
         drop(fds);
         if got_signal && let Some(fd) = sigfd.as_mut() {
             while let Ok(Some(info)) = fd.read_signal() {
@@ -2932,6 +3283,23 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
                             Err(e) => errors.push(format!("the uplink: {e}")),
                         }
                     }
+                    // With a pass, S starts no VMM until the first of these
+                    // finds it good.
+                    "gated" => {
+                        rereads = s
+                            .plan
+                            .watch
+                            .clone()
+                            .map(|w| Rereads::new(w, s.plan.recheck, monotonic()));
+                    }
+                    "lapsed" | "late" => {
+                        if let Some(r) = rereads.as_mut() {
+                            let ending = r.lapsed(monotonic(), Some(rest));
+                            stop.on_pass(&down_w, ending, &mut l, report);
+                        }
+                        // S has ended the VMM already, or is cutting.
+                        stop.answered |= word == "lapsed";
+                    }
                     "cut" => stop.answered = true,
                     "cutfail" => {
                         stop.answered = true;
@@ -2961,7 +3329,17 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
                 }
             }
         }
-        if let Some(end) = ends_at
+        if !lines.open && run_ended.is_none() {
+            let at = time::OffsetDateTime::now_utc();
+            run_ended = Some(at);
+            if let Some(r) = rereads.as_mut() {
+                r.run_ended(at);
+            }
+        }
+        // Not for a run that was over in time and only waits for its last
+        // check.
+        if lines.open
+            && let Some(end) = ends_at
             && time::OffsetDateTime::now_utc() >= end
             && stop.asked.is_none()
         {
@@ -2971,16 +3349,31 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
                 .unwrap_or_default();
             stop.cut(&down_w, format!("the approval ended at {shown}"), &mut l);
         }
-        if let Some(w) = watch.as_mut()
-            && Instant::now() >= next_recheck
+        if let Some(r) = rereads.as_mut()
+            && stop.asked.is_none()
         {
-            next_recheck = Instant::now() + s.plan.recheck;
-            if let Recheck::Stop(why) = w.recheck(time::OffsetDateTime::now_utc())
-                && stop.asked.is_none()
-            {
-                l.stopped_by_pass = true;
-                stop.cut(&down_w, why, &mut l);
+            match r.step(monotonic()) {
+                Step::Nothing => {}
+                Step::Renew(end) => {
+                    let mut request = [b'r'; 9];
+                    request[1..].copy_from_slice(&end.to_le_bytes());
+                    let _ = nix::unistd::write(&down_w, &request);
+                }
+                Step::End(mut ending) => {
+                    if !lines.open {
+                        ending.why = format!(
+                            "the run had already ended, but at its last check {}",
+                            ending.why
+                        );
+                    }
+                    stop.on_pass(&down_w, ending, &mut l, report);
+                }
             }
+        }
+        if stop.asked.is_some()
+            && let Some(r) = &rereads
+        {
+            r.abandon();
         }
         if kill_vmm_at.is_some_and(|at| Instant::now() >= at) {
             kill_vmm_at = None;
@@ -3003,6 +3396,9 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
         }
     }
     drop(down_w);
+    if let Some(Err(left)) = rereads.map(Rereads::finish) {
+        errors.push(left);
+    }
     if let Some(asked) = stop.asked_at {
         if stop.gone_at.is_none() && populated(&s.vmm_leaf) != Some(true) {
             stop.gone_at = Some(wall());
@@ -3015,7 +3411,10 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
             .chain(stop.failed_kill_at)
             .reduce(f64::min)
             .map(|k| k - asked);
-        report.stop_to_vmm_gone_s = stop.gone_at.map(|g| g - asked);
+        // Not for a run that never had one.
+        let had_vmm =
+            l.started || stop.vmm_seen || sup.as_ref().is_some_and(|s| s.vmm_started_at.is_some());
+        report.stop_to_vmm_gone_s = stop.gone_at.filter(|_| had_vmm).map(|g| g - asked);
         if stop.direct_kill_at.is_some() {
             errors.push(format!(
                 "the supervisor did not answer the cut within {} ms; playpen killed the VMM's leaf itself",
@@ -3045,7 +3444,7 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
             }
         }
     }
-    l.ended_at = Some(time::OffsetDateTime::now_utc());
+    l.ended_at = run_ended.or_else(|| Some(time::OffsetDateTime::now_utc()));
     // Pending stop signals are taken, not delivered, before the mask goes
     // back.
     if let Some(fd) = sigfd.as_mut() {
@@ -3127,7 +3526,13 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
     }
     if let Some(json) = &sup.nft_json {
         l.dropped = Some(crate::ruleset::parse_counters(json));
-        l.refused_after_end = crate::ruleset::parse_refused_after_end(json, ends_at.is_some()).ok();
+        l.refused_after_end = crate::ruleset::parse_refused_after_end(
+            json,
+            ends_at.is_some(),
+            s.plan.watch.is_some(),
+        )
+        .ok();
+        report.lapsed_packets = counter(json, crate::ruleset::LAPSED_COUNTER);
         report.cut_packets = counter(json, crate::ruleset::CUT_COUNTER);
         report.late_packets = counter(json, crate::ruleset::LATE_COUNTER);
         report.grant_packets = crate::grant_use::read_packets(json, s.plan.approval.rules().len());
@@ -3153,7 +3558,17 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
     });
     report.channel = sup.channel;
     if let Some(why) = &l.stop_reason {
-        errors.insert(0, format!("stopped: {why}"));
+        // S starts nothing before the first re-read finds the pass good.
+        let refused = l.ended_by_re_reads && !l.started;
+        l.refused |= refused;
+        errors.insert(
+            0,
+            if refused {
+                format!("refused: {why}; nothing was run")
+            } else {
+                format!("stopped: {why}")
+            },
+        );
     }
     l.exit_status = match claimed {
         Some(code) if errors.is_empty() => code,
@@ -3209,7 +3624,7 @@ mod tests {
     }
 
     /// Every plant value, with the plant it names in a test build.
-    const PLANTS: [(&str, Plant); 14] = [
+    const PLANTS: [(&str, Plant); 16] = [
         ("writable-input", Plant::WritableInput),
         ("keep-vsock-dir", Plant::KeepVsockDir),
         ("kill-vmm", Plant::KillVmm),
@@ -3220,6 +3635,8 @@ mod tests {
         ("stall-supervisor", Plant::StallSupervisor),
         ("private-mount", Plant::PrivateMount),
         ("private-run-file", Plant::PrivateRunFile),
+        ("late-renewals", Plant::LateRenewals),
+        ("late-start", Plant::LateStart),
         ("mount-export", Plant::MountExport),
         ("uncapped-channel", Plant::UncappedChannel),
         ("uncapped-total", Plant::UncappedTotal),
@@ -3247,8 +3664,15 @@ mod tests {
             let why = Plant::parse(value, true).expect_err(value);
             assert!(why.contains("takes only"), "{why}");
         }
-        for (_, plant) in &PLANTS[10..] {
-            assert!(plant.failure().is_some(), "{plant:?}");
+        for (name, plant) in PLANTS {
+            let removes = [
+                "mount-export",
+                "uncapped-channel",
+                "uncapped-total",
+                "extra-vm-key",
+            ]
+            .contains(&name);
+            assert_eq!(plant.failure().is_some(), removes, "{name}");
         }
         // The test build's refusal of an unknown value lists every plant:
         // qualify's PLANTS-refused row reads its list from there (Mythos

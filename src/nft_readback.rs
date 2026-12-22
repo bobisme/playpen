@@ -9,7 +9,8 @@ use crate::approval::{AllowRule, Approval, Proto};
 use crate::contacts;
 use crate::ruleset::{
     ADDRESS_SET_SIZE, ADDRESS_SETS, CUT_COUNTER, CUT_MARK, CUT_SET, CUT_SET_SIZE, DROP_SET_SIZE,
-    ForwardLinks, Instrumentation, LATE_COUNTER, TABLE, end_second, forward_grants,
+    ForwardLinks, Instrumentation, LAPSED_COUNTER, LATE_COUNTER, LEASE_SET, TABLE, end_second,
+    forward_grants,
 };
 
 /// The time zone `nft` is run in when it lists the table. `nft --json`
@@ -508,7 +509,7 @@ fn normalize_expression(expr: &mut Value) {
 
 /// Whether the set `name` must have no element at the start.
 fn starts_empty(name: &str) -> bool {
-    [CUT_SET, contacts::SEEN4, contacts::SEEN6]
+    [CUT_SET, LEASE_SET, contacts::SEEN4, contacts::SEEN6]
         .into_iter()
         .chain(REPLY_SETS)
         .any(|empty| empty == name)
@@ -588,7 +589,8 @@ fn parse(mut value: Value) -> Result<Table, String> {
                 }
                 // An element in the cut set would close all egress from the
                 // start: the run would start with a firewall that is not
-                // the one rendered. One in a set of contacted destinations
+                // the one rendered. One in the lease set would open the gate
+                // before the pass was read. One in a set of contacted destinations
                 // would report a destination nothing contacted.
                 if kind == "set" && starts_empty(&name) && data.contains_key("elem") {
                     return Err(format!("the {name} set is not empty"));
@@ -700,7 +702,7 @@ pub struct ForwardReadback {
 }
 
 /// The table [`crate::ruleset::render_forward`] loads.
-fn expected_forward(approval: &Approval, links: &ForwardLinks) -> Table {
+fn expected_forward(approval: &Approval, links: &ForwardLinks, leased: bool) -> Table {
     let end = end_second(approval);
     let grants: Vec<usize> = forward_grants(approval).map(|(index, _)| index).collect();
     let mut table = declarations(end.is_some(), &grants, Instrumentation::default());
@@ -709,12 +711,31 @@ fn expected_forward(approval: &Approval, links: &ForwardLinks) -> Table {
     let egress = matcher("==", meta("iifname"), json!(tap));
     let ingress = matcher("==", meta("oifname"), json!(tap));
     let to_uplink = matcher("==", meta("oifname"), json!(uplink));
+    if leased {
+        table.objects.extend([
+            object(
+                "counter",
+                LAPSED_COUNTER,
+                json!({"family":"inet","table":TABLE,"name":LAPSED_COUNTER}),
+            ),
+            object(
+                "set",
+                LEASE_SET,
+                json!({"family":"inet","table":TABLE,"name":LEASE_SET,"type":"mark","flags":["timeout"]}),
+            ),
+        ]);
+    }
     let forward = table
         .chains
         .get_mut("forward")
         .expect("declared forward chain");
     forward.extend(end_rules(end, std::slice::from_ref(&egress), true));
     forward.extend(end_rules(end, std::slice::from_ref(&ingress), false));
+    if leased {
+        let lapsed = matcher("!=", meta("mark"), json!(format!("@{LEASE_SET}")));
+        forward.push(json!([egress, lapsed, {"counter":LAPSED_COUNTER}, {"drop":null}]));
+        forward.push(json!([ingress, lapsed, {"drop":null}]));
+    }
     forward.extend(
         drop_records(std::slice::from_ref(&egress))
             .into_iter()
@@ -821,11 +842,17 @@ impl Way {
 }
 
 /// One loaded rule, as the order and grant checks see it.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts of one rule"
+)]
 struct Seen<'a> {
     way: Option<Way>,
     verdict: Option<&'a str>,
     cut: bool,
     late: bool,
+    /// It matches every packet while the lease set is empty.
+    lapsed: bool,
     /// It matches on an IPv6 header field.
     ipv6: bool,
     counters: Vec<&'a str>,
@@ -837,6 +864,7 @@ fn classify<'a>(rule: &'a Value, tap: &str) -> Seen<'a> {
         verdict: None,
         cut: false,
         late: false,
+        lapsed: false,
         ipv6: false,
         counters: Vec::new(),
     };
@@ -859,6 +887,12 @@ fn classify<'a>(rule: &'a Value, tap: &str) -> Seen<'a> {
                     if eq && is("left", &meta("mark")) && is("right", &json!(format!("@{CUT_SET}")))
                     {
                         out.cut = true;
+                    }
+                    if is("op", &json!("!="))
+                        && is("left", &meta("mark"))
+                        && is("right", &json!(format!("@{LEASE_SET}")))
+                    {
+                        out.lapsed = true;
                     }
                     if is("left", &meta("time")) {
                         out.late = true;
@@ -899,6 +933,7 @@ fn check_forward(
     actual: &Table,
     approval: &Approval,
     links: &ForwardLinks,
+    leased: bool,
 ) -> Result<ForwardReadback, String> {
     let tap = links.tap().as_str();
     let forward_chain = actual
@@ -915,7 +950,7 @@ fn check_forward(
     }
     let rules = actual.chains.get("forward").map_or(&[][..], Vec::as_slice);
     let seen: Vec<Seen<'_>> = rules.iter().map(|rule| classify(rule, tap)).collect();
-    check_order(&seen, approval.ends_at.is_some())?;
+    check_order(&seen, approval.ends_at.is_some(), leased)?;
     let wanted = wanted_grants(approval, links);
     let mut grants = map_accepts(approval, rules, &seen, &wanted)?;
     check_counters(actual, tap, &wanted)?;
@@ -937,8 +972,9 @@ fn check_forward(
 /// The forward chain's verdicts are accept, drop and reject only; every
 /// accept is bound to one direction of the TAP and matches no IPv6 header
 /// field; and in each direction the cut rule, the time rule when `timed`,
-/// and the refusal of IPv6 come before every accept.
-fn check_order(seen: &[Seen<'_>], timed: bool) -> Result<(), String> {
+/// the lease rule when `leased`, and the refusal of IPv6 come before every
+/// accept.
+fn check_order(seen: &[Seen<'_>], timed: bool, leased: bool) -> Result<(), String> {
     if let Some(at) = seen.iter().position(|r| {
         r.verdict
             .is_some_and(|v| !matches!(v, "accept" | "drop" | "reject"))
@@ -974,6 +1010,9 @@ fn check_order(seen: &[Seen<'_>], timed: bool) -> Result<(), String> {
         let mut ends = vec![("cut", first(&|r| r.cut && r.verdict == Some("drop")))];
         if timed {
             ends.push(("time", first(&|r| r.late && r.verdict == Some("drop"))));
+        }
+        if leased {
+            ends.push(("lease", first(&|r| r.lapsed && r.verdict == Some("drop"))));
         }
         ends.push((
             "IPv6 refusal",
@@ -1072,7 +1111,7 @@ fn map_accepts(
 }
 
 /// Every counter in the forward and input chains is on traffic from the
-/// TAP: the time and cut counters on their rules, `dropped` on a refusal,
+/// TAP: the time, cut and lease counters on their rules, `dropped` on a refusal,
 /// and a grant's counter on that grant's rule only.
 fn check_counters(actual: &Table, tap: &str, wanted: &[(usize, Way, Value)]) -> Result<(), String> {
     for chain in ["forward", "input"] {
@@ -1084,6 +1123,7 @@ fn check_counters(actual: &Table, tap: &str, wanted: &[(usize, Way, Value)]) -> 
                     && match *name {
                         LATE_COUNTER => s.late,
                         CUT_COUNTER => s.cut,
+                        LAPSED_COUNTER => s.lapsed,
                         "dropped" => matches!(s.verdict, Some("drop" | "reject")),
                         other => wanted.iter().any(|(index, _, want)| {
                             crate::grant_use::counter_name(*index) == other && want == rule
@@ -1113,12 +1153,13 @@ pub fn verify_forward(
     json: &str,
     approval: &Approval,
     links: &ForwardLinks,
+    leased: bool,
 ) -> Result<ForwardReadback, String> {
     let value: Value =
         serde_json::from_str(json).map_err(|e| format!("nft printed invalid JSON: {e}"))?;
     let actual = parse(value)?;
-    let found = check_forward(&actual, approval, links)?;
-    compare(&actual, &expected_forward(approval, links))?;
+    let found = check_forward(&actual, approval, links, leased)?;
+    compare(&actual, &expected_forward(approval, links, leased))?;
     Ok(found)
 }
 
@@ -1600,7 +1641,7 @@ mod tests {
     }
 
     fn forward(json: &str) -> Result<ForwardReadback, String> {
-        verify_forward(json, &timed(), &links())
+        verify_forward(json, &timed(), &links(), false)
     }
 
     /// The line of the forward rule with nft handle `handle`.
@@ -1634,23 +1675,24 @@ mod tests {
         assert_eq!(forward(FORWARD_NUMERIC), Ok(want));
         // The two targets are told apart.
         assert!(verify_policy(FORWARD, &timed()).is_err());
-        assert!(verify_forward(UNTIL, &until("2026-12-01T12:34:56Z"), &links()).is_err());
+        assert!(verify_forward(UNTIL, &until("2026-12-01T12:34:56Z"), &links(), false).is_err());
         // Another TAP, another uplink, another end, no end.
         for other in [
             ForwardLinks::new("tap1", "up0").expect("valid names"),
             ForwardLinks::new("tap0", "up1").expect("valid names"),
         ] {
-            assert!(verify_forward(FORWARD, &timed(), &other).is_err());
+            assert!(verify_forward(FORWARD, &timed(), &other, false).is_err());
         }
         assert!(
             verify_forward(
                 FORWARD,
                 &forward_approval(Some("2026-12-01T12:34:57Z")),
-                &links()
+                &links(),
+                false
             )
             .is_err()
         );
-        assert!(verify_forward(FORWARD, &forward_approval(None), &links()).is_err());
+        assert!(verify_forward(FORWARD, &forward_approval(None), &links(), false).is_err());
     }
 
     /// The fixture with the line `line` added just before forward rule

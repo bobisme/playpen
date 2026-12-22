@@ -50,6 +50,12 @@ pub const CUT_COUNTER: &str = "cut";
 /// Counter of the packets refused on their way out because the approval's
 /// end time had passed.
 pub const LATE_COUNTER: &str = "late";
+/// The forward gate's lease (bn-2nj6): while it holds [`CUT_MARK`], the
+/// mark of every packet, the gate forwards; its element has a timeout, so
+/// the kernel closes the gate by itself when nothing renews it.
+pub const LEASE_SET: &str = "lease";
+/// Counter of the guest's packets refused because the lease had ended.
+pub const LAPSED_COUNTER: &str = "lapsed";
 /// The latest second `meta time` can hold: it counts nanoseconds since
 /// 1970 in 64 bits (2554-07-21T23:34:33Z). nft wraps larger values silently.
 pub const LATEST_END: i64 = 18_446_744_073;
@@ -436,8 +442,10 @@ pub fn forward_grants(approval: &Approval) -> impl Iterator<Item = (usize, &Allo
 /// TAP to the uplink.
 ///
 /// The forward chain (policy drop) has, in this order:
-/// 1. the time rule (with an end time) and the cut rule in each direction,
-///    counted for the guest's egress only;
+/// 1. the time rule (with an end time), the cut rule and, when `leased`,
+///    the lease rule in each direction, counted for the guest's egress only.
+///    The lease rule refuses every packet while [`LEASE_SET`] is empty, as it
+///    is when the ruleset is loaded;
 /// 2. the refusal of all IPv6 in each direction: from the TAP recorded,
 ///    counted and dropped, to the TAP dropped;
 /// 3. one rule for each IPv4 grant ([`forward_grants`]) from the TAP to the
@@ -457,7 +465,7 @@ pub fn forward_grants(approval: &Approval) -> impl Iterator<Item = (usize, &Allo
 /// refusals' ICMP errors to the TAP. Approved traffic is masqueraded on the
 /// uplink.
 #[must_use]
-pub fn render_forward(approval: &Approval, links: &ForwardLinks) -> String {
+pub fn render_forward(approval: &Approval, links: &ForwardLinks, leased: bool) -> String {
     let end = end_second(approval);
     let tap = links.tap.as_str();
     let uplink = links.uplink.as_str();
@@ -469,6 +477,14 @@ pub fn render_forward(approval: &Approval, links: &ForwardLinks) -> String {
     let _ = writeln!(out, "delete table inet {TABLE}");
     let _ = writeln!(out, "table inet {TABLE} {{");
     declarations(&mut out, end.is_some(), &grants, Instrumentation::default());
+    if leased {
+        let _ = writeln!(out, "\tcounter {LAPSED_COUNTER} {{");
+        let _ = writeln!(out, "\t}}");
+        let _ = writeln!(out, "\tset {LEASE_SET} {{");
+        let _ = writeln!(out, "\t\ttype mark");
+        let _ = writeln!(out, "\t\tflags timeout");
+        let _ = writeln!(out, "\t}}");
+    }
     let _ = writeln!(out, "\tchain forward {{");
     let _ = writeln!(
         out,
@@ -481,6 +497,13 @@ pub fn render_forward(approval: &Approval, links: &ForwardLinks) -> String {
         Some("everything from the guest is refused"),
     );
     end_rules(&mut out, end, &ingress, None);
+    if leased {
+        let _ = writeln!(
+            out,
+            "\t\t{egress}meta mark != @{LEASE_SET} counter name \"{LAPSED_COUNTER}\" drop"
+        );
+        let _ = writeln!(out, "\t\t{ingress}meta mark != @{LEASE_SET} drop");
+    }
     // IPv6 is not forwarded in this preview: refused before any accept.
     record_drops(&mut out, &egress, false);
     let _ = writeln!(
@@ -664,14 +687,15 @@ fn end_rules(out: &mut String, end: Option<i64>, prefix: &str, note: Option<&str
 
 /// Packets refused on their way out after the approval ended.
 ///
-/// The sum of the [`LATE_COUNTER`] (present when `timed`) and
-/// [`CUT_COUNTER`] counters in `nft --json list table inet playpen`. A
-/// packet meets at most one of the two rules, so none is counted twice.
+/// The sum of the [`LATE_COUNTER`] (present when `timed`),
+/// [`CUT_COUNTER`] and [`LAPSED_COUNTER`] (present when `leased`) counters
+/// in `nft --json list table inet playpen`. A packet meets at most one of
+/// those rules, so none is counted twice.
 ///
 /// # Errors
 /// When the JSON does not parse, or a counter is missing, repeated or
 /// invalid.
-pub fn parse_refused_after_end(json: &str, timed: bool) -> Result<u64, String> {
+pub fn parse_refused_after_end(json: &str, timed: bool, leased: bool) -> Result<u64, String> {
     let value: serde_json::Value = serde_json::from_str(json)
         .map_err(|e| format!("nft printed JSON that does not parse: {e}"))?;
     let items = value
@@ -680,10 +704,12 @@ pub fn parse_refused_after_end(json: &str, timed: bool) -> Result<u64, String> {
         .ok_or("nft JSON has no \"nftables\" array")?;
     let mut late = None;
     let mut cut = None;
+    let mut lapsed = None;
     for counter in items.iter().filter_map(|item| item.get("counter")) {
         let slot = match counter.get("name").and_then(serde_json::Value::as_str) {
             Some(LATE_COUNTER) => &mut late,
             Some(CUT_COUNTER) => &mut cut,
+            Some(LAPSED_COUNTER) => &mut lapsed,
             _ => continue,
         };
         if slot.is_some() {
@@ -697,13 +723,16 @@ pub fn parse_refused_after_end(json: &str, timed: bool) -> Result<u64, String> {
         );
     }
     let cut = cut.ok_or("nft JSON has no \"cut\" counter")?;
-    let late = match (timed, late) {
-        (true, Some(n)) => n,
-        (false, None) => 0,
-        (true, None) => return Err("nft JSON has no \"late\" counter".into()),
-        (false, Some(_)) => return Err("nft JSON has an unexpected \"late\" counter".into()),
+    let only_when = |name: &str, wanted: bool, found: Option<u64>| match (wanted, found) {
+        (true, Some(n)) => Ok(n),
+        (false, None) => Ok(0),
+        (true, None) => Err(format!("nft JSON has no \"{name}\" counter")),
+        (false, Some(_)) => Err(format!("nft JSON has an unexpected \"{name}\" counter")),
     };
+    let late = only_when(LATE_COUNTER, timed, late)?;
+    let lapsed = only_when(LAPSED_COUNTER, leased, lapsed)?;
     late.checked_add(cut)
+        .and_then(|n| n.checked_add(lapsed))
         .ok_or_else(|| "the counters of refused packets overflow".into())
 }
 
@@ -1315,23 +1344,32 @@ mod tests {
             serde_json::json!({ "nftables": items }).to_string()
         };
         assert_eq!(
-            parse_refused_after_end(&counters(Some(3), Some(4)), true),
+            parse_refused_after_end(&counters(Some(3), Some(4)), true, false),
             Ok(7)
         );
         assert_eq!(
-            parse_refused_after_end(&counters(None, Some(4)), false),
+            parse_refused_after_end(&counters(None, Some(4)), false, false),
             Ok(4)
         );
-        assert!(parse_refused_after_end(&counters(None, Some(4)), true).is_err());
-        assert!(parse_refused_after_end(&counters(Some(3), Some(4)), false).is_err());
-        assert!(parse_refused_after_end(&counters(Some(3), None), true).is_err());
-        assert!(parse_refused_after_end(&counters(Some(u64::MAX), Some(1)), true).is_err());
+        assert!(parse_refused_after_end(&counters(None, Some(4)), true, false).is_err());
+        assert!(parse_refused_after_end(&counters(Some(3), Some(4)), false, false).is_err());
+        assert!(parse_refused_after_end(&counters(Some(3), None), true, false).is_err());
+        assert!(parse_refused_after_end(&counters(Some(u64::MAX), Some(1)), true, false).is_err());
         let twice = counters(None, Some(4)).replace(
             "{\"metainfo\":{}}",
             "{\"counter\":{\"name\":\"cut\",\"packets\":1}}",
         );
-        assert!(parse_refused_after_end(&twice, false).is_err());
-        assert!(parse_refused_after_end("{}", false).is_err());
+        assert!(parse_refused_after_end(&twice, false, false).is_err());
+        assert!(parse_refused_after_end("{}", false, false).is_err());
+        // The lease's counter, only with a lease.
+        let leased = counters(None, Some(4)).replacen(
+            "\"nftables\":[",
+            "\"nftables\":[{\"counter\":{\"name\":\"lapsed\",\"packets\":5}},",
+            1,
+        );
+        assert_eq!(parse_refused_after_end(&leased, false, true), Ok(9));
+        assert!(parse_refused_after_end(&leased, false, false).is_err());
+        assert!(parse_refused_after_end(&counters(None, Some(4)), false, true).is_err());
     }
 
     #[test]
@@ -1712,7 +1750,11 @@ mod tests {
 
     #[test]
     fn the_forward_gate_puts_the_end_rules_first_and_the_grants_on_the_tap() {
-        let text = render_forward(&forward_approval(Some("2026-12-01T12:34:56Z")), &links());
+        let text = render_forward(
+            &forward_approval(Some("2026-12-01T12:34:56Z")),
+            &links(),
+            false,
+        );
         assert_eq!(
             chain(&text, "forward"),
             "chain forward {
@@ -1784,9 +1826,36 @@ mod tests {
         assert_eq!(head(&text), head(&output));
     }
 
+    /// The lease adds its set, its counter and one rule in each direction,
+    /// after the cut and before every accept; without it nothing changes.
+    #[test]
+    fn the_forward_gates_lease_comes_after_the_cut_and_before_every_accept() {
+        let approval = forward_approval(Some("2026-12-01T12:34:56Z"));
+        let text = render_forward(&approval, &links(), true);
+        let out = "\t\tiifname \"tap0\" meta mark != @lease counter name \"lapsed\" drop\n";
+        let back = "\t\toifname \"tap0\" meta mark != @lease drop\n";
+        let rules = chain(&text, "forward");
+        let at = |needle: &str| rules.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("oifname \"tap0\" meta mark @cut drop\n") < at(out));
+        assert!(at(out) < at(back) && at(back) < at(" accept\n"));
+        let mut plain = text;
+        for added in [
+            "\tcounter lapsed {\n\t}\n\tset lease {\n\t\ttype mark\n\t\tflags timeout\n\t}\n",
+            out,
+            back,
+        ] {
+            assert_eq!(plain.matches(added).count(), 1, "{added}");
+            plain = plain.replace(added, "");
+        }
+        assert_eq!(plain, render_forward(&approval, &links(), false));
+        assert!(!plain.contains("lease") && !plain.contains("lapsed"));
+        // Never in a native run's ruleset.
+        assert!(!render_approval(&approval).contains("lease"));
+    }
+
     #[test]
     fn the_forward_gate_without_an_end_time_or_grants() {
-        let text = render_forward(&Approval::new(vec![], None), &links());
+        let text = render_forward(&Approval::new(vec![], None), &links(), false);
         assert_eq!(
             chain(&text, "forward")
                 .lines()
@@ -1809,7 +1878,7 @@ mod tests {
         assert!(!text.contains("grant_"));
         // Another TAP and uplink, written where the first ones were.
         let other = ForwardLinks::new("vm-tap.7", "enp5s0").expect("valid names");
-        let text = render_forward(&forward_approval(None), &other);
+        let text = render_forward(&forward_approval(None), &other, false);
         assert!(!text.contains("tap0") && !text.contains("up0"));
         assert!(text.contains(
             "\t\tiifname \"vm-tap.7\" oifname \"enp5s0\" ip daddr 198.51.100.7 tcp dport 8000 counter name grant_1 accept\n"

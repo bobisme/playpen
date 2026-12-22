@@ -142,6 +142,7 @@ pub struct Gated {
     tap: Tap,
     links: ForwardLinks,
     approval: Approval,
+    leased: bool,
     nft: PathBuf,
     readback: ForwardReadback,
 }
@@ -578,12 +579,15 @@ impl Uplinked {
     /// first), the TAP is not the VMM's, nft refuses, or the loaded gate
     /// differs from the approval. Forwarding then stays off, and the TAP
     /// is torn down as [`Tap::teardown`] does.
-    pub fn load_gate(self, nft: &Path, approval: &Approval) -> Result<Gated, String> {
-        match self.gate(nft, approval) {
+    ///
+    /// A `leased` gate forwards nothing until its lease is granted.
+    pub fn load_gate(self, nft: &Path, approval: &Approval, leased: bool) -> Result<Gated, String> {
+        match self.gate(nft, approval, leased) {
             Ok(readback) => Ok(Gated {
                 tap: self.tap,
                 links: self.links,
                 approval: approval.clone(),
+                leased,
                 nft: nft.to_path_buf(),
                 readback,
             }),
@@ -591,11 +595,16 @@ impl Uplinked {
         }
     }
 
-    fn gate(&self, nft: &Path, approval: &Approval) -> Result<ForwardReadback, String> {
+    fn gate(
+        &self,
+        nft: &Path,
+        approval: &Approval,
+        leased: bool,
+    ) -> Result<ForwardReadback, String> {
         self.tap.check_unattached()?;
-        let text = crate::ruleset::render_forward(approval, &self.links);
+        let text = crate::ruleset::render_forward(approval, &self.links, leased);
         crate::sandbox::load_ruleset(nft, &text).map_err(|e| err("forward gate", e))?;
-        let readback = verify_gate(nft, approval, &self.links)?;
+        let readback = verify_gate(nft, approval, &self.links, leased)?;
         // Again: the gate must have been in place before anything attached.
         self.tap.check_unattached()?;
         self.tap.open_up()?;
@@ -617,9 +626,10 @@ fn verify_gate(
     nft: &Path,
     approval: &Approval,
     links: &ForwardLinks,
+    leased: bool,
 ) -> Result<ForwardReadback, String> {
     let json = crate::sandbox::list_table(nft).map_err(|e| err("forward gate", e))?;
-    crate::ruleset::verify_forward(&json, approval, links).map_err(|e| {
+    crate::ruleset::verify_forward(&json, approval, links, leased).map_err(|e| {
         err(
             "forward gate",
             format!("the loaded gate is not the one playpen built: {e}"),
@@ -646,24 +656,31 @@ impl Gated {
         &self.readback
     }
 
-    /// Starts the VMM in its jail ([`crate::vmm_jail::spawn`]) after
-    /// checking again that the TAP is the VMM's and unattached, that the
-    /// gate reads back as loaded, and that forwarding is on. `spec`'s mode
-    /// must be the TAP's, and the TAP's owner follow it
-    /// ([`vmm_may_attach`]).
+    /// [`Gated::confirm`] and [`Confirmed::start`].
     ///
     /// # Errors
-    /// When a check fails (nothing is started), or as
-    /// [`crate::vmm_jail::spawn`].
+    /// As they.
     pub fn start_vmm(
         &self,
         spec: &Spec<'_>,
         program: &Path,
         args: &[OsString],
     ) -> Result<Jailed, JailError> {
+        self.confirm(spec)?.start(program, args)
+    }
+
+    /// Checks, just before the VMM starts, that the TAP is still the
+    /// VMM's and unattached, that the gate reads back as loaded, a leased
+    /// one with its lease not granted yet, and that forwarding is on.
+    /// `spec`'s mode must be the TAP's, and the TAP's owner follow it
+    /// ([`vmm_may_attach`]).
+    ///
+    /// # Errors
+    /// When a check fails.
+    pub fn confirm<'a>(&'a self, spec: &'a Spec<'a>) -> Result<Confirmed<'a>, JailError> {
         vmm_may_attach(spec, self.tap.identity, self.tap.uid, self.tap.gid)?;
         self.tap.check_unattached()?;
-        let again = verify_gate(&self.nft, &self.approval, &self.links)?;
+        let again = verify_gate(&self.nft, &self.approval, &self.links, self.leased)?;
         if again != self.readback {
             return Err(JailError::Jail(err(
                 "forward gate",
@@ -673,7 +690,7 @@ impl Gated {
         if !forwarding()? {
             return Err(JailError::Jail(err(IP_FORWARD, "forwarding is off")));
         }
-        crate::vmm_jail::spawn(spec, program, args)
+        Ok(Confirmed { spec })
     }
 
     /// As [`Tap::teardown`].
@@ -682,6 +699,22 @@ impl Gated {
     /// As [`Tap::teardown`].
     pub fn teardown(self) -> Result<(), String> {
         self.tap.teardown()
+    }
+}
+
+/// A gate that [`Gated::confirm`] has just checked: the VMM may start, once.
+#[derive(Debug)]
+pub struct Confirmed<'a> {
+    spec: &'a Spec<'a>,
+}
+
+impl Confirmed<'_> {
+    /// Starts the VMM in its jail ([`crate::vmm_jail::spawn`]).
+    ///
+    /// # Errors
+    /// As [`crate::vmm_jail::spawn`].
+    pub fn start(self, program: &Path, args: &[OsString]) -> Result<Jailed, JailError> {
+        crate::vmm_jail::spawn(self.spec, program, args)
     }
 }
 

@@ -206,8 +206,9 @@ must not run. docs/spec.md, "The pass broker", has the protocol.
 ### How a pass-backed run ends
 
 If the owner sets `revoked = true`, playpen normally detects it at the
-next pass check. The supervisor schedules checks 2 seconds apart. It first
-closes egress in the firewall: from then on the firewall refuses every
+next pass check. The supervisor schedules checks 2 seconds apart (under
+`--profile hostile-preview` a check may take 3 seconds more, see below). It
+first closes egress in the firewall: from then on the firewall refuses every
 packet that is not loopback, in both directions. Only then does it print
 the notice, send the command `SIGTERM` and give it 3 seconds to exit before
 killing the remaining sandbox. The same shutdown applies when the deadline
@@ -233,13 +234,42 @@ starts freezing its processes. When the supervisor resumes, it checks the
 deadline and re-reads the pass if due. A pass on a filesystem that stops
 answering (a hung network mount) gets the supervisor stuck this way: the
 processes stay frozen, and playpen does not exit, until the filesystem
-answers. `--profile hostile-preview` has no such watchdog: while its
-supervisor is stopped or stuck, the guest keeps its network until the
-approval's end, even if the pass is revoked meanwhile. Time spent in system
-suspend counts toward the deadline. Poll intervals, grace periods and
-watchdog actions depend on Linux scheduling the supervisor and the sandbox
-init. A signal request and the final process exit can occur at different
-times.
+answers.
+
+`--profile hostile-preview` never freezes the guest. With `--pass`, it ends
+the run instead: a pass that does not answer for 3 seconds, or playpen
+stopped (Ctrl-Z too) for more than a few seconds, ends it, whether or not
+the pass was revoked.
+The kernel closes the guest's network by itself at most 7.1 seconds after
+the start of the last check that found the pass good, also while playpen is
+stopped or stuck. The one exception: someone who stops playpen's inner
+supervisor process two or three times at exact moments, and playpen with
+it, can delay that to up to 12.1 seconds with two stops and 14 with three.
+A delay of more than 0.1 seconds from load counts as a stop here. The guest
+can stop neither process. (The bounds come from arithmetic, in the spec, and
+were measured in scripts, not by playpen's test suite.) If only the inner
+supervisor is stopped and the pass stays good, the guest loses its network
+within the same
+7.1 seconds, but the VM runs on without one until that process continues,
+when the run ends as failed, or until you stop playpen. A filesystem that
+answers at once with old content is not noticed. A run that ends
+while playpen is checking the pass waits for that check, and fails if the
+check does not confirm the pass. That takes up to 3 seconds as a rule, and
+never lasts longer than 9 seconds after the start of the last check that
+found the pass good. The approval's end no longer counts by then.
+
+Without `--pass` (with `--allow` alone), stopping playpen does not end or
+pause a hostile run. Ctrl-Z stops only playpen itself: the guest goes on
+running and keeps its network, and playpen answers no signal but `SIGKILL`
+until it continues (`fg`). With `--until`, the kernel still closes the
+network at that time, and the VM runs on without one until playpen
+continues. Without `--until`, nothing closes it. So give such a run an
+`--until`, and end it with Ctrl-C, not Ctrl-Z.
+
+Time spent in system suspend counts toward the deadline. Poll intervals,
+grace periods and watchdog actions depend on Linux scheduling the supervisor
+and the sandbox init. A signal request and the final process exit can occur
+at different times.
 
 For a headless job (no controlling terminal), send signals to the playpen PID
 or its process group. Playpen forwards them to the workload group. Redirecting
@@ -1769,6 +1799,11 @@ The commands below are those of the hidden `playpen hostile` group.
      -- python3 job.py
    ```
 
+   With `--pass` in place of `--allow`, do not suspend the run: under this
+   profile, a pass that does not answer for 3 seconds, or playpen stopped
+   (Ctrl-Z too) for more than a few seconds, ends the run. "How a
+   pass-backed run ends", above, has the times.
+
 `playpen doctor`'s `hostile: /dev/kvm access` line says which VMM identity
 a run would get on this host.
 
@@ -1933,7 +1968,6 @@ Not covered, and not claimed:
   architecture;
 - a real host without KVM (qualify was shown to fail on a device that
   cannot be used, not on a host that has none);
-- a pass revoked while a run goes on;
 - the address playpen gives pasta's `--map-host-loopback`: the tests
   replace it to reach their receiver;
 - a measurement from outside the run of the vsock channel's and the output

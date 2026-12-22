@@ -1,10 +1,13 @@
-//! A few route-netlink requests, built by hand.
+//! A few netlink requests, built by hand.
 //!
 //! They bring an interface up, add an address, create, read and delete a
 //! link, and add, find or delete a default route. Used to set up `lo` and
 //! the routes inside the namespace (see [`crate::routes`]), the guest's TAP
 //! (see [`crate::guest_net`]), and by the probes that check the command
 //! cannot change the network.
+//!
+//! And one of nftables: the transaction that puts the forward gate's lease
+//! ([`put_lease`], see [`crate::lease`]).
 
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -14,6 +17,21 @@ use nix::sys::socket::{
     AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, recv, sendto, socket,
 };
 
+const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
+const NFNL_MSG_BATCH_END: u16 = 0x11;
+const NFNL_SUBSYS_NFTABLES: u16 = 10;
+const NFT_MSG_NEWSETELEM: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 0x0c;
+const NFT_MSG_DELSETELEM: u16 = (NFNL_SUBSYS_NFTABLES << 8) | 0x0e;
+const NFPROTO_INET: u8 = 1;
+const NFTA_SET_ELEM_LIST_TABLE: u16 = 1;
+const NFTA_SET_ELEM_LIST_SET: u16 = 2;
+const NFTA_SET_ELEM_LIST_ELEMENTS: u16 = 3;
+const NFTA_LIST_ELEM: u16 = 1;
+const NFTA_SET_ELEM_KEY: u16 = 1;
+const NFTA_SET_ELEM_TIMEOUT: u16 = 4;
+const NFTA_DATA_VALUE: u16 = 1;
+/// The flag of an attribute that holds attributes.
+const NLA_F_NESTED: u16 = 0x8000;
 const RTM_NEWLINK: u16 = 16;
 const RTM_DELLINK: u16 = 17;
 const RTM_GETLINK: u16 = 18;
@@ -103,12 +121,17 @@ fn attr(buf: &mut Vec<u8>, ty: u16, data: &[u8]) {
 }
 
 fn message(ty: u16, flags: u16, body: &[u8]) -> Vec<u8> {
+    numbered(ty, flags | NLM_F_REQUEST | NLM_F_ACK, 1, body)
+}
+
+/// A message with these flags alone, and this sequence number.
+fn numbered(ty: u16, flags: u16, seq: u32, body: &[u8]) -> Vec<u8> {
     let len = u32::try_from(16 + body.len()).unwrap_or(u32::MAX);
     let mut msg = Vec::with_capacity(16 + body.len());
     msg.extend_from_slice(&len.to_ne_bytes());
     msg.extend_from_slice(&ty.to_ne_bytes());
-    msg.extend_from_slice(&(flags | NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
-    msg.extend_from_slice(&1u32.to_ne_bytes()); // sequence
+    msg.extend_from_slice(&flags.to_ne_bytes());
+    msg.extend_from_slice(&seq.to_ne_bytes());
     msg.extend_from_slice(&0u32.to_ne_bytes()); // port id: kernel assigns
     msg.extend_from_slice(body);
     msg
@@ -534,9 +557,242 @@ pub fn default_route_interface(family: Family) -> Result<Option<u32>, Errno> {
     Ok(None)
 }
 
+/// The sequence numbers of [`lease_batch`]'s two changes.
+const LEASE_DEL: u32 = 2;
+const LEASE_ADD: u32 = 3;
+
+/// What the kernel answered to [`put_lease`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaseAnswer {
+    /// It made the whole transaction.
+    Done,
+    /// The element to replace is not there: it has expired. Nothing was
+    /// changed.
+    Gone,
+    /// Anything else. Whether it was made is not known.
+    Failed(String),
+}
+
+/// `struct nfgenmsg`: family, version 0, and the subsystem or 0.
+fn nfgen(family: u8, res: u16) -> Vec<u8> {
+    let [a, b] = res.to_be_bytes();
+    vec![family, 0, a, b]
+}
+
+/// The change `ty` of the lease's one element, with `timeout` milliseconds
+/// for a new one.
+fn lease_element(ty: u16, seq: u32, timeout: Option<u64>) -> Vec<u8> {
+    let mut value = Vec::new();
+    // In the host's byte order, as every mark.
+    let mark = crate::ruleset::CUT_MARK.to_ne_bytes();
+    attr(&mut value, NFTA_DATA_VALUE, &mark);
+    let mut element = Vec::new();
+    attr(&mut element, NLA_F_NESTED | NFTA_SET_ELEM_KEY, &value);
+    let mut flags = NLM_F_REQUEST | NLM_F_ACK;
+    if let Some(ms) = timeout {
+        // In network byte order, as nftables' own numbers.
+        attr(&mut element, NFTA_SET_ELEM_TIMEOUT, &ms.to_be_bytes());
+        flags |= NLM_F_CREATE;
+    }
+    let mut list = Vec::new();
+    attr(&mut list, NLA_F_NESTED | NFTA_LIST_ELEM, &element);
+    let mut body = nfgen(NFPROTO_INET, 0);
+    let named = |name: &str| [name.as_bytes(), &[0]].concat();
+    let table = named(crate::ruleset::TABLE);
+    attr(&mut body, NFTA_SET_ELEM_LIST_TABLE, &table);
+    let set = named(crate::ruleset::LEASE_SET);
+    attr(&mut body, NFTA_SET_ELEM_LIST_SET, &set);
+    let list_type = NLA_F_NESTED | NFTA_SET_ELEM_LIST_ELEMENTS;
+    attr(&mut body, list_type, &list);
+    numbered(ty, flags, seq, &body)
+}
+
+/// One transaction: with `replace`, the lease's element deleted, which
+/// fails once it has expired; and one added that expires after `ms`.
+fn lease_batch(ms: u64, replace: bool) -> Vec<u8> {
+    let bound = |ty, seq| numbered(ty, NLM_F_REQUEST, seq, &nfgen(0, NFNL_SUBSYS_NFTABLES));
+    let mut out = bound(NFNL_MSG_BATCH_BEGIN, 1);
+    if replace {
+        out.extend(lease_element(NFT_MSG_DELSETELEM, LEASE_DEL, None));
+    }
+    out.extend(lease_element(NFT_MSG_NEWSETELEM, LEASE_ADD, Some(ms)));
+    out.extend(bound(NFNL_MSG_BATCH_END, 4));
+    out
+}
+
+/// Judges the kernel's datagrams for a [`lease_batch`]. Done is one
+/// acknowledgement for each change, in order, and nothing else.
+fn lease_answer(datagrams: &[Vec<u8>], replace: bool) -> LeaseAnswer {
+    let mut got: Vec<(u16, u32, i32)> = Vec::new();
+    let mut broken = false;
+    for datagram in datagrams {
+        // `messages` leaves the sequence number out: it is read here, at
+        // the same steps.
+        let mut at = 0;
+        let Ok(found) = messages(datagram) else {
+            broken = true;
+            continue;
+        };
+        for (ty, _, body) in found {
+            let seq = datagram.get(at + 8..).and_then(u32_of).unwrap_or(0);
+            at += (16 + body.len()).next_multiple_of(4);
+            match error_code(body) {
+                Ok(code) => got.push((ty, seq, code)),
+                Err(_) => broken = true,
+            }
+        }
+    }
+    let gone = (NLMSG_ERROR, LEASE_DEL, -libc::ENOENT);
+    if replace && got.contains(&gone) {
+        return LeaseAnswer::Gone;
+    }
+    let done = [(NLMSG_ERROR, LEASE_DEL, 0), (NLMSG_ERROR, LEASE_ADD, 0)];
+    if !broken && got == done[usize::from(!replace)..] {
+        return LeaseAnswer::Done;
+    }
+    LeaseAnswer::Failed(match got.iter().find(|(_, _, code)| *code != 0) {
+        Some((_, _, code)) => format!("the kernel refused it: {}", Errno::from_raw(-code)),
+        None => format!(
+            "the kernel's answer is not the {} acknowledgements of this renewal ({got:?}{})",
+            1 + usize::from(replace),
+            if broken { ", and one cut off" } else { "" }
+        ),
+    })
+}
+
+/// Puts the forward gate's lease: one element that expires after `ms`,
+/// in place of the one there when `replace`.
+///
+/// It never waits: the kernel makes the transaction inside the send and
+/// has queued its answers when that returns. A socket of its own each time,
+/// so an answer to an earlier call cannot be taken for this one's.
+#[must_use]
+pub fn put_lease(ms: u64, replace: bool) -> LeaseAnswer {
+    let failed = |what: &str, e: Errno| LeaseAnswer::Failed(format!("{what}: {e}"));
+    let fd = match socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC | SockFlag::SOCK_NONBLOCK,
+        SockProtocol::NetlinkNetFilter,
+    ) {
+        Ok(fd) => fd,
+        Err(e) => return failed("a netfilter socket", e),
+    };
+    let batch = lease_batch(ms, replace);
+    match sendto(
+        fd.as_raw_fd(),
+        &batch,
+        &NetlinkAddr::new(0, 0),
+        MsgFlags::empty(),
+    ) {
+        Ok(n) if n == batch.len() => {}
+        Ok(n) => {
+            return LeaseAnswer::Failed(format!("sent {n} of {} bytes", batch.len()));
+        }
+        Err(e) => return failed("send", e),
+    }
+    let mut datagrams = Vec::new();
+    let mut buf = [0u8; 4096];
+    // Two are due; a bound in case the kernel had more to say.
+    for _ in 0..8 {
+        match recv(fd.as_raw_fd(), &mut buf, MsgFlags::MSG_TRUNC) {
+            // Cut off: the length it names is then past the bytes kept.
+            Ok(n) => datagrams.push(buf[..n.min(buf.len())].to_vec()),
+            Err(Errno::EAGAIN) => break,
+            Err(Errno::EINTR) => {}
+            Err(e) => return failed("receive", e),
+        }
+    }
+    lease_answer(&datagrams, replace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes.iter().fold(String::new(), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
+    }
+
+    /// The bytes of another encoder (Python's, playpen-evidence/bn-2nj6),
+    /// whose batches this kernel took: the mark in the host's byte order
+    /// (0, the same in both), the timeout, 6998, in network byte order.
+    #[test]
+    #[cfg(target_endian = "little")]
+    fn the_lease_transaction_is_these_bytes() {
+        let begin = "140000001000010001000000000000000000000a";
+        let del = "400000000e0a05000200000000000000010000000c000100706c617970656e000a0002006c6561736500000014000380100001800c0001800800010000000000";
+        let add = "4c0000000c0a05040300000000000000010000000c000100706c617970656e000a0002006c65617365000000200003801c0001800c00018008000100000000000c0004000000000000001b56";
+        let end = "140000001100010004000000000000000000000a";
+        assert_eq!(
+            hex(&lease_batch(6998, true)),
+            format!("{begin}{del}{add}{end}")
+        );
+        assert_eq!(hex(&lease_batch(6998, false)), format!("{begin}{add}{end}"));
+    }
+
+    /// An acknowledgement: the code and the header it answers.
+    fn ack(ty: u16, seq: u32, code: i32) -> Vec<u8> {
+        let mut body = code.to_ne_bytes().to_vec();
+        body.extend([0; 16]);
+        numbered(ty, 0, seq, &body)
+    }
+
+    #[test]
+    fn only_both_acknowledgements_of_this_transaction_are_a_renewal() {
+        let ok = |seq| ack(NLMSG_ERROR, seq, 0);
+        let no = |seq, e: i32| ack(NLMSG_ERROR, seq, -e);
+        assert_eq!(lease_answer(&[ok(2), ok(3)], true), LeaseAnswer::Done);
+        assert_eq!(
+            lease_answer(&[[ok(2), ok(3)].concat()], true),
+            LeaseAnswer::Done,
+            "in one datagram"
+        );
+        assert_eq!(lease_answer(&[ok(3)], false), LeaseAnswer::Done);
+        for answers in [vec![no(2, libc::ENOENT)], vec![no(2, libc::ENOENT), ok(3)]] {
+            assert_eq!(lease_answer(&answers, true), LeaseAnswer::Gone);
+        }
+        let short = ok(3)[..18].to_vec();
+        let cut_off = ok(3)[..30].to_vec();
+        for (what, answers, replace) in [
+            ("none", vec![], true),
+            ("one of two", vec![ok(2)], true),
+            ("the other of two", vec![ok(3)], true),
+            ("refused deletion", vec![no(2, libc::EPERM), ok(3)], true),
+            ("refused addition", vec![ok(2), no(3, libc::ENOENT)], true),
+            ("no such set, first grant", vec![no(3, libc::ENOENT)], false),
+            ("short", vec![ok(2), short], true),
+            ("cut off", vec![ok(2), cut_off], true),
+            ("another's sequence number", vec![ok(2), ok(5)], true),
+            ("out of order", vec![ok(3), ok(2)], true),
+            ("another type", vec![ok(2), ack(NLMSG_DONE, 3, 0)], true),
+            ("one too many", vec![ok(2), ok(3), ok(3)], true),
+            // The commit failed: both changes were in order, and neither
+            // was made. The kernel says so for the batch's first message.
+            (
+                "a failed commit",
+                vec![no(1, libc::ENOMEM), ok(2), ok(3)],
+                true,
+            ),
+            (
+                "a failed commit, told last",
+                vec![[ok(2), ok(3), no(1, libc::ENOMEM)].concat()],
+                true,
+            ),
+            (
+                "a failed first grant",
+                vec![no(1, libc::ENOMEM), ok(3)],
+                false,
+            ),
+        ] {
+            let got = lease_answer(&answers, replace);
+            assert!(matches!(got, LeaseAnswer::Failed(_)), "{what}: {got:?}");
+        }
+    }
 
     #[test]
     fn attributes_stop_at_a_bad_length_and_skip_padding() {

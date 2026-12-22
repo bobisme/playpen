@@ -36,9 +36,11 @@ use serde_json::Value;
 
 #[allow(
     dead_code,
-    reason = "shared with tests/pass_stuck.rs, which stalls a pass's reads"
+    reason = "shared with tests/pass_stuck.rs, which also stalls the broker's reads"
 )]
 mod fuse_pass;
+
+use fuse_pass::{FusePass, Who};
 
 const BIN: &str = env!("CARGO_BIN_EXE_playpen");
 /// The address the wrapper maps to the host's loopback.
@@ -158,6 +160,14 @@ fn assert_cleaned(r: &Value) {
     assert_eq!(t["vmm_id_processes"], 0, "{t}");
 }
 
+/// Whether the VMM's leaf of the run of `pid` holds a process.
+fn vmm_runs(pid: u32) -> bool {
+    scopes_of(pid).iter().any(|scope| {
+        std::fs::read_to_string(scope.join("run/cgroup.events"))
+            .is_ok_and(|t| t.lines().any(|l| l == "populated 1"))
+    })
+}
+
 /// The cgroup directories of playpen's scope for the run of `pid`
 /// (`playpen-PID-NANOS.scope`), found under the caller's user slice.
 fn scopes_of(pid: u32) -> Vec<PathBuf> {
@@ -265,6 +275,8 @@ fn a_default_build_refuses_every_plant() {
         "stall-supervisor",
         "private-mount",
         "private-run-file",
+        "late-renewals",
+        "late-start",
         "mount-export",
         "uncapped-channel",
         "uncapped-total",
@@ -2029,4 +2041,1555 @@ fn a_mount_of_a_run_file_that_no_stat_reaches_fails_the_run() {
     );
     assert!(!notices.contains(&at), "{t}");
     assert_eq!(t["host_mounts_naming_run"], 0, "{t}");
+}
+
+/// A hostile run on a pass served over FUSE (bn-2nj6), and when each
+/// connection of the guest, one every 0.1 s, reached the listener here.
+struct PassRun {
+    dir: PathBuf,
+    port: u16,
+    fuse: FusePass,
+    child: std::process::Child,
+    reached: Arc<Mutex<Vec<f64>>>,
+    /// Tells the guest, at its next connection, to end with status 0.
+    finish: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What a [`PassRun`] is started with beyond the usual.
+#[derive(Default)]
+struct With<'a> {
+    env: &'a [(&'a str, &'a Path)],
+    args: &'a [&'a str],
+    plant: Option<&'a str>,
+    /// Files made in the run's working directory before it starts.
+    files: &'a [&'a str],
+    /// The pass's `valid_until`, in place of an hour from now.
+    until: Option<time::OffsetDateTime>,
+}
+
+/// After this much of a stall nothing of the guest's may arrive: the
+/// bound, 7.1 s, and what was in flight, on a loaded host.
+const CLOSED_WITHIN: f64 = 8.0;
+
+impl PassRun {
+    fn text(port: u16, revoked: bool) -> String {
+        let at = |hours: i64| {
+            (time::OffsetDateTime::now_utc() + time::Duration::hours(hours))
+                .replace_nanosecond(0)
+                .expect("a time")
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("a time")
+        };
+        format!(
+            "format = 1\nid = \"stalled-1\"\nname = \"Stalled\"\n\n[approval]\nowner = \"Pat\"\nreference = \"r\"\noperator = \"Sam\"\nvalid_from = {}\nvalid_until = {}\nrevoked = {revoked}\n\n[[destination]]\nlabel = \"web\"\naddress = \"{HOST}\"\nprotocol = \"tcp\"\nports = {port}\n",
+            at(-1),
+            at(1),
+        )
+    }
+
+    /// Starts the run, whose guest connects every 0.1 s, and waits until it
+    /// has connected 10 times.
+    fn start(name: &str) -> Self {
+        Self::start_with(name, &With::default())
+    }
+
+    fn start_with(name: &str, with: &With<'_>) -> Self {
+        let mut run = Self::launch_with(name, with, Self::connecting, |_, _| {});
+        let until = Instant::now() + Duration::from_secs(60);
+        while run.reached.lock().expect("reached").len() < 10 {
+            assert!(
+                Instant::now() < until && run.child.try_wait().expect("wait").is_none(),
+                "the guest never got going: {}",
+                run.err()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        run
+    }
+
+    /// Python that connects every 0.1 s for 2 minutes, or until it is sent
+    /// a byte.
+    fn connecting(port: u16) -> String {
+        format!(
+            "import socket, sys, time\nend = time.time() + 120\nwhile time.time() < end:\n    try:\n        with socket.create_connection((\"{HOST}\", {port}), timeout=1) as s:\n            if s.recv(1):\n                sys.exit(0)\n    except OSError:\n        pass\n    time.sleep(0.1)\n"
+        )
+    }
+
+    /// Starts a run of the Python `job` makes for the listener's port;
+    /// `then` gets the pass and the port at once, with playpen's re-reads
+    /// told from its first read ([`Who::BrokerMain`]: a child of playpen).
+    fn launch(name: &str, job: fn(u16) -> String, then: impl FnOnce(&FusePass, u16)) -> Self {
+        Self::launch_with(name, &With::default(), job, then)
+    }
+
+    fn launch_with(
+        name: &str,
+        with: &With<'_>,
+        job: fn(u16) -> String,
+        then: impl FnOnce(&FusePass, u16),
+    ) -> Self {
+        let dir = scratch(name);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let reached = Arc::new(Mutex::new(Vec::new()));
+        let finish = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (r, f) = (Arc::clone(&reached), Arc::clone(&finish));
+        std::thread::spawn(move || {
+            for mut c in listener.incoming().flatten() {
+                r.lock().expect("reached").push(now());
+                if f.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::io::Write::write_all(&mut c, b"x");
+                }
+            }
+        });
+        for f in with.files {
+            std::fs::write(dir.join(f), "").expect("write");
+        }
+        let pass = dir.join("pass");
+        std::fs::create_dir(&pass).expect("mkdir");
+        std::fs::set_permissions(&pass, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let file = pass.join("test.pass.toml");
+        std::fs::write(&file, "").expect("write");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let mut text = Self::text(port, false);
+        if let Some(until) = with.until {
+            let from = text.find("valid_until = ").expect("the pass's end");
+            let end = text[from..].find('\n').expect("its line") + from;
+            let until = until
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("a time");
+            text.replace_range(from..end, &format!("valid_until = {until}"));
+        }
+        let fuse = FusePass::mount(&file, &text);
+        let out = |n: &str| std::fs::File::create(dir.join(n)).expect("create");
+        let (r, job) = (dir.join("r.json"), job(port));
+        let mut args = vec![
+            "--experimental-hostile-preview",
+            "--pass",
+            file.to_str().expect("utf-8"),
+            "--report",
+            r.to_str().expect("utf-8"),
+        ];
+        args.extend(with.args);
+        args.extend(["--", "python3", "-c", &job]);
+        let mut cmd = playpen(&dir, &args, with.plant);
+        cmd.envs(with.env.iter().copied());
+        let child = cmd
+            .stdout(out("out"))
+            .stderr(out("err"))
+            .spawn()
+            .expect("playpen");
+        fuse.playpen(child.id());
+        then(&fuse, port);
+        Self {
+            dir,
+            port,
+            fuse,
+            child,
+            reached,
+            finish,
+        }
+    }
+
+    /// The guest ends by itself, with status 0, at its next connection.
+    fn finish(&self) {
+        self.finish
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        let pid = nix::unistd::Pid::from_raw(i32::try_from(self.child.id()).expect("pid"));
+        nix::sys::signal::kill(pid, signal).expect("kill");
+    }
+
+    /// Waits for a re-read that is held.
+    fn a_held_read(&self) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.fuse.held() == 0 {
+            assert!(Instant::now() < until, "no re-read: {}", self.err());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The report of a run that ended, failed, within `limit`.
+    fn failed(&mut self, limit: Duration) -> Value {
+        let (_, code) = self.exits(limit).expect("playpen had not ended the run");
+        assert_eq!(code, 1, "{}", self.err());
+        let r = report(&self.dir.join("r.json"));
+        println!(
+            "OBS   reason: {}; lapse {}; lapsed packets {}",
+            r["stop_reason"], r["hostile"]["pass_lapse"], r["hostile"]["lapsed_packets"]
+        );
+        r
+    }
+
+    fn err(&self) -> String {
+        std::fs::read_to_string(self.dir.join("err")).unwrap_or_default()
+    }
+
+    /// Waits up to `limit` for playpen to exit; when it did, and its code.
+    fn exits(&mut self, limit: Duration) -> Option<(f64, i32)> {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if let Some(st) = self.child.try_wait().expect("wait") {
+                return Some((now(), st.code().unwrap_or(-1)));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+    }
+
+    /// How long after `from` the last connection came, and how many did.
+    fn after(&self, from: f64) -> (usize, f64) {
+        let mut after = self.reached.lock().expect("reached").clone();
+        after.retain(|t| *t > from);
+        (after.len(), after.last().map_or(0.0, |t| t - from))
+    }
+}
+
+impl Drop for PassRun {
+    fn drop(&mut self) {
+        // First: a playpen waiting in a held read does not end.
+        self.fuse.end();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn fuse_or_skip() -> bool {
+    let there = Path::new("/usr/bin/fusermount3").exists();
+    if !there {
+        println!("SKIPPED: fusermount3 is not installed");
+    }
+    there && images_or_skip()
+}
+
+/// Every read of the pass stalls and the pass is then revoked (bn-2nj6):
+/// the guest's network closes within the bound, and the run ends, failed,
+/// saying that the pass did not answer.
+#[test]
+fn a_pass_revoked_while_its_re_reads_stall_ends_the_run() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("stalled-revoked");
+    let from = now();
+    run.fuse.silence();
+    run.fuse.set(&PassRun::text(run.port, true));
+    let ended = run.exits(Duration::from_secs(30));
+    let (n, last) = run.after(from);
+    println!(
+        "OBS stalled-revoked: {n} connections after the stall, the last {last:.2} s after it; ended {:?}",
+        ended.map(|(at, code)| (at - from, code))
+    );
+    assert!(
+        last < CLOSED_WITHIN,
+        "a connection {last:.2} s after the stall ({n} in all)"
+    );
+    let (_, code) = ended.expect("playpen had not ended the run");
+    assert_eq!(code, 1, "{}", run.err());
+    let r = report(&run.dir.join("r.json"));
+    assert_eq!(r["stopped_by_pass"], true, "{r}");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("test.pass.toml did not answer a re-read within 3 s"),
+        "{why}"
+    );
+    assert_cleaned(&r);
+}
+
+/// A pass that answers at once: an edit that changes nothing the run uses
+/// is accepted, and the run goes on past the lease it had then; the pass is
+/// then revoked, and the next re-read ends the run, for that reason
+/// (bn-2nj6).
+#[test]
+fn a_pass_edited_and_then_revoked_ends_the_run_at_the_next_re_read() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("edited-revoked");
+    let from = now();
+    let good = PassRun::text(run.port, false);
+    let edited = good.replace("name = \"Stalled\"", "name = \"Edited\"");
+    assert_ne!(good, edited);
+    run.fuse.set(&edited);
+    std::thread::sleep(Duration::from_secs(10));
+    let (_, last) = run.after(from);
+    assert!(last > 9.0, "the last connection {last:.2} s after the edit");
+    let from = now();
+    run.fuse
+        .set(&edited.replace("revoked = false", "revoked = true"));
+    let r = run.failed(Duration::from_secs(30));
+    let (n, last) = run.after(from);
+    println!(
+        "OBS edited-revoked: {n} connections after the revocation, the last {last:.2} s after it"
+    );
+    // The next re-read is due within 2 s; at 3 s more a silent pass would
+    // have ended the run.
+    assert!(last < 4.0, "{last:.2} s");
+    assert_eq!(r["stopped_by_pass"], true, "{r}");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("no longer permits anything (revoked)"),
+        "{why}"
+    );
+    assert!(r["hostile"]["pass_lapse"].is_null(), "{r}");
+    assert_eq!(r["hostile"]["lapsed_packets"], 0, "{r}");
+    assert_cleaned(&r);
+}
+
+/// `signal` while a re-read stalls ends the run at once, not when the read
+/// gives up (bn-2nj6).
+fn signal_during_a_stall(signal: nix::sys::signal::Signal) {
+    let mut run = PassRun::start(&format!("stalled-{signal}"));
+    run.fuse.silence();
+    run.a_held_read();
+    let from = now();
+    run.signal(signal);
+    let ended = run.exits(Duration::from_secs(20));
+    let (n, last) = run.after(from);
+    println!(
+        "OBS stalled-signal: {n} connections after {signal}, the last {last:.2} s after it; ended {:?}",
+        ended.map(|(at, code)| (at - from, code))
+    );
+    // Before the 3 s a read may take, so it is the signal that ended it.
+    assert!(last < 2.0, "a connection {last:.2} s after {signal}");
+    let (_, code) = ended.expect("playpen had not ended the run");
+    assert_eq!(code, 1, "{}", run.err());
+    let r = report(&run.dir.join("r.json"));
+    assert_eq!(r["stop_reason"], format!("playpen got {signal}"), "{r}");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+    assert_cleaned(&r);
+}
+
+#[test]
+fn a_sigterm_while_a_re_read_stalls_ends_the_run() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    signal_during_a_stall(nix::sys::signal::Signal::SIGTERM);
+}
+
+/// The other stop signals, the same (bn-2nj6).
+#[test]
+fn each_other_stop_signal_while_a_re_read_stalls_ends_the_run() {
+    use nix::sys::signal::Signal;
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for signal in [Signal::SIGINT, Signal::SIGHUP, Signal::SIGQUIT] {
+        signal_during_a_stall(signal);
+    }
+}
+
+/// The approval's end while a re-read stalls ends the run then, not when
+/// the read gives up (bn-2nj6).
+#[test]
+fn the_approvals_end_while_a_re_read_stalls_ends_the_run() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let end = (time::OffsetDateTime::now_utc() + Duration::from_secs(25))
+        .replace_nanosecond(0)
+        .expect("a time");
+    let until = end
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("a time");
+    let mut run = PassRun::start_with(
+        "stalled-until",
+        &With {
+            args: &["--until", &until],
+            ..With::default()
+        },
+    );
+    #[expect(clippy::cast_precision_loss, reason = "a time in this century")]
+    let end = end.unix_timestamp() as f64;
+    // The next re-read begins within 2 s of this, so before the end, and
+    // its 3 s are over only after it.
+    let left = end - 2.3 - now();
+    assert!(left > 0.0, "the run took too long to start");
+    std::thread::sleep(Duration::from_secs_f64(left));
+    run.fuse.silence();
+    run.a_held_read();
+    let held = now();
+    assert!(held < end, "no stall before the end");
+    let r = run.failed(Duration::from_secs(20));
+    let (n, last) = run.after(end);
+    println!(
+        "OBS stalled-until: held {:.2} s before the end; {n} connections after it, the last {last:.2} s after it",
+        end - held
+    );
+    assert!(last < 0.5, "{last:.2} s");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(why.contains("the approval ended at"), "{why}");
+    // The kernel's own time rule closes the network: this is playpen's part,
+    // before the read gives up.
+    let asked = r["hostile"]["stop_asked_at"].as_f64().expect("a stop");
+    assert!((0.0..0.5).contains(&(asked - end)), "{:.2} s", asked - end);
+    assert_eq!(r["stopped_by_until"], true, "{r}");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+    assert_cleaned(&r);
+}
+
+/// A re-read whose process dies has found nothing: it is made again and the
+/// run goes on. When every one dies, the run ends with its lease, and says
+/// that the pass was not checked, not that it was revoked (bn-2nj6).
+#[test]
+fn a_re_read_that_dies_is_made_again_until_the_lease_ends() {
+    use nix::sys::signal::{Signal, kill};
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("dying-reads");
+    let pid = run.child.id();
+    let (_, c) = supervisor_and_parent(pid);
+    // The kill counts once the read it waits in is answered.
+    let kill_one = |run: &PassRun| {
+        let child = re_read_of(pid, c).expect("the re-read that waits");
+        kill(child, Signal::SIGKILL).expect("SIGKILL");
+        run.fuse.answer_held(true);
+    };
+    run.fuse.stall(|a| a.offset == 0);
+    run.a_held_read();
+    kill_one(&run);
+    run.fuse.release(true);
+    let from = now();
+    std::thread::sleep(Duration::from_secs(9));
+    let (_, last) = run.after(from);
+    assert!(last > 8.0, "the last connection {last:.2} s after the kill");
+
+    run.fuse.stall(|a| a.offset == 0);
+    let from = now();
+    let until = Instant::now() + Duration::from_secs(20);
+    let mut killed = 0;
+    while run.child.try_wait().expect("wait").is_none() {
+        assert!(Instant::now() < until, "{killed} killed: {}", run.err());
+        // Not one that the stop has killed already.
+        if run.fuse.held() > 0 && re_read_of(pid, c).is_some() {
+            kill_one(&run);
+            killed += 1;
+        } else {
+            run.fuse.answer_held(true);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (n, last) = run.after(from);
+    println!("OBS dying-reads: {killed} killed; {n} connections, the last {last:.2} s after");
+    let r = run.failed(Duration::from_secs(1));
+    assert!(killed > 5, "{killed}");
+    assert!((3.0..CLOSED_WITHIN).contains(&last), "{last:.2} s");
+    assert_eq!(r["hostile"]["pass_lapse"], "not-checked", "{r}");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("could not be re-read for 7 s") && why.contains("killed by SIGKILL"),
+        "{why}"
+    );
+    assert_cleaned(&r);
+}
+
+/// A guest that ends by itself, with status 0, at the start of a re-read
+/// that takes 2.7 s; the pass is `revoked` when that one reads it. With
+/// playpen's exit code, and the report.
+fn ends_during_a_slow_re_read(name: &str, revoked: bool) -> (i32, Value) {
+    let mut run = PassRun::start(name);
+    run.fuse.stall(|a| a.offset == 0);
+    if revoked {
+        run.fuse.set(&PassRun::text(run.port, true));
+    }
+    run.a_held_read();
+    let held = Instant::now();
+    run.finish();
+    std::thread::sleep(Duration::from_millis(2700).saturating_sub(held.elapsed()));
+    assert!(!vmm_runs(run.child.id()), "the guest had not ended");
+    run.fuse.release(false);
+    let ended = run.exits(Duration::from_secs(20));
+    let (_, code) = ended.expect("playpen had not ended the run");
+    let r = report(&run.dir.join("r.json"));
+    println!(
+        "OBS {name}: exit {code} {:.2} s after the read began; reason: {}; {}",
+        held.elapsed().as_secs_f64(),
+        r["stop_reason"],
+        run.err().trim().replace('\n', " | ")
+    );
+    (code, r)
+}
+
+/// A run that ends by itself during a re-read that is slow, but in time,
+/// waits for it: a good pass leaves the run's own result, and one revoked
+/// fails it (P1 of bn-2nj6's review).
+#[test]
+fn a_run_that_ends_during_a_slow_re_read_waits_for_its_answer() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let (code, r) = ends_during_a_slow_re_read("ends-slow-good", false);
+    assert_eq!(code, 0, "{r}");
+    assert_eq!(r["hostile"]["failures"], serde_json::json!([]), "{r}");
+    assert!(r["stop_reason"].is_null(), "{r}");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+    assert_cleaned(&r);
+    let (code, r) = ends_during_a_slow_re_read("ends-slow-revoked", true);
+    assert_eq!(code, 1, "{r}");
+    assert_eq!(r["stopped_by_pass"], true, "{r}");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("no longer permits anything (revoked)"),
+        "{why}"
+    );
+    assert_cleaned(&r);
+}
+
+/// A run that ends by itself while a re-read stalls fails when that read's
+/// 3 s are over: nobody could confirm its pass (P1 of bn-2nj6's review).
+/// SIGTERM ends that wait at once.
+#[test]
+fn a_run_that_ends_while_a_re_read_stalls_fails_unconfirmed() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for signalled in [false, true] {
+        let mut run = PassRun::start(if signalled {
+            "ends-stalled-signal"
+        } else {
+            "ends-stalled"
+        });
+        run.fuse.silence();
+        run.a_held_read();
+        let held = now();
+        run.finish();
+        if signalled {
+            let until = Instant::now() + Duration::from_secs(2);
+            while vmm_runs(run.child.id()) {
+                assert!(Instant::now() < until, "the guest had not ended");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(700));
+            run.signal(nix::sys::signal::Signal::SIGTERM);
+        }
+        let r = run.failed(Duration::from_secs(20));
+        println!(
+            "OBS ends-stalled {signalled}: {:.2} s after the read began; {}",
+            now() - held,
+            run.err().trim().replace('\n', " | ")
+        );
+        let why = r["stop_reason"].as_str().unwrap_or_default();
+        if signalled {
+            assert_eq!(why, "playpen got SIGTERM", "{r}");
+        } else {
+            assert!(
+                why.contains("the run had already ended, but at its last check")
+                    && why.contains("did not answer a re-read within 3 s"),
+                "{why}"
+            );
+        }
+        assert_eq!(r["stopped_by_pass"], !signalled, "{r}");
+        assert_cleaned(&r);
+    }
+}
+
+/// The re-read that a run which ended by itself waits for dies, once the
+/// supervisor is gone too. It is made again: one that then finds the pass
+/// good leaves the run's own result; and when each one dies, the run fails
+/// 7 s after the last good re-read began, for nobody confirmed its pass
+/// (P1 of bn-2nj6's review).
+#[test]
+fn a_run_that_ends_while_its_re_reads_die_fails_unless_one_answers() {
+    use nix::sys::signal::{Signal, kill};
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for every in [false, true] {
+        let name = if every {
+            "ends-all-die"
+        } else {
+            "ends-one-dies"
+        };
+        let mut run = PassRun::start(name);
+        let pid = run.child.id();
+        let (s, c) = supervisor_and_parent(pid);
+        run.fuse.stall(|a| a.offset == 0);
+        run.a_held_read();
+        let held = now();
+        run.finish();
+        let until = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{s}")).exists() {
+            assert!(Instant::now() < until, "{name}: the run had not ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Its parent ends at once after it, and playpen sees that.
+        std::thread::sleep(Duration::from_millis(100));
+        let reads = run.fuse.asked().len();
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut killed = 0;
+        while run.child.try_wait().expect("wait").is_none() {
+            assert!(Instant::now() < until, "{name}: {killed} killed");
+            // The kill counts once the read it waits in is answered.
+            if run.fuse.held() > 0
+                && let Some(child) = re_read_of(pid, c)
+            {
+                kill(child, Signal::SIGKILL).expect("SIGKILL");
+                killed += 1;
+                if every {
+                    run.fuse.answer_held(true);
+                } else {
+                    run.fuse.release(true);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (_, code) = run.exits(Duration::from_secs(1)).expect("it has ended");
+        let r = report(&run.dir.join("r.json"));
+        let h = &r["hostile"];
+        let asked = h["stop_asked_at"].as_f64().map(|at| at - held);
+        println!(
+            "OBS {name}: exit {code}; {killed} killed; given up {asked:?} s after the first was held; reason: {}",
+            r["stop_reason"]
+        );
+        assert_eq!(r["stopped_by_pass"], false, "{name}: {r}");
+        assert_cleaned(&r);
+        if !every {
+            assert_eq!(killed, 1, "{name}");
+            assert!(run.fuse.asked().len() > reads, "{name}: not made again");
+            assert_eq!(code, 0, "{name}: {r}");
+            assert_eq!(h["failures"], serde_json::json!([]), "{name}: {h}");
+            assert!(r["stop_reason"].is_null(), "{name}: {r}");
+            assert!(h["pass_lapse"].is_null(), "{name}: {h}");
+            continue;
+        }
+        assert_eq!(code, 1, "{name}: {r}");
+        assert!(killed > 5, "{name}: {killed}");
+        // The last good one began about 2 s before the one held first.
+        let asked = asked.expect("a stop");
+        assert!((4.0..7.2).contains(&asked), "{name}: {asked:.2} s");
+        assert_eq!(h["pass_lapse"], "not-checked", "{name}: {h}");
+        let why = r["stop_reason"].as_str().unwrap_or_default();
+        assert!(!why.contains("network"), "{name}: {why}");
+        for words in [
+            "the run had already ended, but at its last check the pass",
+            "could not be re-read for 7 s",
+            "it was not checked: it was killed by SIGKILL",
+        ] {
+            assert!(why.contains(words), "{name}: {why}");
+        }
+    }
+}
+
+/// The approval ends, and the pass expires with it, after the run has ended
+/// by itself and while its last check is waited for: neither counts against
+/// a run that was over in time, also when that check has to be made again
+/// and so begins after the end (bn-2nj6's review).
+#[test]
+fn an_approval_that_ends_after_the_run_does_not_fail_it() {
+    use nix::sys::signal::{Signal, kill};
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for dies in [false, true] {
+        let name = if dies { "after-end-dies" } else { "after-end" };
+        let until = (time::OffsetDateTime::now_utc() + Duration::from_secs(25))
+            .replace_nanosecond(0)
+            .expect("a time");
+        let mut run = PassRun::start_with(
+            name,
+            &With {
+                until: Some(until),
+                // So that a check begins when this test wants one.
+                args: &["--pass-recheck-ms", "100"],
+                ..With::default()
+            },
+        );
+        #[expect(clippy::cast_precision_loss, reason = "a time in this century")]
+        let end = until.unix_timestamp() as f64;
+        let pid = run.child.id();
+        let (s, c) = supervisor_and_parent(pid);
+        let left = end - 2.0 - now();
+        assert!(left > 0.0, "{name}: the run took too long to start");
+        std::thread::sleep(Duration::from_secs_f64(left));
+        run.fuse.stall(|a| a.offset == 0);
+        run.a_held_read();
+        let held = now();
+        run.finish();
+        while Path::new(&format!("/proc/{s}")).exists() {
+            assert!(now() < end - 0.2, "{name}: the run had not ended");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let over = now();
+        std::thread::sleep(Duration::from_secs_f64((end + 0.4 - over).max(0.0)));
+        assert!(
+            run.child.try_wait().expect("wait").is_none(),
+            "{name}: playpen did not wait: {}",
+            run.err()
+        );
+        if dies {
+            let child = re_read_of(pid, c).expect("the re-read that waits");
+            kill(child, Signal::SIGKILL).expect("SIGKILL");
+        }
+        run.fuse.release(true);
+        let ended = run.exits(Duration::from_secs(20));
+        let (_, code) = ended.expect("playpen had not ended the run");
+        let r = report(&run.dir.join("r.json"));
+        println!(
+            "OBS {name}: held {:.2} s and over {:.2} s before the end; exit {code}; reason: {}; ended_at {}",
+            end - held,
+            end - over,
+            r["stop_reason"],
+            r["ended_at"]
+        );
+        assert_eq!(code, 0, "{name}: {r}");
+        assert!(r["stop_reason"].is_null(), "{name}: {r}");
+        assert_eq!(r["stopped_by_until"], false, "{name}: {r}");
+        assert_eq!(r["stopped_by_pass"], false, "{name}: {r}");
+        assert_eq!(
+            r["hostile"]["failures"],
+            serde_json::json!([]),
+            "{name}: {r}"
+        );
+        let shown = r["ended_at"].as_str().expect("when it ended");
+        let shown =
+            time::OffsetDateTime::parse(shown, &time::format_description::well_known::Rfc3339)
+                .expect("a time");
+        assert!(
+            shown < until,
+            "{name}: ended at {shown}, not before {until}"
+        );
+        assert_cleaned(&r);
+    }
+}
+
+/// The lease's first grant refused by the kernel, every time: playpen gives
+/// up when the lease it asked for would have ended, says why, and runs
+/// nothing (P2 of bn-2nj6's review). The nft here removes the gate just
+/// after playpen has read it back for the second and last time.
+#[test]
+fn a_first_grant_that_keeps_failing_refuses_the_run() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let dir = scratch("ungranted-nft");
+    let nft = nft_wrapper(&dir, "real");
+    let script = std::fs::read_to_string(&nft).expect("the wrapper");
+    let count = dir.join("listings");
+    std::fs::write(
+        &nft,
+        script.replace(
+            "case \" $* \" in\n",
+            &format!(
+                "case \" $* \" in\n  *\" list table \"*) echo >>{0}\n    if [ \"$(wc -l <{0})\" = 2 ]; then /usr/bin/env nft \"$@\"; exec /usr/bin/env nft delete table inet playpen; fi ;;\n",
+                count.display()
+            ),
+        ),
+    )
+    .expect("the wrapper");
+    let mut run = PassRun::launch_with(
+        "ungranted",
+        &With {
+            env: &[("PLAYPEN_NFT", nft.as_path())],
+            ..With::default()
+        },
+        one_connect,
+        |_, _| {},
+    );
+    let from = now();
+    let r = run.failed(Duration::from_secs(40));
+    println!(
+        "OBS ungranted: ended {:.2} s after the start; {}",
+        now() - from,
+        run.err().trim().replace('\n', " | ")
+    );
+    let failures = r["hostile"]["failures"].to_string();
+    assert!(
+        failures.contains("could not be granted within 7 s")
+            && failures.contains("the kernel refused it: ENOENT"),
+        "{failures}"
+    );
+    assert_eq!(r["outcome"], "not_started", "{r}");
+    assert!(r["hostile"]["vmm_exit"].is_null(), "a VMM ran: {r}");
+    assert_eq!(run.after(0.0).0, 0, "the guest connected");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+}
+
+/// The same stall with the pass still good: playpen cannot tell, and ends
+/// the run the same way (bn-2nj6).
+#[test]
+fn a_pass_that_stops_answering_ends_the_run_though_not_revoked() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("stalled-good");
+    let from = now();
+    run.fuse.silence();
+    let r = run.failed(Duration::from_secs(30));
+    let (n, last) = run.after(from);
+    println!("OBS stalled-good: {n} connections after the stall, the last {last:.2} s after it");
+    assert!(last < CLOSED_WITHIN, "{last:.2} s");
+    assert_eq!(r["stopped_by_pass"], true, "{r}");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(why.contains("did not answer a re-read within 3 s"), "{why}");
+    assert_cleaned(&r);
+}
+
+/// Re-reads that each take 2.5 s, one after the other for 30 s, are in
+/// time: nothing is cut, and not one packet of the guest's meets a lapsed
+/// lease (bn-2nj6).
+#[test]
+fn re_reads_that_each_take_2_5_s_refuse_nothing() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("slow-reads");
+    // Each re-read once: its first read of the content.
+    run.fuse.stall(|a| a.offset == 0);
+    let from = Instant::now();
+    let mut slow = 0;
+    while from.elapsed() < Duration::from_secs(30) {
+        run.a_held_read();
+        std::thread::sleep(Duration::from_millis(2500));
+        run.fuse.answer_held(true);
+        slow += 1;
+    }
+    run.fuse.release(true);
+    assert!(
+        run.child.try_wait().expect("wait").is_none(),
+        "the run ended: {}",
+        run.err()
+    );
+    assert!(slow >= 10, "{slow} re-reads");
+    run.signal(nix::sys::signal::Signal::SIGTERM);
+    let r = run.failed(Duration::from_secs(20));
+    let times = run.reached.lock().expect("reached").clone();
+    let gap = times.windows(2).map(|w| w[1] - w[0]).fold(0.0, f64::max);
+    println!(
+        "OBS slow-reads: {slow} re-reads of 2.5 s, {} connections, at most {gap:.2} s apart",
+        times.len()
+    );
+    assert_eq!(r["stop_reason"], "playpen got SIGTERM", "{r}");
+    assert_eq!(r["hostile"]["lapsed_packets"], 0, "{r}");
+    assert!(r["hostile"]["pass_lapse"].is_null(), "{r}");
+    assert_cleaned(&r);
+}
+
+/// playpen stopped (SIGSTOP, as Ctrl-Z stops it) and the pass then revoked:
+/// the kernel closes the guest's network within the bound, S ends the VMM
+/// meanwhile, and playpen, continued, says what it knows (bn-2nj6).
+#[test]
+fn a_pass_revoked_while_playpen_is_stopped_closes_the_network() {
+    use nix::sys::signal::Signal;
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for stalled in [false, true] {
+        let name = if stalled {
+            "stopped-stalled"
+        } else {
+            "stopped"
+        };
+        let mut run = PassRun::start(name);
+        if stalled {
+            run.fuse.silence();
+            run.a_held_read();
+        }
+        assert!(vmm_runs(run.child.id()), "not where it is looked for");
+        run.signal(Signal::SIGSTOP);
+        let from = now();
+        run.fuse.set(&PassRun::text(run.port, true));
+        std::thread::sleep(Duration::from_secs(12));
+        let (n, last) = run.after(from);
+        println!("OBS {name}: {n} connections after the stop, the last {last:.2} s after it");
+        let ran_on = vmm_runs(run.child.id());
+        run.signal(Signal::SIGCONT);
+        let r = run.failed(Duration::from_secs(20));
+        assert!(last < CLOSED_WITHIN, "{name}: {last:.2} s");
+        assert!(!ran_on, "{name}: the VMM ran on");
+        let why = r["stop_reason"].as_str().unwrap_or_default();
+        let (lapse, by_pass, words) = if stalled {
+            ("pass-unanswered", true, "has not answered a re-read for ")
+        } else {
+            (
+                "playpen-slow",
+                false,
+                "playpen was stopped or too slow to confirm the pass",
+            )
+        };
+        assert_eq!(r["hostile"]["pass_lapse"], lapse, "{name}: {r}");
+        assert_eq!(r["stopped_by_pass"], by_pass, "{name}: {r}");
+        assert!(why.contains(words), "{name}: {why}");
+        assert_cleaned(&r);
+    }
+}
+
+/// playpen killed while a re-read stalls: the VMM ends with it (bn-2nj6).
+#[test]
+fn a_playpen_killed_while_a_re_read_stalls_takes_the_vmm_with_it() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("stalled-killed");
+    run.fuse.silence();
+    run.a_held_read();
+    let pid = run.child.id();
+    assert!(vmm_runs(pid), "the VMM is not where it is looked for");
+    let from = now();
+    run.signal(nix::sys::signal::Signal::SIGKILL);
+    assert!(
+        run.exits(Duration::from_secs(5)).is_some(),
+        "playpen did not end: it waited on the pass itself"
+    );
+    let until = Instant::now() + Duration::from_secs(5);
+    while vmm_runs(pid) {
+        assert!(Instant::now() < until, "the VMM outlived playpen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let (n, last) = run.after(from);
+    println!("OBS stalled-killed: {n} connections after SIGKILL, the last {last:.2} s after it");
+    assert!(last < 2.0, "{last:.2} s");
+}
+
+/// A process, from `/proc/PID/status`.
+struct Seen {
+    pid: u32,
+    parent: u32,
+    name: String,
+    /// PID 1 of a PID namespace below this one.
+    first: bool,
+}
+
+fn processes() -> Vec<Seen> {
+    let seen = |e: std::fs::DirEntry| {
+        let pid = e.file_name().to_str()?.parse().ok()?;
+        // One that ended meanwhile has none.
+        let status = std::fs::read_to_string(e.path().join("status")).ok()?;
+        let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name));
+        let inner: Vec<&str> = field("NSpid:")?.split_whitespace().collect();
+        Some(Seen {
+            pid,
+            parent: field("PPid:")?.trim().parse().ok()?,
+            name: field("Name:")?.trim().to_owned(),
+            first: inner.len() > 1 && inner.last() == Some(&"1"),
+        })
+    };
+    let all = std::fs::read_dir("/proc").expect("/proc").flatten();
+    all.filter_map(seen).collect()
+}
+
+fn pid_of(p: u32) -> nix::unistd::Pid {
+    nix::unistd::Pid::from_raw(i32::try_from(p).expect("pid"))
+}
+
+/// S, the supervisor stage of the run of `playpen`, and C, its parent: S is
+/// playpen's grandchild that is PID 1 of a PID namespace and still
+/// playpen's own program (pasta's child may be PID 1 of one too).
+fn supervisor_and_parent(playpen: u32) -> (u32, u32) {
+    let all = processes();
+    let found: Vec<_> = all
+        .iter()
+        .filter(|s| {
+            s.first
+                && s.name == "playpen"
+                && all.iter().any(|c| c.pid == s.parent && c.parent == playpen)
+        })
+        .map(|s| (s.pid, s.parent))
+        .collect();
+    assert_eq!(found.len(), 1, "the supervisor stage: {found:?}");
+    found[0]
+}
+
+fn supervisor_of(playpen: u32) -> nix::unistd::Pid {
+    pid_of(supervisor_and_parent(playpen).0)
+}
+
+/// The re-read under way of the run of `playpen`: its one child that is
+/// playpen's own program and not `c`, S's parent.
+fn re_read_of(playpen: u32, c: u32) -> Option<nix::unistd::Pid> {
+    processes()
+        .iter()
+        .find(|p| p.parent == playpen && p.name == "playpen" && p.pid != c)
+        .map(|p| pid_of(p.pid))
+}
+
+/// The supervisor stage killed by itself, with the pass good and playpen
+/// running: the VMM and the guest's network go with it, and playpen reports
+/// a failed run and names what was killed (bn-2nj6).
+#[test]
+fn a_supervisor_killed_by_itself_takes_the_vmm_with_it() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    // Its own: a killed supervisor cannot remove its vsock directory.
+    let runtime = std::env::temp_dir().join(format!("pp-rk-{}", std::process::id()));
+    std::fs::create_dir(&runtime).expect("rt");
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let mut run = PassRun::start_with(
+        "supervisor-killed",
+        &With {
+            env: &[("XDG_RUNTIME_DIR", runtime.as_path())],
+            ..With::default()
+        },
+    );
+    let pid = run.child.id();
+    let supervisor = supervisor_of(pid);
+    assert!(vmm_runs(pid), "the VMM is not where it is looked for");
+    let from = now();
+    nix::sys::signal::kill(supervisor, nix::sys::signal::Signal::SIGKILL).expect("SIGKILL");
+    let until = Instant::now() + Duration::from_secs(5);
+    while vmm_runs(pid) {
+        assert!(Instant::now() < until, "the VMM outlived its supervisor");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gone = now() - from;
+    let ended = run.exits(Duration::from_secs(20));
+    std::thread::sleep(Duration::from_secs(1));
+    let (n, last) = run.after(from);
+    let _ = Command::new("unshare")
+        .args(["--map-root-user", "--map-auto", "rm", "-r"])
+        .arg(&runtime)
+        .status();
+    println!(
+        "OBS supervisor-killed: the VMM gone {gone:.2} s after it; {n} connections, the last {last:.2} s after it; ended {:?}",
+        ended.map(|(at, code)| (at - from, code))
+    );
+    assert!(last < 2.0, "{last:.2} s");
+    let (_, code) = ended.expect("playpen had not ended the run");
+    assert_eq!(code, 1, "{}", run.err());
+    let r = report(&run.dir.join("r.json"));
+    assert_eq!(r["outcome"], "error", "{r}");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+    let h = &r["hostile"];
+    assert!(h["pass_lapse"].is_null(), "{h}");
+    let named = "the supervisor stage was killed by SIGKILL";
+    assert!(h["failures"].to_string().contains(named), "{h}");
+    assert!(run.err().contains(named), "{}", run.err());
+    // What only it could have checked is not claimed.
+    let t = &h["teardown"];
+    assert!(
+        t["problems"]
+            .to_string()
+            .contains("the supervisor stage did not report its teardown"),
+        "{t}"
+    );
+    assert_eq!(t["uplink_gone"], true, "{t}");
+    assert_eq!(t["netns_holders"], 0, "{t}");
+}
+
+/// The supervisor stage stopped (SIGSTOP) while the pass stays good and
+/// playpen runs: the kernel closes the guest's network at the lease's end;
+/// the VMM runs on without one; and once the stage continues, the run ends
+/// as a lapse that blames playpen's slowness, not the pass (bn-2nj6).
+#[test]
+fn a_stopped_supervisor_closes_the_network_though_the_pass_is_good() {
+    use nix::sys::signal::{Signal, kill};
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::start("supervisor-stopped");
+    let pid = run.child.id();
+    let supervisor = supervisor_of(pid);
+    kill(supervisor, Signal::SIGSTOP).expect("SIGSTOP");
+    let from = now();
+    std::thread::sleep(Duration::from_secs(12));
+    let state = std::fs::read_to_string(format!("/proc/{supervisor}/status")).unwrap_or_default();
+    let ran_on = vmm_runs(pid);
+    let waiting = run.child.try_wait().expect("wait").is_none();
+    kill(supervisor, Signal::SIGCONT).expect("SIGCONT");
+    let r = run.failed(Duration::from_secs(20));
+    // Nor did anything pass once it continued.
+    let (n, last) = run.after(from);
+    println!(
+        "OBS supervisor-stopped: {n} connections after the stop, the last {last:.2} s after it; the VMM ran on: {ran_on}"
+    );
+    assert!(state.contains("State:\tT"), "it was not stopped: {state}");
+    assert!(last < CLOSED_WITHIN, "{last:.2} s");
+    // As the README says; no safety rule.
+    assert!(ran_on && waiting, "the VMM {ran_on}, playpen {waiting}");
+    assert_eq!(r["hostile"]["pass_lapse"], "playpen-slow", "{r}");
+    assert_eq!(r["stopped_by_pass"], false, "{r}");
+    let why = r["stop_reason"].as_str().unwrap_or_default();
+    assert!(
+        why.contains("playpen was stopped or too slow to confirm the pass")
+            && why.contains("the pass was not found revoked"),
+        "{why}"
+    );
+    assert!(r["hostile"]["lapsed_packets"].as_u64() > Some(0), "{r}");
+    assert_cleaned(&r);
+}
+
+/// A renewal that S cannot make in time: S ends the VMM itself, at once,
+/// also with playpen stopped, and then cuts; the final counts still come
+/// out, and the reason is the lease, not that the VMM died (L1 and L2 of
+/// bn-2nj6's review).
+#[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
+fn a_supervisor_that_gives_the_lease_up_ends_the_vmm_itself() {
+    use nix::sys::signal::Signal;
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for stopped in [true, false] {
+        let name = if stopped { "late-stopped" } else { "late" };
+        let mut run = PassRun::start_with(
+            name,
+            &With {
+                plant: Some("late-renewals"),
+                ..With::default()
+            },
+        );
+        let pid = run.child.id();
+        let reads = run.fuse.asked().len();
+        std::fs::write(run.dir.join("hold-renewals"), "").expect("write");
+        let until = Instant::now() + Duration::from_secs(10);
+        while run.fuse.asked().len() == reads {
+            assert!(Instant::now() < until, "no re-read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // playpen asks for the renewal some milliseconds after this, and S
+        // gives it up 1.2 s after that.
+        let from = now();
+        if stopped {
+            std::thread::sleep(Duration::from_millis(500));
+            run.signal(Signal::SIGSTOP);
+        }
+        let until = Instant::now() + Duration::from_secs(12);
+        while vmm_runs(pid) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gone = now() - from;
+        if stopped {
+            std::thread::sleep(Duration::from_secs(1));
+            run.signal(Signal::SIGCONT);
+        }
+        let r = run.failed(Duration::from_secs(20));
+        let (n, last) = run.after(from);
+        println!(
+            "OBS {name}: the VMM gone {gone:.2} s after the re-read; {n} connections, the last {last:.2} s after it; {}",
+            r["hostile"]["failures"]
+        );
+        // Long before the lease held, which ends 5 s after this re-read.
+        assert!((1.0..3.0).contains(&gone), "{name}: {gone:.2} s");
+        assert!(last < 3.0, "{name}: {last:.2} s");
+        let h = &r["hostile"];
+        assert_eq!(h["pass_lapse"], "playpen-slow", "{name}: {r}");
+        assert_eq!(r["stopped_by_pass"], false, "{name}: {r}");
+        let why = r["stop_reason"].as_str().unwrap_or_default();
+        assert!(
+            why.contains("playpen was stopped or too slow to confirm the pass")
+                && why.contains("a renewal took more than 100 ms to reach the kernel, 4 times"),
+            "{name}: {why}"
+        );
+        let first = h["failures"][0].as_str().unwrap_or_default();
+        assert!(first.starts_with("stopped: playpen was"), "{name}: {h}");
+        assert!(h["cut_at"].is_number(), "{name}: not cut: {h}");
+        assert!(h["cut_error"].is_null(), "{name}: {h}");
+        for counter in ["cut_packets", "lapsed_packets"] {
+            assert!(h[counter].is_u64(), "{name}: {counter}: {h}");
+        }
+        assert!(h["grant_packets"][0].as_u64() > Some(0), "{name}: {h}");
+        assert_cleaned(&r);
+    }
+}
+
+/// Python that connects once, at once, and fails if it cannot.
+fn one_connect(port: u16) -> String {
+    format!("import socket\nsocket.create_connection((\"{HOST}\", {port}), timeout=5).close()\n")
+}
+
+/// A pass revoked, or silent, once playpen has read it and before the
+/// guest runs: nothing is started, and it says so (bn-2nj6).
+#[test]
+fn a_pass_revoked_or_silent_before_the_launch_starts_no_guest() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for silent in [false, true] {
+        let mut run = PassRun::launch("before-launch", one_connect, |fuse, port| {
+            if silent {
+                fuse.stall(|a| a.who == Who::BrokerMain);
+            } else {
+                fuse.set_for(Who::BrokerMain, Some(&PassRun::text(port, true)));
+            }
+        });
+        let r = run.failed(Duration::from_secs(60));
+        let said = r["message"].as_str().unwrap_or_default();
+        let words = if silent {
+            "did not answer a re-read within 3 s, so it may have been revoked; nothing was run"
+        } else {
+            "revoked"
+        };
+        assert!(
+            said.starts_with("refused: ") && said.contains(words),
+            "{said}"
+        );
+        assert_eq!(r["outcome"], "not_started", "{r}");
+        assert_eq!(run.after(0.0).0, 0, "the guest connected");
+        assert!(r["hostile"]["vmm_exit"].is_null(), "a VMM ran: {r}");
+        assert_cleaned(&r);
+    }
+}
+
+/// A run stopped once its lease is granted and before its VMM has started,
+/// with S held up there for longer than playpen waits for the cut's answer
+/// (Seal's th-pso9m7). Held up before its last look at what playpen asks,
+/// S starts no VMM. After it, S starts one, and is then held up again before
+/// it cuts: playpen ends that VMM by itself, before its guest reaches the
+/// network, though the lease is open.
+#[cfg(feature = "test-plants")]
+#[test]
+fn a_stop_between_the_grant_and_the_launch_is_not_lost() {
+    use nix::sys::signal::Signal;
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for (at, revoked) in [
+        ("hold-check", false),
+        ("hold-check", true),
+        ("hold-start", false),
+        ("hold-start", true),
+    ] {
+        let name = format!("{at}-{}", if revoked { "revoked" } else { "signal" });
+        let mut run = PassRun::launch_with(
+            &name,
+            &With {
+                plant: Some("late-start"),
+                files: &[at, "hold-cut"],
+                args: &["--pass-recheck-ms", "100"],
+                ..With::default()
+            },
+            PassRun::connecting,
+            |_, _| {},
+        );
+        let pid = run.child.id();
+        let until = Instant::now() + Duration::from_secs(60);
+        while !run.dir.join("start-held").exists() {
+            assert!(Instant::now() < until, "{name}: not held: {}", run.err());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!vmm_runs(pid), "{name}: held too late");
+        if revoked {
+            run.fuse.set(&PassRun::text(run.port, true));
+        } else {
+            run.signal(Signal::SIGTERM);
+        }
+        // playpen has seen it, and has killed what there was to kill.
+        std::thread::sleep(Duration::from_millis(1200));
+        let from = now();
+        std::fs::remove_file(run.dir.join(at)).expect("remove");
+        let (mut ran, mut last) = (None, 0.0);
+        let watched = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < watched {
+            if vmm_runs(pid) {
+                last = now() - from;
+                ran = ran.or(Some(last));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::remove_file(run.dir.join("hold-cut")).expect("remove");
+        let r = run.failed(Duration::from_secs(20));
+        let h = &r["hostile"];
+        let n = run.after(0.0).0;
+        println!(
+            "OBS {name}: a VMM from {ran:?} s to {last:.3} s after S went on; {n} connections; granted {} packets; {}; {}",
+            h["grant_packets"], r["stop_reason"], h["failures"]
+        );
+        assert_eq!(n, 0, "{name}: the guest connected after the stop");
+        assert!(last < 0.5, "{name}: a VMM ran for {last:.2} s");
+        assert_eq!(r["stopped_by_pass"], revoked, "{name}: {r}");
+        if at == "hold-check" {
+            assert!(ran.is_none() && h["vmm_exit"].is_null(), "{name}: {r}");
+            assert!(h["stop_to_vmm_gone_s"].is_null(), "{name}: {h}");
+            assert_eq!(r["outcome"], "not_started", "{name}: {r}");
+            // Nor one that playpen killed while its jail was being set up.
+            let failures = h["failures"].to_string();
+            assert!(!failures.contains("the VMM's jail"), "{name}: {failures}");
+        } else {
+            assert_eq!(h["cut_timed_out"], true, "{name}: {r}");
+            // Not the empty leaf seen before the start.
+            let gone = h["stop_to_vmm_gone_s"].as_f64().expect("when it went");
+            assert!(gone > 0.5, "{name}: {h}");
+        }
+        assert_cleaned(&r);
+    }
+}
+
+/// Fills playpen's pipe to its supervisor stage, one page of it, with bytes
+/// that the stage passes over. Returns whether it takes no more.
+fn fill_the_pipe(playpen: u32) -> impl Fn() -> bool {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    // The one pipe that playpen only writes to.
+    let pipe = std::fs::read_dir(format!("/proc/{playpen}/fd"))
+        .expect("its descriptors")
+        .flatten()
+        .find(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let info =
+                std::fs::read_to_string(format!("/proc/{playpen}/fdinfo/{n}")).unwrap_or_default();
+            let writes = info
+                .lines()
+                .find_map(|l| l.strip_prefix("flags:"))
+                .and_then(|f| i32::from_str_radix(f.trim(), 8).ok())
+                .is_some_and(|f| f & nix::libc::O_ACCMODE == nix::libc::O_WRONLY);
+            let to = std::fs::read_link(e.path()).unwrap_or_default();
+            writes && to.to_string_lossy().starts_with("pipe:")
+        })
+        .expect("its pipe to the supervisor stage")
+        .path();
+    let pipe = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(pipe)
+        .expect("open");
+    // SAFETY: a descriptor of this test's own.
+    let size = unsafe { nix::libc::fcntl(pipe.as_raw_fd(), nix::libc::F_SETPIPE_SZ, 4096) };
+    assert_eq!(size, 4096, "{}", std::io::Error::last_os_error());
+    let full = move || {
+        let full = std::io::ErrorKind::WouldBlock;
+        (&pipe).write(b"x").is_err_and(|e| e.kind() == full)
+    };
+    while !full() {}
+    full
+}
+
+/// The supervisor stage stopped and playpen's pipe to it full, as after
+/// some hours of renewals that nobody reads: playpen goes on. A renewal
+/// that is lost so does no harm when the stage continues in time. And a
+/// stop signal ends the run though its cut is lost: playpen kills the VMM,
+/// then the stage (bn-2nj6's review, R2).
+#[test]
+fn a_full_pipe_to_the_supervisor_does_not_hold_playpen() {
+    use nix::sys::signal::{Signal, kill};
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    // Its own: a killed supervisor cannot remove its vsock directory.
+    let runtime = std::env::temp_dir().join(format!("pp-rf-{}", std::process::id()));
+    std::fs::create_dir(&runtime).expect("rt");
+    std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let mut run = PassRun::start_with(
+        "full-pipe",
+        &With {
+            env: &[("XDG_RUNTIME_DIR", runtime.as_path())],
+            args: &["--pass-recheck-ms", "100"],
+            ..With::default()
+        },
+    );
+    let pid = run.child.id();
+    let supervisor = supervisor_of(pid);
+    let begun = |run: &PassRun| run.fuse.asked().iter().filter(|a| a.offset == 0).count();
+    // Playpen goes on re-reading with the pipe full.
+    let goes_on = |run: &PassRun, full: &dyn Fn() -> bool| {
+        let before = begun(run);
+        let until = Instant::now() + Duration::from_secs(4);
+        while begun(run) < before + 5 {
+            assert!(Instant::now() < until, "playpen hangs on a full pipe");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(full(), "somebody read the pipe");
+    };
+
+    kill(supervisor, Signal::SIGSTOP).expect("SIGSTOP");
+    let from = now();
+    let full = fill_the_pipe(pid);
+    goes_on(&run, &full);
+    kill(supervisor, Signal::SIGCONT).expect("SIGCONT");
+    let held = now() - from;
+    drop(full);
+    std::thread::sleep(Duration::from_secs(9));
+    let (_, last) = run.after(from);
+    println!("OBS full-pipe: held {held:.2} s; the last connection {last:.2} s after the stop");
+    assert!(last > 8.0, "the lost renewals ended the run: {last:.2} s");
+
+    kill(supervisor, Signal::SIGSTOP).expect("SIGSTOP");
+    let full = fill_the_pipe(pid);
+    goes_on(&run, &full);
+    let from = now();
+    run.signal(Signal::SIGTERM);
+    let until = Instant::now() + Duration::from_secs(5);
+    while vmm_runs(pid) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let gone = now() - from;
+    let ended = run.exits(Duration::from_secs(20));
+    let (n, last) = run.after(from);
+    let _ = Command::new("unshare")
+        .args(["--map-root-user", "--map-auto", "rm", "-r"])
+        .arg(&runtime)
+        .status();
+    println!(
+        "OBS full-pipe: the VMM gone {gone:.2} s after SIGTERM; {n} connections, the last {last:.2} s after it; ended {:?}",
+        ended.map(|(at, code)| (at - from, code))
+    );
+    let (_, code) = ended.expect("playpen had not ended the run");
+    assert_eq!(code, 1, "{}", run.err());
+    assert!(gone < 0.9 && last < 0.9, "{gone:.2} s, {last:.2} s");
+    let r = report(&run.dir.join("r.json"));
+    assert_eq!(r["stop_reason"], "playpen got SIGTERM", "{r}");
+    let h = &r["hostile"];
+    assert_eq!(h["cut_timed_out"], true, "{h}");
+    let shown = h["stop_to_vmm_gone_s"].as_f64().expect("when it went");
+    assert!((0.4..0.9).contains(&shown), "{h}");
+    let named = "the supervisor stage did not finish within 10 s of the stop";
+    assert!(h["failures"].to_string().contains(named), "{h}");
+}
+
+/// The same without a pass, where no lease closes the network: a signal,
+/// and the approval's end, asked for between the gate and the VMM's start,
+/// with S held up there and again before it cuts.
+#[cfg(feature = "test-plants")]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one run: its start, its stop, and what it left"
+)]
+fn a_stop_before_the_launch_without_a_pass_is_not_lost() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    for (at, ends) in [
+        ("hold-check", false),
+        ("hold-check", true),
+        ("hold-start", false),
+        ("hold-start", true),
+    ] {
+        let name = format!("no-pass-{at}-{}", if ends { "until" } else { "signal" });
+        let dir = scratch(&name);
+        for f in [at, "hold-cut"] {
+            std::fs::write(dir.join(f), "").expect("write");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let reached = Arc::new(Mutex::new(0));
+        let r = Arc::clone(&reached);
+        std::thread::spawn(move || {
+            for _ in listener.incoming().flatten() {
+                *r.lock().expect("reached") += 1;
+            }
+        });
+        let until = (time::OffsetDateTime::now_utc() + Duration::from_secs(12))
+            .replace_nanosecond(0)
+            .expect("a time");
+        let shown = until
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("a time");
+        #[expect(clippy::cast_precision_loss, reason = "a time in this century")]
+        let end = until.unix_timestamp() as f64;
+        let (file, allow) = (dir.join("r.json"), format!("{HOST}:{port}/tcp"));
+        let job = PassRun::connecting(port);
+        let mut args = vec!["--experimental-hostile-preview", "--allow", &allow];
+        if ends {
+            args.extend(["--until", &shown]);
+        }
+        args.extend(["--report", file.to_str().expect("utf-8")]);
+        args.extend(["--", "python3", "-c", &job]);
+        let err = std::fs::File::create(dir.join("err")).expect("create");
+        let mut child = playpen(&dir, &args, Some("late-start"))
+            .stdout(Stdio::null())
+            .stderr(err)
+            .spawn()
+            .expect("playpen");
+        let pid = child.id();
+        let said = || std::fs::read_to_string(dir.join("err")).unwrap_or_default();
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !dir.join("start-held").exists() {
+            assert!(Instant::now() < limit, "{name}: not held: {}", said());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!vmm_runs(pid), "{name}: held too late");
+        if ends {
+            assert!(now() < end, "{name}: the run took too long to start");
+            std::thread::sleep(Duration::from_secs_f64(end - now()));
+        } else {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(i32::try_from(pid).expect("pid")),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .expect("SIGTERM");
+        }
+        // playpen has seen it, and has killed what there was to kill.
+        std::thread::sleep(Duration::from_millis(1200));
+        let from = now();
+        std::fs::remove_file(dir.join(at)).expect("remove");
+        let (mut ran, mut last) = (None, 0.0);
+        let watched = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < watched {
+            if vmm_runs(pid) {
+                last = now() - from;
+                ran = ran.or(Some(last));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::fs::remove_file(dir.join("hold-cut")).expect("remove");
+        let limit = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break status;
+            }
+            assert!(Instant::now() < limit, "{name}: not ended: {}", said());
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let r = report(&file);
+        let h = &r["hostile"];
+        let n = *reached.lock().expect("reached");
+        println!(
+            "OBS {name}: a VMM from {ran:?} s to {last:.3} s after S went on; {n} connections; granted {} packets; {status}; {}; {}",
+            h["grant_packets"], r["stop_reason"], h["failures"]
+        );
+        assert_eq!(n, 0, "{name}: the guest connected after the stop");
+        assert!(last < 0.5, "{name}: a VMM ran for {last:.2} s");
+        assert_eq!(status.code(), Some(1), "{name}: {r}");
+        assert_eq!(r["stopped_by_until"], ends, "{name}: {r}");
+        if at == "hold-check" {
+            assert!(ran.is_none() && h["vmm_exit"].is_null(), "{name}: {r}");
+            assert!(h["stop_to_vmm_gone_s"].is_null(), "{name}: {h}");
+            assert_eq!(r["outcome"], "not_started", "{name}: {r}");
+            let failures = h["failures"].to_string();
+            assert!(!failures.contains("the VMM's jail"), "{name}: {failures}");
+        } else {
+            assert_eq!(h["cut_timed_out"], true, "{name}: {r}");
+        }
+        assert_cleaned(&r);
+    }
+}
+
+/// The guest never runs without its network: a command whose first act is
+/// one connection, never tried again, succeeds (bn-2nj6).
+#[test]
+fn a_guest_on_a_pass_has_its_network_from_the_start() {
+    if !fuse_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let mut run = PassRun::launch("first-act", one_connect, |_, _| {});
+    let (_, code) = run.exits(Duration::from_secs(60)).expect("no end");
+    assert_eq!(code, 0, "{}", run.err());
+    let r = report(&run.dir.join("r.json"));
+    assert_eq!(run.after(0.0).0, 1, "{r}");
+    assert_eq!(r["hostile"]["lapsed_packets"], 0, "{r}");
+    assert_eq!(r["refused_after_end"], 0, "{r}");
+    assert_cleaned(&r);
 }

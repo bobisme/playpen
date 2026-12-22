@@ -183,6 +183,14 @@ fn cases() -> Vec<(&'static str, Mutation)> {
             Box::new(|v| v["hostile"]["late_packets"] = json!("0")),
         ),
         (
+            "hostile.lapsed_packets",
+            Box::new(|v| v["hostile"]["lapsed_packets"] = json!("0")),
+        ),
+        (
+            "hostile.pass_lapse",
+            Box::new(|v| v["hostile"]["pass_lapse"] = json!("other")),
+        ),
+        (
             "hostile.exports",
             Box::new(|v| v["hostile"]["exports"] = Value::Null),
         ),

@@ -3513,9 +3513,15 @@ fn list_dropped_counter(nft: &Path) -> Result<String, String> {
     listing(nft, &cmd, NFT_WAIT, "the drop counter")
 }
 
+/// The least time [`close_egress_within`] needs left to read the cut back:
+/// a healthy listing of the cut set takes milliseconds.
+const READ_BACK_MIN: Duration = Duration::from_millis(250);
+
 /// Adds the element [`ruleset::CUT_MARK`] to the [`ruleset::CUT_SET`]:
 /// from now on the ruleset refuses every packet that is not loopback, in
-/// both directions. Nothing else in the table changes. Bounded and
+/// both directions.
+///
+/// Nothing else in the table changes. Bounded and
 /// confirmed, for stage C's cut ([`C_CUT_WITHIN`], bn-j5kv) and the hostile
 /// preview's: nft must add the cut and a read-back of [`ruleset::CUT_SET`]
 /// must show it holding exactly [`ruleset::CUT_MARK`], both within
@@ -3528,11 +3534,7 @@ fn list_dropped_counter(nft: &Path) -> Result<String, String> {
 /// # Errors
 /// When nft cannot be run, fails, does not finish in time, or the read-back
 /// does not confirm the cut.
-/// The least time [`close_egress_within`] needs left to read the cut back:
-/// a healthy listing of the cut set takes milliseconds.
-const READ_BACK_MIN: Duration = Duration::from_millis(250);
-
-pub(crate) fn close_egress_within(nft: &Path, limit: Duration) -> Result<(), String> {
+pub fn close_egress_within(nft: &Path, limit: Duration) -> Result<(), String> {
     let deadline = Instant::now() + limit;
     let added =
         run_bounded(&cut_command(nft), deadline).map_err(|e| format!("nft add element {e}"))?;
@@ -4870,7 +4872,7 @@ fn report_counters(nft: &Path, with: Instrumentation, timed: bool, up: &OwnedFd)
     if let Ok(refused) = snapshot
         .as_ref()
         .map_err(Clone::clone)
-        .and_then(|json| ruleset::parse_refused_after_end(json, timed))
+        .and_then(|json| ruleset::parse_refused_after_end(json, timed, false))
     {
         write_line(up, &format!("afterend {refused}"));
     }
