@@ -39,6 +39,7 @@ use serde_json::Value;
     reason = "shared with tests/pass_stuck.rs, which also stalls the broker's reads"
 )]
 mod fuse_pass;
+mod stop_signals;
 
 use fuse_pass::{FusePass, Who};
 
@@ -124,6 +125,17 @@ fn playpen(dir: &Path, args: &[&str], plant: Option<&str>) -> Command {
         .stdin(Stdio::null());
     if let Some(p) = plant {
         cmd.env("PLAYPEN_TEST_HOSTILE_PLANT", p);
+    }
+    // A shell's background job has SIGINT and SIGQUIT ignored, which playpen
+    // keeps so before and after a run (bn-3car): not what the cases ask.
+    // SAFETY: signal(2) between fork and exec is async-signal-safe.
+    unsafe {
+        std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
+            for s in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                libc::signal(s, libc::SIG_DFL);
+            }
+            Ok(())
+        });
     }
     cmd
 }
@@ -277,6 +289,7 @@ fn a_default_build_refuses_every_plant() {
         "private-run-file",
         "late-renewals",
         "late-start",
+        "slow-end",
         "mount-export",
         "uncapped-channel",
         "uncapped-total",
@@ -2584,6 +2597,9 @@ fn a_run_that_ends_while_a_re_read_stalls_fails_unconfirmed() {
         let why = r["stop_reason"].as_str().unwrap_or_default();
         if signalled {
             assert_eq!(why, "playpen got SIGTERM", "{r}");
+            // The command's own status is kept, though the run fails
+            // (bn-3car).
+            assert_eq!(r["hostile"]["exit_claimed"], "exit 0", "{r}");
         } else {
             assert!(
                 why.contains("the run had already ended, but at its last check")

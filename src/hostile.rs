@@ -77,6 +77,7 @@ use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::mount::{MsFlags, mount};
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sched::{CloneFlags, unshare};
+use nix::sys::memfd::{MFdFlags, memfd_create};
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::signalfd::{SfdFlags, SignalFd};
 use nix::sys::wait::{WaitStatus, waitpid};
@@ -85,6 +86,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::approval::Approval;
+use crate::finishing::Held;
 use crate::guest_channel::{self, Channel, Limits, Listeners, Request};
 use crate::guest_net::{Tap, TapSpec};
 use crate::kvm_access::{self, KvmReport, Mode};
@@ -211,6 +213,10 @@ pub enum Plant {
     /// [`START_HELD`] there first. And it does not answer the cut while
     /// [`HOLD_CUT`] is there (bn-2nj6).
     LateStart,
+    /// The hashing of the images after the run waits while the file
+    /// `hold-hash` is in playpen's working directory, and the removal of the
+    /// run's files while `hold-remove` is; `end-held` says it does.
+    SlowEnd,
     /// S bind-mounts the guest's output directory onto itself in the
     /// run's mount namespace (VM-03's host-mount plant).
     MountExport,
@@ -250,6 +256,18 @@ fn held_up(plant: Plant, file: &str) {
         let _ = fs::write(START_HELD, "");
     }
     while Path::new(file).exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Under [`Plant::SlowEnd`], in a child that works in `/`, waits while
+/// `file` is in `dir`.
+fn end_held_up(plant: Plant, dir: &Path, file: &str) {
+    if plant != Plant::SlowEnd || !dir.join(file).exists() {
+        return;
+    }
+    let _ = fs::write(dir.join("end-held"), file);
+    while dir.join(file).exists() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -298,13 +316,14 @@ impl Plant {
             "private-run-file" => Self::PrivateRunFile,
             "late-renewals" => Self::LateRenewals,
             "late-start" => Self::LateStart,
+            "slow-end" => Self::SlowEnd,
             "mount-export" => Self::MountExport,
             "uncapped-channel" => Self::UncappedChannel,
             "uncapped-total" => Self::UncappedTotal,
             "extra-vm-key" => Self::ExtraVmKey,
             _ => {
                 return Err(format!(
-                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, private-mount, private-run-file, late-renewals, late-start, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
+                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, private-mount, private-run-file, late-renewals, late-start, slow-end, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
                 ));
             }
         };
@@ -339,7 +358,8 @@ impl Plant {
             | Self::PrivateMount
             | Self::PrivateRunFile
             | Self::LateRenewals
-            | Self::LateStart => None,
+            | Self::LateStart
+            | Self::SlowEnd => None,
         }
     }
 
@@ -467,7 +487,7 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// One file the guest reads, and its SHA-256 before and after the run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageCheck {
     /// What it is.
     pub name: String,
@@ -574,18 +594,26 @@ fn images_help(dir: &Path) -> String {
 pub fn lock_images(
     cache: &crate::firecracker::Cache,
 ) -> Result<(crate::guest_image::DirLock, PathBuf), String> {
-    lock_images_within(cache, crate::guest_image::LOCK_WAIT, &mut |line| {
-        sayln!("{line}");
-    })
+    lock_images_unless(cache, &mut || false)
+}
+
+/// [`lock_images`], given up once `stopped` says so.
+fn lock_images_unless(
+    cache: &crate::firecracker::Cache,
+    stopped: &mut dyn FnMut() -> bool,
+) -> Result<(crate::guest_image::DirLock, PathBuf), String> {
+    let say = &mut |line: &str| sayln!("{line}");
+    lock_images_within(cache, crate::guest_image::LOCK_WAIT, say, stopped)
 }
 
 /// [`lock_images`], waiting at most `wait` (and the naming of the holder
 /// after it, about [`crate::guest_image::HOLDERS_BUDGET`]), with each line
-/// for the operator given to `say`.
+/// for the operator given to `say`, and only until `stopped`.
 pub(crate) fn lock_images_within(
     cache: &crate::firecracker::Cache,
     wait: std::time::Duration,
     say: &mut dyn FnMut(&str),
+    stopped: &mut dyn FnMut() -> bool,
 ) -> Result<(crate::guest_image::DirLock, PathBuf), String> {
     use crate::guest_image::{DirLock, describe_holders, lock_holders};
     use std::fs::TryLockError;
@@ -623,6 +651,9 @@ pub(crate) fn lock_images_within(
     ));
     loop {
         std::thread::sleep(std::time::Duration::from_millis(100));
+        if stopped() {
+            return Err(format!("stopped waiting for {}", path.display()));
+        }
         match f.try_lock_shared() {
             Ok(()) => return Ok((DirLock::held(f), path)),
             Err(TryLockError::WouldBlock) if start.elapsed() < wait => {}
@@ -1147,7 +1178,31 @@ impl RunDirs {
     }
 
     /// Removes what the operator owns; the vsock directory must be gone.
-    fn remove(&self) -> Result<(), String> {
+    /// After `held` has given up, only for a while.
+    fn remove(&self, plant: Plant, held: &mut Held) -> Result<(), String> {
+        let here = std::env::current_dir().unwrap_or_default();
+        let removed = held.last_try(&[], || {
+            end_held_up(plant, &here, "hold-remove");
+            // Its own problems are an answer; an error is that there is none.
+            Ok(self.remove_all().err())
+        });
+        let (run, sockets) = (self.run.display(), self.vsock_parent.display());
+        match removed {
+            Ok(None) => Ok(()),
+            Ok(Some(problems)) => {
+                held.leaves(format!("{run}, {sockets}, or a part of them"));
+                Err(problems)
+            }
+            Err(why) => {
+                held.leaves(format!("{run} and {sockets}, or a part of them"));
+                Err(format!(
+                    "the run's files were not removed, or not all of them ({why}); {run} and {sockets} may still be there"
+                ))
+            }
+        }
+    }
+
+    fn remove_all(&self) -> Result<(), String> {
         let mut problems = Vec::new();
         if let Err(e) = fs::remove_dir_all(&self.run) {
             problems.push(format!("cannot remove {}: {e}", self.run.display()));
@@ -1259,7 +1314,11 @@ fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute() && p.is_dir())
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(|| {
+            // Absolute, as a child that works in `/` removes what is made here.
+            let tmp = std::env::temp_dir();
+            std::path::absolute(&tmp).unwrap_or(tmp)
+        })
 }
 
 /// Refuses a `--workspace-copy` source that overlaps the run's directories.
@@ -1268,7 +1327,7 @@ fn runtime_dir() -> PathBuf {
 /// (the run directories under the cache, with
 /// the input image being built, and the runtime directory with the vsock
 /// sockets), as native refuses one over its run directories. Called
-/// before anything is made, and again on the directories as made.
+/// before anything is made; [`prepare`] asks again of the directories as made.
 ///
 /// # Errors
 /// When they overlap, or the cache has no absolute path.
@@ -1292,20 +1351,40 @@ fn same_source(source: &crate::grants::Object) -> Result<(), String> {
     Ok(())
 }
 
-fn make_input_image(dir: &Path, image: &Path) -> Result<(), String> {
-    let mke2fs = crate::tools::find("PLAYPEN_MKE2FS", "mke2fs")
+/// The input image at `image`, of the tree `dir`.
+///
+/// mke2fs works in `caller`, the directory playpen was started in: what its
+/// environment names may be relative, as `MKE2FS_CONFIG`.
+fn make_input_image(
+    mke2fs: &Path,
+    caller: Option<&Path>,
+    dir: &Path,
+    image: &Path,
+) -> Result<(), String> {
+    let bytes = tree_bytes(dir)?;
+    make_image_with(mke2fs, caller, dir, image, bytes, mke2fs_wait(bytes))
+}
+
+/// The mke2fs for [`make_input_image`], as an absolute path: the child that
+/// runs it works in `/`.
+fn find_mke2fs() -> Result<PathBuf, String> {
+    let found = crate::tools::find("PLAYPEN_MKE2FS", "mke2fs")
         .map_err(|e| format!("--workspace-copy under the hostile preview {e}"))?
         .ok_or(
         "--workspace-copy under the hostile preview needs mke2fs (from e2fsprogs) to build the input image; install it or set PLAYPEN_MKE2FS",
     )?;
-    let bytes = tree_bytes(dir)?;
-    make_image_with(&mke2fs, dir, image, bytes, mke2fs_wait(bytes))
+    // A bare name is looked for on PATH when it is started.
+    if found.components().count() == 1 {
+        return Ok(found);
+    }
+    std::path::absolute(&found).map_err(|e| format!("{}: {e}", found.display()))
 }
 
 /// [`make_input_image`] with mke2fs at `mke2fs`, for a tree of `bytes`,
 /// within `limit` (bn-3cwg).
 fn make_image_with(
     mke2fs: &Path,
+    caller: Option<&Path>,
     dir: &Path,
     image: &Path,
     bytes: u64,
@@ -1313,6 +1392,9 @@ fn make_image_with(
 ) -> Result<(), String> {
     let kib = (bytes / 4 * 5 + (16 << 20)) / 1024;
     let mut cmd = crate::sandbox::ToolCommand::new(mke2fs);
+    if let Some(caller) = caller {
+        cmd.current_dir(caller);
+    }
     cmd.args([
         "-q",
         "-t",
@@ -1325,7 +1407,8 @@ fn make_image_with(
     ])
     .arg(dir)
     .arg(image)
-    .arg(format!("{kib}k"));
+    .arg(format!("{kib}k"))
+    .dies_with_caller();
     // Bounded (bn-3cwg): it copies the tree, so its bound grows with it.
     let out = crate::sandbox::run_tool(&cmd, limit).map_err(|e| {
         format!(
@@ -1450,11 +1533,26 @@ fn netns_holders(proc: &Path, link: &str) -> Result<usize, String> {
     Ok(held)
 }
 
+/// Opens a file that the receiver kept, without waiting for a writer when
+/// something has put a FIFO in its place.
+fn open_kept(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("it is not a regular file any more"));
+    }
+    Ok(file)
+}
+
 /// The first serial line holding `marker`: its stamp.
 fn serial_stamp(log: &Path, marker: &str) -> Option<f64> {
-    fs::read_to_string(log)
-        .ok()?
-        .lines()
+    let mut text = String::new();
+    // More than the receiver keeps of it.
+    let log = open_kept(log).ok()?;
+    log.take(1 << 20).read_to_string(&mut text).ok()?;
+    text.lines()
         .find(|l| l.contains(marker))?
         .split(' ')
         .next()?
@@ -2363,9 +2461,66 @@ const fn refuse(report: HostileReport, message: String) -> Outcome {
     }
 }
 
-/// Runs the plan. The caller must be single-threaded.
+/// What is shown once the run's files are gone.
+#[derive(Debug, Default)]
+pub struct Later {
+    /// The command's output, and whether it goes to stderr.
+    streams: Vec<(fs::File, bool)>,
+    lines: Vec<String>,
+}
+
+impl Later {
+    /// Shows it, to readers that may be slow: after [`Held::last_words`].
+    pub fn show(self) {
+        for line in self.lines {
+            sayln!("{line}");
+        }
+        for (mut f, to_stderr) in self.streams {
+            show(&mut f, to_stderr);
+        }
+    }
+}
+
+/// Runs the plan. The caller must be single-threaded, and holds the stop
+/// signals since before it made anything.
 #[must_use]
-pub fn run(plan: &Plan) -> Outcome {
+pub fn run(plan: &Plan, held: &mut Held) -> (Outcome, Later) {
+    let mut later = Later::default();
+    let mut out = run_held(plan, held, &mut later);
+    if let Some(signal) = held.stopped() {
+        use std::fmt::Write as _;
+        // A step that failed for this has left no message; one that had
+        // refused the run already has.
+        let why = format!("playpen got {signal}");
+        let mut message = format!("stopped: {why} before the guest was started; nothing was run");
+        if let Some(refused) = out.message.filter(|m| !m.is_empty()) {
+            let _ = write!(message, "; it had been refused already: {refused}");
+        }
+        for left in held.stuck() {
+            let _ = write!(message, "; a child that prepared it was left: {left}");
+        }
+        if let Some(e) = out.report.teardown.as_ref().filter(|t| !t.cleaned()) {
+            let _ = write!(message, "; {}", e.problems.join("; "));
+        }
+        out.report.failures.push(message.clone());
+        out.message = Some(message);
+        out.stop_reason = Some(why);
+        out.exit_status = 1;
+    } else if let Some(signal) = held.gave_up() {
+        let e = format!(
+            "playpen got {signal} again after the run had ended, and gave up on what was left to do"
+        );
+        out.report.failures.push(e.clone());
+        out.message = Some(
+            out.message
+                .map_or_else(|| e.clone(), |m| format!("{e}; {m}")),
+        );
+        out.exit_status = 1;
+    }
+    (out, later)
+}
+
+fn run_held(plan: &Plan, held: &mut Held, later: &mut Later) -> Outcome {
     let mut report = HostileReport {
         profile: PROFILE,
         label: LABEL,
@@ -2388,16 +2543,16 @@ pub fn run(plan: &Plan) -> Outcome {
     // the run has hashed them again after the VMM ([`lock_images`]).
     let images_lock = match crate::firecracker::Cache::from_env()
         .map_err(|e| e.to_string())
-        .and_then(|cache| lock_images(&cache))
+        .and_then(|cache| lock_images_unless(&cache, &mut || held.stopped().is_some()))
     {
-        Ok((lock, dir)) => match find_images(&dir) {
+        Ok((lock, dir)) => match held.child(&[], || find_images(&dir)) {
             Ok(i) => {
                 report.images = i;
                 lock
             }
-            Err(e) => return refuse(report, e),
+            Err(e) => return refuse(report, held.unless_stopped(e)),
         },
-        Err(e) => return refuse(report, e),
+        Err(e) => return refuse(report, held.unless_stopped(e)),
     };
     let verified = match crate::firecracker::Cache::from_env()
         .and_then(|cache| crate::firecracker::lookup(&crate::firecracker::FIRECRACKER, &cache))
@@ -2414,6 +2569,9 @@ pub fn run(plan: &Plan) -> Outcome {
         Ok(r) => r,
         Err(e) => return refuse(report, e),
     };
+    if held.stopped().is_some() {
+        return refuse(report, String::new());
+    }
     let (slot, taken) = match crate::slots::dir().and_then(|d| {
         crate::slots::take(
             workload.uids,
@@ -2429,9 +2587,22 @@ pub fn run(plan: &Plan) -> Outcome {
     workload.uid = slot.uid;
     workload.gid = slot.gid;
     let (uid, gid) = (slot.uid, slot.gid);
-    let mut out = with_slot(plan, report, (uid, gid), workload, verified);
+    let mut out = with_slot(plan, report, (uid, gid), workload, verified, (held, later));
     out.ids = Some(taken);
-    if let Err(e) = slot.release(&runs) {
+    // In a child: it lists a directory of the cache, and waits up to 5 s for
+    // the VMM's ID to be free.
+    let here = std::env::current_dir().unwrap_or_default();
+    let released = held
+        .last_try(&[slot.as_raw_fd()], || {
+            end_held_up(plan.plant, &here, "hold-release");
+            Ok(slot.release(&runs).err())
+        })
+        .unwrap_or_else(|why| {
+            Some(format!(
+                "user ID {uid} stays out of use until the next run or playpen cleanup finds it free: it was not given back ({why})"
+            ))
+        });
+    if let Some(e) = released {
         out.report.failures.push(e.clone());
         out.message.get_or_insert(e);
         out.exit_status = 1;
@@ -2447,6 +2618,7 @@ fn with_slot(
     (uid, gid): (u32, u32),
     workload: crate::identity::Workload,
     verified: crate::firecracker::Verified,
+    (held, later): (&mut Held, &mut Later),
 ) -> Outcome {
     // The /dev/kvm mode, tried as the slot's IDs.
     let mappers = kvm_access::Mappers {
@@ -2475,6 +2647,9 @@ fn with_slot(
             nix::unistd::getgid().as_raw(),
         ),
     });
+    if held.stopped().is_some() {
+        return refuse(report, String::new());
+    }
     let dirs = match RunDirs::make() {
         Ok(d) => d,
         Err(e) => return refuse(report, e),
@@ -2484,11 +2659,11 @@ fn with_slot(
         report,
         &dirs,
         choice.mode,
-        (uid, gid),
         workload,
         verified,
+        (&mut *held, &mut *later),
     );
-    if let Err(e) = dirs.remove() {
+    if let Err(e) = dirs.remove(plan.plant, held) {
         let t = out.report.teardown.get_or_insert_with(Teardown::default);
         t.problems.push(e.clone());
         out.message
@@ -2498,9 +2673,17 @@ fn with_slot(
     out
 }
 
+/// What [`prepare`] made: the jail's entries, the VM config's path, and the
+/// hashes of the files.
+#[derive(Debug, Serialize, Deserialize)]
+struct Prepared {
+    entries: Vec<Entry>,
+    config: PathBuf,
+    images: Vec<ImageCheck>,
+}
+
 /// Writes the run's files in `dirs`: Firecracker's copy, the request
-/// drive, the input image, the VM config. Returns the jail's entries, the
-/// config's path.
+/// drive, the input image, the VM config. In a child of playpen's.
 #[expect(
     clippy::too_many_lines,
     reason = "each file of the run in turn, with its entry in the jail"
@@ -2509,8 +2692,9 @@ fn prepare(
     plan: &Plan,
     dirs: &RunDirs,
     verified: crate::firecracker::Verified,
-    report: &mut HostileReport,
-) -> Result<(Vec<Entry>, PathBuf), String> {
+    (mke2fs, caller): (Option<&Path>, Option<&Path>),
+    images: &[ImageCheck],
+) -> Result<Prepared, String> {
     let fc = dirs.run.join("firecracker");
     let sha = install_firecracker(verified, &fc)?;
     let writable = plan.plant == Plant::WritableInput;
@@ -2529,8 +2713,7 @@ fn prepare(
         },
     ];
     let image = |name: &str| {
-        report
-            .images
+        images
             .iter()
             .find(|i| i.name == name)
             .map(|i| i.path.clone())
@@ -2570,12 +2753,16 @@ fn prepare(
     if let Some(ws) = &plan.workspace {
         // Again on the directories as made, through whatever links lie on
         // the way now, right before the copy.
-        crate::workspace::refuse_source_overlap(&dirs.run, ws)?;
-        crate::workspace::refuse_source_overlap(&dirs.vsock_parent, ws)?;
-        refuse_workspace_overlap(ws)?;
+        // The directories they were made in are taken from them: this is a
+        // child in `/`, where a relative $TMPDIR would be another one.
+        for made in [&dirs.run, &dirs.vsock_parent] {
+            crate::workspace::refuse_source_overlap(made, ws)?;
+            let parent = made.parent().ok_or("a run's directory has no parent")?;
+            crate::workspace::refuse_source_overlap(parent, ws)?;
+        }
         same_source(ws)?;
         let input = dirs.run.join("input.ext4");
-        make_input_image(&ws.path, &input)?;
+        make_input_image(mke2fs.ok_or("no mke2fs")?, caller, &ws.path, &input)?;
         if writable {
             fs::set_permissions(&input, std::os::unix::fs::PermissionsExt::from_mode(0o644))
                 .map_err(|e| format!("chmod {}: {e}", input.display()))?;
@@ -2645,11 +2832,148 @@ fn prepare(
         target: VSOCK_IN_JAIL.into(),
         access: Access::Sockets,
     });
-    report.images.extend(checks);
-    Ok((entries, config))
+    Ok(Prepared {
+        entries,
+        config,
+        images: checks,
+    })
 }
 
-/// Checks that no mount names any of `dirs` ([`crate::mount_scan`]), of the
+/// Copies the command's output to memory, for `later`: it is shown once the
+/// run's files are gone, and none of them may be open while they are removed,
+/// for NFS and sshfs rename an open file instead (bn-3car). A child does it,
+/// so a filesystem that does not answer holds playpen only until `held` gives
+/// up. Each copy must have the bytes that the receiver says it kept; with no
+/// word from it (`kept`), the run has failed for that already.
+fn take_output(
+    out_dir: &Path,
+    stdout_to_stderr: bool,
+    kept: Option<&guest_channel::Report>,
+    held: &mut Held,
+    later: &mut Later,
+) -> Result<(), String> {
+    // One more than the receiver keeps, so that a longer file shows.
+    let max = Limits::PREVIEW.stdout_max.max(Limits::PREVIEW.stderr_max) + 1;
+    let mut streams = Vec::new();
+    for (name, to_stderr, kept) in [
+        ("stdout", stdout_to_stderr, kept.map(|r| r.stdout.bytes)),
+        ("stderr", true, kept.map(|r| r.stderr.bytes)),
+    ] {
+        let copy = memfd_create(c"playpen-output", MFdFlags::MFD_CLOEXEC)
+            .map_err(|e| format!("memfd_create: {e}"))?;
+        streams.push((name, fs::File::from(copy), to_stderr, kept));
+    }
+    let keep: Vec<_> = streams
+        .iter()
+        .map(|(_, copy, ..)| copy.as_raw_fd())
+        .collect();
+    let copy_one = |name: &str, mut copy: &fs::File, kept: Option<u64>| {
+        let copied = match open_kept(&out_dir.join(name)) {
+            Ok(f) => std::io::copy(&mut f.take(max), &mut copy),
+            // The receiver never got that far.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && kept.is_none() => Ok(0),
+            Err(e) => Err(e),
+        };
+        match (copied, kept) {
+            (Err(e), _) => Some(format!("{name}: {e}")),
+            (Ok(n), Some(kept)) if n != kept => Some(format!(
+                "{name}: {kept} bytes were received, but its file had {}{n}",
+                if n == max { "at least " } else { "" }
+            )),
+            (Ok(_), _) => None,
+        }
+    };
+    let copied = held.last_try(&keep, || {
+        let errors = streams
+            .iter()
+            .filter_map(|(name, copy, _, kept)| copy_one(name, copy, *kept));
+        Ok(errors.collect::<Vec<_>>())
+    });
+    let mut errors = copied.unwrap_or_else(|e| vec![e]);
+    for (name, mut copy, to_stderr, _) in streams {
+        // The child wrote at the offset that both have.
+        match std::io::Seek::rewind(&mut copy) {
+            Ok(()) => later.streams.push((copy, to_stderr)),
+            Err(e) => errors.push(format!("{name}: {e}")),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// Hashes the images again, unless `held` gives up on it.
+fn check_images(t: &mut Teardown, images: &mut [ImageCheck], plant: Plant, held: &mut Held) {
+    let paths: Vec<PathBuf> = images.iter().map(|i| i.path.clone()).collect();
+    let here = std::env::current_dir().unwrap_or_default();
+    let after = held.child(&[], || {
+        end_held_up(plant, &here, "hold-hash");
+        Ok(paths
+            .iter()
+            .map(|p| sha256_file(p).ok())
+            .collect::<Vec<_>>())
+    });
+    match after {
+        Ok(after) => {
+            for (i, after) in images.iter_mut().zip(after) {
+                i.after = after;
+            }
+        }
+        Err(why) => {
+            t.problems.push(format!(
+                "whether the images changed during the run was not checked: {why}"
+            ));
+            return;
+        }
+    }
+    t.images_unchanged = images.iter().all(ImageCheck::unchanged);
+    for i in images.iter().filter(|i| !i.unchanged()) {
+        t.problems.push(format!(
+            "{} ({}) changed: SHA-256 {} before, {} after",
+            i.name,
+            i.path.display(),
+            i.before,
+            i.after.as_deref().unwrap_or("unreadable")
+        ));
+    }
+}
+
+/// What is in the run's directories once it has ended.
+#[derive(Debug, Serialize, Deserialize)]
+struct LeftThere {
+    /// All of it, for [`crate::mount_scan::scan`].
+    files: Result<crate::mount_scan::Files, String>,
+    /// The vsock directory.
+    vsock: bool,
+    /// The output's directory.
+    out: bool,
+    /// When the guest's first line came, by the serial log.
+    guest_up: Option<f64>,
+}
+
+/// Looks at the run's directories, `holding` ([`crate::mount_scan::run_dirs`],
+/// absolute), in a child: `--artifacts` can be on a filesystem that has
+/// stopped answering, or go on growing, and `held` must be able to give up on
+/// it. Every look at them after the run is here, in [`take_output`] or in
+/// [`RunDirs::remove`]; none is playpen's own.
+fn look_at_the_run(
+    holding: &[PathBuf; 2],
+    vsock: &Path,
+    held: &mut Held,
+) -> Result<LeftThere, String> {
+    held.child(&[], || {
+        Ok(LeftThere {
+            files: crate::mount_scan::Files::of(&holding.each_ref().map(PathBuf::as_path)),
+            vsock: vsock.exists(),
+            out: holding[1].exists(),
+            guest_up: serial_stamp(&holding[1].join("serial.log"), "playpen-init: up"),
+        })
+    })
+}
+
+/// Checks that no mount names any of `files` ([`crate::mount_scan`]), of the
 /// host's and, when the run got that far, of its own namespace's.
 ///
 /// The second is looked at here, after S, and not by S: S is PID 1 of the
@@ -2658,7 +2982,8 @@ fn check_mounts(
     t: &mut Teardown,
     host: Result<Table, String>,
     own: Option<Result<Table, String>>,
-    dirs: &[&Path],
+    files: Result<crate::mount_scan::Files, String>,
+    meanwhile: &mut dyn FnMut() -> bool,
 ) {
     let mut tables = Vec::new();
     let mut of_the_host = Vec::new();
@@ -2675,7 +3000,7 @@ fn check_mounts(
             None => {}
         }
     }
-    let found = crate::mount_scan::scan(&tables, dirs);
+    let found = crate::mount_scan::scan(&tables, files, meanwhile);
     for (naming, host) in found.naming.iter().zip(of_the_host) {
         if host {
             t.host_mounts_naming_run = naming.len();
@@ -2709,16 +3034,37 @@ fn with_dirs(
     mut report: HostileReport,
     dirs: &RunDirs,
     mode: Mode,
-    (uid, gid): (u32, u32),
     workload: crate::identity::Workload,
     verified: crate::firecracker::Verified,
+    (held, later): (&mut Held, &mut Later),
 ) -> Outcome {
-    let (entries, config) = match prepare(plan, dirs, verified, &mut report) {
+    let (uid, gid) = (workload.uid, workload.gid);
+    let mke2fs = match plan.workspace.as_ref().map(|_| find_mke2fs()).transpose() {
         Ok(m) => m,
         Err(e) => return refuse(report, e),
     };
+    let binary = verified.file().as_raw_fd();
+    let images = report.images.clone();
+    // Only its path, which waits for no filesystem; the child opens it. None
+    // when it was deleted: nothing relative is found there then.
+    let caller = std::env::current_dir().ok();
+    let prepared = held.child(&[binary], move || {
+        let mke2fs = (mke2fs.as_deref(), caller.as_deref());
+        prepare(plan, dirs, verified, mke2fs, &images)
+    });
+    let Prepared {
+        entries,
+        config,
+        images,
+    } = match prepared {
+        Ok(m) => m,
+        Err(e) => return refuse(report, held.unless_stopped(e)),
+    };
+    report.images.extend(images);
     let holding = crate::mount_scan::run_dirs(&dirs.run, plan.artifacts.as_deref());
     let out_dir = holding[1].clone();
+    // For the children that look there after the run: they work in `/`.
+    let holding = holding.map(|d| std::path::absolute(&d).unwrap_or(d));
     // The scope: P in `sup`, the VMM's leaf `run`, and `rcv`.
     let group = match crate::cgroup::setup(crate::cgroup::Limits {
         memory_max: VMM_MEMORY_MAX,
@@ -2727,6 +3073,13 @@ fn with_dirs(
         Ok(g) => g,
         Err(e) => return refuse(report, format!("the run's cgroup scope: {e}")),
     };
+    if held.stopped().is_some() {
+        let mut o = refuse(report, String::new());
+        if let Some(c) = group.finish().cleanup {
+            o.report.failures.push(c);
+        }
+        return o;
+    }
     let scope_at = wall();
     let vmm_leaf = group.scope.join("run");
     let rcv_leaf = match guest_channel::make_rcv_leaf(&group.scope) {
@@ -2754,11 +3107,15 @@ fn with_dirs(
         entries,
         declared: plan.exports.len(),
     };
-    let mut launched = launch(&setup, &mut report, scope_at);
+    // The run takes the signals from here, one that has just come too.
+    held.run_starts();
+    let mut launched = launch(&setup, &mut report, scope_at, held);
     // The leaves: the VMM's (`run`) and `rcv`, each emptied (bounded) and
     // removed.
     let mut t = launched.teardown.clone();
+    held.answer();
     let usage = group.finish();
+    held.answer();
     t.vmm_leaf_removed = usage.cleanup.is_none();
     if let Some(c) = usage.cleanup {
         t.problems.push(c);
@@ -2768,6 +3125,7 @@ fn with_dirs(
     if let Err(e) = rcv {
         t.problems.push(e);
     }
+    held.answer();
     if mode == Mode::Subordinate {
         let n = crate::slots::Processes::read().map_or(1, |p| usize::from(p.runs_as(uid, gid)));
         t.vmm_id_processes = Some(n);
@@ -2786,6 +3144,22 @@ fn with_dirs(
     } else {
         "/proc/self/mountinfo"
     };
+    let seen = look_at_the_run(&holding, &dirs.vsock(), held);
+    let (files, vsock_left, out_there) = match seen {
+        Ok(l) => {
+            report.timings.cold_start_s = l
+                .guest_up
+                .zip(launched.vmm_started_at)
+                .map(|(up, at)| up - at);
+            (l.files, l.vsock, l.out)
+        }
+        Err(why) => (
+            Err(format!("what is in them was not listed: {why}")),
+            false,
+            // Not known: named, as it may be.
+            true,
+        ),
+    };
     check_mounts(
         &mut t,
         Table::open(
@@ -2794,13 +3168,12 @@ fn with_dirs(
             Path::new("/proc/self/root"),
         ),
         launched.mounts.take(),
-        &holding.each_ref().map(PathBuf::as_path),
+        files,
+        &mut || held.gave_up().is_some(),
     );
-    for n in &t.notices {
-        // Whether the run passed is not known yet: later checks may fail.
-        sayln!("playpen: a notice of the teardown: {n}");
-    }
-    if dirs.vsock().exists() {
+    let notice = |n| format!("playpen: a notice of the teardown: {n}");
+    later.lines.extend(t.notices.iter().map(notice));
+    if vsock_left {
         t.vsock_dir_removed = false;
         t.problems.push(format!(
             "the vsock directory {} is still there",
@@ -2810,29 +3183,19 @@ fn with_dirs(
         t.problems
             .push("the supervisor did not remove the vsock directory".into());
     }
-    for i in &mut report.images {
-        i.after = sha256_file(&i.path).ok();
-    }
-    t.images_unchanged = report.images.iter().all(ImageCheck::unchanged);
-    for i in report.images.iter().filter(|i| !i.unchanged()) {
-        t.problems.push(format!(
-            "{} ({}) changed: SHA-256 {} before, {} after",
-            i.name,
-            i.path.display(),
-            i.before,
-            i.after.as_deref().unwrap_or("unreadable")
-        ));
-    }
+    check_images(&mut t, &mut report.images, plan.plant, held);
     if let Some(at) = launched.vmm_exited_at {
         report.timings.exit_to_cleanup_s = Some(wall() - at);
     }
     // The command's output, as the host received it: shown, and with
     // --artifacts kept.
-    if launched.started {
-        show(&out_dir.join("stdout"), plan.stdout_to_stderr);
-        show(&out_dir.join("stderr"), true);
-    }
-    if plan.artifacts.is_some() && out_dir.exists() {
+    let output = if launched.started {
+        let kept = report.channel.as_ref();
+        take_output(&holding[1], plan.stdout_to_stderr, kept, held, later)
+    } else {
+        Ok(())
+    };
+    if plan.artifacts.is_some() && out_there {
         report.artifacts = Some(out_dir);
     }
     let cleaned = t.cleaned();
@@ -2844,19 +3207,25 @@ fn with_dirs(
         o.message
             .get_or_insert_with(|| format!("the run was not cleaned up: {problems}"));
     }
+    if let Err(e) = output {
+        let e = format!("the command's output is not whole, or could not be read: {e}");
+        o.exit_status = 1;
+        o.message = Some(o.message.map_or_else(|| e.clone(), |m| format!("{m}; {e}")));
+        o.report.failures.push(e);
+    }
     o
 }
 
 /// Copies a stream the host received to playpen's standard output, or
 /// error when `to_stderr`.
-fn show(path: &Path, to_stderr: bool) {
-    let Ok(mut f) = fs::File::open(path) else {
-        return;
-    };
+fn show(f: &mut fs::File, to_stderr: bool) {
     if to_stderr {
-        let _ = std::io::copy(&mut f, &mut std::io::stderr().lock());
+        let _ = std::io::copy(f, &mut std::io::stderr().lock());
     } else {
-        let _ = std::io::copy(&mut f, &mut std::io::stdout().lock());
+        let mut out = std::io::stdout().lock();
+        let _ = std::io::copy(f, &mut out);
+        // An unfinished line too, before a report that goes there.
+        let _ = std::io::Write::flush(&mut out);
     }
 }
 
@@ -2868,6 +3237,8 @@ fn show(path: &Path, to_stderr: bool) {
 #[derive(Debug, Default)]
 struct Launched {
     started: bool,
+    /// The VMM's exec, wall clock, from S's report.
+    vmm_started_at: Option<f64>,
     vmm_exited_at: Option<f64>,
     teardown: Teardown,
     /// The mounts of the run's own namespace, held from its start so that
@@ -2948,7 +3319,6 @@ impl Lines {
     }
 }
 
-/// The signals P handles while the guest runs: each ends the run.
 /// A launch refused before C was forked: nothing of the supervisor stage
 /// existed (no TAP, uplink or vsock directory), so its teardown has
 /// nothing to have left; what P can see is still checked after.
@@ -3000,17 +3370,9 @@ fn stop_signal_fd(plant: Plant) -> Result<SignalFd, String> {
     result
 }
 
+/// The signals P handles while the guest runs: each ends the run.
 fn stop_signals() -> SigSet {
-    let mut set = SigSet::empty();
-    for s in [
-        Signal::SIGINT,
-        Signal::SIGTERM,
-        Signal::SIGHUP,
-        Signal::SIGQUIT,
-    ] {
-        set.add(s);
-    }
-    set
+    crate::finishing::STOP.into_iter().collect()
 }
 
 /// What P decided to stop the run for, and when.
@@ -3101,7 +3463,7 @@ impl Stop {
     clippy::too_many_lines,
     reason = "the launcher's loop, then what it reads from the report"
 )]
-fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched {
+fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64, held: &mut Held) -> Launched {
     let mut l = Launched {
         exit_status: 1,
         ..Launched::default()
@@ -3445,17 +3807,17 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
         }
     }
     l.ended_at = run_ended.or_else(|| Some(time::OffsetDateTime::now_utc()));
-    // Pending stop signals are taken, not delivered, before the mask goes
-    // back.
-    if let Some(fd) = sigfd.as_mut() {
-        while let Ok(Some(_)) = fd.read_signal() {}
-    }
+    // One that comes from here on finds a run that has ended. It stays
+    // pending: `old` holds the stop signals too ([`Held`]), but for one that
+    // playpen was started to ignore, which goes back to being ignored.
     drop(sigfd);
     let _ =
         nix::sys::signal::sigprocmask(nix::sys::signal::SigmaskHow::SIG_SETMASK, Some(&old), None);
+    held.answer();
     if let Some(p) = pasta.take() {
         p.stop();
     }
+    held.answer();
     l.teardown.uplink_gone =
         pasta_pid.is_none_or(|p| crate::pasta::gone(p, Duration::from_secs(2)));
     if !l.teardown.uplink_gone {
@@ -3503,10 +3865,9 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
     report.vmm_exit = sup.vmm_exit;
     report.cut_at = sup.cut_at;
     report.cut_error.clone_from(&sup.cut_error);
+    l.vmm_started_at = sup.vmm_started_at;
     if let Some(at) = sup.vmm_started_at {
         report.timings.scope_to_exec_s = Some(at - scope_at);
-        report.timings.cold_start_s =
-            serial_stamp(&s.out.join("serial.log"), "playpen-init: up").map(|t| t - at);
         report.timings.readiness_s = sup
             .channel
             .as_ref()
@@ -3598,6 +3959,7 @@ mod tests {
         let started = std::time::Instant::now();
         let e = make_image_with(
             &mke2fs,
+            None,
             &dir.join("tree"),
             &dir.join("image"),
             0,
@@ -3624,7 +3986,7 @@ mod tests {
     }
 
     /// Every plant value, with the plant it names in a test build.
-    const PLANTS: [(&str, Plant); 16] = [
+    const PLANTS: [(&str, Plant); 17] = [
         ("writable-input", Plant::WritableInput),
         ("keep-vsock-dir", Plant::KeepVsockDir),
         ("kill-vmm", Plant::KillVmm),
@@ -3637,6 +3999,7 @@ mod tests {
         ("private-run-file", Plant::PrivateRunFile),
         ("late-renewals", Plant::LateRenewals),
         ("late-start", Plant::LateStart),
+        ("slow-end", Plant::SlowEnd),
         ("mount-export", Plant::MountExport),
         ("uncapped-channel", Plant::UncappedChannel),
         ("uncapped-total", Plant::UncappedTotal),

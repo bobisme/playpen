@@ -1261,11 +1261,15 @@ fn a_run_waits_for_an_install_within_a_bound_and_says_so() {
     let t = TestDir::new("wait");
     installed(&t);
     let mut said = Vec::new();
-    let (free, _) =
-        crate::hostile::lock_images_within(&t.cache(), Duration::from_secs(5), &mut |l: &str| {
+    let (free, _) = crate::hostile::lock_images_within(
+        &t.cache(),
+        Duration::from_secs(5),
+        &mut |l: &str| {
             said.push(l.to_owned());
-        })
-        .unwrap_or_else(|e| panic!("{e}"));
+        },
+        &mut || false,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     drop(free);
     assert!(said.is_empty(), "{said:?}");
     // Held until the run has said it waits (so the holder it names is
@@ -1281,12 +1285,16 @@ fn a_run_waits_for_an_install_within_a_bound_and_says_so() {
         drop(install);
     });
     let start = std::time::Instant::now();
-    let (got, _) =
-        crate::hostile::lock_images_within(&t.cache(), Duration::from_secs(5), &mut |l: &str| {
+    let (got, _) = crate::hostile::lock_images_within(
+        &t.cache(),
+        Duration::from_secs(5),
+        &mut |l: &str| {
             said.push(l.to_owned());
             let _ = waiting.send(());
-        })
-        .unwrap_or_else(|e| panic!("{e}"));
+        },
+        &mut || false,
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
     assert!(start.elapsed() >= Duration::from_millis(250));
     releaser.join().unwrap_or_else(|_| panic!("releaser"));
     drop(got);
@@ -1314,6 +1322,7 @@ fn a_run_waits_for_an_install_within_a_bound_and_says_so() {
             &cache,
             Duration::from_millis(400),
             &mut |l: &str| lines.push(l.to_owned()),
+            &mut || false,
         );
         let _ = tx.send((r.map(|_| ()), lines));
     });

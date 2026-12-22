@@ -44,7 +44,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use aya::maps::{HashMap, Map, MapData, RingBuf};
-use playpen::mount_scan::{Found, Table, compare, run_dirs, scan};
+use playpen::mount_scan::{Files, Found, Table, compare, run_dirs, scan};
 use playpen::observer::guard::{self, COUNTERS};
 use playpen::observer::install::two_filesystems_refusal;
 use playpen::observer::journal::{Config, Journals, sensor_device};
@@ -2319,7 +2319,8 @@ fn scanned(dirs: &[PathBuf]) -> Found {
             .expect("table");
             let f = scan(
                 &[host],
-                &dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+                Files::of(&dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>()),
+                &mut || false,
             );
             let json = serde_json::json!([f.naming, f.problems, f.notices]);
             std::fs::write(&out, json.to_string()).expect("write");

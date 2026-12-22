@@ -41,7 +41,7 @@ fn device(p: &Path) -> (u32, u32) {
 /// [`scan`] of the host's mounts for `dirs`.
 fn scan_for(dirs: &[PathBuf]) -> Found {
     let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    scan(&host(), &dirs)
+    scan(&host(), Files::of(&dirs), &mut || false)
 }
 
 /// A table of `lines` in a file, seen from `/`.
@@ -116,7 +116,12 @@ fn a_mount_point_is_unescaped_and_a_line_that_cannot_be_read_is_a_problem() {
     assert!(e.is_some_and(|e| e.starts_with("cannot read ")));
     // Directories never made have nothing mounted at or from them.
     assert_eq!(
-        scan(&[made(&dir, "x\n")], &[&dir.join("gone")]).problems,
+        scan(
+            &[made(&dir, "x\n")],
+            Files::of(&[&dir.join("gone")]),
+            &mut || false
+        )
+        .problems,
         Vec::<String>::new()
     );
     let _ = fs::remove_dir_all(&dir);
@@ -326,7 +331,7 @@ fn a_process_with_another_thread_looks_at_nothing_and_says_so() {
             Path::new("/proc/self/mountinfo"),
             Path::new("/"),
         );
-        scan(&[host], &[&dir.join("run")])
+        scan(&[host], Files::of(&[&dir.join("run")]), &mut || false)
     });
     assert!(
         found
@@ -714,7 +719,11 @@ fn a_thousand_covered_mounts_are_judged_within_the_bound() {
     let [one] = host();
     let [two] = host();
     let from = Instant::now();
-    let found = scan(&[one, two], &[&run, &run.join("out")]);
+    let found = scan(
+        &[one, two],
+        Files::of(&[&run, &run.join("out")]),
+        &mut || false,
+    );
     let took = from.elapsed();
     println!("OBS 1000 covered of 4000, two tables: {took:?}");
     assert_eq!(found.problems, Vec::<String>::new());
@@ -828,7 +837,7 @@ fn what_a_stopped_playpen_had_not_seen_is_not_called_slow() {
             let items = sort_out(&tables, &files, &mut Found::default());
             let me = nix::unistd::getpid();
             let deadline = Instant::now() + Duration::from_millis(500);
-            let (ends, children, broken) = run(&items, &[], deadline, |_, out| {
+            let (ends, children, broken) = run(&items, &[], deadline, &mut || false, |_, out| {
                 let _ = kill(me, Signal::SIGSTOP);
                 let _ = send(out, b"at 0\nother 0\nat 1\nother 1\nat 2\n");
                 std::thread::sleep(Duration::from_secs(100));
@@ -971,7 +980,7 @@ fn a_scan_whose_playpen_is_killed_leaves_nothing_once_the_mount_goes() {
     servers.hang(&dir.join("hung"), Never::Attr);
     let ForkResult::Parent { child: playpen } = fork_checked().unwrap_or_else(|e| panic!("{e}"))
     else {
-        let _ = scan(&host(), &[&run]);
+        let _ = scan(&host(), Files::of(&[&run]), &mut || false);
         // SAFETY: ends the forked child.
         unsafe { libc::_exit(0) }
     };
@@ -1128,5 +1137,72 @@ fn the_mounts_of_a_namespace_are_found_after_its_first_process_ended() {
     let found = judged(t, &[&run], || {});
     assert_eq!(found.naming[0].len(), 1, "{found:?}");
     assert!(found.naming[0][0].contains("/at "), "{found:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// What a child sends of the files is what it found, paths that are not
+/// UTF-8 too; and a directory that goes on growing ends the listing.
+#[test]
+fn the_files_go_through_a_pipe_whole_and_are_bounded() {
+    let dir = std::env::temp_dir().join(format!("bn3car-files-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let odd = dir.join(std::ffi::OsStr::from_bytes(b"run-\xff"));
+    fs::create_dir_all(odd.join("out")).expect("mkdir");
+    fs::write(odd.join("out/stdout"), "x").expect("write");
+    fs::hard_link(odd.join("out/stdout"), odd.join("out/again")).expect("link");
+    let files = Files::of(&[&odd, &odd.join("out"), &odd.join("gone")]).expect("files");
+    let sent = serde_json::to_vec(&files).expect("to JSON");
+    let got: Files = serde_json::from_slice(&sent).expect("from JSON");
+    assert_eq!(format!("{got:?}"), format!("{files:?}"));
+    // `out` is listed twice: by itself, and in the run's directory.
+    assert_eq!(
+        (got.given.len(), got.ids.len(), got.linked.len()),
+        (2, 3, 4)
+    );
+    fs::remove_dir_all(&odd).expect("remove");
+    // One total over both trees, each entry counted: here all but the
+    // directories are links of one file.
+    let two = [dir.join("run"), dir.join("kept")];
+    let per_dir = 1000;
+    let mut entries = 0;
+    for tree in &two {
+        fs::create_dir(tree).expect("mkdir");
+        entries += 1;
+    }
+    fs::write(two[0].join("one"), "").expect("write");
+    entries += 1;
+    'fill: for n in 0.. {
+        let sub = two[n % 2].join(n.to_string());
+        fs::create_dir(&sub).expect("mkdir");
+        entries += 1;
+        for l in 0..per_dir {
+            if entries == FILES_MAX {
+                break 'fill;
+            }
+            fs::hard_link(two[0].join("one"), sub.join(l.to_string())).expect("link");
+            entries += 1;
+        }
+    }
+    let both = [two[0].as_path(), two[1].as_path()];
+    let full = Files::of(&both).expect("as many as may be");
+    assert!(full.ids.len() < 20, "{}", full.ids.len());
+    fs::hard_link(two[0].join("one"), two[1].join("last")).expect("link");
+    let e = Files::of(&both).expect_err("too many");
+    assert!(e.contains("more than 10000 entries"), "{e}");
+    fs::remove_dir_all(&two[0]).expect("remove");
+    // Nesting deeper than a path can name is an error, so no path that is
+    // kept is longer.
+    let deep = dir.join("deep");
+    fs::create_dir(&deep).expect("mkdir");
+    let mut at = File::open(&deep).expect("open");
+    let name = "n".repeat(250);
+    for _ in 0..20 {
+        nix::sys::stat::mkdirat(&at, name.as_str(), nix::sys::stat::Mode::S_IRWXU)
+            .expect("mkdirat");
+        let below = format!("/proc/self/fd/{}/{name}", at.as_raw_fd());
+        at = File::open(below).expect("open");
+    }
+    let e = Files::of(&[&deep]).expect_err("too deep");
+    assert!(e.contains("File name too long"), "{e}");
     let _ = fs::remove_dir_all(&dir);
 }

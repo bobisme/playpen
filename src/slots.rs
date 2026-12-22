@@ -993,6 +993,13 @@ fn take_with(
 }
 
 impl Slot {
+    /// The descriptor that holds its lock, for a child that releases it: the
+    /// lock is the open file's, so it lasts until both have closed it.
+    #[must_use]
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.file.as_raw_fd()
+    }
+
     /// Releases the slot once its IDs own nothing: no process runs as them
     /// (waiting up to [`GONE_WITHIN`]) and no copy of theirs is in `runs`.
     ///

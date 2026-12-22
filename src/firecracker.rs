@@ -468,6 +468,12 @@ impl Verified {
         &self.sha256
     }
 
+    /// The file [`Verified::into_file`] gives.
+    #[must_use]
+    pub const fn file(&self) -> &File {
+        &self.file
+    }
+
     /// The open, read-only file that was hashed, at offset 0. Copy the
     /// binary from this, not from the path, so that what runs is what was
     /// hashed.

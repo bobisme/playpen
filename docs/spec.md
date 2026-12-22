@@ -1830,6 +1830,7 @@ other profile. Every report of the profile carries `hostile.label:
 `packaging/guest/guest.lock`, which playpen compiles in. A missing or
 different image is refused with a message that names the directory, the
 pins, `packaging/guest/build-guest.sh` and `playpen hostile install-guest`.
+A cache path that is not UTF-8 refuses the run before anything is run.
 `playpen hostile install-guest DIR` installs the two from DIR (what
 `build-guest.sh build` wrote): each is copied into a new file beside its
 place, synced, hashed from that file, and renamed into place only when both
@@ -2121,8 +2122,126 @@ cgroup scope stays (`playpen-*.scope`, with its `sup` leaf). The child has
 only the two root directories it looked from open, which do not keep the
 run's mount namespace, nor does it keep the caller's working directory or
 hold up later runs. A line of a mount table that cannot be read is a problem.
-If the run's own files, the report or the artifacts are on a
-filesystem that stopped answering, playpen still waits for it.
+What is in the run's directories is listed first, in a child too. At most
+10000 entries are read, all directories together: each directory and each name
+in one counts, a further hard link of the same file too, and what lies in
+one directory given and below another counts twice. More than that, a listing
+that failed or one that was given up is a problem: the mounts were not
+checked, and the run fails. If
+the run's own files or the artifacts are on a filesystem that stopped
+answering, playpen waits for it until a second stop signal; if the report is,
+until it answers.
+
+**Stop signals before and after the run** (bn-3car). playpen holds SIGINT,
+SIGTERM, SIGHUP and SIGQUIT from before it creates or empties the `--report`
+file until it exits. Before that it has made nothing, and they have their
+default action; so they do while it opens a report that is not a regular file
+(a FIFO waits there for its reader). One that playpen was started to ignore
+(`nohup`) stays ignored before and after the run; during the run all four
+stop it ("Network").
+
+- **Before the run** the first one stops it. `outcome` is `not_started`,
+  `stop_reason` `playpen got SIGTERM`, the message `stopped: playpen got
+  SIGTERM before the guest was started; nothing was run`, the exit status 1,
+  and the run's directories are removed. A run that had already been refused
+  for another reason, and was only being cleaned up, keeps that reason in the
+  message (`it had been refused already: ...`). The images' hashes and the run's
+  files, mke2fs included, are made in a child process, which is killed with
+  all it started; one that SIGKILL does not end within 0.3 s (a read on a
+  filesystem that stopped answering) is left and named in the message.
+  Between these steps playpen looks for a signal. What it does itself is
+  short as a rule, but the stop waits for it: it opens the images' lock,
+  checks Firecracker's hash, takes the VMM's ID and tries `/dev/kvm`; it looks
+  for `newuidmap`, `newgidmap`, `mke2fs` and `busctl` on `$PATH` (5 s each at
+  most); and it asks the user manager for the scope (20 s at most). These
+  waits have no bound of playpen's, and none of the four signals ends them:
+  - The cache, on a filesystem that stopped answering.
+  - The account database, when it is a service (sssd, LDAP) that does not
+    answer. playpen asks it for the user's name and home (bn-28pc).
+  - The runs folder that the ID slot of a killed run names, which may be
+    under another `$XDG_CACHE_HOME`.
+  - `$XDG_RUNTIME_DIR`, or the temporary directory used in its place.
+  - The try of `/dev/kvm` in a child, if that child does not end (bn-3s38).
+  - While another process holds the images' lock, the read of that process's
+    command line in `/proc`, if the kernel holds it up.
+
+  The approval's end and the pass are not looked at in this time: an approval
+  that has ended, or a pass that was revoked, by the time the run starts
+  refuses it before its VMM starts.
+- **After the run**, from when playpen has seen the supervisor stage end, the
+  first one changes neither the result, the report nor the exit status, and
+  stderr says that the run has ended. One that is read within 0.5 s of the
+  last that counted is taken as the same. playpen reads them between the steps
+  of the teardown, every 0.05 s while it looks at the mounts, and at once in
+  what a child does; a step that waits for a process to go can delay that
+  (pasta 2 s, the VMM's cgroup 5 s, the receiver's 10 s, each at most), and
+  two that come meanwhile count as one. Two waits have no bound: pasta's own
+  files, in the runtime directory, are removed by playpen itself, and that can
+  be a temporary directory on a filesystem that stopped answering; and closing
+  the run's mount namespace can be the last unmount of a filesystem that the
+  host unmounted during the run, which may write to its server. The second
+  signal gives up on what is left:
+  - The look at the mounts ends. The mounts not looked at are judged as when
+    its time is up ("Teardown").
+  - The listing of the run's directories for that look, the images' hashes
+    after the run, the copy of the command's output into memory, the removal
+    of the run's directories and the giving back of the VMM's ID are each done
+    in a child. The listing and the hashing are ended at once, with a problem
+    that says what was not checked; `images_unchanged` is then false. An ID
+    not given back stays out of use until the next run or `playpen cleanup`
+    finds it free. The copy, the removal and the ID each get 2 s, from
+    that signal or from their own start if it is later (0.5 s when a child was
+    left before), and are then ended; for the removal, a problem names the
+    directories. A copy that failed, or has not the number of bytes that the
+    receiver kept, fails the run with "the command's output is not whole, or
+    could not be read" in `message` and `hostile.failures`; so does one that is
+    no regular file any more. Only the length is compared: if something that can
+    write to `--artifacts` replaces a stream's file by one of the same length
+    before the copy, playpen shows that and does not notice (bn-5p5n). No file of the run's is open in playpen when the
+    removal begins. The report is written, keeps
+    `hostile.exit_claimed`, and says in `message` that playpen gave up; the
+    exit status is 1.
+  - The report is written and then the output shown by playpen itself, after
+    the removal. There the second signal ends playpen at once with exit status
+    1, from a signal handler, which first writes one line to stderr, if that
+    takes it without waiting: what may be cut off, and which directories stay.
+    A signal answered before this counts as the first. Once the report is
+    written, only the output can be cut off, as when nobody reads it; the
+    report then has the run's own `playpen_exit_status`, not this 1. An error
+    in showing the output changes neither the report nor the exit status.
+  - A report to a pipe or a terminal (`--report /dev/stdout`), or to the
+    regular file that playpen's stdout or stderr is open on (the same with
+    `>FILE`), is written after the output instead, as both may go to the same
+    place, and there the second signal can lose it. In such a regular file the
+    report is written from its start, over the output; what is left of a longer
+    output follows it, and the file is then not valid JSON.
+- **In between** is a short stretch, about 10 ms where measured: the guest's
+  results are written, but playpen has not seen the stage end. A signal then
+  still counts as a stop during the run, so the run fails, but
+  `hostile.exit_claimed` has the command's own status if the stage had got
+  it. With `--pass` the stretch lasts until the last check of the pass is over
+  ("Network").
+
+While these signals are held, playpen's own lines on stderr wait for its
+reader. With a full pipe that nobody reads, or a terminal stopped by Ctrl-S,
+none of the four ends playpen then, except by the handler above; SIGKILL does.
+That handler looks whether stderr takes its line first. If another process
+fills the pipe in that moment, its line for a first signal waits for the
+reader, and its line for a second one is ended after 1 s by SIGALRM, so that
+the exit status is 142 to a shell, not 1.
+
+The report is written straight into the file that was emptied at the start,
+not to a temporary file. One that was cut off is empty, or a JSON object
+without its end, which does not parse; if only the last newline is missing,
+it parses and is complete.
+
+If the `--report` file is on a filesystem that stopped answering, playpen
+cannot end until it answers: neither a second signal nor SIGKILL ends a
+process that waits in such a write. The run is over by then, its VMM gone and
+its directories dealt with. Opening the file at the start can wait in the same
+way, before anything was run. A stdout or stderr that is open on a file of such
+a filesystem holds playpen up too: the handler above does not run in such a
+wait, so a second signal does not end it, though SIGKILL ends some.
 
 **Report.** The host's measurements and the guest's claims are kept
 apart (bn-1sn2). Host sensors see the VMM, the receiver, the forward gate
@@ -2169,8 +2288,9 @@ The top-level `dropped`, `stop_reason`, `stopped_by_until` and
 `--workspace-overlay`, `--write-max`, `--memory-max`, `--tasks-max`,
 `--without-limits` and `--identity caller`. `playpen plan` refuses the
 profile. A killed playpen (SIGKILL) can leave its run directory under
-`$XDG_CACHE_HOME/playpen/hostile/` and its vsock directory, which the
-subordinate ID owns; `playpen cleanup` does not remove these yet.
+`$XDG_CACHE_HOME/playpen/hostile/`, pasta's PID directory and its vsock
+directory, which the subordinate ID owns; `playpen cleanup` does not remove
+these yet.
 
 ### Previewing a run
 
@@ -3398,7 +3518,10 @@ Not part of the stable interface, hidden from `--help`:
   start, before its last look at playpen's requests while `hold-check` is in
   the working directory and after it while `hold-start` is, and before it
   answers the cut while `hold-cut` is (a stop asked for meanwhile still ends
-  the VMM, or starts none).
+  the VMM, or starts none). `slow-end` holds up the hashing of the images after
+  the run while `hold-hash` is in the working directory, and the removal of the
+  run's directories while `hold-remove` is (a stop signal meanwhile changes
+  nothing; a second one gives up on that step).
   The qualify rows'
   plants (bn-3ngg) remove a defence: `mount-export` bind-mounts the
   guest's output in the run's mount

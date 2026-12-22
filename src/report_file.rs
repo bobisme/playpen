@@ -20,9 +20,10 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write as _;
 use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use nix::fcntl::{OFlag, open, openat, renameat};
+use nix::fcntl::{FcntlArg, OFlag, fcntl, open, openat, renameat};
 use nix::sys::stat::{FileStat, Mode, SFlag, fchmod, fstat, stat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
 
@@ -49,7 +50,28 @@ impl ReportFile {
     /// # Errors
     /// When the file cannot be created.
     pub fn create(path: &Path) -> std::io::Result<Self> {
-        let file = File::create(path)?;
+        Self::of(path, File::create(path)?)
+    }
+
+    /// [`ReportFile::create`] that does not wait: a FIFO that nobody reads is
+    /// an error. For a caller that holds the stop signals, when something
+    /// else was put at the path since it looked.
+    ///
+    /// # Errors
+    /// When the file cannot be created, or not at once.
+    pub fn create_at_once(path: &Path) -> std::io::Result<Self> {
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(path)?;
+        let flags = OFlag::from_bits_retain(fcntl(&file, FcntlArg::F_GETFL)?);
+        fcntl(&file, FcntlArg::F_SETFL(flags - OFlag::O_NONBLOCK))?;
+        Self::of(path, file)
+    }
+
+    fn of(path: &Path, file: File) -> std::io::Result<Self> {
         let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         // Resolve the directory's links now, before the command runs, so a
         // later rewrite opens the directory that was there at start and
@@ -82,6 +104,20 @@ impl ReportFile {
     #[must_use]
     pub fn hidden(&self) -> Option<&Path> {
         self.dir.as_ref().map(|_| self.path.as_path())
+    }
+
+    /// Whether playpen's stdout or stderr may lead to the same place: a
+    /// report that is no regular file, or the very file one of them is open
+    /// on (`--report /dev/stdout >FILE`).
+    #[must_use]
+    pub fn shares_the_output(&self) -> bool {
+        let same = |out: std::io::Result<FileStat>| {
+            matches!((out, fstat(&self.file)), (Ok(a), Ok(b))
+                if a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        };
+        self.dir.is_none()
+            || same(fstat(std::io::stdout()).map_err(Into::into))
+            || same(fstat(std::io::stderr()).map_err(Into::into))
     }
 
     /// The path as given.
@@ -322,6 +358,38 @@ mod tests {
         );
         r.write_again(b"real").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(read(&path), "real");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_fifo_that_nobody_reads_is_refused_at_once() {
+        let dir = tmpdir("fifo");
+        let path = dir.join("r.json");
+        nix::unistd::mkfifo(&path, Mode::S_IRWXU).unwrap_or_else(|e| panic!("{e}"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || tx.send(ReportFile::create_at_once(&p).map(drop)));
+        let e = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("it waits for a reader")
+            .expect_err("no reader");
+        assert_eq!(e.raw_os_error(), Some(nix::libc::ENXIO), "{e}");
+        // One with a reader is opened, and written to as any other.
+        let reader = open(&path, OFlag::O_RDONLY | OFlag::O_NONBLOCK, Mode::empty())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let r = ReportFile::create_at_once(&path).unwrap_or_else(|e| panic!("{e}"));
+        let flags = fcntl(&r.file, FcntlArg::F_GETFL).unwrap_or_else(|e| panic!("{e}"));
+        assert!(!OFlag::from_bits_retain(flags).contains(OFlag::O_NONBLOCK));
+        assert_eq!(r.hidden(), None);
+        drop(reader);
+        // A regular file is emptied, as ever.
+        let path = dir.join("old");
+        std::fs::write(&path, "old").unwrap_or_else(|e| panic!("{e}"));
+        let r = ReportFile::create_at_once(&path).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            (read(&path).as_str(), r.hidden()),
+            ("", Some(path.as_path()))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

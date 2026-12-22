@@ -11,6 +11,7 @@ use super::{
     EXIT_ERROR, EXIT_REFUSED, Format, Identity, Profile, ReportFile, RunArgs, approval_of,
     base_report, discovery, write_report,
 };
+use crate::finishing::Held;
 use crate::hostile::{OPT_IN, PROFILE, Plan, Plant};
 use crate::report::{Outcome, Report, StartupEvidence};
 
@@ -280,6 +281,35 @@ fn check(args: &RunArgs, stdout_report: bool) -> Result<Plan, String> {
     })
 }
 
+/// Holds the stop signals and creates the report file; the exit status when
+/// one of them cannot be done.
+fn hold_and_create(args: &RunArgs, format: Format) -> Result<(Held, Option<ReportFile>), i32> {
+    // A report that is no regular file may wait for its reader as it is
+    // opened, so that comes before the signals are held. Any other is made
+    // or emptied by it, so that comes after, and does not wait: something
+    // else may have been put there since.
+    let path = args.report.as_ref();
+    let waits = path.is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| !m.is_file()));
+    let early = path.filter(|_| waits).map(|p| (p, ReportFile::create(p)));
+    let held = Held::hold().map_err(|e| {
+        let message = format!("refused: {e}; nothing was run");
+        discovery::error(format, "signals-not-held", &message, EXIT_REFUSED)
+    })?;
+    let late = || path.map(|p| (p, ReportFile::create_at_once(p)));
+    match early.or_else(late) {
+        Some((p, Err(e))) => {
+            let message = format!(
+                "refused: cannot create the report file {}: {e}; nothing was run",
+                p.display()
+            );
+            let code = "report-unwritable";
+            Err(discovery::error(format, code, &message, EXIT_REFUSED))
+        }
+        Some((_, Ok(f))) => Ok((held, Some(f))),
+        None => Ok((held, None)),
+    }
+}
+
 /// `playpen run --profile hostile-preview`.
 pub(super) fn run(args: &RunArgs, format: Format) -> i32 {
     let stdout_report = format == Format::Json && args.report.is_none();
@@ -292,40 +322,33 @@ pub(super) fn run(args: &RunArgs, format: Format) -> i32 {
         );
     }
     let mut report = base_report(args);
-    let mut report_file = match &args.report {
-        Some(p) => match ReportFile::create(p) {
-            Ok(f) => Some(f),
-            Err(e) => {
-                let message = format!(
-                    "refused: cannot create the report file {}: {e}; nothing was run",
-                    p.display()
-                );
-                return discovery::error(format, "report-unwritable", &message, EXIT_REFUSED);
-            }
-        },
-        None => None,
+    // First, with nothing made: a stop signal here still has its default
+    // action, and a pass that does not answer can be left by Ctrl-C.
+    let plan = check(args, stdout_report);
+    let (mut held, mut report_file) = match hold_and_create(args, format) {
+        Ok(h) => h,
+        Err(status) => return status,
     };
+    // Whether the report was written.
     let finish = |file: Option<&mut ReportFile>, report: &mut Report| {
-        if let Err(e) = write_report(file, report, args.shareable_report, stdout_report) {
+        let written = write_report(file, report, args.shareable_report, stdout_report);
+        if let Err(e) = &written {
             if report.playpen_exit_status == 0 {
                 report.playpen_exit_status = EXIT_ERROR;
             }
-            discovery::error(
-                format,
-                "report-write-failed",
-                &e,
-                report.playpen_exit_status,
-            );
+            discovery::error(format, "report-write-failed", e, report.playpen_exit_status);
         }
-        report.playpen_exit_status
+        written.is_ok()
     };
-    let plan = match check(args, stdout_report) {
+    let plan = match plan {
         Ok(p) => p,
         Err(e) => {
+            held.last_words();
             sayln!("playpen: refused: {e}");
             sayln!("playpen: nothing was run");
             report.message = Some(e);
-            return finish(report_file.as_mut(), &mut report);
+            finish(report_file.as_mut(), &mut report);
+            return report.playpen_exit_status;
         }
     };
     report.allowed = plan
@@ -347,7 +370,41 @@ pub(super) fn run(args: &RunArgs, format: Format) -> i32 {
             report.allowed.join(", ")
         }
     );
-    let out = crate::hostile::run(&plan);
+    let (out, later) = crate::hostile::run(&plan, &mut held);
+    held.last_words();
+    let said = record(&mut report, out);
+    let show = || {
+        later.show();
+        if let Some(said) = said {
+            sayln!("playpen: {said}");
+        }
+    };
+    // The report first: a reader of the output that has stopped reading then
+    // costs only the output (bn-3car). But one that goes, or may go, where the
+    // output goes comes last: the output would be written over it.
+    let shares = report_file
+        .as_ref()
+        .is_some_and(ReportFile::shares_the_output);
+    // It is closed at once, where a second signal can still end playpen: NFS
+    // and FUSE may write as it closes.
+    if shares {
+        show();
+        finish(report_file.as_mut(), &mut report);
+        drop(report_file);
+    } else {
+        let written = finish(report_file.as_mut(), &mut report);
+        drop(report_file);
+        if written {
+            held.report_written();
+        }
+        show();
+    }
+    held.done();
+    report.playpen_exit_status
+}
+
+/// Puts what the run found into `report`; returns the line that sums it up.
+fn record(report: &mut Report, out: crate::hostile::Outcome) -> Option<String> {
     report.workload_ids = out.ids;
     report.started_at = out.started_at.map(crate::report::stamp);
     report.ended_at = out.ended_at.map(crate::report::stamp);
@@ -373,15 +430,14 @@ pub(super) fn run(args: &RunArgs, format: Format) -> i32 {
     report.playpen_exit_status = out.exit_status;
     let h = &out.report;
     let claimed = h.exit_claimed.as_deref().unwrap_or("no exit status");
-    match (&report.outcome, &report.message) {
-        (Outcome::Ran, _) => sayln!(
-            "playpen: the guest says its command ended with {claimed}; the run verified its output and cleaned up"
-        ),
-        (_, Some(m)) => sayln!("playpen: {m}"),
-        _ => {}
-    }
+    let said = match (&report.outcome, &report.message) {
+        (Outcome::Ran, _) => Some(format!(
+            "the guest says its command ended with {claimed}; the run verified its output and cleaned up"
+        )),
+        (_, m) => m.clone(),
+    };
     report.hostile = Some(out.report);
-    finish(report_file.as_mut(), &mut report)
+    said
 }
 
 fn shell_words(command: &[std::ffi::OsString]) -> String {

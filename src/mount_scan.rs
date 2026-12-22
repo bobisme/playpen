@@ -49,11 +49,13 @@
 //! [`STALLS`] children held up, [`ALL_WITHIN`] for reading the tables and
 //! looking at every mount, and [`REAP_WITHIN`] more for judging them and
 //! reaping the children: 6.5 s together. Judging waits for nothing and
-//! reads each table once. Reading the run's own files comes before and has
-//! no bound: when their filesystem does not answer, the scan, like the rest
-//! of the teardown, waits for it.
+//! reads each table once. Listing the run's own files ([`Files::of`]) comes
+//! before and has no bound in time, only in their number: when their
+//! filesystem does not answer it waits. So the teardown does it in a child
+//! too, which a second stop signal ends.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
@@ -64,6 +66,7 @@ use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use serde::{Deserialize, Serialize};
 
 use crate::bounded::{Child, send};
 
@@ -96,8 +99,15 @@ pub fn run_dirs(run: &Path, artifacts: Option<&Path>) -> [PathBuf; 2] {
     [run.to_path_buf(), out]
 }
 
+/// The most entries that [`Files::of`] reads, of all its directories together:
+/// a run makes a few tens, and a directory that something else goes on filling
+/// must end the listing. Each entry counts, whether or not it is another link
+/// of a file seen before. This bounds the memory too: what is kept of an entry
+/// is at most its path, and one longer than the kernel's `PATH_MAX` is an error.
+const FILES_MAX: usize = 10_000;
+
 /// One of the directories the scan was given.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Given {
     path: PathBuf,
     canonical: PathBuf,
@@ -107,8 +117,11 @@ struct Given {
 }
 
 /// The files of a run, by what a mount is compared with.
-#[derive(Debug, Default)]
-struct Files {
+///
+/// It can be sent from a child, as paths of any bytes ([`Sent`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(from = "Sent", into = "Sent")]
+pub struct Files {
     given: Vec<Given>,
     /// Device and inode of each, and of everything in them.
     ids: BTreeSet<(u64, u64)>,
@@ -122,17 +135,86 @@ struct Files {
     linked: Vec<((u32, u32), String)>,
 }
 
+/// A place, with its path as serde takes it whatever its bytes.
+type SentPlace = ((u32, u32), Result<OsString, String>);
+
+/// [`Files`] on its way through a pipe.
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    given: Vec<(OsString, OsString, Option<SentPlace>)>,
+    ids: BTreeSet<(u64, u64)>,
+    filesystems: BTreeSet<(u32, u32)>,
+    inner: Vec<SentPlace>,
+    linked: Vec<((u32, u32), String)>,
+}
+
+impl From<Files> for Sent {
+    fn from(f: Files) -> Self {
+        let place = |(device, at): ((u32, u32), Place)| (device, at.map(PathBuf::into_os_string));
+        Self {
+            given: f
+                .given
+                .into_iter()
+                .map(|g| (g.path.into(), g.canonical.into(), g.place.map(place)))
+                .collect(),
+            ids: f.ids,
+            filesystems: f.filesystems,
+            inner: f.inner.into_iter().map(place).collect(),
+            linked: f.linked,
+        }
+    }
+}
+
+impl From<Sent> for Files {
+    fn from(s: Sent) -> Self {
+        let place = |(device, at): SentPlace| (device, at.map(PathBuf::from));
+        Self {
+            given: s
+                .given
+                .into_iter()
+                .map(|(path, canonical, at)| Given {
+                    path: path.into(),
+                    canonical: canonical.into(),
+                    place: at.map(place),
+                })
+                .collect(),
+            ids: s.ids,
+            filesystems: s.filesystems,
+            inner: s.inner.into_iter().map(place).collect(),
+            linked: s.linked,
+        }
+    }
+}
+
 impl Files {
     /// Everything in `dirs`. A directory never made (the output of a run
     /// refused before its receiver started) can be neither a mount point's
     /// parent nor a bind's source: nothing to look for.
-    fn of(dirs: &[&Path]) -> Result<Self, String> {
+    ///
+    /// It waits as long as their filesystems do, so the teardown does it in
+    /// a child.
+    ///
+    /// # Errors
+    /// When one cannot be read, or there are more than [`FILES_MAX`].
+    pub fn of(dirs: &[&Path]) -> Result<Self, String> {
         let on =
             |p: &Path| place_of(p).map_err(|e| format!("the filesystem of {}: {e}", p.display()));
         let mut files = Self::default();
         let mut devices = BTreeMap::new();
         let mut todo = Vec::new();
+        let mut entries = 0;
+        let mut count = |at: &Path| {
+            entries += 1;
+            if entries > FILES_MAX {
+                return Err(format!(
+                    "more than {FILES_MAX} entries are in the run's directories, too many to look for (at {})",
+                    at.display()
+                ));
+            }
+            Ok(())
+        };
         for d in dirs {
+            count(d)?;
             let failed = |e: std::io::Error| format!("{}: {e}", d.display());
             match fs::symlink_metadata(d) {
                 Ok(_) => {}
@@ -168,6 +250,7 @@ impl Files {
             }
             if m.is_dir() {
                 for e in fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))? {
+                    count(&p)?;
                     todo.push(e.map_err(|e| e.to_string())?.path());
                 }
             }
@@ -603,6 +686,9 @@ fn sort_out(tables: &[Table], files: &Files, found: &mut Found) -> Vec<Item> {
     items
 }
 
+/// How often [`scan`] calls back while it waits.
+const MEANWHILE: Duration = Duration::from_millis(50);
+
 /// How each mount ended, `None` for one not looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -615,11 +701,13 @@ enum End {
 
 /// Looks at every item in children, within the bounds and until `deadline`;
 /// the children that were held up, and why one gave no whole answer, if one
-/// did not. `work` is what each child does, [`child`].
+/// did not. `work` is what each child does, [`child`]; `meanwhile` as for
+/// [`scan`].
 fn run(
     items: &[Item],
     keep: &[RawFd],
-    deadline: Instant,
+    mut deadline: Instant,
+    meanwhile: &mut dyn FnMut() -> bool,
     work: impl Fn(&[usize], &OwnedFd) -> i32,
 ) -> (Vec<Option<End>>, Vec<Child>, Option<String>) {
     let mut ends: Vec<Option<End>> = vec![None; items.len()];
@@ -640,6 +728,9 @@ fn run(
             // Read before the clock is judged: after a stop of this process
             // what the child said meanwhile counts.
             let now = Instant::now();
+            if meanwhile() {
+                deadline = deadline.min(now);
+            }
             let (looks, done, said) = match c.take(max).and_then(|()| read_answers(c.said(), &todo))
             {
                 Ok(read) => read,
@@ -672,7 +763,7 @@ fn run(
                 };
                 break (looks, None, at);
             };
-            let wait = PollTimeout::try_from(wait).unwrap_or(PollTimeout::MAX);
+            let wait = PollTimeout::try_from(wait.min(MEANWHILE)).unwrap_or(PollTimeout::MAX);
             if let Some(pipe) = c.pipe() {
                 let _ = poll(&mut [PollFd::new(pipe.as_fd(), PollFlags::POLLIN)], wait);
             }
@@ -711,14 +802,21 @@ const fn within(item: &Item) -> Duration {
     if item.own { OWN_WITHIN } else { OTHER_WITHIN }
 }
 
-/// The mounts of `tables` that name any of `dirs` or anything in them.
+/// The mounts of `tables` that name any of `files`, the run's directories and
+/// all in them; when these could not be listed, that is a problem.
 ///
 /// It forks, so the caller must have one thread; it returns within the
-/// bounds of the module once `dirs` have been read.
+/// bounds of the module. While it waits it calls
+/// `meanwhile` every [`MEANWHILE`]; once that says true, the mounts not yet
+/// looked at are judged as when the time is up.
 #[must_use]
-pub fn scan(tables: &[Table], dirs: &[&Path]) -> Found {
+pub fn scan(
+    tables: &[Table],
+    files: Result<Files, String>,
+    meanwhile: &mut dyn FnMut() -> bool,
+) -> Found {
     let mut found = Found::default();
-    let files = match Files::of(dirs) {
+    let files = match files {
         Ok(f) => f,
         Err(e) => {
             found.naming.resize(tables.len(), Vec::new());
@@ -733,7 +831,7 @@ pub fn scan(tables: &[Table], dirs: &[&Path]) -> Found {
     }
     let items = sort_out(tables, &files, &mut found);
     let keep: Vec<RawFd> = tables.iter().map(|t| t.root.as_raw_fd()).collect();
-    let (ends, children, broken) = run(&items, &keep, from + ALL_WITHIN, |todo, out| {
+    let (ends, children, broken) = run(&items, &keep, from + ALL_WITHIN, meanwhile, |todo, out| {
         child(&items, &files.ids, todo, out)
     });
     // For judging and then reaping.

@@ -81,6 +81,7 @@ use nix::sys::stat::Mode;
 use nix::sys::statvfs::{FsFlags, statvfs};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Gid, Pid, Uid, getpid, getppid, pipe2, read};
+use serde::{Deserialize, Serialize};
 
 use crate::sandbox::{
     clear_capabilities, close_fds_except, fork_checked, limit_core_dumps, thread_count, write_line,
@@ -127,7 +128,7 @@ fn keeper_dies_with_caller(caller: Pid, kill: &OwnedFd) -> Result<(), String> {
 }
 
 /// What the VMM may do with an [`Entry`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Access {
     /// The VMM's program: a regular file, read-only, executable.
     Exec,
@@ -168,10 +169,28 @@ impl Access {
     }
 }
 
+/// A path as its bytes: serde takes a `PathBuf` only when it is UTF-8, and
+/// `$XDG_RUNTIME_DIR` need not be.
+mod path_bytes {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize as _, Deserializer, Serialize as _, Serializer};
+
+    pub fn serialize<S: Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+        path.as_os_str().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        OsString::deserialize(d).map(PathBuf::from)
+    }
+}
+
 /// One path in the VMM's root.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     /// The host path.
+    #[serde(with = "path_bytes")]
     pub source: PathBuf,
     /// Where it is in the VMM's root: absolute, no `.` or `..`.
     pub target: PathBuf,
@@ -1205,10 +1224,24 @@ fn caller_identity(uid: u32, gid: u32, proc_self: OwnedFd) -> Result<(), String>
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStringExt as _;
+
     use super::*;
 
     /// What a jail whose restrictions all held reports is the Landlock
     /// file probe and every other probe, in order (bn-35mn).
+    #[test]
+    fn an_entry_keeps_a_host_path_that_is_not_utf_8() {
+        let entry = Entry {
+            source: PathBuf::from(OsString::from_vec(b"/run/\xff/v".to_vec())),
+            target: "/v".into(),
+            access: Access::Sockets,
+        };
+        let sent = serde_json::to_vec(&entry).expect("sent");
+        let got: Entry = serde_json::from_slice(&sent).expect("got");
+        assert_eq!(got, entry);
+    }
+
     #[test]
     fn the_check_of_a_full_jail_names_every_probe() {
         assert_eq!(CHECKED, format!("landlock EACCES {PROBES}"));

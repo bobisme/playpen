@@ -15,11 +15,11 @@
 
 use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
-use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill, sigprocmask};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill, killpg, sigprocmask};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, getpid, pipe2, read, setsid, write};
 
@@ -154,6 +154,31 @@ impl Child {
             return Ok(());
         }
         reap_within(self.pid, wait)
+    }
+
+    /// [`Child::reap`] for a child that starts programs: they are in its
+    /// session, and so in its process group, and are killed with it.
+    ///
+    /// # Errors
+    /// It, or one of them, had not ended within `wait` and was left.
+    pub fn reap_all(self, wait: Duration) -> Result<(), String> {
+        let until = Instant::now() + wait;
+        let group = self.pid;
+        // Both: it may not have made its session yet. And the group again
+        // once it is gone: it may have been starting one.
+        let _ = killpg(group, Signal::SIGKILL);
+        let own = self.reap(wait);
+        while killpg(group, Signal::SIGKILL) != Err(Errno::ESRCH) {
+            if Instant::now() >= until {
+                own?;
+                return Err(format!(
+                    "a program it started (process group {group}) had not ended {} ms after SIGKILL",
+                    wait.as_millis()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        own
     }
 }
 

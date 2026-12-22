@@ -16,8 +16,10 @@ use std::fs::File;
 use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use nix::fcntl::OFlag;
+use nix::sys::signal::SigSet;
 use nix::unistd::Pid;
 
 /// A program to start, with the arguments, environment additions and
@@ -31,6 +33,17 @@ pub struct ToolCommand {
     envs: Vec<(OsString, OsString)>,
     cleared: bool,
     cwd: Option<PathBuf>,
+    dies_with_caller: bool,
+}
+
+/// The signal mask the programs get, in place of this process's own.
+static TOOLS_MASK: Mutex<Option<SigSet>> = Mutex::new(None);
+
+/// While a hostile run is prepared, playpen holds its stop signals
+/// ([`crate::finishing`]): the programs it starts then get `mask`, the one
+/// playpen was started with. `None`: they keep this process's.
+pub fn set_tools_mask(mask: Option<SigSet>) {
+    *TOOLS_MASK.lock().unwrap_or_else(PoisonError::into_inner) = mask;
 }
 
 impl ToolCommand {
@@ -42,6 +55,7 @@ impl ToolCommand {
             envs: Vec::new(),
             cleared: false,
             cwd: None,
+            dies_with_caller: false,
         }
     }
 
@@ -71,6 +85,13 @@ impl ToolCommand {
     /// The program gets only what [`Self::env`] sets, none of playpen's own.
     pub const fn env_clear(&mut self) -> &mut Self {
         self.cleared = true;
+        self
+    }
+
+    /// The program gets `SIGKILL` when the process that starts it ends: for
+    /// one that a terminal's Ctrl-C does not reach.
+    pub const fn dies_with_caller(&mut self) -> &mut Self {
+        self.dies_with_caller = true;
         self
     }
 
@@ -158,6 +179,7 @@ pub fn start(
     let how = How {
         own_group,
         orphan: false,
+        ..How::of(cmd)
     };
     let (pid, status) = fork_exec(cmd, [stdin, out_w, err_w], how)?;
     Ok(Started {
@@ -184,6 +206,7 @@ pub fn start_orphan(
     let how = How {
         own_group: false,
         orphan: true,
+        ..How::of(cmd)
     };
     fork_exec(cmd, [stdin, stdout, dev_null(OFlag::O_WRONLY)?], how)
 }
@@ -195,6 +218,22 @@ struct How {
     own_group: bool,
     /// The program is a fork of the child's, which exits.
     orphan: bool,
+    /// The process whose end ends the program.
+    dies_with: Option<Pid>,
+    /// The program's signal mask, when not this process's.
+    mask: Option<SigSet>,
+}
+
+impl How {
+    /// What `cmd` and [`set_tools_mask`] ask for.
+    fn of(cmd: &ToolCommand) -> Self {
+        Self {
+            own_group: false,
+            orphan: false,
+            dies_with: cmd.dies_with_caller.then(nix::unistd::getpid),
+            mask: *TOOLS_MASK.lock().unwrap_or_else(PoisonError::into_inner),
+        }
+    }
 }
 
 /// Forks a child that execs `cmd` with the standard streams `streams`;
@@ -204,7 +243,8 @@ struct How {
 /// `execve` the child makes async-signal-safe system calls only, as std's
 /// own `spawn` does, so it is safe from a process with other threads. As
 /// with std, the child gets `SIGPIPE` back at its default and keeps this
-/// process's signal mask. The launcher blocks the signals it forwards, and
+/// process's signal mask, but while [`set_tools_mask`] says another. The
+/// launcher blocks the signals it forwards, and
 /// pasta shares its process group: with an empty mask a Ctrl-C while pasta
 /// starts kills pasta, and the run ends as a pasta failure (exit 1) instead
 /// of by the signal (130).
@@ -454,7 +494,18 @@ unsafe fn in_child(
                 _ => libc::_exit(0),
             }
         }
-        // The signal mask is left as it is: see fork_exec.
+        // Else the signal mask is left as it is: see fork_exec.
+        if let Some(mask) = &how.mask {
+            libc::sigprocmask(libc::SIG_SETMASK, mask.as_ref(), std::ptr::null_mut());
+        }
+        if let Some(caller) = how.dies_with {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                fail(status, errno());
+            }
+            if libc::getppid() != caller.as_raw() {
+                libc::_exit(127);
+            }
+        }
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         let mut said = libc::ENOENT;
         for p in paths {

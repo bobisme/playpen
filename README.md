@@ -1852,6 +1852,93 @@ the run fails: dockerd's own mounts under `/var/lib/docker` can be of that
 kind, when they are on the same filesystem as the run's files.
 docs/spec.md, "The hostile preview", has the exact rules.
 
+### Stopping a hostile run
+
+Ctrl-C, `SIGTERM`, `SIGHUP` and `SIGQUIT` stop a hostile run. What they do
+depends on when they come:
+
+- **While playpen prepares the run**, nothing is run. playpen removes the
+  run's files, writes the report, which says so, and exits with status 1,
+  as a rule within a second.
+- **While the guest runs**, playpen closes its network, ends the VM and
+  reports the run as stopped, with exit status 1.
+- **After the run has ended**, while playpen checks the images, removes the
+  run's files, writes the report and shows the output, the first signal
+  changes nothing: the result and the exit status stay as they were, and
+  stderr says so. A second one, at least half a second after that line, gives
+  up on what is left, and playpen exits with status 1. If it was still
+  checking or removing, it writes the report, which names what was not checked
+  and what is still there; that takes at most about 7 seconds, and as a rule
+  much less. After that,
+  playpen writes the report, and then shows the output, and there a second
+  signal ends it at once. While the output is shown, the report is whole
+  already, and only the rest of the output is lost. In the short moment when
+  the report is written, its file may be left empty or cut off. A cut-off
+  report is not valid JSON.
+
+If nobody reads playpen's stderr, as with a terminal stopped by Ctrl-S or a
+full pipe, playpen can wait there to write a message, and then answers none of
+these signals until it is read. `SIGKILL` ends it. Only while it writes the
+report and shows the output does a second signal still end it.
+
+If the `--report` file is on a filesystem that has stopped answering, a dead
+network mount for one, playpen cannot end until that filesystem answers. No
+signal ends it, not even `SIGKILL`. When it waits there to write the report,
+the run itself is over and the VM is gone. The same holds when playpen's stdout
+or stderr goes to a file on such a filesystem, except that `SIGKILL` can end
+some of these waits.
+
+### What a killed run leaves behind
+
+playpen removes a hostile run's files when the run ends. It cannot when it
+is killed: by `SIGKILL`, by the kernel when memory runs out, or by a crash
+of the host. Such a run writes no report, and leaves an empty `--report`
+file. A stop signal (Ctrl-C, `SIGTERM`) does not do this: see "Stopping a
+hostile run", above. The VM does not outlive playpen, but three directories can
+stay:
+
+- **`~/.cache/playpen/hostile/PID-NUMBER`** (under `$XDG_CACHE_HOME`, if you
+  set it), the run's files. **It can hold secrets**: the command with its
+  arguments, the variables given with `--env` and their values, the whole
+  copy that `--workspace-copy` made, and, without `--artifacts`, what the
+  command printed. It is about 4 MB plus the size of that copy. The pass is
+  not in it. Only you and root can open it.
+- **`playpen-hostile-PID-NUMBER`** in `$XDG_RUNTIME_DIR`, with the sockets to
+  the VM.
+- **`playpen-PID-NUMBER`** in the same place, with pasta's PID file.
+
+The last two hold no data of the run. They go by themselves when your last
+session ends, or at the latest at reboot. Without `$XDG_RUNTIME_DIR` they are
+in `$TMPDIR`, or else in `/tmp`, and stay for as long as files there do.
+
+With `--artifacts DIR`, what had arrived by then stays in `DIR`, where you
+asked for it, and may be incomplete.
+
+**Nothing removes these yet**, neither `playpen cleanup` nor a later run,
+and nothing tells you that they are there. To remove them, end every playpen
+run of yours first: the files of a live run are in the same place. These
+lines do nothing while one is alive:
+
+```sh
+sh -c '
+pgrep -a -u "$(id -u)" -x playpen
+if [ $? -eq 1 ]; then   # 1: no playpen process was found
+  rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/playpen/hostile"
+  dir=${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}
+  rm -rf "$dir"/playpen-[0-9]*-[0-9]*
+  unshare --map-root-user --map-auto rm -rf "$dir"/playpen-hostile-[0-9]*
+else
+  echo "a playpen is running, or pgrep failed: nothing was removed"
+fi
+'
+```
+
+(`sh -c` makes the block work from bash, zsh and fish alike.) The last `rm`
+needs `unshare` because the sockets' directory belongs to an
+ID of your subordinate range, which a plain `rm` may not enter. If the host
+does not let you use `unshare`, leave that directory to the end of your
+session.
+
 ### Publishing the guest images
 
 The images are attached to the first release whose binary compiles in
