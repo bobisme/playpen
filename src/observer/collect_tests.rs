@@ -5917,6 +5917,10 @@ enum EndWrite {
     EndFailed(u64),
     /// The same, its capture short of what it asked to write.
     EndFailedShort(u64),
+    /// The same, its record saying one byte fewer than asked was captured
+    /// (`a2` = `a1` - 1) while the whole line, newline and all, is in its
+    /// bytes: only the `a2 == a1` check tells it (bn-1037).
+    EndFailedOneFewer(u64),
     /// The same, its capture faulted.
     EndFailedFault(u64),
     /// The same, refused by the permission check (no `R_PERMITTED`).
@@ -5950,7 +5954,8 @@ fn push_failed_end(src: &mut Fake, appended: u64, cap: usize, flags: u32) {
 /// [`an_end_line_is_a_count_and_nothing_else_is`].
 fn push_end_write(src: &mut Fake, w: EndWrite) {
     use EndWrite::{
-        Empty, End, EndFailed, EndFailedFault, EndFailedShort, EndRefused, Spend, SpendFailed,
+        Empty, End, EndFailed, EndFailedFault, EndFailedOneFewer, EndFailedShort, EndRefused,
+        Spend, SpendFailed,
     };
     let whole = crate::pass::broker_end_line(0).len();
     match w {
@@ -5994,6 +5999,24 @@ fn push_end_write(src: &mut Fake, w: EndWrite) {
             push_failed_end(src, n, len, R_PERMITTED);
         }
         EndFailedShort(n) => push_failed_end(src, n, whole - 1, R_PERMITTED),
+        EndFailedOneFewer(n) => {
+            let line = crate::pass::broker_end_line(n);
+            let len = u64::try_from(line.len()).unwrap_or(0);
+            let seq = src.issue(1);
+            let mut bytes = helper_record(
+                1,
+                seq,
+                77,
+                line.as_bytes(),
+                -i64::from(libc::ENOSPC),
+                len - 1,
+            );
+            let mut rec = SensorRecord::decode(&bytes).expect("decodes");
+            rec.flags |= R_PERMITTED;
+            rec.a1 = len;
+            bytes[..RECORD_LEN].copy_from_slice(&rec.encode());
+            src.ring.push_back(bytes);
+        }
         EndFailedFault(n) => {
             push_failed_end(src, n, whole, R_PERMITTED | R_CAP_FAULT);
         }
@@ -6001,24 +6024,14 @@ fn push_end_write(src: &mut Fake, w: EndWrite) {
     }
 }
 
-/// bn-3hvh (N5 of bn-3bdr's independent review of fix round 1, and the
-/// BLOCK of cr-2zqx73): only the broker's end line is its count, written
-/// or failed. A failed write of it (`ENOSPC` on a full filesystem), which
-/// the sensor captures whole, gives its appends as a written one does, so
-/// a run with no spend whose line found no room is complete. A write of
-/// zero bytes carries no count and is none, whatever else the run holds:
-/// with all appends unseen and a zero-byte write in place of the line
-/// (the reviewer's plant), the run has no count, `HELPER_COUNT_MISSING`,
-/// never clean. So is a failed end line not captured whole, or refused.
-/// And more spend lines than the end line gives is
-/// `HELPER_LINES_UNCOUNTED` of the difference.
-#[test]
-fn an_end_line_is_a_count_and_nothing_else_is() {
+/// The cases of [`an_end_line_is_a_count_and_nothing_else_is`].
+fn end_cases() -> Vec<EndCase> {
     use EndWrite::{
-        Empty, End, EndFailed, EndFailedFault, EndFailedShort, EndRefused, Spend, SpendFailed,
+        Empty, End, EndFailed, EndFailedFault, EndFailedOneFewer, EndFailedShort, EndRefused,
+        Spend, SpendFailed,
     };
     let missing = Some((gap::HELPER_COUNT_MISSING.0, 1));
-    let cases: Vec<EndCase> = vec![
+    vec![
         (
             "a failed spend and a failed end line of 0",
             vec![SpendFailed, EndFailed(0)],
@@ -6038,6 +6051,11 @@ fn an_end_line_is_a_count_and_nothing_else_is() {
         (
             "a failed end line captured short",
             vec![EndFailedShort(0)],
+            missing,
+        ),
+        (
+            "a failed end line whole in its record, which says one byte fewer",
+            vec![EndFailedOneFewer(0)],
             missing,
         ),
         (
@@ -6083,8 +6101,23 @@ fn an_end_line_is_a_count_and_nothing_else_is() {
             vec![Spend, EndFailed(1), Spend, Spend],
             Some((gap::HELPER_LINES_UNCOUNTED.0, 2)),
         ),
-    ];
-    for (what, writes, want) in cases {
+    ]
+}
+
+/// bn-3hvh (N5 of bn-3bdr's independent review of fix round 1, and the
+/// BLOCK of cr-2zqx73): only the broker's end line is its count, written
+/// or failed. A failed write of it (`ENOSPC` on a full filesystem), which
+/// the sensor captures whole, gives its appends as a written one does, so
+/// a run with no spend whose line found no room is complete. A write of
+/// zero bytes carries no count and is none, whatever else the run holds:
+/// with all appends unseen and a zero-byte write in place of the line
+/// (the reviewer's plant), the run has no count, `HELPER_COUNT_MISSING`,
+/// never clean. So is a failed end line not captured whole, or refused.
+/// And more spend lines than the end line gives is
+/// `HELPER_LINES_UNCOUNTED` of the difference.
+#[test]
+fn an_end_line_is_a_count_and_nothing_else_is() {
+    for (what, writes, want) in end_cases() {
         let dir = tmpdir("helper-end");
         let mut src = Fake::default();
         src.helper_entries.insert(1, HelperRead::Matched(3));
@@ -6112,6 +6145,20 @@ fn an_end_line_is_a_count_and_nothing_else_is() {
         assert_eq!(helper_gaps, want.into_iter().collect::<Vec<_>>(), "{what}");
         assert_eq!(close_of(&j).complete, want.is_none(), "{what}");
         assert_eq!(unreadable(&j), 0, "{what}");
+    }
+}
+
+/// bn-1037 (N4 of bn-3hvh's independent review): `failed_end_line` is
+/// public, so it asks for `R_PERMITTED` itself: a refused write of a
+/// whole end line is no count, whoever calls it.
+#[test]
+fn a_failed_end_line_the_kernel_refused_is_no_count() {
+    for (flags, want) in [(R_PERMITTED, Some(3)), (0, None)] {
+        let mut src = Fake::default();
+        push_failed_end(&mut src, 3, crate::pass::broker_end_line(3).len(), flags);
+        let bytes = src.ring.pop_back().expect("a record");
+        let rec = SensorRecord::decode(&bytes).expect("decodes");
+        assert_eq!(failed_end_line(&rec, &bytes), want, "flags {flags:#x}");
     }
 }
 

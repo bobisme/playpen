@@ -2519,8 +2519,9 @@ fn status_lines_name_runs_only_by_the_exact_id() {
     }
 }
 
-/// Each of the collector's gap reasons prints by its name, never by its
-/// number; one past the last prints by its number.
+/// The collector's first gap reasons print by these names, spelled out.
+/// That every reason defined has one, and that a code past the last
+/// prints by its number, is `every_gap_reason_defined_has_its_name`'s.
 #[test]
 fn each_collector_gap_prints_by_its_name() {
     use crate::observer::collect::gap;
@@ -2542,8 +2543,6 @@ fn each_collector_gap_prints_by_its_name() {
     for (g, name) in names {
         assert_eq!(Reason::Gap(Some(g.0)).to_string(), name, "gap {}", g.0);
     }
-    let next = gap::CLOSE_UNDRAINED.0 + 1;
-    assert_eq!(Reason::Gap(Some(next)).to_string(), format!("gap-{next}"));
 }
 
 /// An exec of a `#!` script gives one record for the script and one for
@@ -5176,6 +5175,72 @@ fn the_helper_gap_reasons_have_their_names() {
     ] {
         assert_eq!(Reason::Gap(Some(code)).to_string(), name, "{code}");
     }
+}
+
+/// bn-1037: every gap reason the code defines, the collector's (`gap` in
+/// collect.rs) and the journal's own, is named in a verdict's reasons by
+/// its constant's name, so none reads `gap-NN` as 29 (`FOWN_LOST`) did. The
+/// reasons are read from their definitions, not from a list kept here. A
+/// code past the last one defined prints by its number.
+#[test]
+fn every_gap_reason_defined_has_its_name() {
+    use crate::observer::collect::gap;
+    /// The `pub const NAME: TY = CTOR(CODE);` lines of `src`. Any other
+    /// constant of `TY` there fails the test: it would go unchecked.
+    fn defined(src: &str, ty: &str, ctor: &str) -> Vec<(String, u32)> {
+        let typed = format!(": {ty} =");
+        src.lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("pub const ") && l.contains(&typed))
+            .map(|l| {
+                let read = || {
+                    let (name, value) = l
+                        .strip_prefix("pub const ")?
+                        .split_once(&format!(": {ty} = {ctor}("))?;
+                    Some((name.to_owned(), value.strip_suffix(");")?.parse().ok()?))
+                };
+                read().unwrap_or_else(|| panic!("a definition not read: {l}"))
+            })
+            .collect()
+    }
+    let (_, own) = include_str!("journal.rs")
+        .split_once("\nimpl GapReason {\n")
+        .expect("the journal's reasons");
+    let (own, _) = own.split_once("\n}\n").expect("their end");
+    let mut reasons = defined(own, "Self", "Self");
+    // Not a reason: where the collector's begin.
+    reasons.retain(|(name, _)| name != "FIRST_COLLECTOR");
+    let (_, theirs) = include_str!("collect.rs")
+        .split_once("\npub mod gap {\n")
+        .expect("the collector's reasons");
+    let (theirs, _) = theirs.split_once("\n}\n").expect("their end");
+    reasons.extend(defined(theirs, "GapReason", "GapReason"));
+    // The definitions were found: one of each, by the constants themselves.
+    for (name, code) in [
+        ("ENOSPC", journal::GapReason::ENOSPC.0),
+        ("FOWN_LOST", gap::FOWN_LOST.0),
+    ] {
+        assert!(
+            reasons.contains(&(name.to_owned(), code)),
+            "{name} not among {reasons:?}"
+        );
+    }
+    let wrong: Vec<String> = reasons
+        .iter()
+        .filter_map(|(name, code)| {
+            let want = format!("gap-{}", name.to_lowercase().replace('_', "-"));
+            let got = Reason::Gap(Some(*code)).to_string();
+            (got != want).then(|| format!("{name} ({code}) reads {got}, not {want}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    let next = reasons
+        .iter()
+        .map(|(_, code)| code)
+        .max()
+        .expect("a reason")
+        + 1;
+    assert_eq!(Reason::Gap(Some(next)).to_string(), format!("gap-{next}"));
 }
 
 /// bn-3bdr: the broker's end line is no spend: it parses as

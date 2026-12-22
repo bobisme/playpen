@@ -1486,7 +1486,8 @@ fn channel_meaning(r: &SensorRecord) -> Meaning {
     }
 }
 
-/// The collector's gap reasons (16 to 28, and 30 to 33), by name.
+/// The collector's gap reasons ([`super::collect::gap`]), by name: each
+/// constant's, in lower case with dashes.
 const fn collector_gap_name(code: u32) -> Option<&'static str> {
     Some(match code {
         16 => "seq-hole",
@@ -1502,6 +1503,7 @@ const fn collector_gap_name(code: u32) -> Option<&'static str> {
         26 => "counter-read",
         27 => "misses-read",
         28 => "close-undrained",
+        29 => "fown-lost",
         30 => "helper-unseen",
         31 => "helper-unmatched",
         32 => "helper-appends-unseen",

@@ -186,7 +186,8 @@ pub const R_PERMITTED: u32 = 0x1000_0000;
 
 /// The appends of the broker's end line in a failed write of it (bn-3hvh).
 ///
-/// The write failed (`ret < 0`, as `ENOSPC` on a full filesystem) and its
+/// The kernel's permission check let the write through ([`R_PERMITTED`]),
+/// it failed (`ret < 0`, as `ENOSPC` on a full filesystem), and its
 /// record holds every byte it asked to write (`a2` = `a1`, at most
 /// [`HELPER_CAP`], read without a fault), as one end line. `None` for
 /// anything else.
@@ -194,7 +195,12 @@ pub const R_PERMITTED: u32 = 0x1000_0000;
 /// `r` is the `K_HELPER_WRITE` record and `b` its whole bytes.
 #[must_use]
 pub fn failed_end_line(r: &SensorRecord, b: &[u8]) -> Option<u64> {
-    if r.ret >= 0 || r.a1 == 0 || r.a2 != r.a1 || r.flags & R_CAP_FAULT != 0 {
+    if r.flags & R_PERMITTED == 0
+        || r.ret >= 0
+        || r.a1 == 0
+        || r.a2 != r.a1
+        || r.flags & R_CAP_FAULT != 0
+    {
         return None;
     }
     let n = usize::try_from(r.a1).ok().filter(|&n| n <= HELPER_CAP)?;
