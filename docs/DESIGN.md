@@ -1711,8 +1711,25 @@ the same `PassWatch`, so B and P agree on what stops the run. The first
 finding that stops the run is latched: from then on every spend is refused
 by B, even before P has stopped the command. A `watch` connection gets each
 finding with the new text, digest and state, so a client can act on it
-without another request. P's own `stop` reaches B first as a re-read, and
-then as a `stopping` event.
+without another request.
+
+**B never waits on a read to refuse (bn-111o).** One thread re-reads the
+pass, and it holds no lock while it does. P's `stop` sets the refusal first.
+A spend looks at that refusal last as it is handed to hallpass, under the
+lock the stop sets it under, so it is either in progress when the stop
+arrives or refused. With the refusal set, B asks that thread for a re-read,
+so that its finding comes before the `stopping` event, and waits 0.5 s for
+it at most. Before, `stop` made the re-read itself, behind the lock the
+periodic one held: with that one stalled, 28 spends were recorded in the 3 s
+after the edit P stopped the run for. A stalled re-read must also not leave
+B spending on what it last saw, and the stalled thread cannot say so. So
+each spend looks at the age of the last re-read that found the pass good,
+from its start, and past 7 s asks for another, or is refused (`pass-stale`).
+The 7 s allow for two re-reads in a row that take 2.5 s each. The clock is
+`CLOCK_BOOTTIME`, since the pass can be revoked while the host is suspended.
+This refusal is not latched: a filesystem that answers again, with the pass
+still good, lets spends go on. It has a code of its own because
+`pass-unreadable` means the rest of the run.
 
 **Replies mirror hallpass.** A client that already reads `hallpass
 --format json` reads the broker's replies with the same code. The batch has

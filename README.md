@@ -230,10 +230,16 @@ destinations and do not fail `--fail-on-drop`.
 If the supervisor is stopped directly or gets stuck, it cannot check the
 pass. After 5 seconds without a heartbeat, a watchdog inside the sandbox
 starts freezing its processes. When the supervisor resumes, it checks the
-deadline and re-reads the pass if due. Time spent in system suspend counts
-toward the deadline. Poll intervals, grace periods and watchdog actions
-depend on Linux scheduling the supervisor and the sandbox init. A signal
-request and the final process exit can occur at different times.
+deadline and re-reads the pass if due. A pass on a filesystem that stops
+answering (a hung network mount) gets the supervisor stuck this way: the
+processes stay frozen, and playpen does not exit, until the filesystem
+answers. `--profile hostile-preview` has no such watchdog: while its
+supervisor is stopped or stuck, the guest keeps its network until the
+approval's end, even if the pass is revoked meanwhile. Time spent in system
+suspend counts toward the deadline. Poll intervals, grace periods and
+watchdog actions depend on Linux scheduling the supervisor and the sandbox
+init. A signal request and the final process exit can occur at different
+times.
 
 For a headless job (no controlling terminal), send signals to the playpen PID
 or its process group. Playpen forwards them to the workload group. Redirecting

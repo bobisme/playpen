@@ -30,7 +30,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hallpass::{
@@ -108,6 +108,17 @@ pub const MAX_LOCK_TIMEOUT_MS: u64 = 60_000;
 
 /// Events a watch connection may have queued before it is dropped.
 const WATCH_QUEUE: usize = 64;
+
+/// How old the last re-read that found the pass good may be, from its
+/// start, for a spend to rely on it (bn-111o). Past it every spend is
+/// refused (`pass-stale`) until a re-read answers. Two re-reads in a row
+/// that take 2.5 s each stay within it.
+const STALE_AFTER: Duration = Duration::from_secs(7);
+const _: () = assert!(STALE_AFTER.as_secs() >= crate::pass::RECHECK_INTERVAL.as_secs() + 5);
+
+/// How long a `stop`, or a spend on a stale re-read, waits for a new
+/// re-read. One that answers takes milliseconds.
+const ANSWER_WAIT: Duration = Duration::from_millis(500);
 
 /// The socket's name in the broker's directory.
 const SOCKET_NAME: &str = "pass-broker.sock";
@@ -652,24 +663,22 @@ fn serve(
         broker: Arc::clone(broker),
         dir: watch.dir().clone(),
         shown,
-        watch: Mutex::new(watch),
+        start: watch.start_pass().clone(),
         status: Mutex::new(Status::default()),
+        turn: Condvar::new(),
         subscribers: Mutex::new(Vec::new()),
         counts: Counts::default(),
         active: AtomicUsize::new(0),
         recheck_ms: u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
     });
-    shared.recheck();
+    let mut watch = watch;
+    let first = Instant::now();
+    shared.recheck(&mut watch);
     {
         let shared = Arc::clone(&shared);
         if std::thread::Builder::new()
             .name("watch".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(interval);
-                    shared.recheck();
-                }
-            })
+            .spawn(move || watch_loop(&shared, &mut watch, first, interval))
             .is_err()
         {
             return 1;
@@ -711,7 +720,50 @@ fn serve(
     1
 }
 
-/// Reads P's `stop` lines; at end of file sends the stats and ends B.
+/// Re-reads the pass every `interval`, from the start of one re-read to
+/// the start of the next, and at once when one is asked for
+/// ([`Shared::re_read_now`]). Only this thread re-reads once B serves, so a
+/// re-read that stalls holds nothing another thread needs (bn-111o).
+fn watch_loop(shared: &Shared, watch: &mut PassWatch, first: Instant, interval: Duration) {
+    let mut next = first + interval;
+    loop {
+        let left = next.saturating_duration_since(Instant::now());
+        let asked = shared
+            .turn
+            .wait_timeout_while(lock(&shared.status), left, |s| s.asked == s.answered)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .asked;
+        next = Instant::now() + interval;
+        shared.recheck(watch);
+        lock(&shared.status).answered = asked;
+        shared.turn.notify_all();
+    }
+}
+
+/// Now, on the clock [`STALE_AFTER`] is measured by: `CLOCK_BOOTTIME`,
+/// which goes on while the host is suspended and while B is stopped.
+fn boot_time() -> Duration {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &raw mut t) };
+    Duration::new(
+        u64::try_from(t.tv_sec).unwrap_or(0),
+        u32::try_from(t.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Whether, at `now`, the last re-read that found the pass good began too
+/// long ago to spend on; so is none at all.
+fn stale(good: Option<Duration>, now: Duration) -> bool {
+    good.is_none_or(|g| now.saturating_sub(g) > STALE_AFTER)
+}
+
+/// Reads P's `stop` lines; at end of file sends the stats and ends B. It
+/// never reads the pass, so no stalled read delays it (bn-111o).
 fn control_loop(shared: &Arc<Shared>, control: &OwnedFd, stats: &OwnedFd) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 1024];
@@ -840,20 +892,34 @@ struct Status {
     /// The kind and digest of the last event sent, so a repeated finding is
     /// not sent again.
     last_event: Option<(&'static str, Option<Digest>)>,
-    /// Set once: every later spend is refused with it.
+    /// Set once: every later spend is refused with it. Only a `stopping`
+    /// not yet announced gives way, to what the re-read then finds.
     withdrawn: Option<Withdrawn>,
     /// P is stopping the command.
     stopping: bool,
+    /// The `stopping` event is out, or about to be.
+    announced: bool,
+    /// The last re-read's snapshot.
+    last: Arc<Snapshot>,
+    /// When the last re-read that found the pass good began ([`boot_time`]).
+    good: Option<Duration>,
+    /// Re-reads asked for, and the count the last finished one began at.
+    asked: u64,
+    answered: u64,
 }
 
 /// What every thread of B shares.
 struct Shared {
     broker: Arc<Broker>,
     dir: PassDir,
-    /// The pass as P verified it at start.
+    /// The pass's path, as P verified it.
     shown: PathBuf,
-    watch: Mutex<PassWatch>,
+    /// The pass as P verified it at start.
+    start: hallpass::Pass,
+    /// Held for moments only, never across a read of the pass.
     status: Mutex<Status>,
+    /// Told when `asked` or `answered` of `status` changes.
+    turn: Condvar,
     subscribers: Mutex<Vec<SyncSender<String>>>,
     counts: Counts,
     active: AtomicUsize,
@@ -867,6 +933,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// One read of the pass, as `pass` and every watch event give it.
+#[derive(Debug, Default)]
 struct Snapshot {
     digest: Option<Digest>,
     pass_id: Option<String>,
@@ -923,47 +990,57 @@ impl Shared {
     /// Re-reads the pass, judges it as P does, and sends an event for
     /// anything new. A finding that stops the run withdraws every later
     /// spend.
-    fn recheck(&self) {
-        // Held throughout, so the watcher and a `stop` from P judge one at
-        // a time and send their events in order.
-        let mut watch = lock(&self.watch);
+    fn recheck(&self, watch: &mut PassWatch) {
+        let began = boot_time();
         let now = OffsetDateTime::now_utc();
         let (snap, loaded) = self.read();
-        let (kind, message): (&'static str, Option<String>) = if let Some(why) = self.dir.moved() {
-            ("moved", Some(why))
-        } else if let Some(why) = self.broker.state.moved() {
-            ("state-moved", Some(why))
-        } else if let Some(loaded) = &loaded {
-            match watch.judge(&loaded.pass, loaded.digest, now) {
+        let snap = Arc::new(snap);
+        let gone = self
+            .dir
+            .moved()
+            .map(|why| ("moved", why))
+            .or_else(|| self.broker.state.moved().map(|why| ("state-moved", why)));
+        let (kind, message): (&'static str, Option<String>) = match (gone, &loaded) {
+            (Some((kind, why)), _) => (kind, Some(why)),
+            (None, Some(loaded)) => match watch.judge(&loaded.pass, loaded.digest, now) {
                 Recheck::Unchanged => ("pass", None),
                 Recheck::Edited(m) => ("pass", Some(m)),
                 Recheck::Stop(m) => match snap.state {
                     Some(s @ ("revoked" | "expired" | "not-yet-valid")) => (s, Some(m)),
                     _ => ("narrowed", Some(m)),
                 },
+            },
+            (None, None) => {
+                let msg = snap
+                    .error
+                    .as_ref()
+                    .and_then(|e| e["error"]["message"].as_str());
+                (
+                    "unreadable",
+                    Some(format!(
+                        "the pass can no longer be read ({})",
+                        msg.unwrap_or("unknown error")
+                    )),
+                )
             }
-        } else {
-            let msg = snap
-                .error
-                .as_ref()
-                .and_then(|e| e["error"]["message"].as_str());
-            (
-                "unreadable",
-                Some(format!(
-                    "the pass can no longer be read ({})",
-                    msg.unwrap_or("unknown error")
-                )),
-            )
         };
         let mut status = lock(&self.status);
         let first = status.last_event.is_none();
         status.digest = snap.digest;
+        status.last = Arc::clone(&snap);
+        if kind == "pass" {
+            status.good = Some(began);
+        }
         let key = (kind, snap.digest);
         if status.last_event == Some(key) {
             return;
         }
         status.last_event = Some(key);
-        if kind != "pass" && status.withdrawn.is_none() {
+        let open = status
+            .withdrawn
+            .as_ref()
+            .is_none_or(|w| w.code == "stopping" && !status.announced);
+        if kind != "pass" && open {
             status.withdrawn = Some(Withdrawn {
                 code: match kind {
                     "moved" => "pass-moved",
@@ -980,11 +1057,29 @@ impl Shared {
         }
     }
 
-    /// P is stopping the command: a fresh read first, so its finding comes
-    /// before the `stopping` event, then the event; spends end.
+    /// Has the watch thread re-read the pass now, and waits up to
+    /// [`ANSWER_WAIT`]: whether that re-read finished, its event sent.
+    fn re_read_now(&self) -> bool {
+        let want = {
+            let mut status = lock(&self.status);
+            status.asked += 1;
+            status.asked
+        };
+        self.turn.notify_all();
+        self.turn
+            .wait_timeout_while(lock(&self.status), ANSWER_WAIT, |s| s.answered < want)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .answered
+            >= want
+    }
+
+    /// P is stopping the command. Spends end first, before anything that
+    /// can wait (bn-111o). Then a re-read, so that when it answers its
+    /// finding comes before the `stopping` event; one that does not is not
+    /// waited for beyond [`ANSWER_WAIT`], and its finding comes after, if
+    /// it ever does.
     fn stopping(&self, reason: &str) {
-        self.recheck();
-        let (snap, _) = self.read();
         {
             let mut status = lock(&self.status);
             status.stopping = true;
@@ -995,6 +1090,12 @@ impl Shared {
                 });
             }
         }
+        self.re_read_now();
+        let snap = {
+            let mut status = lock(&self.status);
+            status.announced = true;
+            Arc::clone(&status.last)
+        };
         self.broadcast("stopping", &snap, Some(reason));
     }
 
@@ -1031,23 +1132,74 @@ impl Shared {
         v
     }
 
-    /// The reason every spend is refused, if one is.
-    fn withdrawn(&self) -> Option<Withdrawn> {
-        let latched = lock(&self.status).withdrawn.clone();
-        if latched.is_some() {
-            return latched;
-        }
-        if let Some(why) = self.dir.moved() {
-            return Some(Withdrawn {
-                code: "pass-moved",
-                message: why,
-            });
-        }
-        self.broker.state.moved().map(|why| Withdrawn {
-            code: "state-moved",
-            message: why,
-        })
+    /// What is latched, and whether the last good re-read is stale.
+    fn look(&self) -> (Option<Withdrawn>, bool) {
+        let status = lock(&self.status);
+        (status.withdrawn.clone(), stale(status.good, boot_time()))
     }
+
+    /// The handover of a spend to hallpass: the handle to spend with, or
+    /// why not. Every spend goes through here, once its request is ready,
+    /// and calls hallpass next.
+    ///
+    /// The look is under the lock [`Shared::stopping`] sets its refusal
+    /// under, so each spend is either handed over before the stop, and then
+    /// in progress when it arrives, or refused; whatever stalled or took
+    /// its time since [`Shared::withdrawn`] (review of 21fa7bef). The lock
+    /// is not held while hallpass spends: the stop would wait for that.
+    fn hand_over(&self, timeout: Duration) -> Result<Hallpass, Withdrawn> {
+        let pass = hallpass_for(self, timeout);
+        judge(self.look()).map_or(Ok(pass), Err)
+    }
+
+    /// The reason every spend is refused, if one is.
+    ///
+    /// A spend never relies on a re-read older than [`STALE_AFTER`]: it
+    /// asks for a new one, and is refused when that does not answer at
+    /// once. No other thread has to act for that, and nothing is latched:
+    /// once a re-read finds the pass good, spends go on (bn-111o).
+    fn withdrawn(&self) -> Option<Withdrawn> {
+        refusal(
+            || self.look(),
+            || self.re_read_now(),
+            || {
+                let of = |code| move |message| Withdrawn { code, message };
+                self.dir
+                    .moved()
+                    .map(of("pass-moved"))
+                    .or_else(|| self.broker.state.moved().map(of("state-moved")))
+            },
+        )
+    }
+}
+
+/// [`Shared::withdrawn`], from `look` (what is latched, and whether the last
+/// good re-read is stale), `re_read` and `moved`. `moved` reads the
+/// filesystem and so can stall: `look` comes first, to refuse without it.
+fn refusal(
+    look: impl Fn() -> (Option<Withdrawn>, bool),
+    re_read: impl FnOnce() -> bool,
+    moved: impl FnOnce() -> Option<Withdrawn>,
+) -> Option<Withdrawn> {
+    let mut first = look();
+    if first.0.is_none() && first.1 {
+        re_read();
+        first = look();
+    }
+    judge(first).or_else(moved)
+}
+
+/// The refusal for a [`Shared::look`], if any.
+fn judge((latched, old): (Option<Withdrawn>, bool)) -> Option<Withdrawn> {
+    latched.or_else(|| {
+        old.then(|| Withdrawn {
+            code: "pass-stale",
+            message: format!(
+                "the last re-read that found the pass good began more than {} s ago, so the pass may have been revoked since; spends are refused until a new one finds it good",
+                STALE_AFTER.as_secs()
+            ),
+        })
+    })
 }
 
 fn scrub(v: &mut Value, pairs: &[(String, String)]) {
@@ -1180,18 +1332,26 @@ fn connection(shared: &Arc<Shared>, stream: UnixStream) {
 fn read_on(reader: &mut BufReader<UnixStream>) {
     let end = Instant::now() + READ_ON_FOR;
     let mut left = READ_ON_BYTES;
+    let mut chunk = vec![0u8; reader.capacity()];
     while left > 0 {
         let wait = end.saturating_duration_since(Instant::now());
         if wait.is_zero() || reader.get_ref().set_read_timeout(Some(wait)).is_err() {
             return;
         }
-        let (n, line_ended) = match reader.fill_buf() {
-            Ok([]) => return,
-            Ok(b) => (b.len(), b.contains(&b'\n')),
+        let most = left.min(chunk.len());
+        // What the reader holds, then the socket itself: a fill of the
+        // reader's buffer could pass the limit.
+        let got = if reader.buffer().is_empty() {
+            reader.get_mut().read(&mut chunk[..most])
+        } else {
+            reader.read(&mut chunk[..most])
+        };
+        let (n, line_ended) = match got {
+            Ok(0) => return,
+            Ok(n) => (n, chunk[..n].contains(&b'\n')),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         };
-        reader.consume(n);
         if line_ended && reader.get_ref().set_nonblocking(true).is_err() {
             return;
         }
@@ -1939,7 +2099,11 @@ fn block_spend(shared: &Shared, r: &BlockSpend) -> Value {
     request.digest = digest;
     request.note.clone_from(&r.note);
     request.dry_run = r.dry_run;
-    match hallpass_for(shared, timeout).spend(&request) {
+    let pass = match shared.hand_over(timeout) {
+        Ok(p) => p,
+        Err(w) => return withdrawn_reply(shared, OP, &w),
+    };
+    match pass.spend(&request) {
         Ok(outcome) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
         Err(e) => error_json(OP, &e),
     }
@@ -2016,7 +2180,11 @@ fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
     request.caller_ref.clone_from(&r.caller_ref);
     request.require_new_ref = r.require_new_ref;
     request.dry_run = r.dry_run;
-    match hallpass_for(shared, timeout).spend(&request) {
+    let pass = match shared.hand_over(timeout) {
+        Ok(p) => p,
+        Err(w) => return withdrawn_reply(shared, OP, &w),
+    };
+    match pass.spend(&request) {
         Ok(outcome) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
         Err(e) => error_json(OP, &e),
     }
@@ -2070,7 +2238,11 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
     if let Some(refused) = observed_refusal(shared, OP, bound, &lists) {
         return refused;
     }
-    let outcome = match hallpass_for(shared, timeout).spend_batch(&units) {
+    let pass = match shared.hand_over(timeout) {
+        Ok(p) => p,
+        Err(w) => return withdrawn_reply(shared, OP, &w),
+    };
+    let outcome = match pass.spend_batch(&units) {
         Ok(o) => o,
         Err(e) => return error_json(OP, &e),
     };
@@ -2136,7 +2308,7 @@ fn observed_refusal(
             ),
         );
     }
-    let start = lock(&shared.watch).start_pass().clone();
+    let start = &shared.start;
     let now = OffsetDateTime::now_utc();
     for targets in debits {
         if targets.is_empty() && start.require_target {
@@ -2606,6 +2778,64 @@ mod tests {
         drop(reader);
         let got = client.read(&mut [0u8; 16]).map_err(|e| e.kind());
         assert_eq!(got, Ok(0));
+    }
+
+    /// bn-111o: the age that refuses, at its edges.
+    #[test]
+    fn a_re_read_is_stale_past_seven_seconds_and_when_there_is_none() {
+        let at = Duration::from_millis;
+        assert!(!stale(Some(at(1000)), at(1000)));
+        assert!(!stale(Some(at(1000)), at(8000)));
+        assert!(stale(Some(at(1000)), at(8001)));
+        assert!(stale(None, at(0)));
+        assert!(boot_time() > Duration::ZERO);
+    }
+
+    /// bn-111o: a spend refused already does not look at the directories,
+    /// whose check can stall; a stale re-read is asked for again once.
+    #[test]
+    fn a_refused_spend_does_not_check_the_directories() {
+        let code = |w: Option<Withdrawn>| w.map(|w| w.code);
+        let stop = || Withdrawn {
+            code: "stopping",
+            message: String::new(),
+        };
+        let got = refusal(|| (Some(stop()), false), || true, || panic!("looked"));
+        assert_eq!(code(got), Some("stopping"));
+        let got = refusal(|| (None, true), || false, || panic!("looked"));
+        assert_eq!(code(got), Some("pass-stale"));
+        let old = std::cell::Cell::new(true);
+        let re_read = || {
+            old.set(false);
+            true
+        };
+        assert_eq!(refusal(|| (None, old.get()), re_read, || None), None);
+    }
+
+    /// All of the limit is read, and not one byte past it.
+    #[test]
+    fn a_line_too_long_is_read_to_the_limit_exactly() {
+        use std::io::Write as _;
+        let (mut client, ours) = UnixStream::pair().unwrap_or_else(|e| panic!("{e}"));
+        let sender = std::thread::spawn(move || {
+            client
+                .write_all(&vec![b'x'; READ_ON_BYTES + 100])
+                .unwrap_or_else(|e| panic!("{e}"));
+        });
+        let mut reader = BufReader::with_capacity(64 * 1024, ours);
+        // Some is in the reader's buffer already, as after a refused line.
+        assert!(reader.fill_buf().is_ok_and(|b| !b.is_empty()));
+        read_on(&mut reader);
+        reader
+            .get_ref()
+            .set_read_timeout(None)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut rest = Vec::new();
+        reader
+            .read_to_end(&mut rest)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(rest.len(), 100);
+        assert!(sender.join().is_ok());
     }
 
     #[test]

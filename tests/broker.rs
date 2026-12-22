@@ -522,7 +522,8 @@ r = ask(f, {"op": "hello"}); r["tag"] = "still"; say(r)
 }
 
 /// bn-1s6n: after a line that is too long the client gets the refusal and
-/// then an end of file, each time; before, it could be a reset. A
+/// then an end of file, each time; before, it could be a reset. That holds
+/// for a line that ends anywhere in the 1 MiB read on, its last byte too. A
 /// client that does not end the line is cut off all the same, soon and
 /// after little more, whether it sends fast or slowly.
 #[test]
@@ -531,15 +532,15 @@ fn a_line_too_long_ends_in_an_end_of_file_and_holds_no_connection() {
     let fx = Fixture::new("too-long", 10);
     let body = r#"
 ends = {}
-for i in range(100):
+for past in [200000] * 100 + [1040000] * 40 + [1 << 20] * 40:
     c, f = conn()
-    end = ""
+    end = "%d " % past
     try:
         # More past the limit than the broker's buffer holds, so that
         # some is unread when it refuses the line.
-        c.sendall(b"x" * ((1 << 20) + 200000) + b"\n")
+        c.sendall(b"x" * ((1 << 20) + past - 1) + b"\n")
     except OSError as e:
-        end = type(e).__name__ + " "
+        end += type(e).__name__ + " "
     end += json.loads(f.readline())["error"]["code"]
     try:
         end += " " + repr(f.readline())
@@ -566,7 +567,14 @@ for tag, chunk, pause in [("fast", b"x" * 65536, 0), ("slow", b"x", 0.05)]:
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     let r = lines(&out);
     let ends = &by_tag(&r, "ends")["ends"];
-    assert_eq!(ends, &serde_json::json!({"line-too-long ''": 100}));
+    assert_eq!(
+        ends,
+        &serde_json::json!({
+            "200000 line-too-long ''": 100,
+            "1040000 line-too-long ''": 40,
+            "1048576 line-too-long ''": 40,
+        })
+    );
     for tag in ["fast", "slow"] {
         let v = by_tag(&r, tag);
         assert_eq!(v["code"], "line-too-long", "{v}");

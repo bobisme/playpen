@@ -1602,11 +1602,19 @@ A refusal that the broker makes itself (not hallpass) has `"source":
 | `revoked`, `expired`, `not-yet-valid` | a re-read found the pass so; for the rest of the run |
 | `narrowed` | a re-read found a destination in use removed or changed, or another edit that stops the run (4.1); for the rest of the run |
 | `pass-unreadable` | a re-read could not read or validate the pass; for the rest of the run |
+| `pass-stale` | the last re-read that found the pass good began more than 7 s ago (a filesystem that stopped answering). The broker first asks for a new one and waits 0.5 s for it; if the 7 s pass only while it prepares the spend, it refuses without asking, and the next spend asks. Until a new re-read finds the pass good, after which spends go on |
 | `pass-moved` | the pass's path no longer leads to the directory playpen opened |
 | `state-moved` | the state directory's path no longer leads to the directory playpen opened |
-| `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop`, a failed private terminal); under `--profile observed-native` also when the observer service ends the run. Not for `--on-drop stop` stopping a run whose drop counters can no longer be read: that run ends without one |
+| `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop` at a drop or when the drop counters can no longer be read, a failed private terminal); under `--profile observed-native` also when the observer service ends the run. |
 | `ledger-line-too-long` | under `--profile observed-native` only: the ledger line hallpass would write for the request could be longer than `limits.max_ledger_line_bytes` (4096), the most of a write the observer reads whole; nothing was recorded |
 | `outside-start-pass` | under `--profile observed-native` only: the pass as playpen verified it at the start does not allow a target of the request (or requires a target the request lacks), although the pass as it is now may; nothing was recorded |
+
+The list can grow without a new protocol version. A client goes by
+`result`: `refused` means nothing was recorded, whatever the code. It must
+treat a code it does not know as a refusal, and a `result` it does not know
+as not allowed. A code is for telling the user why, and for choosing whether
+to ask again: a code marked "for the rest of the run" never gives way to an
+allowed spend.
 
 Under `--profile observed-native` the broker is the run's registered helper
 (bn-285i; plan §14.29). The observer judges each of its ledger writes from
@@ -1642,6 +1650,18 @@ Between two re-reads, hallpass still reads the pass again under its lock on
 every spend. So a revoked or expired pass is refused at once, with the code
 of hallpass.
 
+The 7 s of `pass-stale` run from the start of a re-read, on
+`CLOCK_BOOTTIME`: they go on while the host is suspended, and while the
+broker or playpen is stopped (SIGSTOP). A broker that wakes with an older
+re-read makes a new one before it takes a spend.
+
+Once playpen is stopping the command, the broker refuses every spend it has
+not yet given to hallpass, whether or not its re-reads answer. One that
+hallpass already has cannot be called back: it is decided by the pass as
+hallpass reads it, and may still be recorded, up to the broker's end. Its
+reply says so as any other. A `spend-batch` is one ledger line, so it is
+recorded whole or not at all.
+
 **Operations.**
 
 - `hello` (no fields). Reply: `protocol` (`pass-broker-v1`),
@@ -1658,9 +1678,10 @@ of hallpass.
   `window` (as `hallpass status`: `state`, `valid_from`, `valid_until`,
   `seconds_remaining`, `seconds_until_open`, `seconds_since_end`,
   `revoked_reason`), `withdrawn` (null, or the broker's refusal `{"code",
-  "message"}` that every spend now gets), `stopping` (bool) and `error`
-  (null). When the pass cannot be read, `result` is `error`, `error` is the
-  hallpass error, and `text`, `digest`, `state` and `window` are null.
+  "message"}` that every spend now gets; `pass-stale` can give way to
+  null), `stopping` (bool) and `error` (null). When the pass cannot be read,
+  `result` is `error`, `error` is the hallpass error, and `text`, `digest`,
+  `state` and `window` are null.
 - `watch` (no fields). The first reply is a `pass` reply with `"command":
   "watch"` and `"event": "current"`. After it, the connection carries only
   events, one JSON line each. The broker ignores what the client sends.
@@ -1678,7 +1699,12 @@ of hallpass.
   - `state-moved`: the state directory's path no longer leads to the
     directory playpen opened;
   - `stopping`: playpen is stopping the command; `message` says why. When
-    a re-read of the pass is the cause, its event comes first.
+    a re-read of the pass is the cause, the broker's own event for it comes
+    first if its re-read answers within 0.5 s. If not, `stopping` comes
+    first, with the last snapshot the broker has, and the other event
+    follows if the re-read answers before the broker ends. (Up to 0.2.1,
+    `stopping` waited for the re-read however long it took, and the broker
+    took spends meanwhile.)
 
   The broker sends an event once for each finding and digest. A watcher
   that does not read is dropped after 64 queued events. The stream ends
