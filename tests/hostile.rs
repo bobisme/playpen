@@ -34,6 +34,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+#[allow(
+    dead_code,
+    reason = "shared with tests/pass_stuck.rs, which stalls a pass's reads"
+)]
+mod fuse_pass;
+
 const BIN: &str = env!("CARGO_BIN_EXE_playpen");
 /// The address the wrapper maps to the host's loopback.
 const HOST: &str = "198.51.100.1";
@@ -257,6 +263,8 @@ fn a_default_build_refuses_every_plant() {
         "no-netns-link",
         "fail-signalfd",
         "stall-supervisor",
+        "private-mount",
+        "private-run-file",
         "mount-export",
         "uncapped-channel",
         "uncapped-total",
@@ -1818,4 +1826,207 @@ fn a_cut_whose_nft_floods_its_output_does_not_block_the_run() {
         "status=none",
     ];
     assert_eq!(running(&dd), 0, "the helper's dd is left");
+}
+
+/// bn-ydp6: a mount on the host that has stopped answering, of no concern
+/// of the run's, neither holds the run's end up nor changes its result: it
+/// is named, and the exit status is the command's.
+#[test]
+fn a_hung_mount_on_the_host_does_not_hold_up_the_end_of_a_run_and_is_named() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let dir = scratch("hung-mount");
+    let hung = dir.join("hung");
+    std::fs::write(&hung, "").expect("write");
+    let fuse = fuse_pass::FusePass::mount(&hung, "x");
+    let r = dir.join("r.json");
+    let mut child = playpen(
+        &dir,
+        &[
+            "--experimental-hostile-preview",
+            "--allow",
+            "198.51.100.7:80/tcp",
+            "--report",
+            r.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            "raise SystemExit(7)",
+        ],
+        None,
+    )
+    .stderr(std::fs::File::create(dir.join("err")).expect("err"))
+    .spawn()
+    .expect("playpen");
+    fuse.playpen(child.id());
+    fuse.silence();
+    let until = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(s) = child.try_wait().expect("wait") {
+            break Some(s);
+        }
+        if Instant::now() > until {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let held = fuse.held();
+    if status.is_none() {
+        fuse.end();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let status = status.expect("playpen had not ended the run");
+    let err = std::fs::read_to_string(dir.join("err")).unwrap_or_default();
+    println!("OBS hung-mount: {held} stats held; {err}");
+    assert!(held > 0, "nothing asked for the hung mount: {err}");
+    let r = report(&r);
+    assert_eq!(status.code(), Some(7), "{err}");
+    assert_cleaned(&r);
+    assert_eq!(r["outcome"], "ran", "{err}");
+    let notices = r["hostile"]["teardown"]["notices"].to_string();
+    let named = format!("{} (the host's mounts): no answer in", hung.display());
+    assert!(
+        notices.contains(&named) && err.contains(&named),
+        "{notices}\n{err}"
+    );
+}
+
+/// bn-ydp6: a mount of the guest's output made in the run's own mount
+/// namespace, which no table of the host's shows, is found once the
+/// supervisor has ended, and the run is reported not cleaned.
+#[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
+fn a_mount_of_the_output_in_the_runs_own_namespace_is_a_problem() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let dir = scratch("own-mount");
+    let r = dir.join("r.json");
+    let out = playpen(
+        &dir,
+        &[
+            "--experimental-hostile-preview",
+            "--allow",
+            "198.51.100.7:80/tcp",
+            "--report",
+            r.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            "print('ran')",
+        ],
+        Some("mount-export"),
+    )
+    .output()
+    .expect("playpen");
+    assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+    let r = report(&r);
+    let t = &r["hostile"]["teardown"];
+    let problems = t["problems"].to_string();
+    assert!(
+        problems.contains("of the run's own mounts name the run's directories"),
+        "{t}"
+    );
+    assert_eq!(t["host_mounts_naming_run"], 0, "{t}");
+}
+
+/// A whole run with `plant`, which makes a mount at `private/self` of the
+/// working directory, below a directory that this user may not enter: that
+/// mount's point, playpen's output and the report.
+fn run_with_private_mount(plant: &str) -> (PathBuf, std::process::Output, Value) {
+    let dir = scratch(plant);
+    let r = dir.join("r.json");
+    let out = playpen(
+        &dir,
+        &[
+            "--experimental-hostile-preview",
+            "--allow",
+            "198.51.100.7:80/tcp",
+            "--report",
+            r.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            "raise SystemExit(7)",
+        ],
+        Some(plant),
+    )
+    .output()
+    .expect("playpen");
+    let private = dir.join("private");
+    let mode = std::fs::metadata(&private).map(|m| m.permissions().mode() & 0o777);
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let dev = |p: &Path| std::os::unix::fs::MetadataExt::dev(&std::fs::metadata(p).expect("stat"));
+    assert_eq!(mode.ok(), Some(0), "the plant did not run");
+    assert_eq!(
+        dev(&dir),
+        dev(&cache_home()),
+        "the run's files are on another filesystem: the case tests nothing"
+    );
+    let r = report(&r);
+    println!("OBS {plant}: {}", r["hostile"]["teardown"]);
+    (private.join("self"), out, r)
+}
+
+/// bn-ydp6: a mount of the run's own filesystem that no `stat` reaches, a
+/// directory bound onto itself below one that this user may not enter, as
+/// dockerd makes them: the run passes, is clean, and the report has the
+/// notice. The mount is made in the run's own namespace, since one in the
+/// host's needs root; the teardown looks at both alike.
+#[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
+fn a_mount_of_the_runs_filesystem_that_no_stat_reaches_does_not_fail_the_run() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let (at, out, r) = run_with_private_mount("private-mount");
+    assert_eq!(out.status.code(), Some(7), "{}", show(&out));
+    assert_cleaned(&r);
+    assert_eq!(r["outcome"], "ran", "{r}");
+    let notices = r["hostile"]["teardown"]["notices"].to_string();
+    let named = format!("{} (the run's own mounts): Permission denied", at.display());
+    assert!(
+        notices.contains(&named)
+            && notices.contains("by its entry in mountinfo is not one of them: "),
+        "{notices}"
+    );
+    assert!(show(&out).contains(&named), "{}", show(&out));
+}
+
+/// bn-ydp6: the same with a file of the run's that is not in its output, the
+/// VMM's config: the run fails and names the mount, and no notice calls it
+/// harmless.
+#[test]
+#[cfg_attr(
+    not(feature = "test-plants"),
+    ignore = "needs a build with --features test-plants"
+)]
+fn a_mount_of_a_run_file_that_no_stat_reaches_fails_the_run() {
+    if !images_or_skip() {
+        return;
+    }
+    let _one = lock();
+    let (at, out, r) = run_with_private_mount("private-run-file");
+    assert_eq!(out.status.code(), Some(1), "{}", show(&out));
+    let t = &r["hostile"]["teardown"];
+    let (problems, notices) = (t["problems"].to_string(), t["notices"].to_string());
+    let at = at.display().to_string();
+    assert!(
+        problems.contains("1 of the run's own mounts name the run's directories: ")
+            && problems.contains(&at),
+        "{t}"
+    );
+    assert!(!notices.contains(&at), "{t}");
+    assert_eq!(t["host_mounts_naming_run"], 0, "{t}");
 }

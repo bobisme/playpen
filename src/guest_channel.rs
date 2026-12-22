@@ -83,8 +83,7 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1607,97 +1606,19 @@ fn parse_export_header(line: &[u8]) -> Option<(usize, Claim)> {
 
 /// The lines of process `pid`'s mount table that name `out` or anything in it.
 ///
-/// [`mounts_naming_in`] finds them in `/proc/PID/mountinfo`, through
-/// `/proc/PID/root`. The receiver writes exports there and nothing
-/// should ever mount them.
+/// The receiver writes exports there and nothing should ever mount them.
+/// For the receiver's own tests: it waits for each mount without a bound; a
+/// run's teardown uses [`crate::mount_scan::scan`].
 ///
 /// # Errors
-/// As [`mounts_naming_in`].
+/// As [`crate::mount_scan::naming_unbounded`].
 pub fn mounts_naming(pid: u32, out: &Path) -> Result<Vec<String>, String> {
-    mounts_naming_in(
+    let table = crate::mount_scan::Table::open(
+        "the process's mounts",
         Path::new(&format!("/proc/{pid}/mountinfo")),
         Path::new(&format!("/proc/{pid}/root")),
-        &[out],
-    )
-}
-
-/// The lines of the mount table `table`, seen from `root` (a process's
-/// `/proc/PID/root`), that name any of `dirs` or anything in them.
-///
-/// That is a mount point at or below one of `dirs` (its canonical path,
-/// against the point with mountinfo's `\NNN` escapes undone), or a
-/// mount whose root is one of `dirs` or a file or directory below it (a
-/// bind mount of it, mounted anywhere), compared by device and inode with
-/// what is mounted at the point through `root`.
-///
-/// # Errors
-/// When the table, or one of `dirs` or anything in it, cannot be read:
-/// the check did not run.
-pub fn mounts_naming_in(table: &Path, root: &Path, dirs: &[&Path]) -> Result<Vec<String>, String> {
-    let text =
-        fs::read_to_string(table).map_err(|e| format!("cannot read {}: {e}", table.display()))?;
-    let mut ids = BTreeSet::new();
-    let mut todo: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
-    while let Some(p) = todo.pop() {
-        let m = fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-        ids.insert((m.dev(), m.ino()));
-        if m.is_dir() {
-            for e in fs::read_dir(&p).map_err(|e| format!("{}: {e}", p.display()))? {
-                todo.push(e.map_err(|e| e.to_string())?.path());
-            }
-        }
-    }
-    let canonical: Vec<PathBuf> = dirs
-        .iter()
-        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf()))
-        .collect();
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let Some(point) = line.split(' ').nth(4).map(unescape_mount) else {
-            continue;
-        };
-        let point = PathBuf::from(std::ffi::OsStr::from_bytes(&point));
-        if canonical
-            .iter()
-            .zip(dirs)
-            .any(|(c, d)| point.starts_with(c) || point.starts_with(d))
-        {
-            found.push(line.to_owned());
-            continue;
-        }
-        let inside = root.join(point.strip_prefix("/").unwrap_or(&point));
-        let st = nix::sys::stat::fstatat(
-            nix::fcntl::AT_FDCWD,
-            &inside,
-            nix::fcntl::AtFlags::AT_NO_AUTOMOUNT,
-        );
-        if let Ok(st) = st
-            && ids.contains(&(st.st_dev, st.st_ino))
-        {
-            found.push(line.to_owned());
-        }
-    }
-    Ok(found)
-}
-
-/// A mountinfo field with its `\NNN` octal escapes undone.
-fn unescape_mount(field: &str) -> Vec<u8> {
-    let b = field.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\'
-            && i + 3 < b.len()
-            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
-        {
-            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    out
+    )?;
+    crate::mount_scan::naming_unbounded(table, &[out])
 }
 
 #[cfg(test)]
@@ -2577,11 +2498,5 @@ mod tests {
                 "{bad:?}: {failures:?}"
             );
         }
-    }
-
-    #[test]
-    fn mount_fields_are_unescaped() {
-        assert_eq!(unescape_mount(r"/a\040b\134c\011"), b"/a b\\c\t");
-        assert_eq!(unescape_mount(r"/end\04"), b"/end\\04");
     }
 }

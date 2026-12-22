@@ -1772,6 +1772,32 @@ The commands below are those of the hidden `playpen hostile` group.
 `playpen doctor`'s `hostile: /dev/kvm access` line says which VMM identity
 a run would get on this host.
 
+### When a run ends: problems and notices
+
+After the guest is gone, playpen checks that the run left nothing behind,
+and that nothing on the host has mounted the run's files.
+
+- **A problem** means that something was left, or that playpen could not
+  tell. The run fails with "the run was not cleaned up" and exit status 1,
+  whatever the command's own status, and `hostile.teardown.problems` in the
+  report names it.
+- **A notice** means that playpen could not look at a mount, one that has
+  stopped answering or that you may not enter, and that it is not a mount
+  of one of the run's files or directories. It does not change the run's
+  result or exit status. stderr and `hostile.teardown.notices` name the
+  mount. A hung
+  network mount is the usual cause; it adds at most 6.5 s to the end of the
+  run. When the mount is of a directory that the run's files are in, the
+  notice says that they can be seen through it, as they can through the
+  filesystem's own mount.
+
+For a mount of the filesystem that holds the run's files, by default the one
+with `~/.cache`, playpen can tell this only on ext4, btrfs, overlay and
+tmpfs. On any other filesystem, xfs for one, such a mount is a problem and
+the run fails: dockerd's own mounts under `/var/lib/docker` can be of that
+kind, when they are on the same filesystem as the run's files.
+docs/spec.md, "The hostile preview", has the exact rules.
+
 ### Publishing the guest images
 
 The images are attached to the first release whose binary compiles in

@@ -1968,11 +1968,59 @@ must have found the VMM while it ran), no process holds the run's network
 namespace, pasta is gone, the TAP, the vsock directory and both leaves
 are gone, no host mount names the run's directories (a mount point in
 them, with mountinfo's escapes undone, or a bind of anything in them
-mounted anywhere, matched by device and inode), and the images are
+mounted anywhere, matched by device and inode), nor does a mount of the
+run's own namespace, and the images are
 unchanged. A scan that cannot run (`/proc` or the mount table unreadable,
 the run's network namespace not learned) is a problem, never a count of
 0. Any problem is named in `hostile.teardown.problems`, and the
 run fails with "the run was not cleaned up".
+
+A mount that has stopped answering does not hold the teardown up
+(bn-ydp6). playpen looks at each mount in a child process it can leave, and
+says one of two things of a mount it could not look at:
+
+- **A problem** (`hostile.teardown.problems`): it is a mount of one of the
+  run's files or directories, or may be, and playpen could not tell. The run
+  fails with "the run was not cleaned up".
+- **A notice** (`hostile.teardown.notices`, left out when empty, and
+  stderr): it is not a mount of one of them. It does not change the run's
+  result or exit status, which other checks may.
+
+First come the mounts of the filesystems that hold the run's files, 3 s
+each. When one does not answer, its `stat` fails or another mount covers it,
+the path that mountinfo gives within the filesystem (its fourth field)
+decides. At or below one of the run's directories (the run's own, and the
+output's, in it or at `--artifacts`), the mount names the run, which is a
+problem as any such mount is. Anywhere else it is a notice, when each of the
+run's files on that filesystem has one link. It is a problem when one has
+more, when what the mount shows was deleted, when the place of any of the
+run's directories on that filesystem is not known, and always when the
+filesystem is not ext4, btrfs, overlay or tmpfs: only on those four was the
+field shown to agree with `stat`.
+
+A mount of a directory above one of the run's is a notice too, and says that
+the run's files can be seen through it. The check is for mounts made of the
+run's own files or directories. One above them does not name them, and there
+is always one: the mount of the filesystem they were made on. One that can
+be looked at is no match and is not mentioned.
+
+Then come the mounts of other filesystems, 1 s each. None can be a mount of a
+file of the run's, so one that does not answer or whose `stat` fails is a
+notice.
+
+After 3 mounts that did not answer, or 6 s in all, the rest are not looked
+at, and are judged as above, by their filesystem and fourth field. So is one
+still waited for at the 6 s, as when playpen was stopped (SIGSTOP) meanwhile:
+it is said to have had no time, not to have been slow. The whole takes at
+most 6.5 s. The last 0.5 s is for judging, which waits for nothing, and for
+the killed children to end; one that does not is left and named. A child left
+so ends when the mount that holds it answers or goes. Until then the run's
+cgroup scope stays (`playpen-*.scope`, with its `sup` leaf). The child has
+only the two root directories it looked from open, which do not keep the
+run's mount namespace, nor does it keep the caller's working directory or
+hold up later runs. A line of a mount table that cannot be read is a problem.
+If the run's own files, the report or the artifacts are on a
+filesystem that stopped answering, playpen still waits for it.
 
 **Report.** The host's measurements and the guest's claims are kept
 apart (bn-1sn2). Host sensors see the VMM, the receiver, the forward gate
@@ -3234,7 +3282,12 @@ Not part of the stable interface, hidden from `--help`:
   (each reported not cleaned), and `fail-signalfd` makes the signalfd for
   the stop signals with the descriptor limit lowered so the call fails
   (refused before anything starts, and cleaned), and `stall-supervisor`
-  makes the supervisor stage stop answering at the cut. The qualify rows'
+  makes the supervisor stage stop answering at the cut. `private-mount`
+  binds `private/self` of the working directory onto itself, in the run's
+  mount namespace, and gives `private` mode 0 (a notice; the run passes);
+  `private-run-file` binds the VMM's config, a file of the run's, there
+  instead (reported not cleaned).
+  The qualify rows'
   plants (bn-3ngg) remove a defence: `mount-export` bind-mounts the
   guest's output in the run's mount
   namespace, `uncapped-channel` lifts the channel's connection caps,
@@ -3247,8 +3300,8 @@ Not part of the stable interface, hidden from `--help`:
   inherited value can neither weaken a real run nor leave anything behind,
   and `packaging/build-release.sh` checks that its build does. In a test
   build the four that remove a defence record a planted fault, so such a
-  run fails, and the other eight fail a run only when their effect
-  occurs; those four are refused unless every grant lies in
+  run fails, `private-mount` fails none, and the other nine fail a run only
+  when their effect occurs; those four are refused unless every grant lies in
   198.51.100.0/24 (TEST-NET-2). The `qualify` rows build their planted
   cases' playpen with the feature, from the revision they qualify. No build
   has a plant that skips the cut or the approval's end: a test build is a

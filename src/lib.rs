@@ -22,6 +22,7 @@
 mod say;
 
 pub mod approval;
+pub mod bounded;
 pub mod broker;
 pub mod capture;
 pub mod cgroup;
@@ -50,6 +51,7 @@ pub mod identity;
 pub mod kvm_access;
 pub mod landlock;
 pub mod live_drops;
+pub mod mount_scan;
 pub mod netlink;
 mod nft_readback;
 pub mod observed;

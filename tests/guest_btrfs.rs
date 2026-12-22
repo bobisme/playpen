@@ -28,6 +28,10 @@
     reason = "test code waits on the programs it starts itself (bn-3cwg)"
 )]
 
+#[allow(dead_code, reason = "shared with the lib tests")]
+#[path = "../src/fuse_hang.rs"]
+mod fuse_hang;
+
 use std::ffi::CString;
 use std::io::BufRead as _;
 use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -40,6 +44,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use aya::maps::{HashMap, Map, MapData, RingBuf};
+use playpen::mount_scan::{Found, Table, compare, run_dirs, scan};
 use playpen::observer::guard::{self, COUNTERS};
 use playpen::observer::install::two_filesystems_refusal;
 use playpen::observer::journal::{Config, Journals, sensor_device};
@@ -2134,4 +2139,490 @@ fn a_directory_on_an_overlay_has_one_number() {
         "[dirs] {n} mounts; numbers that differ: {differ:#?}"
     ));
     assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// [`scan`] of this guest's mounts for `dirs`, in a fork, which has one
+/// thread as the launcher has; the harness's other thread only waits.
+fn scanned(dirs: &[PathBuf]) -> Found {
+    let dir = &dirs[0];
+    let out = PathBuf::from(format!(
+        "/tmp/scanned-{}",
+        dir.display().to_string().replace('/', "_")
+    ));
+    // SAFETY: the child runs the scan, writes a file and ends with _exit.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        let code = std::panic::catch_unwind(|| {
+            let host = Table::open(
+                "the host's mounts",
+                Path::new("/proc/self/mountinfo"),
+                Path::new("/proc/self/root"),
+            )
+            .expect("table");
+            let f = scan(
+                &[host],
+                &dirs.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            );
+            let json = serde_json::json!([f.naming, f.problems, f.notices]);
+            std::fs::write(&out, json.to_string()).expect("write");
+        });
+        // SAFETY: ends the fork.
+        unsafe { libc::_exit(i32::from(code.is_err())) }
+    }
+    let mut status = 0;
+    // SAFETY: the child just forked.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    assert_eq!(status, 0, "the scan's process");
+    let text = std::fs::read_to_string(&out).expect("read");
+    let (naming, problems, notices) = serde_json::from_str(&text).expect("json");
+    let f = Found {
+        naming,
+        problems,
+        notices,
+    };
+    show(&format!("{dirs:?}: {f:#?}"));
+    f
+}
+
+fn bind(from: &Path, to: &str) {
+    std::fs::create_dir_all(Path::new(to).parent().expect("parent")).expect("mkdir");
+    if from.is_dir() {
+        std::fs::create_dir_all(to).expect("mkdir");
+    } else {
+        std::fs::write(to, "").expect("target");
+    }
+    run(
+        "/usr/bin/mount",
+        &["--bind", &from.display().to_string(), to],
+    );
+}
+
+/// A server that never answers `never`, mounted at `at`.
+fn hang(at: &str, never: fuse_hang::Never) -> libc::pid_t {
+    std::fs::create_dir_all(at).expect("mkdir");
+    // SAFETY: the child serves until it is killed.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+    if pid == 0 {
+        fuse_hang::serve(Path::new(at), never);
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while !fuse_hang::mounted(Path::new(at)) {
+        assert!(Instant::now() < until, "no mount at {at}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    pid
+}
+
+fn end(server: libc::pid_t) {
+    let mut status = 0;
+    // SAFETY: a child of this process, killed and reaped.
+    unsafe {
+        libc::kill(server, libc::SIGKILL);
+        libc::waitpid(server, &raw mut status, 0);
+    }
+}
+
+/// bn-ydp6: on btrfs, whose `st_dev` is no mount's device in mountinfo, the
+/// teardown's scan finds a bind of a run's file made at a mount point in the
+/// same subvolume, in another subvolume and on another filesystem, and one
+/// made through a `subvol=` mount; and it knows a mount of any subvolume of
+/// that btrfs for one of the run's own filesystem: of one that cannot be
+/// looked at, under a mount that hangs, mountinfo tells whether it is a run
+/// file's.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn a_mount_of_a_runs_file_on_btrfs_is_found_from_any_subvolume() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let top = btrfs("scan");
+    let (a, b) = (subvolume(&top, "a"), subvolume(&top, "b"));
+    let dir = a.join("run");
+    std::fs::create_dir_all(dir.join("out")).expect("mkdir");
+    for f in ["file", "out/file"] {
+        std::fs::write(dir.join(f), "x").expect("file");
+    }
+    std::fs::write(b.join("other"), "x").expect("other");
+    let none = scanned(&run_dirs(&dir, None));
+    assert_eq!(
+        none.naming,
+        [Vec::<String>::new()],
+        "nothing is mounted yet"
+    );
+    assert_eq!(none.problems, Vec::<String>::new());
+    // A `subvol=` mount of the run's own subvolume, and a bind through it.
+    std::fs::create_dir_all("/run/scan-a").expect("mkdir");
+    run(
+        "/usr/bin/mount",
+        &[
+            "-t",
+            "btrfs",
+            "-o",
+            "loop,subvol=a",
+            "/tmp/btrfs-scan.img",
+            "/run/scan-a",
+        ],
+    );
+    let points = [
+        a.join("at").display().to_string(),
+        b.join("at").display().to_string(),
+        "/run/scan-at".to_owned(),
+        "/run/scan-through".to_owned(),
+    ];
+    for (i, at) in points.iter().enumerate() {
+        let from = if i == 3 {
+            Path::new("/run/scan-a/run")
+        } else {
+            &dir
+        };
+        bind(&from.join("file"), at);
+    }
+    let found = scanned(&run_dirs(&dir, None));
+    assert_eq!(found.problems, Vec::<String>::new());
+    for at in &points {
+        assert!(
+            found.naming[0]
+                .iter()
+                .any(|l| l.contains(&format!(" {at} "))),
+            "{at}: {found:#?}"
+        );
+    }
+    assert_eq!(found.naming[0].len(), points.len(), "{found:#?}");
+    // Below a mount that hangs no stat reaches them: mountinfo tells.
+    for (from, cover, named) in [
+        (dir.join("file"), "/run/cover-a", true),
+        (b.join("other"), "/run/cover-b", false),
+    ] {
+        bind(&from, &format!("{cover}/in"));
+        let server = hang(cover, fuse_hang::Never::Lookup);
+        let found = scanned(&run_dirs(&dir, None));
+        end(server);
+        run("/usr/bin/umount", &["-l", cover]);
+        run("/usr/bin/umount", &[&format!("{cover}/in")]);
+        let line = format!(" {cover}/in ");
+        assert_eq!(
+            found.naming[0].iter().any(|l| l.contains(&line)),
+            named,
+            "{found:#?}"
+        );
+        assert_eq!(found.problems, Vec::<String>::new());
+        let said = found.notices.join("\n");
+        let notice = format!("{cover}/in (the host's mounts): no answer in 3.");
+        assert_eq!(
+            said.contains(&notice) && said.contains("by its entry in mountinfo"),
+            !named,
+            "{found:#?}"
+        );
+    }
+    // Not with a second link to a run file, which another path shows.
+    std::fs::hard_link(dir.join("file"), a.join("link")).expect("link");
+    bind(&a.join("link"), "/run/cover-l/in");
+    let server = hang("/run/cover-l", fuse_hang::Never::Lookup);
+    let found = scanned(&run_dirs(&dir, None));
+    end(server);
+    run("/usr/bin/umount", &["-l", "/run/cover-l"]);
+    run("/usr/bin/umount", &["/run/cover-l/in"]);
+    let said = found.problems.join("\n");
+    assert!(
+        said.contains("/run/cover-l/in (the host's mounts): no answer")
+            && said.contains("has 2 links"),
+        "{found:#?}"
+    );
+    for at in points.iter().map(String::as_str).chain(["/run/scan-a"]) {
+        run("/usr/bin/umount", &[at]);
+    }
+}
+
+/// bn-ydp6: every place a run's files can be when the run is on btrfs, as the
+/// teardown passes them and in the other order: the output in the run's
+/// directory, in its subvolume, in another, in one nested in it, on another
+/// filesystem. Binds that no `stat` reaches, of each directory and of a file
+/// in it, are found when it is one of the run's, and are notices when not.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn each_directory_of_a_run_on_btrfs_is_told_where_no_stat_reaches() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let top = btrfs("layouts");
+    let (a, b) = (subvolume(&top, "a"), subvolume(&top, "b"));
+    let nested = subvolume(&a, "nested");
+    let dir = a.join("run");
+    let elsewhere: Vec<PathBuf> = [&a, &b, &nested, &PathBuf::from("/tmp/layouts")]
+        .map(|d| d.join("artifacts"))
+        .to_vec();
+    let mut shown = vec![b.join("beside"), dir.clone(), dir.join("out")];
+    shown.extend(elsewhere.iter().cloned());
+    for d in &shown {
+        std::fs::create_dir_all(d).expect("mkdir");
+        std::fs::write(d.join("file"), "x").expect("write");
+    }
+    let files: Vec<PathBuf> = shown.iter().map(|d| d.join("file")).collect();
+    shown.extend(files);
+    shown.push(a);
+    let at: Vec<String> = (0..shown.len())
+        .map(|n| format!("/run/layouts/{n}"))
+        .collect();
+    for (from, to) in shown.iter().zip(&at) {
+        bind(from, to);
+    }
+    run("/usr/bin/mount", &["-t", "tmpfs", "tmpfs", "/run/layouts"]);
+    for artifacts in std::iter::once(None).chain(elsewhere.iter().map(Some)) {
+        let dirs = run_dirs(&dir, artifacts.map(PathBuf::as_path));
+        let turned = [dirs[1].clone(), dirs[0].clone()];
+        for dirs in [dirs, turned] {
+            let found = scanned(&dirs);
+            let mut of_the_run = 0;
+            for (from, to) in shown.iter().zip(&at) {
+                let expected = dirs.iter().any(|d| from.starts_with(d));
+                of_the_run += usize::from(expected);
+                let named = found.naming[0]
+                    .iter()
+                    .any(|l| l.contains(&format!(" {to} ")));
+                assert_eq!(
+                    named,
+                    expected,
+                    "{} for {dirs:?}: {found:#?}",
+                    from.display()
+                );
+            }
+            show(&format!("OBS {dirs:?}: {of_the_run} found"));
+            assert_eq!(found.naming[0].len(), of_the_run, "{found:#?}");
+            assert_eq!(found.problems, Vec::<String>::new(), "{dirs:?}");
+            let above = at.last().expect("a point");
+            assert!(
+                found
+                    .notices
+                    .iter()
+                    .any(|n| n.contains("seen through it: ") && n.contains(above.as_str())),
+                "{found:#?}"
+            );
+        }
+    }
+    run("/usr/bin/umount", &["/run/layouts"]);
+    for at in at.iter().rev() {
+        run("/usr/bin/umount", &[at]);
+    }
+}
+
+/// Every file below `at`, on the filesystem mounted there, by device and
+/// inode.
+fn ids_below(at: &Path, ids: &mut Vec<((u64, u64), PathBuf)>) {
+    let mut todo = vec![at.to_path_buf()];
+    while let Some(p) = todo.pop() {
+        let m = std::fs::symlink_metadata(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        ids.push(((m.dev(), m.ino()), p.clone()));
+        if m.is_dir() {
+            todo.extend(
+                std::fs::read_dir(&p)
+                    .expect("read")
+                    .map(|e| e.expect("entry").path()),
+            );
+        }
+    }
+}
+
+/// bn-ydp6: what the scan's notices rest on. Two btrfs, one with two
+/// subvolumes, a tmpfs, and overlays of each kind of layer (one filesystem
+/// or two, `xino` off and on): no file seen through one superblock has the
+/// device and inode of a file seen through another, though inode numbers
+/// alone do meet.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn no_two_superblocks_show_a_file_of_the_same_device_and_inode() {
+    in_guest();
+    load_loop();
+    load_overlay();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let fill = |d: &Path| {
+        for n in ["d/one", "d/two", "low"] {
+            let p = d.join(n);
+            std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+            std::fs::write(p, n).expect("write");
+        }
+    };
+    let (first, second) = (btrfs("ids-p"), btrfs("ids-q"));
+    let (a, b, c) = (
+        subvolume(&first, "a"),
+        subvolume(&first, "b"),
+        subvolume(&second, "a"),
+    );
+    let tmp = PathBuf::from("/tmp/ids");
+    for d in [&a, &b, &c, &tmp] {
+        fill(d);
+    }
+    // The superblocks, each by one mount that shows all of it.
+    let mut shown = vec![first, second, tmp.clone()];
+    for (n, lower, upper) in [
+        ("two", &a, &tmp),
+        ("subvolumes", &a, &b),
+        ("one", &a, &a),
+        ("btrfs", &a, &c),
+        ("up", &tmp, &a),
+    ] {
+        for xino in ["off", "on"] {
+            let at = PathBuf::from(format!("/run/ids-{n}-{xino}"));
+            let (up, work) = (
+                upper.join(format!("{n}-{xino}-u")),
+                upper.join(format!("{n}-{xino}-w")),
+            );
+            for d in [&at, &up, &work] {
+                std::fs::create_dir_all(d).expect("mkdir");
+            }
+            std::fs::write(up.join("upper"), "x").expect("upper");
+            let options = format!(
+                "lowerdir={},upperdir={},workdir={},xino={xino}",
+                lower.join("d").display(),
+                up.display(),
+                work.display()
+            );
+            run(
+                "/usr/bin/mount",
+                &[
+                    "-t",
+                    "overlay",
+                    "overlay",
+                    "-o",
+                    &options,
+                    &at.display().to_string(),
+                ],
+            );
+            std::fs::write(at.join("made"), "x").expect("made");
+            std::fs::write(at.join("one"), "copied up").expect("copy up");
+            shown.push(at);
+        }
+    }
+    let mut seen = std::collections::BTreeMap::new();
+    let (mut inodes, mut met, mut files) = (std::collections::BTreeMap::new(), 0, 0);
+    for (n, at) in shown.iter().enumerate() {
+        let mut ids = Vec::new();
+        ids_below(at, &mut ids);
+        files += ids.len();
+        for (id, path) in ids {
+            if let Some((other, there)) = seen.insert(id, (n, path.clone())) {
+                assert_eq!(
+                    other,
+                    n,
+                    "{} and {} are both {id:?}",
+                    path.display(),
+                    there.display()
+                );
+            }
+            if inodes.insert(id.1, n).is_some_and(|other| other != n) {
+                met += 1;
+            }
+        }
+    }
+    show(&format!(
+        "OBS {files} files of {} superblocks, {met} inode numbers met",
+        shown.len()
+    ));
+    assert!(
+        met > 0,
+        "no inode number was seen twice: the case tests nothing"
+    );
+    for at in shown.iter().skip(3) {
+        run("/usr/bin/umount", &[&at.display().to_string()]);
+    }
+}
+
+/// bn-ydp6: on btrfs, wherever a `stat` answers, mountinfo's fourth field
+/// says the same of a mount: for a run in a subvolume, in one nested in it
+/// with no mount of its own, and seen through a `subvol=` mount; for binds
+/// in the same subvolume, in another, whose files have the same names and
+/// inode numbers, and in a nested one.
+#[test]
+#[ignore = "needs root in a disposable guest: tests/guest/run.sh guest_btrfs"]
+fn on_btrfs_mountinfo_and_stat_agree_on_what_a_mount_shows() {
+    in_guest();
+    load_loop();
+    let _one = PINNED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let top = btrfs("told");
+    let (a, b) = (subvolume(&top, "a"), subvolume(&top, "b"));
+    let nested = subvolume(&a, "nested");
+    for d in [&a, &b, &nested] {
+        std::fs::create_dir_all(d.join("run dir/out")).expect("mkdir");
+        std::fs::create_dir_all(d.join("beside")).expect("mkdir");
+        for f in ["run dir/file", "run dir/out/x y", "beside/file"] {
+            std::fs::write(d.join(f), "x").expect("write");
+        }
+    }
+    // A nested subvolume inside a run directory.
+    let inner = subvolume(&a.join("run dir"), "inner");
+    std::fs::write(inner.join("file"), "x").expect("write");
+    std::fs::create_dir_all("/run/told-a").expect("mkdir");
+    run(
+        "/usr/bin/mount",
+        &[
+            "-t",
+            "btrfs",
+            "-o",
+            "loop,subvol=a",
+            "/tmp/btrfs-told.img",
+            "/run/told-a",
+        ],
+    );
+    let mut points = Vec::new();
+    for d in [&a, &b, &nested, &PathBuf::from("/run/told-a")] {
+        for f in [
+            "run dir",
+            "run dir/file",
+            "run dir/out",
+            "run dir/out/x y",
+            "beside",
+            "beside/file",
+        ] {
+            let at = format!("/run/told/{}", points.len());
+            bind(&d.join(f), &at);
+            points.push(at);
+        }
+    }
+    for (n, from) in [&inner, &inner.join("file"), &nested]
+        .into_iter()
+        .enumerate()
+    {
+        let at = b.join(format!("at-{n}")).display().to_string();
+        bind(from, &at);
+        points.push(at);
+    }
+    for (name, dir) in [
+        ("in a subvolume", a.join("run dir")),
+        ("in another", b.join("run dir")),
+        ("in a nested one", nested.join("run dir")),
+        (
+            "through a subvol= mount",
+            PathBuf::from("/run/told-a/run dir"),
+        ),
+    ] {
+        let host = Table::open(
+            "the host's mounts",
+            Path::new("/proc/self/mountinfo"),
+            Path::new("/proc/self/root"),
+        )
+        .expect("table");
+        let (agreed, not) = compare(host, &[&dir, &dir.join("out")]).expect("compare");
+        show(&format!("OBS a run {name}: {agreed} agree, not: {not:?}"));
+        assert_eq!(not, Vec::<String>::new(), "{name}");
+        assert!(agreed >= points.len(), "{name}: {agreed}");
+        let found = scanned(&run_dirs(&dir, None));
+        assert!(found.naming[0].len() >= 4, "{name}: {found:#?}");
+    }
+    for at in points
+        .iter()
+        .rev()
+        .map(String::as_str)
+        .chain(["/run/told-a"])
+    {
+        run("/usr/bin/umount", &[at]);
+    }
 }

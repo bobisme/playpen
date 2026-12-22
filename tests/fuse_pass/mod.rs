@@ -69,6 +69,10 @@ struct State {
     stall: Stall,
     held: Vec<Held>,
     asked: Vec<Asked>,
+    /// Whether playpen's and its descendants' `stat`s are held too.
+    hold_stats: bool,
+    /// Those held, with their answers.
+    stats: Vec<(u64, Vec<u8>)>,
 }
 
 impl State {
@@ -171,6 +175,22 @@ fn who(tid: i32, playpen: i32) -> Who {
     }
 }
 
+/// Whether the process or thread `id` is `playpen` or a descendant of it.
+fn under(mut id: i32, playpen: i32) -> bool {
+    while id > 1 && playpen > 1 {
+        let status = std::fs::read_to_string(format!("/proc/{id}/status")).unwrap_or_default();
+        let field = |name: &str| -> i32 {
+            let line = status.lines().find_map(|l| l.strip_prefix(name));
+            line.and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        };
+        if field("Tgid:") == playpen {
+            return true;
+        }
+        id = field("PPid:");
+    }
+    false
+}
+
 fn answer(dev: &OwnedFd, unique: u64, error: i32, body: &[u8]) {
     let len = u32::try_from(16 + body.len()).expect("a short reply");
     let mut out = Vec::with_capacity(16 + body.len());
@@ -238,7 +258,7 @@ fn serve(dev: &OwnedFd, state: &Mutex<State>, uid: u32) {
             }
             GETATTR => {
                 let mut o = vec![0_u8; 16]; // attr_valid 0: asked each time
-                let s = lock(state);
+                let mut s = lock(state);
                 o.extend_from_slice(&match &s.link {
                     None => {
                         let tid = i32::try_from(ne32(32)).unwrap_or(0);
@@ -248,6 +268,10 @@ fn serve(dev: &OwnedFd, state: &Mutex<State>, uid: u32) {
                     Some(_) if ne64(16) == 1 => attr(1, 0, s.mtime, 0o040_700, uid),
                     Some(to) => attr(2, to.len(), s.mtime, 0o120_777, uid),
                 });
+                if s.hold_stats && under(i32::try_from(ne32(32)).unwrap_or(0), s.playpen) {
+                    s.stats.push((unique, o));
+                    continue;
+                }
                 drop(s);
                 answer(dev, unique, 0, &o);
             }
@@ -333,6 +357,8 @@ impl FusePass {
             stall: Box::new(|_| false),
             held: Vec::new(),
             asked: Vec::new(),
+            hold_stats: false,
+            stats: Vec::new(),
         }));
         let (d, s) = (Arc::clone(&dev), Arc::clone(&state));
         std::thread::spawn(move || serve(&d, &s, uid));
@@ -368,16 +394,31 @@ impl FusePass {
         lock(&self.state).stall = Box::new(stall);
     }
 
+    /// Answers nothing of the run's own processes from now on, as a hung
+    /// mount: neither a read nor a `stat`, which a walk over the host's
+    /// mounts asks for too. Only theirs: the mount is there for every
+    /// process of the host.
+    #[allow(dead_code, reason = "tests/pass_stuck.rs stalls reads only")]
+    pub fn silence(&self) {
+        let mut s = lock(&self.state);
+        s.stall = Box::new(|_| true);
+        s.hold_stats = true;
+    }
+
     /// Answers every held read, with the content of when it was asked for
     /// (`old`) or the content now, and holds no more.
     pub fn release(&self, old: bool) {
-        lock(&self.state).stall = Box::new(|_| false);
+        let mut s = lock(&self.state);
+        s.stall = Box::new(|_| false);
+        s.hold_stats = false;
+        drop(s);
         self.answer_held(old);
     }
 
-    /// How many reads are held now.
+    /// How many reads and `stat`s are held now.
     pub fn held(&self) -> usize {
-        lock(&self.state).held.len()
+        let s = lock(&self.state);
+        s.held.len() + s.stats.len()
     }
 
     /// As [`FusePass::release`], but goes on holding what `stall` picks.
@@ -386,6 +427,9 @@ impl FusePass {
         for h in std::mem::take(&mut s.held) {
             let from = if old { &h.old } else { &s.content };
             answer(&self.dev, h.unique, 0, slice(from, h.offset, h.size));
+        }
+        for (unique, body) in std::mem::take(&mut s.stats) {
+            answer(&self.dev, unique, 0, &body);
         }
     }
 
@@ -406,6 +450,10 @@ impl FusePass {
             s.stall = Box::new(|_| false);
             for h in std::mem::take(&mut s.held) {
                 answer(&self.dev, h.unique, -libc::EIO, &[]);
+            }
+            s.hold_stats = false;
+            for (unique, _) in std::mem::take(&mut s.stats) {
+                answer(&self.dev, unique, -libc::EIO, &[]);
             }
         }
         let _ = std::process::Command::new("fusermount3")

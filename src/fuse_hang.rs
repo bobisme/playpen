@@ -23,16 +23,19 @@ pub enum Never {
     /// A permission check: the mount's root can be opened, but entering it
     /// as a working directory waits.
     Access,
+    /// The attributes: a `stat` of the mount itself waits.
+    Attr,
 }
 
 impl Never {
-    /// `lookup`, `read` or `access`.
+    /// `lookup`, `read`, `access` or `attr`.
     #[must_use]
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "lookup" => Some(Self::Lookup),
             "read" => Some(Self::Read),
             "access" => Some(Self::Access),
+            "attr" => Some(Self::Attr),
             _ => None,
         }
     }
@@ -42,6 +45,7 @@ impl Never {
             Self::Lookup => LOOKUP,
             Self::Read => READ,
             Self::Access => ACCESS,
+            Self::Attr => GETATTR,
         }
     }
 }

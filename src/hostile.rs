@@ -82,6 +82,7 @@ use crate::approval::Approval;
 use crate::guest_channel::{self, Channel, Limits, Listeners, Request};
 use crate::guest_net::{Tap, TapSpec};
 use crate::kvm_access::{self, KvmReport, Mode};
+use crate::mount_scan::Table;
 use crate::pass::{PassWatch, Recheck};
 use crate::ruleset::IfName;
 use crate::sandbox::{fork_checked, limit_core_dumps, write_line};
@@ -158,9 +159,12 @@ const VMM_ARGS: [&str; 6] = [
 /// The variable that plants a fault for the tests ([`Plant`]).
 pub const PLANT_VAR: &str = "PLAYPEN_TEST_HOSTILE_PLANT";
 
-/// Test aids that make a run fail, never pass: a writable input drive,
-/// which S must refuse before boot; a vsock directory left at teardown,
-/// which the run must report as not cleaned.
+/// Test aids that make a run fail, never pass.
+///
+/// A writable input drive, for one, which S must refuse before boot, or a
+/// vsock directory left at teardown, which the run must report as not
+/// cleaned. `PrivateMount` alone is no such fault: it changes
+/// nothing of a run's defences or files and must not fail it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plant {
     /// Every real run.
@@ -183,6 +187,12 @@ pub enum Plant {
     FailSignalfd,
     /// S stops answering at the cut: it neither cuts nor reports.
     StallSupervisor,
+    /// S binds a directory of the working directory onto itself, in the
+    /// run's mount namespace and below one of mode 0: a mount of the run's
+    /// filesystem that no `stat` of the teardown's reaches (bn-ydp6).
+    PrivateMount,
+    /// The same with the VMM's config, a file of the run's: the run fails.
+    PrivateRunFile,
     /// S bind-mounts the guest's output directory onto itself in the
     /// run's mount namespace (VM-03's host-mount plant).
     MountExport,
@@ -244,13 +254,15 @@ impl Plant {
             "no-netns-link" => Self::NoNetnsLink,
             "fail-signalfd" => Self::FailSignalfd,
             "stall-supervisor" => Self::StallSupervisor,
+            "private-mount" => Self::PrivateMount,
+            "private-run-file" => Self::PrivateRunFile,
             "mount-export" => Self::MountExport,
             "uncapped-channel" => Self::UncappedChannel,
             "uncapped-total" => Self::UncappedTotal,
             "extra-vm-key" => Self::ExtraVmKey,
             _ => {
                 return Err(format!(
-                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
+                    "{PLANT_VAR} takes only writable-input, keep-vsock-dir, kill-vmm, unreadable-proc, unreadable-mountinfo, no-netns-link, fail-signalfd, stall-supervisor, private-mount, private-run-file, mount-export, uncapped-channel, uncapped-total or extra-vm-key"
                 ));
             }
         };
@@ -281,7 +293,9 @@ impl Plant {
             | Self::UnreadableMountinfo
             | Self::NoNetnsLink
             | Self::FailSignalfd
-            | Self::StallSupervisor => None,
+            | Self::StallSupervisor
+            | Self::PrivateMount
+            | Self::PrivateRunFile => None,
         }
     }
 
@@ -807,6 +821,11 @@ pub struct Teardown {
     pub images_unchanged: bool,
     /// What did not hold.
     pub problems: Vec<String>,
+    /// What could not be checked and does not count: mounts that did not
+    /// answer and are not mounts of the run's files ([`crate::mount_scan`]). The
+    /// run's result stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 impl Teardown {
@@ -1378,30 +1397,6 @@ fn netns_holders(proc: &Path, link: &str) -> Result<usize, String> {
     Ok(held)
 }
 
-/// Mounts in `mountinfo` (`/proc/self/mountinfo` in a run), seen from
-/// `root` (`/proc/self/root`), that name any of `dirs` or anything in them:
-/// a mount point under one, its escapes undone, or a bind of one of their
-/// files or directories mounted anywhere
-/// ([`guest_channel::mounts_naming_in`]).
-///
-/// # Errors
-/// When `mountinfo` or the run's directories cannot be read: the check
-/// did not run.
-fn host_mounts_naming(mountinfo: &Path, root: &Path, dirs: &[&Path]) -> Result<usize, String> {
-    // A directory never made (the output of a run refused before its
-    // receiver started) can be neither a mount point's parent nor a bind's
-    // source: nothing to look for. Any other error stops the check.
-    let mut there = Vec::new();
-    for d in dirs {
-        match fs::symlink_metadata(d) {
-            Ok(_) => there.push(*d),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", d.display())),
-        }
-    }
-    guest_channel::mounts_naming_in(mountinfo, root, &there).map(|found| found.len())
-}
-
 /// The first serial line holding `marker`: its stamp.
 fn serial_stamp(log: &Path, marker: &str) -> Option<f64> {
     fs::read_to_string(log)
@@ -1436,8 +1431,6 @@ struct SupReport {
     #[serde(default)]
     cut_error: Option<String>,
     channel: Option<guest_channel::Report>,
-    /// Mounts in S's mount table naming the receiver's output.
-    mounts_naming_out: Vec<String>,
     nft_json: Option<String>,
     tap_removed: bool,
     vsock_dir_removed: bool,
@@ -1545,6 +1538,25 @@ fn stage_c(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd) -> i32 {
     }
 }
 
+/// [`Plant::PrivateMount`], and with `file` [`Plant::PrivateRunFile`].
+fn private_mount(file: Option<&Path>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (private, at) = (Path::new("private"), Path::new("private/self"));
+    fs::create_dir_all(private)?;
+    match file {
+        Some(_) => fs::write(at, b"")?,
+        None => fs::create_dir(at)?,
+    }
+    mount(
+        Some(file.unwrap_or(at)),
+        at,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )?;
+    fs::set_permissions(private, fs::Permissions::from_mode(0o0))
+}
+
 /// Whether the read end `alive` of a pipe whose writer is C still has a
 /// writer.
 fn writer_alive(alive: &OwnedFd) -> bool {
@@ -1594,6 +1606,14 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
     if let Err(e) = private {
         rep.errors.push(e);
         return rep;
+    }
+    let private = match s.plan.plant {
+        Plant::PrivateMount => private_mount(None),
+        Plant::PrivateRunFile => private_mount(Some(&s.config)),
+        _ => Ok(()),
+    };
+    if let Err(e) = private {
+        rep.errors.push(format!("the private mount's plant: {e}"));
     }
     // The TAP's owner and the vsock directory's follow the VMM's mode:
     // the subordinate VMM's IDs, or the operator (0 here) for the
@@ -1797,12 +1817,6 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
                     |e| format!("the receiver left no report: {e}"),
                     |t| format!("the receiver failed: {t}"),
                 )),
-        }
-        if s.out.exists() {
-            match guest_channel::mounts_naming(std::process::id(), &s.out) {
-                Ok(m) => rep.mounts_naming_out = m,
-                Err(e) => rep.errors.push(e),
-            }
         }
         match crate::sandbox::list_table(&s.plan.nft) {
             Ok(j) => rep.nft_json = Some(j),
@@ -2358,6 +2372,55 @@ fn prepare(
     Ok((entries, config))
 }
 
+/// Checks that no mount names any of `dirs` ([`crate::mount_scan`]), of the
+/// host's and, when the run got that far, of its own namespace's.
+///
+/// The second is looked at here, after S, and not by S: S is PID 1 of the
+/// run's PID namespace, and cannot end while a child of its is held up.
+fn check_mounts(
+    t: &mut Teardown,
+    host: Result<Table, String>,
+    own: Option<Result<Table, String>>,
+    dirs: &[&Path],
+) {
+    let mut tables = Vec::new();
+    let mut of_the_host = Vec::new();
+    for (table, host) in [(Some(host), true), (own, false)] {
+        match table {
+            Some(Ok(table)) => {
+                tables.push(table);
+                of_the_host.push(host);
+            }
+            Some(Err(e)) => t.problems.push(format!(
+                "{} mounts could not be checked for the run's directories: {e}",
+                if host { "the host's" } else { "the run's own" }
+            )),
+            None => {}
+        }
+    }
+    let found = crate::mount_scan::scan(&tables, dirs);
+    for (naming, host) in found.naming.iter().zip(of_the_host) {
+        if host {
+            t.host_mounts_naming_run = naming.len();
+        }
+        if !naming.is_empty() {
+            t.problems.push(format!(
+                "{} {} mounts name the run's directories: {}",
+                naming.len(),
+                if host { "host" } else { "of the run's own" },
+                naming.join("; ")
+            ));
+        }
+    }
+    t.problems.extend(
+        found
+            .problems
+            .iter()
+            .map(|e| format!("the mounts could not be checked for the run's directories: {e}")),
+    );
+    t.notices.extend(found.notices);
+}
+
 /// [`with_slot`] once the run's directories exist; the caller removes
 /// them.
 #[expect(
@@ -2377,10 +2440,8 @@ fn with_dirs(
         Ok(m) => m,
         Err(e) => return refuse(report, e),
     };
-    let out_dir = plan
-        .artifacts
-        .clone()
-        .unwrap_or_else(|| dirs.run.join("out"));
+    let holding = crate::mount_scan::run_dirs(&dirs.run, plan.artifacts.as_deref());
+    let out_dir = holding[1].clone();
     // The scope: P in `sup`, the VMM's leaf `run`, and `rcv`.
     let group = match crate::cgroup::setup(crate::cgroup::Limits {
         memory_max: VMM_MEMORY_MAX,
@@ -2416,7 +2477,7 @@ fn with_dirs(
         entries,
         declared: plan.exports.len(),
     };
-    let launched = launch(&setup, &mut report, scope_at);
+    let mut launched = launch(&setup, &mut report, scope_at);
     // The leaves: the VMM's (`run`) and `rcv`, each emptied (bounded) and
     // removed.
     let mut t = launched.teardown.clone();
@@ -2448,21 +2509,19 @@ fn with_dirs(
     } else {
         "/proc/self/mountinfo"
     };
-    match host_mounts_naming(
-        Path::new(mountinfo),
-        Path::new("/proc/self/root"),
-        &[dirs.run.as_path(), out_dir.as_path()],
-    ) {
-        Ok(n) => t.host_mounts_naming_run = n,
-        Err(e) => t.problems.push(format!(
-            "the host's mounts could not be checked for the run's directories: {e}"
-        )),
-    }
-    if t.host_mounts_naming_run > 0 {
-        t.problems.push(format!(
-            "{} host mounts name the run's directories",
-            t.host_mounts_naming_run
-        ));
+    check_mounts(
+        &mut t,
+        Table::open(
+            "the host's mounts",
+            Path::new(mountinfo),
+            Path::new("/proc/self/root"),
+        ),
+        launched.mounts.take(),
+        &holding.each_ref().map(PathBuf::as_path),
+    );
+    for n in &t.notices {
+        // Whether the run passed is not known yet: later checks may fail.
+        sayln!("playpen: a notice of the teardown: {n}");
     }
     if dirs.vsock().exists() {
         t.vsock_dir_removed = false;
@@ -2534,6 +2593,10 @@ struct Launched {
     started: bool,
     vmm_exited_at: Option<f64>,
     teardown: Teardown,
+    /// The mounts of the run's own namespace, held from its start so that
+    /// they can be looked at once S has ended. `None` when the run did not
+    /// get that far, and nothing of it was started.
+    mounts: Option<Result<Table, String>>,
     message: Option<String>,
     refused: bool,
     dropped: Option<Result<crate::ruleset::DropSummary, String>>,
@@ -2854,6 +2917,13 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
                         netns = fs::read_link(format!("/proc/{c}/ns/{ns}"))
                             .ok()
                             .map(|p| p.to_string_lossy().into_owned());
+                        // C is in S's mount namespace, which is private by
+                        // now.
+                        l.mounts = Some(Table::open(
+                            "the run's own mounts",
+                            Path::new(&format!("/proc/{c}/mountinfo")),
+                            Path::new(&format!("/proc/{c}/root")),
+                        ));
                         match crate::pasta::start(&s.plan.pasta, c, None) {
                             Ok(p) => {
                                 pasta_pid = p.pid();
@@ -3055,9 +3125,6 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
     {
         errors.push(format!("the VMM exited with status {code}"));
     }
-    for m in &sup.mounts_naming_out {
-        errors.push(format!("a mount names the guest's output: {m}"));
-    }
     if let Some(json) = &sup.nft_json {
         l.dropped = Some(crate::ruleset::parse_counters(json));
         l.refused_after_end = crate::ruleset::parse_refused_after_end(json, ends_at.is_some()).ok();
@@ -3102,8 +3169,6 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-    use std::process::Stdio;
 
     /// bn-3cwg: an mke2fs that does not answer is killed at its bound and
     /// named. Its own bound is 60 s and more ([`mke2fs_wait`], checked
@@ -3144,7 +3209,7 @@ mod tests {
     }
 
     /// Every plant value, with the plant it names in a test build.
-    const PLANTS: [(&str, Plant); 12] = [
+    const PLANTS: [(&str, Plant); 14] = [
         ("writable-input", Plant::WritableInput),
         ("keep-vsock-dir", Plant::KeepVsockDir),
         ("kill-vmm", Plant::KillVmm),
@@ -3153,6 +3218,8 @@ mod tests {
         ("no-netns-link", Plant::NoNetnsLink),
         ("fail-signalfd", Plant::FailSignalfd),
         ("stall-supervisor", Plant::StallSupervisor),
+        ("private-mount", Plant::PrivateMount),
+        ("private-run-file", Plant::PrivateRunFile),
         ("mount-export", Plant::MountExport),
         ("uncapped-channel", Plant::UncappedChannel),
         ("uncapped-total", Plant::UncappedTotal),
@@ -3180,7 +3247,7 @@ mod tests {
             let why = Plant::parse(value, true).expect_err(value);
             assert!(why.contains("takes only"), "{why}");
         }
-        for (_, plant) in &PLANTS[8..] {
+        for (_, plant) in &PLANTS[10..] {
             assert!(plant.failure().is_some(), "{plant:?}");
         }
         // The test build's refusal of an unknown value lists every plant:
@@ -3466,101 +3533,6 @@ mod tests {
         let e = netns_holders(&proc, "net:[4026532001]").expect_err("unreadable");
         assert!(e.starts_with("cannot read"), "{e}");
         let _ = fs::remove_dir_all(&proc);
-    }
-
-    #[test]
-    fn the_mount_scan_undoes_escapes_and_fails_when_it_cannot_read() {
-        let dir = scratch("mounts");
-        let run = dir.join("run dir\\x");
-        fs::create_dir_all(run.join("out/exports")).unwrap_or_else(|e| panic!("{e}"));
-        let shown = |p: &Path| {
-            p.to_string_lossy()
-                .replace('\\', "\\134")
-                .replace(' ', "\\040")
-        };
-        let info = dir.join("mountinfo");
-        fs::write(
-            &info,
-            format!(
-                "22 1 0:21 / / rw - ext4 /dev/x rw\n\
-                 40 22 0:30 / {} rw - ext4 /dev/y rw\n\
-                 41 22 0:31 / {}-other rw - tmpfs t rw\n",
-                shown(&run.join("out/exports")),
-                shown(&run)
-            ),
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        let root = Path::new("/nonexistent-root");
-        assert_eq!(host_mounts_naming(&info, root, &[&run]), Ok(1));
-        let other = scratch("mounts-other");
-        assert_eq!(host_mounts_naming(&info, root, &[&other]), Ok(0));
-        let e = host_mounts_naming(&dir.join("none"), root, &[&run]).expect_err("unreadable");
-        assert!(e.starts_with("cannot read"), "{e}");
-        // A directory never made has nothing mounted at or from it.
-        assert_eq!(
-            host_mounts_naming(&info, root, &[&run, &dir.join("gone")]),
-            Ok(1)
-        );
-        let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&other);
-    }
-
-    /// In a user and mount namespace of its own, a shell mounts a tmpfs
-    /// under a run directory whose path has a space, and binds a run file
-    /// onto a file outside the run: both are found from outside, through
-    /// the shell's mount table and root, and neither names another run.
-    #[test]
-    fn the_mount_scan_finds_a_mount_under_a_spaced_run_and_a_bind_of_a_run_file_elsewhere() {
-        use std::io::BufRead as _;
-        let dir = scratch("mountns");
-        let run = dir.join("run dir");
-        let outside = dir.join("outside");
-        let unrelated = dir.join("unrelated");
-        for d in [run.join("out/sub"), outside.clone(), unrelated.clone()] {
-            fs::create_dir_all(d).unwrap_or_else(|e| panic!("{e}"));
-        }
-        fs::write(run.join("out/file.bin"), b"export").unwrap_or_else(|e| panic!("{e}"));
-        fs::write(outside.join("target"), b"").unwrap_or_else(|e| panic!("{e}"));
-        let script = "mount -t tmpfs t \"$1/run dir/out/sub\" && mount --bind \"$1/run dir/out/file.bin\" \"$1/outside/target\" && echo ready && read x";
-        let mut child = Command::new("unshare")
-            .args(["--map-root-user", "--mount", "--", "sh", "-c", script, "sh"])
-            .arg(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap_or_else(|e| panic!("unshare: {e}"));
-        let mut line = String::new();
-        let mut out =
-            std::io::BufReader::new(child.stdout.take().unwrap_or_else(|| panic!("stdout")));
-        let _ = out.read_line(&mut line);
-        let result = (line.trim() == "ready").then(|| {
-            let pid = child.id();
-            let table = PathBuf::from(format!("/proc/{pid}/mountinfo"));
-            let root = PathBuf::from(format!("/proc/{pid}/root"));
-            (
-                guest_channel::mounts_naming_in(&table, &root, &[&run]),
-                host_mounts_naming(&table, &root, &[&run]),
-                host_mounts_naming(&table, &root, &[&unrelated]),
-            )
-        });
-        drop(child.stdin.take());
-        let _ = child.wait();
-        let (found, counted, other) =
-            result.unwrap_or_else(|| panic!("the namespace did not set up: {line:?}"));
-        let found = found.unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(found.len(), 2, "{found:#?}");
-        assert!(
-            found.iter().any(|l| l.contains("run\\040dir/out/sub")),
-            "{found:#?}"
-        );
-        assert!(
-            found.iter().any(|l| l.contains("outside/target")),
-            "{found:#?}"
-        );
-        assert_eq!(counted, Ok(2), "the teardown's scan");
-        assert_eq!(other, Ok(0));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
