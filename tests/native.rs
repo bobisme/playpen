@@ -2737,6 +2737,59 @@ fn below_7_3() -> Option<bool> {
     Some((major, minor) < (7, 3))
 }
 
+/// From Linux 7.3 the check of whether the kernel can ID-map an overlay
+/// (`/proc/self/exe probe overlay-idmap`, through the runner) answers `ok`
+/// for a subordinate ID, and the run goes on to share the tree's data,
+/// which this filesystem refuses. The run does not print the answer, so
+/// this asks the same executable for it, and requires the refusal to be
+/// the later step's: a check that could not be run, or that answered
+/// anything but `ok`, ends the run first, in words of its own (bn-1nil).
+#[test]
+fn native_asks_the_kernel_about_an_overlay_for_a_subordinate_id_and_goes_on() {
+    require_native!();
+    if below_7_3() != Some(false) {
+        eprintln!("SKIPPED: this kernel is older than Linux 7.3, or its release cannot be read");
+        return;
+    }
+    let (tree, cache) = workspace_tree("overlay-asked");
+    if makes_reflinks(&cache) {
+        eprintln!(
+            "SKIPPED: {} makes reflinks; the refusal after the check needs a filesystem that does not",
+            cache.display()
+        );
+        return;
+    }
+    let out = overlay_run("subordinate", &tree, &cache);
+    let stderr = text(&out.stderr);
+    for own in [
+        "cannot tell whether this kernel can ID-map an overlay",
+        "needs a kernel that can ID-map an overlay",
+    ] {
+        assert!(
+            !stderr.contains(own),
+            "the check did not answer ok: {stderr}"
+        );
+    }
+    assert_not_started(
+        &out,
+        &cache,
+        &[
+            "--workspace-overlay needs",
+            "(btrfs or xfs)",
+            "a reflink of",
+            "could not be made",
+        ],
+    );
+    let asked = Command::new(bin())
+        .args(["probe", "overlay-idmap"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run playpen: {e}"));
+    assert_eq!(text(&asked.stdout).trim(), "ok", "{}", text(&asked.stderr));
+    eprintln!("CHECKED: the kernel's answer was ok, and the run went on past it");
+    let _ = std::fs::remove_dir_all(tree.parent().unwrap_or(&tree));
+}
+
 #[test]
 fn native_refuses_an_overlay_for_a_subordinate_id_before_linux_7_3() {
     require_native!();

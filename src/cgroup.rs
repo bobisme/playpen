@@ -30,7 +30,6 @@ use std::fs;
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 /// The controllers the native profile needs.
@@ -191,9 +190,9 @@ pub fn parse_size(text: &str) -> Result<u64, String> {
 /// What is missing.
 pub fn manager() -> Result<String, String> {
     bus()?;
-    let busctl = crate::tools::find("PLAYPEN_BUSCTL", "busctl")
+    let busctl = crate::tools::find("PLAYPEN_BUSCTL", "busctl")?
         .ok_or("busctl (from systemd), to ask the user manager for a cgroup, is not found")?;
-    let mut cmd = Command::new(&busctl);
+    let mut cmd = crate::sandbox::ToolCommand::new(&busctl);
     cmd.args([
         "--user",
         &busctl_timeout(),
@@ -203,7 +202,7 @@ pub fn manager() -> Result<String, String> {
         "org.freedesktop.systemd1.Manager",
         "Version",
     ]);
-    let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::BUSCTL)
+    let out = crate::sandbox::run_tool(&cmd, crate::sandbox::tool_wait::BUSCTL)
         .map_err(|e| format!("{} {e}", busctl.display()))?;
     if !out.status.success() {
         return Err(format!(
@@ -346,7 +345,9 @@ fn ceilings(run: &Path, limits: Limits) -> Result<(), String> {
 /// run the command.
 pub fn setup(limits: Limits) -> Result<RunGroup, String> {
     bus()?;
-    let busctl = crate::tools::find("PLAYPEN_BUSCTL", "busctl").ok_or(
+    let busctl = crate::tools::find("PLAYPEN_BUSCTL", "busctl")
+        .map_err(|e| format!("--profile native {e}"))?
+        .ok_or(
         "--profile native needs busctl (from systemd) to ask the user manager for a cgroup; set PLAYPEN_BUSCTL or install it",
     )?;
     let pid = std::process::id();
@@ -377,7 +378,7 @@ pub fn setup(limits: Limits) -> Result<RunGroup, String> {
 /// holding `pid`, delegated; within [`crate::sandbox::tool_wait::BUSCTL`]
 /// (bn-3cwg).
 fn start_scope(busctl: &Path, unit: &str, pid: u32) -> Result<(), String> {
-    let mut cmd = Command::new(busctl);
+    let mut cmd = crate::sandbox::ToolCommand::new(busctl);
     cmd.args([
         "--user",
         &busctl_timeout(),
@@ -399,10 +400,10 @@ fn start_scope(busctl: &Path, unit: &str, pid: u32) -> Result<(), String> {
         "true",
         "0",
     ]);
-    // Bounded once started (bn-3cwg): a busctl that does not answer costs
-    // at most `tool_wait::BUSCTL` and is named. Its start is not bounded
-    // yet (bn-1nil).
-    let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::BUSCTL).map_err(|e| {
+    // Bounded from its start (bn-3cwg, bn-1nil): a busctl that does not
+    // answer, or whose start stalls, costs at most `tool_wait::BUSCTL` and
+    // is named.
+    let out = crate::sandbox::run_tool(&cmd, crate::sandbox::tool_wait::BUSCTL).map_err(|e| {
         format!(
             "the user manager gave no cgroup scope for the memory and task limits: {} {e}",
             busctl.display()

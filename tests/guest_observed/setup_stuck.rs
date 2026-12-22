@@ -347,7 +347,7 @@ fn dead_run(cache: &Path) -> PathBuf {
 
 /// Waits up to `limit` for `c`: its exit code, or `None` if it was still
 /// running then.
-fn exited_within(c: &mut Child, limit: Duration) -> Option<i32> {
+pub fn exited_within(c: &mut Child, limit: Duration) -> Option<i32> {
     let end = Instant::now() + limit;
     loop {
         if let Some(st) = c.try_wait().expect("try_wait") {
@@ -378,7 +378,7 @@ fn running(argv0: &str) -> Vec<String> {
 
 /// For a launcher that hung: each user thread's PID, parent, name, state,
 /// wait channel and kernel stack, so the failure says which wait it was.
-fn waits() -> String {
+pub fn waits() -> String {
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let mut out = String::new();
     for e in std::fs::read_dir("/proc").expect("/proc").flatten() {

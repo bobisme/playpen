@@ -123,8 +123,23 @@ impl<const N: usize> std::fmt::Write for StackLine<N> {
 /// this test binary with one test thread, for at most `limit`, and returns
 /// its stdout and stderr. Panics when it fails or does not end in time.
 pub fn run_alone(name: &str, limit: Duration) -> String {
+    run_alone_under(&[], name, limit)
+}
+
+/// [`run_alone`], with the test binary run by the command `under` (its
+/// program and arguments, the binary's path and arguments after them):
+/// `unshare -Urm` for a test that needs a user and mount namespace of its
+/// own, which a process with other threads cannot make for itself.
+pub fn run_alone_under(under: &[&str], name: &str, limit: Duration) -> String {
     let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
-    let mut child = std::process::Command::new(exe)
+    let (program, before) = under
+        .split_first()
+        .map_or((exe.as_os_str(), &[][..]), |(p, rest)| {
+            (std::ffi::OsStr::new(p), rest)
+        });
+    let mut child = std::process::Command::new(program)
+        .args(before)
+        .args((!under.is_empty()).then_some(exe.as_os_str()))
         .args([
             "--exact",
             name,

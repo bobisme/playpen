@@ -195,13 +195,28 @@ fn userns_checks(out: &mut Vec<Check>) {
     clippy::disallowed_methods,
     reason = "playpen doctor, never on a run's path; its waits are bounded in bn-ryp6 (bn-3cwg)"
 )]
-fn tool_check(name: &'static str, found: Option<&Path>, hint: &str) -> Check {
-    let Some(path) = found else {
-        return Check {
-            name,
-            ok: false,
-            detail: format!("not found; {hint}"),
-        };
+fn tool_check(
+    name: &'static str,
+    found: &Result<Option<std::path::PathBuf>, String>,
+    hint: &str,
+) -> Check {
+    let path = match found {
+        Ok(Some(path)) => path.as_path(),
+        Ok(None) => {
+            return Check {
+                name,
+                ok: false,
+                detail: format!("not found; {hint}"),
+            };
+        }
+        // The search itself did not finish (bn-1nil).
+        Err(e) => {
+            return Check {
+                name,
+                ok: false,
+                detail: e.clone(),
+            };
+        }
     };
     match Command::new(path).arg("--version").output() {
         Ok(o) if o.status.success() => Check {
@@ -1001,14 +1016,14 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
     let nft = crate::tools::nft();
     checks.push(tool_check(
         "nft",
-        nft.as_deref(),
+        &nft,
         "install nftables (it provides /usr/bin/nft) or set PLAYPEN_NFT",
     ));
     if matches!(mode, Mode::Egress) {
         let found = crate::tools::pasta();
         checks.push(tool_check(
             "pasta",
-            found.as_deref(),
+            &found,
             "install passt (it provides /usr/bin/pasta) or set PLAYPEN_PASTA",
         ));
     }
@@ -1025,7 +1040,7 @@ pub(crate) fn run_formatted(mode: Mode, format: Format) -> i32 {
         .join("; ");
     let mut probes = Vec::new();
 
-    if prereqs_ok && let Some(nft) = nft.as_deref() {
+    if prereqs_ok && let Ok(Some(nft)) = nft.as_ref().map(Option::as_deref) {
         let executed = match mode {
             Mode::Offline => vec![
                 self_command(&["--no-network"], &["true"]),
@@ -1226,6 +1241,20 @@ fn print_result(
 
 #[cfg(test)]
 mod tests {
+
+    /// bn-1nil: a tool search that did not finish fails the tool's check
+    /// with what it said, where a tool not found says how to get it.
+    #[test]
+    fn a_tool_search_that_did_not_finish_fails_its_check() {
+        let stalled =
+            "cannot look for pasta: checking /x/pasta did not finish within 5 s and was killed";
+        let c = super::tool_check("pasta", &Err(stalled.to_owned()), "install passt");
+        assert!(!c.ok);
+        assert_eq!(c.detail, stalled);
+        let c = super::tool_check("pasta", &Ok(None), "install passt");
+        assert!(!c.ok);
+        assert_eq!(c.detail, "not found; install passt");
+    }
 
     #[test]
     fn the_native_filter_probe_is_untested_without_a_filter_for_the_architecture() {

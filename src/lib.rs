@@ -35,6 +35,8 @@ pub mod firecracker;
 pub mod fixture;
 #[cfg(test)]
 mod forked_tests;
+#[cfg(test)]
+mod fuse_hang;
 mod grant_use;
 pub mod grants;
 pub mod guest_channel;
@@ -71,6 +73,7 @@ pub mod slots;
 pub mod sockets;
 mod suggest;
 mod terminal_relay;
+mod tool_start;
 pub mod tools;
 pub mod tripwire;
 pub mod vmm_jail;

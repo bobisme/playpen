@@ -865,6 +865,56 @@ fn failing_pasta_starts_nothing() {
     assert_not_started_with(("PLAYPEN_PASTA", &pasta), "pasta did not come up");
 }
 
+/// A signal to playpen's process group (a Ctrl-C, a supervisor's TERM)
+/// while pasta starts ends the run by that signal, not as a pasta failure:
+/// pasta shares the group, and starts with playpen's blocked signals
+/// (bn-1nil's independent review, finding 1).
+#[test]
+fn a_signal_to_the_group_while_pasta_starts_ends_the_run_by_that_signal() {
+    require_sandbox!();
+    for (sig, name) in [
+        (nix::sys::signal::Signal::SIGINT, "int"),
+        (nix::sys::signal::Signal::SIGTERM, "term"),
+        (nix::sys::signal::Signal::SIGHUP, "hup"),
+    ] {
+        let dir = tmpdir(&format!("pasta-slow-{name}-mark"));
+        let mark = dir.join("starting");
+        let _ = std::fs::remove_file(&mark);
+        let pasta = fake_tool(
+            &format!("pasta-slow-{name}"),
+            &format!(
+                "#!/bin/sh\n: >'{}'\nsleep 2\nPATH=/usr/bin:/usr/sbin:/bin:/sbin exec pasta \"$@\"\n",
+                mark.display()
+            ),
+        );
+        let mut cmd = playpen(&["run", "--allow", "192.0.2.1:443/tcp", "--", "sleep", "30"]);
+        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+        let child = cmd
+            .env("PLAYPEN_PASTA", &pasta)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("{e}"));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !mark.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(mark.exists(), "{name}: pasta was not started");
+        // Well inside the 2 s.
+        std::thread::sleep(Duration::from_millis(300));
+        let group = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap_or(0));
+        nix::sys::signal::killpg(group, sig).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(128 + sig as i32), "{name}: {err}");
+        assert!(
+            err.contains(&format!("command was killed by signal {}", sig as i32)),
+            "{name}: {err}"
+        );
+        assert!(!err.contains("pasta did not come up"), "{name}: {err}");
+    }
+}
+
 #[test]
 fn missing_command_runs_nothing() {
     require_sandbox!();

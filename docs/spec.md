@@ -3233,26 +3233,57 @@ Not part of the stable interface, hidden from `--help`:
 Each step either succeeds or stops the run with a message that ends
 `nothing was run`; the command is never started after a failed step.
 
-Once the program has started, every program a step runs has a bound
-from what it does (bn-3cwg):
+Every program a step runs has a bound from what it does, from the start
+of its exec to its end (bn-3cwg, bn-1nil):
 `newuidmap` and `newgidmap` 5 s each, `pasta` 10 s, `busctl` 15 s (its
 own D-Bus timeout 10 s), the overlay check 10 s, the HTTP fixture's
 launcher 5 s, `mke2fs` for the hostile preview's input image 60 s and
 1 s more per 16 MiB of the tree. Each runs in playpen's own process
 group, so a kill of that group reaches it too. Past its bound the
-program is killed, and the message names it, as in `pasta did not come
-up: PATH did not finish in time and was killed`; one that `SIGKILL` does
-not end within 2 s (in uninterruptible
+program is killed with what it started (found by parentage when the bound
+passes, so one in a session of its own too), and the message names it,
+as in `pasta did not come up: PATH did not finish in time and was
+killed`; one that `SIGKILL` does not end within 2 s (in uninterruptible
 sleep) is left running and named with its PID and what it waits in (`it
 was left running: PID N had not ended 2000 ms after SIGKILL: it is in
 uninterruptible sleep (state D, waiting in WCHAN) ...`). So a tool that
 sticks once started costs the operator its bound and a refusal that says
 which.
 
-Starting a program is not yet bounded. A program whose start stalls on a
+Its start is inside that bound. A program whose exec stalls on a
 filesystem that stops answering reads (a hung FUSE or NFS mount holding
-the program, its interpreter, or the path playpen checks before running
-it) can hang setup with nothing named; bn-1nil covers it.
+the program or its interpreter) is past its bound killed and named as
+`PATH did not start in time (its exec had not finished) and was killed`;
+such an exec does not end on `SIGKILL` until the filesystem answers or
+goes, so it is left running and named in state D as above. A program
+keeps none of playpen's descriptors but its standard input, output and
+error and the pipe that says how its exec went, so one stuck in its exec
+holds no pipe a part of playpen waits to see the end of. A program that
+cannot be run is refused as `PATH cannot be run: ERROR`.
+
+playpen starts itself twice under the same rules: for the removal of what
+killed runs left (5 s, its exec included; what it says is passed on to
+stderr) and for the HTTP fixture's server, whose exec has 5 s and is
+otherwise refused as `the HTTP fixture (PATH probe http-fixture) did not
+start within 5 s (its exec had not finished)`. The fixture's launcher,
+which forks that server and exits, has the same 5 s, and past them the
+refusal is `the HTTP fixture's launcher (PATH probe http-fixture) did not
+end within 5 s and was killed`.
+
+A program playpen starts keeps playpen's signal mask. So a `SIGINT`,
+`SIGTERM` or `SIGHUP` sent to playpen's process group (a Ctrl-C) while
+`pasta` starts does not end `pasta`: the run goes on to the command's
+start and ends by that signal, with exit status 130, 143 or 129.
+
+Finding a tool on `PATH` (step 2, and `busctl`, `newuidmap`,
+`newgidmap` and `mke2fs` where a step needs them) checks each candidate
+path in a child process, within 5 s: past it the child is killed and the
+refusal names the path, as in `cannot look for pasta: checking DIR/pasta
+did not finish within 5 s and was killed`, with the child named in state
+D when it is left. That child holds none of playpen's descriptors but the
+pipe it answers on, so whoever reads playpen's output or `--events-fd`
+sees their end when playpen exits, even with the child left. A tool set by its `PLAYPEN_*` variable is taken as it
+is, unchecked, and is bounded when it is run.
 
 pasta leaves a daemon in a session of its own, which killing pasta
 does not reach. When pasta's start fails (past its bound, as when the
@@ -3269,7 +3300,8 @@ running: PID N ...` for one that outlives both.
    `--capture` file. Policy failures exit 2. (The `--report` file was
    created before this step. With `--pass`, the pass's directory is opened
    here and held for the re-reads.)
-2. **Find the tools**: `nft`, and `pasta` unless `--no-network`.
+2. **Find the tools**: `nft`, and `pasta` unless `--no-network`, each
+   search within 5 s (above).
 3. **Check the process**: exactly one thread (required for creating a user
    namespace) and not root; Landlock ABI 9 unless `--without-landlock`.
    Mark every descriptor above 2 close-on-exec. Block the forwarded

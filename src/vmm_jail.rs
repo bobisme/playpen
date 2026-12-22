@@ -472,6 +472,10 @@ fn started(keeper: Pid, status: &OwnedFd) -> Result<Jailed, JailError> {
                     )
                 })
             });
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the keeper K has said how the jail ended and leaves; the hostile chain's waits are bn-3s38"
+            )]
             while waitpid(keeper, None) == Err(Errno::EINTR) {}
             Err(device.unwrap_or_else(|| {
                 JailError::Jail(
@@ -496,6 +500,10 @@ impl Jailed {
     ///
     /// # Errors
     /// When K cannot be waited for.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "waits for K for as long as the VMM runs, by design; the hostile chain's waits are bn-3s38"
+    )]
     pub fn wait(&self) -> Result<i32, String> {
         loop {
             match waitpid(self.keeper, None) {
@@ -573,6 +581,10 @@ fn keeper(
     write_line(&status, &format!("vmm {vmm}"));
     // The caller reads until V's exec closes the last copy.
     drop(status);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the keeper K waits for the VMM for as long as it runs, by design; the hostile chain's waits are bn-3s38"
+    )]
     loop {
         match waitpid(vmm, None) {
             Ok(WaitStatus::Exited(_, code)) => return code,

@@ -253,9 +253,9 @@ fn check(args: &RunArgs, stdout_report: bool) -> Result<Plan, String> {
             }
         }
     }
-    let nft =
-        crate::tools::nft().ok_or("nft (nftables) was not found; install it or set PLAYPEN_NFT")?;
-    let pasta = crate::tools::pasta()
+    let nft = crate::tools::nft()?
+        .ok_or("nft (nftables) was not found; install it or set PLAYPEN_NFT")?;
+    let pasta = crate::tools::pasta()?
         .ok_or("pasta (from the passt package) was not found; install it or set PLAYPEN_PASTA")?;
     if let Some(why) = plant.refusal(&approval) {
         return Err(why);

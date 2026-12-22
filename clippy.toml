@@ -11,4 +11,11 @@ disallowed-methods = [
     { path = "std::process::Command::status", reason = "waits without a bound (bn-3cwg); use sandbox::run_tool" },
     { path = "std::process::Child::wait", reason = "waits without a bound (bn-3cwg); use sandbox::run_tool, or try_wait with a deadline and sandbox::reap_within" },
     { path = "std::process::Child::wait_with_output", reason = "waits without a bound (bn-3cwg); use sandbox::run_tool" },
+    { path = "std::process::Command::spawn", reason = "returns only once the child's exec has finished, and an exec that reads its program from a filesystem that stops answering never does, before any deadline has begun (bn-1nil); use sandbox::run_tool, which starts it with tool_start::start" },
+    { path = "nix::sys::wait::waitpid", reason = "without WNOHANG it waits without a bound (bn-1nil); poll with WNOHANG to a deadline, as sandbox::reap_within does" },
+    { path = "nix::sys::wait::waitid", reason = "without WNOHANG it waits without a bound (bn-1nil); poll with WNOHANG to a deadline, as sandbox::reap_within does" },
+    { path = "libc::waitpid", reason = "without WNOHANG it waits without a bound (bn-1nil); poll with WNOHANG to a deadline, as sandbox::reap_within does" },
+    { path = "libc::waitid", reason = "without WNOHANG it waits without a bound (bn-1nil); poll with WNOHANG to a deadline, as sandbox::reap_within does" },
+    { path = "libc::wait", reason = "waits without a bound (bn-1nil); poll waitpid with WNOHANG to a deadline" },
+    { path = "nix::sys::wait::wait", reason = "waits without a bound (bn-1nil); poll waitpid with WNOHANG to a deadline" },
 ]

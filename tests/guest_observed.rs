@@ -204,11 +204,13 @@ type Case = fn();
 mod run_stuck;
 #[path = "guest_observed/setup_stuck.rs"]
 mod setup_stuck;
+#[path = "guest_observed/start_stuck.rs"]
+mod start_stuck;
 /// The cases, by name.
 #[path = "guest_observed/teardown.rs"]
 mod teardown;
 
-const CASES: [(&str, Case); 96] = [
+const CASES: [(&str, Case); 99] = [
     (
         "a_launcher_s_exited_threads_and_processes_never_block_its_run_s_controllers",
         vacated_setup,
@@ -571,6 +573,18 @@ const CASES: [(&str, Case); 96] = [
         setup_stuck::cleanup_mapper_case,
     ),
     (
+        "start_stuck_a_pasta_whose_exec_never_reads_is_refused_in_a_bounded_time_and_named",
+        start_stuck::pasta_exec_case,
+    ),
+    (
+        "start_stuck_a_pasta_on_path_whose_stat_never_answers_is_refused_in_a_bounded_time_and_named",
+        start_stuck::pasta_path_case,
+    ),
+    (
+        "start_stuck_a_newuidmap_whose_exec_never_reads_is_refused_in_a_bounded_time_and_named",
+        start_stuck::mapper_exec_case,
+    ),
+    (
         "run_stuck_a_default_command_in_d_costs_a_bounded_wait_and_a_report",
         run_stuck::default_command_case,
     ),
@@ -788,6 +802,7 @@ fn main() {
     teardown::modes();
     run_stuck::modes();
     setup_stuck::modes();
+    start_stuck::modes();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("--planted-service") {
         planted_service(&args);

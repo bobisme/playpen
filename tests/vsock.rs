@@ -62,7 +62,7 @@ fn requirements() -> Result<&'static str, String> {
     if max.trim().is_empty() || max.trim() == "0" {
         return Err("user namespaces are not available".into());
     }
-    if playpen::tools::nft().is_none() {
+    if playpen::tools::nft()?.is_none() {
         return Err("nft is not installed".into());
     }
     match playpen::vsock::prepare() {
@@ -124,7 +124,7 @@ fn read_report(path: &Path) -> serde_json::Value {
 fn the_sandbox_reads_vsock_mode_local() {
     let python = require_vsock!();
     let mut modes: Vec<(&str, Vec<&str>)> = vec![("offline", vec!["--no-network"])];
-    if playpen::tools::pasta().is_some() {
+    if playpen::tools::pasta().expect("look for pasta").is_some() {
         // A documentation address: nothing is sent anywhere.
         modes.push(("egress", vec!["--allow", "192.0.2.1:9/tcp"]));
     } else {

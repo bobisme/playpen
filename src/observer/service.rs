@@ -969,6 +969,7 @@ impl Child {
             return Ok(Some(st));
         }
         let mut st = 0;
+        #[expect(clippy::disallowed_methods, reason = "WNOHANG: never waits")]
         // SAFETY: reaping our own, not yet reaped, child without blocking.
         let r = unsafe { libc::waitpid(self.pid, &raw mut st, libc::WNOHANG) };
         if r < 0 {
@@ -1004,9 +1005,15 @@ impl Child {
                 0_u32,
             )
         } == 0;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "reaps, after SIGKILL by its pidfd, playpen's own fork, which runs no program"
+        )]
         // SAFETY: the child is ours and not reaped: its PID is still its
         // own (a zombie keeps it), so this reaps it and nothing else.
-        unsafe { libc::waitpid(self.pid, std::ptr::null_mut(), 0) };
+        unsafe {
+            libc::waitpid(self.pid, std::ptr::null_mut(), 0)
+        };
         self.reaped = Some(128 + libc::SIGKILL);
         sent
     }
@@ -1072,6 +1079,10 @@ fn fork_probe(file: &File) -> Result<Child, String> {
         // SAFETY: the child is ours and not reaped, so its PID is its own.
         unsafe {
             libc::kill(pid, libc::SIGKILL);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "reaps, after SIGKILL, playpen's own fork, which runs no program"
+            )]
             libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
         return Err(format!("pidfd_open: {e}"));

@@ -309,7 +309,9 @@ fn ranges() -> Result<(Range, Range), String> {
 }
 
 fn tool(env: &str, name: &str) -> Result<PathBuf, String> {
-    crate::tools::find(env, name).ok_or_else(|| {
+    crate::tools::find(env, name)
+        .map_err(|e| format!("--profile native {e}"))?
+        .ok_or_else(|| {
         format!("--profile native needs {name} (shadow's uidmap tools), which was not found; {OR_CALLER}")
     })
 }

@@ -1254,6 +1254,10 @@ impl<'a> HelperStop<'a> {
             // SAFETY: waitid fills a zeroed siginfo_t; WNOWAIT leaves the
             // report for the broker's reaper.
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "NOT bounded: a broker thread stuck reading the pass on a filesystem that stopped answering never stops, and this waits for it (bn-1nil's independent review, finding 5)"
+            )]
             // SAFETY: a live pidfd of a child and a live siginfo_t.
             let r = unsafe {
                 libc::waitid(

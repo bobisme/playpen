@@ -36,7 +36,6 @@ use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use nix::errno::Errno;
 use nix::fcntl::{OFlag, open};
@@ -474,6 +473,10 @@ pub fn open_as(
     let _ = nix::unistd::write(&go_w, if mapped.is_ok() { b"1" } else { b"0" });
     drop(go_w);
     let msg = read_all(&res_r);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the probe, playpen's own fork, which runs no program, has answered or closed its result pipe and exits; its open of the device is not bounded, as the read before this is not (bn-3s38)"
+    )]
     while nix::sys::wait::waitpid(child, None) == Err(Errno::EINTR) {}
     mapped?;
     read_step(&msg)
@@ -612,10 +615,10 @@ fn map_probe(
             "group",
         ),
     ] {
-        let mut cmd = Command::new(tool);
+        let mut cmd = crate::sandbox::ToolCommand::new(tool);
         cmd.args(crate::identity::map_args(child.as_raw(), own, id));
         // Bounded (bn-3cwg).
-        let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::MAP).map_err(|e| {
+        let out = crate::sandbox::run_tool(&cmd, crate::sandbox::tool_wait::MAP).map_err(|e| {
             format!(
                 "cannot try the VMM's open: cannot map {what} ID {id}: {} {e}",
                 tool.display()

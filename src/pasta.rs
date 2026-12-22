@@ -3,7 +3,6 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
@@ -89,7 +88,7 @@ pub fn start(pasta: &Path, target: Pid, capture: Option<&Capture>) -> Result<Pas
     // Absolute, as pasta may start in the capture's directory.
     let pid_file =
         std::path::absolute(dir.join("pasta.pid")).unwrap_or_else(|_| dir.join("pasta.pid"));
-    let mut command = Command::new(pasta);
+    let mut command = crate::sandbox::ToolCommand::new(pasta);
     command.args(args(&pid_file, target, capture.map(Capture::name)));
     if let Some(c) = capture {
         command.current_dir(c.pasta_dir());
@@ -98,7 +97,7 @@ pub fn start(pasta: &Path, target: Pid, capture: Option<&Capture>) -> Result<Pas
     // its stderr open and the launcher never returned. pasta's daemon
     // starts a session of its own and points its standard streams at
     // /dev/null, so the pipes close once it is up; nothing is killed then.
-    let out = crate::sandbox::run_tool_detached(command, crate::sandbox::tool_wait::PASTA);
+    let out = crate::sandbox::run_tool_detached(&command, crate::sandbox::tool_wait::PASTA);
     let out = match out {
         Ok(o) => o,
         Err(e) => {

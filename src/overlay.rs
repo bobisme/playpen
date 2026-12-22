@@ -193,6 +193,10 @@ fn idmap_userns(outer: u32) -> Result<OwnedFd, String> {
                 .map_err(|e| format!("cannot open the ID mapping's user namespace: {e}"))
             })();
             drop(go_w);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the ID-mapping child, playpen's own fork, which runs no program, leaves once go_w closes"
+            )]
             while nix::sys::wait::waitpid(child, None) == Err(Errno::EINTR) {}
             made
         }
@@ -465,10 +469,10 @@ pub fn check_idmap() -> Result<(), String> {
 /// [`check_idmap`], asking `exe` (this playpen but in tests), within
 /// [`crate::sandbox::tool_wait::OVERLAY_PROBE`] (bn-3cwg).
 fn check_idmap_with(exe: &std::path::Path) -> Result<(), String> {
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = crate::sandbox::ToolCommand::new(exe);
     cmd.args(["probe", "overlay-idmap"]);
     // Bounded (bn-3cwg): the probe mounts, and can block on a filesystem.
-    let out = crate::sandbox::run_tool(cmd, crate::sandbox::tool_wait::OVERLAY_PROBE)
+    let out = crate::sandbox::run_tool(&cmd, crate::sandbox::tool_wait::OVERLAY_PROBE)
         .map_err(|e| unknown(&format!("the check (playpen probe overlay-idmap) {e}")))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let line = text.trim();

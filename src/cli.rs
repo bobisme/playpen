@@ -1981,103 +1981,45 @@ fn check_limits(args: &RunArgs) -> Result<Option<crate::cgroup::Limits>, String>
 const REAP_AT_LAUNCH: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Runs `playpen cleanup --quiet` in a process group of its own, which says
-/// what it removed on the shared stderr, and kills the group once
+/// what it removed on this process's stderr, and kills the group once
 /// [`REAP_AT_LAUNCH`] has passed (review cr-29q25e): a large copy or a
-/// stalled mapping tool cannot hold the launch. What it had not finished
-/// stays dead for the next run.
+/// stalled mapping tool cannot hold the launch, nor can this binary's own
+/// exec (bn-1nil). What it had not finished stays dead for the next run.
 fn reap_at_launch() {
-    use std::os::unix::process::CommandExt as _;
-    let exe = match std::env::current_exe() {
-        Ok(e) => e,
-        Err(e) => {
-            sayln!("playpen: cannot look for what killed runs left: {e}");
-            return;
-        }
+    let said = match std::env::current_exe() {
+        Ok(exe) => reap_at_launch_from(&exe, REAP_AT_LAUNCH),
+        Err(e) => Some(format!("cannot look for what killed runs left: {e}")),
     };
-    let child = std::process::Command::new(exe)
-        .args(["cleanup", "--quiet"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .process_group(0)
-        .spawn();
-    let mut child = match child {
-        Ok(c) => c,
-        Err(e) => {
-            sayln!("playpen: cannot look for what killed runs left: {e}");
-            return;
-        }
-    };
-    if ended_within(&child, REAP_AT_LAUNCH) {
-        // It has ended: this reaps it at once.
-        let _ = crate::sandbox::wait_within(&mut child, Duration::ZERO, true);
-        return;
+    if let Some(said) = said {
+        sayln!("playpen: {said}");
     }
-    // Killed with its group, and reaped within `REAP_WAIT`: one that
-    // `SIGKILL` does not end is left and named, never waited for
-    // (bn-3cwg).
-    let left = crate::sandbox::wait_within(&mut child, Duration::ZERO, true)
-        .err()
-        .and_then(|e| {
-            e.split_once("; it was left running: ")
-                .map(|(_, w)| w.to_owned())
-        })
-        .map_or_else(String::new, |w| format!(" (it was left running: {w})"));
-    sayln!(
-        "playpen: stopped removing what killed runs left after {} s{left}; the rest waits for the next run or `playpen cleanup`",
-        REAP_AT_LAUNCH.as_secs()
-    );
 }
 
-/// Whether `child` has ended within `limit`, without reaping it, so its ID
-/// names it until it is waited for. Polls a pidfd: the launch goes on as
-/// soon as the child ends, and no thread is started, since the launcher
-/// must be single-threaded to create a user namespace (bn-1ho). A pidfd
-/// that cannot be had counts as not ended, so the child is stopped.
-fn ended_within(child: &std::process::Child, limit: std::time::Duration) -> bool {
-    use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
-    let Ok(pid) = libc::pid_t::try_from(child.id()) else {
-        return false;
-    };
-    // SAFETY: pidfd_open takes a process ID and flags and returns a new
-    // descriptor or -1.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    let Ok(fd) = i32::try_from(fd) else {
-        return false;
-    };
-    if fd < 0 {
-        return false;
-    }
-    // SAFETY: the descriptor was just returned and nothing else owns it.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    readable_within(limit, |ms| {
-        let mut fds = [nix::poll::PollFd::new(
-            fd.as_fd(),
-            nix::poll::PollFlags::POLLIN,
-        )];
-        nix::poll::poll(&mut fds, nix::poll::PollTimeout::from(ms))
-    })
-}
-
-/// Calls `poll` with what is left of `limit` in milliseconds until it
-/// reports a ready descriptor (true) or `limit` has passed (false). An
-/// interrupted call is retried only while time is left, so a `poll` that
-/// is always interrupted, as under a filter that makes it fail with EINTR,
-/// still ends at the limit (review cr-236pg9). Any other error is false.
-fn readable_within(
+/// [`reap_at_launch`] with the playpen at `exe`, within `limit`; what to say
+/// when it did not finish.
+pub(crate) fn reap_at_launch_from(
+    exe: &std::path::Path,
     limit: std::time::Duration,
-    mut poll: impl FnMut(u16) -> nix::Result<i32>,
-) -> bool {
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let ms = u16::try_from(left.as_millis()).unwrap_or(u16::MAX);
-        match poll(ms) {
-            Ok(n) if n > 0 => return true,
-            Ok(_) | Err(nix::errno::Errno::EINTR) if left.is_zero() => return false,
-            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-            Err(_) => return false,
-        }
+) -> Option<String> {
+    let mut cmd = crate::sandbox::ToolCommand::new(exe);
+    cmd.args(["cleanup", "--quiet"]);
+    let e = crate::sandbox::run_cleanup(&cmd, limit).err()?;
+    if let Some(why) = e.strip_prefix("cannot be run: ") {
+        return Some(format!("cannot look for what killed runs left: {why}"));
     }
+    // One that `SIGKILL` does not end is left and named (bn-3cwg).
+    let left = e
+        .split_once("; it was left running: ")
+        .map_or_else(String::new, |(_, w)| format!(" (it was left running: {w})"));
+    if e.starts_with("did not ") {
+        return Some(format!(
+            "stopped removing what killed runs left after {} s{left}; the rest waits for the next run or `playpen cleanup`",
+            limit.as_secs()
+        ));
+    }
+    Some(format!(
+        "removing what killed runs left: playpen cleanup {e}"
+    ))
 }
 
 /// `playpen cleanup`: 0 when nothing dead is left, 1 otherwise. The lines
@@ -3936,27 +3878,34 @@ fn run(args: &RunArgs, format: Format) -> i32 {
         report.playpen_exit_status = EXIT_ERROR;
         finish(file, report)
     };
-    let Some(nft) = crate::tools::nft() else {
-        discard();
-        return fail(
-            &mut report,
-            report_file.as_mut(),
-            Outcome::NotStarted,
-            "nft (nftables) was not found; install it or set PLAYPEN_NFT; nothing was run".into(),
-        );
+    let nft = match crate::tools::nft() {
+        Ok(Some(nft)) => nft,
+        found => {
+            discard();
+            let msg = found.err().map_or_else(
+                || {
+                    "nft (nftables) was not found; install it or set PLAYPEN_NFT; nothing was run"
+                        .to_owned()
+                },
+                |e| format!("{e}; nothing was run"),
+            );
+            return fail(&mut report, report_file.as_mut(), Outcome::NotStarted, msg);
+        }
     };
     let pasta = if args.no_network {
         PathBuf::from("pasta")
-    } else if let Some(p) = crate::tools::pasta() {
-        p
     } else {
-        discard();
-        return fail(
-            &mut report,
-            report_file.as_mut(),
-            Outcome::NotStarted,
-            "pasta (from the passt package) was not found; install it, set PLAYPEN_PASTA, or use --no-network; nothing was run".into(),
-        );
+        match crate::tools::pasta() {
+            Ok(Some(p)) => p,
+            found => {
+                discard();
+                let msg = found.err().map_or_else(
+                    || "pasta (from the passt package) was not found; install it, set PLAYPEN_PASTA, or use --no-network; nothing was run".to_owned(),
+                    |e| format!("{e}; nothing was run"),
+                );
+                return fail(&mut report, report_file.as_mut(), Outcome::NotStarted, msg);
+            }
+        }
     };
     report.granted = checked
         .grants
@@ -4476,27 +4425,6 @@ fn explicitly_missing(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// A poll that is always interrupted ends at the limit (review
-    /// cr-236pg9); a ready descriptor ends it at once.
-    #[test]
-    fn an_always_interrupted_poll_ends_at_the_limit() {
-        let limit = std::time::Duration::from_millis(30);
-        let start = std::time::Instant::now();
-        let mut calls = 0_u64;
-        let ready = super::readable_within(limit, |_| {
-            calls += 1;
-            // A guard, so a loop that never ends fails rather than hangs.
-            assert!(
-                start.elapsed() < std::time::Duration::from_secs(5),
-                "never ended after {calls} calls"
-            );
-            Err(nix::errno::Errno::EINTR)
-        });
-        assert!(!ready);
-        assert!(start.elapsed() >= limit);
-        assert!(super::readable_within(limit, |_| Ok(1)));
-    }
-
     use super::*;
 
     /// The start line names every place the native Landlock rules let the

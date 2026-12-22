@@ -64,7 +64,6 @@ use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::errno::Errno;
@@ -1222,7 +1221,9 @@ fn same_source(source: &crate::grants::Object) -> Result<(), String> {
 }
 
 fn make_input_image(dir: &Path, image: &Path) -> Result<(), String> {
-    let mke2fs = crate::tools::find("PLAYPEN_MKE2FS", "mke2fs").ok_or(
+    let mke2fs = crate::tools::find("PLAYPEN_MKE2FS", "mke2fs")
+        .map_err(|e| format!("--workspace-copy under the hostile preview {e}"))?
+        .ok_or(
         "--workspace-copy under the hostile preview needs mke2fs (from e2fsprogs) to build the input image; install it or set PLAYPEN_MKE2FS",
     )?;
     let bytes = tree_bytes(dir)?;
@@ -1239,7 +1240,7 @@ fn make_image_with(
     limit: Duration,
 ) -> Result<(), String> {
     let kib = (bytes / 4 * 5 + (16 << 20)) / 1024;
-    let mut cmd = Command::new(mke2fs);
+    let mut cmd = crate::sandbox::ToolCommand::new(mke2fs);
     cmd.args([
         "-q",
         "-t",
@@ -1254,7 +1255,7 @@ fn make_image_with(
     .arg(image)
     .arg(format!("{kib}k"));
     // Bounded (bn-3cwg): it copies the tree, so its bound grows with it.
-    let out = crate::sandbox::run_tool(cmd, limit).map_err(|e| {
+    let out = crate::sandbox::run_tool(&cmd, limit).map_err(|e| {
         format!(
             "mke2fs could not make the input image from {}: {} {e}",
             dir.display(),
@@ -1525,6 +1526,10 @@ fn stage_c(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd) -> i32 {
         }
         Ok(ForkResult::Parent { child }) => {
             drop(alive_r);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "C waits for the supervisor S, playpen's own fork, which runs no program, for as long as the run lasts; the hostile chain's waits are bn-3s38"
+            )]
             loop {
                 match waitpid(child, None) {
                     Ok(WaitStatus::Exited(_, c)) => return c,
@@ -1767,6 +1772,10 @@ fn stage_s(s: &Setup<'_>, up: &OwnedFd, down: &OwnedFd, alive: &OwnedFd) -> SupR
             rep.errors.push(e);
         }
         drop(stop_w);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "S waits for the receiver, playpen's own fork, which runs no program, which leaves when stop_w closes; the hostile chain's waits are bn-3s38"
+        )]
         loop {
             match waitpid(receiver, None) {
                 Ok(WaitStatus::Exited(..) | WaitStatus::Signaled(..)) | Err(Errno::ECHILD) => break,
@@ -2944,6 +2953,10 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
             ));
         }
     }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "P waits for C, playpen's own fork, which runs no program, for as long as the run lasts; the hostile chain's waits are bn-3s38"
+    )]
     loop {
         match waitpid(c, None) {
             Ok(WaitStatus::Exited(_, 0)) => break,
@@ -3089,6 +3102,7 @@ fn launch(s: &Setup<'_>, report: &mut HostileReport, scope_at: f64) -> Launched 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use std::process::Stdio;
 
     /// bn-3cwg: an mke2fs that does not answer is killed at its bound and

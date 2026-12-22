@@ -122,6 +122,7 @@ impl Relay {
             return Err(io::Error::other("terminal relay is stopped"));
         }
         let mut status = 0;
+        #[expect(clippy::disallowed_methods, reason = "WNOHANG: never waits")]
         let result = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
         if result == 0 {
             return Ok(());
@@ -149,6 +150,7 @@ impl Relay {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         let mut status = 0;
         loop {
+            #[expect(clippy::disallowed_methods, reason = "WNOHANG: never waits")]
             let waited = unsafe { libc::waitpid(self.pid, &raw mut status, libc::WNOHANG) };
             if waited == self.pid || waited < 0 {
                 break;
@@ -156,6 +158,10 @@ impl Relay {
             if std::time::Instant::now() >= deadline {
                 unsafe {
                     libc::kill(self.pid, libc::SIGKILL);
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "reaps, after SIGKILL, the relay, playpen's own fork, which runs no program"
+                    )]
                     libc::waitpid(self.pid, &raw mut status, 0);
                 }
                 break;

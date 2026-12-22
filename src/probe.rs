@@ -832,6 +832,10 @@ fn raw(r: libc::c_long, fd: bool) -> Result<(), Errno> {
 
 /// Runs `f` in a forked child and returns what it found: calls that would
 /// change this process (a namespace, a tracer) are tried there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the child, playpen's own fork, which runs no program, makes one system call and leaves with _exit"
+)]
 fn in_child(f: fn() -> Result<(), Errno>) -> Result<(), Errno> {
     // SAFETY: the child runs `f`, which makes system calls only, and
     // leaves with _exit.
@@ -921,6 +925,10 @@ fn namespace_checks(out: &mut Vec<Value>) {
             }
             if r > 0 {
                 let pid = i32::try_from(r).unwrap_or(0);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "the clone child, playpen's own fork, which runs no program, leaves at once with _exit"
+                )]
                 let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(pid), None);
             }
             raw(r, false)

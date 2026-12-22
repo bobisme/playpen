@@ -4,11 +4,10 @@ use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::{Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 
 const LIMIT: usize = 64 * 1024;
@@ -52,6 +51,17 @@ impl Fixture {
         Ok(value)
     }
 
+    /// Any fixture.
+    #[cfg(test)]
+    pub(crate) fn for_a_test() -> Self {
+        Self {
+            method: "GET".into(),
+            path: "/".into(),
+            status: 200,
+            body: "x".into(),
+        }
+    }
+
     pub(crate) fn load(path: &Path) -> Result<Self, String> {
         Self::read(File::open(path).map_err(|e| format!("fixture {}: {e}", path.display()))?)
     }
@@ -65,38 +75,50 @@ impl Fixture {
         io.set_read_timeout(timeout).map_err(|e| e.to_string())?;
         io.set_write_timeout(timeout).map_err(|e| e.to_string())?;
         let input = peer.try_clone().map_err(|e| e.to_string())?;
-        let mut cmd = Command::new(exe);
+        let mut cmd = crate::sandbox::ToolCommand::new(exe);
         // The helper reads no variable, and it runs as the command's ID: the
         // command can read its /proc/<pid>/environ, so under --profile native
         // an inherited environment would undo the allowlist (bn-vsa).
-        cmd.env_clear()
-            .args(["probe", "http-fixture"])
-            .stdin(Stdio::from(OwnedFd::from(input)))
-            .stdout(Stdio::from(OwnedFd::from(peer)))
-            .stderr(Stdio::null());
-        adopt_into_namespace_init(&mut cmd);
-        let mut launcher = cmd
-            .spawn()
-            .map_err(|e| format!("cannot start HTTP fixture: {e}"))?;
-        drop(cmd);
-        // Bounded (bn-3cwg): the launcher forks the server and exits.
-        crate::sandbox::wait_within(&mut launcher, crate::sandbox::tool_wait::FIXTURE, false)
-            .map_err(|e| format!("the HTTP fixture's launcher {e}"))?;
+        cmd.env_clear().args(["probe", "http-fixture"]);
+        // An orphan, which the namespace's init adopts: the workload can
+        // then wait for its own children without waiting for the fixture.
+        let (launcher, mut status) =
+            crate::tool_start::start_orphan(&cmd, OwnedFd::from(input), OwnedFd::from(peer))
+                .map_err(|e| format!("cannot start HTTP fixture: {e}"))?;
+        let deadline = Instant::now() + crate::sandbox::tool_wait::FIXTURE;
+        launcher_ended(launcher, exe, deadline)?;
+        // Its exec is bounded (bn-1nil). A server stuck in it is not killed
+        // here: this refusal ends the run, and with it the PID namespace
+        // the server is in.
+        loop {
+            match crate::tool_start::exec_status(&mut status) {
+                Some(Ok(())) => break,
+                Some(Err(errno)) => {
+                    return Err(format!(
+                        "cannot start HTTP fixture: {}",
+                        std::io::Error::from_raw_os_error(errno)
+                    ));
+                }
+                None if Instant::now() >= deadline => {
+                    return Err(format!(
+                        "the HTTP fixture ({} probe http-fixture) did not start within {} s (its exec had not finished)",
+                        exe.display(),
+                        crate::sandbox::tool_wait::FIXTURE.as_secs()
+                    ));
+                }
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
         serde_json::to_writer(&io, self).map_err(|e| e.to_string())?;
         io.shutdown(Shutdown::Write).map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        BufReader::new(io)
-            .take(32)
-            .read_line(&mut line)
-            .map_err(|e| {
-                // A server that never answers costs the socket's 5 s
-                // (bn-3cwg): `pre_exec` forks, so the launcher waited for
-                // above has exited at once, whatever the server does.
-                format!(
-                    "the HTTP fixture ({} probe http-fixture) did not say it was ready within 5 s: {e}",
-                    exe.display()
-                )
-            })?;
+        // A server that never answers costs 5 s (bn-3cwg): its launcher,
+        // reaped above, exited at once, whatever the server does.
+        let line = ready_line(&io, Instant::now() + Duration::from_secs(5)).map_err(|e| {
+            format!(
+                "the HTTP fixture ({} probe http-fixture) did not say it was ready within 5 s: {e}",
+                exe.display()
+            )
+        })?;
         let port = line
             .strip_suffix('\n')
             .and_then(|p| p.parse::<u16>().ok())
@@ -170,17 +192,47 @@ impl Fixture {
     }
 }
 
-fn adopt_into_namespace_init(cmd: &mut Command) {
-    // SAFETY: fork and _exit are async-signal-safe. The intermediate child
-    // exits immediately; namespace init adopts the helper. The workload
-    // can then wait for its own children without waiting for the fixture.
-    unsafe {
-        cmd.pre_exec(|| match libc::fork() {
-            -1 => Err(std::io::Error::last_os_error()),
-            0 => Ok(()),
-            _ => libc::_exit(0),
-        });
+/// Reaps `launcher`, this process's child, which forks the server and
+/// exits; one still there at `deadline`
+/// ([`crate::sandbox::tool_wait::FIXTURE`] after its start) is killed and
+/// named.
+fn launcher_ended(launcher: Pid, exe: &Path, deadline: Instant) -> Result<(), String> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if crate::sandbox::reap_within(launcher, left).is_ok() {
+        return Ok(());
     }
+    // Not reaped, so the PID is still its own.
+    let _ = nix::sys::signal::kill(launcher, nix::sys::signal::Signal::SIGKILL);
+    let left = crate::sandbox::reap_within(launcher, crate::sandbox::REAP_WAIT)
+        .err()
+        .map_or_else(String::new, |why| format!("; it was left running: {why}"));
+    Err(format!(
+        "the HTTP fixture's launcher ({} probe http-fixture) did not end within {} s and was killed{left}",
+        exe.display(),
+        crate::sandbox::tool_wait::FIXTURE.as_secs()
+    ))
+}
+
+/// The first line on `io`, or its first 32 bytes, or what came before its
+/// end; by `end`, however often a signal interrupts the wait (`read_line`
+/// starts the socket's whole timeout again after each).
+fn ready_line(mut io: &UnixStream, end: Instant) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    while line.len() < 32 && !line.contains(&b'\n') {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        io.set_read_timeout(Some(left))?;
+        let mut b = [0_u8; 1];
+        match io.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => line.push(b[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    String::from_utf8(line).map_err(|_| std::io::ErrorKind::InvalidData.into())
 }
 
 /// Private helper entry point inside the offline sandbox.
@@ -206,9 +258,46 @@ pub(crate) fn serve() -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// A launcher that does not exit is killed at the 5 s of spec section 5
+    /// and said so; one that has exited is no error (bn-1nil's independent
+    /// review, finding 2: the refusal said "after SIGKILL" with none sent,
+    /// at 2 s, and left it running).
+    #[test]
+    fn a_fixture_launcher_that_does_not_end_is_killed_at_5_s_and_named() {
+        let started = |program: &str, args: &[&str]| {
+            let mut cmd = crate::sandbox::ToolCommand::new(program);
+            cmd.args(args);
+            crate::tool_start::start(&cmd, None, false)
+                .expect("started")
+                .pid
+        };
+        let exe = Path::new("/run/playpen");
+        let bound = crate::sandbox::tool_wait::FIXTURE;
+        assert_eq!(
+            launcher_ended(started("true", &[]), exe, Instant::now() + bound),
+            Ok(())
+        );
+        let pid = started("sleep", &["60"]);
+        let from = Instant::now();
+        let e = launcher_ended(pid, exe, from + bound);
+        let took = from.elapsed();
+        assert_eq!(
+            e,
+            Err("the HTTP fixture's launcher (/run/playpen probe http-fixture) did not end within 5 s and was killed".to_owned())
+        );
+        assert!(
+            took >= Duration::from_secs(5) && took < Duration::from_secs(7),
+            "{took:?}"
+        );
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "PID {pid} is still there"
+        );
+    }
+
     /// bn-3cwg: a fixture server that never says it is ready costs the
-    /// socket's 5 s and is named; the wait for its launcher, which `pre_exec`
-    /// forks away from, is not where the time goes.
+    /// socket's 5 s and is named; the wait for its launcher, which forks it
+    /// and exits, is not where the time goes.
     #[test]
     fn a_fixture_that_never_says_it_is_ready_costs_5_s_and_is_named() {
         let dir = std::env::temp_dir().join(format!("bn3cwg-fixture-{}", std::process::id()));
