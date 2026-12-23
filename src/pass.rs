@@ -313,25 +313,35 @@ impl PassDir {
     /// this loads with the public [`hallpass::load`], reads the file again
     /// (without following a link, at most [`hallpass::MAX_PASS_BYTES`]) and
     /// keeps the bytes only when their digest is the loaded pass's digest.
+    /// When it is not, an edit came in between: both are read again, up to
+    /// [`LOADS`] times in all. The pass there is now may be as good as the
+    /// one before, and the caller takes an error for the end of the run's
+    /// approval (bn-2ssq).
     ///
     /// # Errors
     /// Every error of [`hallpass::load`]; hallpass's `io` error when the
-    /// second read fails or reads other bytes than the loaded ones (the
-    /// file changed in between).
+    /// second read fails, or read other bytes than the loaded ones each
+    /// time.
     pub fn load_bytes(
         &self,
         shown: &Path,
     ) -> Result<(hallpass::LoadedPass, Vec<u8>), hallpass::Error> {
         let through = self.through();
-        let loaded = hallpass::load(&through).map_err(|e| naming(e, shown))?;
-        let bytes = read_pass_bytes(&through).map_err(|message| hallpass::Error::Io {
+        let io = |message| hallpass::Error::Io {
             path: shown.to_path_buf(),
             message,
-        })?;
-        check_bytes(loaded, bytes).map_err(|message| hallpass::Error::Io {
-            path: shown.to_path_buf(),
-            message,
-        })
+        };
+        let mut left = LOADS;
+        loop {
+            left -= 1;
+            let loaded = hallpass::load(&through).map_err(|e| naming(e, shown))?;
+            let bytes = read_pass_bytes(&through).map_err(io)?;
+            match check_bytes(loaded, bytes) {
+                Ok(both) => return Ok(both),
+                Err(message) if left == 0 => return Err(io(message)),
+                Err(_) => {}
+            }
+        }
     }
 
     /// The held directory as a path of this process: `/proc/self/fd/N`.
@@ -520,6 +530,12 @@ impl HeldDir {
         }
     }
 }
+
+/// How often [`PassDir::load_bytes`] loads a pass that is edited between
+/// its two reads. They follow each other at once, and hallpass waits until
+/// an edit is 0.25 s old, so each further time takes one more edit in just
+/// that moment.
+const LOADS: u32 = 5;
 
 /// The pass file's bytes, read without following a link and refused past
 /// [`hallpass::MAX_PASS_BYTES`].

@@ -382,6 +382,12 @@ impl FusePass {
         s.mtime += 1;
     }
 
+    /// The pass's content now.
+    #[allow(dead_code, reason = "only tests/pass_stuck.rs edits what it finds")]
+    pub fn content(&self) -> String {
+        String::from_utf8_lossy(&lock(&self.state).content).into_owned()
+    }
+
     /// What `who` alone reads from now on; `None`: the same as everyone.
     pub fn set_for(&self, who: Who, content: Option<&str>) {
         let mut s = lock(&self.state);

@@ -1713,6 +1713,31 @@ by B, even before P has stopped the command. A `watch` connection gets each
 finding with the new text, digest and state, so a client can act on it
 without another request.
 
+**A spend is tied to the digest last judged good (bn-2ssq).** hallpass reads
+the pass again under its lock, but judges only its own rules there: the
+window, the revocation, the ceilings. An edit that only a re-read judges, a
+changed owner or a destination in use that is gone, let spends through until
+the next one. So B gives hallpass, with every spend and every unit of a
+batch, the digest of the last re-read that found the pass good, taken under
+the lock that the finding is set under. hallpass compares it with the pass
+it reads under its own lock, and records nothing when they differ. Then B
+asks the re-reading thread for a re-read, holding no lock on the ledger, and
+waits 0.5 s for it at most. Spends that come together share one. If the edit
+stops the run, they are refused with that finding. If not, each is tried
+once more, with the new digest; the first try recorded nothing, so its
+`caller_ref` is still new. One retry, not a loop, so that a pass edited over
+and over cannot hold a spend. What is left is refused as `pass-changed`: the
+edit was not judged in time, the pass changed again, or the request's own
+`digest` is not the pass's. It is for that spend only and not latched, since
+the next one may find the edit judged. A client's `digest` never stands in
+for a re-read: it can only refuse. What remains is the spend
+hallpass was already deciding when the edit was saved: it is recorded, with
+the digest of the pass as it was. hallpass reads the pass under its lock and
+decides one request at a time, so that is at most one request over all
+connections together; a batch counts as one, with all its calls (up to 1024
+units). The moment lasts from that read until the entry is written, so a
+long ledger or a slow disk makes it longer.
+
 **B never waits on a read to refuse (bn-111o).** One thread re-reads the
 pass, and it holds no lock while it does. P's `stop` sets the refusal first.
 A spend looks at that refusal last as it is handed to hallpass, under the

@@ -34,8 +34,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use hallpass::{
-    Charge, Digest, Error as HpError, Hallpass, NamedTarget, Refusal, SpendOutcome, SpendRequest,
-    StateDir,
+    Charge, Digest, Error as HpError, Hallpass, NamedTarget, Refusal, RefusalCode, SpendOutcome,
+    SpendRequest, StateDir,
 };
 use nix::fcntl::OFlag;
 use nix::sys::stat::Mode;
@@ -884,10 +884,21 @@ struct Withdrawn {
     message: String,
 }
 
+/// A re-read that found the pass good: when it began, and the digest of the
+/// very bytes it judged. The two are set together, from one read, and only
+/// by [`Shared::recheck`]: a spend is pinned to this digest and to no other
+/// (bn-2ssq).
+#[derive(Debug, Clone, Copy)]
+struct Good {
+    began: Duration,
+    digest: Digest,
+}
+
 /// What the broker last saw of the pass.
 #[derive(Debug, Default)]
 struct Status {
-    /// The digest of the last read, if it could be read.
+    /// The digest of the last read, if it could be read; whatever was found
+    /// of it, so it is only for showing.
     digest: Option<Digest>,
     /// The kind and digest of the last event sent, so a repeated finding is
     /// not sent again.
@@ -901,8 +912,8 @@ struct Status {
     announced: bool,
     /// The last re-read's snapshot.
     last: Arc<Snapshot>,
-    /// When the last re-read that found the pass good began ([`boot_time`]).
-    good: Option<Duration>,
+    /// The last re-read that found the pass good ([`boot_time`]).
+    good: Option<Good>,
     /// Re-reads asked for, and the count the last finished one began at.
     asked: u64,
     answered: u64,
@@ -1028,8 +1039,10 @@ impl Shared {
         let first = status.last_event.is_none();
         status.digest = snap.digest;
         status.last = Arc::clone(&snap);
-        if kind == "pass" {
-            status.good = Some(began);
+        if kind == "pass"
+            && let Some(digest) = snap.digest
+        {
+            status.good = Some(Good { began, digest });
         }
         let key = (kind, snap.digest);
         if status.last_event == Some(key) {
@@ -1134,22 +1147,58 @@ impl Shared {
 
     /// What is latched, and whether the last good re-read is stale.
     fn look(&self) -> (Option<Withdrawn>, bool) {
-        let status = lock(&self.status);
-        (status.withdrawn.clone(), stale(status.good, boot_time()))
+        Self::looked(&lock(&self.status))
     }
 
-    /// The handover of a spend to hallpass: the handle to spend with, or
-    /// why not. Every spend goes through here, once its request is ready,
-    /// and calls hallpass next.
+    fn looked(status: &Status) -> (Option<Withdrawn>, bool) {
+        let good = status.good.map(|g| g.began);
+        (status.withdrawn.clone(), stale(good, boot_time()))
+    }
+
+    /// The handover of a spend to hallpass: the handle to spend with and
+    /// the digest to pin it to, or why not. Every spend goes through here,
+    /// once its request is ready, and calls hallpass next.
     ///
     /// The look is under the lock [`Shared::stopping`] sets its refusal
     /// under, so each spend is either handed over before the stop, and then
     /// in progress when it arrives, or refused; whatever stalled or took
     /// its time since [`Shared::withdrawn`] (review of 21fa7bef). The lock
     /// is not held while hallpass spends: the stop would wait for that.
-    fn hand_over(&self, timeout: Duration) -> Result<Hallpass, Withdrawn> {
+    ///
+    /// The digest is that of the last re-read that found the pass good,
+    /// taken under the same lock. hallpass reads the pass again under the
+    /// ledger's lock and records nothing unless it has that digest, so an
+    /// edit no re-read has judged is never spent under (bn-2ssq).
+    fn hand_over(&self, timeout: Duration) -> Result<(Hallpass, Digest), Withdrawn> {
         let pass = hallpass_for(self, timeout);
-        judge(self.look()).map_or(Ok(pass), Err)
+        let (looked, good) = {
+            let status = lock(&self.status);
+            (Self::looked(&status), status.good)
+        };
+        match (judge(looked), good) {
+            (Some(w), _) => Err(w),
+            (None, Some(good)) => Ok((pass, good.digest)),
+            (None, None) => Err(pass_stale()),
+        }
+    }
+
+    /// Spends through `spend`, given a handle and the digest to pin every
+    /// debit to ([`spend_judged`]). `timeout` is for both tries together.
+    fn spend<O>(
+        &self,
+        timeout: Duration,
+        client: Option<Digest>,
+        spend: impl FnMut(&Hallpass, Digest) -> O,
+        changed: impl Fn(&O) -> Option<Digest>,
+    ) -> Result<O, Withdrawn> {
+        let began = Instant::now();
+        spend_judged(
+            client,
+            || self.hand_over(timeout.saturating_sub(began.elapsed())),
+            || self.re_read_now(),
+            spend,
+            changed,
+        )
     }
 
     /// The reason every spend is refused, if one is.
@@ -1173,6 +1222,92 @@ impl Shared {
     }
 }
 
+/// One spend, only ever under a pass that a re-read has judged (bn-2ssq).
+///
+/// `hand_over` gives the handle and the digest last judged good, or why no
+/// spend is taken; `spend` tries it, pinned to that digest; `changed` says
+/// which digest hallpass found when it refused for another one, having
+/// recorded nothing. The edit is then judged by a re-read, which may refuse
+/// this spend and all later ones, and the spend is tried once more, pinned
+/// to what that re-read judged: never to what hallpass, or the client, saw.
+///
+/// `client` is the digest the client wants the pass to have. Unless it is
+/// the judged one, hallpass is not asked: the client can have read an edit
+/// that no re-read has judged yet.
+///
+/// One re-read and two tries at most. hallpass has returned, and holds no
+/// lock, when the re-read is waited for ([`ANSWER_WAIT`]); the wait holds
+/// only this connection, and one re-read answers all that asked before it
+/// began.
+fn spend_judged<H, O>(
+    client: Option<Digest>,
+    hand_over: impl Fn() -> Result<(H, Digest), Withdrawn>,
+    re_read: impl Fn() -> bool,
+    mut spend: impl FnMut(&H, Digest) -> O,
+    changed: impl Fn(&O) -> Option<Digest>,
+) -> Result<O, Withdrawn> {
+    let mut last = false;
+    loop {
+        let (pass, judged) = hand_over()?;
+        let found = match client {
+            Some(wanted) if wanted != judged => None,
+            _ => {
+                let outcome = spend(&pass, judged);
+                match changed(&outcome) {
+                    None => return Ok(outcome),
+                    found => found,
+                }
+            }
+        };
+        if last {
+            return Err(pass_changed(&client.map_or_else(
+                || "the pass changed again while this spend was tried".to_owned(),
+                |wanted| {
+                    format!(
+                        "the pass does not have the digest the request gives (expected {wanted}, now {})",
+                        found.unwrap_or(judged)
+                    )
+                },
+            )));
+        }
+        last = true;
+        // Judged meanwhile: nothing to wait for.
+        if found.is_some() && Some(hand_over()?.1) == found {
+            continue;
+        }
+        if !re_read() {
+            // A stop may have come instead.
+            hand_over()?;
+            return Err(pass_changed(&format!(
+                "the pass changed, and the re-read that judges the edit did not answer within {} ms",
+                ANSWER_WAIT.as_millis()
+            )));
+        }
+    }
+}
+
+/// The refusal of one spend whose pass is not the one last judged; the next
+/// one may go on.
+fn pass_changed(why: &str) -> Withdrawn {
+    Withdrawn {
+        code: RefusalCode::PassChanged.as_str(),
+        message: why.to_owned(),
+    }
+}
+
+/// The digest hallpass found, when it refused a spend because the pass does
+/// not have the one the spend is pinned to.
+fn changed_to(refusal: Option<&Refusal>, found: Digest) -> Option<Digest> {
+    refusal
+        .is_some_and(|r| r.code == RefusalCode::PassChanged)
+        .then_some(found)
+}
+
+fn spend_changed_to(outcome: &Result<SpendOutcome, HpError>) -> Option<Digest> {
+    let o = outcome.as_ref().ok()?;
+    changed_to(o.refusal.as_ref(), o.digest)
+}
+
 /// [`Shared::withdrawn`], from `look` (what is latched, and whether the last
 /// good re-read is stale), `re_read` and `moved`. `moved` reads the
 /// filesystem and so can stall: `look` comes first, to refuse without it.
@@ -1191,15 +1326,17 @@ fn refusal(
 
 /// The refusal for a [`Shared::look`], if any.
 fn judge((latched, old): (Option<Withdrawn>, bool)) -> Option<Withdrawn> {
-    latched.or_else(|| {
-        old.then(|| Withdrawn {
-            code: "pass-stale",
-            message: format!(
-                "the last re-read that found the pass good began more than {} s ago, so the pass may have been revoked since; spends are refused until a new one finds it good",
-                STALE_AFTER.as_secs()
-            ),
-        })
-    })
+    latched.or_else(|| old.then(pass_stale))
+}
+
+fn pass_stale() -> Withdrawn {
+    Withdrawn {
+        code: "pass-stale",
+        message: format!(
+            "the last re-read that found the pass good began more than {} s ago, so the pass may have been revoked since; spends are refused until a new one finds it good",
+            STALE_AFTER.as_secs()
+        ),
+    }
 }
 
 fn scrub(v: &mut Value, pairs: &[(String, String)]) {
@@ -2096,16 +2233,21 @@ fn block_spend(shared: &Shared, r: &BlockSpend) -> Value {
     let mut request = SpendRequest::new(Charge::new(r.counter.as_str(), n))
         .duration(time::Duration::seconds(i64::from(r.duration)));
     request.targets.clone_from(&targets);
-    request.digest = digest;
     request.note.clone_from(&r.note);
     request.dry_run = r.dry_run;
-    let pass = match shared.hand_over(timeout) {
-        Ok(p) => p,
-        Err(w) => return withdrawn_reply(shared, OP, &w),
-    };
-    match pass.spend(&request) {
-        Ok(outcome) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
-        Err(e) => error_json(OP, &e),
+    let spent = shared.spend(
+        timeout,
+        digest,
+        |pass, judged| {
+            request.digest = Some(judged);
+            pass.spend(&request)
+        },
+        spend_changed_to,
+    );
+    match spent {
+        Ok(Ok(outcome)) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
+        Ok(Err(e)) => error_json(OP, &e),
+        Err(w) => withdrawn_reply(shared, OP, &w),
     }
 }
 
@@ -2175,18 +2317,23 @@ fn referenced_spend(shared: &Shared, r: &ReferencedSpend) -> Value {
         .duration(time::Duration::seconds(i64::from(r.duration)));
     request.charges = charges;
     request.targets.clone_from(&targets);
-    request.digest = digest;
     request.note.clone_from(&r.note);
     request.caller_ref.clone_from(&r.caller_ref);
     request.require_new_ref = r.require_new_ref;
     request.dry_run = r.dry_run;
-    let pass = match shared.hand_over(timeout) {
-        Ok(p) => p,
-        Err(w) => return withdrawn_reply(shared, OP, &w),
-    };
-    match pass.spend(&request) {
-        Ok(outcome) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
-        Err(e) => error_json(OP, &e),
+    let spent = shared.spend(
+        timeout,
+        digest,
+        |pass, judged| {
+            request.digest = Some(judged);
+            pass.spend(&request)
+        },
+        spend_changed_to,
+    );
+    match spent {
+        Ok(Ok(outcome)) => spend_json(shared, r.note.as_deref(), &targets, &outcome),
+        Ok(Err(e)) => error_json(OP, &e),
+        Err(w) => withdrawn_reply(shared, OP, &w),
     }
 }
 
@@ -2222,7 +2369,6 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
             .caller_ref(u.caller_ref.as_str())
             .require_new_ref()
             .duration(time::Duration::seconds(i64::from(r.duration)));
-        unit.digest = digest;
         unit.targets.extend(target);
         units.push(unit);
     }
@@ -2238,13 +2384,26 @@ fn spend_batch(shared: &Shared, r: &SpendBatch) -> Value {
     if let Some(refused) = observed_refusal(shared, OP, bound, &lists) {
         return refused;
     }
-    let pass = match shared.hand_over(timeout) {
-        Ok(p) => p,
+    // One digest for the whole batch, which hallpass decides in one reading
+    // of the pass: all of it is recorded, or none.
+    let spent = shared.spend(
+        timeout,
+        digest,
+        |pass, judged| {
+            for unit in &mut units {
+                unit.digest = Some(judged);
+            }
+            pass.spend_batch(&units)
+        },
+        |outcome| {
+            let o = outcome.as_ref().ok()?;
+            changed_to(o.refusal.as_ref(), o.digest)
+        },
+    );
+    let outcome = match spent {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return error_json(OP, &e),
         Err(w) => return withdrawn_reply(shared, OP, &w),
-    };
-    let outcome = match pass.spend_batch(&units) {
-        Ok(o) => o,
-        Err(e) => return error_json(OP, &e),
     };
     // Every unit charges `counter` only, so the batch has one balance.
     let balance = outcome.charges.iter().find(|c| c.counter == r.counter);
@@ -2810,6 +2969,147 @@ mod tests {
             true
         };
         assert_eq!(refusal(|| (None, old.get()), re_read, || None), None);
+    }
+
+    /// [`spend_judged`] with a pass on disk (`disk`), the one last judged
+    /// (`judged`; the edits in `bad` stop the run), and a re-read that judges
+    /// the pass there is, if it `answers`. What came of it, the digests
+    /// hallpass was asked with, and how many re-reads were asked for.
+    struct Judging {
+        disk: std::cell::RefCell<Vec<Digest>>,
+        judged: std::cell::Cell<Digest>,
+        bad: Vec<Digest>,
+        stopped: std::cell::Cell<bool>,
+        answers: bool,
+        re_reads: std::cell::Cell<usize>,
+    }
+
+    impl Judging {
+        /// Each try and each re-read takes the next pass of `disk`, whose
+        /// last one stays.
+        fn new(judged: Digest, disk: &[Digest]) -> Self {
+            Self {
+                disk: disk.to_vec().into(),
+                judged: judged.into(),
+                bad: Vec::new(),
+                stopped: false.into(),
+                answers: true,
+                re_reads: 0.into(),
+            }
+        }
+
+        fn disk(&self) -> Digest {
+            let mut disk = self.disk.borrow_mut();
+            if disk.len() > 1 {
+                disk.remove(0)
+            } else {
+                disk[0]
+            }
+        }
+
+        fn spend(&self, client: Option<Digest>) -> (Result<Digest, &'static str>, Vec<Digest>) {
+            let mut asked = Vec::new();
+            let got = spend_judged(
+                client,
+                || {
+                    if self.stopped.get() {
+                        return Err(Withdrawn {
+                            code: "narrowed",
+                            message: String::new(),
+                        });
+                    }
+                    Ok(((), self.judged.get()))
+                },
+                || {
+                    self.re_reads.set(self.re_reads.get() + 1);
+                    if self.answers {
+                        let now = self.disk();
+                        if self.bad.contains(&now) {
+                            self.stopped.set(true);
+                        } else {
+                            self.judged.set(now);
+                        }
+                    }
+                    self.answers
+                },
+                |(), pinned| {
+                    asked.push(pinned);
+                    let found = self.disk();
+                    if found == pinned {
+                        Ok(found)
+                    } else {
+                        Err(found)
+                    }
+                },
+                |o| o.err(),
+            );
+            let got = got
+                .map(|o| o.expect("not a refusal for another digest"))
+                .map_err(|w| w.code);
+            (got, asked)
+        }
+    }
+
+    /// bn-2ssq: a spend is only ever pinned to a digest a re-read judged
+    /// good; an edit costs it one re-read and one more try, and no more.
+    #[test]
+    fn a_spend_is_pinned_to_the_judged_digest_and_tried_once_more() {
+        let [a, b, c] = ["a", "b", "c"].map(|t| Digest::of(t.as_bytes()));
+        // No edit: no re-read.
+        let j = Judging::new(a, &[a]);
+        assert_eq!(j.spend(None), (Ok(a), vec![a]));
+        assert_eq!(j.re_reads.get(), 0);
+        // A harmless one.
+        let j = Judging::new(a, &[b]);
+        assert_eq!(j.spend(None), (Ok(b), vec![a, b]));
+        assert_eq!(j.re_reads.get(), 1);
+        // One that stops the run.
+        let mut j = Judging::new(a, &[b]);
+        j.bad.push(b);
+        assert_eq!(j.spend(None), (Err("narrowed"), vec![a]));
+        // One no re-read judges in time.
+        let mut j = Judging::new(a, &[b]);
+        j.answers = false;
+        assert_eq!(j.spend(None), (Err("pass-changed"), vec![a]));
+        assert_eq!(j.re_reads.get(), 1);
+        // Another edit after the re-read.
+        let j = Judging::new(a, &[b, b, c]);
+        assert_eq!(j.spend(None), (Err("pass-changed"), vec![a, b]));
+        assert_eq!(j.re_reads.get(), 1);
+        // hallpass saw one edit and the re-read a later one, which counts.
+        let j = Judging::new(a, &[b, c]);
+        assert_eq!(j.spend(None), (Ok(c), vec![a, c]));
+    }
+
+    /// bn-2ssq: the client's digest is honoured, and never stands in for a
+    /// judgement: hallpass is asked only once it is the judged one.
+    #[test]
+    fn a_clients_digest_counts_only_once_it_is_judged() {
+        let [a, b] = ["a", "b"].map(|t| Digest::of(t.as_bytes()));
+        let j = Judging::new(a, &[a]);
+        assert_eq!(j.spend(Some(a)), (Ok(a), vec![a]));
+        assert_eq!(j.re_reads.get(), 0);
+        // It read an edit before the broker did.
+        let j = Judging::new(a, &[b]);
+        assert_eq!(j.spend(Some(b)), (Ok(b), vec![b]));
+        assert_eq!(j.re_reads.get(), 1);
+        let mut j = Judging::new(a, &[b]);
+        j.bad.push(b);
+        assert_eq!(j.spend(Some(b)), (Err("narrowed"), vec![]));
+        // It gives the digest from before an edit that stops the run: the
+        // finding, not `pass-changed`, which would have it ask again.
+        let mut j = Judging::new(a, &[b]);
+        j.bad.push(b);
+        assert_eq!(j.spend(Some(a)), (Err("narrowed"), vec![a]));
+        let mut j = Judging::new(a, &[b]);
+        j.answers = false;
+        assert_eq!(j.spend(Some(b)), (Err("pass-changed"), vec![]));
+        // Its digest is an old one: not replaced by the new one.
+        let j = Judging::new(b, &[b]);
+        assert_eq!(j.spend(Some(a)), (Err("pass-changed"), vec![]));
+        let j = Judging::new(a, &[b]);
+        assert_eq!(j.spend(Some(a)), (Err("pass-changed"), vec![a]));
+        assert_eq!(j.re_reads.get(), 1);
     }
 
     /// All of the limit is read, and not one byte past it.

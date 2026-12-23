@@ -1603,6 +1603,7 @@ A refusal that the broker makes itself (not hallpass) has `"source":
 | `narrowed` | a re-read found a destination in use removed or changed, or another edit that stops the run (4.1); for the rest of the run |
 | `pass-unreadable` | a re-read could not read or validate the pass; for the rest of the run |
 | `pass-stale` | the last re-read that found the pass good began more than 7 s ago (a filesystem that stopped answering). The broker first asks for a new one and waits 0.5 s for it; if the 7 s pass only while it prepares the spend, it refuses without asking, and the next spend asks. Until a new re-read finds the pass good, after which spends go on |
+| `pass-changed` | for this spend only; ask again. The pass on disk is not the one the broker last judged, or not the one of the request's `digest`: a re-read did not judge the edit within 0.5 s, the pass changed again while the spend was tried, or the pass has another digest than the request gives |
 | `pass-moved` | the pass's path no longer leads to the directory playpen opened |
 | `state-moved` | the state directory's path no longer leads to the directory playpen opened |
 | `stopping` | playpen is stopping the command (end time, pass withdrawn, `--on-drop stop` at a drop or when the drop counters can no longer be read, a failed private terminal); under `--profile observed-native` also when the observer service ends the run. |
@@ -1647,8 +1648,25 @@ write. Neither reads clean (plan §14.33). playpen holds the broker stopped
 before the command starts.
 
 Between two re-reads, hallpass still reads the pass again under its lock on
-every spend. So a revoked or expired pass is refused at once, with the code
-of hallpass.
+every spend, and records nothing unless the pass has the digest the broker
+last judged good. When it does not, the broker re-reads it at once and
+waits up to 0.5 s for that, no ledger lock held; spends that come together
+share a re-read. If the edit stops the run (4.1), the spend and every later
+one are refused with the re-read's code (`narrowed`, `revoked`, ...). If it
+does not, the spend is tried once more, under the edited pass. The first
+try recorded nothing, so a `caller_ref` is as new to the second as it was
+to the first. Otherwise the refusal is `pass-changed`. So no spend is
+recorded under an edit that stops the run. (Up to 0.2.1, spends went on
+until the next re-read after an edit hallpass does not judge itself, such
+as a changed owner.) An expired pass is refused by hallpass itself.
+
+One spend can still be recorded after such an edit, with the digest of the
+pass as it was: the one hallpass was already deciding when the edit was
+saved. hallpass decides one request at a time, under its lock, so that is at
+most one request over all connections together. A `spend-batch` counts as
+one request, with all its calls (up to 1024 units). hallpass has read the
+pass by then, but still has the ledger to read and the entry to write, so a
+long ledger or a slow disk makes that moment longer.
 
 The 7 s of `pass-stale` run from the start of a re-read, on
 `CLOCK_BOOTTIME`: they go on while the host is suspended, and while the
@@ -1714,8 +1732,9 @@ recorded whole or not at all.
   With `to` it writes a `debit` line that records the checked targets, and
   the reply has that `receipt` (hallpass 0.2.0 always records checked
   targets). Fields: `counter` (required), `n` (default 1), `to`
-  (one `ADDR:PORT/PROTO[@NAME]` or a list), `name`, `digest` (refuse unless
-  the pass still has it), `duration` (seconds the window must stay open),
+  (one `ADDR:PORT/PROTO[@NAME]` or a list), `name`, `digest` (refuse, as
+  `pass-changed`, unless the pass still has it and a re-read has judged it;
+  the broker makes one if needed), `duration` (seconds the window must stay open),
   `note`, `dry_run` and `lock_timeout_ms`. Reply: the reply of `hallpass
   spend --format json`, key for key: `command: "spend"`, `result`, `file`,
   `digest`, `pass_id`, `now`, `test_clock` (false), `charges` (each
@@ -1788,7 +1807,11 @@ Every path in a reply is the host path that playpen verified, never the
 hallpass, which every hallpass process on the host shares. So spends from
 the command, from other runs and from host tools all count against one
 ceiling, in one order. `lock_timeout_ms` limits the wait (default 10000, at
-most 60000). A timeout is the `lock-timeout` error, `not-recorded`. A
+most 60000). A timeout is the `lock-timeout` error, `not-recorded`. For a
+spend tried twice because the pass was edited (above), the limit is for
+both tries together, and the broker's re-read between them, up to 0.5 s,
+counts against it. If none of it is left, the second try is still made, and
+fails at once if a lock is taken. A
 request line is at most 1 MiB, newline included. A longer one gets
 `line-too-long`, and the broker closes the connection. It first reads on to
 that line's end, and drops that and whatever the client has already sent

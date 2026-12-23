@@ -153,12 +153,26 @@ def longs():
         except OSError:
             say(k="long", a=a)
         s.close()
+def asks():
+    # Each line of the file, on a connection of its own as soon as it is there.
+    seen = 0
+    while True:
+        lines = open(sys.argv[3]).read().split("\n")[:-1]
+        for i in range(seen, len(lines)):
+            threading.Thread(target=one, args=(i, lines[i]), daemon=True).start()
+        seen = len(lines)
+        time.sleep(0.005)
+def one(i, line):
+    s, f = client()
+    a = time.time()
+    f.write(line + "\n"); f.flush()
+    say(k="reply", i=i, a=a, v=json.loads(f.readline()))
 if mode.startswith("long"):
     for _ in range(8): threading.Thread(target=longs, daemon=True).start()
 if mode.startswith("events"): threading.Thread(target=watches, daemon=True).start()
 threading.Thread(target=connects, daemon=True).start()
 if "PLAYPEN_PASS_BROKER" in os.environ:
-    threading.Thread(target=spends, daemon=True).start()
+    threading.Thread(target=asks if "asks" in mode else spends, daemon=True).start()
 time.sleep(60)
 "#;
 
@@ -225,6 +239,7 @@ impl Case {
         )
         .expect("wrapper");
         std::fs::set_permissions(&pasta, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::write(dir.join("asks"), "").expect("write");
         let file_out = |n: &str| std::fs::File::create(dir.join(n)).expect("create");
         before(&fuse);
         let link = name.starts_with("moved-").then(|| {
@@ -249,6 +264,7 @@ impl Case {
             .args(extra)
             .args(["--", "python3", "-I", "-c", JOB, &port.to_string()])
             .arg(name)
+            .arg(dir.join("asks"))
             .env("XDG_STATE_HOME", dir.join("state"))
             .env("PLAYPEN_PASTA", &pasta)
             .stdin(Stdio::null())
@@ -286,11 +302,15 @@ impl Case {
     }
 
     /// Waits until the command has connected, and spent if `spends`, 5 times.
+    /// A refused spend does not count: the run may have ended (h1 of
+    /// bn-2ssq, on a slow host).
     fn running(&mut self, spends: bool) {
         let end = Instant::now() + Duration::from_secs(40);
         loop {
             let net = self.reached.lock().expect("reached").len();
-            let spent = self.said().iter().filter(|s| s.k == "spend").count();
+            let spent = (self.said().iter())
+                .filter(|s| s.k == "spend" && s.v["result"] == "allowed")
+                .count();
             if net >= 5 && (!spends || spent >= 5) {
                 return;
             }
@@ -303,6 +323,61 @@ impl Case {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Waits until `done`, for at most 20 s and only while the run goes on;
+    /// else fails, saying what there was instead of `what`.
+    fn wait_for(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done(self) {
+            let ended = self.child.try_wait().expect("wait");
+            if ended.is_none() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            let mut asked: Vec<(Who, usize, usize)> = Vec::new();
+            for a in self.fuse.asked() {
+                match asked.iter_mut().find(|x| x.0 == a.who) {
+                    Some(x) => {
+                        x.1 += 1;
+                        x.2 += usize::from(a.held);
+                    }
+                    None => asked.push((a.who, 1, usize::from(a.held))),
+                }
+            }
+            let lock = std::fs::File::open(self.dir.join("pass/test.pass.toml.ledger"))
+                .map(|f| f.try_lock_shared().is_err());
+            let said = self.said();
+            let spends: Vec<_> = (said.iter().filter(|s| s.k == "spend"))
+                .map(|s| s.v["code"].as_str().or_else(|| s.v["result"].as_str()))
+                .collect();
+            panic!(
+                "{}: not {what}: {}\n  reads of the pass (who, asked, held): {asked:?}\n  the ledger is locked: {lock:?}\n  spends: {spends:?}\n{}",
+                self.name,
+                ended.map_or_else(
+                    || "20 s went by".to_owned(),
+                    |st| format!("the run ended, {st}")
+                ),
+                self.read("err")
+            );
+        }
+    }
+
+    /// Waits until a read of the pass is held.
+    fn held(&mut self, whose: &str) {
+        self.wait_for(&format!("a read held of {whose}"), |c| c.fuse.held() > 0);
+    }
+
+    /// Ends the run now: playpen, and nobody else, reads a pass with another
+    /// owner. The broker learns of it by playpen's stop only. A time given
+    /// at the start (`--until`) would come too early on a slow host.
+    fn end_the_run(&self) {
+        let text = Pass {
+            owner: "Mallory",
+            ..self.pass.clone()
+        }
+        .text();
+        self.fuse.set_for(Who::Playpen, Some(&text));
     }
 
     /// The broker's PID: playpen's child with a `watch` thread, or, before
@@ -444,9 +519,7 @@ fn a_broker_whose_re_read_stalls_takes_no_spend_once_told_to_stop() {
     let from = now();
     c.fuse.stall(|a| a.who == Who::BrokerWatch);
     // Until the watch thread waits, so that it did not see the edit.
-    while !c.fuse.asked().iter().any(|a| a.held) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.held("the broker's re-read");
     c.fuse.set(
         &Pass {
             owner: "Mallory",
@@ -478,8 +551,19 @@ fn a_broker_whose_re_read_stalls_takes_no_spend_once_told_to_stop() {
 /// first), while the pass ends by `how`; the read is then answered with
 /// what the file held when it was asked for.
 fn spend_in_flight(name: &'static str, last: bool, valid_for: i64, revoke: bool) {
-    let mut c = Case::start(name, valid_for, &["--pass-broker"], |_| {});
+    let mut c = Case::start(name, 3600, &["--pass-broker"], |_| {});
     c.running(true);
+    if !revoke {
+        // A harmless edit; from now, not from before a start of unknown length.
+        c.pass.ends = OffsetDateTime::now_utc() + time::Duration::seconds(valid_for);
+        c.fuse.set(&c.pass.text());
+        // Until a whole re-read has judged it (four loads: the one under
+        // way, and one more), so that it is the expiry that refuses.
+        let was = c.re_read_loads().len();
+        c.wait_for("a re-read of the new end", |c| {
+            c.re_read_loads().len() >= was + 4
+        });
+    }
     // How many reads one spend makes: between two of its `offset 0`, by
     // thread, a load reads to the end; a spend loads twice.
     let conn: Vec<_> = c
@@ -514,9 +598,7 @@ fn spend_in_flight(name: &'static str, last: bool, valid_for: i64, revoke: bool)
         hit = second == last;
         hit
     });
-    while !c.fuse.asked().iter().any(|a| a.held) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.held("a spend");
     let from = now();
     let before = c.said().iter().filter(|s| s.k == "spend").count();
     if revoke {
@@ -616,7 +698,7 @@ fn the_server_holds_a_read_until_it_is_released() {
 }
 
 /// Only a spend's own read stalls, the one hallpass makes under the
-/// ledger's lock, and the run ends (`--until`, well before the pass does):
+/// ledger's lock, and the run ends, for a reason only playpen sees:
 /// playpen leaves the broker, which `SIGKILL` cannot end while the read
 /// waits. Once the read is answered, with a pass that allows the spend, the
 /// broker must end without recording it. Says who holds the ledger's lock
@@ -624,12 +706,7 @@ fn the_server_holds_a_read_until_it_is_released() {
 #[test]
 fn a_broker_left_in_a_spends_read_records_nothing_once_it_is_answered() {
     require!();
-    let mut c = Case::start(
-        "left",
-        3600,
-        &["--pass-broker", "--until", &until(6)],
-        |_| {},
-    );
+    let mut c = Case::start("left", 3600, &["--pass-broker"], |_| {});
     c.running(true);
     let ledger = c.dir.join("pass/test.pass.toml.ledger");
     let file = std::fs::File::open(&ledger).expect("the ledger");
@@ -639,12 +716,11 @@ fn a_broker_left_in_a_spends_read_records_nothing_once_it_is_answered() {
     c.fuse.stall(move |a| {
         a.who == Who::BrokerConn && (own.try_lock_shared().is_err() || own.unlock().is_err())
     });
-    while !c.fuse.asked().iter().any(|a| a.held) {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.held("a spend, under the ledger's lock");
     let broker = c.broker().expect("the broker");
     let from = now();
     let during = locked();
+    c.end_the_run();
     let code = c.exits(WATCHED);
     let took = now() - from;
     c.show(from, &format!("exit {code:?} {took:.2} s after the stall"));
@@ -676,6 +752,17 @@ fn answers(c: &Case, from: f64) -> Vec<(f64, String)> {
             (s.t - from, what.unwrap_or("?").to_owned())
         })
         .collect()
+}
+
+/// [`answers`], of at least the `least` time after `from`, and until there
+/// are `n` or 20 s have gone by: a spend can take 0.6 s on a busy host.
+fn answers_of(c: &Case, from: f64, least: f64, n: usize) -> Vec<(f64, String)> {
+    let end = Instant::now() + Duration::from_secs(20);
+    std::thread::sleep(Duration::from_secs_f64((from + least - now()).max(0.0)));
+    while answers(c, from).len() < n && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    answers(c, from)
 }
 
 /// Waits until a spend answered after `from` is `what`; how long after.
@@ -742,9 +829,7 @@ fn a_re_read_answered_late_does_not_make_the_pass_fresh() {
     let mut c = Case::start("slow-answer", 3600, &["--pass-broker"], |_| {});
     c.running(true);
     stall_first_reads(&c);
-    while c.fuse.held() == 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.held("the broker's re-read");
     let began = now();
     answered(&c, began, "pass-stale", 10.0);
     std::thread::sleep(Duration::from_secs_f64((began + 8.0 - now()).max(0.0)));
@@ -757,8 +842,7 @@ fn a_re_read_answered_late_does_not_make_the_pass_fresh() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let done = now();
-    std::thread::sleep(Duration::from_secs(3));
-    let seen = answers(&c, done);
+    let seen = answers_of(&c, done, 3.0, 3);
     say(&format!(
         "OBS slow-answer: answered after {:.2} s; then {seen:?}",
         late - began
@@ -796,8 +880,7 @@ fn lasting(name: &'static str, code: &str, event: &str, bad: impl Fn(&Pass) -> S
     }
     assert_eq!(events(&c), [event, "pass"]);
     let good = now();
-    std::thread::sleep(Duration::from_secs(2));
-    let seen = answers(&c, good);
+    let seen = answers_of(&c, good, 2.0, 5);
     say(&format!("OBS {name}: after the good re-read: {seen:?}"));
     assert!(
         seen.len() >= 5 && seen.iter().all(|a| a.1 == code),
@@ -849,8 +932,7 @@ fn stopped_broker(name: &'static str, stall: bool) {
     }
     let from = now();
     signal(nix::sys::signal::Signal::SIGCONT);
-    std::thread::sleep(Duration::from_secs(2));
-    let seen = answers(&c, from);
+    let seen = answers_of(&c, from, 2.0, if stall { 2 } else { 5 });
     say(&format!("OBS {name}: after SIGCONT: {seen:?}"));
     if stall {
         // The spend it was stopped in, already past its check, may finish.
@@ -887,6 +969,7 @@ fn a_broker_that_wakes_and_can_re_read_refuses_nothing() {
 /// one re-read makes.
 fn stall_first_reads(c: &Case) -> usize {
     // How many reads one re-read makes: those between two pauses.
+    let end = Instant::now() + Duration::from_secs(60);
     let per_re_read = loop {
         let at: Vec<Instant> = (c.fuse.asked().iter())
             .filter(|a| a.who == Who::BrokerWatch)
@@ -898,6 +981,12 @@ fn stall_first_reads(c: &Case) -> usize {
         if let [.., a, b] = starts[..] {
             break b - a;
         }
+        assert!(
+            Instant::now() < end,
+            "{}: no two pauses between re-reads in 60 s: {} reads, pauses after {starts:?}",
+            c.name,
+            at.len()
+        );
         std::thread::sleep(Duration::from_millis(50));
     };
     // Between two re-reads: the next read is the first of one.
@@ -960,9 +1049,7 @@ fn stop_events(name: &'static str, held: Duration) -> Vec<(String, String)> {
     let mut c = Case::start(name, 3600, &["--pass-broker"], |_| {});
     c.running(true);
     c.fuse.stall(|a| a.who == Who::BrokerWatch);
-    while c.fuse.held() == 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.held("the broker's re-read");
     c.fuse.set(
         &Pass {
             owner: "Mallory",
@@ -1036,20 +1123,23 @@ fn stopped(c: &Case) {
 /// nothing wrong; the spend, whose request is only then prepared, must still
 /// be refused as it is handed to hallpass.
 fn stop_before_the_handover(name: &'static str) {
-    let mut c = Case::start(name, 3600, &["--pass-broker", "--until", &until(8)], |_| {});
+    let mut c = Case::start(name, 3600, &["--pass-broker"], |_| {});
     c.running(true);
-    let link = c.link.as_ref().expect("the link");
-    link.stall(|a| a.who == Who::BrokerConn);
-    while link.held() == 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.link
+        .as_ref()
+        .expect("the link")
+        .stall(|a| a.who == Who::BrokerConn);
+    c.wait_for("a lookup held of a spend", |c| {
+        c.link.as_ref().is_some_and(|l| l.held() > 0)
+    });
     let held = now();
     let ledger = c.dir.join("pass/test.pass.toml.ledger");
     let before = std::fs::read(&ledger).expect("the ledger");
+    c.end_the_run();
     stopped(&c);
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(answers(&c, held), [], "a spend was answered meanwhile");
-    link.release(false);
+    c.link.as_ref().expect("the link").release(false);
     assert!(c.exits(WATCHED).is_some());
     let seen = answers(&c, held);
     say(&format!("OBS {name}: {seen:?}"));
@@ -1125,23 +1215,17 @@ fn a_stop_does_not_wait_for_a_line_too_long_being_read() {
 #[test]
 fn a_batch_in_progress_at_the_stop_is_recorded_whole_and_none_after_it() {
     require!();
-    let mut c = Case::start(
-        "batch-stop",
-        3600,
-        &["--pass-broker", "--until", &until(8)],
-        |_| {},
-    );
+    let mut c = Case::start("batch-stop", 3600, &["--pass-broker"], |_| {});
     c.running(true);
     let ledger = c.dir.join("pass/test.pass.toml.ledger");
     let own = std::fs::File::open(&ledger).expect("the ledger");
     c.fuse.stall(move |a| {
         a.who == Who::BrokerConn && (own.try_lock_shared().is_err() || own.unlock().is_err())
     });
-    while c.fuse.held() == 0 {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    c.held("a spend, under the ledger's lock");
     let held = now();
     let before = std::fs::read_to_string(&ledger).expect("the ledger");
+    c.end_the_run();
     stopped(&c);
     std::thread::sleep(Duration::from_millis(800));
     c.fuse.release(true);
@@ -1175,4 +1259,635 @@ fn a_batch_in_progress_at_the_stop_is_recorded_whole_and_none_after_it() {
             "{r}"
         );
     }
+}
+
+/// A reply to a line of [`Case::ask`]: when it was asked and answered.
+struct Reply {
+    asked: f64,
+    at: f64,
+    v: Value,
+}
+
+impl Reply {
+    /// The refusal's code, or the result.
+    fn code(&self) -> &str {
+        (self.v["refusal"]["code"].as_str())
+            .or_else(|| self.v["result"].as_str())
+            .unwrap_or("?")
+    }
+}
+
+/// For a case named `asks`: it spends only what the test asks for.
+impl Case {
+    /// Has the command send each of `requests` at once, each on a
+    /// connection of its own; the number of the first.
+    fn send(&self, requests: &[Value]) -> usize {
+        let path = self.dir.join("asks");
+        let mut text = std::fs::read_to_string(&path).expect("asks");
+        let first = text.lines().count();
+        for r in requests {
+            text = format!("{text}{r}\n");
+        }
+        // Whole at once: the command reads it meanwhile.
+        std::fs::write(self.dir.join("asks.new"), &text).expect("write");
+        std::fs::rename(self.dir.join("asks.new"), &path).expect("rename");
+        first
+    }
+
+    /// The replies there are to requests `first..first + n`, in order.
+    fn replies(&self, first: usize, n: usize) -> Vec<Reply> {
+        let mut all: Vec<_> = (self.said().into_iter())
+            .filter(|s| s.k == "reply")
+            .filter_map(|s| {
+                let i = usize::try_from(s.v["i"].as_u64()?).ok()?;
+                let reply = Reply {
+                    asked: s.v["a"].as_f64()?,
+                    at: s.t,
+                    v: s.v["v"].clone(),
+                };
+                (first..first + n).contains(&i).then_some((i, reply))
+            })
+            .collect();
+        all.sort_by_key(|r| r.0);
+        all.into_iter().map(|r| r.1).collect()
+    }
+
+    /// Waits for all of them.
+    fn replied(&self, first: usize, n: usize) -> Vec<Reply> {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let got = self.replies(first, n);
+            if got.len() == n {
+                return got;
+            }
+            assert!(
+                Instant::now() < end,
+                "{}: {} of {n} answered: {}\n{}",
+                self.name,
+                got.len(),
+                self.read("err"),
+                self.read("out")
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn ask(&self, request: &Value) -> Reply {
+        let first = self.send(std::slice::from_ref(request));
+        self.replied(first, 1).remove(0)
+    }
+
+    fn ledger(&self) -> String {
+        self.read("pass/test.pass.toml.ledger")
+    }
+
+    /// When each of the broker's re-reads' loads began: two a re-read, one
+    /// by hallpass and one for the text.
+    fn re_read_loads(&self) -> Vec<Instant> {
+        (self.fuse.asked().iter())
+            .filter(|a| a.who == Who::BrokerWatch && a.offset == 0)
+            .map(|a| a.at)
+            .collect()
+    }
+
+    /// How many of them began before the last read of the pass for a client.
+    fn loads_until_decided(&self) -> usize {
+        let asked = self.fuse.asked();
+        let last = asked.iter().rfind(|a| a.who == Who::BrokerConn);
+        let decided = last.expect("a spend's read").at;
+        (self.re_read_loads().iter())
+            .filter(|at| **at < decided)
+            .count()
+    }
+
+    /// Returns just after one of the broker's own re-reads, 2 s before the
+    /// next (the case's name starts with `slow-`), with playpen's re-reads
+    /// held: what follows within that time is the broker's answer to a
+    /// spend and nothing else's. Those held before are answered first:
+    /// playpen pauses the command when one takes 5 s.
+    fn just_re_read(&self) -> Unjudged {
+        self.fuse.release(false);
+        let was = self.re_read_loads().len();
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.re_read_loads().len() < was + 2 {
+            assert!(Instant::now() < end, "{}: no re-read", self.name);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.fuse.stall(|a| a.who == Who::Playpen);
+        std::thread::sleep(Duration::from_millis(100));
+        let loads = self.re_read_loads();
+        Unjudged {
+            at: loads[was],
+            loads: loads.len(),
+        }
+    }
+}
+
+/// The broker's own last re-read, and how many loads there were by then.
+struct Unjudged {
+    at: Instant,
+    loads: usize,
+}
+
+impl Unjudged {
+    /// Fails unless its next one was still to come when a spend that is
+    /// recorded was decided: at the last read of the pass for a client. To
+    /// record it takes as long as the disk does.
+    fn still_when_decided(&self, c: &Case) {
+        let asked = c.fuse.asked();
+        let last = asked.iter().rfind(|a| a.who == Who::BrokerConn);
+        let decided = last.expect("a spend's read").at;
+        Self::within(decided.saturating_duration_since(self.at));
+    }
+
+    /// Fails unless its next one is still to come.
+    fn still(&self) {
+        Self::within(self.at.elapsed());
+    }
+
+    fn within(ago: Duration) {
+        assert!(
+            ago < Duration::from_millis(1900),
+            "proves nothing: the broker's own re-read came meanwhile ({ago:?}); is the host busy?"
+        );
+    }
+}
+
+const OPS: [&str; 3] = ["block", "referenced", "batch"];
+
+/// A spend of the operation `op`, which names no target.
+fn request(op: &str, r: &str) -> Value {
+    use serde_json::json;
+    match op {
+        "block" => json!({"op": "block-spend", "counter": "calls"}),
+        "dry" => json!({"op": "block-spend", "counter": "calls", "dry_run": true}),
+        "referenced" => json!({
+            "op": "referenced-spend", "charges": [{"counter": "calls", "n": 1}],
+            "caller_ref": r, "require_new_ref": true,
+        }),
+        "batch" => json!({
+            "op": "spend-batch", "counter": "calls",
+            "units": (0..3).map(|i| json!({"caller_ref": format!("{r}-{i}")})).collect::<Vec<_>>(),
+        }),
+        _ => panic!("{op}"),
+    }
+}
+
+fn with_digest(mut request: Value, text: &str) -> Value {
+    request["digest"] = digest_of(text).into();
+    request
+}
+
+fn digest_of(text: &str) -> String {
+    hallpass::Digest::of(text.as_bytes()).to_string()
+}
+
+/// bn-2ssq: an edit that stops the run, made just after a re-read. The next
+/// spend, before anything else has seen the edit, is refused with its code
+/// and records nothing. With `quoting`, the client gives the edited pass's
+/// digest, which it can read as soon as the broker can.
+fn stopping_edit(name: &'static str, op: &str, code: &str, quoting: bool, text: &str) {
+    let mut c = Case::start(name, 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    let text = text.replace("PORT", &c.pass.port.to_string());
+    let before = c.ask(&request(op, "a"));
+    let allowed = if op == "dry" {
+        "would-allow"
+    } else {
+        "allowed"
+    };
+    assert_eq!(before.code(), allowed, "{}", before.v);
+    let unjudged = c.just_re_read();
+    let ledger = c.ledger();
+    c.fuse.set(&text);
+    let mut ask = request(op, "b");
+    if quoting {
+        ask = with_digest(ask, &text);
+    }
+    let r = c.ask(&ask);
+    unjudged.still();
+    say(&format!(
+        "OBS {name}: {} after {:.3} s",
+        r.code(),
+        r.at - r.asked
+    ));
+    assert_eq!(r.code(), code, "{}", r.v);
+    assert_eq!(r.v["source"], "broker", "{}", r.v);
+    assert_eq!(r.v["committed"], 0, "{}", r.v);
+    assert_eq!(c.ledger(), ledger, "{name}: recorded after the edit");
+    // For the rest of the run.
+    let r = c.ask(&request(op, "b"));
+    assert_eq!(r.code(), code, "{}", r.v);
+    assert_eq!(c.ledger(), ledger, "{name}: recorded after the edit");
+}
+
+/// The passes of [`stopping_edit`]; the port is filled in there.
+fn edited(change: impl Fn(&mut Pass)) -> String {
+    let mut pass = Pass {
+        port: 0,
+        owner: "Pat",
+        revoked: false,
+        ends: OffsetDateTime::now_utc() + time::Duration::hours(1),
+    };
+    change(&mut pass);
+    pass.text().replace("ports = 0", "ports = PORT")
+}
+
+#[test]
+fn no_spend_is_recorded_once_the_owner_is_another() {
+    require!();
+    let text = edited(|p| p.owner = "Mallory");
+    for (name, op) in [
+        ("slow-asks-owner-block", "block"),
+        ("slow-asks-owner-dry", "dry"),
+        ("slow-asks-owner-referenced", "referenced"),
+        ("slow-asks-owner-batch", "batch"),
+    ] {
+        stopping_edit(name, op, "narrowed", false, &text);
+    }
+}
+
+#[test]
+fn no_spend_is_recorded_once_a_destination_in_use_is_gone() {
+    require!();
+    let text = edited(|_| {}).replace(HOST, "198.51.100.2");
+    for (name, op) in [
+        ("slow-asks-dest-block", "block"),
+        ("slow-asks-dest-referenced", "referenced"),
+        ("slow-asks-dest-batch", "batch"),
+    ] {
+        stopping_edit(name, op, "narrowed", false, &text);
+    }
+}
+
+/// hallpass refuses these itself; pinned to a digest, it says only that the
+/// pass changed, and the broker's re-read says how.
+#[test]
+fn a_spend_after_a_revocation_is_refused_as_revoked() {
+    require!();
+    let text = edited(|p| p.revoked = true);
+    for (name, op) in [
+        ("slow-asks-revoked-block", "block"),
+        ("slow-asks-revoked-referenced", "referenced"),
+        ("slow-asks-revoked-batch", "batch"),
+    ] {
+        stopping_edit(name, op, "revoked", false, &text);
+    }
+}
+
+#[test]
+fn a_clients_digest_does_not_stand_in_for_a_re_read() {
+    require!();
+    let text = edited(|p| p.owner = "Mallory");
+    for (name, op) in [
+        ("slow-asks-quoted-block", "block"),
+        ("slow-asks-quoted-referenced", "referenced"),
+        ("slow-asks-quoted-batch", "batch"),
+    ] {
+        stopping_edit(name, op, "narrowed", true, &text);
+    }
+}
+
+/// bn-2ssq: an edit that changes nothing in use costs one spend one re-read;
+/// it is recorded once, under the edited pass, and its caller references
+/// count as used from then on.
+#[test]
+fn a_spend_after_a_harmless_edit_is_recorded_once() {
+    require!();
+    let mut c = Case::start("slow-asks-harmless", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    let mut text = c.pass.text();
+    let mut spent = 0;
+    for op in OPS {
+        let unjudged = c.just_re_read();
+        let lines = c.ledger().lines().count();
+        text = format!("{text}# {op}\n");
+        c.fuse.set(&text);
+        let r = c.ask(&request(op, op));
+        unjudged.still_when_decided(&c);
+        let judged = c.loads_until_decided() - unjudged.loads;
+        assert_eq!(r.code(), "allowed", "{}", r.v);
+        assert_eq!(r.v["digest"], digest_of(&text), "{}", r.v);
+        spent += if op == "batch" { 3 } else { 1 };
+        assert_eq!(r.v["spent"], spent, "{}", r.v);
+        assert_eq!(judged, 2, "one re-read");
+        let ledger = c.ledger();
+        // The first line of all is the ledger's header.
+        let header = usize::from(lines == 0);
+        assert_eq!(ledger.lines().count(), lines + header + 1, "{op}: {ledger}");
+        if op != "block" {
+            let again = c.ask(&request(op, op));
+            assert_eq!(again.code(), "duplicate-reference", "{}", again.v);
+            assert_eq!(c.ledger(), ledger);
+        }
+    }
+}
+
+/// bn-2ssq: the digest a client gives: the judged one, that of a harmless
+/// edit no re-read has seen yet, and an old one.
+#[test]
+fn a_clients_digest_is_honoured() {
+    require!();
+    let mut c = Case::start("slow-asks-digests", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    let old = c.fuse.content();
+    let new = format!("{old}# a note\n");
+    let r = c.ask(&with_digest(request("block", ""), &old));
+    assert_eq!(r.code(), "allowed", "{}", r.v);
+    let unjudged = c.just_re_read();
+    c.fuse.set(&new);
+    let r = c.ask(&with_digest(request("block", ""), &new));
+    unjudged.still_when_decided(&c);
+    assert_eq!(r.code(), "allowed", "{}", r.v);
+    assert_eq!(r.v["digest"], digest_of(&new), "{}", r.v);
+    let ledger = c.ledger();
+    for op in OPS {
+        let r = c.ask(&with_digest(request(op, "old"), &old));
+        assert_eq!(r.code(), "pass-changed", "{}", r.v);
+        assert_eq!(r.v["source"], "broker", "{}", r.v);
+    }
+    assert_eq!(c.ledger(), ledger);
+}
+
+/// bn-2ssq: the re-read that should judge an edit does not answer. The
+/// spends that wait for it are refused within its bound. Meanwhile another
+/// connection is answered, and another process can take the locks a spend
+/// needs. A reference so refused is still new.
+#[test]
+fn a_spend_whose_edit_is_not_judged_is_refused_and_holds_nothing() {
+    require!();
+    let mut c = Case::start("slow-asks-stalled", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    assert_eq!(c.ask(&request("block", "")).code(), "allowed");
+    let new = format!("{}# a note\n", c.fuse.content());
+    let unjudged = c.just_re_read();
+    c.fuse
+        .stall(|a| matches!(a.who, Who::Playpen | Who::BrokerWatch));
+    c.fuse.set(&new);
+    let lines = c.ledger().lines().count();
+    let first = c.send(&OPS.map(|op| request(op, "s")));
+    // The first of them waits for its re-read.
+    let end = Instant::now() + Duration::from_secs(10);
+    while c.re_read_loads().len() == unjudged.loads {
+        assert!(Instant::now() < end, "no re-read was asked for");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let hello = c.send(&[serde_json::json!({"op": "hello"})]);
+    // Another process can take the locks of a spend, in hallpass's order; a
+    // spend's first try holds them for moments. (To record one here would
+    // take as long as the disk does.)
+    let state = found(&c.dir.join("state"), "stuck-1.lock").expect("hallpass's lock");
+    let open = |p: &Path| std::fs::File::options().read(true).write(true).open(p);
+    let state = open(&state).expect("hallpass's lock");
+    let ledger = open(&c.dir.join("pass/test.pass.toml.ledger")).expect("the ledger");
+    let end = Instant::now() + Duration::from_millis(300);
+    let free = loop {
+        if state.try_lock().is_ok() {
+            if ledger.try_lock().is_ok() {
+                break true;
+            }
+            state.unlock().expect("unlock");
+        }
+        if Instant::now() >= end {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(free, "a lock of the ledger is held during the wait");
+    ledger.unlock().expect("unlock");
+    state.unlock().expect("unlock");
+    let spent = now();
+    let hello = c.replied(hello, 1).remove(0);
+    let refused = c.replied(first, OPS.len());
+    unjudged.still();
+    for r in &refused {
+        let took = r.at - r.asked;
+        say(&format!(
+            "OBS slow-asks-stalled: {} after {took:.3} s; the locks were free {:.3} s, hello was answered {:.3} s before",
+            r.code(),
+            r.at - spent,
+            r.at - hello.at
+        ));
+        assert_eq!(r.code(), "pass-changed", "{}", r.v);
+        assert!((0.5..1.5).contains(&took), "after {took:.3} s");
+        assert!(spent < r.at, "the locks were free only after the wait");
+        // Not merely before: a broker that lets go of it as the wait ends
+        // answers it a moment before the spend.
+        assert!(
+            r.at - hello.at > 0.1,
+            "the other connection was answered only as the wait ended, {:.3} s before the spend",
+            r.at - hello.at
+        );
+    }
+    assert_eq!(
+        c.ledger().lines().count(),
+        lines,
+        "a refused spend was recorded"
+    );
+    // playpen's own stay held: the run must not be what refuses.
+    c.fuse.stall(|a| a.who == Who::Playpen);
+    c.fuse.answer_held(false);
+    for op in ["referenced", "batch"] {
+        assert_eq!(c.ask(&request(op, "s")).code(), "allowed");
+        assert_eq!(c.ask(&request(op, "s")).code(), "duplicate-reference");
+    }
+}
+
+/// bn-2ssq: spends that find the same edit at once share a re-read: the one
+/// the first asked for, and one more for those that asked once it had begun.
+/// Dry runs: they take the same way, and do not wait for each other and the
+/// disk to be recorded.
+#[test]
+fn spends_that_find_an_edit_together_share_a_re_read() {
+    const N: usize = 12;
+    require!();
+    let mut c = Case::start("slow-asks-shared", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    let conns = |c: &Case| {
+        (c.fuse.asked().iter())
+            .filter(|a| a.who == Who::BrokerConn && a.offset == 0)
+            .count()
+    };
+    assert_eq!(c.ask(&request("dry", "")).code(), "would-allow");
+    let per_try = conns(&c);
+    assert!(per_try > 0, "a spend did not read the pass");
+    let new = format!("{}# a note\n", c.fuse.content());
+    let unjudged = c.just_re_read();
+    c.fuse
+        .stall(|a| matches!(a.who, Who::Playpen | Who::BrokerWatch));
+    c.fuse.set(&new);
+    let before = conns(&c);
+    let first = c.send(&vec![request("dry", ""); N]);
+    let end = Instant::now() + Duration::from_secs(10);
+    while c.re_read_loads().len() == unjudged.loads {
+        assert!(Instant::now() < end, "no re-read was asked for");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Until each has had its first try; within the 0.5 s.
+    let end = Instant::now() + Duration::from_millis(250);
+    while conns(&c) - before < per_try * N && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let tried = (conns(&c) - before) / per_try;
+    c.fuse.stall(|a| a.who == Who::Playpen);
+    c.fuse.answer_held(false);
+    let replies = c.replied(first, N);
+    unjudged.still();
+    let loads = c.re_read_loads().len() - unjudged.loads;
+    say(&format!(
+        "OBS slow-asks-shared: {tried} of {N} had tried when the re-read was answered; {loads} loads"
+    ));
+    assert!(tried > 4, "proves nothing: only {tried} came together");
+    for r in &replies {
+        assert_eq!(r.code(), "would-allow", "{}", r.v);
+        assert_eq!(r.v["digest"], digest_of(&new), "{}", r.v);
+    }
+    assert!(loads <= 4, "{loads} loads for {N} spends");
+}
+
+/// Holds the second load of the broker's next re-read, the one for the text,
+/// and playpen's re-reads. hallpass has read the pass by then. When the
+/// re-read began.
+fn hold_the_second_load(c: &Case) -> Instant {
+    let good = c.just_re_read();
+    let mut loads = 0;
+    c.fuse.stall(move |a| {
+        let load = a.who == Who::BrokerWatch && a.offset == 0;
+        loads += usize::from(load);
+        a.who == Who::Playpen || (load && loads == 2)
+    });
+    let end = Instant::now() + Duration::from_secs(20);
+    while c.re_read_loads().len() < good.loads + 2 {
+        assert!(Instant::now() < end, "no re-read");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    c.re_read_loads()[good.loads]
+}
+
+/// bn-2ssq: a harmless edit between a re-read's two loads does not end the
+/// spends: the broker reads the pass again. (At main it was
+/// `pass-unreadable` for the rest of the run.)
+#[test]
+fn an_edit_between_a_re_reads_two_loads_ends_nothing() {
+    require!();
+    let mut c = Case::start("slow-asks-between", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    let began = hold_the_second_load(&c);
+    let new = format!("{}# a note\n", c.fuse.content());
+    c.fuse.set(&new);
+    c.fuse.answer_held(false);
+    std::thread::sleep(Duration::from_millis(200));
+    let loads = (c.re_read_loads().iter())
+        .filter(|at| **at >= began)
+        .count();
+    let unjudged = Unjudged { at: began, loads };
+    let r = c.ask(&request("block", ""));
+    // First, as a refusal here comes before any read for the spend.
+    assert_eq!(r.code(), "allowed", "{}", r.v);
+    unjudged.still_when_decided(&c);
+    assert_eq!(r.v["digest"], digest_of(&new), "{}", r.v);
+    assert_eq!(loads, 4, "two loads, and two more");
+}
+
+/// The file `name` under `dir`.
+fn found(dir: &Path, name: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().find_map(|e| {
+        let path = e.path();
+        if path.is_dir() {
+            found(&path, name)
+        } else {
+            path.ends_with(name).then_some(path)
+        }
+    })
+}
+
+/// bn-2ssq: `lock_timeout_ms` is for both tries of a spend, and the wait
+/// for the re-read between them counts: 0.4 s of 1 s go to the re-read, and
+/// the second try, which finds the lock taken, waits for the rest only.
+#[test]
+fn the_lock_timeout_is_for_both_tries_and_the_re_read() {
+    require!();
+    let mut c = Case::start("slow-asks-budget", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    assert_eq!(c.ask(&request("block", "")).code(), "allowed");
+    let lock = found(&c.dir.join("state"), "stuck-1.lock").expect("hallpass's lock");
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(lock)
+        .expect("the lock");
+    let new = format!("{}# a note\n", c.fuse.content());
+    let unjudged = c.just_re_read();
+    c.fuse
+        .stall(|a| matches!(a.who, Who::Playpen | Who::BrokerWatch));
+    c.fuse.set(&new);
+    let ledger = c.ledger();
+    let mut ask = request("block", "");
+    ask["lock_timeout_ms"] = 1000.into();
+    let first = c.send(&[ask]);
+    let end = Instant::now() + Duration::from_secs(10);
+    while c.re_read_loads().len() == unjudged.loads {
+        assert!(Instant::now() < end, "no re-read was asked for");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The first try is over, and has let go of the lock.
+    let waits = Instant::now();
+    lock.lock().expect("lock");
+    std::thread::sleep(Duration::from_millis(400).saturating_sub(waits.elapsed()));
+    c.fuse.stall(|a| a.who == Who::Playpen);
+    c.fuse.answer_held(false);
+    let r = c.replied(first, 1).remove(0);
+    unjudged.still();
+    let took = r.at - r.asked;
+    say(&format!("OBS slow-asks-budget: {took:.3} s: {}", r.v));
+    assert_eq!(r.v["error"]["code"], "lock-timeout", "{}", r.v);
+    assert_eq!(r.v["error"]["recording"], "not-recorded", "{}", r.v);
+    // 1.4 s if the second try had the whole limit again.
+    assert!((0.95..1.3).contains(&took), "after {took:.3} s");
+    assert_eq!(c.ledger(), ledger);
+    lock.unlock().expect("unlock");
+    assert_eq!(c.ask(&request("block", "")).code(), "allowed");
+}
+
+/// bn-2ssq: a re-read reads the pass as it was, and the edit that stops the
+/// run lands before it is done. Its verdict is about what it read: the spend
+/// is pinned to that digest, not to the one of the pass there is now.
+#[test]
+fn a_verdict_is_kept_with_the_digest_it_was_on() {
+    require!();
+    let mut c = Case::start("slow-asks-pair", 3600, &["--pass-broker"], |_| {});
+    c.running(false);
+    assert_eq!(c.ask(&request("block", "")).code(), "allowed");
+    let began = hold_the_second_load(&c);
+    let held = c.re_read_loads().len();
+    let ledger = c.ledger();
+    // The whole load is of the old pass: the edit comes at its last read, the
+    // one at the end of the file.
+    c.fuse
+        .stall(|a| matches!(a.who, Who::Playpen | Who::BrokerWatch));
+    let old = c.fuse.content();
+    let len = u64::try_from(old.len()).expect("a length");
+    let end = Instant::now() + Duration::from_secs(5);
+    while (c.fuse.asked().iter())
+        .rfind(|a| a.who == Who::BrokerWatch)
+        .is_none_or(|a| a.offset < len)
+    {
+        assert!(Instant::now() < end, "the load did not come to its end");
+        c.fuse.answer_held(false);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    c.fuse
+        .set(&old.replace("owner = \"Pat\"", "owner = \"Mat\""));
+    c.fuse.stall(|a| a.who == Who::Playpen);
+    c.fuse.answer_held(false);
+    std::thread::sleep(Duration::from_millis(200));
+    let unjudged = Unjudged {
+        at: began,
+        loads: c.re_read_loads().len(),
+    };
+    let r = c.ask(&request("block", ""));
+    unjudged.still();
+    assert_eq!(r.code(), "narrowed", "{}", r.v);
+    assert_eq!(c.ledger(), ledger);
+    // Else it was a later re-read, of the edited pass, that refused.
+    assert_eq!(unjudged.loads, held, "the re-read began again");
 }

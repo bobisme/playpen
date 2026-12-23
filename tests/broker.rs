@@ -169,6 +169,31 @@ impl Fixture {
             .ledger()
             .unwrap_or_else(|e| panic!("the host ledger does not verify: {e}"))
     }
+
+    /// The calls spent, by the verified ledger, and its lines after the
+    /// header: one per request recorded, a batch's too.
+    fn recorded(&self) -> (u64, u64) {
+        let spent = self.verified().tally.spent("calls");
+        let text = std::fs::read_to_string(self.dir.join("pass/test.pass.toml.ledger"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        (spent, text.lines().count() as u64 - 1)
+    }
+
+    /// How many of those lines were recorded under the pass `contents`, by
+    /// the digest each line has.
+    fn recorded_under(&self, contents: &str) -> usize {
+        let digest = hallpass::Digest::of(contents.as_bytes()).to_string();
+        let text = std::fs::read_to_string(self.dir.join("pass/test.pass.toml.ledger"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let lines: Vec<Value> = (text.lines().skip(1))
+            .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{l}: {e}")))
+            .collect();
+        assert!(lines.iter().all(|v| v["digest"].is_string()), "{text}");
+        lines
+            .iter()
+            .filter(|v| v["digest"] == digest.as_str())
+            .count()
+    }
 }
 
 impl Drop for Fixture {
@@ -855,8 +880,10 @@ for i in range(workers):
             else:
                 req = {"op": "referenced-spend", "charges": [{"counter": "calls", "n": 1}],
                        "caller_ref": "w%d-%d" % (i, j), "require_new_ref": True}
+            # Eight wait for one lock: on a slow disk longer than the default 10 s.
+            req["lock_timeout_ms"] = 60000
             rep = ask(f, req)
-            out.append([rep["result"], rep.get("seq"), (rep.get("refusal") or {}).get("code")])
+            out.append([rep["result"], rep.get("seq"), (rep.get("refusal") or rep.get("error") or {}).get("code")])
         os.write(w, (json.dumps(out) + "\n").encode())
         os._exit(0)
     pids.append(pid)
@@ -1063,6 +1090,326 @@ say({"tag": "after", "reply": ask(f, {"op": "block-spend", "counter": "calls"})}
     assert_eq!(after["source"], "broker");
     assert!(err.contains("destination `web`"), "{err}");
     assert_eq!(fx.verified().tally.spent("calls"), 1);
+}
+
+/// Spends with one operation until playpen kills it or, between two spends,
+/// it finds the file `stop`, over and over, with the fields teapot sends. It
+/// gives the pass's digest as teapot does: the one it last accepted, read
+/// again after a `pass-changed`; or, for `every-second`, with every second
+/// spend only.
+const EDIT_PY: &str = r#"
+import signal
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+op, to, ready, quote = sys.argv[1:]
+to = to or None
+s, f = conn()
+digest = ask(f, {"op": "pass"})["digest"]
+n = 0
+while True:
+    n += 1
+    if op == "block-spend":
+        q = {"op": op, "counter": "calls", "n": 1, "digest": digest, "note": "a block"}
+    elif op == "referenced-spend":
+        q = {"op": op, "charges": [{"counter": "calls", "n": 1}], "digest": digest, "note": "a send",
+             "caller_ref": "r%d" % n, "to": [to] if to else [], "require_new_ref": True, "record_target": bool(to)}
+    else:
+        q = {"op": op, "counter": "calls", "digest": digest,
+             "units": [{"caller_ref": "b%d-%d" % (n, i), "to": to} for i in range(3)]}
+    if quote == "every-second" and n % 2:
+        q["digest"] = None
+    a = time.time()
+    r = ask(f, q)
+    code = (r.get("refusal") or r.get("error") or {}).get("code")
+    say({"asked": a, "at": time.time(), "result": r["result"], "code": code, "digest": r.get("digest"), "quoted": digest})
+    if n == 8:
+        open(ready, "w").close()
+    if os.path.exists(os.path.join(os.path.dirname(ready), "stop")):
+        break
+    if code == "pass-changed":
+        digest = ask(f, {"op": "pass"})["digest"]
+    time.sleep(0.05)
+"#;
+
+/// Now, as the command's `time.time()`.
+fn epoch() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Starts [`EDIT_PY`] on a plain pass file, with playpen's own interval, and
+/// replaces the pass by `new` once it spends. With `ends` the edit stops the
+/// run; without, the command is told to stop after 4 s and 6 more ledger
+/// lines, and ends by itself once its last spend is answered: a run that
+/// ends while a spend is recorded can leave the witness behind. Every reply,
+/// and how many of them were asked for before the edit: the last of those may
+/// have met it.
+fn edited_while_spending(
+    fx: &Fixture,
+    op: &str,
+    to: &str,
+    new: &str,
+    ends: bool,
+) -> (Vec<Value>, usize) {
+    let ready = fx.dir.join("ready");
+    let mut child = Guard::spawn(
+        fx.command(
+            &[],
+            &script(EDIT_PY),
+            &[
+                op,
+                to,
+                &Fixture::s(&ready),
+                if ends { "every-second" } else { "every" },
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped()),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let start = Instant::now();
+    while !ready.exists() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never ready");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    write_pass(&fx.pass, new);
+    let edit = epoch();
+    if !ends {
+        let recorded = || {
+            std::fs::read_to_string(fx.dir.join("pass/test.pass.toml.ledger"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let (was, from) = (recorded(), Instant::now());
+        while from.elapsed() < Duration::from_secs(4) || recorded() < was + 6 {
+            assert!(
+                from.elapsed() < Duration::from_secs(60),
+                "spends did not go on after the edit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(fx.dir.join("stop"), "").unwrap_or_else(|e| panic!("{e}"));
+    }
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        ends || out.status.code() == Some(0),
+        "the command did not end by itself: {:?} {}",
+        out.status,
+        text(&out.stderr)
+    );
+    let r = lines(&out);
+    let early = |v: &&Value| v["asked"].as_f64().is_some_and(|a| a <= edit);
+    let before: Vec<_> = r.iter().filter(early).collect();
+    assert!(
+        before.len() >= 8 && before[..8].iter().all(|v| v["result"] == "allowed"),
+        "{before:?} {}",
+        text(&out.stderr)
+    );
+    let n = before.len();
+    assert!(
+        r.len() > n,
+        "nothing asked for after the edit: {}",
+        text(&out.stderr)
+    );
+    (r, n)
+}
+
+/// What the replies say was recorded by `op`: the calls, and the requests.
+fn answered(op: &str, replies: &[Value]) -> (u64, u64) {
+    let n = replies.iter().filter(|v| v["result"] == "allowed").count() as u64;
+    (n * if op == "spend-batch" { 3 } else { 1 }, n)
+}
+
+const SPEND_OPS: [&str; 3] = ["block-spend", "referenced-spend", "spend-batch"];
+const WEB: &str = "192.0.2.1:9101/tcp";
+
+/// bn-2ssq: as an operator has it: a plain pass file, playpen's own 2 s
+/// between re-reads, a client that spends all the time. No spend asked for
+/// after an edit that stops the run is recorded, by any operation, and no
+/// line of the ledger has the edited pass's digest: that needs no clock, and
+/// also finds a spend asked for just before the edit's time was noted. (At
+/// main some were, after an edit hallpass does not judge itself. After a
+/// revocation none is there either: hallpass refuses that pass itself.)
+fn stopping_edit(case: &str, code: &str, old: &str, to: &str, new: &str) {
+    let (mut recorded, mut ledgers) = (Vec::new(), Vec::new());
+    for op in SPEND_OPS {
+        let fx = Fixture::new(&format!("edit-{case}-{op}"), 1000);
+        write_pass(&fx.pass, old);
+        let (all, before) = edited_while_spending(&fx, op, to, new, true);
+        let after = &all[before..];
+        eprintln!(
+            "OBS {case} {op}: {} after the edit: {}",
+            after.len(),
+            after[0]
+        );
+        let allowed = after.iter().filter(|v| v["result"] == "allowed").count();
+        let under = fx.recorded_under(new);
+        if allowed + under > 0 {
+            recorded.push(format!(
+                "{op}: {allowed} of {} asked for after it, {under} ledger lines with its digest",
+                after.len()
+            ));
+        }
+        for v in after.iter().filter(|v| v["result"] != "allowed") {
+            let got = v["code"].as_str().unwrap_or("?");
+            assert!(
+                v["result"] == "refused" && [code, "stopping", "pass-changed"].contains(&got),
+                "{case} {op}: {v}"
+            );
+        }
+        ledgers.push((op, fx.recorded(), answered(op, &all)));
+    }
+    assert!(
+        recorded.is_empty(),
+        "{case}: spends were recorded after the edit: {recorded:?}"
+    );
+    // The client asks one at a time and was answered after the edit, so
+    // every spend before it was answered too.
+    for (op, recorded, answered) in ledgers {
+        assert_eq!(recorded, answered, "{case} {op}: the ledger");
+    }
+}
+
+#[test]
+fn no_spend_asked_for_after_the_owner_changed_is_recorded() {
+    require_sandbox!();
+    let old = pass_text(false, "9101", 1000);
+    let new = old.replace("Pat Owner", "Mallory");
+    stopping_edit("owner", "narrowed", &old, WEB, &new);
+}
+
+/// The client spends to the destination that stays, which hallpass allows.
+#[test]
+fn no_spend_asked_for_after_a_destination_is_gone_is_recorded() {
+    require_sandbox!();
+    let new = pass_text(false, "9101", 1000);
+    let gone = "[[destination]]\nlabel = \"gone\"\naddress = \"192.0.2.2\"\nprotocol = \"tcp\"\nports = 9102\n\n";
+    let old = new.replace("[ceilings]", &format!("{gone}[ceilings]"));
+    stopping_edit("dest", "narrowed", &old, WEB, &new);
+}
+
+#[test]
+fn no_spend_asked_for_after_a_revocation_is_recorded() {
+    require_sandbox!();
+    let old = pass_text(false, "9101", 1000);
+    stopping_edit(
+        "revoked",
+        "revoked",
+        &old,
+        WEB,
+        &pass_text(true, "9101", 1000),
+    );
+}
+
+/// bn-2ssq: a harmless edit under the same conditions, with a client that
+/// quotes the digest it last accepted: refused once as `pass-changed`, and
+/// allowed from then on under the edited pass.
+#[test]
+fn a_client_that_quotes_its_digest_spends_on_after_a_harmless_edit() {
+    require_sandbox!();
+    let new = format!("{}# a note\n", pass_text(false, "9101", 1000));
+    for op in SPEND_OPS {
+        let fx = Fixture::new(&format!("harmless-{op}"), 1000);
+        let (all, before) = edited_while_spending(&fx, op, WEB, &new, false);
+        let after = &all[before..];
+        eprintln!(
+            "OBS harmless {op}: {} after the edit: {}",
+            after.len(),
+            after[0]
+        );
+        let refused: Vec<_> = all.iter().filter(|v| v["result"] != "allowed").collect();
+        assert_eq!(refused.len(), 1, "{op}: {refused:?}");
+        assert_eq!(refused[0]["code"], "pass-changed", "{op}: {refused:?}");
+        let digest = hallpass::Digest::of(new.as_bytes()).to_string();
+        let ok: Vec<_> = after.iter().filter(|v| v["result"] == "allowed").collect();
+        assert!(ok.len() >= 3, "{op}: {after:?}");
+        assert!(
+            ok.iter().all(|v| v["digest"] == digest.as_str()),
+            "{op}: {ok:?}"
+        );
+        assert_eq!(fx.verified().witness.as_str(), "matches");
+        assert_eq!(fx.recorded(), answered(op, &all), "{op}: the ledger");
+    }
+}
+
+/// bn-2ssq through a native run's own socket: another way in, the same rule.
+/// Three runs, whose edits come at three places in the 2 s between two
+/// re-reads: after an edit just before one, spends that wrongly go on until
+/// it would hardly show.
+#[test]
+fn no_native_spend_asked_for_after_a_stopping_edit_is_recorded() {
+    if let Some(why) = native_skip_reason() {
+        eprintln!("SKIPPED: {why}");
+        return;
+    }
+    let found: Vec<_> = [0, 600, 1200].into_iter().map(native_edit).collect();
+    eprintln!("OBS native: allowed after the edit, lines with its digest: {found:?}");
+    assert!(
+        found.iter().all(|f| *f == (0, 0)),
+        "spends were recorded after the edit (asked for after it, ledger lines with its digest): {found:?}"
+    );
+}
+
+/// One native run whose owner is changed `wait` ms after its first spends:
+/// the spends asked for after that and recorded, and the ledger's lines with
+/// the edited pass's digest.
+fn native_edit(wait: u64) -> (usize, usize) {
+    let fx = Fixture::new(&format!("native-edit-{wait}"), 1000);
+    let rt = ShortDir::new("e");
+    let body = r#"
+import signal
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+s, f = conn()
+while True:
+    a = time.time()
+    r = ask(f, {"op": "block-spend", "counter": "calls", "digest": None})
+    say({"asked": a, "result": r["result"], "code": (r.get("refusal") or {}).get("code")})
+    time.sleep(0.05)
+"#;
+    let mut child = Guard::spawn(
+        fx.command(
+            &["--profile", "native", "--without-limits"],
+            &script(body),
+            &[],
+        )
+        .env("XDG_RUNTIME_DIR", &*rt)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped()),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let ledger = fx.dir.join("pass/test.pass.toml.ledger");
+    let start = Instant::now();
+    while std::fs::read_to_string(&ledger)
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < 6
+    {
+        assert!(start.elapsed() < Duration::from_secs(60), "never spent");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(wait));
+    let good = std::fs::read_to_string(&fx.pass).unwrap_or_else(|e| panic!("{e}"));
+    let new = good.replace("Pat Owner", "Mallory");
+    write_pass(&fx.pass, &new);
+    let edit = epoch();
+    let out = child.wait_with_output().unwrap_or_else(|e| panic!("{e}"));
+    let r = lines(&out);
+    let after: Vec<_> = (r.iter())
+        .filter(|v| v["asked"].as_f64().is_some_and(|a| a > edit))
+        .collect();
+    let allowed = after.iter().filter(|v| v["result"] == "allowed").count();
+    let under = fx.recorded_under(&new);
+    let refused = after.iter().filter(|v| v["result"] == "refused").count();
+    assert!(
+        !after.is_empty() && allowed + refused == after.len(),
+        "{after:?} {}",
+        text(&out.stderr)
+    );
+    assert!(after.iter().any(|v| v["code"] == "narrowed"), "{after:?}");
+    assert_eq!(fx.recorded(), answered("block-spend", &r), "the ledger");
+    (allowed, under)
 }
 
 /// `verified-ledger` reads the ledger twice through hallpass 0.2.0's API.
